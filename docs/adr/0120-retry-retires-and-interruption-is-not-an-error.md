@@ -3,6 +3,12 @@
 > **Retires ADR-0058** — its retry state → action matrix and the generation-aware
 > id policy — together with the `Retry` glossary entry. An interruption, cola's
 > lost contact and a crash-orphaned tool panel stop being `Error`.
+>
+> **Amends ADR-0100** — its not-supersedable terminal card is now exactly the
+> `LostContact` one: every other terminal retires its live controls, because its
+> step is over and the requests behind them are dead. **Amends ADR-0026** — no
+> submission reuses a previous `msg_cola_` id for a retry: Continue always mints
+> a fresh one.
 
 ## Context
 
@@ -53,10 +59,14 @@ is refused with a toast and repaints the card without the button; a pending
 request is never stranded that way, because re-adoption surfaces it on the
 current card.
 
-**4. Endings tell the truth about controls and notices.** A terminal card retires
-live permission/question controls (prose kept, 「已随运行结束失效」 added). The
-failure notice is neutral (「❌ 上一条请求处理出错了。」); Interrupted and Lost
-contact are silent.
+**4. Endings tell the truth about controls and notices.** A card whose step is
+over — `Error`, `Interrupted`, `Stopped`, `Done`, `FollowedUp`, `Unreceived` —
+retires its live permission/question controls (prose kept, 「已随运行结束失效」
+added), because the requests behind them died with the step. `LostContact` keeps
+theirs: cola lost sight of a run that may still be alive, so an unanswered
+request may still be answerable, and ADR-0100's not-supersedable exception
+survives for exactly that ending. The failure notice is neutral (「❌ 上一条请求
+处理出错了。」); Interrupted and Lost contact are silent.
 
 **5. The error kind becomes a neutral fact.** `TranscriptMessage.error` carries
 `{kind, message}`: V2's `type`, V1's `name` through the upstream V1→V2 table
@@ -95,6 +105,13 @@ reads an interrupted Turn as ✅.
 
 ## Verification
 
-Spec #1237, acceptance criteria AC1–AC10, pinned at the bridge seam (render +
-click, toast + typed WARN) and in the three error-kind decoders. No new server
+The criteria are spec #1237's AC1–AC10 and land with its implementation tickets
+(#1238–#1242); this change records them and adds no runtime test. No new server
 contract, so no new live chain.
+
+Manual smoke for the #510 incident the design removes: start a Turn that raises a
+permission, interrupt it from another client (`POST /api/session/{id}/interrupt`),
+restart cola, then click the card's recovery action. Before: the click is silent
+(`retry: no Error card`). After: it submits Continue (or re-attaches a live run),
+and a card older than the Session's newest user message is refused with a toast
+and loses its button.
