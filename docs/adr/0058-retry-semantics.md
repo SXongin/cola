@@ -1,5 +1,11 @@
 # Retry semantics: the state → action matrix, live-run re-attach, and a narrowed id reuse
 
+> **Superseded by ADR-0120**: the action this ADR defines as Retry is retired.
+> A Turn is no longer re-asked; an interrupted step, a lost contact and a
+> genuine failure each end their own way, and all three offer one **Continue**
+> (a fixed synthetic resume prompt) that re-attaches a live run instead of
+> submitting. The generation-aware id policy below goes with the re-ask.
+
 ## Context
 
 An Error Card's 重试 used to re-submit the failed prompt under the same
