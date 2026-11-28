@@ -46,14 +46,15 @@ fn body_snippet(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
-/// Read a response body, surfacing the HTTP status and a body snippet on any
-/// failure. Feishu (or an intermediary proxy) can answer with non-JSON bodies
-/// — HTML error pages, block pages — and a bare decode error ("error decoding
-/// response body") hides that; the diagnostic makes the actual cause visible
-/// in the logs.
-async fn read_body_with_diag(resp: reqwest::Response, what: &str) -> crate::error::Result<String> {
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+/// Classify one response body, surfacing the HTTP status and a body snippet on
+/// any failure. Feishu (or an intermediary proxy) can answer with non-JSON
+/// bodies — HTML error pages, block pages — and a bare decode error ("error
+/// decoding response body") hides that; the diagnostic makes the actual cause
+/// visible in the logs.
+///
+/// Split from [`read_body_with_diag`] so the authorized send path can inspect a
+/// body for a rejected tenant token before it becomes an error (issue #1133).
+fn classify_body(status: reqwest::StatusCode, text: String, what: &str) -> crate::error::Result<String> {
     if !status.is_success() {
         // A card-content rejection arrives as HTTP 400 with `code: 230099` in
         // the body; type it so render callers can degrade instead of retrying
@@ -79,6 +80,12 @@ async fn read_body_with_diag(resp: reqwest::Response, what: &str) -> crate::erro
         });
     }
     Ok(text)
+}
+
+async fn read_body_with_diag(resp: reqwest::Response, what: &str) -> crate::error::Result<String> {
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    classify_body(status, text, what)
 }
 
 /// The `230099` "Failed to create card content" umbrella: the platform refused
@@ -109,6 +116,28 @@ fn is_rate_limit_code(code: i64) -> bool {
 /// arrives inside the response, so a status check alone cannot see it.
 fn rate_limit_code(body: &str) -> Option<i64> {
     body_code(body).filter(|code| is_rate_limit_code(*code))
+}
+
+/// The **tenant-token-invalid** business codes a business call can carry. The
+/// platform rejected the access credential itself, so the request was never
+/// processed and may be retried after a refetch (issue #1133).
+///
+/// `99991663` is the observed "token expired or invalid" code, and the one
+/// Feishu's troubleshooting page names for a rejected tenant token; `20013` is
+/// the generic error table's tenant-specific spelling ("The tenant access token
+/// passed is invalid"). `99991668` is deliberately absent: it names a **user**
+/// access token, which a tenant-token refetch cannot fix.
+const TOKEN_INVALID_CODES: [i64; 2] = [99991663, 20013];
+
+/// Whether `code` names a rejected tenant access token (see
+/// [`TOKEN_INVALID_CODES`]).
+fn is_token_invalid_code(code: i64) -> bool {
+    TOKEN_INVALID_CODES.contains(&code)
+}
+
+/// `Some(code)` when a response body rejects the tenant access token.
+fn rejected_token_code(body: &str) -> Option<i64> {
+    body_code(body).filter(|code| is_token_invalid_code(*code))
 }
 
 /// Build the error for a non-zero Feishu API `code`, typing card-content
@@ -150,6 +179,57 @@ struct CachedToken {
     expires_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// One response read in full by [`Client::send_with_token_raw`]: the status and
+/// headers a caller must inspect, plus the body bytes it owns.
+struct RawResponse {
+    status: reqwest::StatusCode,
+    headers: reqwest::header::HeaderMap,
+    body: Vec<u8>,
+}
+
+/// Whether a raw response body could carry a JSON business code. An error body
+/// is small and may be the platform's JSON even behind a proxy; a successful
+/// body is inspected only when it declares JSON, so a binary download is never
+/// decoded (issue #1133).
+fn carries_business_code(response: &RawResponse) -> bool {
+    !response.status.is_success()
+        || response
+            .headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|content_type| content_type.contains("json"))
+}
+
+/// The rejected-token code a raw response carries, when its body could carry a
+/// business code at all.
+fn rejected_token(response: &RawResponse) -> Option<i64> {
+    carries_business_code(response)
+        .then(|| rejected_token_code(&String::from_utf8_lossy(&response.body)))
+        .flatten()
+}
+
+/// Read one response in full, keeping the status and headers a raw caller needs
+/// after the body is consumed.
+///
+/// A body-read failure is [`crate::error::BridgeError::FeishuParse`], never a
+/// transport error: the status already arrived, so the request may have been
+/// applied and a recoverable classification would invite a duplicate write
+/// (issue #1133).
+async fn read_raw_response(response: reqwest::Response, what: &str) -> crate::error::Result<RawResponse> {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|error| crate::error::BridgeError::FeishuParse(format!("read {what} body: {error}")))?
+        .to_vec();
+    Ok(RawResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
 impl Client {
     pub fn new(cfg: FeishuConfig) -> Self {
         Self::with_base_url(cfg, DEFAULT_BASE_URL)
@@ -186,6 +266,11 @@ impl Client {
     }
 
     /// Obtain a tenant access token, caching it until expiry.
+    ///
+    /// Business calls go through [`Self::send_with_token`] /
+    /// [`Self::send_with_token_raw`], which refetch this token when the platform
+    /// rejects it. A caller that reads the cache directly cannot recover from an
+    /// early revocation (issue #1133).
     pub async fn get_access_token(&self) -> crate::error::Result<String> {
         {
             let cached = self.access_token.lock().unwrap();
@@ -237,28 +322,78 @@ impl Client {
         Ok(token)
     }
 
+    /// Drop the cached token **only if it is still the one the caller used**: a
+    /// concurrent request may already have refetched a fresh token, and
+    /// clearing that one would throw away a working credential (issue #1133).
+    fn invalidate_access_token(&self, used: &str) {
+        let mut cached = self.access_token.lock().unwrap();
+        if cached.as_ref().is_some_and(|token| token.token == used) {
+            *cached = None;
+        }
+    }
+
+    /// Send one authorized request, refetching the tenant token and retrying the
+    /// SAME request **exactly once** when the platform rejects the cached token
+    /// (issue #1133). A token rejection is an authorization failure — the
+    /// request was never applied — so retrying a POST cannot duplicate it.
+    ///
+    /// The retry lives in [`Self::send_with_token_raw`] so both shapes share one
+    /// implementation; this one only classifies the final body.
+    async fn send_with_token<F>(&self, build: F, what: &str) -> crate::error::Result<String>
+    where
+        F: Fn(&str) -> reqwest::RequestBuilder,
+    {
+        let raw = self.send_with_token_raw(build, what).await?;
+        classify_body(raw.status, String::from_utf8_lossy(&raw.body).into_owned(), what)
+    }
+
+    /// [`Self::send_with_token`] for a caller that must read the status and body
+    /// itself (binary downloads, `edit_message`'s 400 contract).
+    async fn send_with_token_raw<F>(&self, build: F, what: &str) -> crate::error::Result<RawResponse>
+    where
+        F: Fn(&str) -> reqwest::RequestBuilder,
+    {
+        let token = self.get_access_token().await?;
+        let first = read_raw_response(build(&token).send().await?, what).await?;
+        if let Some(code) = rejected_token(&first) {
+            tracing::warn!(
+                "{what}: tenant access token rejected (code {code}); refetching and retrying once"
+            );
+            self.invalidate_access_token(&token);
+            let refreshed = self.get_access_token().await?;
+            let retried = read_raw_response(build(&refreshed).send().await?, what).await?;
+            if rejected_token(&retried).is_some() {
+                // Do not leave a credential the platform just refused cached, so
+                // the next call refetches instead of replaying it.
+                self.invalidate_access_token(&refreshed);
+            }
+            return Ok(retried);
+        }
+        Ok(first)
+    }
+
     /// Reply to a Feishu message with an interactive card.
     pub async fn reply_card(
         &self,
         message_id: &str,
         card: &serde_json::Value,
     ) -> crate::error::Result<String> {
-        let token = self.get_access_token().await?;
         let body = serde_json::json!({
             "msg_type": "interactive",
             "content": card.to_string()
         });
 
-        let text = read_body_with_diag(
-            self.http
-                .post(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}/reply")))
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await?,
-            "reply card",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .post(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}/reply")))
+                        .bearer_auth(token)
+                        .json(&body)
+                },
+                "reply card",
+            )
+            .await?;
         let resp: MessageResponse = parse_json(&text, "reply card response")?;
 
         if resp.code != 0 {
@@ -305,15 +440,16 @@ impl Client {
     /// Fetches it from the bot info API on each call; the caller caches the
     /// result on `App.bot_open_id` at startup.
     pub async fn bot_open_id(&self) -> crate::error::Result<String> {
-        let token = self.get_access_token().await?;
-        let resp = self
-            .http
-            .get(self.endpoint("/open-apis/bot/v3/info"))
-            .bearer_auth(&token)
-            .send()
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .get(self.endpoint("/open-apis/bot/v3/info"))
+                        .bearer_auth(token)
+                },
+                "bot info",
+            )
             .await?;
-
-        let text = read_body_with_diag(resp, "bot info").await?;
         tracing::debug!("bot info response: body={}", body_snippet(&text, 500));
 
         let parsed: serde_json::Value = parse_json(&text, "bot info")?;
@@ -338,25 +474,25 @@ impl Client {
         receive_id: &str,
         card: &serde_json::Value,
     ) -> crate::error::Result<String> {
-        let token = self.get_access_token().await?;
         let body = serde_json::json!({
             "receive_id": receive_id,
             "msg_type": "interactive",
             "content": card.to_string()
         });
 
-        let text = read_body_with_diag(
-            self.http
-                .post(self.endpoint(&format!(
-                    "/open-apis/im/v1/messages?receive_id_type={receive_id_type}"
-                )))
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await?,
-            "send card",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .post(self.endpoint(&format!(
+                            "/open-apis/im/v1/messages?receive_id_type={receive_id_type}"
+                        )))
+                        .bearer_auth(token)
+                        .json(&body)
+                },
+                "send card",
+            )
+            .await?;
         let resp: MessageResponse = parse_json(&text, "send card response")?;
 
         if resp.code != 0 {
@@ -380,25 +516,25 @@ impl Client {
         msg_type: &str,
         content: &serde_json::Value,
     ) -> crate::error::Result<String> {
-        let token = self.get_access_token().await?;
         let body = serde_json::json!({
             "receive_id": receive_id,
             "msg_type": msg_type,
             "content": content.to_string()
         });
 
-        let text = read_body_with_diag(
-            self.http
-                .post(self.endpoint(&format!(
-                    "/open-apis/im/v1/messages?receive_id_type={receive_id_type}"
-                )))
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await?,
-            "send message",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .post(self.endpoint(&format!(
+                            "/open-apis/im/v1/messages?receive_id_type={receive_id_type}"
+                        )))
+                        .bearer_auth(token)
+                        .json(&body)
+                },
+                "send message",
+            )
+            .await?;
         let resp: MessageResponse = parse_json(&text, "send message response")?;
 
         if resp.code != 0 {
@@ -414,7 +550,6 @@ impl Client {
 
     /// Reply to a Feishu message, returning the sent message_id for card updates.
     pub async fn reply_text(&self, message_id: &str, text: &str) -> crate::error::Result<String> {
-        let token = self.get_access_token().await?;
         let body = serde_json::json!({
             "msg_type": "interactive",
             "content": serde_json::json!({
@@ -426,16 +561,17 @@ impl Client {
             }).to_string()
         });
 
-        let text = read_body_with_diag(
-            self.http
-                .post(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}/reply")))
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await?,
-            "reply text",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .post(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}/reply")))
+                        .bearer_auth(token)
+                        .json(&body)
+                },
+                "reply text",
+            )
+            .await?;
         let resp: MessageResponse = parse_json(&text, "reply text response")?;
 
         if resp.code != 0 {
@@ -462,23 +598,23 @@ impl Client {
         message_id: &str,
         card: &serde_json::Value,
     ) -> crate::error::Result<(String, Option<String>)> {
-        let token = self.get_access_token().await?;
         let body = serde_json::json!({
             "msg_type": "interactive",
             "reply_in_thread": true,
             "content": card.to_string()
         });
 
-        let text = read_body_with_diag(
-            self.http
-                .post(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}/reply")))
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await?,
-            "reply card in thread",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .post(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}/reply")))
+                        .bearer_auth(token)
+                        .json(&body)
+                },
+                "reply card in thread",
+            )
+            .await?;
         let resp: MessageResponse = parse_json(&text, "reply card in thread response")?;
 
         if resp.code != 0 {
@@ -520,7 +656,6 @@ impl Client {
         name: Option<&str>,
         text: &str,
     ) -> crate::error::Result<String> {
-        let token = self.get_access_token().await?;
         let mut content = String::new();
         if let Some(name) = name {
             let escaped = name.replace('<', "&lt;").replace('>', "&gt;");
@@ -532,16 +667,17 @@ impl Client {
             "content": serde_json::json!({"text": content}).to_string()
         });
 
-        let text = read_body_with_diag(
-            self.http
-                .post(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}/reply")))
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await?,
-            "reply completion notice",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .post(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}/reply")))
+                        .bearer_auth(token)
+                        .json(&body)
+                },
+                "reply completion notice",
+            )
+            .await?;
         let resp: MessageResponse = parse_json(&text, "reply completion notice response")?;
 
         if resp.code != 0 {
@@ -561,12 +697,18 @@ impl Client {
     /// Response shape: `GET /contact/v3/users/{open_id}` → `data.user.name`
     /// (NOT `data.name` — reading the wrong path silently returned None).
     pub async fn user_name(&self, open_id: &str) -> crate::error::Result<Option<String>> {
-        let token = self.get_access_token().await?;
-        let url = self.endpoint(&format!(
-            "/open-apis/contact/v3/users/{open_id}?user_id_type=open_id"
-        ));
-        let resp = self.http.get(url).bearer_auth(&token).send().await?;
-        let text = read_body_with_diag(resp, "user info").await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .get(self.endpoint(&format!(
+                            "/open-apis/contact/v3/users/{open_id}?user_id_type=open_id"
+                        )))
+                        .bearer_auth(token)
+                },
+                "user info",
+            )
+            .await?;
         let v: serde_json::Value = parse_json(&text, "user info")?;
         let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
         if code != 0 {
@@ -587,10 +729,16 @@ impl Client {
     ///
     /// Response shape: `GET /im/v1/chats/{chat_id}` → `data.name`.
     pub async fn chat_name(&self, chat_id: &str) -> crate::error::Result<Option<String>> {
-        let token = self.get_access_token().await?;
-        let url = self.endpoint(&format!("/open-apis/im/v1/chats/{chat_id}"));
-        let resp = self.http.get(url).bearer_auth(&token).send().await?;
-        let text = read_body_with_diag(resp, "chat info").await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .get(self.endpoint(&format!("/open-apis/im/v1/chats/{chat_id}")))
+                        .bearer_auth(token)
+                },
+                "chat info",
+            )
+            .await?;
         let v: serde_json::Value = parse_json(&text, "chat info")?;
         let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
         if code != 0 {
@@ -610,21 +758,21 @@ impl Client {
         message_id: &str,
         card_json: &serde_json::Value,
     ) -> crate::error::Result<()> {
-        let token = self.get_access_token().await?;
         let body = serde_json::json!({
             "content": card_json.to_string()
         });
 
-        let text = read_body_with_diag(
-            self.http
-                .patch(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}")))
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await?,
-            "update message",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .patch(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}")))
+                        .bearer_auth(token)
+                        .json(&body)
+                },
+                "update message",
+            )
+            .await?;
         let resp: ApiResponse = parse_json(&text, "update message response")?;
 
         if resp.code != 0 {
@@ -648,28 +796,44 @@ impl Client {
         msg_type: &str,
         content: &serde_json::Value,
     ) -> crate::error::Result<crate::feishu::MessageEditOutcome> {
-        let token = self.get_access_token().await?;
         let body = serde_json::json!({
             "msg_type": msg_type,
             "content": content.to_string(),
         });
-        let response = self
-            .http
-            .put(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}")))
-            .bearer_auth(&token)
-            .json(&body)
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
+        let raw = self
+            .send_with_token_raw(
+                |token| {
+                    self.http
+                        .put(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}")))
+                        .bearer_auth(token)
+                        .json(&body)
+                        .timeout(std::time::Duration::from_secs(10))
+                },
+                "edit message",
+            )
             .await?;
+        let text = String::from_utf8_lossy(&raw.body).into_owned();
+        // A token rejection that survived the helper's refetch+retry is a genuine
+        // failure, never a benign "refused" edit (issue #1133).
+        let token_rejection = |resp: &ApiResponse| {
+            is_token_invalid_code(i64::from(resp.code)).then(|| {
+                api_error(
+                    &format!("edit message error {}", resp.code),
+                    i64::from(resp.code),
+                    &resp.msg,
+                )
+            })
+        };
         // Feishu documents edit business failures (including the edit-count
-        // limit) as HTTP 400 JSON. The shared helper turns non-2xx responses
-        // into an error first, so inspect this endpoint's documented body before
-        // delegating ordinary success/HTTP failures to it.
-        if response.status() == reqwest::StatusCode::BAD_REQUEST {
-            let text = response.text().await.unwrap_or_default();
+        // limit) as HTTP 400 JSON. Inspect this endpoint's documented body
+        // before delegating ordinary success/HTTP failures to the classifier.
+        if raw.status == reqwest::StatusCode::BAD_REQUEST {
             if let Ok(resp) = serde_json::from_str::<ApiResponse>(&text)
                 && resp.code != 0
             {
+                if let Some(error) = token_rejection(&resp) {
+                    return Err(error);
+                }
                 tracing::warn!("Feishu refused message edit {}: {}", resp.code, resp.msg);
                 return Ok(if resp.code == MESSAGE_EDIT_LIMIT_REACHED_CODE {
                     crate::feishu::MessageEditOutcome::EditLimitReached
@@ -682,12 +846,15 @@ impl Client {
                 detail: format!("edit message HTTP 400: {}", body_snippet(&text, 200)),
             });
         }
-        let text = read_body_with_diag(response, "edit message").await?;
+        let text = classify_body(raw.status, text, "edit message")?;
         let resp: ApiResponse = parse_json(&text, "edit message response")?;
         if resp.code == MESSAGE_EDIT_LIMIT_REACHED_CODE {
             tracing::warn!("Feishu refused message edit {}: {}", resp.code, resp.msg);
             Ok(crate::feishu::MessageEditOutcome::EditLimitReached)
         } else if resp.code != 0 {
+            if let Some(error) = token_rejection(&resp) {
+                return Err(error);
+            }
             tracing::warn!("Feishu refused message edit {}: {}", resp.code, resp.msg);
             Ok(crate::feishu::MessageEditOutcome::Refused)
         } else {
@@ -709,24 +876,24 @@ impl Client {
         user_ids: &[String],
         on: bool,
     ) -> crate::error::Result<()> {
-        let token = self.get_access_token().await?;
         let feed_card = if is_group { chat_id } else { "bot_time_sentive" };
         let body = serde_json::json!({
             "time_sensitive": on,
             "user_ids": user_ids,
         });
 
-        let text = read_body_with_diag(
-            self.http
-                .patch(self.endpoint(&format!("/open-apis/im/v2/feed_cards/{feed_card}")))
-                .query(&[("user_id_type", "open_id")])
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await?,
-            "instant reminder",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .patch(self.endpoint(&format!("/open-apis/im/v2/feed_cards/{feed_card}")))
+                        .query(&[("user_id_type", "open_id")])
+                        .bearer_auth(token)
+                        .json(&body)
+                },
+                "instant reminder",
+            )
+            .await?;
         let resp: ApiResponse = parse_json(&text, "instant reminder response")?;
 
         if resp.code != 0 {
@@ -748,17 +915,17 @@ impl Client {
     /// fail (observed 500/2200 on a rapid repeat). The caller (the card-pin
     /// tracker) owns single-shot semantics; unpinning is safe to repeat.
     pub async fn pin_message(&self, message_id: &str) -> crate::error::Result<()> {
-        let token = self.get_access_token().await?;
-        let text = read_body_with_diag(
-            self.http
-                .post(self.endpoint("/open-apis/im/v1/pins"))
-                .bearer_auth(&token)
-                .json(&serde_json::json!({ "message_id": message_id }))
-                .send()
-                .await?,
-            "pin message",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .post(self.endpoint("/open-apis/im/v1/pins"))
+                        .bearer_auth(token)
+                        .json(&serde_json::json!({ "message_id": message_id }))
+                },
+                "pin message",
+            )
+            .await?;
         let resp: ApiResponse = parse_json(&text, "pin message response")?;
 
         if resp.code != 0 {
@@ -776,16 +943,16 @@ impl Client {
     /// reported even when the message was not pinned, so this is safe to call
     /// on a message the user already unpinned by hand.
     pub async fn unpin_message(&self, message_id: &str) -> crate::error::Result<()> {
-        let token = self.get_access_token().await?;
-        let text = read_body_with_diag(
-            self.http
-                .delete(self.endpoint(&format!("/open-apis/im/v1/pins/{message_id}")))
-                .bearer_auth(&token)
-                .send()
-                .await?,
-            "unpin message",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .delete(self.endpoint(&format!("/open-apis/im/v1/pins/{message_id}")))
+                        .bearer_auth(token)
+                },
+                "unpin message",
+            )
+            .await?;
         let resp: ApiResponse = parse_json(&text, "unpin message response")?;
 
         if resp.code != 0 {
@@ -807,22 +974,24 @@ impl Client {
         container_id_type: &str,
         container_id: &str,
     ) -> crate::error::Result<Vec<ChatMessage>> {
-        let token = self.get_access_token().await?;
-        let resp = self
-            .http
-            .get(self.endpoint("/open-apis/im/v1/messages"))
-            .query(&[
-                ("container_id_type", container_id_type),
-                ("container_id", container_id),
-                // Newest first, so the newest cola message is on the first
-                // page even once a topic passes 50 messages.
-                ("sort_type", "ByCreateTimeDesc"),
-                ("page_size", "50"),
-            ])
-            .bearer_auth(&token)
-            .send()
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .get(self.endpoint("/open-apis/im/v1/messages"))
+                        .query(&[
+                            ("container_id_type", container_id_type),
+                            ("container_id", container_id),
+                            // Newest first, so the newest cola message is on the
+                            // first page even once a topic passes 50 messages.
+                            ("sort_type", "ByCreateTimeDesc"),
+                            ("page_size", "50"),
+                        ])
+                        .bearer_auth(token)
+                },
+                "list messages",
+            )
             .await?;
-        let text = read_body_with_diag(resp, "list messages").await?;
         let resp: MessagesResponse = parse_json(&text, "list messages response")?;
 
         if resp.code != 0 {
@@ -843,17 +1012,19 @@ impl Client {
     /// Requires the `im:message` permission. Any failure (missing permission,
     /// deleted message) surfaces as an error; callers degrade to text-only.
     pub async fn get_message(&self, message_id: &str) -> crate::error::Result<FeishuMessage> {
-        let token = self.get_access_token().await?;
-        let resp = self
-            .http
-            .get(self.endpoint(&format!(
-                "/open-apis/im/v1/messages/{message_id}?card_msg_content_type=raw_card_content"
-            )))
-            .bearer_auth(&token)
-            .timeout(std::time::Duration::from_secs(5))
-            .send()
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .get(self.endpoint(&format!(
+                            "/open-apis/im/v1/messages/{message_id}?card_msg_content_type=raw_card_content"
+                        )))
+                        .bearer_auth(token)
+                        .timeout(std::time::Duration::from_secs(5))
+                },
+                "get message",
+            )
             .await?;
-        let text = read_body_with_diag(resp, "get message").await?;
         let v: serde_json::Value = parse_json(&text, "get_message")?;
         let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
         if code != 0 {
@@ -897,17 +1068,19 @@ impl Client {
     /// deleted message, a non-card message, unparseable content) surfaces as an
     /// error; the reap degrades to its bare ending, never to a guess.
     pub async fn get_card_view(&self, message_id: &str) -> crate::error::Result<serde_json::Value> {
-        let token = self.get_access_token().await?;
-        let resp = self
-            .http
-            .get(self.endpoint(&format!(
-                "/open-apis/im/v1/messages/{message_id}?card_msg_content_type=user_card_content"
-            )))
-            .bearer_auth(&token)
-            .timeout(std::time::Duration::from_secs(5))
-            .send()
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .get(self.endpoint(&format!(
+                            "/open-apis/im/v1/messages/{message_id}?card_msg_content_type=user_card_content"
+                        )))
+                        .bearer_auth(token)
+                        .timeout(std::time::Duration::from_secs(5))
+                },
+                "get card view",
+            )
             .await?;
-        let text = read_body_with_diag(resp, "get card view").await?;
         let v: serde_json::Value = parse_json(&text, "get_card_view")?;
         let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
         if code != 0 {
@@ -936,35 +1109,34 @@ impl Client {
         message_id: &str,
         image_key: &str,
     ) -> crate::error::Result<ImageAttachment> {
-        let token = self.get_access_token().await?;
-        let resp = self
-            .http
-            .get(self.endpoint(&format!(
-                "/open-apis/im/v1/messages/{message_id}/resources/{image_key}?type=image"
-            )))
-            .bearer_auth(&token)
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
+        let raw = self
+            .send_with_token_raw(
+                |token| {
+                    self.http
+                        .get(self.endpoint(&format!(
+                            "/open-apis/im/v1/messages/{message_id}/resources/{image_key}?type=image"
+                        )))
+                        .bearer_auth(token)
+                        .timeout(std::time::Duration::from_secs(10))
+                },
+                "download image",
+            )
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+        if !raw.status.is_success() {
+            let text = String::from_utf8_lossy(&raw.body);
             return Err(crate::error::BridgeError::Feishu(format!(
-                "download image failed: {status}: {}",
+                "download image failed: {}: {}",
+                raw.status,
                 body_snippet(&text, 300)
             )));
         }
-        let mime = resp
-            .headers()
+        let mime = raw
+            .headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("image/png")
             .to_string();
-        let bytes = resp.bytes().await?;
-        Ok(ImageAttachment {
-            mime,
-            data: bytes.to_vec(),
-        })
+        Ok(ImageAttachment { mime, data: raw.body })
     }
 
     /// Download a file attached to a message (`GET
@@ -982,37 +1154,39 @@ impl Client {
         file_key: &str,
         name: &str,
     ) -> crate::error::Result<FileAttachment> {
-        let token = self.get_access_token().await?;
-        let resp = self
-            .http
-            .get(self.endpoint(&format!(
-                "/open-apis/im/v1/messages/{message_id}/resources/{file_key}?type=file"
-            )))
-            .bearer_auth(&token)
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
+        let raw = self
+            .send_with_token_raw(
+                |token| {
+                    self.http
+                        .get(self.endpoint(&format!(
+                            "/open-apis/im/v1/messages/{message_id}/resources/{file_key}?type=file"
+                        )))
+                        .bearer_auth(token)
+                        .timeout(std::time::Duration::from_secs(30))
+                },
+                "download file",
+            )
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+        if !raw.status.is_success() {
+            let text = String::from_utf8_lossy(&raw.body);
             return Err(crate::error::BridgeError::Feishu(format!(
-                "download file failed: {status}: {}",
+                "download file failed: {}: {}",
+                raw.status,
                 body_snippet(&text, 300)
             )));
         }
         // The declared type may be the generic `application/octet-stream`; the
         // classifier derives the real one from the name then (ADR-0076).
-        let mime = resp
-            .headers()
+        let mime = raw
+            .headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_string();
-        let bytes = resp.bytes().await?;
         Ok(FileAttachment {
             mime,
             name: name.to_string(),
-            data: bytes.to_vec(),
+            data: raw.body,
         })
     }
 
@@ -1023,26 +1197,26 @@ impl Client {
     /// feature, and the one shape needed is two parts, so a new dependency
     /// (`mime_guess`/`multer`) is not worth it.
     pub async fn upload_image(&self, bytes: &[u8], mime: &str) -> crate::error::Result<String> {
-        let token = self.get_access_token().await?;
-        let body = image_upload_body(IMAGE_UPLOAD_BOUNDARY, mime, bytes);
-        let text = read_body_with_diag(
-            self.http
-                .post(self.endpoint("/open-apis/im/v1/images"))
-                .bearer_auth(&token)
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    format!("multipart/form-data; boundary={IMAGE_UPLOAD_BOUNDARY}"),
-                )
-                .body(body)
-                // Bound the transfer like the client's other byte-carrying call
-                // (`download_image`, 10s): a stalled upload must never hold up
-                // the render pass or the poll loop that awaits it (ADR-0076).
-                .timeout(std::time::Duration::from_secs(10))
-                .send()
-                .await?,
-            "upload image",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .post(self.endpoint("/open-apis/im/v1/images"))
+                        .bearer_auth(token)
+                        .header(
+                            reqwest::header::CONTENT_TYPE,
+                            format!("multipart/form-data; boundary={IMAGE_UPLOAD_BOUNDARY}"),
+                        )
+                        .body(image_upload_body(IMAGE_UPLOAD_BOUNDARY, mime, bytes))
+                        // Bound the transfer like the client's other
+                        // byte-carrying call (`download_image`, 10s): a stalled
+                        // upload must never hold up the render pass or the poll
+                        // loop that awaits it (ADR-0076).
+                        .timeout(std::time::Duration::from_secs(10))
+                },
+                "upload image",
+            )
+            .await?;
         let resp: ImageUploadResponse = parse_json(&text, "upload image response")?;
 
         if resp.code != 0 {
@@ -1069,26 +1243,31 @@ impl Client {
         file_type: &str,
         file_name: &str,
     ) -> crate::error::Result<String> {
-        let token = self.get_access_token().await?;
-        let body = file_upload_body(FILE_UPLOAD_BOUNDARY, file_type, file_name, bytes);
-        let text = read_body_with_diag(
-            self.http
-                .post(self.endpoint("/open-apis/im/v1/files"))
-                .bearer_auth(&token)
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    format!("multipart/form-data; boundary={FILE_UPLOAD_BOUNDARY}"),
-                )
-                .body(body)
-                // Bound the transfer like the client's other byte-carrying calls
-                // (`upload_image`, `download_image`): a stalled upload must never
-                // hold up the render pass or the poll loop that awaits it.
-                .timeout(std::time::Duration::from_secs(10))
-                .send()
-                .await?,
-            "upload file",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .post(self.endpoint("/open-apis/im/v1/files"))
+                        .bearer_auth(token)
+                        .header(
+                            reqwest::header::CONTENT_TYPE,
+                            format!("multipart/form-data; boundary={FILE_UPLOAD_BOUNDARY}"),
+                        )
+                        .body(file_upload_body(
+                            FILE_UPLOAD_BOUNDARY,
+                            file_type,
+                            file_name,
+                            bytes,
+                        ))
+                        // Bound the transfer like the client's other
+                        // byte-carrying calls (`upload_image`, `download_image`):
+                        // a stalled upload must never hold up the render pass or
+                        // the poll loop that awaits it.
+                        .timeout(std::time::Duration::from_secs(10))
+                },
+                "upload file",
+            )
+            .await?;
         let resp: FileUploadResponse = parse_json(&text, "upload file response")?;
 
         if resp.code != 0 {
@@ -1118,27 +1297,28 @@ impl Client {
         msg_type: &str,
         content: &serde_json::Value,
     ) -> crate::error::Result<(String, Option<String>)> {
-        let token = self.get_access_token().await?;
         let body = serde_json::json!({
             "msg_type": msg_type,
             "content": content.to_string(),
         });
 
-        let text = read_body_with_diag(
-            self.http
-                .post(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}/reply")))
-                .bearer_auth(&token)
-                .json(&body)
-                // Bound the send like the client's other byte-carrying calls
-                // (`upload_image`, `upload_file`, `download_image`): the render
-                // pass awaits this before the card can render, so a hung request
-                // must never block the card (ADR-0076, #649).
-                .timeout(std::time::Duration::from_secs(10))
-                .send()
-                .await?,
-            "reply message",
-        )
-        .await?;
+        let text = self
+            .send_with_token(
+                |token| {
+                    self.http
+                        .post(self.endpoint(&format!("/open-apis/im/v1/messages/{message_id}/reply")))
+                        .bearer_auth(token)
+                        .json(&body)
+                        // Bound the send like the client's other byte-carrying
+                        // calls (`upload_image`, `upload_file`,
+                        // `download_image`): the render pass awaits this before
+                        // the card can render, so a hung request must never
+                        // block the card (ADR-0076, #649).
+                        .timeout(std::time::Duration::from_secs(10))
+                },
+                "reply message",
+            )
+            .await?;
         let resp: MessageResponse = parse_json(&text, "reply message response")?;
 
         if resp.code != 0 {
@@ -1445,6 +1625,8 @@ struct MessagesData {
 mod tests {
     use super::*;
     use crate::test_http::{RecordedRequest, TestHttpServer};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const TOKEN_PATH: &str = "/open-apis/auth/v3/tenant_access_token/internal";
 
@@ -1593,6 +1775,356 @@ mod tests {
         );
         assert_eq!(server.request_count(), 1);
         assert_eq!(server.requests()[0].path, TOKEN_PATH);
+    }
+
+    /// A token route that hands out `names` in order, repeating the last, and
+    /// reports how many token fetches it served.
+    fn scripted_token_route(server: &TestHttpServer, names: Vec<&'static str>) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        server.route_dynamic("POST", TOKEN_PATH, move |_request| {
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            let token = *names.get(call).unwrap_or(&names[names.len() - 1]);
+            crate::test_http::DynamicResponse::new(
+                200,
+                "application/json",
+                serde_json::json!({
+                    "code": 0,
+                    "msg": "ok",
+                    "tenant_access_token": token,
+                    "expire": 7200,
+                })
+                .to_string(),
+            )
+        });
+        calls
+    }
+
+    /// #1133: a business call answered `99991663` in a 2xx body must drop the
+    /// cached token, refetch, and retry the SAME request exactly once.
+    #[tokio::test]
+    async fn a_rejected_cached_token_is_refetched_and_the_request_retried() {
+        let server = TestHttpServer::start().await;
+        let token_calls = scripted_token_route(&server, vec!["t-old", "t-new"]);
+        let patch_calls = Arc::new(AtomicUsize::new(0));
+
+        let patches = Arc::clone(&patch_calls);
+        server.route_dynamic("PATCH", "/open-apis/im/v1/messages/", move |request| {
+            let call = patches.fetch_add(1, Ordering::SeqCst);
+            let expected = if call == 0 { "Bearer t-old" } else { "Bearer t-new" };
+            assert_eq!(request.header("authorization"), Some(expected));
+            let body = if call == 0 {
+                serde_json::json!({"code": 99991663, "msg": "令牌已过期或者验证不正确"})
+            } else {
+                serde_json::json!({"code": 0, "msg": "ok"})
+            };
+            crate::test_http::DynamicResponse::new(200, "application/json", body.to_string())
+        });
+
+        let client = without_env_proxy(Client::with_base_url(test_config(), server.base_url()));
+        client
+            .update_message("msg_1", &serde_json::json!({"elements": []}))
+            .await
+            .expect("the rejected token should be refetched and the PATCH retried");
+
+        assert_eq!(
+            token_calls.load(Ordering::SeqCst),
+            2,
+            "the rejected token must be refetched"
+        );
+        assert_eq!(
+            patch_calls.load(Ordering::SeqCst),
+            2,
+            "the PATCH must be retried exactly once"
+        );
+    }
+
+    /// #1133's other observed shape: the same code inside an HTTP 400 body.
+    #[tokio::test]
+    async fn a_rejected_token_in_an_http_400_body_is_refetched_and_retried() {
+        let server = TestHttpServer::start().await;
+        let token_calls = scripted_token_route(&server, vec!["t-old", "t-new"]);
+        let patch_calls = Arc::new(AtomicUsize::new(0));
+
+        let patches = Arc::clone(&patch_calls);
+        server.route_dynamic("PATCH", "/open-apis/im/v1/messages/", move |request| {
+            let call = patches.fetch_add(1, Ordering::SeqCst);
+            let expected = if call == 0 { "Bearer t-old" } else { "Bearer t-new" };
+            assert_eq!(request.header("authorization"), Some(expected));
+            if call == 0 {
+                crate::test_http::DynamicResponse::new(
+                    400,
+                    "application/json",
+                    serde_json::json!({"code": 99991663, "msg": "令牌已过期或者验证不正确"}).to_string(),
+                )
+            } else {
+                crate::test_http::DynamicResponse::new(
+                    200,
+                    "application/json",
+                    serde_json::json!({"code": 0, "msg": "ok"}).to_string(),
+                )
+            }
+        });
+
+        let client = without_env_proxy(Client::with_base_url(test_config(), server.base_url()));
+        client
+            .update_message("msg_1", &serde_json::json!({"elements": []}))
+            .await
+            .expect("a 400 carrying the token-invalid code must be refetched and retried");
+
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// #1133: a second rejection is surfaced unchanged — no loop — and the cache
+    /// is left empty, so the next call refetches before its first attempt.
+    #[tokio::test]
+    async fn a_second_token_rejection_is_surfaced_and_leaves_the_cache_empty() {
+        let server = TestHttpServer::start().await;
+        let token_calls = scripted_token_route(&server, vec!["t-old", "t-new", "t-newer"]);
+        let patch_calls = Arc::new(AtomicUsize::new(0));
+
+        let patches = Arc::clone(&patch_calls);
+        server.route_dynamic("PATCH", "/open-apis/im/v1/messages/", move |request| {
+            let call = patches.fetch_add(1, Ordering::SeqCst);
+            let body = if call < 2 {
+                serde_json::json!({"code": 99991663, "msg": "令牌已过期或者验证不正确"})
+            } else {
+                assert_eq!(request.header("authorization"), Some("Bearer t-newer"));
+                serde_json::json!({"code": 0, "msg": "ok"})
+            };
+            crate::test_http::DynamicResponse::new(200, "application/json", body.to_string())
+        });
+
+        let client = without_env_proxy(Client::with_base_url(test_config(), server.base_url()));
+        let error = client
+            .update_message("msg_1", &serde_json::json!({"elements": []}))
+            .await
+            .expect_err("a second rejection must surface unchanged");
+        assert!(
+            format!("{error}").contains("99991663"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(patch_calls.load(Ordering::SeqCst), 2, "exactly one retry");
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+
+        client
+            .update_message("msg_1", &serde_json::json!({"elements": []}))
+            .await
+            .expect("the next call refetches and succeeds");
+        assert_eq!(
+            token_calls.load(Ordering::SeqCst),
+            3,
+            "the surviving rejection leaves the cache empty"
+        );
+        assert_eq!(patch_calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// #1133: a deterministic content rejection is not a token failure — no
+    /// refetch, no retry.
+    #[tokio::test]
+    async fn a_card_content_rejection_does_not_refetch_the_token() {
+        let server = TestHttpServer::start().await;
+        let token_calls = scripted_token_route(&server, vec!["t-old"]);
+        let patch_calls = Arc::new(AtomicUsize::new(0));
+
+        let patches = Arc::clone(&patch_calls);
+        server.route_dynamic("PATCH", "/open-apis/im/v1/messages/", move |_request| {
+            patches.fetch_add(1, Ordering::SeqCst);
+            crate::test_http::DynamicResponse::new(
+                400,
+                "application/json",
+                serde_json::json!({"code": 230099, "msg": "Failed to create card content"}).to_string(),
+            )
+        });
+
+        let client = without_env_proxy(Client::with_base_url(test_config(), server.base_url()));
+        let error = client
+            .update_message("msg_1", &serde_json::json!({"elements": []}))
+            .await
+            .expect_err("the content rejection must surface");
+        assert!(matches!(
+            error,
+            crate::error::BridgeError::CardContentRejected { code: 230099, .. }
+        ));
+        assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(patch_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// #1133: the frequency limit keeps its own type and is not retried here.
+    #[tokio::test]
+    async fn a_rate_limit_does_not_refetch_the_token() {
+        let server = TestHttpServer::start().await;
+        let token_calls = scripted_token_route(&server, vec!["t-old"]);
+        let patch_calls = Arc::new(AtomicUsize::new(0));
+
+        let patches = Arc::clone(&patch_calls);
+        server.route_dynamic("PATCH", "/open-apis/im/v1/messages/", move |_request| {
+            patches.fetch_add(1, Ordering::SeqCst);
+            crate::test_http::DynamicResponse::new(
+                400,
+                "application/json",
+                serde_json::json!({"code": 230429, "msg": "too frequent"}).to_string(),
+            )
+        });
+
+        let client = without_env_proxy(Client::with_base_url(test_config(), server.base_url()));
+        let error = client
+            .update_message("msg_1", &serde_json::json!({"elements": []}))
+            .await
+            .expect_err("the frequency limit must surface");
+        assert!(matches!(
+            error,
+            crate::error::BridgeError::FeishuRateLimited { code: 230429, .. }
+        ));
+        assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(patch_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// #1133: `edit_message` must not read a token rejection as a benign
+    /// `Refused` — it retries, and reports `Updated` when the retry lands.
+    #[tokio::test]
+    async fn an_edit_rejected_for_the_token_is_retried_not_reported_as_refused() {
+        let server = TestHttpServer::start().await;
+        let token_calls = scripted_token_route(&server, vec!["t-old", "t-new"]);
+        let put_calls = Arc::new(AtomicUsize::new(0));
+
+        let puts = Arc::clone(&put_calls);
+        server.route_dynamic("PUT", "/open-apis/im/v1/messages/", move |request| {
+            let call = puts.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                assert_eq!(request.header("authorization"), Some("Bearer t-old"));
+                crate::test_http::DynamicResponse::new(
+                    400,
+                    "application/json",
+                    serde_json::json!({"code": 99991663, "msg": "令牌已过期或者验证不正确"}).to_string(),
+                )
+            } else {
+                assert_eq!(request.header("authorization"), Some("Bearer t-new"));
+                crate::test_http::DynamicResponse::new(
+                    200,
+                    "application/json",
+                    serde_json::json!({"code": 0, "msg": "ok"}).to_string(),
+                )
+            }
+        });
+
+        let client = without_env_proxy(Client::with_base_url(test_config(), server.base_url()));
+        let outcome = client
+            .edit_message("msg_1", "text", &serde_json::json!({"text": "hi"}))
+            .await
+            .expect("the retried edit should land");
+        assert_eq!(outcome, crate::feishu::MessageEditOutcome::Updated);
+        assert_eq!(put_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// #1133: when the refetched token is rejected too, the edit is a genuine
+    /// error — never `Ok(Refused)`, which callers read as "send a fresh copy".
+    #[tokio::test]
+    async fn an_edit_whose_token_stays_rejected_is_an_error_not_a_refusal() {
+        let server = TestHttpServer::start().await;
+        let token_calls = scripted_token_route(&server, vec!["t-old", "t-new"]);
+        let put_calls = Arc::new(AtomicUsize::new(0));
+
+        let puts = Arc::clone(&put_calls);
+        server.route_dynamic("PUT", "/open-apis/im/v1/messages/", move |_request| {
+            puts.fetch_add(1, Ordering::SeqCst);
+            crate::test_http::DynamicResponse::new(
+                400,
+                "application/json",
+                serde_json::json!({"code": 99991663, "msg": "令牌已过期或者验证不正确"}).to_string(),
+            )
+        });
+
+        let client = without_env_proxy(Client::with_base_url(test_config(), server.base_url()));
+        let error = client
+            .edit_message("msg_1", "text", &serde_json::json!({"text": "hi"}))
+            .await
+            .expect_err("a surviving token rejection must not read as Refused");
+        assert!(
+            matches!(error, crate::error::BridgeError::Feishu(_)),
+            "unexpected outcome: {error}"
+        );
+        assert_eq!(put_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// #1133: the binary path retries a token rejection without decoding a
+    /// successful image body as text.
+    #[tokio::test]
+    async fn a_download_rejected_for_the_token_is_retried() {
+        let server = TestHttpServer::start().await;
+        let token_calls = scripted_token_route(&server, vec!["t-old", "t-new"]);
+        let get_calls = Arc::new(AtomicUsize::new(0));
+
+        let gets = Arc::clone(&get_calls);
+        server.route_dynamic(
+            "GET",
+            "/open-apis/im/v1/messages/msg_1/resources/img_1",
+            move |request| {
+                let call = gets.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    assert_eq!(request.header("authorization"), Some("Bearer t-old"));
+                    crate::test_http::DynamicResponse::new(
+                        400,
+                        "application/json",
+                        serde_json::json!({"code": 99991663, "msg": "令牌已过期或者验证不正确"}).to_string(),
+                    )
+                } else {
+                    assert_eq!(request.header("authorization"), Some("Bearer t-new"));
+                    crate::test_http::DynamicResponse::new(
+                        200,
+                        "image/png",
+                        vec![0x89, b'P', b'N', b'G', 0x00, 0xff],
+                    )
+                }
+            },
+        );
+
+        let client = without_env_proxy(Client::with_base_url(test_config(), server.base_url()));
+        let image = client
+            .download_image("msg_1", "img_1")
+            .await
+            .expect("the retried download should land");
+        assert_eq!(image.mime, "image/png");
+        assert_eq!(image.data, vec![0x89, b'P', b'N', b'G', 0x00, 0xff]);
+        assert_eq!(get_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// #1133: a successful binary body is never decoded as JSON, even when its
+    /// bytes happen to spell a token error.
+    #[tokio::test]
+    async fn a_successful_binary_body_is_not_inspected_for_a_token_code() {
+        let server = TestHttpServer::start().await;
+        let token_calls = scripted_token_route(&server, vec!["t-old"]);
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let bytes = br#"{"code":99991663,"msg":"looks like a token error"}"#.to_vec();
+
+        let gets = Arc::clone(&get_calls);
+        let body = bytes.clone();
+        server.route_dynamic(
+            "GET",
+            "/open-apis/im/v1/messages/msg_1/resources/img_1",
+            move |_request| {
+                gets.fetch_add(1, Ordering::SeqCst);
+                crate::test_http::DynamicResponse::new(200, "image/png", body.clone())
+            },
+        );
+
+        let client = without_env_proxy(Client::with_base_url(test_config(), server.base_url()));
+        let image = client
+            .download_image("msg_1", "img_1")
+            .await
+            .expect("the binary body is data, not a business envelope");
+        assert_eq!(image.data, bytes);
+        assert_eq!(
+            get_calls.load(Ordering::SeqCst),
+            1,
+            "a 2xx binary body must not be decoded as JSON"
+        );
+        assert_eq!(token_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
