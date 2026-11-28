@@ -38,6 +38,12 @@ itself and give the poller sole ownership of the sync state.
 > and no duplicate notification of it. ADR-0058 holds the state → action
 > matrix.
 
+> **Amended by ADR-0120**: Retry is retired, so the retry-reuse clauses in
+> decisions 1 and 3 no longer apply. The only user message cola deliberately
+> re-submits is **Continue**, and it always mints a fresh `msg_cola_` id. The
+> correction above and the id-reuse rule it narrows describe a path that no
+> longer exists.
+
 ## Decision
 
 1. **cola assigns every user message it submits a self-identifying id

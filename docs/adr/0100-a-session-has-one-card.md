@@ -6,6 +6,12 @@
 > **Amended by ADR-0114** (issue #1103): the typed-answer freeze below no longer
 > guards a box the card does not show, so a refused block arrival can be retried
 > by the next pass.
+>
+> **Amended by ADR-0120**: a terminal card keeps its live Permission/Question
+> controls only when its step may still be alive — `LostContact`. Every other
+> terminal (`Error`, `Interrupted`, `Stopped`, `Done`, `FollowedUp`,
+> `Unreceived`) retires them, so the not-supersedable exception below applies to
+> `LostContact` alone.
 
 ## Context
 
