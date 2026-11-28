@@ -1,5 +1,10 @@
 # Failed card writes retry as Pending Card Updates — newest wins, bounded, in memory
 
+> **Amended by ADR-0119**: the "creates are not retried" scope below is about
+> **ambiguous** failures; a tenant-token rejection proves the request was never
+> applied, so the client's shared send path retries the same call once after a
+> refetch — creates included.
+
 > **Amended by ADR-0072**: the decorator also owns a keyed submission queue
 > (chain generation + intent); the sequence rule below governs the keyless
 > class alone, and the record-release gate also counts a keyed ending the queue
