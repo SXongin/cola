@@ -65,7 +65,9 @@ retires its live permission/question controls (prose kept, 「已随运行结束
 added), because the requests behind them died with the step. `LostContact` keeps
 theirs: cola lost sight of a run that may still be alive, so an unanswered
 request may still be answerable, and ADR-0100's not-supersedable exception
-survives for exactly that ending. The failure notice is neutral (「❌ 上一条请求
+survives for exactly that ending. Such a card may show the request's controls
+and Continue together; the click's read decides (a live run is re-attached,
+never prompted). The failure notice is neutral (「❌ 上一条请求
 处理出错了。」); Interrupted and Lost contact are silent.
 
 **5. The error kind becomes a neutral fact.** `TranscriptMessage.error` carries
