@@ -187,23 +187,25 @@ struct RawResponse {
     body: Vec<u8>,
 }
 
-/// Whether a raw response body could carry a JSON business code. An error body
-/// is small and may be the platform's JSON even behind a proxy; a successful
-/// body is inspected only when it declares JSON, so a binary download is never
-/// decoded (issue #1133).
-fn carries_business_code(response: &RawResponse) -> bool {
-    !response.status.is_success()
-        || response
-            .headers
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|content_type| content_type.contains("json"))
+/// What a raw response's body is, for the token-invalid scan. A text endpoint is
+/// always inspected — the platform's `{"code":…}` envelope is the body, whatever
+/// content type it declares — while a binary success is never decoded, so a
+/// downloaded image whose bytes happen to spell a token error stays data (issue
+/// #1133).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+    Text,
+    Binary,
 }
 
-/// The rejected-token code a raw response carries, when its body could carry a
-/// business code at all.
-fn rejected_token(response: &RawResponse) -> Option<i64> {
-    carries_business_code(response)
+/// The rejected-token code a raw response carries, when this body kind is worth
+/// inspecting.
+fn rejected_token(response: &RawResponse, kind: BodyKind) -> Option<i64> {
+    let inspect = match kind {
+        BodyKind::Text => true,
+        BodyKind::Binary => !response.status.is_success(),
+    };
+    inspect
         .then(|| rejected_token_code(&String::from_utf8_lossy(&response.body)))
         .flatten()
 }
@@ -343,26 +345,32 @@ impl Client {
     where
         F: Fn(&str) -> reqwest::RequestBuilder,
     {
-        let raw = self.send_with_token_raw(build, what).await?;
+        let raw = self.send_with_token_raw(build, what, BodyKind::Text).await?;
         classify_body(raw.status, String::from_utf8_lossy(&raw.body).into_owned(), what)
     }
 
     /// [`Self::send_with_token`] for a caller that must read the status and body
-    /// itself (binary downloads, `edit_message`'s 400 contract).
-    async fn send_with_token_raw<F>(&self, build: F, what: &str) -> crate::error::Result<RawResponse>
+    /// itself (binary downloads, `edit_message`'s 400 contract). `kind` decides
+    /// whether a successful body is scanned for a token code.
+    async fn send_with_token_raw<F>(
+        &self,
+        build: F,
+        what: &str,
+        kind: BodyKind,
+    ) -> crate::error::Result<RawResponse>
     where
         F: Fn(&str) -> reqwest::RequestBuilder,
     {
         let token = self.get_access_token().await?;
         let first = read_raw_response(build(&token).send().await?, what).await?;
-        if let Some(code) = rejected_token(&first) {
+        if let Some(code) = rejected_token(&first, kind) {
             tracing::warn!(
                 "{what}: tenant access token rejected (code {code}); refetching and retrying once"
             );
             self.invalidate_access_token(&token);
             let refreshed = self.get_access_token().await?;
             let retried = read_raw_response(build(&refreshed).send().await?, what).await?;
-            if rejected_token(&retried).is_some() {
+            if rejected_token(&retried, kind).is_some() {
                 // Do not leave a credential the platform just refused cached, so
                 // the next call refetches instead of replaying it.
                 self.invalidate_access_token(&refreshed);
@@ -810,6 +818,7 @@ impl Client {
                         .timeout(std::time::Duration::from_secs(10))
                 },
                 "edit message",
+                BodyKind::Text,
             )
             .await?;
         let text = String::from_utf8_lossy(&raw.body).into_owned();
@@ -1120,6 +1129,7 @@ impl Client {
                         .timeout(std::time::Duration::from_secs(10))
                 },
                 "download image",
+                BodyKind::Binary,
             )
             .await?;
         if !raw.status.is_success() {
@@ -1165,6 +1175,7 @@ impl Client {
                         .timeout(std::time::Duration::from_secs(30))
                 },
                 "download file",
+                BodyKind::Binary,
             )
             .await?;
         if !raw.status.is_success() {
@@ -1872,6 +1883,36 @@ mod tests {
             .await
             .expect("a 400 carrying the token-invalid code must be refetched and retried");
 
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// #1133's criterion does not condition on a content type: a 2xx body that
+    /// spells the code is retried even when the header does not say JSON.
+    #[tokio::test]
+    async fn a_rejected_token_in_a_2xx_body_is_retried_whatever_the_content_type() {
+        let server = TestHttpServer::start().await;
+        let token_calls = scripted_token_route(&server, vec!["t-old", "t-new"]);
+        let patch_calls = Arc::new(AtomicUsize::new(0));
+
+        let patches = Arc::clone(&patch_calls);
+        server.route_dynamic("PATCH", "/open-apis/im/v1/messages/", move |request| {
+            let call = patches.fetch_add(1, Ordering::SeqCst);
+            let expected = if call == 0 { "Bearer t-old" } else { "Bearer t-new" };
+            assert_eq!(request.header("authorization"), Some(expected));
+            let body = if call == 0 {
+                serde_json::json!({"code": 99991663, "msg": "令牌已过期或者验证不正确"})
+            } else {
+                serde_json::json!({"code": 0, "msg": "ok"})
+            };
+            crate::test_http::DynamicResponse::new(200, "text/plain", body.to_string())
+        });
+
+        let client = without_env_proxy(Client::with_base_url(test_config(), server.base_url()));
+        client
+            .update_message("msg_1", &serde_json::json!({"elements": []}))
+            .await
+            .expect("a 2xx token rejection is retried regardless of the content type");
         assert_eq!(token_calls.load(Ordering::SeqCst), 2);
         assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
     }
