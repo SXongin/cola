@@ -275,6 +275,21 @@ impl CardState {
         )
     }
 
+    /// Whether this ending keeps its live permission/question controls
+    /// **answerable** — ADR-0120 §4's carve-out, and the only exception to
+    /// ADR-0100's not-supersedable rule: exactly `LostContact`. cola lost sight
+    /// of a run that may still be alive, so an unanswered request may still be
+    /// answered, and a card carrying one may neither be replaced nor superseded.
+    /// Every other ending's step is over, so the requests behind its blocks are
+    /// dead and were retired to prose ([`Self::retires_live_controls`], #1241):
+    /// such a card's stale request ids must not block a Wake completion or a
+    /// replacement, and its own Continue button still answers a click (a typed
+    /// `WrongState` toast, never silence). The live/waiting states are covered
+    /// by `CardSession::is_running`, so the gates read the two together.
+    pub(crate) fn keeps_live_controls(&self) -> bool {
+        matches!(self, Self::LostContact)
+    }
+
     /// The reap's word in Session Sync's INFO line (ADR-0063): one match
     /// here, so the reap cannot restate the state vocabulary. The states the
     /// reap writes — the settle endings, the takeover collect and the restart

@@ -2611,14 +2611,14 @@ async fn a_parked_stamp_patch_times_out_and_keeps_the_old_read_current() {
     );
 }
 
-/// A terminal card can still carry an unanswered Permission/Question (a lost
-/// contact ends the Turn without an action, and the panel grace leaves a live
-/// panel on the Turn's own ending). `/card` must not replace it:
-/// the old card stays current with the block's prose (its controls retired with
-/// the step, ADR-0120 §4), and the posted read is marked TakenOver so it cannot
-/// look current.
+/// `LostContact` is the one terminal card that still carries an ANSWERABLE
+/// Permission/Question (ADR-0120 §4: its run may be alive). `/card` must not
+/// replace it: the old card stays current with the block's prose and its
+/// control, and the posted read is marked TakenOver so it cannot look current.
+/// (Every other ending retires those controls to prose, so its block no longer
+/// protects it — the read replaces it, #1241.)
 #[tokio::test]
-async fn a_card_read_keeps_a_terminal_card_with_a_live_block_current() {
+async fn a_card_read_keeps_a_lost_contact_cards_live_block_current() {
     let _wd = test_work_dir();
     for permission in [true, false] {
         let dir = tempfile::tempdir().unwrap();
@@ -2657,7 +2657,7 @@ async fn a_card_read_keeps_a_terminal_card_with_a_live_block_current() {
             let paint = crate::bridge::question::QuestionPaint::blank(question.questions.len());
             assert!(Turn::add_question(&cards, "ses_test", &question, "/work", &paint, None).await);
         }
-        Turn::set_card_state(&cards, "ses_test", CardState::Error).await;
+        Turn::set_card_state(&cards, "ses_test", CardState::LostContact).await;
 
         app.handle_message(incoming(
             "msg_card".into(),
@@ -2672,7 +2672,7 @@ async fn a_card_read_keeps_a_terminal_card_with_a_live_block_current() {
         assert_eq!(
             Turn::card_message_id(&cards, "ses_test").await.as_deref(),
             Some("om_live"),
-            "the terminal block card stays current"
+            "the LostContact card keeps the session: its block is still answerable"
         );
         if permission {
             assert!(!Turn::live_permissions(&cards, "ses_test").await.is_empty());
@@ -2684,14 +2684,21 @@ async fn a_card_read_keeps_a_terminal_card_with_a_live_block_current() {
             .expect("the old card renders")
             .to_string();
         assert!(
-            rendered.contains("已随运行结束失效")
+            !rendered.contains("已随运行结束失效")
                 && (rendered.contains("🔐 **权限请求**") || rendered.contains("继续？")),
-            "the ended card keeps the block's prose and retires its controls: {rendered}"
+            "a LostContact card keeps the block without the retirement line: {rendered}"
         );
-        assert!(
-            !rendered.contains("✅ 允许一次") && !rendered.contains("\"tag\":\"form\""),
-            "the ended card renders no control: {rendered}"
-        );
+        if permission {
+            assert!(
+                rendered.contains("✅ 允许一次"),
+                "the permission control is still offered: {rendered}"
+            );
+        } else {
+            assert!(
+                rendered.contains("\"tag\":\"form\""),
+                "the question form is still offered: {rendered}"
+            );
+        }
 
         let calls = platform.calls.lock().await.clone();
         assert!(

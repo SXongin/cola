@@ -590,14 +590,17 @@ impl Turn {
             .with_map(|live| {
                 // The render-owned arm's commit is also a compare-and-swap for the
                 // `/card` post (ADR-0100): a Turn installed during the send owns the
-                // card, a terminal card that still carries a live Permission/Question
-                // must keep its answerable controls, and a card that still owes a
+                // card; a terminal card that still keeps its live controls
+                // (`LostContact`: the run may be alive and its Permission/Question
+                // still answerable) must keep them; and a card that still owes a
                 // continuation must keep that queue and its reply target, so none of
-                // them is overwritten.
+                // them is overwritten. Every other ending retired those controls to
+                // prose (#1241), so its stale request ids do not block the swap.
                 if refuse_if_running
                     && live.get(session_id).is_some_and(|card| {
+                        let keeps_live_controls = card.acc.card_state().keeps_live_controls();
                         card.is_running()
-                            || !card.acc.live_request_ids().is_empty()
+                            || (keeps_live_controls && !card.acc.live_request_ids().is_empty())
                             || card.owes_continuation()
                     })
                 {
@@ -939,15 +942,17 @@ impl Turn {
     /// answers to `facts.reply_to` and is marked a continuation (it offers no
     /// Continue). Returns the card to send; the caller attaches its id with
     /// [`Self::take_over_card`]. `None` when the current card is not
-    /// supersedable — it is still running, still carries a live
-    /// Permission/Question, still owes a queued continuation, or still offers
-    /// a recovery action (`Error`/`Interrupted`/`LostContact`/`Unreceived`)
-    /// (ADR-0100) — because replacing it would drop work or strand the only
-    /// answerable/recovery controls; the caller sends nothing and the next poll
-    /// re-decides. An **Idle Session Card** or a clean terminal chain card does
-    /// not block the arm: neither owns a chain any more, and the fresh
-    /// continuation replaces the entry in the map while the old message stays
-    /// untouched in the chat.
+    /// supersedable — it is still running, still owes a queued continuation, or
+    /// is a `LostContact` card that keeps a live Permission/Question answerable
+    /// (ADR-0100, amended by ADR-0120's §4) — because replacing it would drop
+    /// work or strand the only answerable controls; the caller sends nothing and
+    /// the next poll re-decides. A terminal card that still offers Continue or
+    /// 重新发起 does **not** block the arm: its step is over, its old controls are
+    /// replaced with this continuation, and a later click is answered with a
+    /// typed `WrongState` toast. An **Idle Session Card** or a clean terminal
+    /// chain card does not block the arm either: neither owns a chain any more,
+    /// and the fresh continuation replaces the entry in the map while the old
+    /// message stays untouched in the chat.
     pub(crate) async fn arm_wake_continuation(
         cards: &CardsHandle,
         session_id: &str,
@@ -959,31 +964,32 @@ impl Turn {
         cards
             .with_map(|live| {
                 // The same not-supersedable predicate as the follow CAS and
-        // `record_idle_card` (ADR-0100): a card that is still running, still
-        // carries a live Permission/Question, still owes a queued
-        // continuation, or still offers a recovery action (`Error`/
-        // `Unreceived`) is the chain's only record of that work. A terminal
-        // `Done`/`Error` card can be several of these (a failed continuation
-        // create keeps its `pending_split`; LostContact/panel grace end in
-        // their own states with a live block (LostContact is the one ending
-        // whose controls must survive, ADR-0120); a failed/undelivered Turn
-        // ends with a Continue/重新发起 control). Replacing it here would drop the queue, its
-        // reply target and the unrendered content, strip the only answerable
-        // controls, or leave the old recovery button to click against a
-        // successor whose state no longer matches (`claim_recovery` returns
-        // `None`) — and a failed Wake send would drop the new entry without
-        // restoring this one. Leave it current and let the next poll retry the
-        // Wake once the continuation is served, the block answered, or the
-        // user retried.
+        // `record_idle_card` (ADR-0100, amended by ADR-0120): a card that is
+        // still running, still keeps a live Permission/Question answerable
+        // (`LostContact` alone — every other ending retired those controls to
+        // prose, #1241), or still owes a queued continuation is the chain's only
+        // record of that work. A terminal `Done`/`Error` card can be several of
+        // these (a failed continuation create keeps its `pending_split`;
+        // `LostContact` ends with a live block, the one ending whose controls
+        // must survive). Replacing it here would drop the queue, its reply
+        // target and the unrendered content, or strip the only answerable
+        // controls. An `Error`/`Interrupted`/`Unreceived` card's Continue or
+        // 重新发起 button does NOT defer the Wake: its step is over, the button
+        // is replaced by this continuation's card and a later click is answered
+        // with a typed `WrongState` toast — never silence and never a lost
+        // completion. A failed Wake send would drop the new entry without
+        // restoring this one, so the card is left current and the next poll
+        // retries the Wake once the continuation is served or the block
+        // answered.
         if let Some(card) = live.get(session_id)
             && (card.is_running()
-                || !card.acc.live_request_ids().is_empty()
                 || card.owes_continuation()
-                || card.acc.card_state().offers_recovery())
+                || (card.acc.card_state().keeps_live_controls()
+                    && !card.acc.live_request_ids().is_empty()))
         {
             tracing::info!(
                 session = %session_id,
-                "wake continuation deferred: the current card still owes a continuation, carries a live request, or offers recovery"
+                "wake continuation deferred: the current card still owes a continuation or keeps live controls"
             );
             return None;
         }

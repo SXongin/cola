@@ -4004,11 +4004,12 @@ impl Turn {
             .await
             .filter(|card| {
                 let state = card.acc.card_state();
-                // A terminal card can still carry an unanswered
-                // Permission/Question (LostContact keeps its controls — the run
-                // may be alive). Stamping it would strip the only answerable
-                // controls, so it is not supersedable.
-                card.acc.live_request_ids().is_empty()
+                // A `LostContact` card can still carry an unanswered
+                // Permission/Question (its run may be alive, ADR-0120 §4), so
+                // stamping it would strip the only answerable controls. Every
+                // other ending retired those controls to prose (#1241), so its
+                // stale request ids no longer make it un-supersedable.
+                (!state.keeps_live_controls() || card.acc.live_request_ids().is_empty())
                     && !card.owes_continuation()
                     && (*state == crate::feishu::card::CardState::Idle || state.offers_recovery())
             })
@@ -4026,10 +4027,12 @@ impl Turn {
     /// The insert is a **compare-and-swap**, not an overwrite: a card that is
     /// still running (a Turn installed before the caller took the lock, a
     /// waiting or restart-stamped chain) wins, and the read is NOT recorded.
-    /// So does a terminal card that still carries a live Permission/Question:
-    /// replacing it would strip the only answerable controls. The caller must
-    /// then stamp the just-sent read as taken over, because it is a real
-    /// message in the chat that is not the Session's card.
+    /// So does a `LostContact` card that still keeps a live
+    /// Permission/Question: replacing it would strip the only answerable
+    /// controls. Every other ending retired those controls to prose (#1241), so
+    /// its stale request ids no longer refuse the read. The caller must then
+    /// stamp the just-sent read as taken over, because it is a real message in
+    /// the chat that is not the Session's card.
     /// `install_fresh_session` now takes the same write lock, so a Turn cannot
     /// slip in during a caller's post; the CAS remains the guard for a card
     /// that was already present when the caller entered.
@@ -4057,9 +4060,14 @@ impl Turn {
                 if live.get(session_id).is_some_and(|card| {
                     // A chain card that still owes a continuation keeps the session:
                     // replacing it would discard the queue, its reply target and the
-                    // content it owes (ADR-0100). `/card` then stamps its own read
-                    // taken over instead.
-                    card.is_running() || !card.acc.live_request_ids().is_empty() || card.owes_continuation()
+                    // content it owes (ADR-0100). So does a `LostContact` card's live
+                    // Permission/Question (its run may be alive); every other ending
+                    // retired those controls to prose (#1241). `/card` then stamps its
+                    // own read taken over instead.
+                    let keeps_live_controls = card.acc.card_state().keeps_live_controls();
+                    card.is_running()
+                        || (keeps_live_controls && !card.acc.live_request_ids().is_empty())
+                        || card.owes_continuation()
                 }) {
                     return false;
                 }
