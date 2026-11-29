@@ -138,6 +138,10 @@ struct ContinueClick {
     clicked_card: Option<String>,
     handles: crate::bridge::handles::TurnHandles,
     card: Option<ContinueCardFacts>,
+    /// Whether [`Turn::claim_continue_card`] found an in-memory card. When it
+    /// did not (a fresh process), only the callback ack can retire the clicked
+    /// message's button after an idle submission.
+    had_card: bool,
     claim: ContinueClaim,
 }
 
@@ -266,6 +270,7 @@ async fn claim(
         Err(ContinueClaimError::WrongState) => return Err(Refusal::WrongState),
         Err(ContinueClaimError::AlreadyClaimed) => return Err(Refusal::AlreadyClaimed),
     };
+    let had_card = card.is_some();
     let directory = value_directory
         .or_else(|| card.as_ref().and_then(|facts| facts.directory.clone()))
         .or(mapped_directory);
@@ -311,6 +316,7 @@ async fn claim(
         clicked_card,
         handles,
         card: Some(card),
+        had_card,
         claim,
     })
 }
@@ -369,6 +375,7 @@ async fn reattach(
 /// Submit the fixed Continue prompt on a NEW card and release the claim when
 /// the resulting Turn returns (or fails before `Turn::start`'s FollowedUp
 /// mark).
+#[allow(clippy::too_many_arguments)] // the click's own fields, one by one (#1238)
 fn submit(
     app: &Arc<App>,
     session_id: String,
@@ -376,6 +383,7 @@ fn submit(
     reply_to: Option<String>,
     facts: ContinueCardFacts,
     handles: crate::bridge::handles::TurnHandles,
+    had_card: bool,
     claim: ContinueClaim,
 ) -> CardActionResult {
     let context = PromptContext {
@@ -411,7 +419,11 @@ fn submit(
         .instrument(span),
     );
     CardActionResult {
-        card: None,
+        // `Turn::start` marks the ended card FollowedUp through the in-memory
+        // map. A fresh process has no card there, so the callback ack is the
+        // one write that can retire the clicked message's button and show the
+        // follow-up line (AC4); the new Turn still posts its card below.
+        card: (!had_card).then(followed_up_marker),
         toast: Some(TOAST_CONTINUING.to_string()),
     }
 }
@@ -429,6 +441,7 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         clicked_card,
         handles,
         card,
+        had_card,
         claim,
     } = click;
     let status = crate::bridge::handler::read_session_status(
@@ -503,7 +516,9 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         )
         .await;
     }
-    submit(app, session_id, thread_key, reply_to, facts, handles, claim)
+    submit(
+        app, session_id, thread_key, reply_to, facts, handles, had_card, claim,
+    )
 }
 
 /// Whether the clicked card's anchor is no longer the Session's newest user
@@ -552,6 +567,19 @@ fn stale_continue_card() -> serde_json::Value {
     CardBuilder::new()
         .with_state(CardState::FollowedUp)
         .with_text(TOAST_STALE)
+        .build()
+}
+
+/// The clicked message's replacement after an idle submission when no
+/// in-memory card exists (a fresh process, so `Turn::start` cannot mark the
+/// ended card): the callback response is the one write that reaches that
+/// message, so it shows the follow-up marker — 「↩️ 已继续」 with the line and no
+/// button — exactly as the accumulated card's own FollowedUp render would. The
+/// new Turn still posts its card below.
+fn followed_up_marker() -> serde_json::Value {
+    CardBuilder::new()
+        .with_state(CardState::FollowedUp)
+        .with_text("已继续，见下方新卡片")
         .build()
 }
 

@@ -927,8 +927,11 @@ async fn a_failed_reattach_gives_the_card_claim_back() {
     gate.add_permits(1);
 }
 
-/// AC10: with no accumulator (a fresh process) the click still submits
-/// [`CONTINUE_PROMPT`] from the button value and the durable session mapping.
+/// AC4 + AC10: with no accumulator (a fresh process) the click still submits
+/// [`CONTINUE_PROMPT`] from the button value and the durable session mapping,
+/// and the ack repaints the clicked message `FollowedUp` — header 「↩️ 已继续」,
+/// the follow-up line, no Continue button — since `Turn::start` has no
+/// in-memory card to mark.
 #[tokio::test]
 async fn continue_without_an_accumulator_still_submits_the_prompt() {
     let (_dir, app, backend, platform, gate) = error_card_app().await;
@@ -943,6 +946,25 @@ async fn continue_without_an_accumulator_still_submits_the_prompt() {
         .await
         .expect("the click acks");
     assert_eq!(result.toast.as_deref(), Some("正在继续..."));
+
+    // AC4 after a restart: `Turn::start` cannot mark a card the map does not
+    // hold, so the ack carries the FollowedUp marker itself.
+    let card = result
+        .card
+        .expect("the ack repaints the clicked card after a restart");
+    assert_eq!(card_header(&card), "↩️ 已继续");
+    assert!(
+        card_text(&card).contains("已继续，见下方新卡片"),
+        "the failed card points at the new one: {card}"
+    );
+    assert!(
+        !card.to_string().contains(r#""action":"continue""#),
+        "the FollowedUp marker offers no Continue button: {card}"
+    );
+    assert!(
+        card_buttons(&card).is_empty(),
+        "the FollowedUp marker offers no button at all: {card}"
+    );
 
     let ids = prompt_ids_at(&prompt_ids, 2).await;
     assert_eq!(
