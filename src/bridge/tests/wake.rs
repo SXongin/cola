@@ -5294,8 +5294,9 @@ async fn a_wake_does_not_replace_a_lost_contact_card_with_a_live_block() {
 /// but its step is over: ADR-0120 retired "every terminal card is
 /// un-supersedable", so the Wake's Fresh arm replaces it instead of deferring
 /// the completion forever. The old button's click then reaches a successor that
-/// no longer matches and is refused with a typed `WrongState` — never silence.
-/// (`LostContact` is the one ending that still blocks; see the test above.)
+/// no longer matches: Continue is refused with a typed `WrongState`, and the
+/// 重新发起 verb answers its own toast — never silence. (`LostContact` is the one
+/// ending that still blocks; see the test above.)
 #[tokio::test]
 async fn a_wake_replaces_a_bare_actionable_terminal_card() {
     for state in [CardState::Error, CardState::Unreceived] {
@@ -5365,12 +5366,27 @@ async fn a_wake_replaces_a_bare_actionable_terminal_card() {
             Some(CardState::Loading),
             "{state:?}: the successor is the fresh continuation, not the ending"
         );
-        assert!(
-            matches!(
-                Turn::claim_continue_card(&cards, "ses_test", &anchor).await,
-                Err(crate::bridge::turn::ContinueClaimError::WrongState)
-            ),
-            "{state:?}: the old button's click reaches a typed WrongState refusal"
-        );
+        if state == CardState::Unreceived {
+            // The 重新发起 verb is where that button lands: its claim finds no
+            // Unreceived card and answers its own toast (ADR-0120 retired the
+            // silent click).
+            let result = app
+                .host_action(serde_json::json!({ "action": "resume", "session_id": "ses_test" }))
+                .await
+                .expect("the replaced 重新发起 button is answered, never silent");
+            assert_eq!(
+                result.toast.as_deref(),
+                Some("这张卡已经不能重新发起了，请重新发送消息"),
+                "{state:?}: the stale 重新发起 click is refused with its own toast"
+            );
+        } else {
+            assert!(
+                matches!(
+                    Turn::claim_continue_card(&cards, "ses_test", &anchor).await,
+                    Err(crate::bridge::turn::ContinueClaimError::WrongState)
+                ),
+                "{state:?}: the old Continue click reaches a typed WrongState refusal"
+            );
+        }
     }
 }
