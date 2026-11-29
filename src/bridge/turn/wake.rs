@@ -937,16 +937,17 @@ impl Turn {
     /// only the Wake's own work — scoped at
     /// `anchor` — opens with the 承接 line, carries the session's work context,
     /// answers to `facts.reply_to` and is marked a continuation (it offers no
-    /// Retry). Returns the card to send; the caller attaches its id with
+    /// Continue). Returns the card to send; the caller attaches its id with
     /// [`Self::take_over_card`]. `None` when the current card is not
     /// supersedable — it is still running, still carries a live
     /// Permission/Question, still owes a queued continuation, or still offers
-    /// a recovery action (`Error`/`Unreceived`) (ADR-0100) — because replacing
-    /// it would drop work or strand the only answerable/recovery controls; the
-    /// caller sends nothing and the next poll re-decides. An **Idle Session
-    /// Card** or a clean terminal chain card does not block the arm: neither
-    /// owns a chain any more, and the fresh continuation replaces the entry in
-    /// the map while the old message stays untouched in the chat.
+    /// a recovery action (`Error`/`Interrupted`/`LostContact`/`Unreceived`)
+    /// (ADR-0100) — because replacing it would drop work or strand the only
+    /// answerable/recovery controls; the caller sends nothing and the next poll
+    /// re-decides. An **Idle Session Card** or a clean terminal chain card does
+    /// not block the arm: neither owns a chain any more, and the fresh
+    /// continuation replaces the entry in the map while the old message stays
+    /// untouched in the chat.
     pub(crate) async fn arm_wake_continuation(
         cards: &CardsHandle,
         session_id: &str,
@@ -964,8 +965,9 @@ impl Turn {
         // `Unreceived`) is the chain's only record of that work. A terminal
         // `Done`/`Error` card can be several of these (a failed continuation
         // create keeps its `pending_split`; LostContact/StuckPanel end in
-        // `Error` with a live block; a failed/undelivered Turn ends with a
-        // Retry/重新发起 control). Replacing it here would drop the queue, its
+        // their own states with a live block (LostContact is the one ending
+        // whose controls must survive, ADR-0120); a failed/undelivered Turn
+        // ends with a Continue/重新发起 control). Replacing it here would drop the queue, its
         // reply target and the unrendered content, strip the only answerable
         // controls, or leave the old recovery button to click against a
         // successor whose state no longer matches (`claim_recovery` returns
