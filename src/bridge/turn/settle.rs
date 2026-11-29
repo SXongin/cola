@@ -129,17 +129,20 @@ enum PanelGrace {
     /// No live panel on a settled read: the loop continues to its stop and
     /// settle checks.
     NotStuck,
-    /// A live panel is still inside its grace, or the read is undecided:
-    /// keep observing.
+    /// A live panel is still inside its grace: keep observing.
     Observing,
-    /// The grace elapsed on a decided ending: finish the loop with it.
+    /// The grace elapsed: finish the loop with the ending, which is the
+    /// settle's own disposition or the true end for an undecided read.
     Ending(Disposition),
 }
 
-/// The live-panel grace's verdict for one tick. It never invents an ending: a
+/// The live-panel grace's verdict for one tick. It never invents a failure: a
 /// call that never settled keeps its panel, which degrades to 「⚠️ 状态未知」
-/// at render time, and the Turn ends by its own disposition — while an
-/// undecided read keeps observing.
+/// at render time, and the Turn ends by its own disposition — or, when the
+/// settle read is still undecided (a crashed run whose newest Wake Execution
+/// never bounded), by the true end. That undecided state MUST end here (#1240
+/// review): both reads answer, so the lost-contact grace never fires, and
+/// observing forever would wedge the card.
 fn panel_grace(
     stuck: bool,
     disposition: &Disposition,
@@ -150,10 +153,13 @@ fn panel_grace(
         return PanelGrace::NotStuck;
     }
     let since = *stuck_since.get_or_insert_with(tokio::time::Instant::now);
-    if since.elapsed() < grace || *disposition == Disposition::Observe {
+    if since.elapsed() < grace {
         return PanelGrace::Observing;
     }
-    PanelGrace::Ending(disposition.clone())
+    match disposition {
+        Disposition::Observe => PanelGrace::Ending(Disposition::Done),
+        decided => PanelGrace::Ending(decided.clone()),
+    }
 }
 
 /// Run one out-of-turn settle loop until it no longer owns the card or reaches

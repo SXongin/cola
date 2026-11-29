@@ -1219,6 +1219,66 @@ async fn an_orphaned_panel_settles_done_with_a_state_unknown_panel() {
     assert_no_further_rendering(&backend, &platform).await;
 }
 
+/// An idle read whose newest Wake has no Execution boundary at/after it: the
+/// settle decision stays undecided (`Running`) however long the drain reads.
+/// A crashed run leaves exactly this shape — the Wake resumed work the server
+/// never bounded, and the call it left behind is still `⏳`.
+fn undecided_wake_transcript() -> SessionTranscript {
+    SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "跑一下 CI"),
+        tool_assistant(4_000, ToolStatus::Running, ""),
+    ])
+    .with_wakes(vec![shell_wake(5_000)])
+    .with_executions(vec![execution(2_500)])
+}
+
+/// #1240 review, blocking 1: the panel grace must bound an UNDECIDED settle.
+/// A crashed run whose newest Wake Execution never bounded keeps reading
+/// `Running`, so the drain's re-check would re-open it and restart the grace
+/// from zero forever — holding the inflight guard while later prompts steer
+/// into a dead run. The grace expiry is its own final outcome: the Turn ends
+/// by its own facts, ✅ with the live panel degraded to 「⚠️ 状态未知」.
+#[tokio::test]
+async fn an_undecided_settle_ends_at_the_panel_grace() {
+    let _wd = test_work_dir();
+    let (_dir, app, backend, platform) =
+        scripted_app(vec![undecided_wake_transcript()], Some(SessionStatus::Busy)).await;
+    app.turn_follow_grace_ms.store(300, Ordering::Relaxed);
+    let handler = spawn_turn(&app, ctx("ses_test", "跑一下 CI"));
+    wait_for_card_text(&platform, "⏳ bash").await;
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Idle))
+        .await;
+    // The read is readable but undecided: the grace still runs, and inside it
+    // the card stays live.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let live = platform.updated_cards().await.last().cloned().unwrap();
+    assert!(
+        !card_header(&live).contains("完成") && card_text(&live).contains("⏳ bash"),
+        "the grace keeps the card live first: {live}"
+    );
+
+    // Past the grace the Turn ENDS — it is never re-opened for another grace
+    // window — by its own facts, with the panel degraded.
+    tokio::time::timeout(Duration::from_secs(5), handler)
+        .await
+        .expect("an undecided settle must end at the panel grace, not loop")
+        .unwrap()
+        .unwrap();
+    let final_card = platform.updated_cards().await.last().cloned().unwrap();
+    assert_eq!(card_header(&final_card), "✅ 完成");
+    assert!(
+        card_text(&final_card).contains("⚠️ 状态未知")
+            && card_text(&final_card).contains("运行已结束，无法确认此调用是否完成"),
+        "the panel reports the unknown state: {final_card}"
+    );
+    assert!(
+        !card_text(&final_card).contains("⏳ bash") && !card_text(&final_card).contains("**错误**"),
+        "no running panel and no invented failure: {final_card}"
+    );
+    assert_no_further_rendering(&backend, &platform).await;
+}
+
 /// The lost-contact grace is CONTINUOUS: a read outage shorter than the grace
 /// must not end the card — the next fully-answered tick resets it (#386).
 #[tokio::test]
