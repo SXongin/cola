@@ -44,6 +44,7 @@ pub(crate) mod supplement;
 pub(crate) mod surfaces;
 pub(crate) mod switch;
 pub(crate) mod terminal;
+pub(crate) mod terminal_controls;
 pub(crate) mod topic;
 pub(crate) mod turn_diff_delivery;
 pub(crate) mod undeliverable;
