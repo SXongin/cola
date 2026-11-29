@@ -5459,6 +5459,90 @@ impl StreamAccumulator {
         }
     }
 
+    /// Render the tail's live permission/question blocks (ADR-0038) onto
+    /// `builder`, returning it with each rendered block's element span. On a
+    /// card whose step is over (`retired`, ADR-0120 §4, #1241) a block keeps
+    /// its prose and loses every control, with one [`RETIRED_CONTROLS_LINE`]
+    /// saying why; the span is still recorded, so a racing click and the
+    /// repaint machinery find the block by its request id.
+    fn render_interactions(
+        &self,
+        mut builder: CardBuilder,
+        retired: bool,
+    ) -> (CardBuilder, Vec<crate::bridge::card_handles::BlockSpan>) {
+        let mut spans: Vec<crate::bridge::card_handles::BlockSpan> = Vec::new();
+        for block in &self.interactions {
+            let start = builder.body_len();
+            match block {
+                InteractionBlock::Permission(p) => {
+                    builder = builder.with_text(&format!("🔐 **权限请求**\n{}", p.body));
+                    if retired {
+                        builder = builder.with_text(RETIRED_CONTROLS_LINE);
+                    } else {
+                        for btn in crate::feishu::card::question::permission_buttons(
+                            &p.session_id,
+                            &p.request_id,
+                            &p.directory,
+                            p.always_supported,
+                            p.summary_digest,
+                        ) {
+                            builder = builder.with_element(btn);
+                        }
+                    }
+                }
+                InteractionBlock::Question(q) => {
+                    // A client that no longer declares a question surface must
+                    // not render a stored block (ADR-0106): the reattach
+                    // removed it, and the card would otherwise keep a form it
+                    // cannot answer. `Session` mode also drops the
+                    // directory-owned Location Form (its empty session id),
+                    // which only `SessionAndLocation` keeps.
+                    let questions = self.capabilities().questions;
+                    if questions.is_absent()
+                        || (questions == crate::backend::QuestionMode::Session && q.session_id.is_empty())
+                    {
+                        continue;
+                    }
+                    let elements = if retired {
+                        crate::feishu::card::question::question_prose_elements(
+                            &q.title,
+                            q.uncollectable,
+                            &q.questions,
+                            &q.answers,
+                            &q.done,
+                        )
+                    } else {
+                        crate::feishu::card::question::question_elements(
+                            &q.title,
+                            q.uncollectable,
+                            &q.request_id,
+                            &q.session_id,
+                            &q.questions,
+                            &q.directory,
+                            &q.answers,
+                            &q.done,
+                            q.open,
+                            &q.drafts,
+                        )
+                    };
+                    for el in elements {
+                        builder = builder.with_element(el);
+                    }
+                    if retired {
+                        builder = builder.with_text(RETIRED_CONTROLS_LINE);
+                    }
+                }
+                InteractionBlock::Receipt(_) => continue,
+            }
+            spans.push(crate::bridge::card_handles::BlockSpan {
+                request_id: block.request_id().to_string(),
+                start,
+                end: builder.body_len(),
+            });
+        }
+        (builder, spans)
+    }
+
     /// Assemble the card JSON for `timeline[start..end]`. `include_tail` adds
     /// the non-timeline sections (inline permission/question, error, retry
     /// button) — only the live card should carry them. `state_override` forces
@@ -5683,88 +5767,14 @@ impl StreamAccumulator {
                 }
             }
             // The card's tail: the live interaction blocks, in accumulated
-            // order. A permission renders its buttons right here (the whole
-            // turn lives on one card); a question renders its current display
-            // answers. Resolved blocks are timeline receipts above, not here —
-            // their entry is only a tombstone that keeps a racing poll from
-            // re-surfacing the request. Each live block's element range is
+            // order (ADR-0038). Resolved blocks are timeline receipts above, not
+            // here — their entry is only a tombstone that keeps a racing poll
+            // from re-surfacing the request. Each live block's element range is
             // recorded for the card handle.
-            //
-            // ADR-0120 §4 (#1241): on a card whose step is over the requests
-            // behind these blocks died with it, so the block keeps its prose
-            // and loses every control, with one line saying why. The span below
-            // is still recorded: a racing click and the repaint machinery find
-            // the block by its request id.
-            let retired = state.retires_live_controls();
-            for block in &self.interactions {
-                let start = builder.body_len();
-                match block {
-                    InteractionBlock::Permission(p) => {
-                        builder = builder.with_text(&format!("🔐 **权限请求**\n{}", p.body));
-                        if retired {
-                            builder = builder.with_text(RETIRED_CONTROLS_LINE);
-                        } else {
-                            for btn in crate::feishu::card::question::permission_buttons(
-                                &p.session_id,
-                                &p.request_id,
-                                &p.directory,
-                                p.always_supported,
-                                p.summary_digest,
-                            ) {
-                                builder = builder.with_element(btn);
-                            }
-                        }
-                    }
-                    InteractionBlock::Question(q) => {
-                        // A client that no longer declares a question surface
-                        // must not render a stored block (ADR-0106): the
-                        // reattach removed it, and the card would otherwise
-                        // keep a form it cannot answer. `Session` mode also
-                        // drops the directory-owned Location Form (its empty
-                        // session id), which only `SessionAndLocation` keeps.
-                        let questions = self.capabilities().questions;
-                        if questions.is_absent()
-                            || (questions == crate::backend::QuestionMode::Session && q.session_id.is_empty())
-                        {
-                            continue;
-                        }
-                        let elements = if retired {
-                            crate::feishu::card::question::question_prose_elements(
-                                &q.title,
-                                q.uncollectable,
-                                &q.questions,
-                                &q.answers,
-                                &q.done,
-                            )
-                        } else {
-                            crate::feishu::card::question::question_elements(
-                                &q.title,
-                                q.uncollectable,
-                                &q.request_id,
-                                &q.session_id,
-                                &q.questions,
-                                &q.directory,
-                                &q.answers,
-                                &q.done,
-                                q.open,
-                                &q.drafts,
-                            )
-                        };
-                        for el in elements {
-                            builder = builder.with_element(el);
-                        }
-                        if retired {
-                            builder = builder.with_text(RETIRED_CONTROLS_LINE);
-                        }
-                    }
-                    InteractionBlock::Receipt(_) => continue,
-                }
-                spans.push(crate::bridge::card_handles::BlockSpan {
-                    request_id: block.request_id().to_string(),
-                    start,
-                    end: builder.body_len(),
-                });
-            }
+            let (rendered, interaction_spans) =
+                self.render_interactions(builder, state.retires_live_controls());
+            builder = rendered;
+            spans = interaction_spans;
 
             if let Some(ref err) = self.error {
                 builder = builder.with_text(&crate::feishu::card::error_line(err));
