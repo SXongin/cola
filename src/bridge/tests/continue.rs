@@ -486,6 +486,107 @@ async fn a_newer_untimed_user_message_makes_the_card_stale() {
     );
 }
 
+/// Two user messages can share a millisecond; the freshness check is identity,
+/// not time. A newer message with the same `created_ms` but a different id is
+/// still newer: the click refuses as stale instead of submitting.
+#[tokio::test]
+async fn a_newer_user_message_in_the_same_millisecond_makes_the_card_stale() {
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        // A later message the server stamped with the SAME millisecond.
+        user("msg_cola_same_ms", 1_000, "同一毫秒的又问一句"),
+    ])];
+    let value = continue_value(&platform).await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("这张卡已经过期，会话已经继续过了"),
+        "an equal-ms later message is still not the anchor"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a stale click submits nothing: {:?}",
+        backend.prompt_calls.lock().await
+    );
+
+    wait_for_card_update(
+        &platform,
+        "the stale card's repaint",
+        CardUpdates::Latest,
+        |card| card_text(card).contains("这张卡已经过期，会话已经继续过了"),
+    )
+    .await;
+    assert!(
+        card_buttons(&platform.updated_cards().await.last().cloned().unwrap()).is_empty(),
+        "the stale card loses its Continue button"
+    );
+}
+
+/// AC5 + AC10 after a restart: no accumulator, a live status read, and nothing
+/// to re-arm — the click seeds a card for the clicked message from the button's
+/// facts, so the follow renders and settles the live run there. No prompt.
+#[tokio::test]
+async fn continue_on_a_live_session_after_a_restart_seeds_the_clicked_card() {
+    use crate::backend::types::SessionStatus;
+
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Busy))
+        .await;
+    let value = continue_value(&platform).await;
+    // A fresh process: only the button value and the durable mapping survive.
+    app.cards_handle().remove("ses_test").await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("已重新接入运行"));
+    assert!(
+        result.card.is_none(),
+        "the seeded card is flushed, not acked in place"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a live run must never be prompted: {:?}",
+        backend.prompt_calls.lock().await
+    );
+
+    // The follow renders the live run into the clicked message.
+    wait_for_card_update(
+        &platform,
+        "the re-attached live card",
+        CardUpdates::Latest,
+        |card| card_header(card).contains(vocab::PHASE_RESPONDING),
+    )
+    .await;
+
+    // The map gained a live card for the session, pointed at the clicked card.
+    let cards = app.cards_handle();
+    assert_eq!(
+        Turn::card_message_id(&cards, "ses_test").await.as_deref(),
+        Some(CARD_ID),
+        "the seeded card writes the clicked message"
+    );
+    let state = Turn::card_state(&cards, "ses_test").await;
+    assert_ne!(
+        state,
+        Some(CardState::Error),
+        "the terminal ending is gone after the re-attach"
+    );
+}
+
 /// A refused (stale) Continue gives its **card** claim back (ADR-0120): the
 /// repaint that retires the button can itself be refused — a rate-limited PATCH
 /// leaves the old button on screen — so a held claim would answer its every

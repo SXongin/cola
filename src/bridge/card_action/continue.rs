@@ -133,6 +133,9 @@ struct ContinueClick {
     /// Where the new card replies: the clicked card's own message id (the
     /// callback context carries it), else the ended card's reply target.
     reply_to: Option<String>,
+    /// The message the click was made on (`open_message_id`): the card a
+    /// fresh process must seed and re-attach, since no accumulator names it.
+    clicked_card: Option<String>,
     handles: crate::bridge::handles::TurnHandles,
     card: Option<ContinueCardFacts>,
     claim: ContinueClaim,
@@ -265,7 +268,7 @@ async fn claim(app: &Arc<App>, value: &serde_json::Value) -> Result<ContinueClic
     let reply_to = card
         .as_ref()
         .and_then(|facts| facts.reply_to.clone())
-        .or(clicked_card);
+        .or_else(|| clicked_card.clone());
     let mut card = card.unwrap_or(ContinueCardFacts {
         subtitle: String::new(),
         reply_to: reply_to.clone(),
@@ -290,6 +293,7 @@ async fn claim(app: &Arc<App>, value: &serde_json::Value) -> Result<ContinueClic
         thread_key,
         directory,
         reply_to,
+        clicked_card,
         handles,
         card: Some(card),
         claim,
@@ -297,15 +301,33 @@ async fn claim(app: &Arc<App>, value: &serde_json::Value) -> Result<ContinueClic
 }
 
 /// Re-attach a live run to the clicked card: no prompt, the card leaves its
-/// terminal state and the out-of-turn follow owns the run.
+/// terminal state and the out-of-turn follow owns the run. The in-process path
+/// re-arms the card the map still holds; a fresh process has none, so the
+/// clicked message's own card is seeded from the button's facts instead
+/// (AC10's cross-restart half) — the follow renders the live run into it either
+/// way.
+#[allow(clippy::too_many_arguments)] // the click's own fields, one by one (#1238)
 async fn reattach(
     handles: crate::bridge::handles::TurnHandles,
     session_id: String,
     thread_key: ThreadKey,
     directory: Option<String>,
+    anchor: TurnAnchor,
+    clicked_card: Option<String>,
+    facts: ContinueCardFacts,
     claim: ContinueClaim,
 ) -> CardActionResult {
-    let attached = Turn::reattach_run(&handles, &session_id, &thread_key, directory).await;
+    let attached = Turn::reattach_run(&handles, &session_id, &thread_key, directory.clone()).await
+        || Turn::reattach_run_on_clicked_card(
+            &handles,
+            &session_id,
+            &thread_key,
+            directory,
+            &anchor,
+            clicked_card.as_deref(),
+            &facts,
+        )
+        .await;
     if attached {
         tracing::info!("continue: session {session_id} still live; re-attached");
         drop(claim);
@@ -389,6 +411,7 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         thread_key,
         directory,
         reply_to,
+        clicked_card,
         handles,
         card,
         claim,
@@ -407,7 +430,18 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         return refuse_unknown(&handles, &session_id, claim, Refusal::StatusUnknown).await;
     };
     if status.is_live() {
-        return reattach(handles, session_id, thread_key, directory, claim).await;
+        let facts = card.expect("the claim always carries card facts");
+        return reattach(
+            handles,
+            session_id,
+            thread_key,
+            directory,
+            anchor,
+            clicked_card,
+            facts,
+            claim,
+        )
+        .await;
     }
     let transcript: SessionTranscript = match crate::bridge::bounded_call(
         "continue transcript",
@@ -452,18 +486,16 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
     submit(app, session_id, thread_key, reply_to, facts, handles, claim)
 }
 
-/// Whether the clicked card's anchor is older than the Session's newest user
-/// message. The newest message is read in READ ORDER, untimed included: an
-/// untimed message cannot be ordered by time, but its identity still tells us
-/// the conversation moved past the clicked card — falling back to an older
-/// timed message would call a moved-on card fresh.
+/// Whether the clicked card's anchor is no longer the Session's newest user
+/// message. The newest message is read in READ ORDER, untimed included, and the
+/// card is fresh only when that message IS the anchor: an identity comparison,
+/// because two messages can share a millisecond (a later message with the same
+/// `created_ms` is still a later message), and the anchor is by definition the
+/// Turn's own user message.
 fn is_stale(transcript: &SessionTranscript, anchor: &TurnAnchor) -> bool {
     transcript
         .newest_user_including_untimed()
-        .is_some_and(|newest| match newest.anchor() {
-            Some(newest) => newest.created_ms > anchor.created_ms,
-            None => newest.id != anchor.message_id,
-        })
+        .is_some_and(|newest| newest.id != anchor.message_id)
 }
 
 /// Refuse a click whose read could not decide. The card claim goes back BEFORE
