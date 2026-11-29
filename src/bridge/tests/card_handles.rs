@@ -394,8 +394,8 @@ async fn a_split_registers_the_continuation_card() {
         })
         .expect("a continuation card was sent");
     assert!(
-        continuation.contains("🔐 **权限请求**") && continuation.contains("允许一次"),
-        "the continuation carries the block: {continuation}"
+        continuation.contains("🔐 **权限请求**") && continuation.contains("已随运行结束失效"),
+        "the continuation carries the block (retired, since the step is over): {continuation}"
     );
 
     // The turn is gone (a replaced/aborted turn): the sweep resolves the block
