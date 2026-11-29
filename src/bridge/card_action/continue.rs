@@ -244,13 +244,18 @@ async fn claim(
         .filter(|directory| !directory.is_empty())
         .map(str::to_string);
     // The durable Session mapping is the cross-restart half of AC10: the
-    // button carries no Chat/Topic, so the click routes from the store.
-    let (thread_key, mapped_directory) = {
+    // button carries no Chat/Topic, so the click routes from the store. It also
+    // carries the Session's last prompt origin (persisted by `Turn::start`), so
+    // a group Continue after a restart still addresses its Completion Notice —
+    // the button itself stays at its four keys (AC4).
+    let (thread_key, mapped_directory, mapped_requester, mapped_is_group) = {
         let sessions = app.sessions.lock().await;
         let entry = sessions.entry_for_session(&session_id);
         (
             entry.map(|entry| entry.thread_key.clone()),
             entry.map(|entry| entry.directory.clone()),
+            entry.and_then(|entry| entry.requester_open_id.clone()),
+            entry.is_some_and(|entry| entry.is_group),
         )
     };
     let thread_key = thread_key.ok_or(Refusal::NoSession)?;
@@ -281,8 +286,8 @@ async fn claim(
     let mut card = card.unwrap_or(ContinueCardFacts {
         subtitle: String::new(),
         reply_to: reply_to.clone(),
-        requester_open_id: None,
-        is_group: false,
+        requester_open_id: mapped_requester,
+        is_group: mapped_is_group,
         directory: directory.clone(),
     });
     if card.subtitle.is_empty() {
@@ -376,14 +381,17 @@ async fn reattach(
 /// the resulting Turn returns (or fails before `Turn::start`'s FollowedUp
 /// mark).
 #[allow(clippy::too_many_arguments)] // the click's own fields, one by one (#1238)
-fn submit(
+async fn submit(
     app: &Arc<App>,
     session_id: String,
     thread_key: ThreadKey,
     reply_to: Option<String>,
+    clicked_card: Option<String>,
+    anchor: TurnAnchor,
     facts: ContinueCardFacts,
     handles: crate::bridge::handles::TurnHandles,
     had_card: bool,
+    deadline: Instant,
     claim: ContinueClaim,
 ) -> CardActionResult {
     let context = PromptContext {
@@ -393,6 +401,10 @@ fn submit(
         message_id: reply_to.unwrap_or_default(),
         subtitle: facts.subtitle,
         is_recovery: true,
+        // The submit-time re-check under the inflight guard closes the
+        // stale-check-to-submit race: a newer message's finished Turn aborts
+        // this submission instead of being continued into (AC6).
+        expected_anchor: Some(anchor),
         requester_open_id: facts.requester_open_id,
         is_group: facts.is_group,
         // Continue ALWAYS mints a fresh id (ADR-0120): the id matrix left with
@@ -401,6 +413,25 @@ fn submit(
         files: Vec::new(),
         skills: Vec::new(),
         advisory_live: false,
+    };
+    // `Turn::start` marks the ended card FollowedUp through the in-memory map.
+    // A fresh process has no card there, so the callback ack is the one write
+    // that can retire the clicked message's button and show the follow-up line
+    // (AC4); the marker restamps the message's own body, keeping its content.
+    // The new Turn still posts its card below.
+    let card = if had_card {
+        None
+    } else {
+        Some(
+            marker_over_clicked_card(
+                &handles,
+                clicked_card.as_deref(),
+                deadline,
+                followed_up_marker(),
+                false,
+            )
+            .await,
+        )
     };
     tracing::info!("continue: session {session_id} is idle; submitting CONTINUE_PROMPT on a new card");
     let app = Arc::clone(app);
@@ -419,11 +450,7 @@ fn submit(
         .instrument(span),
     );
     CardActionResult {
-        // `Turn::start` marks the ended card FollowedUp through the in-memory
-        // map. A fresh process has no card there, so the callback ack is the
-        // one write that can retire the clicked message's button and show the
-        // follow-up line (AC4); the new Turn still posts its card below.
-        card: (!had_card).then(followed_up_marker),
+        card,
         toast: Some(TOAST_CONTINUING.to_string()),
     }
 }
@@ -495,8 +522,23 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         // A repaint that never reached the card — a fresh process has no
         // accumulator, and a permanently refused PATCH leaves the old button
         // on screen — falls back to the callback response's marker card, the
-        // one write that retires the clicked message's button.
-        let card = (!repainted).then(stale_continue_card);
+        // one write that retires the clicked message's button. The marker
+        // restamps the message's own rendered body (its ending header stays):
+        // an ending never erases the content it ends (#1237).
+        let card = if repainted {
+            None
+        } else {
+            Some(
+                marker_over_clicked_card(
+                    &handles,
+                    clicked_card.as_deref(),
+                    deadline,
+                    stale_continue_card(),
+                    true,
+                )
+                .await,
+            )
+        };
         return CardActionResult {
             card,
             toast: Some(TOAST_STALE.to_string()),
@@ -517,27 +559,31 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         .await;
     }
     submit(
-        app, session_id, thread_key, reply_to, facts, handles, had_card, claim,
+        app,
+        session_id,
+        thread_key,
+        reply_to,
+        clicked_card,
+        anchor,
+        facts,
+        handles,
+        had_card,
+        deadline,
+        claim,
     )
+    .await
 }
 
 /// Whether the clicked card's anchor is no longer the Session's newest user
-/// message. The newest message is read in READ ORDER, untimed included, and the
-/// card is fresh only when that message IS the anchor: an identity comparison,
-/// because two messages can share a millisecond (a later message with the same
-/// `created_ms` is still a later message), and the anchor is by definition the
-/// Turn's own user message.
-///
+/// message — the click's freshness rule, shared with the submit-time re-check
+/// under the inflight guard ([`crate::backend::SessionTranscript::is_newest_user`]).
 /// A TRUNCATED read cannot prove freshness either: V2 pages to a cap and
 /// returns an oldest-first PREFIX, so a newer user message may lie beyond it and
 /// the prefix's newest user can still be the anchor. An unprovable read is read
 /// as stale — the click refuses rather than submitting into a conversation that
 /// may have moved on (AC6).
 fn is_stale(transcript: &SessionTranscript, anchor: &TurnAnchor) -> bool {
-    transcript.truncated
-        || transcript
-            .newest_user_including_untimed()
-            .is_some_and(|newest| newest.id != anchor.message_id)
+    !transcript.is_newest_user(anchor)
 }
 
 /// Refuse a click whose read could not decide. The card claim goes back BEFORE
@@ -581,6 +627,45 @@ fn followed_up_marker() -> serde_json::Value {
         .with_state(CardState::FollowedUp)
         .with_text("已继续，见下方新卡片")
         .build()
+}
+
+/// [`stale_continue_card`] / [`followed_up_marker`] laid over the clicked
+/// message's own rendered card (#1237: 「旧卡标记 ↩️ 已继续（内容全留、无按钮）」).
+/// The whole-card read is bounded by the click's remaining ack budget; the
+/// restamp keeps the fetched body, strips every control (a whole-card read does
+/// not return a button's callback value, so a preserved control could only
+/// render dead), and takes the marker's header — unless `keep_view_header`
+/// (the stale refusal leaves the ending itself unchanged, so its header stays).
+/// A failed or timed-out read falls back to the bare marker with a WARN: the
+/// content cannot be reconstructed, but the button is still retired.
+async fn marker_over_clicked_card(
+    handles: &crate::bridge::handles::TurnHandles,
+    clicked_card: Option<&str>,
+    deadline: Instant,
+    bare: serde_json::Value,
+    keep_view_header: bool,
+) -> serde_json::Value {
+    let Some(clicked_card) = clicked_card else {
+        return bare;
+    };
+    let view = crate::bridge::bounded_call(
+        "continue card view",
+        remaining_ms(deadline),
+        handles.platform.get_card_view(clicked_card),
+    )
+    .await
+    .and_then(Result::ok);
+    let Some(view) = view else {
+        tracing::warn!(
+            "continue: the clicked card {clicked_card}'s view is unreadable; answering the bare marker"
+        );
+        return bare;
+    };
+    let mut bare = bare;
+    if keep_view_header && let Some(header) = view.get("header") {
+        bare["header"] = header.clone();
+    }
+    crate::bridge::chain::restamped_keeping_body(&bare, &view)
 }
 
 /// The milliseconds left before the callback's ack deadline, at least a token

@@ -392,6 +392,19 @@ impl SessionTranscript {
             .find(|message| message.role == MessageRole::User)
     }
 
+    /// Whether `anchor` is still the Session's newest user message — the one
+    /// freshness fact a Continue click (and its submit-time re-check) shares.
+    /// The comparison is identity, not time: two messages can share a
+    /// millisecond, and the anchor is by definition the Turn's own user message.
+    /// A TRUNCATED read cannot prove freshness (a paged oldest-first prefix may
+    /// have a newer message beyond it), so it answers `false`.
+    pub fn is_newest_user(&self, anchor: &crate::backend::TurnAnchor) -> bool {
+        !self.truncated
+            && self
+                .newest_user_including_untimed()
+                .is_some_and(|newest| newest.id == anchor.message_id)
+    }
+
     /// The input of the tool call `call_id`, joined over the WHOLE read: a
     /// Background Task can outlive the Turn that started it, so its part may
     /// sit anywhere in the transcript (ADR-0060's label join). `None` when no

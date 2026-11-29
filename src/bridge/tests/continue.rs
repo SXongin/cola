@@ -50,6 +50,7 @@ fn context(session_id: &str, text: &str, cola_message_id: Option<&str>) -> Promp
         message_id: "msg_1".into(),
         subtitle: "p2p".into(),
         is_recovery: false,
+        expected_anchor: None,
         requester_open_id: None,
         is_group: false,
         cola_message_id: cola_message_id.map(str::to_string),
@@ -93,6 +94,29 @@ async fn error_card_app() -> (
     })
     .await;
     (dir, app, backend, platform, gate)
+}
+
+/// The clicked card's rendered JSON as a whole-card read returns it: the failed
+/// content, an open Continue button (a whole-card read does not return its
+/// callback value, so the restamp must strip it rather than preserve a dead
+/// control), and the ending's own header.
+fn rendered_ending_view() -> serde_json::Value {
+    serde_json::json!({
+        "schema": "2.0",
+        "config": { "wide_screen_mode": true, "streaming_mode": false },
+        "header": {
+            "template": "red",
+            "title": { "tag": "plain_text", "content": "❌ 出错" }
+        },
+        "body": { "elements": [
+            { "tag": "markdown", "content": "失败之前的内容 FAILED_TEXT" },
+            { "tag": "markdown", "content": "**错误**: provider 503" },
+            { "tag": "action", "actions": [
+                { "tag": "button", "text": { "tag": "plain_text", "content": "▶️ 继续" },
+                  "value": { "action": "continue" } }
+            ] }
+        ] }
+    })
 }
 
 /// The last rendered Error card's Continue button value.
@@ -290,8 +314,9 @@ async fn continue_with_a_stale_anchor_is_refused_and_repaints_without_the_button
 }
 
 /// AC6 on a fresh process: with no in-memory card to repaint, the stale click's
-/// ACK carries a marker card (no Continue button, the refusal line) so the
-/// clicked message loses its button, and nothing is submitted.
+/// ACK restamps the clicked card's own body — content kept, ending header kept,
+/// controls stripped, the refusal line added — so the button goes without the
+/// content going too, and nothing is submitted.
 #[tokio::test]
 async fn a_stale_click_without_an_accumulator_answers_with_a_card_without_the_button() {
     let (_dir, app, backend, platform, _gate) = error_card_app().await;
@@ -307,6 +332,8 @@ async fn a_stale_click_without_an_accumulator_answers_with_a_card_without_the_bu
         failed_message(),
         user("msg_cola_newer", 3_000, "后面又问了一句"),
     ])];
+    // The clicked message's rendered card, as a whole-card read returns it.
+    platform.given_card_view(CARD_ID, rendered_ending_view());
     let value = continue_value(&platform).await;
     // A fresh process: the in-memory card map is empty, so no repaint can be
     // issued for the clicked message.
@@ -330,12 +357,16 @@ async fn a_stale_click_without_an_accumulator_answers_with_a_card_without_the_bu
     );
     assert_eq!(
         card_header(&card),
-        "↩️ 已继续",
-        "the clicked message becomes a marker card"
+        "❌ 出错",
+        "the stale refusal leaves the ending's own header: {card}"
     );
     assert!(
         card_text(&card).contains("这张卡已经过期，会话已经继续过了"),
         "the stale ack records its refusal on the card: {card}"
+    );
+    assert!(
+        card_text(&card).contains("失败之前的内容 FAILED_TEXT"),
+        "the clicked card keeps its content (#1237): {card}"
     );
     assert_eq!(
         backend.prompt_calls.lock().await.len(),
@@ -941,6 +972,7 @@ async fn continue_without_an_accumulator_still_submits_the_prompt() {
     // A fresh process: the in-memory card map is empty, only the durable
     // session mapping (and the clicked card's own id) survive.
     app.cards_handle().remove("ses_test").await;
+    platform.given_card_view(CARD_ID, rendered_ending_view());
     let result = app
         .host_action_on_message(value, CARD_ID)
         .await
@@ -948,7 +980,8 @@ async fn continue_without_an_accumulator_still_submits_the_prompt() {
     assert_eq!(result.toast.as_deref(), Some("正在继续..."));
 
     // AC4 after a restart: `Turn::start` cannot mark a card the map does not
-    // hold, so the ack carries the FollowedUp marker itself.
+    // hold, so the ack carries the FollowedUp marker itself — over the clicked
+    // card's own body, which must keep its content (#1237).
     let card = result
         .card
         .expect("the ack repaints the clicked card after a restart");
@@ -956,6 +989,10 @@ async fn continue_without_an_accumulator_still_submits_the_prompt() {
     assert!(
         card_text(&card).contains("已继续，见下方新卡片"),
         "the failed card points at the new one: {card}"
+    );
+    assert!(
+        card_text(&card).contains("失败之前的内容 FAILED_TEXT"),
+        "the failed content is kept (#1237): {card}"
     );
     assert!(
         !card.to_string().contains(r#""action":"continue""#),
@@ -975,6 +1012,134 @@ async fn continue_without_an_accumulator_still_submits_the_prompt() {
     let first = ids[0].clone().unwrap();
     let continued = ids[1].clone().unwrap();
     assert_ne!(first, continued, "Continue always mints a fresh id");
+    gate.add_permits(1);
+}
+
+/// AC6's stale-check-to-submit race: the click judged its anchor fresh, but by
+/// the time the submission holds the inflight guard a newer user message is the
+/// Session's newest. `Turn::start`'s re-check aborts the submission — nothing is
+/// prompted or posted — instead of continuing into the newer conversation.
+#[tokio::test]
+async fn a_recovery_whose_anchor_is_no_longer_newest_submits_nothing() {
+    let (_dir, app, backend, _platform, _gate) = error_card_app().await;
+    // The transcript has moved on: the anchor is no longer the newest user
+    // message, although the click's own read judged it fresh.
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_newer", 3_000, "后面又问了一句"),
+    ])];
+    let mut recovery = context("ses_test", CONTINUE_PROMPT, None);
+    recovery.is_recovery = true;
+    recovery.expected_anchor = Some(crate::backend::TurnAnchor {
+        message_id: crate::backend::MessageId::new(ANCHOR),
+        created_ms: 1_000,
+    });
+    let turn = Turn::run(&app.turn_handles(), recovery)
+        .await
+        .expect("the re-check is answered, not an error");
+    assert_eq!(
+        turn,
+        crate::bridge::turn::PromptOutcome::NotAccepted,
+        "a moved-on anchor aborts the recovery"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "only the original prompt ran: {:?}",
+        backend.prompt_calls.lock().await
+    );
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Error),
+        "nothing was marked or posted for the aborted recovery"
+    );
+}
+
+/// The four-key Continue button cannot carry the group facts (AC4), so a
+/// restart's click learns them from the durable SessionEntry: the group Turn
+/// persists its requester/is_group, and a click whose claim read them carries
+/// them into the new Turn — which re-persists them even after the entry is
+/// wiped in between (a group Completion Notice can still fire).
+#[tokio::test]
+async fn a_group_continue_after_a_restart_keeps_the_requester_facts() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.fail_prompts(1, "Simulated provider failure");
+    mock.given_transcript("ses_test", vec![failed_window(ANCHOR)]);
+    let gate = mock.hold_prompts();
+    let backend = Arc::new(mock);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
+    seed_session(&app, "ses_test", "/work").await;
+    app.turn_render_poll_ms.store(5, Ordering::Relaxed);
+    app.turn_follow_read_timeout_ms.store(50, Ordering::Relaxed);
+
+    gate.add_permits(1);
+    let mut group = context("ses_test", "hi", Some(ANCHOR));
+    group.is_group = true;
+    group.requester_open_id = Some("ou_requester".into());
+    Turn::run(&app.turn_handles(), group).await.unwrap();
+    wait_for_card_update(&platform, "the Error card", CardUpdates::Latest, |card| {
+        card_header(card) == "❌ 出错"
+    })
+    .await;
+
+    // The Turn persisted the prompt origin on the durable entry.
+    let entry_facts = |app: &Arc<App>| {
+        let app = Arc::clone(app);
+        async move {
+            let store = app.sessions.lock().await;
+            store
+                .entry_for_session("ses_test")
+                .map(|entry| (entry.requester_open_id.clone(), entry.is_group))
+        }
+    };
+    assert_eq!(
+        entry_facts(&app).await,
+        Some((Some("ou_requester".into()), true)),
+        "a group Turn persists its requester facts"
+    );
+
+    // A fresh process: only the button value and the durable mapping survive.
+    app.cards_handle().remove("ses_test").await;
+    let value = continue_value(&platform).await;
+
+    // Park the click AFTER its claim (which read the durable facts) and before
+    // the submission, then wipe the entry: only the click's carried facts can
+    // put them back.
+    let status = backend.hold_next_status_read();
+    let click = {
+        let app = Arc::clone(&app);
+        tokio::spawn(async move { app.host_action_on_message(value, CARD_ID).await })
+    };
+    wait_for("the Continue status read", || async {
+        (backend.status_gate_entered.load(Ordering::SeqCst) > 0).then_some(())
+    })
+    .await;
+    app.sessions
+        .lock()
+        .await
+        .update("ses_test", |entry| {
+            entry.requester_open_id = None;
+            entry.is_group = false;
+        })
+        .unwrap();
+    status.add_permits(1);
+    let result = click.await.unwrap().expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("正在继续..."));
+
+    wait_for("the group facts are re-persisted", || async {
+        (entry_facts(&app).await == Some((Some("ou_requester".into()), true))).then_some(())
+    })
+    .await;
     gate.add_permits(1);
 }
 

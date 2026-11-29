@@ -254,6 +254,8 @@ async fn subtask_permission_without_streaming_card_sends_card_to_parent_chat() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_test".into(),

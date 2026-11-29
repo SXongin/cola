@@ -285,6 +285,7 @@ async fn transcript_recorded_failure_renders_error_card() {
         message_id: "msg_1".into(),
         subtitle: "p2p".into(),
         is_recovery: false,
+        expected_anchor: None,
         requester_open_id: None,
         is_group: false,
         cola_message_id: Some("msg_cola_failed".into()),
@@ -361,6 +362,7 @@ async fn transcript_recovered_step_finishes_done() {
         message_id: "msg_1".into(),
         subtitle: "p2p".into(),
         is_recovery: false,
+        expected_anchor: None,
         requester_open_id: None,
         is_group: false,
         cola_message_id: Some("msg_cola_recovered".into()),
@@ -517,6 +519,8 @@ async fn subtitle_falls_back_to_id_tail_without_server_title() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: key.clone(),
             session_id: "ses_01ba0ed03ffeRvYNWua6mg8d9c".into(),
@@ -560,6 +564,8 @@ async fn subtitle_degrades_when_session_info_hangs() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: key.clone(),
             session_id: "ses_01ba0ed03ffeRvYNWua6mg8d9c".into(),
@@ -629,6 +635,8 @@ async fn subtitle_ignores_server_default_title() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: key.clone(),
             session_id: "ses_00ea4e77cffez1fo4wrNuJyHF0".into(),
@@ -664,6 +672,8 @@ async fn subtitle_prefers_server_title() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: key.clone(),
             session_id: "ses_test".into(),

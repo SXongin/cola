@@ -1197,6 +1197,8 @@ async fn auto_accept_session_answers_permission_without_card() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_test".into(),
@@ -1276,6 +1278,8 @@ async fn autoaccept_on_approves_already_pending_permission() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_test".into(),
@@ -1335,6 +1339,8 @@ async fn autoaccept_on_approves_child_session_permission() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_test".into(),
@@ -1601,6 +1607,8 @@ async fn separate_permission_card_sent_into_topic_for_topic_session() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "omt_topic_1".into()),
             session_id: "ses_topic".into(),
@@ -5307,6 +5315,8 @@ async fn auto_accept_approves_an_unshowable_permission() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_test".into(),
@@ -5487,6 +5497,8 @@ async fn a_failed_auto_accept_of_an_unshowable_permission_is_retried() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_test".into(),
@@ -5564,6 +5576,8 @@ async fn an_unknown_auto_accept_flag_never_declines_an_unshowable_permission() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_parent".into(),
@@ -5622,6 +5636,8 @@ async fn an_unknown_auto_accept_flag_retries_a_showable_permission() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_parent".into(),
@@ -5736,6 +5752,8 @@ async fn a_permission_toggle_whose_flag_write_fails_approves_nothing() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_test".into(),
@@ -5807,6 +5825,8 @@ async fn a_failing_auto_accept_warns_once_then_debugs_and_reports_recovery() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_test".into(),

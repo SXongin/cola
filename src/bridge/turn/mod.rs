@@ -300,6 +300,13 @@ pub(crate) struct PromptContext {
     /// baseline across so the fresh card renders only the new attempt (#387).
     /// False for a fresh message.
     pub(crate) is_recovery: bool,
+    /// The Continue click's freshness anchor (ADR-0120, AC6): a recovery that
+    /// may submit only while this message is still the Session's newest user
+    /// message. The click decides on one read and submits later without
+    /// holding a guard, so `Turn::start` re-checks the anchor once the guard is
+    /// held — a newer message's finished Turn can otherwise be continued into.
+    /// `None` for a fresh message and the Unreceived resubmit.
+    pub(crate) expected_anchor: Option<TurnAnchor>,
     pub(crate) requester_open_id: Option<String>,
     pub(crate) is_group: bool,
     /// The id cola assigned to this turn's user message (`msg_cola_…`,
@@ -526,6 +533,139 @@ impl Turn {
         }
     }
 
+    /// The Continue click's submit-time re-check (AC6's stale-check-to-submit
+    /// race): the click decided on one read and submits later without a guard,
+    /// so this one bounded read under the held guard catches a newer message's
+    /// Turn that finished in between. Returns true when the submission must
+    /// abort — the anchor is no longer the Session's newest user message, or
+    /// the read could not prove it — releasing the guard and the recovery claim
+    /// so the ended card keeps a working Continue.
+    async fn anchor_moved(
+        handles: &TurnHandles,
+        session_id: &str,
+        expected: &TurnAnchor,
+        is_recovery: bool,
+    ) -> bool {
+        let current = match crate::bridge::bounded_call(
+            "continue anchor re-check",
+            handles.config.follow_read_timeout_ms(),
+            handles.backend.transcript(session_id),
+        )
+        .await
+        {
+            Some(Ok(transcript)) => transcript.is_newest_user(expected),
+            Some(Err(error)) => {
+                tracing::warn!(
+                    "turn: session {session_id} anchor re-check read failed: {error}; aborting the recovery submit"
+                );
+                false
+            }
+            None => {
+                tracing::warn!(
+                    "turn: session {session_id} anchor re-check timed out; aborting the recovery submit"
+                );
+                false
+            }
+        };
+        if current {
+            return false;
+        }
+        tracing::warn!(
+            "turn: session {session_id} anchor ({}@{}) is no longer the newest user message; aborting the recovery submit",
+            expected.message_id,
+            expected.created_ms
+        );
+        release_inflight(handles, session_id).await;
+        if is_recovery {
+            Self::release_recovery_claim(&handles.cards, session_id).await;
+        }
+        true
+    }
+
+    /// Send the attempt's Loading card and return its id. A refused create
+    /// never leaves the message unanswered (live 2026-10-26: `230099` on the
+    /// loading card and the bot went silent with the prompt unprocessed), so it
+    /// drops the just-inserted card session, releases the guard and answers in
+    /// plain text before propagating the error. Called by [`Self::start`].
+    async fn send_attempt_card(
+        handles: &TurnHandles,
+        session_id: &str,
+        message_id: &str,
+        loading: &serde_json::Value,
+        subtitle: &str,
+    ) -> crate::error::Result<String> {
+        match Self::reply_loading_card(handles, message_id, loading, subtitle).await {
+            Ok(id) => Ok(id),
+            Err(e) => {
+                // The turn never started: drop the just-inserted card session
+                // and release the guard, so nothing leaks and the session does
+                // not look busy until a restart.
+                handles.cards.remove(session_id).await;
+                release_inflight(handles, session_id).await;
+                let _ = handles
+                    .cards
+                    .feishu
+                    .reply_text(message_id, LOADING_CARD_FAILED_NOTICE)
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The recovery submit's preflight, under the guard `start` now holds: the
+    /// anchor re-check first (nothing may be marked or prompted when it moved),
+    /// then the prompt's origin facts persisted on the durable `SessionEntry`
+    /// for the cross-restart Continue fallback (AC4 keeps the button at four
+    /// keys, so the entry is the only place a fresh process can learn them;
+    /// written only when they change, so an ordinary turn costs a store read,
+    /// not a disk write).
+    async fn prepare_recovery_submit(
+        handles: &TurnHandles,
+        session_id: &str,
+        preflight: (Option<&TurnAnchor>, bool, Option<&str>, bool),
+    ) -> bool {
+        let (expected, is_recovery, requester_open_id, is_group) = preflight;
+        if let Some(expected) = expected
+            && Self::anchor_moved(handles, session_id, expected, is_recovery).await
+        {
+            return true;
+        }
+        Self::persist_prompt_origin(handles, session_id, requester_open_id, is_group).await;
+        false
+    }
+
+    /// Persist the prompt's origin facts on the durable `SessionEntry` for the
+    /// cross-restart Continue fallback: see [`Self::prepare_recovery_submit`].
+    async fn persist_prompt_origin(
+        handles: &TurnHandles,
+        session_id: &str,
+        requester_open_id: Option<&str>,
+        is_group: bool,
+    ) {
+        let persisted = {
+            let store = handles.sessions.store.lock().await;
+            store
+                .entry_for_session(session_id)
+                .map(|entry| (entry.requester_open_id.clone(), entry.is_group))
+        };
+        if persisted
+            .as_ref()
+            .is_some_and(|(requester, group)| requester.as_deref() == requester_open_id && *group == is_group)
+        {
+            return;
+        }
+        if let Err(e) = handles
+            .sessions
+            .update(session_id, |entry| {
+                entry.requester_open_id = requester_open_id.map(str::to_string);
+                entry.is_group = is_group;
+            })
+            .await
+        {
+            tracing::warn!("turn: session {session_id} requester facts not persisted: {e}");
+        }
+    }
+
     /// The busy guard, the Loading card (a fresh reply below the user's
     /// message — including a recovery, which replies a new card) and the fresh
     /// accumulator this turn streams into. `Ok(None)` means another prompt
@@ -548,6 +688,7 @@ impl Turn {
             message_id,
             subtitle,
             is_recovery,
+            expected_anchor,
             requester_open_id,
             is_group,
             cola_message_id,
@@ -587,6 +728,18 @@ impl Turn {
         // This Turn is the inbound message's admission: the pre-guard claim
         // (#424) is superseded by the inflight guard it just became.
         handles.waits.clear_inbound(&session_id).await;
+
+        // The stale-check-to-submit race (AC6): preflight the recovery under
+        // this Turn's guard (anchor re-check, then the durable prompt origin).
+        let preflight = (
+            expected_anchor.as_ref(),
+            is_recovery,
+            requester_open_id.as_deref(),
+            is_group,
+        );
+        if Self::prepare_recovery_submit(handles, &session_id, preflight).await {
+            return Ok(None);
+        }
         // A fresh Turn supersedes any `/stop` from an earlier one: the drain
         // marker (ADR-0043) is per-session and sticky until the next turn, so
         // clearing it here keeps a past stop from silencing this turn's drain.
@@ -699,26 +852,8 @@ impl Turn {
         // stays below the new one, marked `FollowedUp` by `Turn::start` before
         // this submit (ADR-0120). The reply target is the ended turn's own user
         // message, so the new card lands directly below the failure.
-        let new_card_id = match Self::reply_loading_card(handles, &message_id, &loading, &subtitle).await {
-            Ok(id) => id,
-            Err(e) => {
-                // The turn never started: drop the just-inserted card
-                // session and release the guard, so nothing leaks and the
-                // session does not look busy until a restart.
-                handles.cards.remove(&session_id).await;
-                release_inflight(handles, &session_id).await;
-                // No card exists to carry the failure, so say it in plain text:
-                // a refused create must never leave the message unanswered
-                // (live 2026-10-26: `230099` on the loading card and the bot
-                // went silent with the prompt unprocessed).
-                let _ = handles
-                    .cards
-                    .feishu
-                    .reply_text(&message_id, LOADING_CARD_FAILED_NOTICE)
-                    .await;
-                return Err(e);
-            }
-        };
+        let new_card_id =
+            Self::send_attempt_card(handles, &session_id, &message_id, &loading, &subtitle).await?;
 
         // The mapped directory (a cheap store read), needed both by the durable
         // record's reap route (ADR-0063) and by the work context below.
@@ -3904,6 +4039,7 @@ impl TurnRecovery {
             message_id: self.reply_to,
             subtitle: self.subtitle,
             is_recovery: true,
+            expected_anchor: None,
             requester_open_id: self.requester_open_id,
             is_group: self.is_group,
             cola_message_id,
@@ -5486,6 +5622,7 @@ mod tests {
             message_id: "msg_1".into(),
             subtitle: "p2p".into(),
             is_recovery: false,
+            expected_anchor: None,
             requester_open_id: None,
             is_group: false,
             cola_message_id: None,

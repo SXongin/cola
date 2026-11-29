@@ -1244,6 +1244,8 @@ async fn restart_withdraws_an_unbacked_card_then_auto_accepts_through_the_fresh_
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_1".into(),
@@ -1477,6 +1479,8 @@ async fn restart_withdraws_a_recovered_card_then_retries_an_unknown_auto_accept(
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_parent".into(),

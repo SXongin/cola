@@ -52,6 +52,7 @@ fn prompt_context(thread_key: ThreadKey, text: &str) -> PromptContext {
         message_id: "msg_1".into(),
         subtitle: "p2p".into(),
         is_recovery: false,
+        expected_anchor: None,
         requester_open_id: None,
         is_group: false,
         cola_message_id: Some("msg_cola_anchor".into()),
@@ -571,6 +572,8 @@ async fn a_topic_cover_retitle_carries_the_session_chat_and_topic() {
     seed_entry(
         &app,
         SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: ThreadKey::new("oc_chat".into(), "omt_topic".into()),
             session_id: "ses_test".into(),

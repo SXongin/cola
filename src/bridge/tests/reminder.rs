@@ -422,6 +422,7 @@ fn turn_ctx(session_id: &str) -> PromptContext {
         message_id: "msg_1".into(),
         subtitle: "p2p".into(),
         is_recovery: false,
+        expected_anchor: None,
         requester_open_id: Some(TEST_HOST.into()),
         is_group: false,
         cola_message_id: None,

@@ -147,6 +147,8 @@ async fn build_terminal_app(
 /// A seeded active session rooted at `directory`.
 fn entry(key: &ThreadKey, directory: &std::path::Path) -> SessionEntry {
     SessionEntry {
+        requester_open_id: None,
+        is_group: false,
         client_id: crate::config::DEFAULT_CLIENT_ID.into(),
         thread_key: key.clone(),
         session_id: "ses_seed".into(),

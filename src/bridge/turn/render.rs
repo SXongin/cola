@@ -10222,6 +10222,8 @@ Index: /x/src/main.rs
         seed_entry(
             &app,
             crate::config::SessionEntry {
+                requester_open_id: None,
+                is_group: false,
                 client_id: crate::config::DEFAULT_CLIENT_ID.into(),
                 thread_key: key.clone(),
                 session_id: sid.into(),
@@ -10397,6 +10399,8 @@ Index: /x/src/main.rs
         seed_entry(
             &app,
             crate::config::SessionEntry {
+                requester_open_id: None,
+                is_group: false,
                 client_id: crate::config::DEFAULT_CLIENT_ID.into(),
                 thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
                 session_id: sid.into(),
@@ -13617,6 +13621,8 @@ Index: /x/src/main.rs
         seed_entry(
             &app,
             crate::config::SessionEntry {
+                requester_open_id: None,
+                is_group: false,
                 client_id: crate::config::DEFAULT_CLIENT_ID.into(),
                 thread_key: key.clone(),
                 session_id: "ses_test".into(),
@@ -13697,6 +13703,8 @@ Index: /x/src/main.rs
         seed_entry(
             &app,
             crate::config::SessionEntry {
+                requester_open_id: None,
+                is_group: false,
                 client_id: crate::config::DEFAULT_CLIENT_ID.into(),
                 thread_key: key.clone(),
                 session_id: "ses_test".into(),
