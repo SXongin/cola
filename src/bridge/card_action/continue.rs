@@ -401,9 +401,9 @@ fn submit(
     }
 }
 
-/// The inline half of the click: one bounded read pair, then re-attach (live),
-/// refuse (stale, or a read that could not decide), or spawn the submission
-/// (idle). Returns the ack.
+/// The inline half of the click: the bounded read pair (status + transcript,
+/// always both), then refuse (stale, or a read that could not decide) or
+/// proceed — live re-attach, idle submit. Returns the ack.
 async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Instant) -> CardActionResult {
     let ContinueClick {
         session_id,
@@ -429,20 +429,11 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
     let Some(status) = status else {
         return refuse_unknown(&handles, &session_id, claim, Refusal::StatusUnknown).await;
     };
-    if status.is_live() {
-        let facts = card.expect("the claim always carries card facts");
-        return reattach(
-            handles,
-            session_id,
-            thread_key,
-            directory,
-            anchor,
-            clicked_card,
-            facts,
-            claim,
-        )
-        .await;
-    }
+    // The read pair is ALWAYS both reads (ADR-0120), the transcript even when
+    // the status reads live: a live run whose Session has a newer user message
+    // must get the stale refusal, never a re-attach of the older card (AC6).
+    // An unreadable transcript refuses on its own — a live status cannot prove
+    // the card fresh.
     let transcript: SessionTranscript = match crate::bridge::bounded_call(
         "continue transcript",
         remaining_ms(deadline),
@@ -483,6 +474,19 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         };
     }
     let facts = card.expect("the claim always carries card facts for a submission");
+    if status.is_live() {
+        return reattach(
+            handles,
+            session_id,
+            thread_key,
+            directory,
+            anchor,
+            clicked_card,
+            facts,
+            claim,
+        )
+        .await;
+    }
     submit(app, session_id, thread_key, reply_to, facts, handles, claim)
 }
 
