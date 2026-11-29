@@ -21,6 +21,7 @@ pub(crate) mod dir;
 pub(crate) mod drain;
 pub(crate) mod external;
 pub(crate) mod harness;
+pub(crate) mod interrupted;
 pub(crate) mod ledger;
 pub(crate) mod leftovers;
 pub(crate) mod location_forms;
