@@ -5228,11 +5228,12 @@ async fn a_refused_resume_leaves_the_wake_unhanded_over() {
     );
 }
 
-/// A Wake's Fresh arm must not replace a terminal card that still carries a
-/// live Permission/Question: the takeover would collect the old card and strip
-/// the only answerable controls (ADR-0100).
+/// A Wake's Fresh arm must not replace a `LostContact` card that still carries a
+/// live Permission/Question: cola lost sight of a run that may still be alive,
+/// so the block is still answerable and the takeover would strip it (ADR-0100,
+/// ADR-0120 §4 — this ending alone keeps its controls).
 #[tokio::test]
-async fn a_wake_does_not_replace_a_terminal_card_with_a_live_block() {
+async fn a_wake_does_not_replace_a_lost_contact_card_with_a_live_block() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
@@ -5246,7 +5247,7 @@ async fn a_wake_does_not_replace_a_terminal_card_with_a_live_block() {
         "/work",
     )
     .await;
-    Turn::set_card_state(&cards, "ses_test", CardState::Error).await;
+    Turn::set_card_state(&cards, "ses_test", CardState::LostContact).await;
     assert!(Turn::has_live_interaction(&cards, "per_live").await);
 
     let anchor = turn_anchor(3_000);
@@ -5267,14 +5268,17 @@ async fn a_wake_does_not_replace_a_terminal_card_with_a_live_block() {
         )
         .await
         .is_none(),
-        "a Wake must not replace a terminal card that still carries a live block"
+        "a Wake must not replace a LostContact card that still keeps a live block"
     );
     assert_eq!(
         Turn::card_message_id(&cards, "ses_test").await.as_deref(),
         Some("om_live"),
-        "the Error card and its controls stay current"
+        "the LostContact card and its controls stay current"
     );
-    assert_eq!(Turn::card_state(&cards, "ses_test").await, Some(CardState::Error));
+    assert_eq!(
+        Turn::card_state(&cards, "ses_test").await,
+        Some(CardState::LostContact)
+    );
     assert!(
         Turn::has_live_interaction(&cards, "per_live").await,
         "the permission block survives"
@@ -5286,13 +5290,14 @@ async fn a_wake_does_not_replace_a_terminal_card_with_a_live_block() {
     );
 }
 
-/// A bare actionable `Error`/`Unreceived` card owns the only recovery control.
-/// The Wake's Fresh arm must leave it current: replacing it makes a Continue/
-/// 重新发起 click reach the claim on a successor whose state no longer
-/// matches (it returns `None`), and a failed Wake send drops the successor
-/// without restoring this card (ADR-0100).
+/// A bare actionable `Error`/`Unreceived` card owns a Continue/重新发起 button,
+/// but its step is over: ADR-0120 retired "every terminal card is
+/// un-supersedable", so the Wake's Fresh arm replaces it instead of deferring
+/// the completion forever. The old button's click then reaches a successor that
+/// no longer matches and is refused with a typed `WrongState` — never silence.
+/// (`LostContact` is the one ending that still blocks; see the test above.)
 #[tokio::test]
-async fn a_wake_does_not_replace_a_bare_actionable_terminal_card() {
+async fn a_wake_replaces_a_bare_actionable_terminal_card() {
     for state in [CardState::Error, CardState::Unreceived] {
         let _wd = test_work_dir();
         let dir = tempfile::tempdir().unwrap();
@@ -5329,8 +5334,9 @@ async fn a_wake_does_not_replace_a_bare_actionable_terminal_card() {
         let id_before = Turn::card_message_id(&cards, "ses_test").await;
         assert!(id_before.is_some(), "the recovery card was sent");
         Turn::set_card_state(&cards, "ses_test", state.clone()).await;
+        let anchor = turn_anchor(1_000);
+        Turn::set_turn_anchor(&cards, "ses_test", &anchor).await;
 
-        let anchor = turn_anchor(3_000);
         let facts = ContinuationFacts {
             reply_to: Some("msg_user"),
             chat_id: "chat_1",
@@ -5347,24 +5353,24 @@ async fn a_wake_does_not_replace_a_bare_actionable_terminal_card() {
                 crate::backend::AgentCapabilities::full()
             )
             .await
-            .is_none(),
-            "{state:?}: a Wake must not replace a card that offers recovery"
+            .is_some(),
+            "{state:?}: a terminal card's own recovery button no longer defers the Wake"
         );
-        assert_eq!(
-            Turn::card_message_id(&cards, "ses_test").await,
-            id_before,
-            "{state:?}: the actionable card stays current"
+        assert!(
+            Turn::card_message_id(&cards, "ses_test").await.is_none(),
+            "{state:?}: the Fresh arm replaced the ending with its un-sent continuation"
         );
         assert_eq!(
             Turn::card_state(&cards, "ses_test").await,
-            Some(state.clone()),
-            "{state:?}: the state is untouched"
+            Some(CardState::Loading),
+            "{state:?}: the successor is the fresh continuation, not the ending"
         );
         assert!(
-            Turn::claim_recovery(&cards, "ses_test", state.clone())
-                .await
-                .is_some(),
-            "{state:?}: the recovery control still claims"
+            matches!(
+                Turn::claim_continue_card(&cards, "ses_test", &anchor).await,
+                Err(crate::bridge::turn::ContinueClaimError::WrongState)
+            ),
+            "{state:?}: the old button's click reaches a typed WrongState refusal"
         );
     }
 }
