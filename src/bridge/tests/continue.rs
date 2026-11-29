@@ -587,6 +587,123 @@ async fn continue_on_a_live_session_after_a_restart_seeds_the_clicked_card() {
     );
 }
 
+/// AC6 with a LIVE status: the newer user message wins over the live read —
+/// the click refuses as stale instead of re-attaching the older card.
+#[tokio::test]
+async fn a_live_session_with_a_newer_user_message_is_refused_as_stale() {
+    use crate::backend::types::SessionStatus;
+
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Busy))
+        .await;
+    // A user message newer than the clicked card's anchor: the conversation
+    // has already moved on, even though the Session reads live.
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_newer", 3_000, "后面又问了一句"),
+    ])];
+    let value = continue_value(&platform).await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("这张卡已经过期，会话已经继续过了"),
+        "a newer user message outranks the live status"
+    );
+
+    wait_for_card_update(
+        &platform,
+        "the stale card's repaint",
+        CardUpdates::Latest,
+        |card| card_text(card).contains("这张卡已经过期，会话已经继续过了"),
+    )
+    .await;
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Error),
+        "the ended card is not re-attached"
+    );
+    let repainted = platform.updated_cards().await.last().cloned().unwrap();
+    assert!(
+        card_buttons(&repainted).is_empty(),
+        "the stale card loses its Continue button: {repainted}"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a live run is never prompted: {:?}",
+        backend.prompt_calls.lock().await
+    );
+}
+
+/// The same refusal after a restart: no card to repaint, so the ack carries the
+/// marker and the live run is never attached to the older clicked card.
+#[tokio::test]
+async fn a_live_session_with_a_newer_user_message_after_a_restart_is_refused_as_stale() {
+    use crate::backend::types::SessionStatus;
+
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Busy))
+        .await;
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_newer", 3_000, "后面又问了一句"),
+    ])];
+    let value = continue_value(&platform).await;
+    // A fresh process: only the button value and the durable mapping survive.
+    app.cards_handle().remove("ses_test").await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("这张卡已经过期，会话已经继续过了"),
+        "a newer user message outranks the live status"
+    );
+    let card = result
+        .card
+        .expect("the ack replaces the clicked card, so its button goes");
+    assert!(
+        card_buttons(&card).is_empty(),
+        "the stale ack offers no Continue button: {card}"
+    );
+    assert!(
+        !app.cards_handle().has("ses_test").await,
+        "no card is seeded for the newer run"
+    );
+    assert!(
+        platform
+            .updated_cards()
+            .await
+            .iter()
+            .all(|card| !card_header(card).contains(vocab::PHASE_RESPONDING)),
+        "the older card never enters a live phase"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a live run is never prompted: {:?}",
+        backend.prompt_calls.lock().await
+    );
+}
+
 /// A refused (stale) Continue gives its **card** claim back (ADR-0120): the
 /// repaint that retires the button can itself be refused — a rate-limited PATCH
 /// leaves the old button on screen — so a held claim would answer its every
