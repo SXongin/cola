@@ -4688,8 +4688,10 @@ impl Turn {
     /// (ADR-0120). The card is stamped only when it is still the SAME ending
     /// the button belonged to (its accumulated anchor equals the clicked
     /// `anchor`), so a click racing a newer Turn cannot strip the new card's
-    /// action. A missing accumulator (a fresh process) has nothing to repaint;
-    /// the click still answered with its toast.
+    /// action. Returns whether a card was stamped and flushed; `false` (no
+    /// in-memory card — a fresh process — or a different ending) leaves the
+    /// caller to retire the clicked message through the callback response's own
+    /// card.
     pub(crate) async fn mark_continue_stale(
         cards: &CardsHandle,
         session_id: &str,
