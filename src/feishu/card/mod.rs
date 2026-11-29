@@ -66,6 +66,14 @@ pub enum CardState {
     /// Continue. Distinct from `Stopped` (the operator's own deliberate
     /// `/stop`) and from `Error` (a genuine agent/provider failure).
     Interrupted,
+    /// A card whose run cola stopped hearing from (ADR-0120, #1242): no full
+    /// read pair answered for the grace, so cola's own observation failed —
+    /// NOT the Turn, which may still be alive and healthy. Terminal, grey,
+    /// header 「📡 已失去联系」, no failure line and no Completion Notice, and it
+    /// offers Continue: the click's read re-attaches the card when the run turns
+    /// out to still be live. Distinct from `Error` (a genuine agent/provider
+    /// failure) and from `Interrupted` (an aborted step).
+    LostContact,
     /// A failed card whose Continue was submitted (ADR-0120): terminal, all
     /// failed content preserved, header 「↩️ 已继续」, no button. The continued
     /// attempt renders on a NEW card below it, so the record of the failure
@@ -164,6 +172,7 @@ impl CardState {
             Self::Done
                 | Self::Error
                 | Self::Interrupted
+                | Self::LostContact
                 | Self::FollowedUp
                 | Self::Stopped
                 | Self::Unreceived
@@ -222,22 +231,25 @@ impl CardState {
         !matches!(self, Self::Idle)
     }
 
-    /// Whether this state owns a recovery action: `Error` and `Interrupted`
-    /// (Continue, ADR-0120) and `Unreceived` (重新发起, #437). The card render,
-    /// the accumulator's button builder and `Turn::claim_recovery`'s contract
-    /// all read this one predicate, so the set of action-owning states cannot
-    /// drift.
+    /// Whether this state owns a recovery action: `Error`, `Interrupted` and
+    /// `LostContact` (Continue, ADR-0120) and `Unreceived` (重新发起, #437). The
+    /// card render, the accumulator's button builder and `Turn::claim_recovery`'s
+    /// contract all read this one predicate, so the set of action-owning states
+    /// cannot drift.
     pub(crate) fn offers_recovery(&self) -> bool {
-        matches!(self, Self::Error | Self::Interrupted | Self::Unreceived)
+        matches!(
+            self,
+            Self::Error | Self::Interrupted | Self::LostContact | Self::Unreceived
+        )
     }
 
-    /// Whether this state offers the Continue action (ADR-0120): an Error, and
-    /// an Interrupted step — the two endings whose run may be moved on from
-    /// (ADR-0120; `LostContact` joins them with #1242). The button render and
-    /// the click claim both read it, so they cannot disagree about what is
+    /// Whether this state offers the Continue action (ADR-0120): an Error, an
+    /// Interrupted step and a Lost contact — the endings whose run may be moved
+    /// on from (a live one is re-attached instead). The button render and the
+    /// click claim both read it, so they cannot disagree about what is
     /// continuable.
     pub(crate) fn offers_continue(&self) -> bool {
-        matches!(self, Self::Error | Self::Interrupted)
+        matches!(self, Self::Error | Self::Interrupted | Self::LostContact)
     }
 
     /// The reap's word in Session Sync's INFO line (ADR-0063): one match
@@ -250,6 +262,7 @@ impl CardState {
             Self::Done => "settled done",
             Self::Error => "settled error",
             Self::Interrupted => "settled interrupted",
+            Self::LostContact => "lost contact",
             Self::Waiting => "settled waiting",
             Self::Unreceived => "ended unreceived",
             Self::TakenOver => "collected the orphaned card",
@@ -865,6 +878,7 @@ mod tests {
             CardState::Done,
             CardState::Error,
             CardState::Interrupted,
+            CardState::LostContact,
             CardState::FollowedUp,
             CardState::Stopped,
             CardState::Waiting,
@@ -972,6 +986,29 @@ mod tests {
                 "{state:?} must not accept a Continue claim"
             );
         }
+    }
+
+    /// The Lost contact ending (ADR-0120, #1242) is cola's own failure to
+    /// observe the run, not the Turn's: terminal, grey, no phase timer, silent,
+    /// and it offers Continue so a run that turns out to still be alive is
+    /// re-attached. It is neither `Error` (a genuine agent/provider failure) nor
+    /// `Interrupted` (an aborted step): the run may be perfectly healthy, cola
+    /// just stopped hearing from it.
+    #[test]
+    fn the_lost_contact_ending_is_terminal_silent_and_continuable() {
+        assert!(CardState::LostContact.is_terminal());
+        assert!(!CardState::LostContact.is_render_owned());
+        assert!(CardState::LostContact.overrides_awaiting());
+        assert!(!CardState::LostContact.shows_phase_timer());
+        assert!(CardState::LostContact.offers_recovery());
+        assert!(CardState::LostContact.offers_continue());
+        assert_eq!(CardState::LostContact.reap_word(), "lost contact");
+        assert_ne!(
+            CardState::LostContact,
+            CardState::Error,
+            "a Turn failure and cola's blindness are different endings"
+        );
+        assert_ne!(CardState::LostContact, CardState::Interrupted);
     }
 
     /// The collected waiting states (ADR-0059) are terminal — the card stops

@@ -164,8 +164,9 @@ fn final_ending(ending: Disposition) -> Disposition {
     match ending {
         Disposition::Waiting => Disposition::Waiting,
         Disposition::Unreceived => Disposition::Unreceived,
-        // The merged loop's own graces: a wedged Backend and an
-        // unreconcilable panel end the card Error, never a false ✅.
+        // The merged loop's own graces: a wedged Backend ends the card Lost
+        // contact (cola's own blindness, never a false ✅ and never a Turn
+        // failure) and an unreconcilable panel ends it Error.
         Disposition::LostContact => Disposition::LostContact,
         Disposition::StuckPanel => Disposition::StuckPanel,
         // An interrupted step keeps its own ending: nothing failed, so it must
@@ -196,8 +197,9 @@ enum DrainState {
     /// 「⚠️ 这条消息未被接收」, never ✅.
     Unreceived,
     /// No full read pair answered for the follow grace: the Backend is wedged
-    /// (#284/#386). The merged unbounded drain ends the card Error here rather
-    /// than observing forever.
+    /// (#284/#386). The merged unbounded drain ends the card **Lost contact**
+    /// here — cola's own blindness, not a Turn failure (#1242) — rather than
+    /// observing forever.
     LostContact,
     /// A readable, settled card still carries a live `⏳` panel past the grace
     /// (a crash-orphaned call, #386): the card ends Error rather than a false
@@ -3981,9 +3983,10 @@ impl Turn {
             .filter(|card| {
                 let state = card.acc.card_state();
                 // A terminal card can still carry an unanswered
-                // Permission/Question (LostContact / StuckPanel end the Turn
-                // in Error). Stamping it would strip the only answerable
-                // controls, so it is not supersedable.
+                // Permission/Question (LostContact keeps its controls — the run
+                // may be alive — and StuckPanel ends in Error). Stamping it
+                // would strip the only answerable controls, so it is not
+                // supersedable.
                 card.acc.live_request_ids().is_empty()
                     && !card.owes_continuation()
                     && (*state == crate::feishu::card::CardState::Idle || state.offers_recovery())

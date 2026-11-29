@@ -520,6 +520,10 @@ pub(crate) fn header_title_and_template(
         // An interrupted step (ADR-0120): nothing failed, the run just stopped
         // — grey like the other not-failure ends, never ❌. It offers Continue.
         CardState::Interrupted => ("⏸ 已中断".to_string(), "grey"),
+        // cola's own observation failed, not the Turn (ADR-0120, #1242): grey
+        // like the other not-failure ends, never ❌, and it offers Continue —
+        // the click's read re-attaches a run that turns out to still be alive.
+        CardState::LostContact => ("📡 已失去联系".to_string(), "grey"),
         CardState::FollowedUp => ("↩️ 已继续".to_string(), "grey"),
         CardState::Stopped => ("⏹ 已停止".to_string(), "grey"),
         // The Turn's Execution ended but its Background Tasks are still live
@@ -1460,6 +1464,51 @@ mod tests {
         );
     }
 
+    /// The Lost contact ending (ADR-0120, #1242): grey 「📡 已失去联系」 — not
+    /// the ❌ a genuine Turn failure wears — with no phase timer even when a
+    /// progress read carries an elapsed value, and it renders the Continue
+    /// button it is handed (a live run is re-attached from that click).
+    #[test]
+    fn lost_contact_card_is_grey_timerless_and_offers_continue() {
+        let card = CardBuilder::new()
+            .with_state(CardState::LostContact)
+            .with_text("做到一半的内容…")
+            .with_progress(HeaderProgress {
+                awaiting: AwaitingAction::Permission,
+                elapsed: Some(83),
+                ..Default::default()
+            })
+            .with_recovery_buttons(vec![CardActionButton {
+                text: "▶️ 继续".to_string(),
+                kind: "primary",
+                value: serde_json::json!({ "action": "continue", "session_id": "ses_1" }),
+            }])
+            .build();
+        assert_eq!(card["header"]["template"].as_str().unwrap(), "grey");
+        assert_eq!(
+            card["header"]["title"]["content"].as_str().unwrap(),
+            "📡 已失去联系"
+        );
+        assert!(
+            card.to_string().contains("做到一半的内容…"),
+            "the content stays on the card: {card}"
+        );
+        assert!(
+            !card
+                .to_string()
+                .contains(&format!("📡 已失去联系 {}", fmt_elapsed(83))),
+            "an ended card shows no live phase timer: {card}"
+        );
+        assert!(
+            card["body"]["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|element| element["tag"] == "button"),
+            "a LostContact card renders its Continue button: {card}"
+        );
+    }
+
     /// The Unreceived ending's recovery (ADR-0062, #437): the card offers
     /// 「重新发起」 — `action: "resume"` carrying the session — while keeping
     /// whatever content the turn rendered. The button's own name and action are
@@ -1530,7 +1579,12 @@ mod tests {
                 "{state:?} must not render a recovery button: {card}"
             );
         }
-        for state in [CardState::Error, CardState::Interrupted, CardState::Unreceived] {
+        for state in [
+            CardState::Error,
+            CardState::Interrupted,
+            CardState::LostContact,
+            CardState::Unreceived,
+        ] {
             let card = CardBuilder::new()
                 .with_state(state.clone())
                 .with_recovery_buttons(vec![CardActionButton {
@@ -1648,6 +1702,7 @@ mod tests {
         for (state, title) in [
             (CardState::Error, "❌ 出错"),
             (CardState::Interrupted, "⏸ 已中断"),
+            (CardState::LostContact, "📡 已失去联系"),
             (CardState::Done, "✅ 完成"),
             (CardState::Stopped, "⏹ 已停止"),
             (CardState::Waiting, vocab::WAITING_BACKGROUND_CHIP),

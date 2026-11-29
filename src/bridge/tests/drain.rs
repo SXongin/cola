@@ -1019,11 +1019,12 @@ async fn a_stop_landing_mid_tick_finalizes_stopped_not_done() {
     assert_no_further_rendering(&backend, &platform).await;
 }
 
-/// A follow whose Backend reads hang ends in the lost-contact Error: the card
+/// A follow whose Backend reads hang ends in Lost contact (#1242): the card
 /// never sits on an eternal "streaming" state over a run cola cannot see
-/// (#284/#386).
+/// (#284/#386), and it does not accuse the Turn of failing either — cola lost
+/// sight of a run that may still be alive.
 #[tokio::test]
-async fn a_hung_backend_ends_the_drain_in_error() {
+async fn a_hung_backend_ends_the_drain_in_lost_contact() {
     let _wd = test_work_dir();
     let (_dir, app, backend, platform) = busy_supplement_app(50).await;
     run_to_panel(&app, &platform).await;
@@ -1034,20 +1035,26 @@ async fn a_hung_backend_ends_the_drain_in_error() {
     backend.hang_transcript_reads(100);
 
     let started = std::time::Instant::now();
-    wait_for_card_header(&platform, "出错").await;
+    wait_for_card_header(&platform, "已失去联系").await;
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "the hung read must end at the grace, not the per-read bound"
     );
     wait_for_guard_release(&app).await;
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::LostContact),
+        "a wedged Backend is cola's own blindness, never a Turn failure"
+    );
     let final_card = platform.updated_cards().await.last().cloned().unwrap();
+    assert_eq!(card_header(&final_card), "📡 已失去联系");
+    assert!(
+        !card_text(&final_card).contains("**错误**"),
+        "lost contact records no failure line: {final_card}"
+    );
     assert!(
         !card_header(&final_card).contains("完成"),
         "never Done under a hung run"
-    );
-    assert!(
-        card_text(&final_card).contains("失去联系"),
-        "the lost-contact copy: {final_card}"
     );
     assert_no_further_rendering(&backend, &platform).await;
 }
@@ -1058,8 +1065,8 @@ async fn a_hung_backend_ends_the_drain_in_error() {
 /// full read pair (`contact == false`). The Complete state comes only from the
 /// readable transcript, and the unreadable status must not be read as "the run
 /// ended": the card must NOT be stamped ✅ over the live panel; the lost-contact
-/// grace ends it in error instead. (The hung-backend test hangs the transcript
-/// too, so it never exercises this half.)
+/// grace ends it Lost contact instead (#1242). (The hung-backend test hangs the
+/// transcript too, so it never exercises this half.)
 #[tokio::test]
 async fn a_settled_read_over_an_unanswered_status_does_not_finalize_done() {
     let _wd = test_work_dir();
@@ -1071,7 +1078,7 @@ async fn a_settled_read_over_an_unanswered_status_does_not_finalize_done() {
     // now fails: the tick is not a full read pair, so the ending is not real.
     backend.session_status_fails.store(true, Ordering::SeqCst);
 
-    wait_for_card_header(&platform, "出错").await;
+    wait_for_card_header(&platform, "已失去联系").await;
     wait_for_guard_release(&app).await;
     let final_card = platform.updated_cards().await.last().cloned().unwrap();
     assert!(
@@ -1090,9 +1097,9 @@ async fn a_settled_read_over_an_unanswered_status_does_not_finalize_done() {
 /// idle boundary with a live Background Task), but `session_status` never
 /// answers — so no tick is a full read pair. The `Waiting` decision comes only
 /// from the transcript; yielding it would end the run *before* the lost-contact
-/// grace, contradicting #603's "a lost-contact run still ends in error at the
-/// grace". The grace owns the state: the card stays live (never 「等待后台任务」)
-/// and ends Error with the lost-contact copy.
+/// grace, contradicting #603's "a lost-contact run still ends in its own
+/// ending at the grace". The grace owns the state: the card stays live (never
+/// 「等待后台任务」) and ends Lost contact (#1242).
 #[tokio::test]
 async fn an_unreadable_status_never_yields_a_waiting_card() {
     let _wd = test_work_dir();
@@ -1130,8 +1137,8 @@ async fn an_unreadable_status_never_yields_a_waiting_card() {
         "the drain keeps observing instead of yielding"
     );
 
-    // The grace then ends the run in error with the lost-contact copy.
-    wait_for_card_header(&platform, "出错").await;
+    // The grace then ends the run Lost contact: cola lost sight of it.
+    wait_for_card_header(&platform, "已失去联系").await;
     let result = tokio::time::timeout(Duration::from_secs(5), turn)
         .await
         .expect("the lost-contact grace must end the turn")
@@ -1203,20 +1210,17 @@ async fn a_successful_read_resets_the_lost_contact_grace() {
             .updated_cards()
             .await
             .iter()
-            .any(|c| card_header(c).contains("出错")),
+            .any(|c| card_header(c).contains("已失去联系")),
         "a flap shorter than the grace must not end the card: {:?}",
         platform.updated_cards().await
     );
 
     // The same outage sustained without a full answer ends it.
     backend.hang_transcript_reads(100);
-    wait_for_card_header(&platform, "出错").await;
+    wait_for_card_header(&platform, "已失去联系").await;
     wait_for_guard_release(&app).await;
     let final_card = platform.updated_cards().await.last().cloned().unwrap();
-    assert!(
-        card_text(&final_card).contains("失去联系"),
-        "the lost-contact copy: {final_card}"
-    );
+    assert_eq!(card_header(&final_card), "📡 已失去联系");
     assert_no_further_rendering(&backend, &platform).await;
 }
 
@@ -1345,21 +1349,18 @@ async fn a_pending_permission_waits_past_the_grace_without_error() {
 }
 
 /// The wait is not a shield for a lost Backend (#386): a wait whose reads
-/// stopped answering still ends in the lost-contact Error — a stale pending
-/// record must not suspend the fallback forever.
+/// stopped answering still ends Lost contact (#1242) — a stale pending record
+/// must not suspend the fallback forever.
 #[tokio::test]
-async fn a_pending_wait_with_lost_contact_still_ends_in_error() {
+async fn a_pending_wait_with_lost_contact_still_ends_in_lost_contact() {
     let _wd = test_work_dir();
     let (_dir, app, backend, platform) = pending_permission_app().await;
 
     backend.hang_transcript_reads(100);
-    wait_for_card_header(&platform, "出错").await;
+    wait_for_card_header(&platform, "已失去联系").await;
     wait_for_guard_release(&app).await;
     let final_card = platform.updated_cards().await.last().cloned().unwrap();
-    assert!(
-        card_text(&final_card).contains("失去联系"),
-        "the lost-contact copy under a wait: {final_card}"
-    );
+    assert_eq!(card_header(&final_card), "📡 已失去联系");
     assert_no_further_rendering(&backend, &platform).await;
 }
 
@@ -3217,7 +3218,7 @@ async fn a_continuing_stream_on_a_failed_status_read_still_finalizes_at_the_grac
     // turn must finalize and release the guard within the bound, never chase the
     // stream forever.
     let finalized = tokio::time::timeout(Duration::from_secs(2), async {
-        wait_for_card_header(&platform, "出错").await;
+        wait_for_card_header(&platform, "已失去联系").await;
         wait_for_guard_release(&app).await;
     })
     .await;
@@ -3231,9 +3232,10 @@ async fn a_continuing_stream_on_a_failed_status_read_still_finalizes_at_the_grac
         .unwrap()
         .unwrap();
     let final_card = platform.updated_cards().await.last().cloned().unwrap();
-    assert!(
-        card_text(&final_card).contains("失去联系"),
-        "a lost-contact run still ends in error at the grace: {final_card}"
+    assert_eq!(
+        card_header(&final_card),
+        "📡 已失去联系",
+        "a lost-contact run still ends in its own ending at the grace: {final_card}"
     );
 }
 

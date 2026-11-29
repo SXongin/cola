@@ -3362,16 +3362,13 @@ async fn an_unreadable_status_never_settles_a_wake_before_the_grace() {
         !card_header(&live).contains("✅"),
         "no ending may be claimed from a broken status read: {live}"
     );
-    assert!(!card_header(&live).contains("出错"), "{live}");
+    assert!(!card_header(&live).contains("已失去联系"), "{live}");
 
-    // The grace then ends it Error with the lost-contact copy, not Done from
-    // the transcript.
-    wait_for_card_header(&platform, "出错").await;
+    // The grace then ends it Lost contact — cola's own blindness, not a Turn
+    // failure (#1242) — never Done from the transcript.
+    wait_for_card_header(&platform, "已失去联系").await;
     let last = platform.updated_cards().await.last().cloned().unwrap();
-    assert!(
-        card_text(&last).contains("失去联系"),
-        "the lost-contact copy: {last}"
-    );
+    assert_eq!(card_header(&last), "📡 已失去联系");
 }
 
 /// ADR-0059's routing key, waiting-window half: the waiting yield left the
