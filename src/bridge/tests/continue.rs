@@ -1,0 +1,462 @@
+//! Continue replaces Retry (ADR-0120, ticket #1238): the one recovery action a
+//! stopped Turn offers. These tests drive the real click seam (`host_action`)
+//! against the scripted Backend and assert the external facts — which prompts
+//! reached the Backend (text + id), what the cards say, what was toasted.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use crate::backend::{MessageRole, SessionTranscript, TranscriptMessage};
+use crate::bridge::test_support::*;
+use crate::bridge::turn::{PromptContext, Turn};
+use crate::config::ThreadKey;
+use crate::feishu::card::{CONTINUE_PROMPT, CardState, vocab};
+
+use super::drain::{assistant, user};
+
+/// The failed Turn's anchor user message. It is the id cola submitted, so the
+/// accumulator captures its server time as the Turn anchor (and the button
+/// carries it).
+const ANCHOR: &str = "msg_cola_failed";
+
+/// The fallback id the recording platform assigns every replied card.
+const CARD_ID: &str = "msg_reply";
+
+/// The failed Turn's assistant message: it rendered content and records the
+/// provider failure that ended the card `Error`.
+fn failed_message() -> TranscriptMessage {
+    let mut message = typed_message(
+        "msg_a_failed",
+        MessageRole::Assistant,
+        Some(2_000),
+        vec![text_part("失败之前的内容 FAILED_TEXT")],
+    );
+    message.error = Some("provider 503".into());
+    message
+}
+
+/// The scripted window the failed Turn settled in: the anchor user message plus
+/// the failed assistant reply.
+fn failed_window(anchor: &str) -> SessionTranscript {
+    SessionTranscript::new(vec![user(anchor, 1_000, "hi"), failed_message()])
+}
+
+/// The context of the attempt under test, with a specific `msg_cola_` id.
+fn context(session_id: &str, text: &str, cola_message_id: Option<&str>) -> PromptContext {
+    PromptContext {
+        session_id: session_id.into(),
+        thread_key: ThreadKey::new("chat_1".into(), "chat_1".into()),
+        text: text.into(),
+        message_id: "msg_1".into(),
+        subtitle: "p2p".into(),
+        is_recovery: false,
+        requester_open_id: None,
+        is_group: false,
+        cola_message_id: cola_message_id.map(str::to_string),
+        files: Vec::new(),
+        skills: Vec::new(),
+        advisory_live: false,
+    }
+}
+
+/// An app whose `ses_test` Turn already failed, leaving the Error card with a
+/// Continue button. The Backend serves [`failed_window`] for every transcript
+/// read and the session reads idle unless the test says otherwise.
+async fn error_card_app() -> (
+    tempfile::TempDir,
+    Arc<App>,
+    Arc<MockBackend>,
+    Arc<RecordingPlatform>,
+    Arc<tokio::sync::Semaphore>,
+) {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.fail_prompts(1, "Simulated provider failure");
+    mock.given_transcript("ses_test", vec![failed_window(ANCHOR)]);
+    let gate = mock.hold_prompts();
+    let backend = Arc::new(mock);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
+    seed_session(&app, "ses_test", "/work").await;
+    app.turn_render_poll_ms.store(5, Ordering::Relaxed);
+    app.turn_follow_read_timeout_ms.store(50, Ordering::Relaxed);
+
+    // The initial failed prompt must run; only the continuation is held.
+    gate.add_permits(1);
+    Turn::run(&app.turn_handles(), context("ses_test", "hi", Some(ANCHOR)))
+        .await
+        .unwrap();
+    wait_for_card_update(&platform, "the Error card", CardUpdates::Latest, |card| {
+        card_header(card) == "❌ 出错" && card_text(card).contains("FAILED_TEXT")
+    })
+    .await;
+    (dir, app, backend, platform, gate)
+}
+
+/// The last rendered Error card's Continue button value.
+async fn continue_value(platform: &RecordingPlatform) -> serde_json::Value {
+    let card = platform
+        .updated_cards()
+        .await
+        .last()
+        .cloned()
+        .expect("the failed prompt rendered a card");
+    card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "continue")
+        .unwrap_or_else(|| panic!("the Error card offers Continue: {card}"))["value"]
+        .clone()
+}
+
+/// Wait until the Backend recorded `len` prompt ids, returning them.
+async fn prompt_ids_at(
+    ids: &Arc<tokio::sync::Mutex<Vec<Option<String>>>>,
+    len: usize,
+) -> Vec<Option<String>> {
+    wait_for(&format!("the Backend records {len} prompt ids"), || async {
+        let current = ids.lock().await.clone();
+        (current.len() >= len).then_some(current)
+    })
+    .await
+}
+
+/// AC4: clicking Continue on an idle Session submits exactly one prompt equal to
+/// [`CONTINUE_PROMPT`] under a fresh `msg_cola_` id, and the failed card becomes
+/// `FollowedUp` with no button and the line pointing at the new card.
+#[tokio::test]
+async fn continue_on_an_idle_session_submits_the_fixed_prompt_on_a_new_id() {
+    let (_dir, app, backend, platform, gate) = error_card_app().await;
+    let prompt_calls = backend.prompt_calls.clone();
+    let prompt_ids = backend.prompt_message_ids.clone();
+    let value = continue_value(&platform).await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("正在继续..."));
+    assert!(result.card.is_none(), "the ack must not replace the failed card");
+
+    let ids = prompt_ids_at(&prompt_ids, 2).await;
+    assert_eq!(
+        prompt_calls.lock().await.clone(),
+        vec!["hi".to_string(), CONTINUE_PROMPT.to_string()],
+        "exactly one synthetic Continue prompt after the failed original"
+    );
+    let first = ids[0].clone().expect("the first prompt carries an id");
+    let continued = ids[1].clone().expect("the Continue prompt carries an id");
+    assert!(
+        continued.starts_with("msg_cola_"),
+        "Continue self-identifies: {continued}"
+    );
+    assert_ne!(first, continued, "Continue always mints a fresh id");
+
+    wait_for_card_update(
+        &platform,
+        "the FollowedUp failed card",
+        CardUpdates::Any,
+        |card| card_header(card) == "↩️ 已继续",
+    )
+    .await;
+    let followed_up = platform
+        .updated_cards()
+        .await
+        .into_iter()
+        .find(|card| card_header(card) == "↩️ 已继续")
+        .expect("the FollowedUp card was recorded");
+    assert!(
+        card_text(&followed_up).contains("已继续，见下方新卡片"),
+        "the failed card points at the new one: {followed_up}"
+    );
+    assert!(
+        card_buttons(&followed_up).is_empty(),
+        "a FollowedUp card offers no button: {followed_up}"
+    );
+    gate.add_permits(1);
+}
+
+/// The button payload is exactly the action, the session, the Turn anchor and
+/// the directory: no prompt, no skills, no reply target (#510 / AC10).
+#[tokio::test]
+async fn the_continue_button_carries_action_session_anchor_and_directory() {
+    let (_dir, _app, _backend, platform, _gate) = error_card_app().await;
+    let card = platform.updated_cards().await.last().cloned().unwrap();
+    let button = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["action"] == "continue")
+        .expect("the Error card offers Continue");
+    assert_eq!(button["text"]["content"].as_str().unwrap(), "▶️ 继续");
+    assert_eq!(
+        value_keys(&button["value"]),
+        ["action", "anchor", "directory", "session_id"],
+        "the Continue payload is exactly these keys: {}",
+        button["value"]
+    );
+    assert_eq!(button["value"]["session_id"], "ses_test");
+    assert_eq!(button["value"]["directory"], "/work");
+    assert_eq!(
+        value_keys(&button["value"]["anchor"]),
+        ["created_ms", "message_id"],
+        "the anchor is the Turn's message identity plus its server time: {}",
+        button["value"]["anchor"]
+    );
+    assert_eq!(button["value"]["anchor"]["message_id"], ANCHOR);
+    assert_eq!(button["value"]["anchor"]["created_ms"], 1_000);
+}
+
+/// AC5: a live Session is re-attached, never prompted, and the card leaves its
+/// terminal Error state.
+#[tokio::test]
+async fn continue_on_a_live_session_reattaches_and_submits_nothing() {
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    backend
+        .set_session_status("ses_test", Some(crate::backend::types::SessionStatus::Busy))
+        .await;
+    let value = continue_value(&platform).await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("已重新接入运行"));
+
+    wait_for_card_update(
+        &platform,
+        "the re-attached live card",
+        CardUpdates::Latest,
+        |card| card_header(card).contains(vocab::PHASE_RESPONDING),
+    )
+    .await;
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a live run must never be prompted: {:?}",
+        backend.prompt_calls.lock().await
+    );
+    assert_ne!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Error),
+        "the card leaves its terminal state on a re-attach"
+    );
+}
+
+/// AC6: an anchor older than the Session's newest user message submits nothing,
+/// returns the stale toast and repaints the card without the button.
+#[tokio::test]
+async fn continue_with_a_stale_anchor_is_refused_and_repaints_without_the_button() {
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    // A user message newer than the clicked card's anchor: the conversation
+    // has already moved on.
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_newer", 3_000, "后面又问了一句"),
+    ])];
+    let value = continue_value(&platform).await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("这张卡已经过期，会话已经继续过了"));
+
+    wait_for_card_update(
+        &platform,
+        "the stale card's repaint",
+        CardUpdates::Latest,
+        |card| card_text(card).contains("这张卡已经过期，会话已经继续过了"),
+    )
+    .await;
+    let repainted = platform.updated_cards().await.last().cloned().unwrap();
+    assert_eq!(
+        card_header(&repainted),
+        "❌ 出错",
+        "the ending itself is unchanged"
+    );
+    assert!(
+        card_buttons(&repainted).is_empty(),
+        "the stale card loses its Continue button: {repainted}"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a stale click submits nothing: {:?}",
+        backend.prompt_calls.lock().await
+    );
+}
+
+/// AC10: with no accumulator (a fresh process) the click still submits
+/// [`CONTINUE_PROMPT`] from the button value and the durable session mapping.
+#[tokio::test]
+async fn continue_without_an_accumulator_still_submits_the_prompt() {
+    let (_dir, app, backend, platform, gate) = error_card_app().await;
+    let value = continue_value(&platform).await;
+    let prompt_calls = backend.prompt_calls.clone();
+    let prompt_ids = backend.prompt_message_ids.clone();
+    // A fresh process: the in-memory card map is empty, only the durable
+    // session mapping (and the clicked card's own id) survive.
+    app.cards_handle().remove("ses_test").await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("正在继续..."));
+
+    let ids = prompt_ids_at(&prompt_ids, 2).await;
+    assert_eq!(
+        prompt_calls.lock().await.clone(),
+        vec!["hi".to_string(), CONTINUE_PROMPT.to_string()],
+        "the click needs only the button value + the durable mapping"
+    );
+    let first = ids[0].clone().unwrap();
+    let continued = ids[1].clone().unwrap();
+    assert_ne!(first, continued, "Continue always mints a fresh id");
+    gate.add_permits(1);
+}
+
+/// A double click submits once; the second click is refused with its own toast.
+#[tokio::test]
+async fn a_double_click_submits_only_once() {
+    let (_dir, app, backend, platform, gate) = error_card_app().await;
+    let prompt_ids = backend.prompt_message_ids.clone();
+    let value = continue_value(&platform).await;
+
+    let first = app
+        .host_action_on_message(value.clone(), CARD_ID)
+        .await
+        .expect("the first click acks");
+    let second = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the second click is answered too, never silent");
+    assert_eq!(first.toast.as_deref(), Some("正在继续..."));
+    assert_eq!(second.toast.as_deref(), Some("正在继续，请稍候"));
+
+    let ids = prompt_ids_at(&prompt_ids, 2).await;
+    assert_eq!(ids.len(), 2, "exactly one Continue submit: {ids:?}");
+    gate.add_permits(1);
+}
+
+/// The retired `retry` value on a pre-upgrade card toasts and submits nothing
+/// (the bug this ticket removes was its silence).
+#[tokio::test]
+async fn a_pre_upgrade_retry_callback_toasts_and_submits_nothing() {
+    let (_dir, app, backend, _platform, _gate) = error_card_app().await;
+    let (result, logs) = capture_logs(app.host_action_on_message(
+        serde_json::json!({ "action": "retry", "session_id": "ses_test" }),
+        CARD_ID,
+    ))
+    .await;
+    let result = result.expect("a pre-upgrade callback is answered");
+    assert_eq!(result.toast.as_deref(), Some("这张卡来自旧版本，请重新发送消息"));
+    assert!(logs.contains("pre-upgrade"), "the refusal is logged: {logs}");
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "nothing may be submitted for a pre-upgrade card"
+    );
+}
+
+/// A Continue callback with no anchor cannot decide freshness; it refuses with
+/// its own typed WARN and toast.
+#[tokio::test]
+async fn continue_without_an_anchor_toasts_and_submits_nothing() {
+    let (_dir, app, backend, _platform, _gate) = error_card_app().await;
+    let (result, logs) = capture_logs(app.host_action_on_message(
+        serde_json::json!({ "action": "continue", "session_id": "ses_test" }),
+        CARD_ID,
+    ))
+    .await;
+    let result = result.expect("the click is answered");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("这张卡缺少继续所需的信息，请重新发送消息")
+    );
+    assert!(
+        logs.contains("carries no usable anchor"),
+        "the refusal is typed: {logs}"
+    );
+    assert_eq!(backend.prompt_calls.lock().await.len(), 1);
+}
+
+/// A Continue click on a card that is no longer continuable (here a Done card)
+/// toasts its own reason and submits nothing.
+#[tokio::test]
+async fn continue_on_a_non_terminal_recovery_card_toasts_wrong_state() {
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    let value = continue_value(&platform).await;
+    // The card moved on (a later Turn replaced the ending with a live one).
+    Turn::set_card_state(&app.cards_handle(), "ses_test", CardState::Done).await;
+    let (result, logs) = capture_logs(app.host_action_on_message(value, CARD_ID)).await;
+    let result = result.expect("the click is answered");
+    assert_eq!(result.toast.as_deref(), Some("这张卡已经不能继续了"));
+    assert!(
+        logs.contains("not in a continuable state"),
+        "the refusal is typed: {logs}"
+    );
+    assert_eq!(backend.prompt_calls.lock().await.len(), 1);
+}
+
+/// A click naming no routable Session is answered, never dropped.
+#[tokio::test]
+async fn continue_without_a_session_toasts_and_submits_nothing() {
+    let (_dir, app, backend, _platform, _gate) = error_card_app().await;
+    let (result, logs) =
+        capture_logs(app.host_action_on_message(serde_json::json!({ "action": "continue" }), CARD_ID)).await;
+    let result = result.expect("the click is answered");
+    assert_eq!(result.toast.as_deref(), Some("无法继续：找不到这个会话"));
+    assert!(
+        logs.contains("names no routable session"),
+        "the refusal is typed: {logs}"
+    );
+    assert_eq!(backend.prompt_calls.lock().await.len(), 1);
+}
+
+/// A promptless external Error offers no Continue button at all (#568): there
+/// is nothing to resume from the Host's side.
+#[tokio::test]
+async fn a_promptless_error_card_offers_no_continue_button() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    let mut failed = assistant(2_000, "外部运行失败");
+    failed.error = Some("provider 503".into());
+    backend.given_transcript(
+        "ses_test",
+        vec![SessionTranscript::new(vec![
+            user("msg_user", 1_000, "跑一下"),
+            failed,
+        ])],
+    );
+    let backend = Arc::new(backend);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend, platform.clone()).unwrap());
+    seed_session(&app, "ses_test", "/work").await;
+
+    // An external render: no prompt was recorded on the accumulator.
+    let cards = app.cards_handle();
+    Turn::seed_card(&cards, "ses_test", Some(CARD_ID)).await;
+    Turn::set_card_state(&cards, "ses_test", CardState::Error).await;
+    Turn::set_turn_anchor(
+        &cards,
+        "ses_test",
+        &crate::backend::TurnAnchor {
+            message_id: crate::backend::MessageId::new("msg_user"),
+            created_ms: 1_000,
+        },
+    )
+    .await;
+    Turn::flush_card(&cards, "ses_test").await;
+
+    let card = platform.updated_cards().await.last().cloned().unwrap();
+    assert_eq!(card_header(&card), "❌ 出错");
+    assert!(
+        card_buttons(&card).is_empty(),
+        "a promptless external Error offers no dead Continue: {card}"
+    );
+}

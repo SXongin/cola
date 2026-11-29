@@ -15,7 +15,7 @@
 //! never a 承接 line, never a second card. Either path ends through the single
 //! settle decision: ✅ at
 //! the true end, ❌ for a settled failure (the request's own in-place card keeps
-//! its ordinary Retry, ADR-0066), ⏹ 已停止 for `/stop`, or the waiting yield
+//! its ordinary Continue, ADR-0066), ⏹ 已停止 for `/stop`, or the waiting yield
 //! when the Wake backgrounded work of its own.
 //!
 //! A shell/subagent completion that lands in an already-live card leaves the
@@ -401,7 +401,7 @@ async fn name_request_card(app: &Arc<App>) {
 
 /// The one Completion Notice a scenario sent: exactly one, replying to the
 /// request's message (`msg_1`) — the shape every notice assertion shares. The
-/// COPY stays with the scenario (已完成, 已停止, the ❌ retry line), so the
+/// COPY stays with the scenario (已完成, 已停止, the neutral ❌ line), so the
 /// helper dedupes the shape without hiding what each test pins.
 async fn one_notice(platform: &RecordingPlatform) -> (String, String, Option<String>, String) {
     let mut notices = platform.completion_notices().await;
@@ -2347,13 +2347,14 @@ async fn a_stop_during_a_resumed_run_finalizes_stopped() {
     );
 }
 
-/// Failure keeps Retry on an in-place resume (ADR-0066): the resumed card is
-/// the REQUEST's own — it still carries its prompt and its reply target — so a
-/// failed resumed run ends ❌ on it with the ordinary #391 重试, which is
-/// exactly what the ❌ notice's 「可点击卡片上的「重试」」 copy promises. The ❌
-/// notice fires once, on the request's own card, per the ordinary rules.
+/// Failure keeps Continue on an in-place resume (ADR-0066, ADR-0120): the
+/// resumed card is the REQUEST's own — it still carries its prompt, its Turn
+/// anchor and its reply target — so a failed resumed run ends ❌ on it with the
+/// ordinary Continue. The ❌ notice is neutral now, since it cannot promise a
+/// control the card may have followed up. The notice fires once, on the
+/// request's own card, per the ordinary rules.
 #[tokio::test]
-async fn a_failed_in_place_resume_keeps_retry() {
+async fn a_failed_in_place_resume_keeps_continue() {
     let _wd = test_work_dir();
     let waiting = yielding_shell_transcript();
     let (_dir, app, backend, platform) = scripted_app(vec![waiting], Some(SessionStatus::Idle)).await;
@@ -2386,7 +2387,7 @@ async fn a_failed_in_place_resume_keeps_retry() {
     .await;
 
     // The ❌ lands on the RESUMED card — the request's own — which still
-    // carries its prompt, so its ordinary Retry stays actionable.
+    // carries its prompt and anchor, so its ordinary Continue stays actionable.
     let errored = patches_to(&platform, "om_waiting")
         .await
         .pop()
@@ -2402,8 +2403,8 @@ async fn a_failed_in_place_resume_keeps_retry() {
     assert!(
         card_buttons(&errored)
             .iter()
-            .any(|button| button["value"]["action"] == "retry"),
-        "the request's own card keeps its Retry: {errored}"
+            .any(|button| button["value"]["action"] == "continue"),
+        "the request's own card keeps its Continue: {errored}"
     );
     assert_eq!(
         card_posts(&platform).await,
@@ -2413,17 +2414,17 @@ async fn a_failed_in_place_resume_keeps_retry() {
     );
     let notice = one_notice(&platform).await;
     assert_eq!(
-        notice.3, "❌ 上一条请求处理出错了，可点击卡片上的「重试」。",
-        "the notice follows the card's terminal and keeps the actionable 可点击重试 line"
+        notice.3, "❌ 上一条请求处理出错了。",
+        "the notice follows the card's terminal and is neutral (ADR-0120)"
     );
 }
 
-/// The other half of the Retry rule (ADR-0059, narrowed by ADR-0066): a SPLIT
+/// The other half of the Continue rule (ADR-0059, narrowed by ADR-0066): a SPLIT
 /// continuation is armed without a user prompt, so a failed resumed run on one
-/// ends ❌ with NO Retry — there is no question to re-ask. A late Wake after
+/// ends ❌ with NO Continue — there is no question to resume. A late Wake after
 /// the card already ended ✅ is exactly the case that still splits.
 #[tokio::test]
-async fn a_failed_split_continuation_offers_no_retry() {
+async fn a_failed_split_continuation_offers_no_continue() {
     let _wd = test_work_dir();
     let done = SessionTranscript::new(vec![
         user("msg_cola_anchor", 1_000, "跑一下 CI"),
@@ -2470,8 +2471,8 @@ async fn a_failed_split_continuation_offers_no_retry() {
     assert!(
         !card_buttons(&last)
             .iter()
-            .any(|button| button["value"]["action"] == "retry"),
-        "a Wake continuation offers no Retry: {last}"
+            .any(|button| button["value"]["action"] == "continue"),
+        "a Wake continuation offers no Continue: {last}"
     );
     assert!(
         platform.completion_notices().await.is_empty(),
@@ -5171,8 +5172,8 @@ async fn a_wake_does_not_replace_a_terminal_card_with_a_live_block() {
 }
 
 /// A bare actionable `Error`/`Unreceived` card owns the only recovery control.
-/// The Wake's Fresh arm must leave it current: replacing it makes a Retry/
-/// 重新发起 click reach `claim_recovery` on a successor whose state no longer
+/// The Wake's Fresh arm must leave it current: replacing it makes a Continue/
+/// 重新发起 click reach the claim on a successor whose state no longer
 /// matches (it returns `None`), and a failed Wake send drops the successor
 /// without restoring this card (ADR-0100).
 #[tokio::test]

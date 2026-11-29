@@ -263,8 +263,8 @@ pub(super) fn realistic_card_view() -> serde_json::Value {
               "header": { "title": { "tag": "plain_text", "content": "🧰 bash" } },
               "elements": [
                   { "tag": "markdown", "content": "面板里的输出" },
-                  { "tag": "button", "text": { "tag": "plain_text", "content": "重试" },
-                    "value": { "action": "retry" } }
+                  { "tag": "button", "text": { "tag": "plain_text", "content": "继续" },
+                    "value": { "action": "continue" } }
               ] },
             { "tag": "form", "name": "switch_search", "elements": [
                 { "tag": "input", "name": "search" },

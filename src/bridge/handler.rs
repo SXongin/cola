@@ -42,6 +42,13 @@ const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 const CARD_STORE_BUDGET: std::time::Duration =
     crate::feishu::ws::CARD_ACK_BUDGET.saturating_sub(std::time::Duration::from_millis(600));
 
+/// How long a Continue claim survives without its pipeline releasing it
+/// (ADR-0120). The click's own decision reads are bounded by the callback's ack
+/// budget, and the submission it spawns can run for the whole Turn, so the
+/// claim is deliberately longer than that window: it guards the decision, and
+/// an expired one only means a later click gets to decide again.
+const CONTINUE_CLAIM_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// The toast for a card callback that found its store lock still held at
 /// `CARD_STORE_BUDGET`: nothing was mutated, so no pending was declared.
 pub(crate) const CARD_STORE_TIMEOUT: &str = "⚠️ 处理超时，请重新点选（未做任何更改）";
@@ -152,8 +159,8 @@ fn omission_warning(omissions: &[Omission]) -> String {
 
 /// One bounded `session_status` read for the prompt path — the ADVISORY read
 /// that only picks a new Turn's opening line (ADR-0062, ADR-0109: the prompt
-/// router routes on the held guard alone) — and the retry matrix read through
-/// it, so the two can never drift in bound or failure policy. `what` labels the
+/// router routes on the held guard alone) — and the Continue click, so the two
+/// can never drift in bound or failure policy. `what` labels the
 /// read in the bounded-call timeout log; both callers pass the same injected
 /// per-read bound (`TurnConfig::follow_read_timeout_ms`).
 ///
@@ -161,9 +168,9 @@ fn omission_warning(omissions: &[Omission]) -> String {
 /// status kind (each warned once here). A successful read always yields a
 /// status — absence from the server's map means idle. The callers own the
 /// direction: the advisory read treats unknown as NOT live (the ordinary
-/// loading card; a read may never invent a live Execution), while the retry
-/// matrix submits a fresh id (the click must always have an effect).
-async fn read_session_status(
+/// loading card; a read may never invent a live Execution), while Continue
+/// treats unknown as idle and submits (the click must always have an effect).
+pub(crate) async fn read_session_status(
     what: &str,
     timeout_ms: u64,
     backend: &Arc<dyn crate::backend::Backend>,
@@ -563,6 +570,14 @@ pub struct App {
     /// File Message guard (#801): one artifact per Turn per process, with the
     /// `Sending` claim making concurrent clicks a no-op.
     turn_diff_sends: Arc<std::sync::Mutex<indexmap::IndexMap<(String, String), TurnDiffSendState>>>,
+    /// The in-process claim on a Continue click, keyed by Session (ADR-0120).
+    /// `Turn::claim_recovery`'s card claim cannot serve a click that arrives
+    /// after a restart (no accumulator), so this claim is what stops a double
+    /// click from submitting twice in that shape too. Each entry carries the
+    /// instant it was taken; a claim older than [`CONTINUE_CLAIM_TTL`] is swept
+    /// by the next claim, so a pipeline that died without releasing cannot
+    /// wedge the button forever.
+    continue_claims: Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     /// Weak self-reference, set once inside `run` (which holds the Arc). Lets
     /// the `EventSink` trait impl (which only has `&self`) recover a
     /// `&Arc<App>` to hand to the inherent methods. `Weak` so it never keeps
@@ -632,7 +647,7 @@ pub struct CardActionResult {
 /// the claimed fixture, the Chat/Topic it belongs to, the directory its reads
 /// route under, and the narrow handle bundle the spawned pipeline runs with.
 /// Built by [`App::claim_recovery_click`] and destructured by the verb module
-/// that claimed it ([`crate::bridge::card_action::retry`]).
+/// that claimed it ([`crate::bridge::card_action::resume`]).
 pub(crate) struct RecoveryClick {
     pub(crate) recovery: crate::bridge::turn::TurnRecovery,
     pub(crate) thread_key: ThreadKey,
@@ -1579,6 +1594,7 @@ impl App {
             viewer_actions_in_flight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             viewer_file_transfers_sent: Arc::new(std::sync::Mutex::new(indexmap::IndexMap::new())),
             turn_diff_sends: Arc::new(std::sync::Mutex::new(indexmap::IndexMap::new())),
+            continue_claims: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             #[cfg(test)]
             check_missing_directories: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -2586,7 +2602,7 @@ impl App {
                 text,
                 message_id,
                 subtitle,
-                is_retry: false,
+                is_recovery: false,
                 requester_open_id,
                 is_group,
                 cola_message_id: None,
@@ -2916,13 +2932,12 @@ impl App {
     }
 
     /// Run one prompt end-to-end: show a Loading card (either a fresh reply or a
-    /// reset of an existing card when retrying), stream parts via the poll loop,
-    /// then render the final Done/Error card. Shared by fresh messages and the
-    /// error-card "retry" action.
+    /// new card below a recovered one), stream parts via the poll loop, then
+    /// render the final Done/Error card. Shared by fresh messages and Continue.
     ///
     /// The coordinator builds the Turn's narrow handles here (spec #298, A1) —
     /// the Turn itself never sees the aggregate.
-    async fn run_prompt(
+    pub(crate) async fn run_prompt(
         self: &Arc<Self>,
         ctx: PromptContext,
     ) -> crate::error::Result<crate::bridge::turn::PromptOutcome> {
@@ -3365,7 +3380,7 @@ impl App {
     }
 
     /// Handle a card action (permission Allow/Deny, question answer/reject,
-    /// error-card retry). Returns the updated card showing the decision, so the
+    /// Continue). Returns the updated card showing the decision, so the
     /// caller can send it back in the ack, plus an optional Toast for instant
     /// client feedback. What every click shares lives here — the Host gate, the
     /// payload parse, the capability gates, the one ADR-0089 deadline and the
@@ -3896,14 +3911,41 @@ impl App {
         }
     }
 
-    /// The claim-and-dispatch preamble the Error card's retry (spec #391) and
-    /// the Unreceived card's 重新发起 (#437) share: claim `from`'s recovery
-    /// action (the atomic double-click gate), resolve the thread and directory
-    /// the spawned pipeline needs, and refuse a Session that already has a
-    /// prompt in flight. Every refusal releases the claim, so a later click can
-    /// try again. `label` names the action in the warn lines ("retry" /
-    /// "resume"); the callers spawn their own pipelines and ack with their own
-    /// toasts.
+    /// Take the process-wide Continue claim for `session_id` (ADR-0120),
+    /// sweeping expired claims first. `false` when a live claim already holds
+    /// it (a double click, or a decision still reading) — the caller answers
+    /// with its own toast.
+    pub(crate) fn claim_continue(&self, session_id: &str) -> bool {
+        let clock = std::time::Instant::now();
+        let mut claims = self
+            .continue_claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        claims.retain(|_, taken| clock.duration_since(*taken) < CONTINUE_CLAIM_TTL);
+        if claims.contains_key(session_id) {
+            return false;
+        }
+        claims.insert(session_id.to_string(), clock);
+        true
+    }
+
+    /// Give the process-wide Continue claim back (ADR-0120) — a refusal that
+    /// submitted nothing, or the pipeline's own end. Releasing a claim that is
+    /// not held is harmless.
+    pub(crate) fn release_continue(&self, session_id: &str) {
+        self.continue_claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+    }
+
+    /// The claim-and-dispatch preamble the Unreceived card's 重新发起 (#437)
+    /// uses: claim `from`'s recovery action (the atomic double-click gate),
+    /// resolve the thread and directory the spawned pipeline needs, and refuse
+    /// a Session that already has a prompt in flight. Every refusal releases the
+    /// claim, so a later click can try again. Continue does NOT come through
+    /// here: its button carries its own identity and it must work with no
+    /// accumulator (ADR-0120, AC10).
     pub(crate) async fn claim_recovery_click(
         self: &Arc<Self>,
         value: &serde_json::Value,
@@ -4960,98 +5002,6 @@ impl App {
         crate::bridge::turn::Turn::release_cleanup_claim(&handles.cards, &session_id).await;
     }
 
-    /// The retry's read → decide → act pipeline, off the ack path.
-    ///
-    /// One bounded read pair — session status + session transcript, each with
-    /// the follow's per-read timeout — then the matrix (spec #391): a live run
-    /// is re-attached and submits nothing; a settled turn takes a fresh
-    /// `msg_cola_` id; a never-admitted id reuses the failed attempt's id on
-    /// either generation, while an admitted-but-unfinished turn reuses it only
-    /// where the generation's re-post still runs (V1 — on V2 the same re-post
-    /// would be a silent no-op, so it takes a fresh id); a read that failed or
-    /// timed out is unknown and submits a fresh id, so a transient hiccup
-    /// never recreates the "click does nothing" bug. The submit branches hand
-    /// off to `Turn::start`, which marks the failed card `Retried` once it
-    /// holds the session's inflight guard and replies the attempt's new card.
-    pub(crate) async fn run_retry(
-        self: Arc<Self>,
-        handles: crate::bridge::handles::TurnHandles,
-        retry: crate::bridge::turn::TurnRecovery,
-        thread_key: ThreadKey,
-        directory: Option<String>,
-    ) {
-        let read_timeout_ms = handles.config.follow_read_timeout_ms();
-        // Each read is bounded on its own: a hung status must not swallow the
-        // transcript read, and vice versa. A failed, timed-out or unrecognised
-        // status read is UNKNOWN (`None`) — the matrix then submits a fresh id.
-        let status = read_session_status(
-            "retry session status",
-            read_timeout_ms,
-            &handles.backend,
-            &retry.session_id,
-            directory.as_deref(),
-        )
-        .await;
-        let transcript = match crate::bridge::bounded_call(
-            "retry transcript",
-            read_timeout_ms,
-            handles.backend.transcript(&retry.session_id),
-        )
-        .await
-        {
-            Some(Ok(transcript)) => Some(transcript),
-            Some(Err(e)) => {
-                tracing::warn!("retry transcript: {}", e);
-                None
-            }
-            None => None,
-        };
-        let decision = crate::bridge::turn::retry_decision(
-            status,
-            transcript.as_ref(),
-            retry.cola_message_id.as_deref(),
-            handles.backend.reuse_continues_an_admitted_turn(),
-        );
-        let cola_message_id = match decision {
-            crate::bridge::turn::RetryDecision::Busy => {
-                // The run is alive: no prompt. Re-attach the card to it — the
-                // Error is cleared, a live header state is restored, and the
-                // out-of-turn follow keeps rendering on the accumulator's own
-                // anchor until the run really ends (spec #391, ticket #393).
-                let attached = crate::bridge::turn::Turn::reattach_run(
-                    &handles,
-                    &retry.session_id,
-                    &thread_key,
-                    directory,
-                )
-                .await;
-                if !attached {
-                    // No live card, or no anchor to follow: give the claim
-                    // back so the Error card's retry still works.
-                    crate::bridge::turn::Turn::release_recovery_claim(&handles.cards, &retry.session_id)
-                        .await;
-                }
-                tracing::info!(
-                    "retry: session {} still busy; re-attached={}",
-                    retry.session_id,
-                    attached
-                );
-                return;
-            }
-            crate::bridge::turn::RetryDecision::NewId => None,
-            crate::bridge::turn::RetryDecision::Reuse(id) => Some(id),
-        };
-        // `Turn::start` marks the failed card Retried once it holds the
-        // inflight guard, so a retry that loses the guard never marks without
-        // submitting.
-        if let Err(e) = self
-            .run_prompt(retry.into_context(thread_key, cola_message_id))
-            .await
-        {
-            tracing::error!("retry prompt: {}", e);
-        }
-    }
-
     /// The resume pipeline, off the ack path.
     ///
     /// V2 (the generation has the resume write): interrupt first — a no-op
@@ -5081,19 +5031,19 @@ impl App {
         let session_id = recovery.session_id.clone();
         if !handles.backend.resume_supported() {
             // V1 degradation (#437, ADR-0062): no resume endpoint, so
-            // resubmit the already-admitted message as a new Turn. The id is
-            // reused unconditionally — deliberately NOT `retry_decision`'s
-            // matrix. The Unreceived ending means the message never landed (an
-            // unadmitted id, the reuse cell on either generation); reusing it
-            // also keeps the action idempotent if the message DID land between
-            // the ending and the click, since V1's prompt upserts by id
-            // (`Backend::reuse_continues_an_admitted_turn`). In every shape the
-            // user's message is answered and never duplicated: unlanded → the
-            // upsert creates and runs it; landed-unsettled → the upsert
-            // continues the turn; landed-and-settled → it was already answered
-            // (the stale card simply never showed it).
+            // resubmit the already-admitted message as a new Turn. Reuse the
+            // message's own id WHERE the generation's same-id re-post continues
+            // an admitted turn (V1's upsert,
+            // `Backend::reuse_continues_an_admitted_turn`); that keeps the
+            // action idempotent if the message DID land between the ending and
+            // the click. On a generation whose re-post would be a no-op, a
+            // fresh id is the only submission that can run, so it takes one.
             tracing::info!("resume: session {session_id} has no resume endpoint; resubmitting as a new Turn");
-            let cola_message_id = recovery.cola_message_id.clone();
+            let cola_message_id = handles
+                .backend
+                .reuse_continues_an_admitted_turn()
+                .then(|| recovery.cola_message_id.clone())
+                .flatten();
             if let Err(e) = self
                 .run_prompt(recovery.into_context(thread_key, cola_message_id))
                 .await

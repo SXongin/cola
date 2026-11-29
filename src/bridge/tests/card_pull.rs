@@ -2226,13 +2226,13 @@ fn recovery_card_view(title: &str, label: &str, action: &str) -> serde_json::Val
 }
 
 /// `/card` must stamp away a terminal card that still owns a recovery action:
-/// the old Error/Unreceived card would otherwise keep a Retry/重新发起 button
+/// the old Error/Unreceived card would otherwise keep a Continue/重新发起 button
 /// whose click resolves against the new idle card and silently does nothing.
 #[tokio::test]
 async fn a_card_read_supersedes_an_actionable_terminal_card() {
     let _wd = test_work_dir();
     for (state, title, label, action) in [
-        (CardState::Error, "❌ 出错", "🔄 重试", "retry"),
+        (CardState::Error, "❌ 出错", "▶️ 继续", "continue"),
         (CardState::Unreceived, "⚠️ 这条消息未被接收", "重新发起", "resume"),
     ] {
         let dir = tempfile::tempdir().unwrap();

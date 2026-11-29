@@ -13,6 +13,7 @@ pub(crate) mod child;
 pub(crate) mod collect;
 pub(crate) mod compaction;
 pub(crate) mod config_commands;
+pub(crate) mod r#continue;
 pub(crate) mod cursor;
 pub(crate) mod delivery_observer;
 pub(crate) mod diff_command;
