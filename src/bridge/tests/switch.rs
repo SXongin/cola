@@ -17,6 +17,8 @@ async fn switch_card_is_cached_within_ttl_and_invalidated_on_rename() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: key.clone(),
             session_id: "ses_alpha01".into(),
@@ -142,6 +144,8 @@ async fn attach_rejects_session_owned_by_another_thread_without_force() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("oc_group_other".into(), "oc_group_other".into()),
             session_id: "ses_foreign123abc".into(),
@@ -182,6 +186,8 @@ async fn attach_force_steals_mapping_from_other_thread() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("oc_group_other".into(), "oc_group_other".into()),
             session_id: "ses_foreign123abc".into(),
@@ -217,6 +223,8 @@ async fn forget_unmaps_thread_keeping_server_session() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_test".into(),
@@ -521,6 +529,8 @@ async fn switch_reeswitch_line_reports_a_pending_already_on_its_own_card() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_own1".into(),
@@ -603,6 +613,8 @@ async fn switch_prefers_threads_own_sessions() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_own1".into(),
@@ -619,6 +631,8 @@ async fn switch_prefers_threads_own_sessions() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_other_own".into(),
@@ -700,6 +714,8 @@ async fn switch_card_defaults_to_current_directory_scope() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_beta02".into(),
@@ -755,6 +771,8 @@ async fn switch_card_scope_toggle_shows_whole_store() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_beta02".into(),
@@ -909,6 +927,8 @@ async fn switch_card_adopt_occupied_offers_force_confirm() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("oc_group_other".into(), "oc_group_other".into()),
             session_id: "ses_owned".into(),
@@ -974,6 +994,8 @@ async fn switch_card_force_adopt_steals_owned_session() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: other.clone(),
             session_id: "ses_owned".into(),
@@ -1188,6 +1210,8 @@ async fn switch_card_switch_on_mapped_session_patches_to_compact_state() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_own1".into(),
@@ -1204,6 +1228,8 @@ async fn switch_card_switch_on_mapped_session_patches_to_compact_state() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_active".into(),
@@ -1358,6 +1384,8 @@ async fn switch_card_switch_suppressed_patches_to_compact_state() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_own1".into(),
@@ -1374,6 +1402,8 @@ async fn switch_card_switch_suppressed_patches_to_compact_state() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_active".into(),
@@ -1478,6 +1508,8 @@ async fn switch_card_new_action_declares_pending_in_current_project() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: key.clone(),
             session_id: "ses_old".into(),
@@ -2469,6 +2501,8 @@ async fn codex_client(url: &str) -> crate::codex::CodexClient {
 /// One mapped Codex thread for `/switch forget` / switch tests.
 fn codex_entry(thread_id: &str) -> crate::config::SessionEntry {
     crate::config::SessionEntry {
+        requester_open_id: None,
+        is_group: false,
         client_id: crate::config::DEFAULT_CLIENT_ID.into(),
         thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
         session_id: thread_id.into(),

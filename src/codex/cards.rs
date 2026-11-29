@@ -82,6 +82,8 @@ async fn build_bridge_authored(
     seed_entry(
         &app,
         SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new(CHAT.into(), CHAT.into()),
             session_id: THREAD.into(),

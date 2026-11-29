@@ -12,6 +12,8 @@ use crate::bridge::test_support::*;
 /// A seeded active SessionEntry rooted at `directory`.
 fn seeded_entry(key: &crate::config::ThreadKey, directory: &str) -> crate::config::SessionEntry {
     crate::config::SessionEntry {
+        requester_open_id: None,
+        is_group: false,
         client_id: crate::config::DEFAULT_CLIENT_ID.into(),
         thread_key: key.clone(),
         session_id: "ses_seed".into(),

@@ -237,6 +237,38 @@ impl PromptMessage {
     }
 }
 
+/// The fresh message's [`PromptContext`] (a typed message, a Skill dispatch, a
+/// Forward, the Terminal Card's 「问 AI」): never a recovery, so it carries no
+/// expected anchor.
+#[allow(clippy::too_many_arguments)] // the prompt's own facts, one by one (#1238)
+fn fresh_prompt_context(
+    session_id: String,
+    thread_key: ThreadKey,
+    text: String,
+    message_id: String,
+    subtitle: String,
+    requester_open_id: Option<String>,
+    is_group: bool,
+    files: Vec<crate::backend::types::PromptFile>,
+    skills: Vec<PromptSkill>,
+) -> PromptContext {
+    PromptContext {
+        session_id,
+        thread_key,
+        text,
+        message_id,
+        subtitle,
+        is_recovery: false,
+        expected_anchor: None,
+        requester_open_id,
+        is_group,
+        cola_message_id: None,
+        files,
+        skills,
+        advisory_live: false,
+    }
+}
+
 /// What a merge-only steer answered, with the shared logging (#1056, ADR-0109,
 /// ADR-0113). Only [`Self::Merged`] submitted something; an adapter that breaks
 /// the merge-only contract has already started a run, and an `Err` may still
@@ -2599,20 +2631,17 @@ impl App {
         // from here, so a route that changes during admission (ADR-0113)
         // submits the SAME message — never a copy, never twice.
         let message = PromptMessage {
-            context: PromptContext {
+            context: fresh_prompt_context(
                 session_id,
                 thread_key,
                 text,
                 message_id,
                 subtitle,
-                is_recovery: false,
                 requester_open_id,
                 is_group,
-                cola_message_id: None,
-                files: attachments,
+                attachments,
                 skills,
-                advisory_live: false,
-            },
+            ),
         };
         match self.route_prompt(&message.context.session_id).await {
             PromptRoute::NewTurn { advisory_live } => self.admit_turn(message, advisory_live).await,

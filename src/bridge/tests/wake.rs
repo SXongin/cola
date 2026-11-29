@@ -2958,6 +2958,8 @@ async fn a_wake_on_a_non_active_session_is_not_rendered() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: key.clone(),
             session_id: "ses_hist".into(),
@@ -2974,6 +2976,8 @@ async fn a_wake_on_a_non_active_session_is_not_rendered() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: key.clone(),
             session_id: "ses_active".into(),
@@ -3813,6 +3817,8 @@ async fn a_settled_restart_continuation_is_not_re_split() {
     seed_entry(
         &app,
         crate::config::SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "om_wake_topic".into()),
             session_id: "ses_test".into(),

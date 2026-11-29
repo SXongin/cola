@@ -1614,6 +1614,8 @@ mod tests {
 
     fn make_entry(chat_id: &str, root_id: &str, session_id: &str, dir: &str) -> SessionEntry {
         SessionEntry {
+            requester_open_id: None,
+            is_group: false,
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: ThreadKey::new(chat_id.into(), root_id.into()),
             session_id: session_id.into(),

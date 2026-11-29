@@ -1068,6 +1068,19 @@ pub struct SessionEntry {
     /// Manually-created topics leave it `None`.
     #[serde(default)]
     pub topic_root: Option<String>,
+    /// Who sent the Session's last prompt (a Feishu open_id), persisted so a
+    /// Continue click after a restart can still address the group Completion
+    /// Notice: the button keeps its four keys (AC4), so a fresh process has no
+    /// other source. `None` for a prompt with no requester or a mapping written
+    /// before the field existed.
+    #[serde(default)]
+    pub requester_open_id: Option<String>,
+    /// Whether the Session's last prompt came from a group chat (the
+    /// Completion Notice is group-only), persisted beside
+    /// [`Self::requester_open_id`] for the same cross-restart Continue
+    /// fallback.
+    #[serde(default)]
+    pub is_group: bool,
 }
 
 impl SessionEntry {
@@ -1085,6 +1098,8 @@ impl SessionEntry {
             auto_accept: false,
             topic_anchor: None,
             topic_root: None,
+            requester_open_id: None,
+            is_group: false,
         }
     }
 }

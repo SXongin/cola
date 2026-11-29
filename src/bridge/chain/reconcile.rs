@@ -2102,7 +2102,10 @@ fn is_task_ledger_element(element: &serde_json::Value) -> bool {
 /// forced off so a preserved card never keeps a live-streaming presentation);
 /// a view without one keeps the bare card's. Schema 2.0, the one the PATCH API
 /// accepts back.
-fn restamped_keeping_body(bare: &serde_json::Value, view: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn restamped_keeping_body(
+    bare: &serde_json::Value,
+    view: &serde_json::Value,
+) -> serde_json::Value {
     restamped_keeping_body_with(bare, view, KeepBody::Everything)
 }
 
