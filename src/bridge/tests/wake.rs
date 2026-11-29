@@ -3270,8 +3270,8 @@ async fn a_live_panel_outranks_the_wake_settle() {
         "a live panel must not take the waiting yield: {last}"
     );
     assert!(
-        card_text(&last).contains("⏳ bash"),
-        "the orphaned panel stays visible under the error: {last}"
+        card_text(&last).contains("⚠️ 状态未知"),
+        "the orphaned panel stays visible under the error, reporting the unknown: {last}"
     );
 }
 

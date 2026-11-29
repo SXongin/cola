@@ -35,6 +35,14 @@ pub(crate) const DIFF_TRUNCATION_NOTE: &str = "_（改动过长，已截断）_"
 /// this line is the reader's only signal that the payload was cut.
 pub(super) const SEARCH_TRUNCATION_NOTE: &str = "_（搜索结果过长，已截断）_";
 
+/// What a LIVE Tool Panel says when its Turn's step is already over (ADR-0120,
+/// #1240): the card ended by the Turn's own facts, so the call's fate is
+/// unknown — it never settled before the card stopped updating, and no read
+/// will settle it now. The title replaces the panel's `⏳` status; the line is
+/// its body's first paragraph, so an expanded panel says why.
+pub(super) const TOOL_STATE_UNKNOWN_TITLE: &str = "⚠️ 状态未知";
+pub(super) const TOOL_STATE_UNKNOWN_LINE: &str = "运行已结束，无法确认此调用是否完成";
+
 /// A Tool Panel: the typed tool call as the card renders it (ADR-0053).
 ///
 /// The panel owns the decoded [`ToolCall`] — identity, typed status, raw
@@ -1449,6 +1457,7 @@ pub(super) fn tool_panel_element(
     at_ms: Option<i64>,
     element_id: Option<&str>,
     session_id: Option<&str>,
+    step_ended: bool,
     md: &mut CardMarkdown,
 ) -> serde_json::Value {
     // One identity for the whole element: the Input line, the Output body,
@@ -1469,7 +1478,15 @@ pub(super) fn tool_panel_element(
         && output
             .as_ref()
             .is_some_and(|(_, style, _)| *style == BodyStyle::Markdown);
+    // A call still live on a card whose step is over never settled: the Turn
+    // ended without it, so its panel reports the unknown instead of a `⏳` the
+    // card can never resolve (ADR-0120, #1240). A settled panel keeps its own
+    // verdict — only a live one has a fate cola does not know.
+    let state_unknown = step_ended && tool.is_live();
     let mut content = String::new();
+    if state_unknown {
+        content.push_str(&format!("{TOOL_STATE_UNKNOWN_LINE}\n\n"));
+    }
     // An empty Input line renders no section, for every shape: the Execute
     // family's own line comes from its detail (which may name a command the raw
     // payload does not), and every other tool's from its input.
@@ -1568,44 +1585,52 @@ pub(super) fn tool_panel_element(
         content = "_(no details)_".to_string();
     }
     let content = md.element(&content);
-    let icon = if view.is_plan() {
-        "📋"
+    let title = if state_unknown {
+        // The one thing cola knows about a call the Turn outlived: nothing.
+        // The title carries no `⏳` and no start time — a clock would claim the
+        // panel is still measuring a run that already ended.
+        TOOL_STATE_UNKNOWN_TITLE.to_string()
     } else {
-        tool.status_icon()
+        let icon = if view.is_plan() {
+            "📋"
+        } else {
+            tool.status_icon()
+        };
+        let mut title = format!("{icon} {}{}", tool_display_name(tool), panel_time_suffix(at_ms));
+        if let Some(details) = &title_details {
+            title.push_str(&format!(" · {}", details));
+        }
+        // The file the call is about, visible while the panel is folded
+        // (ADR-0083 §8 amendment, #766): its Input line is inside the fold, so a
+        // collapsed `write`/`edit` — and a text `read` — would otherwise never name
+        // the file it touched.
+        if let Some(detail) = view.file_detail(tool) {
+            title.push_str(&detail);
+        }
+        // A collaboration panel's folded header names its target agent(s) — the
+        // body that lists them is collapsed (issue #962).
+        if let Some(detail) = view.target_detail(tool) {
+            title.push_str(&detail);
+        }
+        // A live task call carries its child session's liveness in the title, so
+        // the line stays readable while the panel is folded (ADR-0054).
+        if tool.is_live()
+            && let Some(liveness) = tool.liveness()
+        {
+            title.push_str(&format!(
+                " · {}",
+                liveness.title_fragment(chrono::Utc::now().timestamp_millis())
+            ));
+        }
+        // The File Contents' compact marker closes the header (ADR-0076 amendment):
+        // the detailed tracking line is in the body, which is folded by default, so
+        // the header names the file — and above all its `未发送` state — while the
+        // panel stays collapsed.
+        if let Some(marker) = file_header_marker(tool) {
+            title.push_str(&marker);
+        }
+        title
     };
-    let mut title = format!("{icon} {}{}", tool_display_name(tool), panel_time_suffix(at_ms));
-    if let Some(details) = &title_details {
-        title.push_str(&format!(" · {}", details));
-    }
-    // The file the call is about, visible while the panel is folded
-    // (ADR-0083 §8 amendment, #766): its Input line is inside the fold, so a
-    // collapsed `write`/`edit` — and a text `read` — would otherwise never name
-    // the file it touched.
-    if let Some(detail) = view.file_detail(tool) {
-        title.push_str(&detail);
-    }
-    // A collaboration panel's folded header names its target agent(s) — the
-    // body that lists them is collapsed (issue #962).
-    if let Some(detail) = view.target_detail(tool) {
-        title.push_str(&detail);
-    }
-    // A live task call carries its child session's liveness in the title, so
-    // the line stays readable while the panel is folded (ADR-0054).
-    if tool.is_live()
-        && let Some(liveness) = tool.liveness()
-    {
-        title.push_str(&format!(
-            " · {}",
-            liveness.title_fragment(chrono::Utc::now().timestamp_millis())
-        ));
-    }
-    // The File Contents' compact marker closes the header (ADR-0076 amendment):
-    // the detailed tracking line is in the body, which is folded by default, so
-    // the header names the file — and above all its `未发送` state — while the
-    // panel stays collapsed.
-    if let Some(marker) = file_header_marker(tool) {
-        title.push_str(&marker);
-    }
     let mut panel = collapsible_panel(&title, &content, element_id);
     // The way into the file lives INSIDE the fold (ADR-0083 §8 amendment,
     // #766): a full-width button after every `write`/`edit` panel crowded the
@@ -1630,6 +1655,7 @@ pub(super) fn todo_panel_element(
     at_ms: Option<i64>,
     element_id: Option<&str>,
     session_id: Option<&str>,
+    step_ended: bool,
     md: &mut CardMarkdown,
 ) -> serde_json::Value {
     match todo {
@@ -1645,7 +1671,7 @@ pub(super) fn todo_panel_element(
             );
             collapsible_panel(&title, &content, element_id)
         }
-        TodoPanel::Tool(panel) => tool_panel_element(panel, at_ms, element_id, session_id, md),
+        TodoPanel::Tool(panel) => tool_panel_element(panel, at_ms, element_id, session_id, step_ended, md),
     }
 }
 
@@ -1658,8 +1684,16 @@ pub(crate) fn todo_panel_estimate(
     at_ms: Option<i64>,
     element_id: Option<&str>,
     session_id: Option<&str>,
+    step_ended: bool,
 ) -> usize {
-    let element = todo_panel_element(todo, at_ms, element_id, session_id, &mut CardMarkdown::new());
+    let element = todo_panel_element(
+        todo,
+        at_ms,
+        element_id,
+        session_id,
+        step_ended,
+        &mut CardMarkdown::new(),
+    );
     let mut size = serialized_len(&element.to_string());
     if let TodoPanel::Tool(panel) = todo {
         for image in file_image_elements(panel) {
@@ -4856,6 +4890,112 @@ mod tests {
         assert!(body.starts_with("```"), "the panel body is fenced: {body}");
     }
 
+    /// ADR-0120 (#1240): a Tool Panel that is still live when its card's step
+    /// is over renders the call's fate as unknown — 「⚠️ 状态未知」 with the
+    /// explanation — never `⏳`. The panel keeps its body (the call's input is
+    /// all a crashed call can still offer), but its status must not claim it is
+    /// running on a card that already ended.
+    #[test]
+    fn a_live_panel_on_an_ended_card_reads_state_unknown() {
+        let card = CardBuilder::new()
+            .with_state(CardState::Done)
+            .with_tool(ToolPanel::for_test("bash", ToolStatus::Running, None, None))
+            .build();
+        let panel = &card["body"]["elements"][0];
+        assert_eq!(
+            panel["header"]["title"]["content"], TOOL_STATE_UNKNOWN_TITLE,
+            "the ended card's live panel says the call's state is unknown: {card}"
+        );
+        let body = panel["elements"][0]["content"].as_str().unwrap();
+        assert!(
+            body.contains(TOOL_STATE_UNKNOWN_LINE),
+            "the panel explains why it cannot confirm the call: {body}"
+        );
+        assert!(
+            !card.to_string().contains(vocab::RUNNING_ICON),
+            "a settled card must never render a ⏳ panel: {card}"
+        );
+    }
+
+    /// A live card keeps the ordinary render: the grace exists, so a panel is
+    /// not degraded the moment it appears.
+    #[test]
+    fn a_live_card_keeps_the_ordinary_live_panel() {
+        let card = CardBuilder::new()
+            .with_state(CardState::Streaming)
+            .with_tool(ToolPanel::for_test("bash", ToolStatus::Running, None, None))
+            .build();
+        let panel = &card["body"]["elements"][0];
+        assert_eq!(
+            panel["header"]["title"]["content"], "⏳ bash",
+            "a working card still shows its running panel: {card}"
+        );
+        assert!(
+            !panel.to_string().contains(TOOL_STATE_UNKNOWN_LINE),
+            "a live panel claims no unknown state: {panel}"
+        );
+    }
+
+    /// The degradation is gated by the one six-state predicate (ADR-0120 §4,
+    /// #1241): every state whose step is over renders 「⚠️ 状态未知」, and every
+    /// state that may still own a live request keeps the ordinary panel —
+    /// above all `LostContact`, whose run may still be alive.
+    #[test]
+    fn only_a_card_whose_step_is_over_degrades_a_live_panel() {
+        for state in [
+            CardState::Error,
+            CardState::Interrupted,
+            CardState::Stopped,
+            CardState::Done,
+            CardState::FollowedUp,
+            CardState::Unreceived,
+        ] {
+            let card = CardBuilder::new()
+                .with_state(state.clone())
+                .with_tool(ToolPanel::for_test("bash", ToolStatus::Running, None, None))
+                .build();
+            assert_eq!(
+                card["body"]["elements"][0]["header"]["title"]["content"], TOOL_STATE_UNKNOWN_TITLE,
+                "{state:?} ended its step, so its live panel is unknown: {card}"
+            );
+        }
+        for state in [
+            CardState::LostContact,
+            CardState::Loading,
+            CardState::Reasoning,
+            CardState::Streaming,
+            CardState::Resuming,
+            CardState::Waiting,
+            CardState::Continued,
+        ] {
+            let card = CardBuilder::new()
+                .with_state(state.clone())
+                .with_tool(ToolPanel::for_test("bash", ToolStatus::Running, None, None))
+                .build();
+            assert_eq!(
+                card["body"]["elements"][0]["header"]["title"]["content"], "⏳ bash",
+                "{state:?} may still carry a live request, so its panel stays live: {card}"
+            );
+        }
+    }
+
+    /// A settled panel is terminal history, not an unknown: only LIVE panels
+    /// degrade on an ended card.
+    #[test]
+    fn an_ended_card_keeps_a_settled_panels_own_verdict() {
+        let card = CardBuilder::new()
+            .with_state(CardState::Done)
+            .with_tool(ToolPanel::for_test("bash", ToolStatus::Completed, None, None))
+            .build();
+        assert!(
+            card["body"]["elements"][0]["header"]["title"]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("✅ bash"),
+            "a completed call keeps its own verdict: {card}"
+        );
+    }
+
     #[test]
     fn tool_panel_completed_is_collapsible() {
         let tool = read_tool(
@@ -4917,7 +5057,7 @@ mod tests {
         let at = crate::feishu::card::test_local_ms(2026, 9, 16, 14, 5);
         let panel = |name: &str, status: ToolStatus, metadata: Option<serde_json::Value>| {
             CardBuilder::new()
-                .with_state(CardState::Done)
+                .with_state(CardState::Streaming)
                 .with_tool_at(
                     ToolPanel::new(ToolCall {
                         identity: ToolIdentity {
@@ -8097,7 +8237,7 @@ LSP errors detected in a.rs, please fix:
 
     fn panel_md(tool: ToolPanel) -> String {
         let card = CardBuilder::new()
-            .with_state(CardState::Done)
+            .with_state(CardState::Streaming)
             .with_tool(tool)
             .build();
         card["body"]["elements"][0]["elements"][0]["content"]
@@ -8112,7 +8252,7 @@ LSP errors detected in a.rs, please fix:
     /// panel with a button does not lead with its markdown.
     fn panel_md_with_session(tool: ToolPanel, session: &str) -> String {
         let card = CardBuilder::new()
-            .with_state(CardState::Done)
+            .with_state(CardState::Streaming)
             .with_tool_at(tool, None, Some("tool_call"), Some(session))
             .build();
         card["body"]["elements"][0]["elements"]
@@ -8128,7 +8268,7 @@ LSP errors detected in a.rs, please fix:
 
     fn panel_title(tool: ToolPanel) -> String {
         let card = CardBuilder::new()
-            .with_state(CardState::Done)
+            .with_state(CardState::Streaming)
             .with_tool(tool)
             .build();
         card["body"]["elements"][0]["header"]["title"]["content"]
