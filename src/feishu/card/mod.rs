@@ -252,6 +252,29 @@ impl CardState {
         matches!(self, Self::Error | Self::Interrupted | Self::LostContact)
     }
 
+    /// Whether this ending retires its live permission/question controls
+    /// (ADR-0120 §4, #1241). The six states whose step is over — `Error`,
+    /// `Interrupted`, `Stopped`, `Done`, `FollowedUp`, `Unreceived` — render
+    /// those blocks as prose only, because the requests behind them died with
+    /// the step and a control would be an affordance that cannot work.
+    /// `LostContact` is the exception: cola lost sight of a run that may still
+    /// be alive, so an unanswered request may still be answerable and ADR-0100's
+    /// not-supersedable rule survives for exactly that ending. Deliberately NOT
+    /// `is_terminal()`, which also names the collected waiting/orphan states
+    /// (`Superseded`, `SwitchedAway`, `TakenOver`, `Idle`) that never host a
+    /// block.
+    pub(crate) fn retires_live_controls(&self) -> bool {
+        matches!(
+            self,
+            Self::Error
+                | Self::Interrupted
+                | Self::Stopped
+                | Self::Done
+                | Self::FollowedUp
+                | Self::Unreceived
+        )
+    }
+
     /// The reap's word in Session Sync's INFO line (ADR-0063): one match
     /// here, so the reap cannot restate the state vocabulary. The states the
     /// reap writes — the settle endings, the takeover collect and the restart
@@ -984,6 +1007,40 @@ mod tests {
             assert!(
                 !state.offers_continue(),
                 "{state:?} must not accept a Continue claim"
+            );
+        }
+    }
+
+    /// ADR-0120 §4 (#1241): the six endings whose step is over retire a live
+    /// permission/question block's controls — the requests behind them died
+    /// with the step. `LostContact` is the one exception (its run may still be
+    /// alive and a request still answerable), and every live or waiting state
+    /// keeps its controls. This is deliberately not `is_terminal()`: the
+    /// collected/orphan terminals never host a block at all.
+    #[test]
+    fn only_the_ended_step_retires_its_live_controls() {
+        for state in [
+            CardState::Error,
+            CardState::Interrupted,
+            CardState::Stopped,
+            CardState::Done,
+            CardState::FollowedUp,
+            CardState::Unreceived,
+        ] {
+            assert!(state.retires_live_controls(), "{state:?} ended its step");
+        }
+        for state in [
+            CardState::LostContact,
+            CardState::Loading,
+            CardState::Reasoning,
+            CardState::Streaming,
+            CardState::Resuming,
+            CardState::Waiting,
+            CardState::Continued,
+        ] {
+            assert!(
+                !state.retires_live_controls(),
+                "{state:?} may still have a live request"
             );
         }
     }

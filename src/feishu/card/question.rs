@@ -888,42 +888,7 @@ fn question_elements_with(
             // Per-question heading: number + text + status, option bullets while
             // the question is still open (so the full option list reads together
             // with the controls right below), and the running selection.
-            let mut heading = String::new();
-            if finalized {
-                // The finished block keeps the full question text (falling back to
-                // the short title when the field has no description).
-                let label = if q.question.is_empty() {
-                    q.title()
-                } else {
-                    q.question.as_str()
-                };
-                heading.push_str(&format!("✅ **{}. {}**", i + 1, label));
-            } else {
-                heading.push_str(&format!(
-                    "**{}. {}{}**",
-                    i + 1,
-                    q.title(),
-                    if multi { "（可多选）" } else { "" }
-                ));
-                if !q.header.is_empty() && q.header != q.question {
-                    heading.push_str(&format!("\n{}", q.question));
-                }
-                for opt in &q.options {
-                    if opt.description.is_empty() {
-                        heading.push_str(&format!("\n- {}", opt.label));
-                    } else {
-                        heading.push_str(&format!("\n- {} ({})", opt.label, opt.description));
-                    }
-                }
-                if let Some(url) = &q.url {
-                    heading.push_str(&format!("\n🔗 {url}"));
-                }
-            }
-            if let Some(values) = selected(i).filter(|values| !values.is_empty()) {
-                heading.push_str(&format!("\n👉 已选：{}", q.display_values(values).join("、")));
-            }
-            let heading = md.clean(&heading);
-            form.push(json!({ "tag": "markdown", "content": heading }));
+            form.push(question_heading(&mut *md, i, q, finalized, selected(i)));
 
             // Only the open question renders a typed box: it is the card's one
             // input (ADR-0093), and a single input keeps `form_value` — and so
@@ -1151,6 +1116,105 @@ fn question_elements_with(
         ));
     }
 
+    elements
+}
+
+/// One question's markdown heading, shared by the live form and the retiring
+/// prose ([`question_prose_elements`]): number + text + status, the option
+/// bullets while the question is still open (so the full option list reads with
+/// the controls right below), and the running selection. `finalized` collapses
+/// it to the ✅ form; `selected` is the submitted/selected display values.
+fn question_heading(
+    md: &mut super::sanitize::CardMarkdown,
+    index: usize,
+    q: &crate::backend::types::QuestionInfo,
+    finalized: bool,
+    selected: Option<&Vec<String>>,
+) -> serde_json::Value {
+    let mut heading = String::new();
+    if finalized {
+        // The finished block keeps the full question text (falling back to
+        // the short title when the field has no description).
+        let label = if q.question.is_empty() {
+            q.title()
+        } else {
+            q.question.as_str()
+        };
+        heading.push_str(&format!("✅ **{}. {}**", index + 1, label));
+    } else {
+        heading.push_str(&format!(
+            "**{}. {}{}**",
+            index + 1,
+            q.title(),
+            if q.is_multi() { "（可多选）" } else { "" }
+        ));
+        if !q.header.is_empty() && q.header != q.question {
+            heading.push_str(&format!("\n{}", q.question));
+        }
+        for opt in &q.options {
+            if opt.description.is_empty() {
+                heading.push_str(&format!("\n- {}", opt.label));
+            } else {
+                heading.push_str(&format!("\n- {} ({})", opt.label, opt.description));
+            }
+        }
+        if let Some(url) = &q.url {
+            heading.push_str(&format!("\n🔗 {url}"));
+        }
+    }
+    if let Some(values) = selected.filter(|values| !values.is_empty()) {
+        heading.push_str(&format!("\n👉 已选：{}", q.display_values(values).join("、")));
+    }
+    json!({ "tag": "markdown", "content": md.clean(&heading) })
+}
+
+/// The prose-only rendering of a question block whose **step is over**
+/// (ADR-0120 §4, #1241): the request's title and reason, every question's text
+/// and options, and the answers already selected — but no form, no option or
+/// submit button, no input. The request behind such a block died with the step,
+/// so a control would be an affordance that cannot work; the prose keeps the
+/// dead request readable. The standalone question card, the Location Form and a
+/// live card keep [`question_elements`].
+pub(crate) fn question_prose_elements(
+    title: &str,
+    uncollectable: Option<UncollectableReason>,
+    questions: &[crate::backend::types::QuestionInfo],
+    answered: &[Option<Vec<String>>],
+    done: &[bool],
+) -> Vec<serde_json::Value> {
+    let mut md = super::sanitize::CardMarkdown::new();
+    // Same defence in depth as the live renderer: a secret field must never
+    // render as anything but the uncollectable reason.
+    let uncollectable = uncollectable.or_else(|| {
+        questions
+            .iter()
+            .any(|question| question.secret)
+            .then_some(UncollectableReason::SecretInput)
+    });
+    let mut elements: Vec<serde_json::Value> = Vec::new();
+    if !title.is_empty() {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": md.clean(&format!("**{}**", title)),
+        }));
+    }
+    if let Some(reason) = uncollectable {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": md.clean(uncollectable_note(reason)),
+        }));
+        return elements;
+    }
+    for (i, q) in questions.iter().enumerate() {
+        let selected = answered.get(i).and_then(|slot| slot.as_ref());
+        elements.push(question_heading(
+            &mut md,
+            i,
+            q,
+            done.get(i).copied().unwrap_or(false),
+            selected,
+        ));
+    }
     elements
 }
 
@@ -1666,6 +1730,66 @@ mod tests {
         assert!(retry.contains(NO_COMPANION_TARGET), "{retry}");
         let receipt = unshowable_permission_receipt();
         assert!(receipt.contains(NO_COMPANION_TARGET), "{receipt}");
+    }
+
+    /// ADR-0120 §4 / #1241: a question block on a card whose step is over
+    /// renders its prose only — the request's title, every question's text and
+    /// options, and the answers already selected — with no form, button or
+    /// input. The dead request stays readable.
+    #[test]
+    fn question_prose_keeps_text_and_selection_but_no_controls() {
+        let questions = vec![
+            crate::backend::types::QuestionInfo {
+                question: "选择要在哪个目录继续".into(),
+                header: "目录".into(),
+                options: vec![
+                    crate::backend::types::QuestionOption {
+                        label: "/a".into(),
+                        description: "dir a".into(),
+                        ..Default::default()
+                    },
+                    crate::backend::types::QuestionOption {
+                        label: "/b".into(),
+                        description: String::new(),
+                        ..Default::default()
+                    },
+                ],
+                kind: crate::backend::types::FormFieldKind::String,
+                custom: None,
+                ..Default::default()
+            },
+            crate::backend::types::QuestionInfo {
+                question: "备注".into(),
+                header: "备注".into(),
+                kind: crate::backend::types::FormFieldKind::String,
+                custom: Some(true),
+                ..Default::default()
+            },
+        ];
+        let elements = question_prose_elements(
+            "请确认",
+            None,
+            &questions,
+            &[Some(vec!["/a".into()]), None],
+            &[false, false],
+        );
+        let text = serde_json::Value::Array(elements.clone()).to_string();
+        assert!(text.contains("请确认"), "the request title stays: {text}");
+        assert!(
+            text.contains("选择要在哪个目录继续") && text.contains("/a") && text.contains("dir a"),
+            "the question text and options stay: {text}"
+        );
+        assert!(
+            text.contains("👉 已选：/a"),
+            "an already-selected answer stays readable: {text}"
+        );
+        assert!(text.contains("备注"), "every question stays: {text}");
+        for control in ["form", "button", "input", "overflow"] {
+            assert!(
+                !elements.iter().any(|e| e["tag"] == control),
+                "no {control} control on a retiring block: {text}"
+            );
+        }
     }
 
     #[test]
