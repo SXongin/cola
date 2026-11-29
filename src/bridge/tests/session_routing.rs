@@ -399,12 +399,12 @@ async fn stale_session_mapping_is_recreated_on_404() {
     assert_eq!(chains.announced("ses_old"), None);
 }
 
-/// A failed attempt after a 404 recreate must still offer a working retry. The
-/// Error card's retry button is built from the accumulator's `session_id`, so
-/// recreate must rekey it to the fresh session — otherwise the retry looks the
-/// dead id up in the cards map and silently does nothing.
+/// A failed attempt after a 404 recreate must still offer a working Continue.
+/// The button is built from the accumulator's `session_id`, so recreate must
+/// rekey it to the fresh session — otherwise the click looks the dead id up in
+/// the cards map and silently does nothing.
 #[tokio::test]
-async fn stale_session_recreate_retry_button_names_the_fresh_session() {
+async fn stale_session_recreate_continue_button_names_the_fresh_session() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
@@ -444,16 +444,30 @@ async fn stale_session_recreate_retry_button_names_the_fresh_session() {
     ))
     .await;
 
-    let retry = platform
+    // Continue needs an anchor to carry; this 404 scenario never stored the
+    // prompt's message, so seed the anchor the production finalization would
+    // have captured, then re-render the card.
+    let cards = app.cards_handle();
+    Turn::set_turn_anchor(
+        &cards,
+        "ses_new",
+        &crate::backend::TurnAnchor {
+            message_id: crate::backend::MessageId::new("msg_cola_recreated"),
+            created_ms: 1_000,
+        },
+    )
+    .await;
+    Turn::flush_card(&cards, "ses_new").await;
+    let continued = platform
         .button_values()
         .await
         .into_iter()
-        .find(|v| v.get("action").and_then(|a| a.as_str()) == Some("retry"))
-        .expect("the Error card must offer a retry");
+        .find(|v| v.get("action").and_then(|a| a.as_str()) == Some("continue"))
+        .expect("the Error card must offer Continue");
     assert_eq!(
-        retry.get("session_id").and_then(|s| s.as_str()),
+        continued.get("session_id").and_then(|s| s.as_str()),
         Some("ses_new"),
-        "the retry must name the recreated session"
+        "Continue must name the recreated session"
     );
 }
 

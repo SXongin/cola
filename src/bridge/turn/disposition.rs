@@ -64,8 +64,10 @@ const NOTICE_DONE: &str = "✅ 已完成。";
 const NOTICE_STOPPED: &str = "⏹ 已停止。";
 
 /// The Completion Notice's copy for every ending the card records as a
-/// failure (the settled failure and the loop's two fixed-copy graces).
-const NOTICE_ERROR: &str = "❌ 上一条请求处理出错了，可点击卡片上的「重试」。";
+/// failure (the settled failure and the loop's two fixed-copy graces). Neutral
+/// on purpose (ADR-0120): the notice cannot promise a control — the card may
+/// have followed up or gone stale by the time the Host reads it.
+const NOTICE_ERROR: &str = "❌ 上一条请求处理出错了。";
 
 /// How one ending ends the card: the state it wears, the failure line it
 /// records, and whether the Completion Notice may announce it.
@@ -314,15 +316,15 @@ mod tests {
         assert_eq!(Disposition::Stopped.notice_copy(), Some("⏹ 已停止。"));
         assert_eq!(
             Disposition::Failed("503".into()).notice_copy(),
-            Some("❌ 上一条请求处理出错了，可点击卡片上的「重试」。")
+            Some("❌ 上一条请求处理出错了。")
         );
         assert_eq!(
             Disposition::LostContact.notice_copy(),
-            Some("❌ 上一条请求处理出错了，可点击卡片上的「重试」。")
+            Some("❌ 上一条请求处理出错了。")
         );
         assert_eq!(
             Disposition::StuckPanel.notice_copy(),
-            Some("❌ 上一条请求处理出错了，可点击卡片上的「重试」。")
+            Some("❌ 上一条请求处理出错了。")
         );
         for silent in [
             Disposition::Observe,

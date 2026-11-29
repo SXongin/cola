@@ -931,7 +931,7 @@ impl CardSession {
 
     /// True while this card belongs to a Turn that has not finished: the pull
     /// condition for `/card` (ADR-0043, 2026-09-22 amendment). A terminal card
-    /// (Done/Error/Retried/Stopped and the collected waiting states
+    /// (Done/Error/FollowedUp/Stopped and the collected waiting states
     /// `Superseded`/`SwitchedAway`) stays in the cards handle's map until the
     /// next Turn replaces it, so the map's key alone does not mean a live card.
     /// A `Waiting` card reads as running here (it is not terminal) — it is
@@ -1303,7 +1303,7 @@ pub(super) struct StreamAccumulator {
     /// intent methods — [`Self::apply_ending`] (an ending), the live-render
     /// marks ([`Self::mark_streaming`] / [`Self::mark_reasoning`] / the adoption
     /// promotion [`Self::mark_adopted_live`]), the recovery mark
-    /// ([`Self::mark_retried`]), the resume/collect/reset transitions
+    /// ([`Self::mark_followed_up`]), the resume/collect/reset transitions
     /// ([`Self::restore_live_state`], [`Self::set_resuming`],
     /// [`Self::continue_on_new_card`], [`Self::collect_waiting`]) and the
     /// residual restore ([`Self::restore_ending`]); [`Self::set_card_state`] is
@@ -1592,6 +1592,12 @@ pub(super) struct StreamAccumulator {
     /// / `Turn::release_cleanup_claim` path, and [`Self::continue_on_new_card`]);
     /// read through [`Self::recovery_claimed`].
     recovery_claimed: bool,
+    /// Whether the card's Continue action was refused as STALE (ADR-0120): a
+    /// click whose anchor is older than the Session's newest user message
+    /// suppresses the button and records the refusal line, so the card cannot
+    /// inject a stray continue after the conversation has moved on. Private to
+    /// this module: set by [`Self::mark_continue_stale`]; read by the render.
+    continue_suppressed: bool,
     /// The id this turn's user message carries (`msg_cola_…`, ADR-0026), so a
     /// later error-card retry reuses it and the server deduplicates by id.
     /// Private to this module: set by [`Self::set_cola_message_id`]; read
@@ -1885,12 +1891,13 @@ impl StreamAccumulator {
 
     /// Carry a previous attempt's render baseline into this accumulator
     /// (#387): every message the failed attempt SUPPRESSED or OBSERVED is
-    /// suppressed here. `Turn::start` calls this on an explicit retry signal
-    /// (spec #391): the reused-id branch renders the same `msg_cola_` user
-    /// message (ADR-0026), so without the baseline the fresh card would replay
-    /// the whole failed turn window — the new attempt's messages alone render,
-    /// and the union chains across repeated retries. The new-id branch carries
-    /// it inertly: a fresh anchor's window holds none of the old ids.
+    /// suppressed here. `Turn::start` calls this on an explicit recovery signal
+    /// (ADR-0120's Continue; the Unreceived resubmit shares the shape): the
+    /// reused-id branch renders the same `msg_cola_` user message (ADR-0026),
+    /// so without the baseline the fresh card would replay the whole failed
+    /// turn window — the new attempt's messages alone render, and the union
+    /// chains across repeated recoveries. The new-id branch carries it inertly:
+    /// a fresh anchor's window holds none of the old ids.
     pub(super) fn carry_attempt_baseline(&mut self, previous: &Self) {
         self.baseline.suppressed = previous
             .baseline
@@ -2277,12 +2284,20 @@ impl StreamAccumulator {
         }
     }
 
-    /// Mark the failed card Retried (spec #391): header 「↩️ 已重试」, the retry
-    /// button suppressed, the marker line appended, the failed content kept.
-    /// `Retried` is not an ending a [`Disposition`] can name, so it is its own
-    /// mark rather than an [`Self::apply_ending`] call.
-    pub(super) fn mark_retried(&mut self) {
-        self.card_state = CardState::Retried;
+    /// Mark the failed card FollowedUp (ADR-0120): header 「↩️ 已继续」, the
+    /// Continue button suppressed, the marker line appended, the failed content
+    /// kept. `FollowedUp` is not an ending a [`Disposition`] can name, so it is
+    /// its own mark rather than an [`Self::apply_ending`] call.
+    pub(super) fn mark_followed_up(&mut self) {
+        self.card_state = CardState::FollowedUp;
+    }
+
+    /// Suppress this card's Continue action after a STALE click (ADR-0120):
+    /// the Session has already moved past this card's anchor, so submitting now
+    /// would inject a stray prompt. The card keeps its ending and content; the
+    /// render drops the button and adds the refusal line.
+    pub(super) fn mark_continue_stale(&mut self) {
+        self.continue_suppressed = true;
     }
 
     /// Restore the ending a card carried before rendering an in-place late tail
@@ -5385,6 +5400,46 @@ impl StreamAccumulator {
         self.timeline.len()
     }
 
+    /// The one recovery action a terminal card may offer (ADR-0120,
+    /// ADR-0062): the Error card's Continue or the Unreceived card's 重新发起.
+    /// The Continue payload carries the session, the Turn anchor and the
+    /// directory — no prompt, no skills, no reply target — so a restart cannot
+    /// kill the click (#510). `None` for every state without an action, a Wake
+    /// continuation (ADR-0059), a promptless external ending (#568), an
+    /// anchorless Error (freshness cannot be decided), and a card whose Continue
+    /// was refused as stale.
+    fn recovery_button(&self) -> Option<crate::feishu::card::CardActionButton> {
+        let sid = self.session_id.as_deref()?;
+        match self.card_state {
+            CardState::Error
+                if !self.wake_continuation
+                    && !self.continue_suppressed
+                    && self.prompt.as_deref().is_some_and(|prompt| !prompt.is_empty()) =>
+            {
+                self.turn_anchor()
+                    .map(|anchor| crate::feishu::card::CardActionButton {
+                        text: "▶️ 继续".to_string(),
+                        kind: "primary",
+                        value: serde_json::json!({
+                            "action": "continue",
+                            "session_id": sid,
+                            "anchor": {
+                                "message_id": anchor.message_id.as_str(),
+                                "created_ms": anchor.created_ms,
+                            },
+                            "directory": self.directory.clone().unwrap_or_default(),
+                        }),
+                    })
+            }
+            CardState::Unreceived => Some(crate::feishu::card::CardActionButton {
+                text: "重新发起".to_string(),
+                kind: "primary",
+                value: serde_json::json!({ "action": "resume", "session_id": sid }),
+            }),
+            _ => None,
+        }
+    }
+
     /// Assemble the card JSON for `timeline[start..end]`. `include_tail` adds
     /// the non-timeline sections (inline permission/question, error, retry
     /// button) — only the live card should carry them. `state_override` forces
@@ -5671,54 +5726,27 @@ impl StreamAccumulator {
                 builder = builder.with_text(&crate::feishu::card::error_line(err));
             }
 
-            // The retry marker (spec #391): this failed attempt was retried on
-            // a new card below. All failed content stays; the marker line is
-            // the card's terminal stamp. A Retried state also suppresses the
-            // retry button below (only Error offers it).
-            if self.card_state == CardState::Retried {
-                builder = builder.with_text("已重试，见下方新卡片");
+            // The Continue marker (ADR-0120): this failed attempt was continued
+            // on a new card below. All failed content stays; the marker line is
+            // the card's terminal stamp.
+            if self.card_state == CardState::FollowedUp {
+                builder = builder.with_text("已继续，见下方新卡片");
             }
 
-            // The ONE recovery action a terminal card may offer: the Error
-            // card's retry that re-submits the original prompt (spec #391) or
-            // the Unreceived card's 重新发起 (ADR-0062, #437) — interrupt (a
-            // no-op when idle) then resume, promoting the queued message at the
-            // new run's start; on V1, which has no resume endpoint, it degrades
-            // to resubmitting the message as a new Turn. `offers_recovery` is
-            // the same predicate the card render and the click claim read, so
-            // the action-owning states are named once. A Wake continuation's
-            // Error never offers Retry: it carries no question to re-ask
-            // (ADR-0059). The button carries only the session id — the handler
-            // recovers the message from this card's own accumulator.
+            // A stale Continue refusal (ADR-0120): the Session already moved
+            // past this card's anchor, so the button is stripped and the refusal
+            // is recorded on the card — the click told the Host with a toast,
+            // this leaves the same fact on the card.
+            if self.card_state == CardState::Error && self.continue_suppressed {
+                builder = builder.with_text("这张卡已经过期，会话已经继续过了");
+            }
+
+            // The ONE recovery action a terminal card may offer (ADR-0120,
+            // ADR-0062): see `recovery_button` for its gates and payload.
             if self.card_state.offers_recovery()
-                && let Some(sid) = &self.session_id
+                && let Some(button) = self.recovery_button()
             {
-                let button = match self.card_state {
-                    // An external render's ending carries no prompt to
-                    // re-submit (#568): its Error must not offer the Retry the
-                    // claim below would refuse — the same promptless fact
-                    // `claim_recovery` reads, so the button and the click
-                    // cannot disagree about whether anything is askable.
-                    CardState::Error
-                        if !self.wake_continuation
-                            && self.prompt.as_deref().is_some_and(|prompt| !prompt.is_empty()) =>
-                    {
-                        Some(crate::feishu::card::CardActionButton {
-                            text: "🔄 重试".to_string(),
-                            kind: "primary",
-                            value: serde_json::json!({ "action": "retry", "session_id": sid }),
-                        })
-                    }
-                    CardState::Unreceived => Some(crate::feishu::card::CardActionButton {
-                        text: "重新发起".to_string(),
-                        kind: "primary",
-                        value: serde_json::json!({ "action": "resume", "session_id": sid }),
-                    }),
-                    _ => None,
-                };
-                if let Some(button) = button {
-                    builder = builder.with_recovery_buttons(vec![button]);
-                }
+                builder = builder.with_recovery_buttons(vec![button]);
             }
 
             // The Turn's change index (spec #797, ticket #477; ADR-0087): the
@@ -9374,33 +9402,43 @@ mod tests {
         );
     }
 
-    /// The Error card's Retry button (spec #391) is gated by the card's KIND
-    /// and by its having a question to re-ask: an Error card carrying its
-    /// prompt offers it as before, while a Wake continuation never does — it
-    /// carries no question to re-ask (ADR-0059) — and neither does a
-    /// promptless card (an external follow's ending, #568), where the render
-    /// must not offer the dead Retry `claim_recovery` refuses.
+    /// The Error card's Continue button (ADR-0120) is gated by the card's KIND
+    /// and by its having a prompt AND a Turn anchor to carry: an ordinary Error
+    /// offers it, while a Wake continuation never does — there is no question
+    /// to resume (ADR-0059) — and neither does a promptless or anchorless card
+    /// (an external follow's ending, #568), where the render must not offer an
+    /// action the claim refuses.
     #[test]
-    fn an_error_card_offers_retry_only_with_a_question_to_reask() {
-        let error_card = |wake_continuation: bool, prompt: Option<&str>| {
+    fn an_error_card_offers_continue_only_with_a_prompt_and_an_anchor() {
+        let error_card = |wake_continuation: bool, prompt: Option<&str>, anchored: bool| {
             let mut acc = StreamAccumulator::new("test");
             acc.card_state = CardState::Error;
             acc.session_id = Some("ses_1".into());
             acc.wake_continuation = wake_continuation;
             acc.prompt = prompt.map(str::to_string);
+            if anchored {
+                acc.turn_anchor = Some(TurnAnchor {
+                    message_id: MessageId::new("msg_cola_user"),
+                    created_ms: 1_000,
+                });
+            }
             acc.build_card().to_string()
         };
         assert!(
-            error_card(false, Some("跑一下 CI")).contains("重试"),
-            "an Error card with its prompt offers Retry exactly as before"
+            error_card(false, Some("跑一下 CI"), true).contains("继续"),
+            "an Error card with its prompt and anchor offers Continue"
         );
         assert!(
-            !error_card(true, Some("跑一下 CI")).contains("重试"),
-            "a Wake continuation never offers Retry"
+            !error_card(true, Some("跑一下 CI"), true).contains("继续"),
+            "a Wake continuation never offers Continue"
         );
         assert!(
-            !error_card(false, None).contains("重试"),
-            "a promptless Error card (an external follow) offers no dead Retry"
+            !error_card(false, None, true).contains("继续"),
+            "a promptless Error card (an external follow) offers no dead Continue"
+        );
+        assert!(
+            !error_card(false, Some("跑一下 CI"), false).contains("继续"),
+            "an anchorless Error card cannot decide freshness, so it offers no Continue"
         );
     }
 
@@ -9880,12 +9918,12 @@ mod tests {
                 .as_str()
                 .is_some_and(|content| content.starts_with("📁 /repo/cola"))
         });
-        let retry = position(&|element| element["text"]["content"] == "🔄 重试");
+        let recovery = position(&|element| element["text"]["content"] == "▶️ 继续");
 
         assert!(index < hr, "the index precedes the footer's hr");
         assert!(hr < footer, "hr precedes the footer line");
-        assert!(footer < retry, "recovery buttons stay after the footer");
-        assert_eq!(elements.len(), footer + 2, "footer and retry end the card");
+        assert!(footer < recovery, "recovery buttons stay after the footer");
+        assert_eq!(elements.len(), footer + 2, "footer and recovery end the card");
     }
 
     /// A projected successor's delivered `todowrite` must not reintroduce a
@@ -10039,6 +10077,105 @@ mod tests {
                 .iter()
                 .all(|block| !matches!(block, InteractionBlock::Question(_))),
             "the unanswerable question blocks are dropped"
+        );
+    }
+
+    /// The Continue button's payload (ADR-0120): exactly the action, the
+    /// session, the Turn anchor and the directory — no prompt, no skills, no
+    /// reply target — so a restart cannot kill the click (#510). The Error card
+    /// renders it once; a FollowedUp card keeps its content but none.
+    #[test]
+    fn the_error_card_offers_the_continue_payload_and_followed_up_drops_it() {
+        let mut acc = StreamAccumulator::new("test");
+        acc.card_state = CardState::Error;
+        acc.prompt = Some("原始问题".into());
+        acc.set_session("ses_test");
+        acc.directory = Some("/repo/cola".into());
+        acc.repoint_turn_anchor(&TurnAnchor {
+            message_id: MessageId::new("msg_cola_user"),
+            created_ms: 1_000,
+        });
+        acc.push_text("失败的尝试");
+
+        let card = acc.build_card();
+        let button = card["body"]["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|element| element::is(element, ElementTag::Button))
+            .expect("an Error card with a prompt and an anchor offers Continue");
+        assert_eq!(button["text"]["content"].as_str().unwrap(), "▶️ 继续");
+        assert_eq!(
+            button["value"],
+            serde_json::json!({
+                "action": "continue",
+                "session_id": "ses_test",
+                "anchor": { "message_id": "msg_cola_user", "created_ms": 1_000 },
+                "directory": "/repo/cola",
+            })
+        );
+
+        // Without a prompt (an external Turn) there is no button at all.
+        acc.prompt = None;
+        assert!(
+            acc.build_card()["body"]["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|element| !element::is(element, ElementTag::Button)),
+            "a promptless Error offers no Continue"
+        );
+
+        // FollowedUp keeps the failed content, adds the marker line and drops
+        // the button.
+        acc.prompt = Some("原始问题".into());
+        acc.mark_followed_up();
+        let card = acc.build_card();
+        let elements = card["body"]["elements"].as_array().unwrap();
+        assert!(
+            elements
+                .iter()
+                .all(|element| !element::is(element, ElementTag::Button)),
+            "a FollowedUp card offers no Continue: {card}"
+        );
+        assert!(
+            card.to_string().contains("已继续，见下方新卡片"),
+            "the FollowedUp card records where the new attempt is: {card}"
+        );
+    }
+
+    /// A stale Continue click rewrites the card without the button and records
+    /// the refusal; the state stays the ending the card wore (ADR-0120).
+    #[test]
+    fn a_stale_continue_repaint_drops_the_button_and_records_the_refusal() {
+        let mut acc = StreamAccumulator::new("test");
+        acc.card_state = CardState::Error;
+        acc.prompt = Some("原始问题".into());
+        acc.set_session("ses_test");
+        acc.directory = Some("/repo/cola".into());
+        acc.repoint_turn_anchor(&TurnAnchor {
+            message_id: MessageId::new("msg_cola_user"),
+            created_ms: 1_000,
+        });
+
+        acc.mark_continue_stale();
+        let card = acc.build_card();
+        assert_eq!(
+            card["header"]["title"]["content"].as_str().unwrap(),
+            "❌ 出错",
+            "a stale click does not invent a new ending"
+        );
+        assert!(
+            card["body"]["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|element| !element::is(element, ElementTag::Button)),
+            "the stale card loses its Continue button: {card}"
+        );
+        assert!(
+            card.to_string().contains("这张卡已经过期，会话已经继续过了"),
+            "the stale refusal is recorded on the card: {card}"
         );
     }
 }

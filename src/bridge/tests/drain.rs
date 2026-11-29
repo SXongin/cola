@@ -79,7 +79,7 @@ pub(crate) fn ctx(session_id: &str, text: &str) -> PromptContext {
         text: text.into(),
         message_id: "msg_1".into(),
         subtitle: "p2p".into(),
-        is_retry: false,
+        is_recovery: false,
         requester_open_id: None,
         is_group: false,
         cola_message_id: Some("msg_cola_anchor".into()),
@@ -537,7 +537,7 @@ async fn stop_ends_the_drain_promptly() {
     );
     assert!(
         card_buttons(&final_card).is_empty(),
-        "a stopped card must not offer a retry: {final_card}"
+        "a stopped card must not offer a recovery action: {final_card}"
     );
     assert!(!app.inflight.lock().await.contains("ses_test"));
     assert_no_further_rendering(&backend, &platform).await;
@@ -586,7 +586,7 @@ async fn a_stopped_turn_discards_the_abort_error() {
     );
     assert!(
         card_buttons(&final_card).is_empty(),
-        "a stopped card must not offer a retry: {final_card}"
+        "a stopped card must not offer a recovery action: {final_card}"
     );
     assert_no_further_rendering(&backend, &platform).await;
 }
@@ -933,7 +933,7 @@ async fn stop_during_the_drain_finalizes_promptly() {
     let final_card = platform.updated_cards().await.last().cloned().unwrap();
     assert!(
         card_buttons(&final_card).is_empty(),
-        "a stopped card must not offer a retry: {final_card}"
+        "a stopped card must not offer a recovery action: {final_card}"
     );
     assert!(
         platform.texts().await.is_empty(),
@@ -1014,7 +1014,7 @@ async fn a_stop_landing_mid_tick_finalizes_stopped_not_done() {
     let final_card = platform.updated_cards().await.last().cloned().unwrap();
     assert!(
         card_buttons(&final_card).is_empty(),
-        "a stopped card must not offer a retry: {final_card}"
+        "a stopped card must not offer a recovery action: {final_card}"
     );
     assert_no_further_rendering(&backend, &platform).await;
 }
@@ -2097,7 +2097,7 @@ async fn resume_on_v1_resubmits_a_never_landed_message_into_a_new_turn() {
 /// the Unreceived ending and the click (a delayed promotion). The degradation
 /// still resubmits it as a new Turn under its own `msg_cola_` id; V1's prompt
 /// upserts by id, so the re-post neither duplicates the transcript message nor
-/// mints a second identity. The old card is collected as 「↩️ 已重试」 without
+/// mints a second identity. The old card is collected as 「↩️ 已继续」 without
 /// keeping the button.
 #[tokio::test]
 async fn resume_on_v1_reuses_the_message_id_when_it_landed_in_between() {
@@ -2152,15 +2152,15 @@ async fn resume_on_v1_reuses_the_message_id_when_it_landed_in_between() {
         .await
         .expect("the resubmitted turn finishes");
 
-    // ...while the old Unreceived card is collected as retried: a new attempt
+    // ...while the old Unreceived card is collected as followed up: a new attempt
     // exists below, and the collected card keeps no 重新发起 button.
-    wait_for_card_header(&platform, "已重试").await;
+    wait_for_card_header(&platform, "已继续").await;
     let retried = platform
         .updated_cards()
         .await
         .into_iter()
-        .find(|card| card_header(card).contains("已重试"))
-        .expect("the Unreceived card must be marked retried");
+        .find(|card| card_header(card).contains("已继续"))
+        .expect("the Unreceived card must be marked followed up");
     assert!(
         card_buttons(&retried)
             .iter()

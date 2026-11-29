@@ -682,7 +682,7 @@ mod tests {
                 StopDisposition::Nothing,
             ),
             (
-                Some(CardState::Retried),
+                Some(CardState::FollowedUp),
                 CardClass::Ended,
                 None,
                 false,

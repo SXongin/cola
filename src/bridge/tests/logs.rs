@@ -51,7 +51,7 @@ fn prompt_context(thread_key: ThreadKey, text: &str) -> PromptContext {
         text: text.into(),
         message_id: "msg_1".into(),
         subtitle: "p2p".into(),
-        is_retry: false,
+        is_recovery: false,
         requester_open_id: None,
         is_group: false,
         cola_message_id: Some("msg_cola_anchor".into()),

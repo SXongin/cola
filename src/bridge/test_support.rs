@@ -2773,14 +2773,6 @@ impl MockBackend {
         self
     }
 
-    /// Scenario: the mock speaks a generation where a same-id re-post of an
-    /// admitted turn can continue it (V1) or is a no-op (V2, `false`). Drives
-    /// [`crate::backend::Backend::reuse_continues_an_admitted_turn`].
-    pub(crate) fn with_reuse_continues_an_admitted_turn(&mut self, reuse_continues: bool) -> &mut Self {
-        self.reuse_continues_an_admitted_turn = reuse_continues;
-        self
-    }
-
     /// Scenario: the session has `selection` durably (V2's session-scoped
     /// switches) — what `session_selection` serves before any pick. Turns the
     /// mock into the durable-selection generation (V2 semantics).

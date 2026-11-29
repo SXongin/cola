@@ -78,7 +78,7 @@ pub struct CardBuilder {
     /// The card's date anchor (`MM-DD`, from the turn's server time), joined
     /// to the subtitle so a card spanning midnight stays readable (#183).
     date: Option<String>,
-    /// JSON 2.0 recovery buttons (the Error card's retry, the Unreceived
+    /// JSON 2.0 recovery buttons (the Error card's Continue, the Unreceived
     /// card's 重新发起): rendered only in those states.
     recovery_buttons: Vec<CardActionButton>,
     /// Progress/liveness inputs for the header (ADR-0014): the waiting flag,
@@ -168,7 +168,7 @@ impl CardBuilder {
     }
 
     /// Recovery buttons for a terminal card's own action: the Error card's
-    /// retry (spec #391) or the Unreceived card's 重新发起 (#437). Rendered
+    /// Continue (ADR-0120) or the Unreceived card's 重新发起 (#437). Rendered
     /// only in those states (see [`CardBuilder::build`]), so a live or
     /// collected card can never offer one.
     pub fn with_recovery_buttons(mut self, buttons: Vec<CardActionButton>) -> Self {
@@ -423,7 +423,7 @@ impl CardBuilder {
             elements.push(CardElement::markdown(footer).into_value());
         }
 
-        // Terminal-card recovery actions: the Error card's retry (spec #391)
+        // Terminal-card recovery actions: the Error card's Continue (ADR-0120)
         // and the Unreceived card's 重新发起 (#437), so the user can recover
         // without retyping. `offers_recovery` is the one predicate naming the
         // states that own one — a live, Done or collected card renders none.
@@ -517,7 +517,7 @@ pub(crate) fn header_title_and_template(
         CardState::Continued => ("⏳ 部分完成，继续中…".to_string(), "blue"),
         CardState::Done => ("✅ 完成".to_string(), "green"),
         CardState::Error => ("❌ 出错".to_string(), "red"),
-        CardState::Retried => ("↩️ 已重试".to_string(), "grey"),
+        CardState::FollowedUp => ("↩️ 已继续".to_string(), "grey"),
         CardState::Stopped => ("⏹ 已停止".to_string(), "grey"),
         // The Turn's Execution ended but its Background Tasks are still live
         // (ADR-0059): the card yields, grey like the other non-working ends —
@@ -1326,22 +1326,22 @@ mod tests {
         }
     }
 
-    /// The retry marker (spec #391): a Retried card is grey-titled 「↩️ 已重试」,
-    /// keeps the failed content and renders NO retry button — only the Error
-    /// state offers the action.
+    /// The Continue marker (ADR-0120): a FollowedUp card is grey-titled
+    /// 「↩️ 已继续」, keeps the failed content and renders NO recovery button —
+    /// only the states `offers_recovery` names offer an action.
     #[test]
-    fn retried_card_is_grey_and_offers_no_retry_button() {
+    fn followed_up_card_is_grey_and_offers_no_button() {
         let card = CardBuilder::new()
-            .with_state(CardState::Retried)
+            .with_state(CardState::FollowedUp)
             .with_text("**错误**: 503 request queue full")
             .with_recovery_buttons(vec![CardActionButton {
-                text: "🔄 重试".to_string(),
+                text: "▶️ 继续".to_string(),
                 kind: "primary",
-                value: serde_json::json!({ "action": "retry" }),
+                value: serde_json::json!({ "action": "continue" }),
             }])
             .build();
         assert_eq!(card["header"]["template"].as_str().unwrap(), "grey");
-        assert_eq!(card["header"]["title"]["content"].as_str().unwrap(), "↩️ 已重试");
+        assert_eq!(card["header"]["title"]["content"].as_str().unwrap(), "↩️ 已继续");
         assert!(
             card.to_string().contains("503"),
             "the failed content stays on the card: {card}"
@@ -1352,36 +1352,36 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|element| element["tag"] != "button"),
-            "a Retried card must not render the retry button: {card}"
+            "a FollowedUp card must not render a recovery button: {card}"
         );
     }
 
-    /// The awaiting override is for live states only: a Retried card is
+    /// The awaiting override is for live states only: a FollowedUp card is
     /// terminal, so a still-pending interaction block must not restyle its
     /// header as "waiting for your authorization" (#386's rule, extended).
     #[test]
-    fn awaiting_override_does_not_touch_a_retried_card() {
+    fn awaiting_override_does_not_touch_a_followed_up_card() {
         let progress = HeaderProgress {
             awaiting: AwaitingAction::Permission,
             ..Default::default()
         };
-        let (title, template) = header_title_and_template(&CardState::Retried, None, &progress);
-        assert_eq!(title, "↩️ 已重试");
+        let (title, template) = header_title_and_template(&CardState::FollowedUp, None, &progress);
+        assert_eq!(title, "↩️ 已继续");
         assert_eq!(template, "grey");
     }
 
     /// The stop terminal (#394): a Stopped card is grey-titled 「⏹ 已停止」,
-    /// keeps whatever content the turn rendered and renders NO retry button —
+    /// keeps whatever content the turn rendered and renders NO recovery button —
     /// a deliberate stop is not a failure and must not invite a re-run.
     #[test]
-    fn stopped_card_is_grey_and_offers_no_retry_button() {
+    fn stopped_card_is_grey_and_offers_no_recovery_button() {
         let card = CardBuilder::new()
             .with_state(CardState::Stopped)
             .with_text("正在分析…")
             .with_recovery_buttons(vec![CardActionButton {
-                text: "🔄 重试".to_string(),
+                text: "▶️ 继续".to_string(),
                 kind: "primary",
-                value: serde_json::json!({ "action": "retry" }),
+                value: serde_json::json!({ "action": "continue" }),
             }])
             .build();
         assert_eq!(card["header"]["template"].as_str().unwrap(), "grey");
@@ -1396,7 +1396,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|element| element["tag"] != "button"),
-            "a Stopped card must not render the retry button: {card}"
+            "a Stopped card must not render a recovery button: {card}"
         );
     }
 
@@ -1447,7 +1447,7 @@ mod tests {
     }
 
     /// The recovery buttons render on exactly the two terminal cards that own
-    /// an action (spec #391's Error retry, #437's Unreceived 重新发起) and on
+    /// an action (ADR-0120's Error Continue, #437's Unreceived 重新发起) and on
     /// no other state: a live, Done or collected card must never offer a
     /// re-run, even when a builder is handed buttons by mistake.
     #[test]
@@ -1458,7 +1458,7 @@ mod tests {
             CardState::Streaming,
             CardState::Continued,
             CardState::Done,
-            CardState::Retried,
+            CardState::FollowedUp,
             CardState::Stopped,
             CardState::Waiting,
             CardState::Resuming,

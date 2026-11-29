@@ -1022,44 +1022,6 @@ async fn an_ordinary_message_carries_no_skills() {
     assert_eq!(*fx.prompt_skills.lock().await, vec![Vec::<PromptSkill>::new()]);
 }
 
-/// A failed `/skill` turn's retry re-submits the prompt WITH its resolved
-/// skills (spec #652, ticket #654): the accumulator keeps the resolved
-/// attachment alongside the prompt text, and `TurnRecovery` carries it into the
-/// new attempt. Images stay excluded (#391, re-upload cost); skills are
-/// already-resolved tokens.
-#[tokio::test]
-async fn a_retried_skill_turn_still_submits_its_skills() {
-    let mut backend = MockBackend::new(realistic_parts());
-    backend.fail_prompts(1, "Simulated provider failure");
-    backend.with_skills(fixture_skills());
-    let fx = SkillFixture::with(backend).await;
-
-    let text = "/skill implement-spec 644";
-    fx.send(text).await;
-    assert_eq!(
-        *fx.prompt_skills.lock().await,
-        vec![vec![resolved("implement-spec")]],
-        "the first attempt submits the resolved skill"
-    );
-
-    let retry = fx
-        .app
-        .host_action(serde_json::json!({ "action": "retry", "session_id": "ses_test" }))
-        .await;
-    assert!(retry.is_some(), "the error card must offer a retry");
-
-    wait_for(&fx.prompt_skills, 2).await;
-    assert_eq!(
-        *fx.prompt_calls.lock().await,
-        vec![text.to_string(), text.to_string()]
-    );
-    assert_eq!(
-        *fx.prompt_skills.lock().await,
-        vec![vec![resolved("implement-spec")], vec![resolved("implement-spec")]],
-        "the retry must re-attach the requested skill"
-    );
-}
-
 /// A picker row whose id contains whitespace still loads (spec #652, ticket
 /// #656): V1's id IS the skill name (`Implement Spec`), and the tap dispatches
 /// the callback's id DIRECTLY — round-tripping `#Implement Spec` through the

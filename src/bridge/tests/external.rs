@@ -3552,10 +3552,8 @@ async fn external_failed_run_ends_error_not_done() {
         "the server's failure line lands: {card}"
     );
     assert!(
-        card_buttons(&card)
-            .iter()
-            .all(|button| !button.to_string().contains("重试")),
-        "a promptless external Error offers no dead Retry: {card}"
+        card_buttons(&card).is_empty(),
+        "a promptless external Error offers no dead Continue: {card}"
     );
 }
 

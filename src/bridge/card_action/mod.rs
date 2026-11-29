@@ -39,6 +39,7 @@ use crate::bridge::handler::{App, CardActionResult};
 mod agent;
 mod autoaccept;
 mod cleanup;
+mod r#continue;
 mod dir;
 mod file;
 mod mcp;
@@ -46,7 +47,6 @@ mod model;
 mod perm;
 mod question;
 mod resume;
-mod retry;
 mod skill;
 mod sub;
 mod switch;
@@ -180,11 +180,21 @@ pub(crate) const VERBS: &[Entry] = &[
         gate: Gate::Always,
         run: question::run,
     },
+    // ADR-0120 retired Retry in favour of Continue. The `retry` entry stays
+    // as the pre-upgrade callback's answer: a card persisted before the
+    // upgrade carries that value and no anchor, so it must get its toast
+    // instead of a silent drop (#510).
+    Entry {
+        action: "continue",
+        op: None,
+        gate: Gate::Always,
+        run: r#continue::run,
+    },
     Entry {
         action: "retry",
         op: None,
         gate: Gate::Always,
-        run: retry::run,
+        run: r#continue::run_legacy,
     },
     Entry {
         action: "resume",

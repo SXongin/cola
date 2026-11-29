@@ -39,6 +39,14 @@ pub(crate) fn with_callback_field(
     payload
 }
 
+/// The one synthetic prompt a **Continue** submits (ADR-0120): resume from
+/// where the run stopped, never re-ask the original question, and re-raise a
+/// question or authorization that never got an answer. It is fixed on purpose —
+/// the Session's own history supplies the request — and pinned verbatim by a
+/// test so the copy cannot drift silently.
+pub(crate) const CONTINUE_PROMPT: &str =
+    "请从中断处继续：不要重复已经完成的步骤；如果有提问或授权请求一直没等到回答，请重新发起。";
+
 /// Card state for Feishu interactive message cards.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum CardState {
@@ -51,13 +59,13 @@ pub enum CardState {
     Continued,
     Done,
     Error,
-    /// A failed card whose retry was submitted (spec #391): terminal, all
-    /// failed content preserved, header 「↩️ 已重试」, no retry button. The
-    /// retried attempt renders on a NEW card below it, so the record of the
-    /// failure stays readable and cannot be retried again by mistake.
-    Retried,
+    /// A failed card whose Continue was submitted (ADR-0120): terminal, all
+    /// failed content preserved, header 「↩️ 已继续」, no button. The continued
+    /// attempt renders on a NEW card below it, so the record of the failure
+    /// stays readable and cannot be continued again by mistake.
+    FollowedUp,
     /// A card whose run the operator deliberately stopped with `/stop`
-    /// (#394): terminal, header 「⏹ 已停止」, grey, no retry button. The abort
+    /// (#394): terminal, header 「⏹ 已停止」, grey, no recovery button. The abort
     /// the server recorded on the transcript is NOT a failure and its text is
     /// never written to the card. The next Turn clears the session's stopped
     /// marker and replaces this card.
@@ -130,7 +138,7 @@ pub enum CardState {
 impl CardState {
     /// Whether this state ends the card's lifecycle: no more content arrives,
     /// the header timer stops, and the only actions left are the ending's own
-    /// recovery ones (the Error card's retry; the Unreceived card's 重新发起,
+    /// recovery ones (the Error card's Continue; the Unreceived card's 重新发起,
     /// spec #434). `Continued` is NOT terminal — the chain continues on a new
     /// card — and neither is `Waiting`: the Turn's Background Tasks are still
     /// live and a shell/subagent completion Wake resumes its card in place
@@ -148,7 +156,7 @@ impl CardState {
             self,
             Self::Done
                 | Self::Error
-                | Self::Retried
+                | Self::FollowedUp
                 | Self::Stopped
                 | Self::Unreceived
                 | Self::Superseded
@@ -206,13 +214,20 @@ impl CardState {
         !matches!(self, Self::Idle)
     }
 
-    /// Whether this state owns a recovery action: `Error` (the retry that
-    /// re-submits the failed prompt, spec #391) and `Unreceived` (重新发起,
-    /// #437). The card render, the accumulator's button builder and
-    /// [`crate::bridge::turn::Turn::claim_recovery`]'s contract all read this
-    /// one predicate, so the set of action-owning states cannot drift.
+    /// Whether this state owns a recovery action: `Error` (Continue, ADR-0120)
+    /// and `Unreceived` (重新发起, #437). The card render, the accumulator's
+    /// button builder and `Turn::claim_recovery`'s contract all read this one
+    /// predicate, so the set of action-owning states cannot drift.
     pub(crate) fn offers_recovery(&self) -> bool {
         matches!(self, Self::Error | Self::Unreceived)
+    }
+
+    /// Whether this state offers the Continue action (ADR-0120). The new
+    /// endings (#1239, #1242) widen this predicate; the button render and the
+    /// click claim both read it, so they cannot disagree about what is
+    /// continuable.
+    pub(crate) fn offers_continue(&self) -> bool {
+        matches!(self, Self::Error)
     }
 
     /// The reap's word in Session Sync's INFO line (ADR-0063): one match
@@ -838,7 +853,7 @@ mod tests {
         for state in [
             CardState::Done,
             CardState::Error,
-            CardState::Retried,
+            CardState::FollowedUp,
             CardState::Stopped,
             CardState::Waiting,
             CardState::Unreceived,
@@ -1036,6 +1051,20 @@ mod tests {
             clean_session_label("Fix <Component> props"),
             "Fix <Component> props"
         );
+    }
+
+    /// AR-0120's Continue prompt is ONE fixed synthetic string: resume where
+    /// the run stopped, do not repeat finished steps, re-raise an unanswered
+    /// question/authorization. Pinned verbatim so a copy edit is deliberate.
+    #[test]
+    fn the_continue_prompt_is_pinned_verbatim() {
+        assert_eq!(
+            CONTINUE_PROMPT,
+            "请从中断处继续：不要重复已经完成的步骤；如果有提问或授权请求一直没等到回答，请重新发起。"
+        );
+        assert!(CONTINUE_PROMPT.contains("继续"));
+        assert!(CONTINUE_PROMPT.contains("不要重复已经完成的步骤"));
+        assert!(CONTINUE_PROMPT.contains("重新发起"));
     }
 
     /// A server title's content is capped at the same character budget the

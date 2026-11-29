@@ -76,7 +76,6 @@ use std::sync::Arc;
 
 use tracing::Instrument;
 
-use crate::backend::types::SessionStatus;
 use crate::backend::{
     MessageId, MessageRole, PromptSkill, SessionTranscript, TurnAnchor, TurnDiffStats, TurnSettle,
 };
@@ -258,44 +257,45 @@ impl PromptOutcome {
 }
 
 /// Everything [`Turn::run`] needs for one turn. Built by `handle_prompt` for a
-/// fresh message and by the error-card "retry" action (which re-submits the
-/// original prompt under either the failed attempt's id or a fresh one, and
-/// replies a NEW card — spec #391).
+/// fresh message and by Continue / the Unreceived resubmit (a recovery that
+/// replies a NEW card below the ended one — ADR-0120).
 pub(crate) struct PromptContext {
     pub(crate) session_id: String,
     pub(crate) thread_key: ThreadKey,
     pub(crate) text: String,
     pub(crate) message_id: String,
     pub(crate) subtitle: String,
-    /// The explicit error-card retry signal (spec #391): this run re-submits a
-    /// failed turn and replies a NEW card below the failed one (which the
-    /// handler marks `Retried`). `Turn::start` then carries the failed
-    /// attempt's render baseline across so the fresh card renders only the new
-    /// attempt (#387). False for a fresh message.
-    pub(crate) is_retry: bool,
+    /// The explicit recovery signal (ADR-0120's Continue, and the Unreceived
+    /// resubmit that shares the shape): this run re-submits a previous attempt
+    /// and replies a NEW card below the ended one (which `Turn::start` marks
+    /// `FollowedUp`). `Turn::start` then carries the earlier attempt's render
+    /// baseline across so the fresh card renders only the new attempt (#387).
+    /// False for a fresh message.
+    pub(crate) is_recovery: bool,
     pub(crate) requester_open_id: Option<String>,
     pub(crate) is_group: bool,
     /// The id cola assigned to this turn's user message (`msg_cola_…`,
-    /// ADR-0026). Set when this run re-submits a previous attempt (error-card
-    /// retry) so the server deduplicates by id; None means a fresh message,
-    /// and the turn generates a new id.
+    /// ADR-0026). Set when this run re-submits a previous attempt (the
+    /// Unreceived resubmit) so the server deduplicates by id; None means a
+    /// fresh message, and the turn generates a new id. Continue always submits
+    /// a fresh id (ADR-0120).
     pub(crate) cola_message_id: Option<String>,
     /// The prompt file parts this turn attaches (Prompt Attachments, ADR-0076):
     /// classified and size-checked by the handler, ready to send.
     pub(crate) files: Vec<crate::backend::types::PromptFile>,
     /// The skills this turn loads into the prompt (spec #652, ticket #654): the
     /// generation-neutral attachment parsed from a `/skill <id>` command. Empty
-    /// for an ordinary message. Carried across a recovery, unlike `files` (see
-    /// [`TurnRecovery::into_context`]): skills are already-resolved small tokens
-    /// re-attached to the retry's prompt, while #391 excludes attachment bytes
-    /// for their re-upload cost.
+    /// for an ordinary message. Carried across the Unreceived resubmit, unlike
+    /// `files` (see [`TurnRecovery::into_context`]): skills are already-resolved
+    /// small tokens re-attached to the prompt, while #391 excludes attachment
+    /// bytes for their re-upload cost. Continue carries none (ADR-0120).
     pub(crate) skills: Vec<PromptSkill>,
     /// The Backend's ADVISORY status read reported a live Execution while cola
     /// owned no live card chain (ADR-0062): the new Turn's card opens with
     /// [`MERGE_OPENING`], and its prompt still carries the merge delivery (the
     /// V2 steer), so a genuinely live run merges the message exactly as a
     /// Supplement would. False when the advisory read was idle or unreadable,
-    /// and for a retry (never routed by this reading).
+    /// and for a recovery (never routed by this reading).
     pub(crate) advisory_live: bool,
 }
 
@@ -499,7 +499,7 @@ impl Turn {
     }
 
     /// The busy guard, the Loading card (a fresh reply below the user's
-    /// message — including a retry, which replies a new card) and the fresh
+    /// message — including a recovery, which replies a new card) and the fresh
     /// accumulator this turn streams into. `Ok(None)` means another prompt
     /// holds the session — already answered.
     ///
@@ -519,7 +519,7 @@ impl Turn {
             text,
             message_id,
             subtitle,
-            is_retry,
+            is_recovery,
             requester_open_id,
             is_group,
             cola_message_id,
@@ -528,8 +528,9 @@ impl Turn {
             advisory_live,
         } = ctx;
         // This logical user message keeps ONE id across every attempt of this
-        // turn (ADR-0026): a retry carries the previous attempt's id so the
-        // server deduplicates; a fresh message generates a new one.
+        // turn (ADR-0026): an Unreceived resubmit carries the previous
+        // attempt's id so the server deduplicates; a fresh message (and
+        // Continue) generates a new one.
         let cola_message_id = cola_message_id.unwrap_or_else(crate::backend::parsing::cola_message_id);
         // Serialize prompts per session: if one is already in flight, don't let
         // a second message overwrite its accumulator (the two would race on the
@@ -541,11 +542,11 @@ impl Turn {
             // with it (#424) — the inflight guard blocks the Fresh path anyway,
             // and a lingering claim would only outlive its message.
             handles.waits.clear_inbound(&session_id).await;
-            if is_retry {
-                // The retry lost the guard: nothing was submitted, so nothing
-                // may be marked. Its user message is the failed turn's and the
-                // running prompt already answered it; give the claim back so
-                // the still-Error card keeps a working retry button (spec #391).
+            if is_recovery {
+                // The recovery lost the guard: nothing was submitted, so
+                // nothing may be marked. The running prompt already answered
+                // this message; give the claim back so the still-Error card
+                // keeps a working Continue button.
                 Self::release_recovery_claim(&handles.cards, &session_id).await;
             } else {
                 let _ = handles
@@ -571,15 +572,15 @@ impl Turn {
         // card (and under the inflight guard, so no Wake can race the collect).
         Self::collect_thread_waiting(&handles.cards, &handles.sessions, &thread_key).await;
 
-        // A retry marks its failed card `Retried` before the fresh attempt
-        // exists (spec #391): the card records that it was retried while the
-        // new attempt lives on its own card below. Done only HERE — the
-        // inflight guard is already held, so a retry that lost it can never
-        // stamp 已重试 without submitting (the lost-guard path above released
-        // the claim instead). The flush is best-effort: a failed marker PATCH
-        // only warns, the retry proceeds.
-        if is_retry {
-            Self::mark_retried(&handles.cards, &session_id).await;
+        // A recovery marks its ended card `FollowedUp` before the fresh attempt
+        // exists (ADR-0120): the card records where the new attempt is.
+        // Done only HERE — the inflight guard is already held, so a recovery
+        // that lost it can never stamp 已继续 without submitting (the
+        // lost-guard path above released the claim instead). The flush is
+        // best-effort: a failed marker PATCH only warns, the submission
+        // proceeds.
+        if is_recovery {
+            Self::mark_followed_up(&handles.cards, &session_id).await;
         }
 
         // Fresh accumulator per prompt: reuse leaks stale text/tools from the
@@ -617,23 +618,21 @@ impl Turn {
         // is settled by Session Sync, which has no Turn to read `started_at`
         // from.
         acc.set_turn_started_at(started_at);
-        // The id this turn's user message carries, so a later retry reuses
-        // it (ADR-0026) — the server deduplicates by id.
+        // The id this turn's user message carries, so the Unreceived resubmit
+        // can reuse it (ADR-0026) — the server deduplicates by id.
         acc.set_cola_message_id(&cola_message_id);
-        // Full original prompt, so the error-card "retry" can re-submit it.
+        // Full original prompt, so the Unreceived resubmit can re-submit it.
         acc.set_prompt(&text);
-        // The skills ride with it: a retry re-submits the prompt WITH its skills
-        // (spec #652, ticket #654).
+        // The skills ride with it: the resubmit re-sends the prompt WITH its
+        // skills (spec #652, ticket #654).
         acc.set_skills(&skills);
         acc.set_requester(requester_open_id.clone());
         acc.set_is_group(is_group);
-        // An explicit retry carries the failed attempt's render baseline
-        // (#387, spec #391; ADR-0040's amendment): load-bearing on V1's
-        // reused-id branch and on V2's fresh-id killed-run case (an admitted,
-        // unfinished message can still fall inside the fresh anchor's in-flight
-        // window); inert on the settled fresh-id case. A fresh prompt starts
-        // clean.
-        if is_retry && let Some(previous) = handles.cards.card(&session_id).await {
+        // An explicit recovery carries the earlier attempt's render baseline
+        // (#387, ADR-0120): load-bearing when the resubmitted id is reused, and
+        // inert on Continue's fresh id (its new anchor's window holds none of
+        // the old ids). A fresh prompt starts clean.
+        if is_recovery && let Some(previous) = handles.cards.card(&session_id).await {
             acc.carry_attempt_baseline(&previous.acc);
         }
         // Instant Reminder (ADR-0043): register this turn's generation for
@@ -668,10 +667,10 @@ impl Turn {
             loading = loading.with_text(MERGE_OPENING);
         }
         let loading = loading.build();
-        // Every attempt gets its own card, a retry included: the failed card
-        // stays below the new one, marked `Retried` by the retry handler before
-        // this submit (spec #391). The reply target is the failed turn's own
-        // user message, so the new card lands directly below the failure.
+        // Every attempt gets its own card, a recovery included: the ended card
+        // stays below the new one, marked `FollowedUp` by `Turn::start` before
+        // this submit (ADR-0120). The reply target is the ended turn's own user
+        // message, so the new card lands directly below the failure.
         let new_card_id = match Self::reply_loading_card(handles, &message_id, &loading, &subtitle).await {
             Ok(id) => id,
             Err(e) => {
@@ -1018,9 +1017,9 @@ impl Turn {
         // Re-key the session's live card (accumulator + card identity in one
         // CardSession) from the dead session to the new one — a single remap
         // instead of three maps kept in lockstep. The accumulator's own
-        // `session_id` travels too: the Error card's retry button is built from
-        // it, so a post-recreate error must still offer a retry that resolves
-        // against the fresh mapping.
+        // `session_id` travels too: the Continue button is built from it, so a
+        // post-recreate error must still offer a Continue that resolves against
+        // the fresh mapping.
         //
         // The live-card record and the Background Task State binding are facts
         // about the card too, so they move in the SAME cards critical section:
@@ -3811,16 +3810,39 @@ pub(crate) struct TurnPinSource {
     pub(crate) is_group: bool,
 }
 
-/// The recovery fixture a terminal card carries for its one recovery action:
-/// the Error card's retry (spec #391) or the Unreceived card's 重新发起
-/// (#437). The original prompt, its reply target, and the identity/thread
-/// facts a re-run reuses.
+/// The accumulator facts a claimed Continue click reads once and carries into
+/// the new Turn (ADR-0120). Copied under the card lock, so the spawned
+/// submission never holds it.
+pub(crate) struct ContinueCardFacts {
+    pub(crate) subtitle: String,
+    pub(crate) reply_to: Option<String>,
+    pub(crate) requester_open_id: Option<String>,
+    pub(crate) is_group: bool,
+    pub(crate) directory: Option<String>,
+}
+
+/// Why a Continue click could not claim its card (ADR-0120). Each is a typed
+/// refusal the verb answers with its own WARN and toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContinueClaimError {
+    /// The card is no longer the ending the clicked anchor belongs to (it is
+    /// live, already followed up, a successor, or never sent).
+    WrongState,
+    /// An earlier click already holds the card's claim.
+    AlreadyClaimed,
+}
+
+/// The recovery fixture a terminal card carries for its Unreceived 重新发起
+/// action (#437). The original prompt, its reply target, and the
+/// identity/thread facts a re-run reuses. (Continue does not need this
+/// fixture: its button carries the anchor and the click reads the rest from
+/// the durable session mapping — ADR-0120, #510.)
 pub(crate) struct TurnRecovery {
-    /// The failed/unreceived turn's session.
+    /// The unreceived turn's session.
     pub(crate) session_id: String,
     pub(crate) prompt: String,
-    /// The skills the failed turn loaded (spec #652, ticket #654), re-attached
-    /// by the retry. Empty for an ordinary prompt.
+    /// The skills the turn loaded (spec #652, ticket #654), re-attached by the
+    /// resubmit. Empty for an ordinary prompt.
     pub(crate) skills: Vec<PromptSkill>,
     pub(crate) reply_to: String,
     pub(crate) subtitle: String,
@@ -3833,9 +3855,8 @@ impl TurnRecovery {
     /// This recovery as the new attempt's [`PromptContext`]: the same facts
     /// under the context's names, with the id policy the caller chose (`None`
     /// = a fresh `msg_cola_` id, `Some` = the previous attempt's). The skills
-    /// are carried (already-resolved small tokens, the retry's whole point);
-    /// attachments are not re-sent on a recovery (#391, re-upload cost, out of
-    /// scope).
+    /// are carried (already-resolved small tokens); attachments are not re-sent
+    /// on a recovery (#391, re-upload cost, out of scope).
     pub(crate) fn into_context(
         self,
         thread_key: ThreadKey,
@@ -3847,7 +3868,7 @@ impl TurnRecovery {
             text: self.prompt,
             message_id: self.reply_to,
             subtitle: self.subtitle,
-            is_retry: true,
+            is_recovery: true,
             requester_open_id: self.requester_open_id,
             is_group: self.is_group,
             cola_message_id,
@@ -3856,97 +3877,6 @@ impl TurnRecovery {
             // A recovery never routes through the advisory read (its own
             // decision already judged the run): an ordinary card.
             advisory_live: false,
-        }
-    }
-}
-
-/// What a retry click decided to do, from the bounded status + transcript read
-/// pair (spec #391). The matrix is evaluated in order: a live run first, then
-/// the failed turn's transcript. The submit cells are generation-aware: id
-/// reuse is only safe where the server contract says a same-id re-post of an
-/// admitted turn still runs.
-pub(crate) enum RetryDecision {
-    /// The run is still alive (Busy/Retry): no prompt is submitted — the card
-    /// is re-attached to the running run instead (ticket #393).
-    Busy,
-    /// Submit under a fresh `msg_cola_` id: the failed turn reads settled
-    /// through the finalization's completion projection (`TurnView::complete` —
-    /// a terminal finish on an assistant message within the turn), the
-    /// submission was admitted but unfinished on a generation whose re-post is
-    /// a no-op (V2), the decision read was unknown, or no id exists to reuse.
-    NewId,
-    /// Submit reusing the failed attempt's id. Two shapes only: nothing of the
-    /// submission was stored (no anchor — both generations create and run it),
-    /// or the id was admitted with an unfinished turn on a generation whose
-    /// re-post continues it (V1's upsert). A same-id re-post of a SETTLED turn
-    /// is always a fresh-id decision instead.
-    Reuse(String),
-}
-
-/// The retry decision (spec #391's matrix), a pure function over the bounded
-/// read pair so the cells are testable without a backend.
-/// `reuse_continues_an_admitted_turn` is the server-contract capability
-/// ([`crate::backend::Backend::reuse_continues_an_admitted_turn`]): true where
-/// a same-id re-post of an admitted, unfinished turn still runs (V1), false
-/// where admission makes it a no-op (V2).
-///
-/// - a live status (`SessionStatus::is_live`: Busy, or Retry's scheduled next
-///   attempt) → [`RetryDecision::Busy`] (re-attach; no submit);
-/// - a status read that failed, timed out or reported an unreadable kind is
-///   unknown → a fresh id: the click must always have an effect;
-/// - idle + no anchor for the id (nothing was admitted) → reuse (both
-///   generations create and run it);
-/// - idle + the failed turn reads settled through the finalization's own
-///   neutral projection (`turn_for_user(..).complete`, i.e. a terminal finish
-///   on an assistant message within the turn) → a fresh id (a same-id re-post
-///   against a settled turn runs nothing, and the new attempt is the honest
-///   history);
-/// - idle + the id admitted but its turn unfinished (a failed step, or an
-///   orphaned run): reuse where the capability is true (V1's upsert-continue),
-///   a fresh id where it is false (V2's admission no-op);
-/// - no id to reuse, or no transcript to read → a fresh id.
-pub(crate) fn retry_decision(
-    status: Option<SessionStatus>,
-    transcript: Option<&SessionTranscript>,
-    cola_message_id: Option<&str>,
-    reuse_continues_an_admitted_turn: bool,
-) -> RetryDecision {
-    match status {
-        // Unknown status: submit a fresh attempt rather than risk a no-op.
-        None => RetryDecision::NewId,
-        Some(status) => {
-            // A live run (`is_live`: Busy, or Retry's scheduled next attempt)
-            // is re-attached, never re-prompted.
-            if status.is_live() {
-                return RetryDecision::Busy;
-            }
-            // Idle: the failed turn's transcript decides the id policy.
-            let Some(id) = cola_message_id else {
-                return RetryDecision::NewId;
-            };
-            // An unreadable transcript is unknown too.
-            let Some(transcript) = transcript else {
-                return RetryDecision::NewId;
-            };
-            let Some(anchor) = transcript.anchor_of_user(id) else {
-                // The submission stored no user message (or one that cannot be
-                // ordered): nothing was admitted, so the idempotent reuse is
-                // the safe submit on either generation.
-                return RetryDecision::Reuse(id.to_string());
-            };
-            let settled = transcript.turn_for_user(&anchor).complete;
-            if settled {
-                // A same-id re-post against a settled turn runs nothing (V2)
-                // or re-authors nothing useful (V1): take a fresh attempt.
-                RetryDecision::NewId
-            } else if reuse_continues_an_admitted_turn {
-                // V1's upsert: the re-post continues the admitted turn.
-                RetryDecision::Reuse(id.to_string())
-            } else {
-                // V2's admission key: the re-post would be a silent no-op, so
-                // the retry must be a new attempt.
-                RetryDecision::NewId
-            }
         }
     }
 }
@@ -3965,7 +3895,7 @@ pub(crate) enum InlineResidue<'a> {
 /// Unreceived) and yields the follow fixture's facts — the anchor it watches
 /// and the directory its status reads route under — or `None` when the card is
 /// no longer in that ending. Passed to [`Turn::rearm_and_follow`] as the one
-/// fact distinguishing a retry re-attach from a resumed re-arm.
+/// fact distinguishing a Continue re-attach from a resumed re-arm.
 type CardRearm = fn(&mut state::CardSession, Option<String>) -> Option<(Option<TurnAnchor>, String)>;
 
 /// The Turn's card-state interface (spec #298, A3): the operations sibling
@@ -3984,7 +3914,7 @@ impl Turn {
     }
 
     /// Whether the session's card is still running (not terminal: Done, Error,
-    /// Retried, Stopped, or a collected waiting card). The map's key alone
+    /// FollowedUp, Stopped, or a collected waiting card). The map's key alone
     /// does not mean a live card — a completed/stopped/collected turn stays
     /// until the next Turn replaces it.
     pub(crate) async fn is_running(cards: &CardsHandle, session_id: &str) -> bool {
@@ -4019,7 +3949,7 @@ impl Turn {
     /// replace it and should stamp it `TakenOver` (ADR-0100): a previous
     /// one-shot read (`Idle`), or a terminal card that still owns a recovery
     /// action (`Error`/`Unreceived`). The latter would otherwise keep a
-    /// visible 「🔄 重试」/「重新发起」 button whose click resolves against the
+    /// visible 「▶️ 继续」/「重新发起」 button whose click resolves against the
     /// new `Idle` card and does nothing — the stamp strips that dead control
     /// and says the card is superseded.
     ///
@@ -4450,17 +4380,19 @@ impl Turn {
             .await
     }
 
-    /// Claim a terminal card's recovery action exactly once: spec #391's Error
-    /// retry (`from = CardState::Error`) or #437's Unreceived 重新发起
-    /// (`from = CardState::Unreceived`) — [`CardState::offers_recovery`] is the
-    /// one predicate naming the states a caller may pass. Returns the turn's
-    /// recovery fixture while the card is still in `from` and no earlier click
-    /// holds the claim; `None` when `from` names no action, the card is in
-    /// another state (already marked, live, or replaced), a claim is already
-    /// taken, no card exists, or no prompt was stored to re-run (an
-    /// externally-rendered card). This atomic claim is what makes the callback
-    /// safe to double-click: the click is acked immediately, so a second click
-    /// can arrive before the action's own marking lands.
+    /// Claim an Unreceived card's 重新发起 action exactly once (#437) —
+    /// [`CardState::offers_recovery`] is the one predicate naming the states a
+    /// caller may pass, but only `CardState::Unreceived` carries the fixture
+    /// this returns. (Continue does not claim through here: its click needs
+    /// only the button value and the durable session mapping, ADR-0120.)
+    /// Returns the turn's recovery fixture while the card is still in `from`
+    /// and no earlier click holds the claim; `None` when `from` names no
+    /// action, the card is in another state (already marked, live, or
+    /// replaced), a claim is already taken, no card exists, or no prompt was
+    /// stored to resubmit (an externally-rendered card). This atomic claim is
+    /// what makes the callback safe to double-click: the click is acked
+    /// immediately, so a second click can arrive before the action's own
+    /// marking lands.
     pub(crate) async fn claim_recovery(
         cards: &CardsHandle,
         session_id: &str,
@@ -4473,7 +4405,7 @@ impl Turn {
         if *card.acc.card_state() != from
             || card.acc.recovery_claimed()
             // A Wake continuation carries no question to re-ask (ADR-0059):
-            // its card never offers Retry, so no click may claim one either.
+            // its card never offers a recovery action, so no click may claim.
             || card.acc.wake_continuation()
         {
             return None;
@@ -4482,7 +4414,7 @@ impl Turn {
         // has one (`Turn::start` drops the session when the Loading reply
         // fails).
         card.card_message_id.as_ref()?;
-        // An external turn's ending has no prompt to re-submit; the button
+        // An external turn's ending has no prompt to resubmit; the button
         // must not claim (there is nothing to recover).
         let prompt = card
             .acc
@@ -4536,9 +4468,44 @@ impl Turn {
         Self::release_recovery_claim(cards, session_id).await;
     }
 
+    /// Claim a Continue click's card half (ADR-0120) exactly once, returning
+    /// the accumulator facts the click would otherwise have to read (it must
+    /// work without any accumulator, AC10). `Ok(None)` means the Session has no
+    /// card in this process — a fresh process after a restart — so the click
+    /// proceeds from the button value and the durable mapping alone. The card
+    /// must still be the ending the clicked anchor belongs to, offer Continue,
+    /// have been sent, and carry no earlier claim; anything else is refused.
+    pub(crate) async fn claim_continue_card(
+        cards: &CardsHandle,
+        session_id: &str,
+        anchor: &TurnAnchor,
+    ) -> Result<Option<ContinueCardFacts>, ContinueClaimError> {
+        let Some(mut card) = cards.card(session_id).await else {
+            return Ok(None);
+        };
+        if !card.acc.card_state().offers_continue()
+            || card.acc.wake_continuation()
+            || card.card_message_id.is_none()
+            || card.acc.turn_anchor() != Some(anchor)
+        {
+            return Err(ContinueClaimError::WrongState);
+        }
+        if card.acc.recovery_claimed() {
+            return Err(ContinueClaimError::AlreadyClaimed);
+        }
+        card.acc.take_recovery_claim();
+        Ok(Some(ContinueCardFacts {
+            subtitle: card.acc.title().to_string(),
+            reply_to: card.acc.reply_to_message_id().map(str::to_string),
+            requester_open_id: card.acc.requester_open_id().map(str::to_string),
+            is_group: card.acc.is_group(),
+            directory: card.acc.directory().map(str::to_string),
+        }))
+    }
+
     /// Release an unused recovery claim. A click that neither submits nor
-    /// re-attaches (the `Busy` decision with no anchor to follow, a retry that
-    /// lost the inflight guard, a resume whose write failed, or a vanished
+    /// re-attaches (Continue with no card to follow, a recovery that lost the
+    /// inflight guard, a resume whose write failed, or a vanished
     /// session/thread) gives the claim back, so a later click can try again
     /// instead of finding a dead button.
     pub(crate) async fn release_recovery_claim(cards: &CardsHandle, session_id: &str) {
@@ -4547,8 +4514,8 @@ impl Turn {
         }
     }
 
-    /// The shared body of a recovery re-arm (spec #391's retry re-attach, #437's
-    /// resumed re-arm): `rearm` moves the card out of its ending and returns
+    /// The shared body of a recovery re-arm (ADR-0120's Continue re-attach,
+    /// #437's resumed re-arm): `rearm` moves the card out of its ending and returns
     /// the follow fixture — the anchor it watches (`None` for the Unreceived
     /// watch: the message never landed) and the directory its status reads
     /// route under — or `None` when the card is no longer in that ending (a new
@@ -4611,19 +4578,19 @@ impl Turn {
         true
     }
 
-    /// Re-attach a still-running run to its live card (spec #391, ticket #393):
-    /// the retry click's decision read found the run alive, so nothing is
-    /// submitted. The card's Error is cleared — its content is untouched — the
-    /// unused retry claim goes back (the follow may fail the card again, and
-    /// that retry must be claimable), and the out-of-turn [`follow`] is spawned
-    /// on the accumulator's own anchor: both the flush and the guard hand-off
-    /// live in [`Self::rearm_and_follow`].
+    /// Re-attach a still-running run to its live card (ADR-0120's Continue;
+    /// originally spec #391, ticket #393): the click's status read found the
+    /// run alive, so nothing is submitted. The card's Error is cleared — its
+    /// content is untouched — the unused claim goes back (the follow may fail
+    /// the card again, and that Continue must be claimable), and the
+    /// out-of-turn [`follow`] is spawned on the accumulator's own anchor: both
+    /// the flush and the guard hand-off live in [`Self::rearm_and_follow`].
     ///
     /// Returns false when there is no card, the card is not in `Error` (a new
     /// Turn may have replaced the accumulator since the claim), or the
     /// accumulator carries no anchor to follow (nothing the failed submission
     /// stored can be ordered against a run) — the caller then releases the
-    /// claim and the Error card keeps a working retry.
+    /// claim and the Error card keeps a working Continue.
     pub(crate) async fn reattach_run(
         handles: &TurnHandles,
         session_id: &str,
@@ -4643,7 +4610,7 @@ impl Turn {
     ///
     /// Returns false when there is no card, or the card is no longer
     /// `Unreceived` (a new Turn may have replaced it since the claim) — the
-    /// caller then releases the claim, and a later press can retry.
+    /// caller then releases the claim, and a later press can try again.
     pub(crate) async fn reattach_resumed(
         handles: &TurnHandles,
         session_id: &str,
@@ -4660,18 +4627,45 @@ impl Turn {
         .await
     }
 
-    /// Mark the session's failed card `Retried` and flush it (spec #391):
-    /// header 「↩️ 已重试」, retry button suppressed, the marker line appended,
-    /// all failed content preserved. Called by `Turn::start`'s retry path once
-    /// the inflight guard is held — never before, so a retry that loses the
-    /// guard cannot leave the card marked without a new attempt. A failed
-    /// PATCH only warns inside the flush — the retry proceeds on its new card
-    /// regardless.
-    async fn mark_retried(cards: &CardsHandle, session_id: &str) {
+    /// Mark the session's ended card `FollowedUp` and flush it (ADR-0120):
+    /// header 「↩️ 已继续」, the Continue button suppressed, the marker line
+    /// appended, all failed content preserved. Called by `Turn::start`'s
+    /// recovery path once the inflight guard is held — never before, so a
+    /// recovery that loses the guard cannot leave the card marked without a new
+    /// attempt. A failed PATCH only warns inside the flush — the submission
+    /// proceeds on its new card regardless.
+    async fn mark_followed_up(cards: &CardsHandle, session_id: &str) {
         if let Some(mut card) = cards.card(session_id).await {
-            card.acc.mark_retried();
+            card.acc.mark_followed_up();
         }
         Self::flush_card(cards, session_id).await;
+    }
+
+    /// Suppress a card's Continue action after a STALE click and repaint it
+    /// (ADR-0120). The card is stamped only when it is still the SAME ending
+    /// the button belonged to (its accumulated anchor equals the clicked
+    /// `anchor`), so a click racing a newer Turn cannot strip the new card's
+    /// action. A missing accumulator (a fresh process) has nothing to repaint;
+    /// the click still answered with its toast.
+    pub(crate) async fn mark_continue_stale(
+        cards: &CardsHandle,
+        session_id: &str,
+        anchor: &TurnAnchor,
+    ) -> bool {
+        let stamped = match cards.card(session_id).await {
+            Some(mut card)
+                if card.acc.card_state() == &crate::feishu::card::CardState::Error
+                    && card.acc.turn_anchor() == Some(anchor) =>
+            {
+                card.acc.mark_continue_stale();
+                true
+            }
+            _ => false,
+        };
+        if stamped {
+            Self::flush_card(cards, session_id).await;
+        }
+        stamped
     }
 }
 
@@ -5359,7 +5353,7 @@ mod tests {
             text: text.into(),
             message_id: "msg_1".into(),
             subtitle: "p2p".into(),
-            is_retry: false,
+            is_recovery: false,
             requester_open_id: None,
             is_group: false,
             cola_message_id: None,
@@ -6006,104 +6000,6 @@ mod tests {
                 .is_none(),
             "nor tag the footer"
         );
-    }
-
-    /// The retry matrix (spec #391) as a pure decision: a live run never gets a
-    /// prompt; a settled turn takes a fresh id; an unpersisted or unfinished
-    /// turn reuses the failed id; anything unknown takes a fresh id so the
-    /// click always has an effect.
-    #[test]
-    fn retry_decision_reads_the_matrix() {
-        use crate::backend::{FinishReason, MessageRole, Part, StepFinish};
-        use crate::bridge::test_support::{text_part, typed_message};
-
-        let window = |complete: bool| {
-            let mut assistant = typed_message(
-                "msg_a",
-                MessageRole::Assistant,
-                Some(2_000),
-                vec![text_part("回答")],
-            );
-            if complete {
-                assistant.parts.push(Part::StepFinish(StepFinish {
-                    reason: FinishReason::Stop,
-                }));
-            }
-            SessionTranscript::new(vec![
-                typed_message(
-                    "msg_cola_x",
-                    MessageRole::User,
-                    Some(1_000),
-                    vec![text_part("hi")],
-                ),
-                assistant,
-            ])
-        };
-        let unfinished = window(false);
-        let settled = window(true);
-        let id = Some("msg_cola_x");
-        // The server-contract capability: V1 continues an admitted unfinished
-        // turn on a same-id re-post, V2's admission makes it a no-op.
-        let v1 = true;
-        let v2 = false;
-
-        // A live run is never re-prompted: the click re-attaches instead
-        // (ticket #393).
-        for status in [SessionStatus::Busy, SessionStatus::Retry] {
-            assert!(
-                matches!(
-                    retry_decision(Some(status), Some(&settled), id, v1),
-                    RetryDecision::Busy
-                ),
-                "{status:?} must not submit"
-            );
-        }
-        // Unknown (status read failed/timed out, unreadable kind) → fresh id.
-        assert!(matches!(
-            retry_decision(None, Some(&settled), id, v1),
-            RetryDecision::NewId
-        ));
-        assert!(matches!(retry_decision(None, None, id, v2), RetryDecision::NewId));
-        // No id to reuse, or no transcript to read → fresh id.
-        assert!(matches!(
-            retry_decision(Some(SessionStatus::Idle), Some(&settled), None, v1),
-            RetryDecision::NewId
-        ));
-        assert!(matches!(
-            retry_decision(Some(SessionStatus::Idle), None, id, v2),
-            RetryDecision::NewId
-        ));
-        // Settled → fresh id on BOTH generations (a same-id re-post against a
-        // settled turn runs nothing on V2 and is not the honest history on V1).
-        for reuse_continues in [v1, v2] {
-            assert!(matches!(
-                retry_decision(Some(SessionStatus::Idle), Some(&settled), id, reuse_continues),
-                RetryDecision::NewId
-            ));
-        }
-        // Admitted + unfinished: V1's upsert-continue → reuse; V2's admission
-        // key would no-op the re-post → fresh id.
-        assert!(matches!(
-            retry_decision(Some(SessionStatus::Idle), Some(&unfinished), id, v1),
-            RetryDecision::Reuse(reused) if reused == "msg_cola_x"
-        ));
-        assert!(matches!(
-            retry_decision(Some(SessionStatus::Idle), Some(&unfinished), id, v2),
-            RetryDecision::NewId
-        ));
-        // Nothing admitted (no anchor) → reuse on BOTH generations: both
-        // create and run the never-admitted id.
-        for reuse_continues in [v1, v2] {
-            assert!(matches!(
-                retry_decision(
-                    Some(SessionStatus::Idle),
-                    Some(&SessionTranscript::new(vec![])),
-                    id,
-                    reuse_continues
-                ),
-                RetryDecision::Reuse(reused) if reused == "msg_cola_x"
-            ));
-        }
     }
 
     /// A Waiting yield is not a terminal card, so the shared settle helper
