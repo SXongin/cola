@@ -167,7 +167,7 @@ pub(crate) fn run<'a>(
     _callback_started: Instant,
 ) -> VerbFuture<'a> {
     Box::pin(async move {
-        let click = match claim(app, value).await {
+        let click = match claim(app, value, deadline).await {
             Ok(click) => click,
             Err(refusal) => {
                 let sid = value
@@ -207,7 +207,11 @@ pub(crate) fn run_legacy<'a>(
 /// session mapping, take the process-wide and card claims, and copy the
 /// accumulator facts a render may still hold. Any refusal releases the process
 /// claim as the guard drops.
-async fn claim(app: &Arc<App>, value: &serde_json::Value) -> Result<ContinueClick, Refusal> {
+async fn claim(
+    app: &Arc<App>,
+    value: &serde_json::Value,
+    deadline: Instant,
+) -> Result<ContinueClick, Refusal> {
     let session_id = value
         .get("session_id")
         .and_then(|v| v.as_str())
@@ -278,14 +282,25 @@ async fn claim(app: &Arc<App>, value: &serde_json::Value) -> Result<ContinueClic
     });
     if card.subtitle.is_empty() {
         // A fresh process has no accumulator to carry the card subtitle; the
-        // durable mapping still identifies the Session.
-        card.subtitle = Turn::session_subtitle(
-            &app.sessions_handle(),
-            &handles.backend,
-            &thread_key,
-            crate::feishu::card::CONTINUE_PROMPT,
-        )
-        .await;
+        // durable mapping still identifies the Session. The read is bounded by
+        // the click's own ack budget: a slow `session_info` must not eat the
+        // budget the later status/transcript reads and the refusal toast need
+        // (a timed-out toast is a silent click). An empty subtitle still
+        // identifies the click, so the fallback is harmless.
+        card.subtitle = crate::bridge::bounded_call("continue subtitle", remaining_ms(deadline), async {
+            Ok::<_, crate::error::BridgeError>(
+                Turn::session_subtitle(
+                    &app.sessions_handle(),
+                    &handles.backend,
+                    &thread_key,
+                    crate::feishu::card::CONTINUE_PROMPT,
+                )
+                .await,
+            )
+        })
+        .await
+        .and_then(Result::ok)
+        .unwrap_or_default();
     }
     Ok(ContinueClick {
         session_id,
@@ -464,9 +479,10 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         // 「正在继续，请稍候」 forever.
         Turn::release_recovery_claim(&handles.cards, &session_id).await;
         drop(claim);
-        // A missing accumulator (a fresh process) has nothing to repaint, so
-        // the callback response is the one write that can still retire the
-        // clicked message's button.
+        // A repaint that never reached the card — a fresh process has no
+        // accumulator, and a permanently refused PATCH leaves the old button
+        // on screen — falls back to the callback response's marker card, the
+        // one write that retires the clicked message's button.
         let card = (!repainted).then(stale_continue_card);
         return CardActionResult {
             card,
@@ -496,10 +512,17 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
 /// because two messages can share a millisecond (a later message with the same
 /// `created_ms` is still a later message), and the anchor is by definition the
 /// Turn's own user message.
+///
+/// A TRUNCATED read cannot prove freshness either: V2 pages to a cap and
+/// returns an oldest-first PREFIX, so a newer user message may lie beyond it and
+/// the prefix's newest user can still be the anchor. An unprovable read is read
+/// as stale — the click refuses rather than submitting into a conversation that
+/// may have moved on (AC6).
 fn is_stale(transcript: &SessionTranscript, anchor: &TurnAnchor) -> bool {
-    transcript
-        .newest_user_including_untimed()
-        .is_some_and(|newest| newest.id != anchor.message_id)
+    transcript.truncated
+        || transcript
+            .newest_user_including_untimed()
+            .is_some_and(|newest| newest.id != anchor.message_id)
 }
 
 /// Refuse a click whose read could not decide. The card claim goes back BEFORE

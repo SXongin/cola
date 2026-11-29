@@ -704,6 +704,123 @@ async fn a_live_session_with_a_newer_user_message_after_a_restart_is_refused_as_
     );
 }
 
+/// A TRUNCATED (paged) transcript cannot prove freshness: V2 returns an
+/// oldest-first prefix at its cap, so a newer user message may lie beyond it
+/// even when the prefix's newest user is the anchor. The click refuses as
+/// stale instead of submitting.
+#[tokio::test]
+async fn a_truncated_transcript_is_refused_as_stale() {
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() =
+        vec![SessionTranscript::new(vec![user(ANCHOR, 1_000, "hi"), failed_message()]).with_truncated()];
+    let value = continue_value(&platform).await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("这张卡已经过期，会话已经继续过了"),
+        "an unprovable (truncated) read cannot call the card fresh"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a truncated read submits nothing: {:?}",
+        backend.prompt_calls.lock().await
+    );
+
+    wait_for_card_update(
+        &platform,
+        "the stale card's repaint",
+        CardUpdates::Latest,
+        |card| card_text(card).contains("这张卡已经过期，会话已经继续过了"),
+    )
+    .await;
+    assert!(
+        card_buttons(&platform.updated_cards().await.last().cloned().unwrap()).is_empty(),
+        "the stale card loses its Continue button"
+    );
+}
+
+/// AC6 needs the button GONE: when the stale repaint's PATCH is permanently
+/// refused, the callback's own marker card is the write that retires it.
+#[tokio::test]
+async fn a_refused_stale_repaint_still_answers_with_the_marker_card() {
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    // A newer user message: the click refuses as stale.
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_newer", 3_000, "后面又问了一句"),
+    ])];
+    // Every card PATCH is permanently refused, so the repaint never lands.
+    platform.fail_update(UpdateFailure::Permanent, ALWAYS);
+    let value = continue_value(&platform).await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("这张卡已经过期，会话已经继续过了"));
+    let card = result
+        .card
+        .expect("a refused repaint falls back to the ack marker card");
+    assert!(
+        card_buttons(&card).is_empty(),
+        "the marker card retires the clicked button: {card}"
+    );
+    assert!(
+        card_text(&card).contains("这张卡已经过期，会话已经继续过了"),
+        "the marker card records the refusal: {card}"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a stale click submits nothing: {:?}",
+        backend.prompt_calls.lock().await
+    );
+}
+
+/// A slow subtitle read must not eat the click's ack budget: a wedged
+/// `session_info` falls back to an empty subtitle, so the bounded status and
+/// transcript reads and the refusal/re-attach toast still answer inside the
+/// budget instead of being dropped as a silent click.
+#[tokio::test]
+async fn a_hanging_subtitle_read_does_not_eat_the_ack_budget() {
+    use crate::backend::types::SessionStatus;
+
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Busy))
+        .await;
+    let value = continue_value(&platform).await;
+    // A fresh process: the click's claim has no accumulator subtitle to reuse
+    // and reads one, which now hangs.
+    app.cards_handle().remove("ses_test").await;
+    backend.hang_session_info_reads(1);
+    let started = tokio::time::Instant::now();
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click still acks");
+    let elapsed = started.elapsed();
+    assert_eq!(result.toast.as_deref(), Some("已重新接入运行"));
+    assert!(
+        elapsed < crate::feishu::ws::CARD_ACK_BUDGET,
+        "the click answers inside the ack budget: {elapsed:?}"
+    );
+}
+
 /// A refused (stale) Continue gives its **card** claim back (ADR-0120): the
 /// repaint that retires the button can itself be refused — a rate-limited PATCH
 /// leaves the old button on screen — so a held claim would answer its every
