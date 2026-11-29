@@ -77,7 +77,8 @@ use std::sync::Arc;
 use tracing::Instrument;
 
 use crate::backend::{
-    MessageId, MessageRole, PromptSkill, SessionTranscript, TurnAnchor, TurnDiffStats, TurnSettle,
+    MessageError, MessageId, MessageRole, PromptSkill, SessionTranscript, TurnAnchor, TurnDiffStats,
+    TurnSettle,
 };
 use crate::bridge::chain::{ChainRecord, EndingKey, RenderedCursor};
 use crate::bridge::handles::{CardsHandle, NoticeRules, RequestsHandle, SessionsHandle, TurnHandles};
@@ -151,6 +152,29 @@ pub(super) async fn terminal_change_index(
     }
     crate::bridge::turn_diff::settle_turn_diff_stats(backend, session_id, anchor, TURN_DIFF_INDEX_TIMEOUT_MS)
         .await
+}
+
+/// The ending the finalization stamps when the prompt reported no error: the
+/// settle decision's own ending, kind included (ADR-0120). The undecided read
+/// (`Observe`) falls back to the true end — the finalization read is
+/// authoritative — a decided `Failed` whose message did not surface through the
+/// prompt-error projection does too (the same read lost the anchor), and so does
+/// the loop-only `Stopped`, which the sticky marker sets afterwards.
+fn final_ending(ending: Disposition) -> Disposition {
+    match ending {
+        Disposition::Waiting => Disposition::Waiting,
+        Disposition::Unreceived => Disposition::Unreceived,
+        // The merged loop's own graces: a wedged Backend and an
+        // unreconcilable panel end the card Error, never a false ✅.
+        Disposition::LostContact => Disposition::LostContact,
+        Disposition::StuckPanel => Disposition::StuckPanel,
+        // An interrupted step keeps its own ending: nothing failed, so it must
+        // not fall back to ✅.
+        Disposition::Interrupted => Disposition::Interrupted,
+        Disposition::Observe | Disposition::Done | Disposition::Failed(_) | Disposition::Stopped => {
+            Disposition::Done
+        }
+    }
 }
 
 /// What one drain read saw (ADR-0043).
@@ -364,7 +388,7 @@ pub(crate) struct Turn {
     /// final reconcile's transcript read fails or has no anchor: the failure is
     /// then taken from this snapshot instead of silently stamping Done. Only
     /// ever a fallback — an authoritative final read (with the anchor) decides.
-    last_drain_error: Option<String>,
+    last_drain_error: Option<MessageError>,
     /// The transcript snapshot of the drain's most recent rendered read (#604).
     /// When the drain settled cleanly this is the read that was rendered AND
     /// showed no new content, and finalization decides the ending on it — never
@@ -1139,7 +1163,7 @@ impl Turn {
         // that read is an await, so a stop landing during it must still win.
         let mut stopped = handles.waits.is_stopped(&self.session_id).await;
         let prompt_err = match prompt_resp {
-            Err(e) => Some(e.to_string()),
+            Err(e) => Some(MessageError::unclassified(e.to_string())),
             Ok(()) => {
                 let observed = final_transcript
                     .as_ref()
@@ -1212,22 +1236,8 @@ impl Turn {
         // Waiting/Unreceived ending, else the true end. A stop or a failure
         // suppresses the yield, exactly as the replaced branches' guard did.
         let mut disposition = match &prompt_err {
-            Some(error) => Disposition::Failed(error.clone()),
-            None => match ending {
-                Disposition::Waiting => Disposition::Waiting,
-                Disposition::Unreceived => Disposition::Unreceived,
-                // The merged loop's own graces: a wedged Backend and an
-                // unreconcilable panel end the card Error, never a false ✅.
-                Disposition::LostContact => Disposition::LostContact,
-                Disposition::StuckPanel => Disposition::StuckPanel,
-                // No ending yet (the undecided read), the true end, a decided
-                // `Failed` whose message did not surface through `prompt_err`
-                // (the same projection: the final read lost the anchor), and
-                // the loop-only `Stopped` (set below from the sticky marker)
-                // all finalize Done here.
-                Disposition::Observe | Disposition::Done | Disposition::Failed(_) => Disposition::Done,
-                Disposition::Stopped => Disposition::Done,
-            },
+            Some(error) => Disposition::of_failure(error),
+            None => final_ending(ending),
         };
 
         // #187: a turn that ended without completing (abort, interrupt, prompt
@@ -2176,6 +2186,7 @@ impl Turn {
             // settle outcomes.
             Disposition::Done
             | Disposition::Failed(_)
+            | Disposition::Interrupted
             | Disposition::Stopped
             | Disposition::LostContact
             | Disposition::StuckPanel => DrainState::Settled,
@@ -2187,7 +2198,7 @@ impl Turn {
     /// Turn's `msg_cola_` user message (a recovered earlier step is not a
     /// failure). `None` when the read has no such anchor or the turn recorded
     /// none — a read hiccup never invents one.
-    fn turn_error(&self, transcript: &SessionTranscript) -> Option<String> {
+    fn turn_error(&self, transcript: &SessionTranscript) -> Option<MessageError> {
         let anchor = transcript.anchor_of_user(&self.cola_message_id)?;
         transcript.turn_for_user(&anchor).error
     }
@@ -4654,8 +4665,7 @@ impl Turn {
     ) -> bool {
         let stamped = match cards.card(session_id).await {
             Some(mut card)
-                if card.acc.card_state() == &crate::feishu::card::CardState::Error
-                    && card.acc.turn_anchor() == Some(anchor) =>
+                if card.acc.card_state().offers_continue() && card.acc.turn_anchor() == Some(anchor) =>
             {
                 card.acc.mark_continue_stale();
                 true

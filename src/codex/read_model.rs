@@ -34,10 +34,10 @@ use serde_json::{Value, json};
 
 use crate::backend::{
     AgentRunRef, Compaction, CompactionReason, CompactionStatus, ContentBlock, DelegationEffect, FileAction,
-    FileContent, FileEdit, FinishReason, MessageId, MessageRole, MessageTime, ModelIdentity, OtherPart, Part,
-    ReasoningPart, RunStatus, SearchScope, SessionTranscript, StepFinish, TextPart, TodoList, TodoStatus,
-    TodoStep, TokenUsage, ToolCall, ToolDetail, ToolIdentity, ToolKind, ToolOutput, ToolStatus,
-    TranscriptMessage, TurnDiff, TurnDiffFile, merge_file_edits,
+    FileContent, FileEdit, FinishReason, MessageError, MessageId, MessageRole, MessageTime, ModelIdentity,
+    OtherPart, Part, ReasoningPart, RunStatus, SearchScope, SessionTranscript, StepFinish, TextPart,
+    TodoList, TodoStatus, TodoStep, TokenUsage, ToolCall, ToolDetail, ToolIdentity, ToolKind, ToolOutput,
+    ToolStatus, TranscriptMessage, TurnDiff, TurnDiffFile, merge_file_edits,
 };
 
 /// `item/started`: the server's opening payload for one item.
@@ -630,7 +630,7 @@ impl ThreadProjection {
             if let Some(usage) = self.usage.get(&item.turn_id) {
                 messages[index].tokens = Some(*usage);
             }
-            messages[index].error = turn.error.clone();
+            messages[index].error = turn_ending_error(turn);
             if !turn.live {
                 let reason = match turn.status.as_str() {
                     "failed" => FinishReason::Error,
@@ -649,10 +649,11 @@ impl ThreadProjection {
             }
         }
 
-        // A turn that failed before producing any assistant item still owes its
-        // failure to the neutral read: the card reads a turn's error from its
-        // newest assistant message, so without one the error would vanish and
-        // the card would settle with no text. The message is synthetic but
+        // A turn that failed — or was interrupted — before producing any
+        // assistant item still owes its ending to the neutral read: the card
+        // reads a turn's error from its newest assistant message, so without one
+        // the error would vanish and the card would settle with no text (an
+        // interrupted turn would even read ✅). The message is synthetic but
         // stable (the server's turn id, never a fabricated item id), and it is
         // regenerated identically on every read, so the Rendered Cursor cannot
         // see a duplicate. It carries no display content — only the failure and
@@ -667,7 +668,7 @@ impl ThreadProjection {
             let Some(turn) = self.turns.get(turn_id) else {
                 continue;
             };
-            let Some(error) = turn.error.as_ref() else {
+            let Some(error) = turn_ending_error(turn) else {
                 continue;
             };
             if assistant_turns.contains(turn_id.as_str()) {
@@ -693,7 +694,7 @@ impl ThreadProjection {
                 }),
                 model: None,
                 tokens: None,
-                error: Some(error.clone()),
+                error: Some(error),
                 parts: vec![Part::StepFinish(StepFinish {
                     reason: FinishReason::Error,
                 })],
@@ -2999,6 +3000,19 @@ fn turn_error(turn: &Value) -> Option<String> {
     turn_error_value(turn.get("error"))
 }
 
+/// The ending a turn's own facts record on its newest assistant message
+/// (ADR-0120): the server's error text when it reported one (an unclassified
+/// failure — Codex carries no error type), else the neutral `Aborted` error for
+/// a turn that ended `interrupted`. Codex states an interrupt as a turn status,
+/// not an error, so without this the interrupted turn would read clean (✅)
+/// instead of 已中断.
+fn turn_ending_error(turn: &Turn) -> Option<MessageError> {
+    if let Some(message) = &turn.error {
+        return Some(MessageError::unclassified(message.clone()));
+    }
+    (!turn.live && turn.status == "interrupted").then(|| MessageError::aborted(turn.status.clone()))
+}
+
 fn turn_error_value(error: Option<&Value>) -> Option<String> {
     let error = error?.as_object()?;
     error
@@ -5118,11 +5132,14 @@ mod tests {
             .and_then(|user| user.anchor())
             .expect("turn anchor");
         let turn = transcript.turn_for_user(&anchor);
-        assert_eq!(turn.error.as_deref(), Some("401 unauthorized"));
+        assert_eq!(
+            turn.error.as_ref().map(|error| error.message.as_str()),
+            Some("401 unauthorized")
+        );
         assert!(turn.complete, "the failure is a terminal ending");
         assert_eq!(
             transcript.settle(Some(&anchor)),
-            crate::backend::TurnSettle::Failed("401 unauthorized".to_string())
+            crate::backend::TurnSettle::Failed("401 unauthorized".into())
         );
     }
 
@@ -5171,11 +5188,14 @@ mod tests {
             .and_then(|user| user.anchor())
             .expect("the turn anchor");
         let turn = transcript.turn_for_user(&anchor);
-        assert_eq!(turn.error.as_deref(), Some("401 unauthorized"));
+        assert_eq!(
+            turn.error.as_ref().map(|error| error.message.as_str()),
+            Some("401 unauthorized")
+        );
         assert!(turn.complete, "the synthetic failure ends the turn");
         assert_eq!(
             transcript.settle(Some(&anchor)),
-            crate::backend::TurnSettle::Failed("401 unauthorized".to_string())
+            crate::backend::TurnSettle::Failed("401 unauthorized".into())
         );
 
         // The synthetic message is a stable projection of the turn, never an
@@ -5199,6 +5219,197 @@ mod tests {
                 .map(|message| (message.id.clone(), message.error.clone()))
                 .collect::<Vec<_>>(),
             "a re-read reproduces the same synthetic message"
+        );
+    }
+
+    /// AC3 (ADR-0120, #1239): Codex states an interruption as a TURN STATUS, not
+    /// an error, so an `interrupted` turn with no error text would otherwise read
+    /// clean and settle ✅. The read model maps the status onto the same neutral
+    /// `Aborted` error the other clients' `aborted` step produces, so the ending
+    /// table settles it Interrupted.
+    #[test]
+    fn an_interrupted_turn_maps_onto_the_neutral_aborted_error() {
+        let mut projection = ThreadProjection::new("thread-1");
+        projection.apply(
+            TURN_STARTED,
+            &json!({
+                "threadId": "thread-1",
+                "turn": { "id": "turn-1", "status": "inProgress", "startedAt": 1_700_000_000_i64 }
+            }),
+        );
+        projection.apply(
+            ITEM_STARTED,
+            &json!({
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "startedAtMs": 1_700_000_000_000_i64,
+                "item": {
+                    "type": "userMessage",
+                    "id": "item-user",
+                    "content": [{ "type": "text", "text": "go" }]
+                }
+            }),
+        );
+        projection.apply(
+            ITEM_STARTED,
+            &json!({
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "startedAtMs": 1_700_000_001_000_i64,
+                "item": { "type": "agentMessage", "id": "item-agent", "text": "halfway" }
+            }),
+        );
+        // The server interrupts the turn: a status, and no `error` object at all.
+        projection.apply(
+            TURN_COMPLETED,
+            &json!({
+                "threadId": "thread-1",
+                "turn": { "id": "turn-1", "status": "interrupted", "completedAt": 1_700_000_002_i64 }
+            }),
+        );
+
+        let transcript = projection.transcript();
+        let anchor = transcript
+            .newest_user()
+            .and_then(|user| user.anchor())
+            .expect("turn anchor");
+        let turn = transcript.turn_for_user(&anchor);
+        let error = turn
+            .error
+            .expect("an interrupted turn records the neutral aborted error");
+        assert_eq!(error.kind, crate::backend::MessageErrorKind::Aborted);
+        assert!(
+            turn.complete,
+            "the interrupted turn takes the terminal step finish"
+        );
+        assert_eq!(
+            transcript.settle(Some(&anchor)),
+            crate::backend::TurnSettle::Failed(crate::backend::MessageError::aborted("interrupted")),
+            "the turn ends on an Aborted failure, never the clean true end"
+        );
+
+        // A REAL Codex error keeps its own message and is not an interruption.
+        let mut failed = ThreadProjection::new("thread-1");
+        failed.apply(
+            TURN_STARTED,
+            &json!({
+                "threadId": "thread-1",
+                "turn": { "id": "turn-1", "status": "inProgress", "startedAt": 1_700_000_000_i64 }
+            }),
+        );
+        failed.apply(
+            ITEM_STARTED,
+            &json!({
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "startedAtMs": 1_700_000_000_000_i64,
+                "item": {
+                    "type": "userMessage",
+                    "id": "item-user",
+                    "content": [{ "type": "text", "text": "go" }]
+                }
+            }),
+        );
+        failed.apply(
+            TURN_COMPLETED,
+            &json!({
+                "threadId": "thread-1",
+                "turn": {
+                    "id": "turn-1",
+                    "status": "failed",
+                    "completedAt": 1_700_000_002_i64,
+                    "error": { "message": "401 unauthorized" }
+                }
+            }),
+        );
+        let transcript = failed.transcript();
+        let anchor = transcript
+            .newest_user()
+            .and_then(|user| user.anchor())
+            .expect("turn anchor");
+        let error = transcript
+            .turn_for_user(&anchor)
+            .error
+            .expect("a failed turn records its error");
+        assert_eq!(
+            error.kind,
+            crate::backend::MessageErrorKind::Other("unknown".to_string()),
+            "a Codex error has no type, so it is an unclassified failure"
+        );
+        assert_eq!(error.message, "401 unauthorized");
+    }
+
+    /// AC3 at the CARD seam (#1239): the transcript this projection produces for
+    /// an interrupted turn is what the bridge actually renders, and it renders
+    /// 已中断 with Continue — never ✅. The unit test above pins the neutral
+    /// read; this one pins the ending the read produces.
+    #[tokio::test]
+    async fn an_interrupted_codex_turn_renders_the_interrupted_card() {
+        use crate::bridge::tests::drain::{ctx, scripted_app, wait_for_card_header};
+        use crate::bridge::turn::Turn;
+        use crate::feishu::card::CardState;
+
+        let mut projection = ThreadProjection::new("thread-1");
+        projection.apply(
+            TURN_STARTED,
+            &json!({
+                "threadId": "thread-1",
+                "turn": { "id": "turn-1", "status": "inProgress", "startedAt": 1_700_000_000_i64 }
+            }),
+        );
+        projection.apply(
+            ITEM_STARTED,
+            &json!({
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "startedAtMs": 1_700_000_000_000_i64,
+                "item": {
+                    "type": "userMessage",
+                    "id": "item-user",
+                    "clientId": "msg_cola_anchor",
+                    "content": [{ "type": "text", "text": "跑一下 CI" }]
+                }
+            }),
+        );
+        projection.apply(
+            ITEM_STARTED,
+            &json!({
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "startedAtMs": 1_700_000_001_000_i64,
+                "item": { "type": "agentMessage", "id": "item-agent", "text": "做到一半的内容" }
+            }),
+        );
+        projection.apply(
+            TURN_COMPLETED,
+            &json!({
+                "threadId": "thread-1",
+                "turn": { "id": "turn-1", "status": "interrupted", "completedAt": 1_700_000_002_i64 }
+            }),
+        );
+
+        let (_dir, app, _backend, platform) = scripted_app(
+            vec![projection.transcript()],
+            Some(crate::backend::types::SessionStatus::Idle),
+        )
+        .await;
+        Turn::run(&app.turn_handles(), ctx("ses_test", "跑一下 CI"))
+            .await
+            .unwrap();
+
+        wait_for_card_header(&platform, "已中断").await;
+        assert_eq!(
+            Turn::card_state(&app.cards_handle(), "ses_test").await,
+            Some(CardState::Interrupted),
+            "an interrupted Codex turn ends Interrupted, not Done"
+        );
+        let card = platform.updated_cards().await.last().cloned().unwrap();
+        assert_eq!(crate::bridge::test_support::card_header(&card), "⏸ 已中断");
+        assert!(
+            crate::bridge::test_support::card_buttons(&card)
+                .iter()
+                .any(|button| button["value"]["action"] == "continue"),
+            "the interrupted card offers Continue: {card}"
         );
     }
 
@@ -5327,18 +5538,25 @@ mod tests {
             .and_then(|user| user.anchor())
             .expect("turn anchor");
         let turn = transcript.turn_for_user(&anchor);
-        assert_eq!(turn.error.as_deref(), Some("401 unauthorized"));
+        assert_eq!(
+            turn.error.as_ref().map(|error| error.message.as_str()),
+            Some("401 unauthorized")
+        );
         assert!(turn.complete, "the failure is a terminal ending");
         assert_eq!(
             transcript.settle(Some(&anchor)),
-            crate::backend::TurnSettle::Failed("401 unauthorized".to_string())
+            crate::backend::TurnSettle::Failed("401 unauthorized".into())
         );
 
         // A second read is the same settled turn, not a re-opened one.
         let second = projection.transcript();
         assert!(!projection.is_live());
         assert_eq!(
-            second.turn_for_user(&anchor).error.as_deref(),
+            second
+                .turn_for_user(&anchor)
+                .error
+                .as_ref()
+                .map(|error| error.message.as_str()),
             Some("401 unauthorized")
         );
     }

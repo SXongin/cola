@@ -1013,16 +1013,16 @@ impl CardSession {
     }
 
     /// Re-attach this card to a run that is still alive (spec #391, ticket
-    /// #393): the coordinated Error → live transition. `None` — nothing
-    /// changed — when the card is not in `Error` (a new Turn may have replaced
-    /// it since the retry claim) or the accumulator carries no anchor to
-    /// follow (nothing the failed submission stored can be ordered against a
-    /// run). On success the Error is cleared with the content untouched, the
-    /// claim goes back, a live header state is restored, and the follow's
-    /// fixture is returned: the anchor it watches (always `Some` here — the
-    /// failed run had one) and the directory its status reads route under.
+    /// #393): the coordinated Error/Interrupted → live transition. `None` —
+    /// nothing changed — when the card is not in `Error`/`Interrupted` (a new
+    /// Turn may have replaced it since the Continue claim) or the accumulator
+    /// carries no anchor to follow (nothing the failed submission stored can be
+    /// ordered against a run). On success the ending is cleared with the content
+    /// untouched, the claim goes back, a live header state is restored, and the
+    /// follow's fixture is returned: the anchor it watches (always `Some` here —
+    /// the failed run had one) and the directory its status reads route under.
     pub(super) fn reattach(&mut self, directory: Option<String>) -> Option<(Option<TurnAnchor>, String)> {
-        if self.acc.card_state != CardState::Error {
+        if !matches!(self.acc.card_state, CardState::Error | CardState::Interrupted) {
             return None;
         }
         let anchor = self.acc.turn_anchor().cloned()?;
@@ -2233,8 +2233,9 @@ impl StreamAccumulator {
     /// failure field and its phase timer, all read from the table alone. A
     /// deliberate stop discards a recorded error and an Unreceived ending
     /// never was one; a failure ending records its line (the loop's two graces
-    /// carry fixed copy); `Done` and `Waiting` leave the recorded line exactly
-    /// as it was. [`Disposition::Observe`] is no ending: nothing is stamped.
+    /// carry fixed copy); an Interrupted ending is not a failure and records
+    /// none; `Done` and `Waiting` leave the recorded line exactly as it was.
+    /// [`Disposition::Observe`] is no ending: nothing is stamped.
     pub(super) fn apply_ending(&mut self, disposition: &Disposition) {
         let Some(state) = disposition.card_state() else {
             return;
@@ -5401,17 +5402,18 @@ impl StreamAccumulator {
     }
 
     /// The one recovery action a terminal card may offer (ADR-0120,
-    /// ADR-0062): the Error card's Continue or the Unreceived card's 重新发起.
+    /// ADR-0062): the Error/Interrupted card's Continue or the Unreceived
+    /// card's 重新发起.
     /// The Continue payload carries the session, the Turn anchor and the
     /// directory — no prompt, no skills, no reply target — so a restart cannot
     /// kill the click (#510). `None` for every state without an action, a Wake
     /// continuation (ADR-0059), a promptless external ending (#568), an
-    /// anchorless Error (freshness cannot be decided), and a card whose Continue
-    /// was refused as stale.
+    /// anchorless ending (freshness cannot be decided), and a card whose
+    /// Continue was refused as stale.
     fn recovery_button(&self) -> Option<crate::feishu::card::CardActionButton> {
         let sid = self.session_id.as_deref()?;
         match self.card_state {
-            CardState::Error
+            CardState::Error | CardState::Interrupted
                 if !self.wake_continuation
                     && !self.continue_suppressed
                     && self.prompt.as_deref().is_some_and(|prompt| !prompt.is_empty()) =>
@@ -5737,7 +5739,9 @@ impl StreamAccumulator {
             // past this card's anchor, so the button is stripped and the refusal
             // is recorded on the card — the click told the Host with a toast,
             // this leaves the same fact on the card.
-            if self.card_state == CardState::Error && self.continue_suppressed {
+            if matches!(self.card_state, CardState::Error | CardState::Interrupted)
+                && self.continue_suppressed
+            {
                 builder = builder.with_text("这张卡已经过期，会话已经继续过了");
             }
 
@@ -8991,6 +8995,13 @@ mod tests {
             apply(&Disposition::Failed("503".into())),
             (CardState::Error, Some("503".into()))
         );
+        // An interrupted step is silent: it stamps its own state and records no
+        // failure line of its own, leaving any earlier one as it was.
+        assert_eq!(
+            apply(&Disposition::Interrupted),
+            (CardState::Interrupted, Some("previous failure".into())),
+            "an interruption is not a failure: it adds no line"
+        );
         assert_eq!(apply(&Disposition::Stopped), (CardState::Stopped, None));
         assert_eq!(
             apply(&Disposition::LostContact),
@@ -9407,39 +9418,43 @@ mod tests {
     /// offers it, while a Wake continuation never does — there is no question
     /// to resume (ADR-0059) — and neither does a promptless or anchorless card
     /// (an external follow's ending, #568), where the render must not offer an
-    /// action the claim refuses.
+    /// action the claim refuses. An Interrupted card is the SAME button with the
+    /// SAME gates: the ending differs, the action does not (#1239).
     #[test]
-    fn an_error_card_offers_continue_only_with_a_prompt_and_an_anchor() {
-        let error_card = |wake_continuation: bool, prompt: Option<&str>, anchored: bool| {
-            let mut acc = StreamAccumulator::new("test");
-            acc.card_state = CardState::Error;
-            acc.session_id = Some("ses_1".into());
-            acc.wake_continuation = wake_continuation;
-            acc.prompt = prompt.map(str::to_string);
-            if anchored {
-                acc.turn_anchor = Some(TurnAnchor {
-                    message_id: MessageId::new("msg_cola_user"),
-                    created_ms: 1_000,
-                });
-            }
-            acc.build_card().to_string()
-        };
-        assert!(
-            error_card(false, Some("跑一下 CI"), true).contains("继续"),
-            "an Error card with its prompt and anchor offers Continue"
-        );
-        assert!(
-            !error_card(true, Some("跑一下 CI"), true).contains("继续"),
-            "a Wake continuation never offers Continue"
-        );
-        assert!(
-            !error_card(false, None, true).contains("继续"),
-            "a promptless Error card (an external follow) offers no dead Continue"
-        );
-        assert!(
-            !error_card(false, Some("跑一下 CI"), false).contains("继续"),
-            "an anchorless Error card cannot decide freshness, so it offers no Continue"
-        );
+    fn an_ending_card_offers_continue_only_with_a_prompt_and_an_anchor() {
+        let ending_card =
+            |state: CardState, wake_continuation: bool, prompt: Option<&str>, anchored: bool| {
+                let mut acc = StreamAccumulator::new("test");
+                acc.card_state = state;
+                acc.session_id = Some("ses_1".into());
+                acc.wake_continuation = wake_continuation;
+                acc.prompt = prompt.map(str::to_string);
+                if anchored {
+                    acc.turn_anchor = Some(TurnAnchor {
+                        message_id: MessageId::new("msg_cola_user"),
+                        created_ms: 1_000,
+                    });
+                }
+                acc.build_card().to_string()
+            };
+        for state in [CardState::Error, CardState::Interrupted] {
+            assert!(
+                ending_card(state.clone(), false, Some("跑一下 CI"), true).contains("继续"),
+                "{state:?} with its prompt and anchor offers Continue"
+            );
+            assert!(
+                !ending_card(state.clone(), true, Some("跑一下 CI"), true).contains("继续"),
+                "a Wake continuation never offers Continue ({state:?})"
+            );
+            assert!(
+                !ending_card(state.clone(), false, None, true).contains("继续"),
+                "a promptless {state:?} card (an external follow) offers no dead Continue"
+            );
+            assert!(
+                !ending_card(state, false, Some("跑一下 CI"), false).contains("继续"),
+                "an anchorless card cannot decide freshness, so it offers no Continue"
+            );
+        }
     }
 
     /// The anchored question block the receipt tests click; the ask time is the

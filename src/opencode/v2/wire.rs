@@ -35,10 +35,10 @@ use crate::backend::types::{
 };
 use crate::backend::{
     BackgroundLaunch, BackgroundTask, ChildEvidence, Compaction, CompactionReason, CompactionStatus,
-    ContentBlock, DEFAULT_FILE_MIME, Execution, ExecutionOutcome, FileContent, FinishReason, MessageId,
-    MessageRole, MessageTime, ModelIdentity, OtherPart, Part, ReasoningPart, SessionTranscript, ShellEnd,
-    ShellRuntime, SkillInfo, StepFinish, TextPart, TokenUsage, ToolCall, ToolIdentity, ToolOutput,
-    ToolStatus, TranscriptMessage, TurnDiffFile, Wake, WakeSource,
+    ContentBlock, DEFAULT_FILE_MIME, Execution, ExecutionOutcome, FileContent, FinishReason, MessageError,
+    MessageErrorKind, MessageId, MessageRole, MessageTime, ModelIdentity, OtherPart, Part, ReasoningPart,
+    SessionTranscript, ShellEnd, ShellRuntime, SkillInfo, StepFinish, TextPart, TokenUsage, ToolCall,
+    ToolIdentity, ToolOutput, ToolStatus, TranscriptMessage, TurnDiffFile, Wake, WakeSource,
 };
 use crate::opencode::tool_semantics::ToolPayloads;
 
@@ -1534,7 +1534,7 @@ fn decode_message(message: &Value) -> TranscriptMessage {
         time: decode_time(message),
         model: decode_model(message.get("model")),
         tokens: decode_tokens(message.get("tokens")),
-        error: message.get("error").and_then(decode_error),
+        error: message.get("error").and_then(decode_message_error),
         parts,
     }
 }
@@ -1945,6 +1945,22 @@ fn decode_error(error: &Value) -> Option<String> {
     match error {
         Value::String(message) => Some(message.clone()),
         Value::Object(fields) => fields.get("message").and_then(Value::as_str).map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Normalize an assistant message's recorded failure to the neutral
+/// [`MessageError`] (ADR-0120): V2's `SessionError.Error` is `{type, message}`,
+/// so the `type` classifies the kind and is carried verbatim (`provider.auth`,
+/// `provider.rate-limit`, …) for the provider-copy follow-up.
+fn decode_message_error(error: &Value) -> Option<MessageError> {
+    match error {
+        // A bare string is a loose, type-less shape: an unclassified failure.
+        Value::String(message) => Some(MessageError::unclassified(message.clone())),
+        Value::Object(fields) => Some(MessageError::new(
+            MessageErrorKind::of_type(fields.get("type").and_then(Value::as_str)),
+            fields.get("message").and_then(Value::as_str)?,
+        )),
         _ => None,
     }
 }
@@ -2657,16 +2673,22 @@ mod tests {
         assert_eq!(admitted.id, "msg_cola_1");
     }
 
-    /// A projected message's `error` field lands on the neutral message — the
-    /// async-native Turn derives a settled turn's failure from it (the
-    /// turn-level membership/newest rule is the neutral transcript's).
+    /// A projected message's `error` lands on the neutral message with its
+    /// classified kind (ADR-0120): `aborted` is an interrupted step, every
+    /// other `type` is a failure carried verbatim, and a bare string is an
+    /// unclassified failure.
     #[test]
     fn message_errors_decode_onto_the_neutral_message() {
         let transcript = decode_messages(&[
             serde_json::json!({
-                "id": "msg_new", "type": "assistant",
+                "id": "msg_aborted", "type": "assistant",
                 "time": {"created": 110, "completed": 120},
-                "error": {"type": "ProviderError", "message": "new boom"},
+                "error": {"type": "aborted", "message": "Step interrupted"},
+            }),
+            serde_json::json!({
+                "id": "msg_auth", "type": "assistant",
+                "time": {"created": 125, "completed": 126},
+                "error": {"type": "provider.auth", "message": "no credential"},
             }),
             serde_json::json!({
                 "id": "msg_null", "type": "assistant",
@@ -2680,15 +2702,27 @@ mod tests {
             }),
         ]);
         assert_eq!(
-            transcript.messages[0].error.as_deref(),
-            Some("new boom"),
-            "an object error normalizes to its message"
+            transcript.messages[0].error,
+            Some(MessageError::aborted("Step interrupted")),
+            "an aborted step classifies as interrupted"
+        );
+        assert_eq!(
+            transcript.messages[1].error,
+            Some(MessageError::new(
+                MessageErrorKind::Other("provider.auth".to_string()),
+                "no credential"
+            )),
+            "a provider type stays a failure, carried verbatim"
         );
         assert!(
-            transcript.messages[1].error.is_none(),
+            transcript.messages[2].error.is_none(),
             "an explicit null is no error"
         );
-        assert_eq!(transcript.messages[2].error.as_deref(), Some("just a string"));
+        assert_eq!(
+            transcript.messages[3].error,
+            Some(MessageError::unclassified("just a string")),
+            "a bare string is an unclassified failure, never an interruption"
+        );
     }
 
     /// The `data` array of one committed recording.

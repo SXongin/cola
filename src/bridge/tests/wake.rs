@@ -55,7 +55,7 @@ use crate::feishu::card::element;
 /// A finished assistant turn whose newest message recorded a failure.
 fn failed_assistant(created: i64, text: &str, error: &str) -> TranscriptMessage {
     let mut message = assistant(created, text);
-    message.error = Some(error.to_string());
+    message.error = Some(error.into());
     message
 }
 

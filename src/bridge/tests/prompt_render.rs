@@ -24,7 +24,7 @@ fn orphaned_in_flight_message(
         }),
         model: None,
         tokens: None,
-        error: error.map(str::to_string),
+        error: error.map(crate::backend::MessageError::from),
         parts: vec![Part::Tool(ToolCall {
             identity: ToolIdentity {
                 name: "bash".into(),

@@ -589,8 +589,10 @@ impl SessionTranscript {
     ///   in the transcript and the Session is idle, so the card ends
     ///   「⚠️ 这条消息未被接收」 — never ✅;
     /// - [`TurnSettle::Failed`] — the Turn's settled failure (its newest
-    ///   assistant message's error). A failure dominates: a failed Turn never
-    ///   yields waiting, even with live Background Tasks;
+    ///   assistant message's error, kind included). A failure dominates: a
+    ///   failed Turn never yields waiting, even with live Background Tasks; an
+    ///   `Aborted` kind is how the ending table knows the step was interrupted
+    ///   rather than a failure (ADR-0120);
     /// - [`TurnSettle::Waiting`] — Background Tasks are live: the card yields
     ///   「⏳ 等待后台任务」, neither ✅ nor a terminal, and sends no Completion
     ///   Notice;
@@ -816,6 +818,91 @@ fn belongs_to_turn(message: &TranscriptMessage, anchor: &TurnAnchor) -> bool {
 /// two together.
 const IN_FLIGHT_STALE_AFTER_MS: i64 = 10 * 60 * 1000;
 
+/// What kind of failure the server recorded on a message (ADR-0120).
+///
+/// The wire's own type is a fact, not a verdict: an `aborted` step — another
+/// client's interrupt, a declined permission, a dismissed question — is how a
+/// Turn is *interrupted*, while every other type is a genuine failure. The
+/// Bridge classifies on this kind and nothing else, so a provider error can
+/// never read as an interruption and an interruption never as a failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageErrorKind {
+    /// The step was interrupted rather than failing: V2's `aborted`, V1's
+    /// `MessageAbortedError`, Codex's `interrupted` turn status.
+    Aborted,
+    /// Every other server type, carried verbatim rather than interpreted — V2
+    /// keeps its own `error.type` (`provider.auth`, `provider.quota`,
+    /// `provider.rate-limit`, `unknown`, …) and V1 keeps the neutral V2 type its
+    /// `error.name` migrates to (the upstream V1→V2 table). A caller that only
+    /// knows a message says `unknown`. Per-provider copy reads this string; it
+    /// is why the original is never flattened away.
+    Other(String),
+}
+
+impl MessageErrorKind {
+    /// Whether this kind is an interrupted step — the one classifier the
+    /// ending table reads to decide `Interrupted` over `Error`.
+    pub fn is_aborted(&self) -> bool {
+        *self == Self::Aborted
+    }
+
+    /// The neutral kind for a server-reported session-error type: `aborted` is
+    /// an interrupted step, every other type is carried verbatim, and a missing
+    /// one is `unknown`. The vocabulary is V2's `SessionError.Error.type`
+    /// (`packages/schema/src/session-error.ts`), which V1's names migrate onto
+    /// and Codex's turn status maps into, so one classifier serves all three
+    /// decoders.
+    pub fn of_type(type_name: Option<&str>) -> Self {
+        match type_name {
+            Some("aborted") => Self::Aborted,
+            Some(other) => Self::Other(other.to_string()),
+            None => Self::Other("unknown".to_string()),
+        }
+    }
+}
+
+/// The failure a message records, as the neutral read: the classified kind and
+/// the server's own message text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageError {
+    pub kind: MessageErrorKind,
+    /// The server's message, verbatim. An interrupted step still carries one
+    /// (V2's `Step interrupted`); it is never rendered as a failure line.
+    pub message: String,
+}
+
+impl MessageError {
+    pub fn new(kind: MessageErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// An interrupted step, with the server's own text (or none).
+    pub fn aborted(message: impl Into<String>) -> Self {
+        Self::new(MessageErrorKind::Aborted, message)
+    }
+
+    /// A failure of an unclassified kind: what a caller that only has a message
+    /// (a transport error, a fixture) can say. Never an interruption.
+    pub fn unclassified(message: impl Into<String>) -> Self {
+        Self::new(MessageErrorKind::Other("unknown".to_string()), message)
+    }
+}
+
+impl From<&str> for MessageError {
+    fn from(message: &str) -> Self {
+        Self::unclassified(message)
+    }
+}
+
+impl From<String> for MessageError {
+    fn from(message: String) -> Self {
+        Self::unclassified(message)
+    }
+}
+
 /// One message of a [`SessionTranscript`]: identity, role, server time, model
 /// identity and token usage are typed; the body is typed parts.
 #[derive(Debug, Clone, PartialEq)]
@@ -831,9 +918,11 @@ pub struct TranscriptMessage {
     /// Token usage the message reports, when it reports any.
     pub tokens: Option<TokenUsage>,
     /// The failure the server recorded on this message, when it recorded one
-    /// (a model error, an abort, a context overflow). The async-native Turn
-    /// reads a turn's failure from here instead of a blocking prompt response.
-    pub error: Option<String>,
+    /// (a model error, an abort, a context overflow), classified by kind so an
+    /// interrupted step is distinguishable from a failure (ADR-0120). The
+    /// async-native Turn reads a turn's failure from here instead of a blocking
+    /// prompt response.
+    pub error: Option<MessageError>,
     pub parts: Vec<Part>,
 }
 
@@ -1025,8 +1114,9 @@ pub struct TurnView<'a> {
     pub messages: Vec<&'a TranscriptMessage>,
     pub complete: bool,
     /// The failure recorded on the Turn's NEWEST assistant message, if any — a
-    /// recovered earlier step is not a failure.
-    pub error: Option<String>,
+    /// recovered earlier step is not a failure. Carries the classified kind, so
+    /// an interrupted step (`Aborted`) is not read as a failure (ADR-0120).
+    pub error: Option<MessageError>,
     /// The Turn's latest whole TODO list, when the backend reports one outside
     /// the transcript items.
     pub todo: Option<&'a TodoList>,
@@ -1091,8 +1181,11 @@ pub enum TurnSettle {
     /// observing; the caller's own liveness read already filtered "busy".
     Running,
     /// The true end with the Turn's settled failure — the newest assistant
-    /// message's error. A failure dominates [`Self::Waiting`].
-    Failed(String),
+    /// message's error, kind included. A failure dominates [`Self::Waiting`].
+    /// The kind is the whole classification the ending table needs: an
+    /// `Aborted` step ends `Interrupted`, every other kind ends `Error`
+    /// (ADR-0120).
+    Failed(MessageError),
     /// The Execution ended but Background Tasks are still live: the card
     /// yields 「⏳ 等待后台任务」 — not ✅, not a terminal, no Completion
     /// Notice — and the next Wake continues the chain on a new card.
@@ -2875,7 +2968,7 @@ mod tests {
                 }),
                 vec![text_part("回答")],
             );
-            message.error = error.map(str::to_string);
+            message.error = error.map(MessageError::from);
             message
         };
 
@@ -2886,7 +2979,11 @@ mod tests {
         let fatal = assistant("msg_a2", 1_300, 1_400, Some("最后失败"));
         let transcript = SessionTranscript::new(vec![previous.clone(), failed_step.clone(), fatal]);
         assert_eq!(
-            transcript.turn_for_user(&anchor).error.as_deref(),
+            transcript
+                .turn_for_user(&anchor)
+                .error
+                .as_ref()
+                .map(|error| error.message.as_str()),
             Some("最后失败")
         );
 
@@ -2948,7 +3045,7 @@ mod tests {
             }),
             vec![finish(FinishReason::Stop)],
         );
-        message.error = error.map(str::to_string);
+        message.error = error.map(MessageError::from);
         message
     }
 

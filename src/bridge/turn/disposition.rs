@@ -33,6 +33,11 @@
 //!   Task (✅).
 //! - [`Failed`](Disposition::Failed): the Turn's settled failure (ADR-0056),
 //!   ❌ with the server's message.
+//! - [`Interrupted`](Disposition::Interrupted): the step was interrupted
+//!   rather than failing — another client's interrupt, a declined permission, a
+//!   dismissed question (ADR-0120). Terminal, grey, silent, and it offers
+//!   Continue. A `Failed` settle whose newest assistant message carries the
+//!   `Aborted` kind is exactly this ending; every other kind stays `Failed`.
 //! - [`Stopped`](Disposition::Stopped): the deliberate `/stop` terminal (#394),
 //!   ⏹ with no failure text.
 //! - [`LostContact`](Disposition::LostContact) /
@@ -45,7 +50,7 @@
 //! that know them (the sticky stop marker; the loop's two graces) — they are
 //! not settle outcomes. Everything else comes from [`TurnSettle`].
 
-use crate::backend::TurnSettle;
+use crate::backend::{MessageError, TurnSettle};
 use crate::feishu::card::CardState;
 
 /// What a loop records when its reads stopped answering for the grace: the
@@ -90,6 +95,11 @@ pub(crate) enum Disposition {
     Done,
     /// The Turn's settled failure, with the server's message (ADR-0056).
     Failed(String),
+    /// The Turn's step was interrupted rather than failing — another client's
+    /// interrupt, a declined permission, a dismissed question (ADR-0120).
+    /// Terminal, grey, silent, and it offers Continue: the run stopped, nothing
+    /// errored.
+    Interrupted,
     /// `/stop` marked the session: the deliberate stop's terminal (#394).
     Stopped,
     /// No full read pair answered for the grace: a wedged Backend.
@@ -101,11 +111,14 @@ pub(crate) enum Disposition {
 impl From<TurnSettle> for Disposition {
     /// The one mapping from the shared settle decision (ADR-0059, ADR-0062):
     /// `Running` is the undecided read and stays [`Disposition::Observe`] —
-    /// the caller keeps observing and stamps nothing.
+    /// the caller keeps observing and stamps nothing. A settled failure is its
+    /// newest assistant message's KIND (ADR-0120): an `Aborted` step is
+    /// [`Disposition::Interrupted`], every other kind is
+    /// [`Disposition::Failed`] with the server's message.
     fn from(settle: TurnSettle) -> Self {
         match settle {
             TurnSettle::Running => Self::Observe,
-            TurnSettle::Failed(error) => Self::Failed(error),
+            TurnSettle::Failed(error) => Self::of_failure(&error),
             TurnSettle::Waiting => Self::Waiting,
             TurnSettle::Unreceived => Self::Unreceived,
             TurnSettle::Complete => Self::Done,
@@ -114,6 +127,17 @@ impl From<TurnSettle> for Disposition {
 }
 
 impl Disposition {
+    /// A settled failure's ending from its neutral kind (ADR-0120): an
+    /// `Aborted` step is [`Self::Interrupted`], every other kind is
+    /// [`Self::Failed`] with the server's message. [`Self::from`] and the Turn's
+    /// finalization share this definition, so the classification cannot drift.
+    pub(crate) fn of_failure(error: &MessageError) -> Self {
+        if error.kind.is_aborted() {
+            Self::Interrupted
+        } else {
+            Self::Failed(error.message.clone())
+        }
+    }
     /// The card state this ending renders; `None` for [`Self::Observe`],
     /// which is no ending at all.
     pub(crate) fn card_state(&self) -> Option<CardState> {
@@ -123,6 +147,7 @@ impl Disposition {
             Self::Unreceived => Some(CardState::Unreceived),
             Self::Done => Some(CardState::Done),
             Self::Failed(_) | Self::LostContact | Self::StuckPanel => Some(CardState::Error),
+            Self::Interrupted => Some(CardState::Interrupted),
             Self::Stopped => Some(CardState::Stopped),
         }
     }
@@ -135,7 +160,12 @@ impl Disposition {
             Self::Failed(message) => Some(message),
             Self::LostContact => Some(LOST_CONTACT_ERROR),
             Self::StuckPanel => Some(STUCK_PANEL_ERROR),
-            Self::Observe | Self::Waiting | Self::Unreceived | Self::Done | Self::Stopped => None,
+            Self::Observe
+            | Self::Waiting
+            | Self::Unreceived
+            | Self::Done
+            | Self::Interrupted
+            | Self::Stopped => None,
         }
     }
 
@@ -156,7 +186,7 @@ impl Disposition {
             Self::Done => Some(NOTICE_DONE),
             Self::Stopped => Some(NOTICE_STOPPED),
             Self::Failed(_) | Self::LostContact | Self::StuckPanel => Some(NOTICE_ERROR),
-            Self::Observe | Self::Waiting | Self::Unreceived => None,
+            Self::Observe | Self::Waiting | Self::Unreceived | Self::Interrupted => None,
         }
     }
 
@@ -170,6 +200,7 @@ impl Disposition {
             Disposition::Stopped => "stopped; finalized Stopped",
             Disposition::Waiting => "idle with live background tasks; yielded waiting",
             Disposition::Failed(_) => "failed; finalized Error",
+            Disposition::Interrupted => "interrupted; finalized Interrupted",
             Disposition::Done => "idle; finalized",
             Disposition::Unreceived => "message never landed at idle; finalized Unreceived",
             Disposition::LostContact => "lost contact; finalized Error",
@@ -189,7 +220,7 @@ impl Disposition {
         match (settle, stopped) {
             (TurnSettle::Complete | TurnSettle::Failed(_), true) => Some(Self::Stopped),
             (TurnSettle::Complete, false) => Some(Self::Done),
-            (TurnSettle::Failed(error), false) => Some(Self::Failed(error)),
+            (TurnSettle::Failed(error), false) => Some(Self::of_failure(&error)),
             (TurnSettle::Waiting | TurnSettle::Running | TurnSettle::Unreceived, _) => None,
         }
     }
@@ -213,6 +244,30 @@ mod tests {
         assert_eq!(Disposition::from(TurnSettle::Complete), Disposition::Done);
     }
 
+    /// The ONE classification ADR-0120 adds: a settled failure whose newest
+    /// assistant message is an `aborted` step is Interrupted; every other kind
+    /// — the provider types, and a bare message — stays Failed with its text.
+    #[test]
+    fn only_an_aborted_settle_is_interrupted() {
+        use crate::backend::{MessageError, MessageErrorKind};
+
+        assert_eq!(
+            Disposition::from(TurnSettle::Failed(MessageError::aborted("Step interrupted"))),
+            Disposition::Interrupted
+        );
+        for kind in [
+            MessageErrorKind::Other("provider.auth".to_string()),
+            MessageErrorKind::Other("provider.rate-limit".to_string()),
+            MessageErrorKind::Other("unknown".to_string()),
+        ] {
+            assert_eq!(
+                Disposition::from(TurnSettle::Failed(MessageError::new(kind.clone(), "boom"))),
+                Disposition::Failed("boom".to_string()),
+                "{kind:?} is a failure, not an interruption"
+            );
+        }
+    }
+
     /// The quiet true end's mapping (#540): a `/stop` marker dominates a
     /// simultaneous Complete or Failed read — the deliberate stop is the
     /// ending, never the settled run's outcome — while a read that is not this
@@ -234,6 +289,14 @@ mod tests {
         assert_eq!(
             Disposition::of_quiet_settle(TurnSettle::Failed("503".into()), false),
             Some(Disposition::Failed("503".into()))
+        );
+        assert_eq!(
+            Disposition::of_quiet_settle(
+                TurnSettle::Failed(crate::backend::MessageError::aborted("Step interrupted")),
+                false
+            ),
+            Some(Disposition::Interrupted),
+            "an aborted step settles as Interrupted, not Error"
         );
         for settle in [TurnSettle::Running, TurnSettle::Waiting, TurnSettle::Unreceived] {
             for stopped in [false, true] {
@@ -260,6 +323,12 @@ mod tests {
                 Disposition::Failed("503".into()),
                 Some(CardState::Error),
                 Some("503"),
+                false,
+            ),
+            (
+                Disposition::Interrupted,
+                Some(CardState::Interrupted),
+                None,
                 false,
             ),
             (Disposition::Stopped, Some(CardState::Stopped), None, true),
@@ -330,9 +399,23 @@ mod tests {
             Disposition::Observe,
             Disposition::Waiting,
             Disposition::Unreceived,
+            Disposition::Interrupted,
         ] {
             assert_eq!(silent.notice_copy(), None, "{silent:?} must stay silent");
         }
+    }
+
+    /// An interrupted step is not a failure (ADR-0120): the card records no
+    /// failure line, announces nothing, and wears its own header state.
+    #[test]
+    fn the_interrupted_ending_is_silent_and_carries_no_failure() {
+        assert_eq!(
+            Disposition::Interrupted.card_state(),
+            Some(CardState::Interrupted)
+        );
+        assert_eq!(Disposition::Interrupted.failure(), None);
+        assert_eq!(Disposition::Interrupted.notice_copy(), None);
+        assert!(!Disposition::Interrupted.clears_error());
     }
 
     /// The loop's one log line, every disposition pinned as a table: a copy
@@ -347,6 +430,7 @@ mod tests {
                 "idle with live background tasks; yielded waiting",
             ),
             (Disposition::Failed("503".into()), "failed; finalized Error"),
+            (Disposition::Interrupted, "interrupted; finalized Interrupted"),
             (Disposition::Done, "idle; finalized"),
             (
                 Disposition::Unreceived,
