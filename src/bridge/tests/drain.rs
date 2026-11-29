@@ -1179,8 +1179,8 @@ async fn an_orphaned_panel_ends_the_drain_in_error() {
         "the orphaned-panel copy: {final_card}"
     );
     assert!(
-        card_text(&final_card).contains("⏳ bash"),
-        "the panel is still shown under the error: {final_card}"
+        card_text(&final_card).contains("⚠️ 状态未知"),
+        "the panel is still shown under the error, reporting the unknown: {final_card}"
     );
     // The invariant, over every card the turn ever sent.
     for card in platform.updated_cards().await.iter() {

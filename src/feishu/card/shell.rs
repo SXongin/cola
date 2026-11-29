@@ -271,11 +271,15 @@ impl CardBuilder {
         // 「📂 打开」 button is built into the panel itself (ADR-0083 §8
         // amendment, #766), so it is not a body element here: no Session to
         // route the click by means no button rather than a broken one.
+        // A card whose step is over (ADR-0120 §4) degrades any call still live
+        // on it to 「⚠️ 状态未知」: the deterministic-event ordering means the
+        // build's own state is the one the card shows.
         self.body.push(tool_panel_element(
             &panel,
             at_ms,
             element_id,
             session_id,
+            self.state.retires_live_controls(),
             &mut self.markdown,
         ));
         // An embedded File Content shows immediately AFTER its panel (ADR-0076):
@@ -300,6 +304,7 @@ impl CardBuilder {
             at_ms,
             element_id,
             session_id,
+            self.state.retires_live_controls(),
             &mut self.markdown,
         ));
         // A malformed `todowrite` fallback is an ordinary Tool Panel: its

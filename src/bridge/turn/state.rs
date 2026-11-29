@@ -5294,7 +5294,13 @@ impl StreamAccumulator {
                         1 + panel.embedded_file_count() + panel.open_button_count(session)
                     }
                 };
-                size += todo_panel_estimate(todo, self.todo_shown_at, Some("todo"), session);
+                size += todo_panel_estimate(
+                    todo,
+                    self.todo_shown_at,
+                    Some("todo"),
+                    session,
+                    self.card_state.retires_live_controls(),
+                );
             }
             if !self.ledger.is_empty() {
                 comps += 1;
