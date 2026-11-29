@@ -949,10 +949,12 @@ impl Turn {
     /// the next poll re-decides. A terminal card that still offers Continue or
     /// 重新发起 does **not** block the arm: its step is over, its old controls are
     /// replaced with this continuation, and a later click is answered with a
-    /// typed `WrongState` toast. An **Idle Session Card** or a clean terminal
-    /// chain card does not block the arm either: neither owns a chain any more,
-    /// and the fresh continuation replaces the entry in the map while the old
-    /// message stays untouched in the chat.
+    /// typed refusal — Continue's `WrongState` toast, 重新发起's own “no longer
+    /// resumable” toast — never the silent ack a `None` ack would send. An
+    /// **Idle Session Card** or a clean terminal chain card does not block the
+    /// arm either: neither owns a chain any more, and the fresh continuation
+    /// replaces the entry in the map while the old message stays untouched in
+    /// the chat.
     pub(crate) async fn arm_wake_continuation(
         cards: &CardsHandle,
         session_id: &str,
@@ -976,7 +978,8 @@ impl Turn {
         // controls. An `Error`/`Interrupted`/`Unreceived` card's Continue or
         // 重新发起 button does NOT defer the Wake: its step is over, the button
         // is replaced by this continuation's card and a later click is answered
-        // with a typed `WrongState` toast — never silence and never a lost
+        // with a typed refusal (Continue's `WrongState`, 重新发起's own
+        // “no longer resumable” toast) — never silence and never a lost
         // completion. A failed Wake send would drop the new entry without
         // restoring this one, so the card is left current and the next poll
         // retries the Wake once the continuation is served or the block

@@ -17,7 +17,7 @@ use crate::backend::{
     ShellRuntime, StepFinish, TextPart, ToolIdentity, ToolOutput, ToolStatus, TranscriptMessage,
 };
 use crate::bridge::test_support::*;
-use crate::bridge::turn::{PromptContext, Turn};
+use crate::bridge::turn::{ContinuationFacts, PromptContext, Turn};
 use crate::config::ThreadKey;
 use crate::feishu::card::CardState;
 
@@ -2063,8 +2063,13 @@ async fn pressing_resume_interrupts_then_resumes_and_renders_the_promoted_messag
     assert_eq!(first.toast.as_deref(), Some("正在重新发起..."));
     let second = app
         .host_action(serde_json::json!({ "action": "resume", "session_id": "ses_test" }))
-        .await;
-    assert!(second.is_none(), "a second click must claim nothing");
+        .await
+        .expect("a second click is refused with a typed toast, never a silent ack");
+    assert_eq!(
+        second.toast.as_deref(),
+        Some("这张卡已经不能重新发起了，请重新发送消息"),
+        "a click that cannot claim the action answers its own refusal"
+    );
 
     // The click interrupted then resumed, the message rendered on the SAME
     // card, and the settle decision finished it (the session reads idle, the
@@ -2279,6 +2284,77 @@ async fn resume_on_v1_reuses_the_message_id_when_it_landed_in_between() {
     );
 }
 
+/// ADR-0120/#1238: an `Unreceived` card may be replaced by a Wake continuation
+/// (ADR-0100), and its old 重新发起 button then has no claim to take. The click
+/// must be answered with its own typed refusal — the silent ack the retired
+/// retry left is exactly what ADR-0120 removed — and submit nothing.
+#[tokio::test]
+async fn a_resume_click_without_an_unreceived_card_answers_a_typed_refusal() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_resume_supported(true);
+    backend.given_transcript("ses_test", vec![SessionTranscript::new(Vec::new())]);
+    let backend = Arc::new(backend);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform).unwrap());
+    seed_session(&app, "ses_test", "/work").await;
+    app.turn_render_poll_ms.store(5, Ordering::Relaxed);
+    // The empty transcript leaves the submitted message Unreceived (#437).
+    Turn::run(&app.turn_handles(), ctx("ses_test", "第一条消息"))
+        .await
+        .unwrap();
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Unreceived)
+    );
+    // A Wake continuation replaces it (ADR-0100): the old 重新发起 button
+    // survives in the chat, but its successor holds no action to claim.
+    assert!(
+        Turn::arm_wake_continuation(
+            &app.cards_handle(),
+            "ses_test",
+            &turn_anchor(2_000),
+            ContinuationFacts {
+                reply_to: Some("msg_1"),
+                chat_id: "chat_1",
+                subtitle: "p2p",
+                directory: "/work",
+                variant: None,
+            },
+            crate::backend::AgentCapabilities::full(),
+        )
+        .await
+        .is_some(),
+        "an Unreceived card's own button does not defer the Wake"
+    );
+    let prompts_before = backend.prompt_calls.lock().await.clone();
+
+    let (result, logs) =
+        capture_logs(app.host_action(serde_json::json!({ "action": "resume", "session_id": "ses_test" })))
+            .await;
+    let result = result.expect("the click is answered, never silent");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("这张卡已经不能重新发起了，请重新发送消息")
+    );
+    assert!(result.card.is_none(), "the refusal replaces no card");
+    assert!(
+        logs.contains("cannot claim an Unreceived card"),
+        "the refusal is logged: {logs}"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.clone(),
+        prompts_before,
+        "a refused 重新发起 submits nothing"
+    );
+    assert!(
+        backend.resume_calls.lock().await.is_empty(),
+        "no resume write may reach the wire"
+    );
+}
+
 /// Ticket #437: a failed resume write releases the claim and leaves the card
 /// Unreceived — the button keeps working for a later press instead of turning
 /// into a dead end.
@@ -2302,15 +2378,23 @@ async fn a_failed_resume_leaves_the_unreceived_card_actionable() {
 
     let first = app
         .host_action(serde_json::json!({ "action": "resume", "session_id": "ses_test" }))
-        .await;
-    assert!(first.is_some(), "the first click claims the resume");
+        .await
+        .expect("the first click is answered");
+    assert_eq!(
+        first.toast.as_deref(),
+        Some("正在重新发起..."),
+        "the first click claims the resume"
+    );
 
     // The failed write must give the claim back, so a later press can try
-    // again; the scripted failure is consumed, so the retry succeeds.
+    // again; the scripted failure is consumed, so the retry succeeds. A press
+    // that still finds the claim held answers its typed refusal, so the wait
+    // looks for the SUBMITTING toast — a refusal is Some too.
     let second = tokio::time::timeout(Duration::from_secs(5), async {
         wait_for("a failed resume leaves the button actionable", || async {
             app.host_action(serde_json::json!({ "action": "resume", "session_id": "ses_test" }))
                 .await
+                .filter(|result| result.toast.as_deref() == Some("正在重新发起..."))
         })
         .await
     })
