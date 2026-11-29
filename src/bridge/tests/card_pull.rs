@@ -2612,7 +2612,8 @@ async fn a_parked_stamp_patch_times_out_and_keeps_the_old_read_current() {
 }
 
 /// A terminal card can still carry an unanswered Permission/Question (a lost
-/// contact or stuck panel ends the Turn in Error). `/card` must not replace it:
+/// contact ends the Turn without an action, and the panel grace leaves a live
+/// panel on the Turn's own ending). `/card` must not replace it:
 /// the old card stays current with the block's prose (its controls retired with
 /// the step, ADR-0120 §4), and the posted read is marked TakenOver so it cannot
 /// look current.

@@ -1156,13 +1156,15 @@ async fn an_unreadable_status_never_yields_a_waiting_card() {
     assert_no_further_rendering(&backend, &platform).await;
 }
 
-/// A live `⏳` panel on a readable, idle session that never settles is an
-/// unreconcilable panel: the drain gives it the grace to settle, then ends
-/// Error — never Done over a `⏳`, never an eternal card (#386).
+/// AC7 (#1240, ADR-0120): a live `⏳` panel on a readable, idle session that
+/// never settles is an orphan — the drain gives it the grace to settle, then
+/// ends by the Turn's own facts. The card is ✅ and its panel says
+/// 「⚠️ 状态未知」: one fact (the Turn ended) and another (the call's fate is
+/// unknown), never a `✅` beside a `⏳`, and never a `**错误**` line.
 #[tokio::test]
-async fn an_orphaned_panel_ends_the_drain_in_error() {
+async fn an_orphaned_panel_settles_done_with_a_state_unknown_panel() {
     let _wd = test_work_dir();
-    let (_dir, app, backend, platform) = busy_supplement_app(50).await;
+    let (_dir, app, backend, platform) = busy_supplement_app(300).await;
     run_to_panel(&app, &platform).await;
 
     // The run is gone (idle) but its last panel stays `running`: a crash
@@ -1170,17 +1172,42 @@ async fn an_orphaned_panel_ends_the_drain_in_error() {
     backend
         .set_session_status("ses_test", Some(SessionStatus::Idle))
         .await;
-
-    wait_for_card_header(&platform, "出错").await;
-    wait_for_guard_release(&app).await;
-    let final_card = platform.updated_cards().await.last().cloned().unwrap();
+    // The grace still exists: well before it elapses the card is neither
+    // finalized nor degraded — the ordinary `⏳` panel rides the live card.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Streaming),
+        "a live panel must not finalize the card on the first tick"
+    );
+    let live = platform.updated_cards().await.last().cloned().unwrap();
     assert!(
-        card_text(&final_card).contains("未收尾"),
-        "the orphaned-panel copy: {final_card}"
+        !card_header(&live).contains("完成"),
+        "the card is still live before the grace: {live}"
     );
     assert!(
-        card_text(&final_card).contains("⚠️ 状态未知"),
-        "the panel is still shown under the error, reporting the unknown: {final_card}"
+        card_text(&live).contains("⏳ bash") && !card_text(&live).contains("⚠️ 状态未知"),
+        "the panel is not degraded before the grace: {live}"
+    );
+
+    // Past the grace the card ends by the Turn's own ending, and the panel
+    // says the call's fate is unknown.
+    wait_for_card_header(&platform, "完成").await;
+    wait_for_guard_release(&app).await;
+    let final_card = platform.updated_cards().await.last().cloned().unwrap();
+    assert_eq!(card_header(&final_card), "✅ 完成");
+    assert!(
+        card_text(&final_card).contains("⚠️ 状态未知")
+            && card_text(&final_card).contains("运行已结束，无法确认此调用是否完成"),
+        "the orphaned panel reports the unknown state: {final_card}"
+    );
+    assert!(
+        !card_text(&final_card).contains("⏳ bash"),
+        "no running panel may remain on the Done card: {final_card}"
+    );
+    assert!(
+        !card_text(&final_card).contains("**错误**"),
+        "a call's unknown fate is no Turn failure: {final_card}"
     );
     // The invariant, over every card the turn ever sent.
     for card in platform.updated_cards().await.iter() {
@@ -4741,31 +4768,47 @@ fn wedged_launch_transcript() -> SessionTranscript {
 }
 
 /// Review finding 4: a client that CANNOT retire a run (V1: no reconcile, no
-/// child evidence) must not let a wedged launch panel yield forever. The
-/// launch-live exemption is gated on `reports_live_runs`, so the stuck-panel
-/// grace still owns it and ends Error with the #386 copy.
+/// child evidence) must not let a wedged launch panel settle at once. The
+/// launch-live exemption is gated on `reports_live_runs`, so the panel grace
+/// still owns it — and past the grace the card ends by its own Done decision,
+/// with the panel degraded to 「⚠️ 状态未知」 (ADR-0120, #1240).
 #[tokio::test]
-async fn a_wedged_v1_launch_panel_still_takes_the_stuck_panel_grace() {
+async fn a_wedged_v1_launch_panel_takes_the_panel_grace() {
     let _wd = test_work_dir();
-    let (_dir, app, _backend, platform) = scripted_app_prepared(
+    let (_dir, app, backend, platform) = scripted_app_prepared(
         vec![wedged_launch_transcript()],
-        Some(SessionStatus::Idle),
+        Some(SessionStatus::Busy),
         |_| {},
         |backend| {
             backend.without_task_surface();
         },
     )
     .await;
-    app.turn_follow_grace_ms.store(30, Ordering::Relaxed);
+    app.turn_follow_grace_ms.store(300, Ordering::Relaxed);
     let handler = spawn_turn(&app, ctx("ses_test", "跑一下子任务"));
+    wait_for_card_text(&platform, "⏳ subagent").await;
+    // The run is gone (idle) while the panel stays live: the grace starts now.
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Idle))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let live = platform.updated_cards().await.last().cloned().unwrap();
+    assert!(
+        !card_header(&live).contains("完成") && card_text(&live).contains("⏳ subagent"),
+        "the wedged panel takes its grace before the ending: {live}"
+    );
     wait_for_card_update(&platform, "the stuck launch panel", CardUpdates::Latest, |card| {
-        card_header(card).contains("出错")
+        card_header(card).contains("完成")
     })
     .await;
     let last = platform.updated_cards().await.last().cloned().unwrap();
     assert!(
-        card_text(&last).contains("未收尾"),
-        "the wedged launch takes the grace's copy: {last}"
+        !card_header(&last).contains("出错") && !card_text(&last).contains("**错误**"),
+        "the card ends by its own Done decision, not a panel failure: {last}"
+    );
+    assert!(
+        card_text(&last).contains("⚠️ 状态未知") && !card_text(&last).contains("⏳ subagent"),
+        "the wedged panel degrades on the ended card: {last}"
     );
     let _ = handler.await;
 }
@@ -4789,17 +4832,17 @@ async fn a_retirable_launch_panel_yields_instead_of_grace() {
     );
     let last = platform.updated_cards().await.last().cloned().unwrap();
     assert!(
-        !card_header(&last).contains("出错") && !card_text(&last).contains("未收尾"),
-        "no stuck-panel ending for a retirable run: {last}"
+        !card_header(&last).contains("出错") && !card_text(&last).contains("**错误**"),
+        "no panel-grace ending for a retirable run: {last}"
     );
 }
 
 /// Review finding 2: after the child's evidence retires the run, the Codex
 /// launch panel still reads `Running` (the call's own status). The settle must
-/// not treat that panel as live work and stamp `StuckPanel`; a client that
+/// not treat that panel as live work and grace the ending; a client that
 /// cannot retire runs (V1) keeps it as its own work and keeps the grace.
 #[tokio::test]
-async fn a_retired_launch_panel_does_not_stuck_panel_the_settle() {
+async fn a_retired_launch_panel_does_not_grace_the_settle() {
     let _wd = test_work_dir();
     let (_dir, app, _backend, _platform) = scripted_app(vec![], Some(SessionStatus::Idle)).await;
     let cards = app.cards_handle();

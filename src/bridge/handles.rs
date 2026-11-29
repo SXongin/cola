@@ -2711,7 +2711,7 @@ pub(crate) struct TurnConfig {
     /// A Turn's render poll cadence (ms); injectable for tests.
     pub(crate) turn_render_poll_ms: Arc<AtomicU64>,
     /// The single grace (ms) on the post-prompt path (#603): the merged
-    /// unbounded drain's lost-contact / stuck-panel bound (#284/#386) and the
+    /// unbounded drain's lost-contact / panel-grace bound (#284/#386) and the
     /// unreceived waiting-hint delay (ADR-0062) — deliberately one knob;
     /// injectable for tests.
     pub(crate) turn_follow_grace_ms: Arc<AtomicU64>,
@@ -2798,7 +2798,7 @@ impl TurnConfig {
     }
 
     /// The single grace (ms) on the post-prompt path: the merged drain's
-    /// lost-contact / stuck-panel bound and the unreceived waiting-hint delay —
+    /// lost-contact / panel-grace bound and the unreceived waiting-hint delay —
     /// one knob by design (#284/#386, ADR-0062, #603). See the field's docs.
     pub(crate) fn follow_grace_ms(&self) -> u64 {
         self.turn_follow_grace_ms.load(Ordering::Relaxed)

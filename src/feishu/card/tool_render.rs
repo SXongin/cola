@@ -391,7 +391,7 @@ impl ToolPanel {
     /// Whether this panel is the launch of a child run (a `Delegation` with at
     /// least one run). Such a panel is live while its child runs, but it is
     /// not the Turn's own orphaned work: the run owns the wait, so the drain
-    /// must not grace it into `StuckPanel`.
+    /// must not grace it into an ending of its own.
     pub(crate) fn runs_a_child(&self) -> bool {
         matches!(
             &self.call.detail,
@@ -1437,6 +1437,57 @@ pub(crate) fn panel_output_estimate(tool: &ToolPanel) -> usize {
     ToolView::of(tool).output_estimate(tool)
 }
 
+/// The folded header of an ordinary Tool Panel: its status icon, tool word,
+/// start clock, output progress, the file/target details and the File Content
+/// delivery marker. A live panel on an ended card does not come here — it
+/// carries the fixed 「⚠️ 状态未知」 title instead (ADR-0120, #1240).
+fn tool_panel_title(
+    tool: &ToolPanel,
+    view: &ToolView<'_>,
+    at_ms: Option<i64>,
+    title_details: Option<&str>,
+) -> String {
+    let icon = if view.is_plan() {
+        "📋"
+    } else {
+        tool.status_icon()
+    };
+    let mut title = format!("{icon} {}{}", tool_display_name(tool), panel_time_suffix(at_ms));
+    if let Some(details) = title_details {
+        title.push_str(&format!(" · {}", details));
+    }
+    // The file the call is about, visible while the panel is folded
+    // (ADR-0083 §8 amendment, #766): its Input line is inside the fold, so a
+    // collapsed `write`/`edit` — and a text `read` — would otherwise never name
+    // the file it touched.
+    if let Some(detail) = view.file_detail(tool) {
+        title.push_str(&detail);
+    }
+    // A collaboration panel's folded header names its target agent(s) — the
+    // body that lists them is collapsed (issue #962).
+    if let Some(detail) = view.target_detail(tool) {
+        title.push_str(&detail);
+    }
+    // A live task call carries its child session's liveness in the title, so
+    // the line stays readable while the panel is folded (ADR-0054).
+    if tool.is_live()
+        && let Some(liveness) = tool.liveness()
+    {
+        title.push_str(&format!(
+            " · {}",
+            liveness.title_fragment(chrono::Utc::now().timestamp_millis())
+        ));
+    }
+    // The File Contents' compact marker closes the header (ADR-0076 amendment):
+    // the detailed tracking line is in the body, which is folded by default, so
+    // the header names the file — and above all its `未发送` state — while the
+    // panel stays collapsed.
+    if let Some(marker) = file_header_marker(tool) {
+        title.push_str(&marker);
+    }
+    title
+}
+
 /// One tool panel as a folded collapsible element. `at_ms` is the part's
 /// server `state.time.start`; when present, the panel header carries it as
 /// `· HH:MM` so the start time is visible while collapsed (#183), and when
@@ -1591,45 +1642,7 @@ pub(super) fn tool_panel_element(
         // panel is still measuring a run that already ended.
         TOOL_STATE_UNKNOWN_TITLE.to_string()
     } else {
-        let icon = if view.is_plan() {
-            "📋"
-        } else {
-            tool.status_icon()
-        };
-        let mut title = format!("{icon} {}{}", tool_display_name(tool), panel_time_suffix(at_ms));
-        if let Some(details) = &title_details {
-            title.push_str(&format!(" · {}", details));
-        }
-        // The file the call is about, visible while the panel is folded
-        // (ADR-0083 §8 amendment, #766): its Input line is inside the fold, so a
-        // collapsed `write`/`edit` — and a text `read` — would otherwise never name
-        // the file it touched.
-        if let Some(detail) = view.file_detail(tool) {
-            title.push_str(&detail);
-        }
-        // A collaboration panel's folded header names its target agent(s) — the
-        // body that lists them is collapsed (issue #962).
-        if let Some(detail) = view.target_detail(tool) {
-            title.push_str(&detail);
-        }
-        // A live task call carries its child session's liveness in the title, so
-        // the line stays readable while the panel is folded (ADR-0054).
-        if tool.is_live()
-            && let Some(liveness) = tool.liveness()
-        {
-            title.push_str(&format!(
-                " · {}",
-                liveness.title_fragment(chrono::Utc::now().timestamp_millis())
-            ));
-        }
-        // The File Contents' compact marker closes the header (ADR-0076 amendment):
-        // the detailed tracking line is in the body, which is folded by default, so
-        // the header names the file — and above all its `未发送` state — while the
-        // panel stays collapsed.
-        if let Some(marker) = file_header_marker(tool) {
-            title.push_str(&marker);
-        }
-        title
+        tool_panel_title(tool, &view, at_ms, title_details.as_deref())
     };
     let mut panel = collapsible_panel(&title, &content, element_id);
     // The way into the file lives INSIDE the fold (ADR-0083 §8 amendment,

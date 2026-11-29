@@ -665,12 +665,12 @@ impl SessionTranscript {
         // A live LAUNCH does not exempt it: a Codex `spawnAgent` call stays
         // `Running` while its child runs (the adapter states the targets'
         // states), and the whole point is that the Turn yields instead of
-        // stamping ✅ over a live child. The card's live tool panel is not a
-        // stuck panel in that case — the drain yields on the waiting decision
+        // stamping ✅ over a live child. The card's live tool panel is no
+        // failure in that case — the drain yields on the waiting decision
         // (see the two settle loops).
         // Only a client that can retire a run waits on one: a V1 live run has
         // no evidence read and no ledger cleanup, so it must settle as before
-        // (its live launch panel still takes the stuck-panel grace).
+        // (its live launch panel still takes the panel grace).
         // The Turn's own anchor is the scope: the newest user message may be a
         // Supplement, which does not begin a new Turn (ADR-0043).
         let cutoff = Some(anchor.created_ms);
