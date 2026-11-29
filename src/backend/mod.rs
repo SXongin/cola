@@ -737,15 +737,21 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     /// admitted, unfinished (failed, no terminal finish) `msg_cola_` id upserts
     /// the one user message and runs a new step; false on V2, where the id is
     /// an admission key: once admitted, a same-id re-post returns without
-    /// running (only a never-admitted id runs). The retry matrix reads this to
-    /// choose id reuse vs a fresh id; it states the server contract, never a
-    /// policy.
+    /// running (only a never-admitted id runs). It states the server contract,
+    /// never a policy.
     ///
     /// The default answers `false`: a client with no continuation-by-re-post
     /// surface cannot promise the turn continues, so `false` is **not
-    /// applicable to this client** and the retry matrix posts a fresh id (the
-    /// conservative cell). There is no read here, so there is no `Err`; a
-    /// client that would answer `true` must override this explicitly.
+    /// applicable to this client**. There is no read here, so there is no
+    /// `Err`; a client that would answer `true` must override this explicitly.
+    ///
+    /// No bridge action re-posts under the same id any more (ADR-0120 retired
+    /// the retry matrix; Unreceived's resubmit is deliberately not
+    /// generation-gated), so this states a server contract that only the wire
+    /// conformance pins today. This is the capability's only
+    /// `#[allow(dead_code)]`: the allow keeps the trait method live, and the
+    /// adapter and strategy methods are reachable through it.
+    #[allow(dead_code)]
     fn reuse_continues_an_admitted_turn(&self) -> bool {
         false
     }

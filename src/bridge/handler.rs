@@ -157,12 +157,14 @@ fn omission_warning(omissions: &[Omission]) -> String {
         .join("\n")
 }
 
-/// One bounded `session_status` read for the prompt path — the ADVISORY read
-/// that only picks a new Turn's opening line (ADR-0062, ADR-0109: the prompt
-/// router routes on the held guard alone) — and the Continue click, so the two
-/// can never drift in bound or failure policy. `what` labels the
-/// read in the bounded-call timeout log; both callers pass the same injected
-/// per-read bound (`TurnConfig::follow_read_timeout_ms`).
+/// One bounded `session_status` read shared by the prompt path's ADVISORY read
+/// (which only picks a new Turn's opening line — ADR-0062, ADR-0109: the prompt
+/// router routes on the held guard alone) and the Continue click, so the two
+/// can never drift in failure policy. `what` labels the read in the
+/// bounded-call timeout log. The BOUND differs by caller: the prompt path
+/// passes the injected per-read bound (`TurnConfig::follow_read_timeout_ms`),
+/// while Continue passes the callback's remaining ack budget
+/// (`remaining_ms(deadline)`) so its decision still answers the click.
 ///
 /// `None` is UNKNOWN: a failed call, a timed-out call, or an unrecognised
 /// status kind (each warned once here). A successful read always yields a
@@ -5031,19 +5033,18 @@ impl App {
         let session_id = recovery.session_id.clone();
         if !handles.backend.resume_supported() {
             // V1 degradation (#437, ADR-0062): no resume endpoint, so
-            // resubmit the already-admitted message as a new Turn. Reuse the
-            // message's own id WHERE the generation's same-id re-post continues
-            // an admitted turn (V1's upsert,
-            // `Backend::reuse_continues_an_admitted_turn`); that keeps the
-            // action idempotent if the message DID land between the ending and
-            // the click. On a generation whose re-post would be a no-op, a
-            // fresh id is the only submission that can run, so it takes one.
+            // resubmit the already-admitted message as a new Turn. The id is
+            // reused UNCONDITIONALLY — deliberately NOT generation-gated by
+            // `Backend::reuse_continues_an_admitted_turn` (ADR-0120 leaves this
+            // path unchanged). The Unreceived ending means the message never
+            // landed (an unadmitted id); reusing it also keeps the action
+            // idempotent if the message DID land between the ending and the
+            // click, since V1's prompt upserts by id. In every shape the user's
+            // message is answered and never duplicated: unlanded → the upsert
+            // creates and runs it; landed-unsettled → the upsert continues the
+            // turn; landed-and-settled → it was already answered.
             tracing::info!("resume: session {session_id} has no resume endpoint; resubmitting as a new Turn");
-            let cola_message_id = handles
-                .backend
-                .reuse_continues_an_admitted_turn()
-                .then(|| recovery.cola_message_id.clone())
-                .flatten();
+            let cola_message_id = recovery.cola_message_id.clone();
             if let Err(e) = self
                 .run_prompt(recovery.into_context(thread_key, cola_message_id))
                 .await
