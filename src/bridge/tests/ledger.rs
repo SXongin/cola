@@ -2306,6 +2306,99 @@ async fn a_run_rendered_row_keeps_the_unconfirmed_marker() {
     );
 }
 
+/// Issue #1178: a healthy long run answers `Unfinished` on every evidence read
+/// (no terminal item until it ends), so age alone must not mark a row whose
+/// child the runtime positively reports running. The row keeps its live line,
+/// the title counts no unconfirmed row, and the card offers no cleanup exit —
+/// however old the run is.
+#[tokio::test]
+async fn a_running_child_keeps_a_long_run_row_unmarked() {
+    let _wd = test_work_dir();
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut timeline = two_task_timeline(vec![]);
+    // The launch declares its run; NO Background Task represents it, so the
+    // row renders from the run alone (the #1178 shape).
+    for message in &mut timeline {
+        for part in &mut message.parts {
+            if let Part::Tool(call) = part
+                && call.identity.call_id == "call_sub"
+            {
+                call.detail = ToolDetail::Delegation {
+                    runs: vec![crate::backend::AgentRunRef {
+                        run_id: "ses_call_sub".into(),
+                        status: None,
+                    }],
+                    effect: crate::backend::DelegationEffect::Launch,
+                };
+            }
+        }
+    }
+    let live = SessionTranscript::new(timeline)
+        .with_executions(vec![execution(2_500)])
+        .with_background_tasks(vec![live_shell(now - 5_000, "call_bg")]);
+    assert_eq!(live.runs.len(), 1, "the subagent launch is a child-only run");
+    assert!(
+        live.background_tasks.len() == 1,
+        "no Background Task represents the run"
+    );
+    let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
+    script_child_without_activity(&backend).await;
+    backend
+        .with_child_evidence("ses_call_sub", ChildEvidence::Unfinished)
+        .await;
+    // Yield without the helper's exact-count assertion: the run is already past
+    // the window, so the pre-verdict pass may read it unconfirmed — which is
+    // exactly the state the running verdict must resolve below.
+    Turn::run(&app.turn_handles(), ctx("ses_test", "跑一下构建并审阅"))
+        .await
+        .unwrap();
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Waiting),
+        "idle with live tasks yields waiting"
+    );
+    Turn::set_card_message_id(&app.cards_handle(), "ses_test", "om_waiting").await;
+    {
+        let mut runtime = backend.task_runtime.lock().unwrap();
+        // Retiring the shell makes the pass render an entry — the deterministic
+        // "this reconcile ran" signal — while the run stays live and running.
+        runtime.shells = vec![(
+            "sh_call_bg".into(),
+            ShellRuntime::Ended {
+                end: ShellEnd::Killed,
+                completed_at: Some(now),
+            },
+        )];
+        runtime.children = vec![("ses_call_sub".into(), ChildRuntime::Running)];
+    }
+    spawn_sync(&app);
+    wait_for_card_update(&platform, "the shell's entry", CardUpdates::Latest, |card| {
+        card_text(card).contains("🔔 shell 结束：gh run watch")
+    })
+    .await;
+
+    let latest = platform.updated_cards().await.last().cloned().unwrap();
+    let text = card_text(&latest);
+    assert!(
+        text.contains("⏳ 后台任务（1）"),
+        "the live run is the only row left and none is unconfirmed: {latest}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("subagent：**review the diff**") && !line.contains("状态待确认")),
+        "the long run's row stays unmarked: {latest}"
+    );
+    assert!(
+        !text.contains("状态待确认") && !text.contains("清理待确认任务"),
+        "a positively running child never reads unconfirmed or offers cleanup: {latest}"
+    );
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Waiting),
+        "the live run keeps the card waiting"
+    );
+}
+
 /// Issue #454, extended by #591: a subagent the runtime reports INACTIVE is
 /// evidence, not an ending — the row gains the 待确认 marker, the card stays
 /// waiting, and only its own terminal child transcript (#591), its Wake, the

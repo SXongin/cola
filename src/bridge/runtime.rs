@@ -350,7 +350,7 @@ pub(crate) async fn reconcile_now(
             // the ledger and the entry stays owed. Only the process-local
             // overlay below stays gated on the caller's accepted write; the
             // unconfirmed marker keeps that gate unchanged.
-            read_child_evidence(backend, runs, session_id, transcript, budget, anchor).await;
+            read_child_evidence(backend, runs, session_id, transcript, budget, anchor, &runtime).await;
             // A childless run has no evidence read to conclude it: its only
             // exit is the user's Cleanup. Mark it so the ⚠️ row rides the
             // ledger and the Waiting card offers the button.
@@ -390,7 +390,10 @@ pub(crate) async fn reconcile_now(
 /// The step is a `child_evidence`-only surface: a client that does not declare
 /// the read (V1's shape, or a client with background runs but no child evidence)
 /// must not be asked for it. Its tasks/runs keep whatever the runtime verdict
-/// left.
+/// left. `runtime` is this pass's own verdict, consulted only for the run path:
+/// a positive `Running` outranks the in-flight window (issue #1178), and the
+/// task path's verdicts were already applied by
+/// [`crate::backend::runs::RunLifecycle::apply_task_runtime`].
 async fn read_child_evidence(
     backend: &Arc<dyn Backend>,
     runs: &crate::backend::runs::RunLifecycle,
@@ -398,6 +401,7 @@ async fn read_child_evidence(
     transcript: &mut SessionTranscript,
     budget: CycleBudget,
     anchor: Option<&TurnAnchor>,
+    runtime: &crate::backend::TaskRuntime,
 ) {
     if !backend.capabilities().child_evidence {
         return;
@@ -456,6 +460,21 @@ async fn read_child_evidence(
     {
         let run_id = wait.key.clone();
         let child_id = wait.child_id.clone();
+        // The runtime's positive word outranks the age window (issue #1178): a
+        // healthy long run answers `Unfinished` on every read until it ends,
+        // and `Unfinished` is "no terminal item yet", never "dead". Only a
+        // client that cannot answer (Codex) or a child absent from the
+        // process-local map falls back to age alone (#1057's Cleanup exit).
+        let running = matches!(
+            runtime.child(&child_id),
+            Some(crate::backend::ChildRuntime::Running)
+        );
+        if running {
+            // A marker an earlier verdict-less pass minted resolves the moment
+            // the runtime confirms the child: the age window only stands in
+            // for a verdict we do not have.
+            transcript.unconfirmed_tasks.remove(&run_id);
+        }
         let was_live = transcript
             .runs
             .iter()
@@ -473,7 +492,8 @@ async fn read_child_evidence(
                         RetireCause::RunChildEvidence(evidence),
                     )
                     .is_some();
-                if !retired
+                if !running
+                    && !retired
                     && (!was_live
                         || (matches!(evidence, crate::backend::ChildEvidence::Unfinished)
                             && transcript.live_run_stale(&run_id, now_ms)))
@@ -496,10 +516,10 @@ async fn read_child_evidence(
                 }
             }
             Some(Err(error)) => {
-                // A failed read is no verdict. A young live child may still be
+                // A failed read is no evidence. A young live child may still be
                 // starting, so it keeps its live line and the next read retries;
-                // a stale one can only end by the Cleanup.
-                if !was_live || transcript.live_run_stale(&run_id, now_ms) {
+                // a stale one with no runtime word can only end by the Cleanup.
+                if !running && (!was_live || transcript.live_run_stale(&run_id, now_ms)) {
                     transcript.unconfirmed_tasks.insert(run_id.clone());
                 }
                 tracing::debug!(
@@ -508,9 +528,9 @@ async fn read_child_evidence(
             }
             None => {
                 // Inconclusive (timed out or budget-skipped): the same rule as a
-                // failed read — a young live child retries, a stale one needs
-                // the manual exit.
-                if !was_live || transcript.live_run_stale(&run_id, now_ms) {
+                // failed read — a young live child retries, a stale one with no
+                // runtime word needs the manual exit.
+                if !running && (!was_live || transcript.live_run_stale(&run_id, now_ms)) {
                     transcript.unconfirmed_tasks.insert(run_id.clone());
                 }
             }
@@ -1531,6 +1551,39 @@ mod tests {
         assert!(transcript.runs.is_empty());
     }
 
+    /// One child-only Agent Run (no Background Task) as a read still carries
+    /// it, launched — and therefore dated — at `at`.
+    fn spawn_run_at(at: i64) -> SessionTranscript {
+        let launch = crate::backend::ToolCall {
+            identity: ToolIdentity {
+                name: "spawnAgent".into(),
+                call_id: "call_spawn".into(),
+            },
+            status: crate::backend::ToolStatus::Running,
+            started_at: Some(at),
+            detail: crate::backend::ToolDetail::Delegation {
+                runs: vec![crate::backend::AgentRunRef {
+                    run_id: "thread_child".into(),
+                    status: None,
+                }],
+                effect: crate::backend::DelegationEffect::Launch,
+            },
+            ..crate::backend::ToolCall::default()
+        };
+        SessionTranscript::new(vec![crate::backend::TranscriptMessage {
+            id: crate::backend::MessageId::new("msg_1"),
+            role: crate::backend::MessageRole::Assistant,
+            time: Some(crate::backend::MessageTime {
+                created: at,
+                completed: None,
+            }),
+            model: None,
+            tokens: None,
+            error: None,
+            parts: vec![crate::backend::Part::Tool(launch)],
+        }])
+    }
+
     /// A live child whose read never concludes (a child that died before its
     /// first turn answers `Unfinished` forever) has no machine-made exit. Once
     /// it outlives the in-flight window the pass marks it for the Cleanup
@@ -1542,36 +1595,7 @@ mod tests {
             .await;
         let backend: Arc<dyn Backend> = Arc::new(mock);
         let now = chrono::Utc::now().timestamp_millis();
-        let transcript_at = |at: i64| {
-            let launch = crate::backend::ToolCall {
-                identity: ToolIdentity {
-                    name: "spawnAgent".into(),
-                    call_id: "call_spawn".into(),
-                },
-                status: crate::backend::ToolStatus::Running,
-                started_at: Some(at),
-                detail: crate::backend::ToolDetail::Delegation {
-                    runs: vec![crate::backend::AgentRunRef {
-                        run_id: "thread_child".into(),
-                        status: None,
-                    }],
-                    effect: crate::backend::DelegationEffect::Launch,
-                },
-                ..crate::backend::ToolCall::default()
-            };
-            SessionTranscript::new(vec![crate::backend::TranscriptMessage {
-                id: crate::backend::MessageId::new("msg_1"),
-                role: crate::backend::MessageRole::Assistant,
-                time: Some(crate::backend::MessageTime {
-                    created: at,
-                    completed: None,
-                }),
-                model: None,
-                tokens: None,
-                error: None,
-                parts: vec![crate::backend::Part::Tool(launch)],
-            }])
-        };
+        let transcript_at = spawn_run_at;
 
         let mut young = transcript_at(now - 60_000);
         let pass = reconcile_now(
@@ -1683,6 +1707,75 @@ mod tests {
             addressed.unconfirmed_tasks.contains("thread_child"),
             "a no-start live run still ages: {:?}",
             addressed.unconfirmed_tasks
+        );
+    }
+
+    /// Issue #1178: a healthy long run answers `Unfinished` on EVERY evidence
+    /// read (no terminal item until it ends), so age alone must not mark it
+    /// once the runtime positively reports its child running. That verdict
+    /// outranks the in-flight window — and resolves a marker an earlier,
+    /// verdict-less pass minted — while an absent child keeps the age rule
+    /// (#1057's Cleanup exit).
+    #[tokio::test]
+    async fn a_running_verdict_keeps_a_long_live_run_live() {
+        let mock = MockBackend::new(Vec::new());
+        mock.with_child_evidence("thread_child", crate::backend::ChildEvidence::Unfinished)
+            .await;
+        mock.task_runtime.lock().unwrap().children =
+            vec![("thread_child".into(), crate::backend::ChildRuntime::Running)];
+        let mock = Arc::new(mock);
+        let calls = Arc::clone(&mock.task_runtime_calls);
+        let backend: Arc<dyn Backend> = mock;
+        let now = chrono::Utc::now().timestamp_millis();
+
+        // Well past the ten-minute window, with the read concluding nothing.
+        let mut live = spawn_run_at(now - 11 * 60 * 1000);
+        reconcile_now(
+            &backend,
+            "ses_test",
+            Some("/work"),
+            &mut live,
+            CycleBudget::within(200),
+            None,
+        )
+        .await;
+        assert!(
+            !live.unconfirmed_tasks.contains("thread_child"),
+            "a positively running child is never marked, whatever its age: {:?}",
+            live.unconfirmed_tasks
+        );
+        assert!(
+            live.runs.iter().any(|run| run.is_live()),
+            "the run keeps its live line"
+        );
+        let calls = calls.lock().await.clone();
+        assert!(
+            calls
+                .iter()
+                .any(|(_, _, children)| children.contains(&"thread_child".to_string())),
+            "the pass asked for the run's child verdict: {calls:?}"
+        );
+
+        // A marker minted before the verdict was available resolves on the
+        // first pass that has one, and that resolution is a pass change.
+        live.unconfirmed_tasks.insert("thread_child".into());
+        let pass = reconcile_now(
+            &backend,
+            "ses_test",
+            Some("/work"),
+            &mut live,
+            CycleBudget::within(200),
+            None,
+        )
+        .await;
+        assert!(
+            !live.unconfirmed_tasks.contains("thread_child"),
+            "a Running verdict clears the carried marker: {:?}",
+            live.unconfirmed_tasks
+        );
+        assert!(
+            pass.is_some_and(|pass| pass.changed()),
+            "clearing the marker moved the read"
         );
     }
 
