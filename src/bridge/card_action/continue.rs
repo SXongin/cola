@@ -278,15 +278,22 @@ async fn reattach(
     claim: ContinueClaim,
 ) -> CardActionResult {
     let attached = Turn::reattach_run(&handles, &session_id, &thread_key, directory).await;
-    drop(claim);
     if attached {
         tracing::info!("continue: session {session_id} still live; re-attached");
+        drop(claim);
         CardActionResult {
             card: None,
             toast: Some(TOAST_REATTACHED.to_string()),
         }
     } else {
         tracing::warn!("continue: session {session_id} is live but the card could not be re-attached");
+        // `reattach_run`'s contract leaves the claim to the caller: nothing was
+        // re-attached, the card stayed in its ending with a visible Continue, so
+        // a later click must be able to claim again — never a dead button. The
+        // card half goes back before the process claim, so no click can slip in
+        // and have its own claim cleared by this release.
+        Turn::release_recovery_claim(&handles.cards, &session_id).await;
+        drop(claim);
         CardActionResult {
             card: None,
             toast: Some(TOAST_REATTACH_FAILED.to_string()),
@@ -394,6 +401,11 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
             anchor.message_id,
             anchor.created_ms
         );
+        // The card half of the claim goes back with the refusal: the repaint may
+        // itself be refused (a rate-limited PATCH leaves the old button on
+        // screen), and a held claim would answer its every later click with
+        // 「正在继续，请稍候」 forever.
+        Turn::release_recovery_claim(&handles.cards, &session_id).await;
         drop(claim);
         return CardActionResult {
             card: None,
