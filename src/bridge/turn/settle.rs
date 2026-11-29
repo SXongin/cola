@@ -6,9 +6,12 @@
 //! through the single settle decision — never from a terminal step — with no
 //! total budget. The only ceilings are the two graces for states nobody can
 //! act on, exactly as #386 defined them: **lost contact** (no tick in the
-//! grace produced a full read pair) and **an unreconcilable live panel** (a
-//! readable, settled card still carries a `⏳` panel). A `/stop` ends either
-//! loop promptly in the stop terminal (#394), after one last reconcile render.
+//! grace produced a full read pair) and **a live panel on a settled card** (a
+//! readable, settled read still carries a `⏳` panel). The panel grace no
+//! longer manufactures an ending (ADR-0120, #1240): it gives the call the
+//! grace to settle, then the loop ends by the settle's own disposition and the
+//! panel degrades to 「⚠️ 状态未知」 at render time. A `/stop` ends either loop
+//! promptly in the stop terminal (#394), after one last reconcile render.
 //!
 //! The loops differ in exactly two facts, both parameters here:
 //!
@@ -119,6 +122,38 @@ async fn render_once(
     {
         render_without_yield(flow, session_id, &transcript, chain).await;
     }
+}
+
+/// What one tick's live-panel grace decided (ADR-0120, #1240).
+enum PanelGrace {
+    /// No live panel on a settled read: the loop continues to its stop and
+    /// settle checks.
+    NotStuck,
+    /// A live panel is still inside its grace, or the read is undecided:
+    /// keep observing.
+    Observing,
+    /// The grace elapsed on a decided ending: finish the loop with it.
+    Ending(Disposition),
+}
+
+/// The live-panel grace's verdict for one tick. It never invents an ending: a
+/// call that never settled keeps its panel, which degrades to 「⚠️ 状态未知」
+/// at render time, and the Turn ends by its own disposition — while an
+/// undecided read keeps observing.
+fn panel_grace(
+    stuck: bool,
+    disposition: &Disposition,
+    stuck_since: &mut Option<tokio::time::Instant>,
+    grace: tokio::time::Duration,
+) -> PanelGrace {
+    if !stuck {
+        return PanelGrace::NotStuck;
+    }
+    let since = *stuck_since.get_or_insert_with(tokio::time::Instant::now);
+    if since.elapsed() < grace || *disposition == Disposition::Observe {
+        return PanelGrace::Observing;
+    }
+    PanelGrace::Ending(disposition.clone())
 }
 
 /// Run one out-of-turn settle loop until it no longer owns the card or reaches
@@ -308,11 +343,15 @@ pub(super) async fn run(
             transcript.settle_with(anchor.as_ref(), flow.backend.capabilities().can_retire_runs()),
         );
         // A `⏳` panel must not be stamped over: a crash-orphaned call gets the
-        // grace to settle, then ends Error rather than a false `✅`. A Waiting
-        // decision yields instead only when its live panel is a launch THIS
-        // client can retire (see `Turn::waiting_panels_are_stuck`); any other
-        // decision ignores a retired run's launch panel on such a client too,
-        // while a client that cannot retire runs keeps its grace.
+        // grace to settle. Past the grace the panel's fate is unknown, and the
+        // card still ends by the settle's own disposition (ADR-0120, #1240) —
+        // the panel degrades to 「⚠️ 状态未知」 at render time instead of the
+        // loop inventing a failure. An undecided read is no ending at all, so
+        // it keeps observing. A Waiting decision yields instead only when its
+        // live panel is a launch THIS client can retire (see
+        // `Turn::waiting_panels_are_stuck`); any other decision ignores a
+        // retired run's launch panel on such a client too, while a client that
+        // cannot retire runs keeps its grace.
         let stuck = Turn::settle_is_stuck(
             &flow.cards,
             session_id,
@@ -320,12 +359,10 @@ pub(super) async fn run(
             flow.backend.capabilities().can_retire_runs(),
         )
         .await;
-        if stuck {
-            let since = *stuck_since.get_or_insert_with(tokio::time::Instant::now);
-            if since.elapsed() >= grace {
-                return finish(Disposition::StuckPanel, session_id, label);
-            }
-            continue;
+        match panel_grace(stuck, &disposition, &mut stuck_since, grace) {
+            PanelGrace::Ending(ending) => return finish(ending, session_id, label),
+            PanelGrace::Observing => continue,
+            PanelGrace::NotStuck => {}
         }
         // `/stop` may have landed after this tick's own check (the command
         // marks the session before it interrupts, but a tick already past that

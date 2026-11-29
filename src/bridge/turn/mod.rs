@@ -164,11 +164,11 @@ fn final_ending(ending: Disposition) -> Disposition {
     match ending {
         Disposition::Waiting => Disposition::Waiting,
         Disposition::Unreceived => Disposition::Unreceived,
-        // The merged loop's own graces: a wedged Backend ends the card Lost
+        // The merged loop's own grace: a wedged Backend ends the card Lost
         // contact (cola's own blindness, never a false ✅ and never a Turn
-        // failure) and an unreconcilable panel ends it Error.
+        // failure). A live panel left when the Turn ended is not an ending
+        // (#1240): its call is unknown, and the panel says so at render time.
         Disposition::LostContact => Disposition::LostContact,
-        Disposition::StuckPanel => Disposition::StuckPanel,
         // An interrupted step keeps its own ending: nothing failed, so it must
         // not fall back to ✅.
         Disposition::Interrupted => Disposition::Interrupted,
@@ -201,10 +201,6 @@ enum DrainState {
     /// here — cola's own blindness, not a Turn failure (#1242) — rather than
     /// observing forever.
     LostContact,
-    /// A readable, settled card still carries a live `⏳` panel past the grace
-    /// (a crash-orphaned call, #386): the card ends Error rather than a false
-    /// ✅ over an unfinished panel.
-    StuckPanel,
     /// The accumulator vanished from under the drain (a replacement or a
     /// collect took the card): nothing is owned any more, so the drain ends
     /// silently — no ending is stamped and no notice is sent.
@@ -225,14 +221,14 @@ enum IdleRead {
 
 /// What one [`Turn::drain_state`] pass classified, plus the read-contact facts
 /// the merged unbounded loop's graces watch (#603): whether the status read
-/// answered live, answered non-live (the readable, settled read the stuck-panel
-/// grace watches), or did not answer at all.
+/// answered live, answered non-live (the readable, settled read the panel grace
+/// watches), or did not answer at all.
 struct DrainRead {
     state: DrainState,
     /// The status read answered and was live (Busy/Retry).
     live: bool,
     /// The transcript and a non-live status both answered: a readable, settled
-    /// read, the one the stuck-panel grace watches.
+    /// read, the one the panel grace watches.
     settled_readable: bool,
     /// Both the transcript and the status read answered.
     contact: bool,
@@ -1104,7 +1100,8 @@ impl Turn {
     /// a further message is treated as a Supplement) until the run reaches its
     /// true end — then the card is marked with the decided ending and the guard
     /// released. The drain is UNBOUNDED (#603): there is no total budget and no
-    /// hand-off; the only ceilings are the lost-contact and stuck-panel graces,
+    /// hand-off; the only ceilings are the lost-contact grace and the panel
+    /// grace,
     /// which end a run nobody can act on.
     async fn finish(&mut self, handles: &TurnHandles, prompt_resp: &crate::error::Result<()>) {
         // Post-prompt drain + finalization, as ONE loop (#603, #604). The drain
@@ -1220,7 +1217,6 @@ impl Turn {
         // (Observe).
         let ending = match drain_outcome {
             Some(DrainState::LostContact) => Disposition::LostContact,
-            Some(DrainState::StuckPanel) => Disposition::StuckPanel,
             _ => match final_settle {
                 Some(TurnSettle::Running) | None => match drain_outcome {
                     Some(DrainState::Waiting) => Disposition::Waiting,
@@ -1508,9 +1504,9 @@ impl Turn {
     /// Returns `Some(Waiting)` when the settle decision ended the drain with
     /// live Background Tasks, `Some(Unreceived)` when it found the submitted
     /// message never landed at an idle session (ADR-0059, ADR-0062), and
-    /// `Some(LostContact)` / `Some(StuckPanel)` when the merged loop's graces
-    /// ended a run nobody can act on (#603). `None` when the drain settled or
-    /// stopped. `finish` maps each into the card's own ending.
+    /// `Some(LostContact)` when the merged loop's grace ended a run nobody can
+    /// act on (#603). `None` when the drain settled or stopped. `finish` maps
+    /// each into the card's own ending.
     async fn drain_after_prompt(&mut self, handles: &TurnHandles) -> Option<DrainState> {
         loop {
             let last = self.drain(handles).await;
@@ -1524,7 +1520,6 @@ impl Turn {
                     DrainState::Waiting
                         | DrainState::Unreceived
                         | DrainState::LostContact
-                        | DrainState::StuckPanel
                         | DrainState::Vanished
                 )
             ) {
@@ -1653,14 +1648,15 @@ impl Turn {
     /// its true end. UNBOUNDED (#603): there is no total budget — a readable
     /// run may take as long as it takes. The only ceilings are the two graces
     /// for states nobody can act on: **lost contact** (no tick in the grace
-    /// produced a full read pair) and **stuck panel** (a readable, settled card
-    /// still carries a live `⏳`). A failed transcript read while a run was
-    /// already observed pending is retried; every read is bounded by the one
-    /// per-read timeout so a hung Backend fails fast.
+    /// produced a full read pair) and the **panel grace** (a readable, settled
+    /// read still carries a live `⏳`, which then degrades to 「⚠️ 状态未知」).
+    /// A failed transcript read while a run was already observed pending is
+    /// retried; every read is bounded by the one per-read timeout so a hung
+    /// Backend fails fast.
     ///
     /// `Some(Waiting)`/`Some(Unreceived)` are the settle decision's endings;
-    /// `Some(LostContact)`/`Some(StuckPanel)` are the two graces; `None` means
-    /// the drain settled or stopped.
+    /// `Some(LostContact)` is the grace; `None` means the drain settled or
+    /// stopped.
     async fn drain(&mut self, handles: &TurnHandles) -> Option<DrainState> {
         let poll_ms = handles.config.render_poll_ms();
         let read_timeout_ms = self.drain_read_timeout_ms(handles);
@@ -1689,8 +1685,8 @@ impl Turn {
             // be live with its launch panel still `⏳` (a Codex spawn names a
             // child and settles only when the parent turn does), and the
             // ledger/liveness tail is what the yielded card shows. Waiting is
-            // not a terminal stamp, so the stuck-panel grace below does not
-            // apply to it.
+            // not a terminal stamp, so the panel grace below does not apply to
+            // it.
             if tick.contact
                 && tick.state == Some(DrainState::Waiting)
                 && !Turn::waiting_panels_are_stuck(
@@ -1702,14 +1698,20 @@ impl Turn {
             {
                 return Some(DrainState::Waiting);
             }
-            // The stuck-panel grace (#386): a readable, settled card still
+            // The panel grace (#386, ADR-0120): a readable, settled card still
             // carrying a live `⏳` panel must not be stamped Done over it — give
-            // the panel the grace to settle, then end Error.
+            // the panel the grace to settle. When it does not, the call's fate
+            // is unknown and the panel degrades to 「⚠️ 状态未知」 at render
+            // time; the card still ends by the Turn's own facts (usually ✅).
+            // The grace manufactures no ending.
             if tick.settled_readable && Turn::has_live_tools(&handles.cards, &self.session_id).await {
                 let since = *stuck_since.get_or_insert_with(tokio::time::Instant::now);
                 if since.elapsed() >= grace {
-                    tracing::info!("turn drain: unreconcilable panel on session {}", self.session_id);
-                    return Some(DrainState::StuckPanel);
+                    tracing::info!(
+                        "turn drain: panel grace elapsed on session {}; finalizing by the Turn's own ending",
+                        self.session_id
+                    );
+                    return Some(DrainState::Settled);
                 }
             } else {
                 stuck_since = None;
@@ -2190,8 +2192,7 @@ impl Turn {
             | Disposition::Failed(_)
             | Disposition::Interrupted
             | Disposition::Stopped
-            | Disposition::LostContact
-            | Disposition::StuckPanel => DrainState::Settled,
+            | Disposition::LostContact => DrainState::Settled,
         }
     }
 
@@ -2234,7 +2235,7 @@ pub(crate) const MAX_CARD_CHAIN: usize = 8;
 
 /// The injectable timings of the out-of-turn settle loop the follow and the
 /// Wake continuation share ([`settle`]): the render poll cadence, the
-/// per-read bound, and the lost-contact / stuck-panel grace (also the
+/// per-read bound, and the lost-contact / panel grace (also the
 /// unreceived watch's waiting-hint delay, ADR-0062). Built by each caller
 /// from its own injected atomics (the follow's `TurnConfig`, the external
 /// flow's cadences), so the loop never reads a global.
@@ -3984,9 +3985,8 @@ impl Turn {
                 let state = card.acc.card_state();
                 // A terminal card can still carry an unanswered
                 // Permission/Question (LostContact keeps its controls — the run
-                // may be alive — and StuckPanel ends in Error). Stamping it
-                // would strip the only answerable controls, so it is not
-                // supersedable.
+                // may be alive). Stamping it would strip the only answerable
+                // controls, so it is not supersedable.
                 card.acc.live_request_ids().is_empty()
                     && !card.owes_continuation()
                     && (*state == crate::feishu::card::CardState::Idle || state.offers_recovery())
@@ -4184,8 +4184,8 @@ impl Turn {
     }
 
     /// [`Self::has_live_tools`] for the panels that are NOT a child run's
-    /// launch: those are the turn's own orphaned work the stuck-panel grace
-    /// owns; a live launch panel yields with its run.
+    /// launch: those are the turn's own orphaned work the panel grace owns; a
+    /// live launch panel yields with its run.
     pub(crate) async fn has_live_orphan_tools(cards: &CardsHandle, session_id: &str) -> bool {
         cards
             .card(session_id)
@@ -4193,7 +4193,7 @@ impl Turn {
             .is_some_and(|c| c.acc.has_live_orphan_tool())
     }
 
-    /// Whether a Waiting decision's live panels must still take the stuck-panel
+    /// Whether a Waiting decision's live panels must still take the panel
     /// grace. A client that can retire a run (`reports_live_runs`: background
     /// runs or child evidence) yields on a live launch panel — the run owns the
     /// exit. A client that cannot (OpenCode V1) has no way to end that run, so
@@ -4211,7 +4211,7 @@ impl Turn {
     }
 
     /// Whether a decided settle's card still carries live work that must take
-    /// the stuck-panel grace. A `Waiting` decision uses the wait's own rule
+    /// the panel grace. A `Waiting` decision uses the wait's own rule
     /// ([`Self::waiting_panels_are_stuck`]). Any other decision after a run
     /// retired must not be blocked by the launch panel that still reads
     /// `Running`: a client that can retire runs (`reports_live_runs`) ignores

@@ -45,22 +45,20 @@
 //!   and no notice: nothing failed on the Turn — cola merely stopped observing a
 //!   run that may still be alive — and it offers Continue, whose click
 //!   re-attaches the card when the run reads live.
-//! - [`StuckPanel`](Disposition::StuckPanel): the loop's other grace — a
-//!   readable, settled card still carrying a live `⏳` panel ends ❌ with fixed
-//!   copy.
 //!
-//! [`Stopped`](Disposition::Stopped), [`LostContact`](Disposition::LostContact)
-//! and [`StuckPanel`](Disposition::StuckPanel) are constructed by the callers
-//! that know them (the sticky stop marker; the loop's two graces) — they are
-//! not settle outcomes. Everything else comes from [`TurnSettle`].
+//! A call that never settled is NOT an ending (ADR-0120): the panel grace has
+//! expired without one, so the Turn ends by its own disposition (usually
+//! [`Done`](Disposition::Done)) and the live panel degrades to 「⚠️ 状态未知」 at
+//! render time — the card can say ✅ while a panel says the call's fate is
+//! unknown.
+//!
+//! [`Stopped`](Disposition::Stopped) and [`LostContact`](Disposition::LostContact)
+//! are constructed by the callers that know them (the sticky stop marker and
+//! the loop's grace) — they are not settle outcomes. Everything else comes from
+//! [`TurnSettle`].
 
 use crate::backend::{MessageError, TurnSettle};
 use crate::feishu::card::CardState;
-
-/// What a loop records when a readable, settled card still carries a live Tool
-/// Panel past the grace (a crash-orphaned call): the card ends Error, never
-/// Done over a `⏳` panel.
-pub(super) const STUCK_PANEL_ERROR: &str = "运行已结束但工具状态未收尾，已停止更新。";
 
 /// The Completion Notice's copy for the true end.
 const NOTICE_DONE: &str = "✅ 已完成。";
@@ -107,8 +105,6 @@ pub(crate) enum Disposition {
     /// no failure copy and no notice — the Turn may be alive and healthy — and
     /// it offers Continue, whose click re-attaches a live run.
     LostContact,
-    /// A readable, settled card still carried a `⏳` panel past the grace.
-    StuckPanel,
 }
 
 impl From<TurnSettle> for Disposition {
@@ -149,7 +145,7 @@ impl Disposition {
             Self::Waiting => Some(CardState::Waiting),
             Self::Unreceived => Some(CardState::Unreceived),
             Self::Done => Some(CardState::Done),
-            Self::Failed(_) | Self::StuckPanel => Some(CardState::Error),
+            Self::Failed(_) => Some(CardState::Error),
             Self::Interrupted => Some(CardState::Interrupted),
             Self::LostContact => Some(CardState::LostContact),
             Self::Stopped => Some(CardState::Stopped),
@@ -157,14 +153,13 @@ impl Disposition {
     }
 
     /// The failure line this ending records on the card — the server's message
-    /// for a settled failure, the fixed copy for the stuck-panel grace — and
-    /// `None` for every ending that carries none. [`Self::LostContact`] records
-    /// none (#1242): the line renders after `**错误**: `, which would claim a
-    /// Turn failure cola cannot see, so the header says the one fact it knows.
+    /// for a settled failure — and `None` for every ending that carries none.
+    /// [`Self::LostContact`] records none (#1242): the line renders after
+    /// `**错误**: `, which would claim a Turn failure cola cannot see, so the
+    /// header says the one fact it knows.
     pub(crate) fn failure(&self) -> Option<&str> {
         match self {
             Self::Failed(message) => Some(message),
-            Self::StuckPanel => Some(STUCK_PANEL_ERROR),
             Self::Observe
             | Self::Waiting
             | Self::Unreceived
@@ -195,7 +190,7 @@ impl Disposition {
         match self {
             Self::Done => Some(NOTICE_DONE),
             Self::Stopped => Some(NOTICE_STOPPED),
-            Self::Failed(_) | Self::StuckPanel => Some(NOTICE_ERROR),
+            Self::Failed(_) => Some(NOTICE_ERROR),
             Self::Observe | Self::Waiting | Self::Unreceived | Self::Interrupted | Self::LostContact => None,
         }
     }
@@ -214,7 +209,6 @@ impl Disposition {
             Disposition::Done => "idle; finalized",
             Disposition::Unreceived => "message never landed at idle; finalized Unreceived",
             Disposition::LostContact => "lost contact; finalized Lost contact",
-            Disposition::StuckPanel => "ended with an unreconcilable panel; finalized Error",
         }
     }
 
@@ -362,12 +356,6 @@ mod tests {
             ),
             (Disposition::Stopped, Some(CardState::Stopped), None, true),
             (Disposition::LostContact, Some(CardState::LostContact), None, true),
-            (
-                Disposition::StuckPanel,
-                Some(CardState::Error),
-                Some(STUCK_PANEL_ERROR),
-                false,
-            ),
         ];
         for (disposition, state, failure, clears_error) in cases {
             assert_eq!(
@@ -390,20 +378,20 @@ mod tests {
         }
     }
 
-    /// The stuck panel's fixed copy is pinned — one edit here, not one per
-    /// loop — and the Lost contact ending deliberately carries NO fixed copy
-    /// (ADR-0120, #1242): its line would render after `**错误**: ` and so read
-    /// as the Turn's own failure, which it is not. The header 「📡 已失去联系」
-    /// says the one thing cola knows.
+    /// The Lost contact ending deliberately carries NO fixed copy (ADR-0120,
+    /// #1242): its line would render after `**错误**: ` and so read as the
+    /// Turn's own failure, which it is not. The header 「📡 已失去联系」 says
+    /// the one thing cola knows. A call left live when the Turn ended is
+    /// likewise no ending at all — it renders on its panel, never as a card
+    /// failure (ADR-0120, #1240).
     #[test]
-    fn the_fixed_failure_copy_is_pinned() {
-        assert_eq!(STUCK_PANEL_ERROR, "运行已结束但工具状态未收尾，已停止更新。");
-        assert_eq!(Disposition::StuckPanel.failure(), Some(STUCK_PANEL_ERROR));
+    fn no_ending_invents_a_failure_for_a_live_call() {
         assert_eq!(
             Disposition::LostContact.failure(),
             None,
             "lost contact must not render a `**错误**` line: nothing failed on the Turn"
         );
+        assert_eq!(Disposition::Done.failure(), None);
     }
 
     /// The Completion Notice's classification, every disposition: ✅ for the
@@ -415,10 +403,6 @@ mod tests {
         assert_eq!(Disposition::Stopped.notice_copy(), Some("⏹ 已停止。"));
         assert_eq!(
             Disposition::Failed("503".into()).notice_copy(),
-            Some("❌ 上一条请求处理出错了。")
-        );
-        assert_eq!(
-            Disposition::StuckPanel.notice_copy(),
             Some("❌ 上一条请求处理出错了。")
         );
         for silent in [
@@ -464,10 +448,6 @@ mod tests {
                 "message never landed at idle; finalized Unreceived",
             ),
             (Disposition::LostContact, "lost contact; finalized Lost contact"),
-            (
-                Disposition::StuckPanel,
-                "ended with an unreconcilable panel; finalized Error",
-            ),
         ];
         for (disposition, line) in cases {
             assert_eq!(disposition.log_line(), *line, "{disposition:?} log line");

@@ -60,7 +60,7 @@ fn failed_assistant(created: i64, text: &str, error: &str) -> TranscriptMessage 
 }
 
 /// An assistant message whose only content is a `bash` call that never
-/// settles: a live `⏳` panel on the card (the stuck-panel grace's fixture).
+/// settles: a live `⏳` panel on the card (the panel grace's fixture).
 fn assistant_with_live_tool(created: i64) -> TranscriptMessage {
     typed_message(
         &format!("msg_a_{created}"),
@@ -3229,13 +3229,14 @@ async fn a_wake_clears_a_stale_stop_marker() {
     assert!(card_text(&last).contains("CI 通过了。"), "{last}");
 }
 
-/// The panel-grace rule the shared loop adopted from the follow (#386): a Wake
-/// continuation whose settle would be `Waiting` (a live Background Task) but
-/// whose card still carries a live `⏳` panel must NOT settle — the panel gets
-/// the grace, and the card then ends Error with the stuck-panel copy. The old
-/// Wake loop stamped the waiting yield immediately, hiding the orphaned tool.
+/// The panel-grace rule the shared loop adopted from the follow (#386, ADR-0120):
+/// a Wake continuation whose settle says `Waiting` (a live Background Task) but
+/// whose card still carries a live `⏳` panel must not settle immediately — the
+/// panel gets the grace. When it never settles, the loop ends by its own
+/// Waiting decision; the panel is not an ending of its own, and a waiting card
+/// (its step is not over) keeps the ordinary live render.
 #[tokio::test]
-async fn a_live_panel_outranks_the_wake_settle() {
+async fn a_live_panel_takes_the_grace_before_the_wake_yields() {
     let _wd = test_work_dir();
     let waiting = yielding_shell_transcript();
     let (_dir, app, backend, platform) = scripted_app(vec![waiting], Some(SessionStatus::Idle)).await;
@@ -3254,31 +3255,34 @@ async fn a_live_panel_outranks_the_wake_settle() {
         ],
     )
     .await;
-    // The panel grace, injected tiny (the follow's own rule).
-    app.external.wake_settle_grace_ms.store(40, Ordering::Relaxed);
+    app.external.wake_settle_grace_ms.store(300, Ordering::Relaxed);
 
     spawn_sync(&app);
-    wait_for_card_header(&platform, "出错").await;
+    wait_for_card_text(&platform, "⏳ bash").await;
+    // The grace gates the yield: the live panel is not surrendered early.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let live = platform.updated_cards().await.last().cloned().unwrap();
+    assert!(
+        !card_header(&live).contains("等待后台任务"),
+        "the live panel takes its grace before the yield: {live}"
+    );
 
+    wait_for_card_header(&platform, "等待后台任务").await;
     let last = platform.updated_cards().await.last().cloned().unwrap();
     assert!(
-        card_text(&last).contains("未收尾"),
-        "the live panel takes the grace and ends with its copy: {last}"
+        !card_header(&last).contains("出错") && !card_text(&last).contains("**错误**"),
+        "the card ends by its own Waiting decision, not a panel failure: {last}"
     );
     assert!(
-        !card_header(&last).contains("等待后台任务"),
-        "a live panel must not take the waiting yield: {last}"
-    );
-    assert!(
-        card_text(&last).contains("⚠️ 状态未知"),
-        "the orphaned panel stays visible under the error, reporting the unknown: {last}"
+        card_text(&last).contains("⏳ bash"),
+        "a waiting card keeps its live panel (its step is not over): {last}"
     );
 }
 
 /// #457: the renderer's idle bound and the Wake settle grace are independent
-/// knobs. A tiny idle bound must not shorten the grace — the stuck panel still
-/// gets its full window, and the grace is what ends the card (setting either
-/// knob always moves its own timing, never the other's).
+/// knobs. A tiny idle bound must not shorten the grace — the live panel still
+/// gets its full window before the loop yields (setting either knob always
+/// moves its own timing, never the other's).
 #[tokio::test]
 async fn a_tiny_idle_bound_does_not_shorten_the_wake_settle_grace() {
     let _wd = test_work_dir();
@@ -3314,15 +3318,73 @@ async fn a_tiny_idle_bound_does_not_shorten_the_wake_settle_grace() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let live = platform.updated_cards().await.last().cloned().unwrap();
     assert!(
-        !card_header(&live).contains("出错"),
+        !card_header(&live).contains("等待后台任务"),
         "a 1 ms renderer idle bound must not shorten the 300 ms settle grace: {live}"
     );
-    // The grace itself still ends the stuck panel.
-    wait_for_card_header(&platform, "出错").await;
+    // The grace itself still gates the yield.
+    wait_for_card_header(&platform, "等待后台任务").await;
     let last = platform.updated_cards().await.last().cloned().unwrap();
     assert!(
-        card_text(&last).contains("未收尾"),
-        "the grace's own stuck-panel ending: {last}"
+        card_text(&last).contains("⏳ bash"),
+        "past the grace the loop yields by its own decision: {last}"
+    );
+}
+
+/// AC7 on the out-of-turn loop (ADR-0120, #1240): a Wake continuation whose
+/// settle says `Done` while the card still carries a live `⏳` panel takes the
+/// grace, then ends ✅ with the panel degraded to 「⚠️ 状态未知」 — one fact
+/// (the Turn ended) and another (the call's fate is unknown), never a `✅`
+/// beside a `⏳` and never a `**错误**` line.
+#[tokio::test]
+async fn a_wake_continuation_settles_done_over_an_unknown_panel() {
+    let _wd = test_work_dir();
+    let waiting = yielding_shell_transcript();
+    let (_dir, app, backend, platform) = scripted_app(vec![waiting], Some(SessionStatus::Idle)).await;
+    Turn::run(&app.turn_handles(), ctx("ses_test", "跑一下 CI"))
+        .await
+        .unwrap();
+
+    // The resumed run's only content is a `bash` call that never settles: no
+    // live run and no background task, so the settle decision is the true end.
+    script_transcript(
+        &backend,
+        vec![woken_shell_transcript(
+            vec![assistant_with_live_tool(3_100)],
+            &[2_500, 4_000],
+        )],
+    )
+    .await;
+    app.external.wake_settle_grace_ms.store(300, Ordering::Relaxed);
+    spawn_sync(&app);
+
+    wait_for_card_text(&platform, "⏳ bash").await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let live = platform.updated_cards().await.last().cloned().unwrap();
+    assert!(
+        !card_header(&live).contains("完成") && !card_text(&live).contains("⚠️ 状态未知"),
+        "the panel is not degraded before the grace: {live}"
+    );
+
+    // One rendered card carries both facts: the ✅ header and the ⚠️ panel.
+    let settled = wait_for("a Done card with an unknown-state panel", || async {
+        platform
+            .updated_cards()
+            .await
+            .into_iter()
+            .find(|card| card_header(card) == "✅ 完成" && card_text(card).contains("⚠️ 状态未知"))
+    })
+    .await;
+    assert!(
+        card_text(&settled).contains("运行已结束，无法确认此调用是否完成"),
+        "the live panel reports its unknown state on the ended card: {settled}"
+    );
+    assert!(
+        !card_text(&settled).contains("⏳ bash"),
+        "no running panel may remain on the Done card: {settled}"
+    );
+    assert!(
+        !card_text(&settled).contains("**错误**"),
+        "a call's unknown fate is no Turn failure: {settled}"
     );
 }
 

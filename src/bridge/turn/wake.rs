@@ -964,7 +964,7 @@ impl Turn {
         // continuation, or still offers a recovery action (`Error`/
         // `Unreceived`) is the chain's only record of that work. A terminal
         // `Done`/`Error` card can be several of these (a failed continuation
-        // create keeps its `pending_split`; LostContact/StuckPanel end in
+        // create keeps its `pending_split`; LostContact/panel grace end in
         // their own states with a live block (LostContact is the one ending
         // whose controls must survive, ADR-0120); a failed/undelivered Turn
         // ends with a Continue/重新发起 control). Replacing it here would drop the queue, its

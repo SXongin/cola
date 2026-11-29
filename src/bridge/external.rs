@@ -51,7 +51,7 @@ pub struct ExternalFlow {
     /// branch.
     pub render_idle_timeout_ms: std::sync::atomic::AtomicU64,
     /// The Wake continuation's settle grace (ms): the shared out-of-turn
-    /// settle loop's lost-contact / stuck-panel bound. A different semantic
+    /// settle loop's lost-contact / panel-grace bound. A different semantic
     /// from [`Self::render_idle_timeout_ms`] — "nobody can act" vs "nothing is
     /// produced" — so the two never share one value (#457).
     pub wake_settle_grace_ms: std::sync::atomic::AtomicU64,

@@ -2117,8 +2117,8 @@ impl StreamAccumulator {
 
     /// A live panel that is NOT a child run's launch. Such a panel is the
     /// Turn's own orphaned work when the transcript has settled, and keeps the
-    /// stuck-panel grace; a launch panel's live child is a run with an exit
-    /// owed, and the Waiting yield owns it (spec #1057's P4).
+    /// panel grace; a launch panel's live child is a run with an exit owed, and
+    /// the Waiting yield owns it (spec #1057's P4).
     pub(super) fn has_live_orphan_tool(&self) -> bool {
         self.tools.iter().any(|(call_id, panel)| {
             !self.seeded_calls.contains(call_id) && panel.is_live() && !panel.runs_a_child()
@@ -2241,11 +2241,10 @@ impl StreamAccumulator {
     /// failure field and its phase timer, all read from the table alone. A
     /// deliberate stop discards a recorded error, an Unreceived ending never was
     /// one, and a lost contact asserts nothing about the Turn so it drops any
-    /// line an earlier reading left (#1242); a failure ending records its line
-    /// (the stuck-panel grace carries fixed copy); an Interrupted ending is not
-    /// a failure and records none; `Done` and `Waiting` leave the recorded line
-    /// exactly as it was. [`Disposition::Observe`] is no ending: nothing is
-    /// stamped.
+    /// line an earlier reading left (#1242); a failure ending records its
+    /// line; an Interrupted ending is not a failure and records none; `Done`
+    /// and `Waiting` leave the recorded line exactly as it was.
+    /// [`Disposition::Observe`] is no ending: nothing is stamped.
     pub(super) fn apply_ending(&mut self, disposition: &Disposition) {
         let Some(state) = disposition.card_state() else {
             return;
@@ -5286,6 +5285,7 @@ impl StreamAccumulator {
                 && let Some(todo) = &self.todo_panel
             {
                 let session = self.session_id.as_deref();
+                let step_ended = self.card_state.retires_live_controls();
                 comps += match todo {
                     TodoPanel::List { .. } => 1,
                     // A malformed `todowrite` fallback is an ordinary Tool
@@ -5294,13 +5294,7 @@ impl StreamAccumulator {
                         1 + panel.embedded_file_count() + panel.open_button_count(session)
                     }
                 };
-                size += todo_panel_estimate(
-                    todo,
-                    self.todo_shown_at,
-                    Some("todo"),
-                    session,
-                    self.card_state.retires_live_controls(),
-                );
+                size += todo_panel_estimate(todo, self.todo_shown_at, Some("todo"), session, step_ended);
             }
             if !self.ledger.is_empty() {
                 comps += 1;
@@ -9023,8 +9017,6 @@ mod tests {
     /// and `Waiting` leave it as it was, and `Observe` stamps nothing at all.
     #[test]
     fn apply_ending_stamps_every_disposition() {
-        use super::super::disposition::STUCK_PANEL_ERROR;
-
         let apply = |disposition: &Disposition| {
             let mut acc = StreamAccumulator::new("test");
             acc.error = Some("previous failure".into());
@@ -9066,10 +9058,6 @@ mod tests {
             apply(&Disposition::LostContact),
             (CardState::LostContact, None),
             "lost contact is not a failure: it records no line and clears an earlier one"
-        );
-        assert_eq!(
-            apply(&Disposition::StuckPanel),
-            (CardState::Error, Some(STUCK_PANEL_ERROR.into()))
         );
     }
 
