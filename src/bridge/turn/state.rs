@@ -1114,6 +1114,12 @@ const MAX_CARD_ABANDONMENTS: u8 = 2;
 /// the card keeps its previous body and the WARN names the block.
 pub(super) const BLOCK_ARRIVAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(45);
 
+/// The one line a live permission/question block collapses to on a card whose
+/// step is over (ADR-0120 §4, #1241): the request behind it died with the
+/// step, so every control is gone and the card says why. Rendered once per
+/// block.
+const RETIRED_CONTROLS_LINE: &str = "已随运行结束失效";
+
 /// Whether the arrival window's deadline has passed (issue #1103).
 pub(super) fn arrival_window_expired(deadline: &std::sync::atomic::AtomicU64) -> bool {
     now_ms() >= deadline.load(std::sync::atomic::Ordering::Relaxed)
@@ -3830,6 +3836,13 @@ impl StreamAccumulator {
     /// conservative answer is "a box may be on screen". A resolved question and
     /// a permission block have no input, so neither counts.
     pub(super) fn has_open_typed_answer(&self) -> bool {
+        // A card whose step is over renders its question blocks as prose
+        // (ADR-0120 §4, #1241), so no input exists for anyone to type into —
+        // and the ending's own repaint must never be frozen by a box the card
+        // no longer shows.
+        if self.card_state.retires_live_controls() {
+            return false;
+        }
         self.interactions.iter().any(|block| match block {
             InteractionBlock::Question(q) => q.awaits_typed_answer(),
             InteractionBlock::Permission(_) | InteractionBlock::Receipt(_) => false,
@@ -5676,19 +5689,30 @@ impl StreamAccumulator {
             // their entry is only a tombstone that keeps a racing poll from
             // re-surfacing the request. Each live block's element range is
             // recorded for the card handle.
+            //
+            // ADR-0120 §4 (#1241): on a card whose step is over the requests
+            // behind these blocks died with it, so the block keeps its prose
+            // and loses every control, with one line saying why. The span below
+            // is still recorded: a racing click and the repaint machinery find
+            // the block by its request id.
+            let retired = state.retires_live_controls();
             for block in &self.interactions {
                 let start = builder.body_len();
                 match block {
                     InteractionBlock::Permission(p) => {
                         builder = builder.with_text(&format!("🔐 **权限请求**\n{}", p.body));
-                        for btn in crate::feishu::card::question::permission_buttons(
-                            &p.session_id,
-                            &p.request_id,
-                            &p.directory,
-                            p.always_supported,
-                            p.summary_digest,
-                        ) {
-                            builder = builder.with_element(btn);
+                        if retired {
+                            builder = builder.with_text(RETIRED_CONTROLS_LINE);
+                        } else {
+                            for btn in crate::feishu::card::question::permission_buttons(
+                                &p.session_id,
+                                &p.request_id,
+                                &p.directory,
+                                p.always_supported,
+                                p.summary_digest,
+                            ) {
+                                builder = builder.with_element(btn);
+                            }
                         }
                     }
                     InteractionBlock::Question(q) => {
@@ -5704,19 +5728,33 @@ impl StreamAccumulator {
                         {
                             continue;
                         }
-                        for el in crate::feishu::card::question::question_elements(
-                            &q.title,
-                            q.uncollectable,
-                            &q.request_id,
-                            &q.session_id,
-                            &q.questions,
-                            &q.directory,
-                            &q.answers,
-                            &q.done,
-                            q.open,
-                            &q.drafts,
-                        ) {
+                        let elements = if retired {
+                            crate::feishu::card::question::question_prose_elements(
+                                &q.title,
+                                q.uncollectable,
+                                &q.questions,
+                                &q.answers,
+                                &q.done,
+                            )
+                        } else {
+                            crate::feishu::card::question::question_elements(
+                                &q.title,
+                                q.uncollectable,
+                                &q.request_id,
+                                &q.session_id,
+                                &q.questions,
+                                &q.directory,
+                                &q.answers,
+                                &q.done,
+                                q.open,
+                                &q.drafts,
+                            )
+                        };
+                        for el in elements {
                             builder = builder.with_element(el);
+                        }
+                        if retired {
+                            builder = builder.with_text(RETIRED_CONTROLS_LINE);
                         }
                     }
                     InteractionBlock::Receipt(_) => continue,
@@ -9086,6 +9124,155 @@ mod tests {
         // Resolving the request leaves its receipt behind — no controls.
         assert!(acc.dismiss_interaction("q"));
         assert!(!acc.awaits_typed_answer());
+    }
+
+    /// ADR-0120 §4 (#1241): a question block on an ended card renders no input,
+    /// so the typed-answer freeze must not engage — otherwise the ending's own
+    /// repaint (which carries the retirement line) could never land.
+    #[test]
+    fn a_terminal_card_has_no_typed_answer_to_freeze_for() {
+        let mut acc = StreamAccumulator::new("test");
+        acc.add_interaction(pending_question_block());
+        assert!(acc.awaits_typed_answer(), "a live card protects its box");
+        for state in [
+            CardState::Error,
+            CardState::Interrupted,
+            CardState::Stopped,
+            CardState::Done,
+            CardState::FollowedUp,
+            CardState::Unreceived,
+        ] {
+            acc.set_card_state(state.clone());
+            assert!(
+                !acc.awaits_typed_answer() && !acc.has_open_typed_answer(),
+                "{state:?} renders no box to freeze for"
+            );
+        }
+        // Lost contact keeps the control (and so the freeze) alive.
+        acc.set_card_state(CardState::LostContact);
+        assert!(acc.awaits_typed_answer());
+    }
+
+    fn pending_permission_block() -> InteractionBlock {
+        InteractionBlock::Permission(PendingPermission {
+            session_id: "s".into(),
+            request_id: "per_1".into(),
+            body: "rm -rf target".into(),
+            target: "⚡ 执行 Shell 命令 `rm -rf target`".into(),
+            directory: "/w".into(),
+            always_supported: true,
+            summary_digest: None,
+            asked_at: None,
+        })
+    }
+
+    fn pending_question_block() -> InteractionBlock {
+        InteractionBlock::Question(PendingQuestion {
+            request_id: "que_1".into(),
+            session_id: "s".into(),
+            title: "请确认".into(),
+            questions: vec![crate::backend::types::QuestionInfo {
+                question: "选择目录".into(),
+                header: "目录".into(),
+                options: vec![crate::backend::types::QuestionOption {
+                    label: "/a".into(),
+                    description: String::new(),
+                    ..Default::default()
+                }],
+                kind: crate::backend::types::FormFieldKind::String,
+                custom: None,
+                ..Default::default()
+            }],
+            uncollectable: None,
+            directory: "/w".into(),
+            answers: vec![None],
+            done: vec![false],
+            open: 0,
+            drafts: vec![String::new()],
+            asked_at: None,
+        })
+    }
+
+    /// ADR-0120 §4 / #1241: a card whose step is over renders its live
+    /// permission and question blocks as prose only — no permission button, no
+    /// question form/input — each with the 「已随运行结束失效」 line, while the
+    /// block spans stay recorded so a racing click and the repaint machinery
+    /// still find the block by request id.
+    #[test]
+    fn every_ended_step_retires_live_controls_but_keeps_prose_and_spans() {
+        for state in [
+            CardState::Error,
+            CardState::Interrupted,
+            CardState::Stopped,
+            CardState::Done,
+            CardState::FollowedUp,
+            CardState::Unreceived,
+        ] {
+            let mut acc = StreamAccumulator::new("test");
+            acc.set_capabilities(crate::backend::AgentCapabilities::full());
+            acc.add_interaction(pending_permission_block());
+            acc.add_interaction(pending_question_block());
+            acc.set_card_state(state.clone());
+            let built = acc.build_card_unsplit();
+            let card = built.card.to_string();
+            assert!(card.contains("🔐 **权限请求**"), "{state:?}: {card}");
+            assert!(card.contains("rm -rf target"), "{state:?}: {card}");
+            assert!(card.contains("选择目录"), "{state:?}: {card}");
+            assert!(
+                card.contains("请确认"),
+                "the question title stays: {state:?}: {card}"
+            );
+            assert!(
+                !card.contains("\"action\":\"perm\""),
+                "{state:?} must render no permission control: {card}"
+            );
+            assert!(
+                !card.contains("\"action\":\"question\"") && !card.contains("\"tag\":\"form\""),
+                "{state:?} must render no question control: {card}"
+            );
+            assert!(
+                !card.contains("\"tag\":\"input\"") && !card.contains("\"tag\":\"overflow\""),
+                "{state:?} must render no input: {card}"
+            );
+            assert_eq!(
+                card.matches("已随运行结束失效").count(),
+                2,
+                "one retirement line per block: {state:?}: {card}"
+            );
+            let ids: Vec<&str> = built.spans.iter().map(|s| s.request_id.as_str()).collect();
+            assert_eq!(
+                ids,
+                ["per_1", "que_1"],
+                "the block spans stay recorded for a racing click: {state:?}"
+            );
+        }
+    }
+
+    /// The one exception (ADR-0120 §4): a Lost contact card's run may still be
+    /// alive, so its live controls stay answerable — and a live card keeps
+    /// them too.
+    #[test]
+    fn a_lost_contact_or_live_card_keeps_its_controls() {
+        for state in [CardState::LostContact, CardState::Streaming] {
+            let mut acc = StreamAccumulator::new("test");
+            acc.set_capabilities(crate::backend::AgentCapabilities::full());
+            acc.add_interaction(pending_permission_block());
+            acc.add_interaction(pending_question_block());
+            acc.set_card_state(state.clone());
+            let card = acc.build_card_unsplit().card.to_string();
+            assert!(
+                card.contains("\"action\":\"perm\""),
+                "{state:?} keeps the permission controls: {card}"
+            );
+            assert!(
+                card.contains("\"tag\":\"form\"") && card.contains("\"tag\":\"input\""),
+                "{state:?} keeps the question controls: {card}"
+            );
+            assert!(
+                !card.contains("已随运行结束失效"),
+                "{state:?} retires nothing: {card}"
+            );
+        }
     }
 
     /// Issue #1103: a live block whose carrying write Feishu refused is not on
