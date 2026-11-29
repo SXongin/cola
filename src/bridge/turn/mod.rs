@@ -4643,6 +4643,93 @@ impl Turn {
         Self::rearm_and_follow(handles, session_id, thread_key, directory, CardSession::reattach).await
     }
 
+    /// Re-attach a still-live run to the CLICKED card when this process holds
+    /// no card for the Session at all — a fresh process after a restart, where
+    /// the End button's payload and the durable session mapping are the only
+    /// facts left (ADR-0120's AC10, cross-restart half). [`Self::reattach_run`]
+    /// cannot help there (it re-arms an accumulator the map no longer holds),
+    /// so one is seeded from the button's facts and handed to the out-of-turn
+    /// [`follow`] with the same sequence `rearm_and_follow` uses: the live card
+    /// is tracked durably, flushed now (the Host's click is visible before the
+    /// follow's first sleep), and the follow — scoped by the button's own Turn
+    /// anchor — renders the live run into the clicked message and settles it.
+    /// Nothing is submitted.
+    ///
+    /// Returns false when the Session already holds a card (the normal
+    /// in-process path decided through [`Self::reattach_run`]) or the click
+    /// carries no clicked message id (there is nothing to write).
+    #[allow(clippy::too_many_arguments)] // the button's facts, one by one (#1238)
+    pub(crate) async fn reattach_run_on_clicked_card(
+        handles: &TurnHandles,
+        session_id: &str,
+        thread_key: &ThreadKey,
+        directory: Option<String>,
+        anchor: &TurnAnchor,
+        clicked_card: Option<&str>,
+        facts: &ContinueCardFacts,
+    ) -> bool {
+        let Some(clicked_card) = clicked_card else {
+            return false;
+        };
+        let directory = facts.directory.clone().or(directory).unwrap_or_default();
+        let mut acc = state::StreamAccumulator::new(&facts.subtitle);
+        acc.set_session(session_id);
+        acc.set_reply_target(facts.reply_to.clone());
+        acc.set_requester(facts.requester_open_id.clone());
+        acc.set_is_group(facts.is_group);
+        acc.adopt_turn_anchor(anchor);
+        acc.apply_work_context(state::WorkContext {
+            directory: directory.clone(),
+            ..Default::default()
+        });
+        acc.set_capabilities(handles.backend.capabilities());
+        // A live card from its first render: the run is in flight, so the card
+        // must never show the Loading 「等待中」 line over it.
+        acc.mark_streaming();
+        let session = state::CardSession::new(acc, Some(clicked_card.to_string()));
+        // A card install takes the Session's write lock FIRST (the established
+        // order), then the one-card map; the insert is a compare-and-swap, so a
+        // Turn that slipped in is never replaced.
+        let write_lock = handles.cards.write_lock(session_id).await;
+        let seeded = {
+            let _guard = write_lock.lock().await;
+            handles
+                .cards
+                .with_map(|live| {
+                    if live.contains_key(session_id) {
+                        return false;
+                    }
+                    live.insert(session_id.to_string(), session);
+                    true
+                })
+                .await
+        };
+        if !seeded {
+            return false;
+        }
+        Self::track_live_card(
+            &handles.cards,
+            session_id,
+            clicked_card,
+            PredecessorCollect::Never,
+            None,
+        )
+        .await;
+        Self::flush_card(&handles.cards, session_id).await;
+        follow::spawn(
+            handles,
+            follow::FollowFacts {
+                session_id: session_id.to_string(),
+                thread_key: thread_key.clone(),
+                directory,
+                started_at: std::time::Instant::now(),
+                anchor: Some(anchor.clone()),
+            },
+        )
+        .await;
+        true
+    }
+
     /// Re-arm an Unreceived card after a successful V2 resume (#437): the
     /// resumed run renders on the SAME card, through the unreceived watch —
     /// the out-of-turn [`follow`] under the card's chain identity (its
