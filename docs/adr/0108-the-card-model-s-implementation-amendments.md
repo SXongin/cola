@@ -112,3 +112,23 @@ the window keeps its live line untouched, a transient failure included.
   no card code.
 - The spec's canonical-shapes text is the layout, with these fields as the
   recorded extension.
+
+## Amendment (2026-11-30): a running verdict outranks the stale-run window
+
+Issue #1178: rule 11's window assumed `Unfinished` means "no machine can end
+it", but a healthy long run answers `Unfinished` on every read until it ends —
+so the reconcile marked a child the runtime positively reported running, and
+offered the Cleanup exit for work still in flight.
+
+- A positive `Running` verdict from the pass's own runtime read now outranks
+  the window for a **child-only Agent Run** too, exactly as the Background Task
+  path already applied it (`apply_task_runtime`): such a run is never marked,
+  whatever its age, and a marker an earlier verdict-less pass minted is
+  resolved on the first pass that carries the verdict. The run's child verdict
+  was already being fetched (`live_task_ids` asks for `run_children`) and
+  discarded; the evidence step now consults it.
+- The window remains the fallback when the pass has **no** verdict — a client
+  that cannot answer (Codex), a child absent from the process-local active map,
+  or a failed/inconclusive read — so #1057's wedge (a child that dies before
+  its first turn answers `Unfinished` forever) keeps its Cleanup exit. Absence
+  is still not an ending (ADR-0065): it never retires a task on its own.
