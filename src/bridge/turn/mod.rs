@@ -4539,8 +4539,8 @@ impl Turn {
     }
 
     /// Release an unused recovery claim. A click that neither submits nor
-    /// re-attaches (Continue with no card to follow, a recovery that lost the
-    /// inflight guard, a resume whose write failed, or a vanished
+    /// re-attaches (Continue refused as stale or unable to re-attach, a recovery
+    /// that lost the inflight guard, a resume whose write failed, or a vanished
     /// session/thread) gives the claim back, so a later click can try again
     /// instead of finding a dead button.
     pub(crate) async fn release_recovery_claim(cards: &CardsHandle, session_id: &str) {

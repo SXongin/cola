@@ -289,6 +289,108 @@ async fn continue_with_a_stale_anchor_is_refused_and_repaints_without_the_button
     );
 }
 
+/// A refused (stale) Continue gives its **card** claim back (ADR-0120): the
+/// repaint that retires the button can itself be refused — a rate-limited PATCH
+/// leaves the old button on screen — so a held claim would answer its every
+/// later click with 「正在继续，请稍候」 and never decide again.
+#[tokio::test]
+async fn a_stale_continue_refusal_gives_the_card_claim_back() {
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    // A user message newer than the clicked card's anchor: the conversation
+    // has already moved on, so both clicks below refuse as stale.
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_newer", 3_000, "后面又问了一句"),
+    ])];
+    let value = continue_value(&platform).await;
+    let first = app
+        .host_action_on_message(value.clone(), CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(first.toast.as_deref(), Some("这张卡已经过期，会话已经继续过了"));
+
+    // The button a refused repaint would leave on screen: its next click must
+    // decide again (stale again), never fall into the double-click guard.
+    let second = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the second click is answered too");
+    assert_eq!(
+        second.toast.as_deref(),
+        Some("这张卡已经过期，会话已经继续过了"),
+        "a stale refusal releases the card claim instead of wedging the button"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a stale click submits nothing: {:?}",
+        backend.prompt_calls.lock().await
+    );
+}
+
+/// A live run on a card that can no longer be re-attached gives its claim back
+/// too (ADR-0120): `reattach_run` leaves the release to the caller, and the card
+/// stays in its ending with a visible Continue — a held claim would answer the
+/// next click with 「正在继续，请稍候」 forever.
+#[tokio::test]
+async fn a_failed_reattach_gives_the_card_claim_back() {
+    use crate::backend::types::SessionStatus;
+
+    let (_dir, app, backend, platform, gate) = error_card_app().await;
+    let cards = app.cards_handle();
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Busy))
+        .await;
+    let value = continue_value(&platform).await;
+
+    // Park the click's status read, then let the card move on inside the claim
+    // (a new Turn replaced the ending): the live run can no longer be
+    // re-attached to THIS card.
+    let status = backend.hold_next_status_read();
+    let click = {
+        let app = Arc::clone(&app);
+        let value = value.clone();
+        tokio::spawn(async move { app.host_action_on_message(value, CARD_ID).await })
+    };
+    wait_for("the Continue status read", || async {
+        (backend.status_gate_entered.load(Ordering::SeqCst) > 0).then_some(())
+    })
+    .await;
+    Turn::set_card_state(&cards, "ses_test", CardState::Done).await;
+    status.add_permits(1);
+    let result = click.await.unwrap().expect("the click acks");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("运行仍在进行，但无法重挂这张卡，请稍后再试")
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a live run is never prompted"
+    );
+
+    // The card is an ending again with a working Continue: its next click must
+    // decide (and submit here), not answer 「正在继续，请稍候」.
+    Turn::set_card_state(&cards, "ses_test", CardState::Error).await;
+    backend.set_session_status("ses_test", None).await;
+    let second = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the second click is answered too");
+    assert_eq!(
+        second.toast.as_deref(),
+        Some("正在继续..."),
+        "the failed re-attach released the card claim"
+    );
+    gate.add_permits(1);
+}
+
 /// AC10: with no accumulator (a fresh process) the click still submits
 /// [`CONTINUE_PROMPT`] from the button value and the durable session mapping.
 #[tokio::test]
