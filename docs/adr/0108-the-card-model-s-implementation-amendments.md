@@ -4,6 +4,10 @@
 > additive fields), ADR-0106 (the `mcp` axis and `background_tasks_supported`),
 > ADR-0107 (the name-only token table), implementing spec #1057.
 
+> **Amended (2026-11-30)**: rule 11's stale-run window is narrowed — a positive
+> runtime `Running` verdict for a child-only Agent Run outranks it, and the age
+> rule stays the fallback when the pass has no verdict (issue #1178).
+
 ## Context
 
 Spec #1057's implementation met several places where the decision text and the
