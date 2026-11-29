@@ -201,6 +201,12 @@ enum DrainState {
     /// here — cola's own blindness, not a Turn failure (#1242) — rather than
     /// observing forever.
     LostContact,
+    /// The panel grace expired on a readable, non-live read (ADR-0120, #1240):
+    /// the Turn ends by its own settle decision — an undecided read ends Done —
+    /// and any live panel left on the card degrades to 「⚠️ 状态未知」 at render
+    /// time. A FINAL outcome: no re-check may reopen the drain, or a crashed
+    /// run whose Wake never bounded would restart the grace forever.
+    PanelGrace,
     /// The accumulator vanished from under the drain (a replacement or a
     /// collect took the card): nothing is owned any more, so the drain ends
     /// silently — no ending is stamped and no notice is sent.
@@ -1208,15 +1214,24 @@ impl Turn {
             transcript.settle_with(anchor.as_ref(), handles.backend.capabilities().can_retire_runs())
         });
         // The ending the drain already decided outranks a later re-decision:
-        // its two graces (#603) are loop-only endings the settle table cannot
-        // produce, so they pass straight through. Every other case reads the
-        // settle decision through the one disposition table: a decided read is
-        // its disposition; an undecided one (a Wake's Execution has not reached
-        // its boundary yet, or the read failed) keeps the drain's own last word
-        // — Waiting or Unreceived when that found one, else no ending yet
-        // (Observe).
+        // Lost contact (#603) is a loop-only ending the settle table cannot
+        // produce, so it passes straight through — and the panel grace, which
+        // is no ending at all, takes the read's own disposition (the true end
+        // when undecided). Every other case reads the settle decision through
+        // the one disposition table: a decided read is its disposition; an
+        // undecided one (a Wake's Execution has not reached its boundary yet,
+        // or the read failed) keeps the drain's own last word — Waiting or
+        // Unreceived when that found one, else no ending yet (Observe).
         let ending = match drain_outcome {
             Some(DrainState::LostContact) => Disposition::LostContact,
+            // The panel grace is not an ending of its own: the card ends by its
+            // settle decision. A decided read is its disposition (a Waiting
+            // yield included); an undecided one is the true end — the Turn
+            // ended and the call's fate is unknown, ADR-0120's ✅ + 「⚠️ 状态未知」.
+            Some(DrainState::PanelGrace) => match final_settle {
+                Some(TurnSettle::Running) | None => Disposition::Done,
+                Some(settle) => Disposition::from(settle),
+            },
             _ => match final_settle {
                 Some(TurnSettle::Running) | None => match drain_outcome {
                     Some(DrainState::Waiting) => Disposition::Waiting,
@@ -1503,23 +1518,29 @@ impl Turn {
     ///
     /// Returns `Some(Waiting)` when the settle decision ended the drain with
     /// live Background Tasks, `Some(Unreceived)` when it found the submitted
-    /// message never landed at an idle session (ADR-0059, ADR-0062), and
+    /// message never landed at an idle session (ADR-0059, ADR-0062),
     /// `Some(LostContact)` when the merged loop's grace ended a run nobody can
-    /// act on (#603). `None` when the drain settled or stopped. `finish` maps
-    /// each into the card's own ending.
+    /// act on (#603), and `Some(PanelGrace)` when the panel grace expired (an
+    /// ending of its own: a re-check would only restart the grace, #1240).
+    /// `None` when the drain settled or stopped. `finish` maps each into the
+    /// card's own ending.
     async fn drain_after_prompt(&mut self, handles: &TurnHandles) -> Option<DrainState> {
         loop {
             let last = self.drain(handles).await;
             // A decided ending — the waiting yield, the Unreceived ending and
             // the two graces — is final: no re-check may reopen the drain (its
             // render would add content to a card that is about to stop
-            // updating, and the ending was already decided).
+            // updating, and the ending was already decided). `PanelGrace`
+            // belongs here above all (#1240): its own read is still undecided,
+            // so a re-check would classify `Running` and restart the grace from
+            // zero — the crashed run would never end and would hold the guard.
             if matches!(
                 last,
                 Some(
                     DrainState::Waiting
                         | DrainState::Unreceived
                         | DrainState::LostContact
+                        | DrainState::PanelGrace
                         | DrainState::Vanished
                 )
             ) {
@@ -1655,8 +1676,8 @@ impl Turn {
     /// Backend fails fast.
     ///
     /// `Some(Waiting)`/`Some(Unreceived)` are the settle decision's endings;
-    /// `Some(LostContact)` is the grace; `None` means the drain settled or
-    /// stopped.
+    /// `Some(LostContact)` is the loss grace and `Some(PanelGrace)` the panel
+    /// grace — both final; `None` means the drain settled or stopped.
     async fn drain(&mut self, handles: &TurnHandles) -> Option<DrainState> {
         let poll_ms = handles.config.render_poll_ms();
         let read_timeout_ms = self.drain_read_timeout_ms(handles);
@@ -1711,7 +1732,7 @@ impl Turn {
                         "turn drain: panel grace elapsed on session {}; finalizing by the Turn's own ending",
                         self.session_id
                     );
-                    return Some(DrainState::Settled);
+                    return Some(DrainState::PanelGrace);
                 }
             } else {
                 stuck_since = None;

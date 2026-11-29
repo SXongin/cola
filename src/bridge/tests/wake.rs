@@ -3388,6 +3388,62 @@ async fn a_wake_continuation_settles_done_over_an_unknown_panel() {
     );
 }
 
+/// #1240 review, blocking 2: the panel grace must bound an UNDECIDED settle on
+/// the out-of-turn loop too. A crashed run whose newest Wake Execution never
+/// bounded keeps the settle read `Running`; both reads answer, so the
+/// lost-contact grace never fires, and the loop cannot poll forever. Past the
+/// grace the loop ends by the true end: ✅ with the live panel degraded to
+/// 「⚠️ 状态未知」.
+#[tokio::test]
+async fn an_undecided_settle_ends_the_wake_loop_at_the_panel_grace() {
+    let _wd = test_work_dir();
+    let waiting = yielding_shell_transcript();
+    let (_dir, app, backend, platform) = scripted_app(vec![waiting], Some(SessionStatus::Idle)).await;
+    Turn::run(&app.turn_handles(), ctx("ses_test", "跑一下 CI"))
+        .await
+        .unwrap();
+
+    // The resumed read carries a live tool, and its only Execution boundary
+    // (2_500) PRECEDES the Wake at 2_900: `wakes_answered` stays false, so the
+    // settle decision never decides.
+    script_transcript(
+        &backend,
+        vec![woken_shell_transcript(
+            vec![assistant_with_live_tool(3_100)],
+            &[2_500],
+        )],
+    )
+    .await;
+    app.external.wake_settle_grace_ms.store(300, Ordering::Relaxed);
+    spawn_sync(&app);
+
+    wait_for_card_text(&platform, "⏳ bash").await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let live = platform.updated_cards().await.last().cloned().unwrap();
+    assert!(
+        !card_header(&live).contains("完成") && card_text(&live).contains("⏳ bash"),
+        "the grace keeps the card live first: {live}"
+    );
+
+    // Past the grace the loop terminates instead of observing forever.
+    let settled = wait_for("a Done card with an unknown-state panel", || async {
+        platform
+            .updated_cards()
+            .await
+            .into_iter()
+            .find(|card| card_header(card) == "✅ 完成" && card_text(card).contains("⚠️ 状态未知"))
+    })
+    .await;
+    assert!(
+        card_text(&settled).contains("运行已结束，无法确认此调用是否完成"),
+        "the live panel reports its unknown state on the ended card: {settled}"
+    );
+    assert!(
+        !card_text(&settled).contains("⏳ bash") && !card_text(&settled).contains("**错误**"),
+        "no running panel and no invented failure: {settled}"
+    );
+}
+
 /// The status-read rule the shared loop adopted from the follow: a Wake
 /// continuation whose status read fails never claims an ending from the
 /// transcript — it reads settleable here — and the lost-contact grace owns the
