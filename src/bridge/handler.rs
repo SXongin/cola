@@ -171,7 +171,8 @@ fn omission_warning(omissions: &[Omission]) -> String {
 /// status — absence from the server's map means idle. The callers own the
 /// direction: the advisory read treats unknown as NOT live (the ordinary
 /// loading card; a read may never invent a live Execution), while Continue
-/// treats unknown as idle and submits (the click must always have an effect).
+/// REFUSES the click on unknown — it cannot prove the run idle, and submitting
+/// blind would duplicate a run that is still live. A refusal is an effect too.
 pub(crate) async fn read_session_status(
     what: &str,
     timeout_ms: u64,

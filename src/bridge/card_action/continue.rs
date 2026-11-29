@@ -10,18 +10,26 @@
 //! pair (status + transcript) is what lets a live run be re-attached, a stale
 //! anchor be refused with a toast, and an idle conversation be prompted. Only
 //! the submission itself (the new Turn) is spawned.
+//!
+//! Neither read may be guessed: an unreadable status cannot prove the run idle
+//! (submitting blind would duplicate a live run), and an unreadable transcript
+//! cannot prove the card fresh (submitting blind would inject a stray prompt).
+//! Both refuse with a typed toast and release their claims, leaving the button
+//! usable — a refusal is an effect too.
 
 use std::sync::Arc;
 
 use tokio::time::Instant;
 use tracing::Instrument;
 
-use crate::backend::{MessageId, SessionTranscript, TranscriptMessage, TurnAnchor};
+use crate::backend::{MessageId, SessionTranscript, TurnAnchor};
 use crate::bridge::card_action::VerbFuture;
 use crate::bridge::handler::{App, CardActionResult};
 use crate::bridge::span;
 use crate::bridge::turn::{ContinueCardFacts, ContinueClaimError, PromptContext, Turn};
 use crate::config::ThreadKey;
+use crate::feishu::card::CardState;
+use crate::feishu::card::shell::CardBuilder;
 
 /// The toast a live re-attach answers with: nothing was submitted, the card
 /// follows the run again.
@@ -59,6 +67,14 @@ const TOAST_IN_FLIGHT: &str = "这条会话正在处理中，请稍后再试";
 /// replaced, or carries no accumulator to follow).
 const TOAST_REATTACH_FAILED: &str = "运行仍在进行，但无法重挂这张卡，请稍后再试";
 
+/// The status read could not say whether the run is live: submitting blind
+/// could duplicate a live run, so the click refuses and leaves the button.
+const TOAST_STATUS_UNKNOWN: &str = "无法确认运行状态，请稍后再试";
+
+/// The transcript read could not prove the card fresh: submitting blind could
+/// inject a stray prompt into a conversation that already moved on.
+const TOAST_TRANSCRIPT_UNREADABLE: &str = "无法确认这张卡是否过期，请稍后再试";
+
 /// Why a click did nothing, each with its own typed WARN and a user-visible
 /// toast (ADR-0120: never a silent click).
 enum Refusal {
@@ -67,6 +83,10 @@ enum Refusal {
     WrongState,
     AlreadyClaimed,
     InFlight,
+    /// The status read failed, timed out, or returned an unrecognised kind.
+    StatusUnknown,
+    /// The transcript read failed or timed out.
+    TranscriptUnreadable,
 }
 
 impl Refusal {
@@ -77,6 +97,8 @@ impl Refusal {
             Self::WrongState => TOAST_WRONG_STATE,
             Self::AlreadyClaimed => TOAST_CLAIMED,
             Self::InFlight => TOAST_IN_FLIGHT,
+            Self::StatusUnknown => TOAST_STATUS_UNKNOWN,
+            Self::TranscriptUnreadable => TOAST_TRANSCRIPT_UNREADABLE,
         }
     }
 
@@ -91,6 +113,12 @@ impl Refusal {
                 tracing::warn!("continue: session {session_id} already has a Continue claim")
             }
             Self::InFlight => tracing::warn!("continue: session {session_id} already has a prompt in flight"),
+            Self::StatusUnknown => {
+                tracing::warn!("continue: session {session_id} status is unknown; refusing to guess")
+            }
+            Self::TranscriptUnreadable => {
+                tracing::warn!("continue: session {session_id} transcript is unreadable; refusing to guess")
+            }
         }
     }
 }
@@ -352,7 +380,8 @@ fn submit(
 }
 
 /// The inline half of the click: one bounded read pair, then re-attach (live),
-/// refuse (stale), or spawn the submission (idle). Returns the ack.
+/// refuse (stale, or a read that could not decide), or spawn the submission
+/// (idle). Returns the ack.
 async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Instant) -> CardActionResult {
     let ContinueClick {
         session_id,
@@ -372,29 +401,32 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         directory.as_deref(),
     )
     .await;
-    if status.is_some_and(|status| status.is_live()) {
+    // An unknown status cannot prove the run idle: submitting blind would
+    // duplicate a run that is still live. Refuse and leave the button.
+    let Some(status) = status else {
+        return refuse_unknown(&handles, &session_id, claim, Refusal::StatusUnknown).await;
+    };
+    if status.is_live() {
         return reattach(handles, session_id, thread_key, directory, claim).await;
     }
-    let transcript: Option<SessionTranscript> = match crate::bridge::bounded_call(
+    let transcript: SessionTranscript = match crate::bridge::bounded_call(
         "continue transcript",
         remaining_ms(deadline),
         handles.backend.transcript(&session_id),
     )
     .await
     {
-        Some(Ok(transcript)) => Some(transcript),
+        Some(Ok(transcript)) => transcript,
         Some(Err(e)) => {
             tracing::warn!("continue transcript: {e}");
-            None
+            return refuse_unknown(&handles, &session_id, claim, Refusal::TranscriptUnreadable).await;
         }
-        None => None,
+        // `bounded_call` already logged the timeout.
+        None => {
+            return refuse_unknown(&handles, &session_id, claim, Refusal::TranscriptUnreadable).await;
+        }
     };
-    if let Some(newest) = transcript
-        .as_ref()
-        .and_then(SessionTranscript::newest_user)
-        .and_then(TranscriptMessage::anchor)
-        && newest.created_ms > anchor.created_ms
-    {
+    if is_stale(&transcript, &anchor) {
         let repainted = Turn::mark_continue_stale(&handles.cards, &session_id, &anchor).await;
         tracing::warn!(
             "continue: session {session_id} anchor ({}@{}) is older than the newest user message; repainted={repainted}",
@@ -407,13 +439,61 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         // 「正在继续，请稍候」 forever.
         Turn::release_recovery_claim(&handles.cards, &session_id).await;
         drop(claim);
+        // A missing accumulator (a fresh process) has nothing to repaint, so
+        // the callback response is the one write that can still retire the
+        // clicked message's button.
+        let card = (!repainted).then(stale_continue_card);
         return CardActionResult {
-            card: None,
+            card,
             toast: Some(TOAST_STALE.to_string()),
         };
     }
     let facts = card.expect("the claim always carries card facts for a submission");
     submit(app, session_id, thread_key, reply_to, facts, handles, claim)
+}
+
+/// Whether the clicked card's anchor is older than the Session's newest user
+/// message. The newest message is read in READ ORDER, untimed included: an
+/// untimed message cannot be ordered by time, but its identity still tells us
+/// the conversation moved past the clicked card — falling back to an older
+/// timed message would call a moved-on card fresh.
+fn is_stale(transcript: &SessionTranscript, anchor: &TurnAnchor) -> bool {
+    transcript
+        .newest_user_including_untimed()
+        .is_some_and(|newest| match newest.anchor() {
+            Some(newest) => newest.created_ms > anchor.created_ms,
+            None => newest.id != anchor.message_id,
+        })
+}
+
+/// Refuse a click whose read could not decide. The card claim goes back BEFORE
+/// the process claim, so a later click can claim again (the button stays
+/// usable); nothing is submitted and no repaint is attempted.
+async fn refuse_unknown(
+    handles: &crate::bridge::handles::TurnHandles,
+    session_id: &str,
+    claim: ContinueClaim,
+    refusal: Refusal,
+) -> CardActionResult {
+    refusal.warn(session_id);
+    Turn::release_recovery_claim(&handles.cards, session_id).await;
+    drop(claim);
+    CardActionResult {
+        card: None,
+        toast: Some(refusal.toast().to_string()),
+    }
+}
+
+/// The clicked message's replacement when no in-memory card can be repainted
+/// (a fresh process): the callback response is the one write that reaches that
+/// message, so it retires the Continue button and records the refusal. The
+/// ending is static (the run is over and the conversation moved on), so a
+/// marker card — no button, the stale line — is the whole truth it can carry.
+fn stale_continue_card() -> serde_json::Value {
+    CardBuilder::new()
+        .with_state(CardState::FollowedUp)
+        .with_text(TOAST_STALE)
+        .build()
 }
 
 /// The milliseconds left before the callback's ack deadline, at least a token

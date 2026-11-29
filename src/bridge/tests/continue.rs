@@ -289,6 +289,203 @@ async fn continue_with_a_stale_anchor_is_refused_and_repaints_without_the_button
     );
 }
 
+/// AC6 on a fresh process: with no in-memory card to repaint, the stale click's
+/// ACK carries a marker card (no Continue button, the refusal line) so the
+/// clicked message loses its button, and nothing is submitted.
+#[tokio::test]
+async fn a_stale_click_without_an_accumulator_answers_with_a_card_without_the_button() {
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    // A user message newer than the clicked card's anchor: the conversation
+    // has already moved on.
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_newer", 3_000, "后面又问了一句"),
+    ])];
+    let value = continue_value(&platform).await;
+    // A fresh process: the in-memory card map is empty, so no repaint can be
+    // issued for the clicked message.
+    app.cards_handle().remove("ses_test").await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("这张卡已经过期，会话已经继续过了"));
+
+    let card = result
+        .card
+        .expect("the ack replaces the clicked card, so its button goes");
+    assert!(
+        !card.to_string().contains(r#""action":"continue""#),
+        "the stale ack carries no Continue button: {card}"
+    );
+    assert!(
+        card_buttons(&card).is_empty(),
+        "a stale marker card offers no button at all: {card}"
+    );
+    assert_eq!(
+        card_header(&card),
+        "↩️ 已继续",
+        "the clicked message becomes a marker card"
+    );
+    assert!(
+        card_text(&card).contains("这张卡已经过期，会话已经继续过了"),
+        "the stale ack records its refusal on the card: {card}"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a stale click submits nothing: {:?}",
+        backend.prompt_calls.lock().await
+    );
+}
+
+/// An unreadable (failed/timed-out) transcript cannot prove the card fresh, so
+/// the click must not guess: it refuses with its own toast, releases both
+/// claims, and leaves the button usable for a later click.
+#[tokio::test]
+async fn continue_with_an_unreadable_transcript_refuses_and_keeps_the_button() {
+    let (_dir, app, backend, platform, gate) = error_card_app().await;
+    let prompt_ids = backend.prompt_message_ids.clone();
+    let value = continue_value(&platform).await;
+    backend.fail_transcript_for("ses_test").await;
+    let (result, logs) = capture_logs(app.host_action_on_message(value.clone(), CARD_ID)).await;
+    let result = result.expect("the click acks");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("无法确认这张卡是否过期，请稍后再试")
+    );
+    assert!(
+        result.card.is_none(),
+        "nothing is repainted on an unreadable read"
+    );
+    assert!(
+        logs.contains("transcript is unreadable"),
+        "the refusal is typed: {logs}"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "an unreadable transcript submits nothing: {:?}",
+        backend.prompt_calls.lock().await
+    );
+
+    // Both claims went back: once the read heals, the same button decides and
+    // submits (never 「正在继续，请稍候」 forever).
+    backend.heal_transcript("ses_test").await;
+    let second = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the second click is answered too");
+    assert_eq!(
+        second.toast.as_deref(),
+        Some("正在继续..."),
+        "the unreadable read released both claims"
+    );
+    prompt_ids_at(&prompt_ids, 2).await;
+    gate.add_permits(1);
+}
+
+/// An unreadable status cannot prove the run idle: submitting blind would
+/// duplicate a run that may still be live, so the click refuses and leaves the
+/// button usable.
+#[tokio::test]
+async fn continue_with_an_unreadable_status_refuses_and_keeps_the_button() {
+    let (_dir, app, backend, platform, gate) = error_card_app().await;
+    let prompt_ids = backend.prompt_message_ids.clone();
+    let value = continue_value(&platform).await;
+    backend
+        .session_status_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (result, logs) = capture_logs(app.host_action_on_message(value.clone(), CARD_ID)).await;
+    let result = result.expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("无法确认运行状态，请稍后再试"));
+    assert!(
+        result.card.is_none(),
+        "nothing is repainted on an unreadable read"
+    );
+    assert!(logs.contains("status is unknown"), "the refusal is typed: {logs}");
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "an unreadable status submits nothing: {:?}",
+        backend.prompt_calls.lock().await
+    );
+
+    // AC10 survives the new policy: a readable Idle status submits again.
+    backend
+        .session_status_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let second = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the second click is answered too");
+    assert_eq!(
+        second.toast.as_deref(),
+        Some("正在继续..."),
+        "the unknown status released both claims"
+    );
+    prompt_ids_at(&prompt_ids, 2).await;
+    gate.add_permits(1);
+}
+
+/// An untimed newest user message cannot be ordered by time, but its identity
+/// still proves the conversation moved past the clicked anchor: the click
+/// refuses as stale instead of submitting a stray prompt.
+#[tokio::test]
+async fn a_newer_untimed_user_message_makes_the_card_stale() {
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        // Read after the anchor but carrying no server time at all.
+        typed_message(
+            "msg_cola_untimed",
+            MessageRole::User,
+            None,
+            vec![text_part("后面又问了一句")],
+        ),
+    ])];
+    let value = continue_value(&platform).await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("这张卡已经过期，会话已经继续过了"),
+        "an untimed newer message is still a newer message"
+    );
+
+    wait_for_card_update(
+        &platform,
+        "the stale card's repaint",
+        CardUpdates::Latest,
+        |card| card_text(card).contains("这张卡已经过期，会话已经继续过了"),
+    )
+    .await;
+    assert!(
+        card_buttons(&platform.updated_cards().await.last().cloned().unwrap()).is_empty(),
+        "the stale card loses its Continue button"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a stale click submits nothing: {:?}",
+        backend.prompt_calls.lock().await
+    );
+}
+
 /// A refused (stale) Continue gives its **card** claim back (ADR-0120): the
 /// repaint that retires the button can itself be refused — a rate-limited PATCH
 /// leaves the old button on screen — so a held claim would answer its every
@@ -376,9 +573,13 @@ async fn a_failed_reattach_gives_the_card_claim_back() {
     );
 
     // The card is an ending again with a working Continue: its next click must
-    // decide (and submit here), not answer 「正在继续，请稍候」.
+    // decide (and submit here), not answer 「正在继续，请稍候」. The status is a
+    // READABLE Idle — an unknown read refuses by policy now (see
+    // `continue_with_an_unreadable_status_refuses_and_keeps_the_button`).
     Turn::set_card_state(&cards, "ses_test", CardState::Error).await;
-    backend.set_session_status("ses_test", None).await;
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Idle))
+        .await;
     let second = app
         .host_action_on_message(value, CARD_ID)
         .await
