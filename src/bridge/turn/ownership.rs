@@ -682,6 +682,13 @@ mod tests {
                 StopDisposition::Nothing,
             ),
             (
+                Some(CardState::Interrupted),
+                CardClass::Ended,
+                None,
+                false,
+                StopDisposition::Nothing,
+            ),
+            (
                 Some(CardState::FollowedUp),
                 CardClass::Ended,
                 None,
