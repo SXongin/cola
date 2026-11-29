@@ -59,6 +59,13 @@ pub enum CardState {
     Continued,
     Done,
     Error,
+    /// A card whose Turn's step was interrupted rather than failing (ADR-0120):
+    /// another client's interrupt, a declined permission, a dismissed question
+    /// — upstream's `STEP_INTERRUPTED`. Terminal, grey, header 「⏸ 已中断」, no
+    /// failure line and no Completion Notice — nothing failed — and it offers
+    /// Continue. Distinct from `Stopped` (the operator's own deliberate
+    /// `/stop`) and from `Error` (a genuine agent/provider failure).
+    Interrupted,
     /// A failed card whose Continue was submitted (ADR-0120): terminal, all
     /// failed content preserved, header 「↩️ 已继续」, no button. The continued
     /// attempt renders on a NEW card below it, so the record of the failure
@@ -156,6 +163,7 @@ impl CardState {
             self,
             Self::Done
                 | Self::Error
+                | Self::Interrupted
                 | Self::FollowedUp
                 | Self::Stopped
                 | Self::Unreceived
@@ -214,20 +222,22 @@ impl CardState {
         !matches!(self, Self::Idle)
     }
 
-    /// Whether this state owns a recovery action: `Error` (Continue, ADR-0120)
-    /// and `Unreceived` (重新发起, #437). The card render, the accumulator's
-    /// button builder and `Turn::claim_recovery`'s contract all read this one
-    /// predicate, so the set of action-owning states cannot drift.
+    /// Whether this state owns a recovery action: `Error` and `Interrupted`
+    /// (Continue, ADR-0120) and `Unreceived` (重新发起, #437). The card render,
+    /// the accumulator's button builder and `Turn::claim_recovery`'s contract
+    /// all read this one predicate, so the set of action-owning states cannot
+    /// drift.
     pub(crate) fn offers_recovery(&self) -> bool {
-        matches!(self, Self::Error | Self::Unreceived)
+        matches!(self, Self::Error | Self::Interrupted | Self::Unreceived)
     }
 
-    /// Whether this state offers the Continue action (ADR-0120). The new
-    /// endings (#1239, #1242) widen this predicate; the button render and the
-    /// click claim both read it, so they cannot disagree about what is
+    /// Whether this state offers the Continue action (ADR-0120): an Error, and
+    /// an Interrupted step — the two endings whose run may be moved on from
+    /// (ADR-0120; `LostContact` joins them with #1242). The button render and
+    /// the click claim both read it, so they cannot disagree about what is
     /// continuable.
     pub(crate) fn offers_continue(&self) -> bool {
-        matches!(self, Self::Error)
+        matches!(self, Self::Error | Self::Interrupted)
     }
 
     /// The reap's word in Session Sync's INFO line (ADR-0063): one match
@@ -239,6 +249,7 @@ impl CardState {
         match self {
             Self::Done => "settled done",
             Self::Error => "settled error",
+            Self::Interrupted => "settled interrupted",
             Self::Waiting => "settled waiting",
             Self::Unreceived => "ended unreceived",
             Self::TakenOver => "collected the orphaned card",
@@ -853,6 +864,7 @@ mod tests {
         for state in [
             CardState::Done,
             CardState::Error,
+            CardState::Interrupted,
             CardState::FollowedUp,
             CardState::Stopped,
             CardState::Waiting,
@@ -934,6 +946,32 @@ mod tests {
         assert!(CardState::Unreceived.is_terminal());
         assert!(!CardState::Unreceived.is_render_owned());
         assert!(CardState::Unreceived.overrides_awaiting());
+    }
+
+    /// The Interrupted ending (ADR-0120) is terminal, grey and silent, and it
+    /// offers the Continue action: the state an `aborted` step stamps. It is
+    /// distinct from the two endings it sits between — `Stopped` (the
+    /// operator's deliberate stop) and `Error` (a genuine failure) mean different
+    /// things and own different actions.
+    #[test]
+    fn the_interrupted_ending_is_terminal_silent_and_continuable() {
+        assert!(CardState::Interrupted.is_terminal());
+        assert!(!CardState::Interrupted.is_render_owned());
+        assert!(CardState::Interrupted.overrides_awaiting());
+        assert!(!CardState::Interrupted.shows_phase_timer());
+        assert!(CardState::Interrupted.offers_recovery());
+        assert!(CardState::Interrupted.offers_continue());
+        assert_eq!(CardState::Interrupted.reap_word(), "settled interrupted");
+
+        // Continue is Error's and Interrupted's alone: 重新发起 is not Continue,
+        // and a deliberate stop stays actionless.
+        assert!(CardState::Error.offers_continue());
+        for state in [CardState::Unreceived, CardState::Stopped, CardState::Done] {
+            assert!(
+                !state.offers_continue(),
+                "{state:?} must not accept a Continue claim"
+            );
+        }
     }
 
     /// The collected waiting states (ADR-0059) are terminal — the card stops

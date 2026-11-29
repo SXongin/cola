@@ -517,6 +517,9 @@ pub(crate) fn header_title_and_template(
         CardState::Continued => ("⏳ 部分完成，继续中…".to_string(), "blue"),
         CardState::Done => ("✅ 完成".to_string(), "green"),
         CardState::Error => ("❌ 出错".to_string(), "red"),
+        // An interrupted step (ADR-0120): nothing failed, the run just stopped
+        // — grey like the other not-failure ends, never ❌. It offers Continue.
+        CardState::Interrupted => ("⏸ 已中断".to_string(), "grey"),
         CardState::FollowedUp => ("↩️ 已继续".to_string(), "grey"),
         CardState::Stopped => ("⏹ 已停止".to_string(), "grey"),
         // The Turn's Execution ended but its Background Tasks are still live
@@ -1415,6 +1418,48 @@ mod tests {
         assert_eq!(template, "grey");
     }
 
+    /// The interrupted ending (ADR-0120): grey 「⏸ 已中断」 — not the ❌ a
+    /// failure wears — with no phase timer even when a progress read carries an
+    /// elapsed value, and it is one of the two states that render the Continue
+    /// button it is handed.
+    #[test]
+    fn interrupted_card_is_grey_timerless_and_offers_continue() {
+        let card = CardBuilder::new()
+            .with_state(CardState::Interrupted)
+            .with_text("做到一半的内容…")
+            .with_progress(HeaderProgress {
+                awaiting: AwaitingAction::Both,
+                elapsed: Some(83),
+                ..Default::default()
+            })
+            .with_recovery_buttons(vec![CardActionButton {
+                text: "▶️ 继续".to_string(),
+                kind: "primary",
+                value: serde_json::json!({ "action": "continue", "session_id": "ses_1" }),
+            }])
+            .build();
+        assert_eq!(card["header"]["template"].as_str().unwrap(), "grey");
+        assert_eq!(card["header"]["title"]["content"].as_str().unwrap(), "⏸ 已中断");
+        assert!(
+            card.to_string().contains("做到一半的内容…"),
+            "the interrupted content stays on the card: {card}"
+        );
+        assert!(
+            !card
+                .to_string()
+                .contains(&format!("⏸ 已中断 {}", fmt_elapsed(83))),
+            "an ended card shows no live phase timer: {card}"
+        );
+        assert!(
+            card["body"]["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|element| element["tag"] == "button"),
+            "an Interrupted card renders its Continue button: {card}"
+        );
+    }
+
     /// The Unreceived ending's recovery (ADR-0062, #437): the card offers
     /// 「重新发起」 — `action: "resume"` carrying the session — while keeping
     /// whatever content the turn rendered. The button's own name and action are
@@ -1446,12 +1491,12 @@ mod tests {
         assert_eq!(button["value"]["session_id"].as_str().unwrap(), "ses_1");
     }
 
-    /// The recovery buttons render on exactly the two terminal cards that own
-    /// an action (ADR-0120's Error Continue, #437's Unreceived 重新发起) and on
-    /// no other state: a live, Done or collected card must never offer a
-    /// re-run, even when a builder is handed buttons by mistake.
+    /// The recovery buttons render on exactly the terminal cards that own an
+    /// action (ADR-0120's Error and Interrupted Continue, #437's Unreceived
+    /// 重新发起) and on no other state: a live, Done or collected card must never
+    /// offer a re-run, even when a builder is handed buttons by mistake.
     #[test]
-    fn recovery_buttons_render_only_on_the_error_and_unreceived_cards() {
+    fn recovery_buttons_render_only_on_the_cards_that_own_an_action() {
         for state in [
             CardState::Loading,
             CardState::Reasoning,
@@ -1485,7 +1530,7 @@ mod tests {
                 "{state:?} must not render a recovery button: {card}"
             );
         }
-        for state in [CardState::Error, CardState::Unreceived] {
+        for state in [CardState::Error, CardState::Interrupted, CardState::Unreceived] {
             let card = CardBuilder::new()
                 .with_state(state.clone())
                 .with_recovery_buttons(vec![CardActionButton {
@@ -1602,6 +1647,7 @@ mod tests {
         // waiting states, whose wait is already over.
         for (state, title) in [
             (CardState::Error, "❌ 出错"),
+            (CardState::Interrupted, "⏸ 已中断"),
             (CardState::Done, "✅ 完成"),
             (CardState::Stopped, "⏹ 已停止"),
             (CardState::Waiting, vocab::WAITING_BACKGROUND_CHIP),
