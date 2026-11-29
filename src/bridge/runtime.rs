@@ -1605,7 +1605,7 @@ mod tests {
 
     /// A read whose evidence never concludes while the runtime positively
     /// reports the child running — issue #1178's shape.
-    async fn running_child_backend() -> Arc<dyn Backend> {
+    async fn running_child_backend() -> Arc<MockBackend> {
         let mock = MockBackend::new(Vec::new());
         mock.with_child_evidence("thread_child", crate::backend::ChildEvidence::Unfinished)
             .await;
@@ -1747,7 +1747,7 @@ mod tests {
     /// (#1057's Cleanup exit).
     #[tokio::test]
     async fn a_running_verdict_keeps_a_long_live_run_live() {
-        let backend = running_child_backend().await;
+        let backend: Arc<dyn Backend> = running_child_backend().await;
 
         // Well past the ten-minute window, with the read concluding nothing.
         let mut live = spawn_run_at(chrono::Utc::now().timestamp_millis() - 11 * 60 * 1000);
@@ -1776,7 +1776,7 @@ mod tests {
     /// resolution is a pass change (so the overlay and the card follow it).
     #[tokio::test]
     async fn a_running_verdict_resolves_a_carried_marker() {
-        let backend = running_child_backend().await;
+        let backend: Arc<dyn Backend> = running_child_backend().await;
         let mut live = spawn_run_at(chrono::Utc::now().timestamp_millis() - 11 * 60 * 1000);
         live.unconfirmed_tasks.insert("thread_child".into());
 
@@ -1797,6 +1797,33 @@ mod tests {
         assert!(
             pass.is_some_and(|pass| pass.changed()),
             "clearing the marker moved the read"
+        );
+    }
+
+    /// Issue #1178: a failed evidence read is no verdict either — the runtime's
+    /// positive word still keeps the long run live, never offering the Cleanup
+    /// for a child it reports running.
+    #[tokio::test]
+    async fn a_running_verdict_survives_a_failed_evidence_read() {
+        let mock = running_child_backend().await;
+        mock.fail_child_evidence_reads
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let backend: Arc<dyn Backend> = mock;
+        let mut live = spawn_run_at(chrono::Utc::now().timestamp_millis() - 11 * 60 * 1000);
+
+        reconcile_now(
+            &backend,
+            "ses_test",
+            Some("/work"),
+            &mut live,
+            CycleBudget::within(200),
+            None,
+        )
+        .await;
+        assert!(
+            !live.unconfirmed_tasks.contains("thread_child"),
+            "a failed read adds no verdict: the running child stays unmarked: {:?}",
+            live.unconfirmed_tasks
         );
     }
 
