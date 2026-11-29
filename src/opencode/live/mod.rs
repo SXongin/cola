@@ -303,8 +303,8 @@ async fn live_v1_scripted_failure_and_retry_chain() {
     let error = turn_error(&failed, &message_id)
         .unwrap_or_else(|| panic!("the provider failure must project into the transcript: {failed:#?}"));
     assert!(
-        error.contains(provider::FAILURE_TEXT),
-        "the transcript must carry the provider's failure message ({error}); transcript: {failed:#?}"
+        error.message.contains(provider::FAILURE_TEXT),
+        "the transcript must carry the provider's failure message ({error:?}); transcript: {failed:#?}"
     );
     let anchor = failed
         .anchor_of_user(&message_id)
@@ -2168,7 +2168,10 @@ async fn wait_for_turn(
 
 /// The failure the turn anchored at `message_id` recorded, if any — the
 /// neutral projection the Turn reads (ADR-0056).
-fn turn_error(transcript: &crate::backend::SessionTranscript, message_id: &str) -> Option<String> {
+fn turn_error(
+    transcript: &crate::backend::SessionTranscript,
+    message_id: &str,
+) -> Option<crate::backend::MessageError> {
     let anchor = transcript.anchor_of_user(message_id)?;
     transcript.turn_for_user(&anchor).error
 }

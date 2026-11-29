@@ -1394,7 +1394,7 @@ fn failed_quiet_assistant(created: i64, error: &str) -> TranscriptMessage {
             reason: FinishReason::Error,
         })],
     );
-    message.error = Some(error.to_string());
+    message.error = Some(error.into());
     message
 }
 

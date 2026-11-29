@@ -19,9 +19,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::backend::{
-    Compaction, CompactionReason, CompactionStatus, ContentBlock, FileContent, MessageId, MessageRole,
-    MessageTime, ModelIdentity, OtherPart, Part, Patch, ReasoningPart, SessionTranscript, StepFinish,
-    StepStart, TokenUsage, ToolCall, ToolOutput, ToolStatus, TranscriptMessage,
+    Compaction, CompactionReason, CompactionStatus, ContentBlock, FileContent, MessageError,
+    MessageErrorKind, MessageId, MessageRole, MessageTime, ModelIdentity, OtherPart, Part, Patch,
+    ReasoningPart, SessionTranscript, StepFinish, StepStart, TokenUsage, ToolCall, ToolOutput, ToolStatus,
+    TranscriptMessage,
 };
 use crate::error::Result;
 use crate::opencode::tool_semantics::ToolPayloads;
@@ -317,17 +318,43 @@ fn decode_message(message: &WireSessionMessage, compaction: Option<CompactionRol
     }
 }
 
-/// Normalize an assistant message's recorded failure to its message text. V1's
-/// `AssistantError` union serializes as `{name, data:{message, …}}` for most
-/// arms (`UnknownError`, `APIError`, …); a few shapes carry `message` at the
-/// top level. The wrapped form wins when both exist — the same precedence the
-/// retired blocking-prompt decoder used, so the error text cannot drift.
-fn decode_message_error(error: &Value) -> Option<String> {
-    error
+/// Normalize an assistant message's recorded failure to the neutral
+/// [`MessageError`] (ADR-0120). V1's `AssistantError` union serializes as
+/// `{name, data:{message, …}}` for most arms (`UnknownError`, `APIError`, …); a
+/// few shapes carry `message` at the top level. The wrapped form wins when both
+/// exist — the same precedence the retired blocking-prompt decoder used, so the
+/// error text cannot drift.
+///
+/// The `name` is mapped through the same neutral table the upstream V1→V2
+/// migration uses (`migrateError`, `v1-migration.bun.ts`), so a V1 session
+/// classifies exactly like its migrated V2 shape: `MessageAbortedError` is an
+/// interrupted step, everything else is a failure that keeps its V2 type.
+fn decode_message_error(error: &Value) -> Option<MessageError> {
+    let message = error
         .pointer("/data/message")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or_else(|| decode_error(error))
+        .or_else(|| decode_error(error))?;
+    Some(MessageError::new(
+        message_error_kind(error.get("name").and_then(Value::as_str)),
+        message,
+    ))
+}
+
+/// The V1→V2 error-type table (`migrateError`): the name becomes the same V2
+/// `type` the upstream migration writes for it, so a V1 session classifies
+/// exactly like its migrated shape.
+fn message_error_kind(name: Option<&str>) -> MessageErrorKind {
+    let v2_type = match name {
+        Some("ProviderAuthError") => "provider.auth",
+        Some("ContentFilterError") => "provider.content-filter",
+        Some("ContextOverflowError") => "provider.invalid-request",
+        Some("StructuredOutputError" | "MessageOutputLengthError") => "provider.invalid-output",
+        Some("MessageAbortedError") => "aborted",
+        Some("APIError") => "provider.error",
+        _ => "unknown",
+    };
+    MessageErrorKind::of_type(Some(v2_type))
 }
 
 fn decode_role(role: Option<&str>) -> MessageRole {
@@ -915,9 +942,11 @@ mod tests {
         );
     }
 
-    /// A message's recorded failure decodes onto the neutral message: the
-    /// wrapped `AssistantError` arm (`{name, data:{message}}`) and the bare
-    /// `message` shape both normalize, and a missing/null error stays `None`.
+    /// A message's recorded failure decodes onto the neutral message with the
+    /// kind the upstream V1→V2 migration would give it (ADR-0120): the `name`
+    /// goes through `migrateError`'s table (`aborted`, `provider.auth`, …), the
+    /// wrapped `AssistantError` arm and the bare `message` shape both
+    /// normalize, and a missing/null error stays `None`.
     #[test]
     fn message_errors_decode_onto_the_neutral_message() {
         let decode_one = |error: Value| {
@@ -934,27 +963,48 @@ mod tests {
                 .messages
                 .remove(0)
         };
+        let named =
+            |name: &str, message: &str| serde_json::json!({"name": name, "data": {"message": message}});
 
-        assert_eq!(
-            decode_one(serde_json::json!({
-                "name": "UnknownError",
-                "data": {"message": "Provider is not available", "ref": "x"},
-            }))
+        // The one kind the ending table classifies: an interrupted step.
+        let aborted = decode_one(named("MessageAbortedError", "The operation was aborted."))
             .error
-            .as_deref(),
-            Some("Provider is not available"),
-            "the wrapped AssistantError arm normalizes"
-        );
+            .expect("the wrapped aborted arm carries an error");
+        assert_eq!(aborted.kind, MessageErrorKind::Aborted);
+        assert_eq!(aborted.message, "The operation was aborted.");
+
+        // Every other V1 name keeps the V2 type `migrateError` writes for it —
+        // the kind is carried, never guessed into a bucket.
+        for (name, v2_type) in [
+            ("ProviderAuthError", "provider.auth"),
+            ("ContentFilterError", "provider.content-filter"),
+            ("ContextOverflowError", "provider.invalid-request"),
+            ("StructuredOutputError", "provider.invalid-output"),
+            ("MessageOutputLengthError", "provider.invalid-output"),
+            ("APIError", "provider.error"),
+            ("UnknownError", "unknown"),
+        ] {
+            let decoded = decode_one(named(name, "boom"))
+                .error
+                .expect("a named error carries an error");
+            assert_eq!(
+                decoded.kind,
+                MessageErrorKind::Other(v2_type.to_string()),
+                "{name} must migrate to {v2_type}"
+            );
+            assert_eq!(decoded.message, "boom");
+        }
+
         assert_eq!(
             decode_one(serde_json::json!({"message": "bare failure"}))
                 .error
-                .as_deref(),
-            Some("bare failure"),
-            "a top-level message normalizes"
+                .expect("a top-level message normalizes"),
+            MessageError::unclassified("bare failure"),
+            "a top-level message normalizes to an unclassified failure"
         );
         assert_eq!(
-            decode_one(serde_json::json!("plain string")).error.as_deref(),
-            Some("plain string")
+            decode_one(serde_json::json!("plain string")).error,
+            Some(MessageError::unclassified("plain string"))
         );
         assert!(
             decode_one(Value::Null).error.is_none(),
