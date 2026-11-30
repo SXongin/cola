@@ -483,6 +483,7 @@ async fn switch_reeswitch_line_carries_the_pending_status() {
         metadata: None,
         always: vec![],
         always_supported: true,
+        decision: Default::default(),
     }]);
     let (app, platform, _dir) = build_reeswitch_app(backend).await;
 
@@ -523,6 +524,7 @@ async fn switch_reeswitch_line_reports_a_pending_already_on_its_own_card() {
         metadata: None,
         always: vec![],
         always_supported: true,
+        decision: Default::default(),
     }]);
     backend.given_sessions(vec![list_session("ses_own1", "本项目会话", "/work/cola", 500)]);
     let (app, platform) = build_app(cfg, backend).await;
@@ -1305,6 +1307,7 @@ async fn switch_card_mapped_adopt_with_content_still_patches_compact() {
         metadata: None,
         always: vec![],
         always_supported: true,
+        decision: Default::default(),
     }]);
     let (app, platform) = build_app(cfg, backend).await;
     let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());

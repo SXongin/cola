@@ -34,6 +34,7 @@ async fn configured_default_marks_a_fresh_session_and_answers_permissions() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
     let (app, platform) = build_app(cfg, mock).await;
@@ -78,6 +79,114 @@ async fn configured_default_marks_a_fresh_session_and_answers_permissions() {
             }
         }),
         "no permission card should be sent for an auto-accept session: {sent:?}"
+    );
+}
+
+/// #1094: an Explicit decision (a browser authorization) is outside
+/// `/autoaccept` — the flag does not answer it, the card is surfaced instead.
+#[tokio::test]
+async fn an_explicit_permission_surfaces_a_card_even_with_auto_accept_on() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(&dir.path().join("sessions.json"));
+    cfg.bridge.default_auto_accept = true;
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_browser".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("browser_auth".into()),
+        patterns: vec!["https://example.com".into()],
+        metadata: None,
+        always: Vec::new(),
+        always_supported: false,
+        decision: crate::backend::types::PermissionDecision::Explicit,
+    }]);
+    let perm_calls = mock.reply_permission_calls.clone();
+    let (app, platform) = build_app(cfg, mock).await;
+
+    app.handle_message(incoming(
+        "msg_1".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "hi".into(),
+        None,
+    ))
+    .await;
+    tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.permission
+                .poll_interval_ms
+                .store(50, std::sync::atomic::Ordering::Relaxed);
+            let _ = app.permission.poll_loop(&app.flow_handles()).await;
+        }
+    });
+    wait_for_first_poll_pass(&app.permission.poll_passes, "the request sweep").await;
+
+    assert!(
+        perm_calls.lock().await.is_empty(),
+        "an Explicit request is the user's decision, never the flag's"
+    );
+    let sent = platform.calls.lock().await.clone();
+    assert!(
+        sent.iter().any(|call| {
+            if let PlatformCall::SendCard { card, .. } = call {
+                card.to_string().contains("🔐 权限请求")
+            } else {
+                false
+            }
+        }),
+        "the request must surface a card instead: {sent:?}"
+    );
+}
+
+/// The operator's 2026-11-30 decision: an MCP tool call keeps the ordinary
+/// decision surface, so `/autoaccept` answers it like any other permission.
+#[tokio::test]
+async fn auto_accept_answers_an_mcp_tool_call_permission() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(&dir.path().join("sessions.json"));
+    cfg.bridge.default_auto_accept = true;
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_mcp".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("mcp_tool_call".into()),
+        patterns: vec!["codex-apps · write_record".into()],
+        metadata: None,
+        always: Vec::new(),
+        always_supported: false,
+        decision: Default::default(),
+    }]);
+    let perm_calls = mock.reply_permission_calls.clone();
+    let (app, _platform) = build_app(cfg, mock).await;
+
+    app.handle_message(incoming(
+        "msg_1".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "hi".into(),
+        None,
+    ))
+    .await;
+    tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.permission
+                .poll_interval_ms
+                .store(50, std::sync::atomic::Ordering::Relaxed);
+            let _ = app.permission.poll_loop(&app.flow_handles()).await;
+        }
+    });
+    wait_for_first_poll_pass(&app.permission.poll_passes, "the request sweep").await;
+
+    assert_eq!(
+        perm_calls.lock().await.clone(),
+        vec![("per_mcp".to_string(), "once".to_string())],
+        "an MCP tool call is an ordinary permission (operator decision, #1094)"
     );
 }
 

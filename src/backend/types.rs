@@ -630,6 +630,12 @@ pub enum UncollectableReason {
     /// The answer is secret; a shared card would expose it, and cola has no
     /// private input channel.
     SecretInput,
+    /// The form carries nothing cola can collect (an empty requested schema,
+    /// an unexpressible OpenAI field shape, or a privileged approval whose
+    /// kind has no surface here). The request is not declined for the user:
+    /// the card explains that it must be answered in the host client (issue
+    /// #1094).
+    ActionRequired,
 }
 
 /// What a pending form/question request is scoped to. A Session-scoped
@@ -836,10 +842,75 @@ pub struct PermissionRequest {
     /// model names the decision by its scope, never by a client's wire value.
     #[serde(default = "always_supported_default")]
     pub always_supported: bool,
+    /// Which decisions this request may be answered with, and whether
+    /// `/autoaccept` may answer it (issue #1094). Defaults to
+    /// [`PermissionDecision::Ordinary`]: every existing backend keeps the
+    /// ordinary once/always/reject ask.
+    #[serde(default)]
+    pub decision: PermissionDecision,
 }
 
 fn always_supported_default() -> bool {
     true
+}
+
+/// The decision surface a permission ask owns (issue #1094).
+///
+/// Most asks are [`Self::Ordinary`]. A **privileged** approval — a Codex MCP
+/// tool call, a browser sign-in — is still a real decision, but it is the
+/// user's alone: Auto-Accept must never answer it, because the delegated
+/// decision would grant an individual tool/browser action the user has not
+/// seen (ADR-0101's scope, issue #1054). A request cola cannot express at all
+/// on a shared card ([`Self::DenyOnly`]) keeps only the reject control.
+///
+/// The variant travels in the neutral model, never inferred from a client's
+/// action name: an adapter names the decision, the surface owns how to render
+/// it (ADR-0107).
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    /// Allow once / allow always (when advertised) / reject. `/autoaccept`
+    /// may answer it.
+    #[default]
+    Ordinary,
+    /// Allow once / allow always (when advertised) / reject, but never
+    /// automatically: the approval is privileged, so the user must answer it.
+    Explicit,
+    /// No approval can be expressed here (a host-only flow): the surface
+    /// offers only reject.
+    DenyOnly,
+}
+
+impl PermissionDecision {
+    /// Whether `/autoaccept` may answer a request carrying this decision.
+    pub fn auto_acceptable(self) -> bool {
+        matches!(self, Self::Ordinary)
+    }
+
+    /// Whether the surface may offer an approval control at all.
+    pub fn approvable(self) -> bool {
+        !matches!(self, Self::DenyOnly)
+    }
+
+    /// The stable spelling a card callback carries, so a rebuild from a
+    /// callback value keeps the decision it was rendered with.
+    pub fn callback_key(self) -> &'static str {
+        match self {
+            Self::Ordinary => "ordinary",
+            Self::Explicit => "explicit",
+            Self::DenyOnly => "deny_only",
+        }
+    }
+
+    /// Parse [`Self::callback_key`]; a missing or unknown value is the
+    /// ordinary decision (a card from an older build never carried one).
+    pub fn from_callback_key(key: Option<&str>) -> Self {
+        match key {
+            Some("explicit") => Self::Explicit,
+            Some("deny_only") => Self::DenyOnly,
+            _ => Self::Ordinary,
+        }
+    }
 }
 
 impl PermissionRequest {
@@ -1131,6 +1202,7 @@ mod tests {
             metadata: None,
             always: Vec::new(),
             always_supported: true,
+            decision: Default::default(),
         };
         assert_eq!(PERMISSION_TARGET_MAX_CHARS, 3000);
         assert!(

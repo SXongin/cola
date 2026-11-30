@@ -570,6 +570,17 @@ const PERMISSION_VIEWS: &[(&str, PermissionView)] = &[
     ),
     ("task", view(Some(ToolFamily::Launch), "🤖", "调用子代理", false)),
     ("question", view(Some(ToolFamily::Ask), "❓", "向你提问", false)),
+    // Privileged Codex approvals (issue #1094), projected onto the permission
+    // surface rather than a zero-field form.
+    (
+        "mcp_tool_call",
+        view(Some(ToolFamily::Vendor), "🧰", "运行 MCP 工具", false),
+    ),
+    (
+        "browser_auth",
+        view(Some(ToolFamily::Fetch), "🌐", "授权浏览器站点", false),
+    ),
+    ("user_verification", view(None, "🛡️", "完成设备验证", false)),
     ("read", view(Some(ToolFamily::Read), "📖", "读取文件", false)),
     (
         "write",

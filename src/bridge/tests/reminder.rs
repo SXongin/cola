@@ -25,6 +25,7 @@ fn permission(request_id: &str, session_id: &str) -> crate::backend::types::Perm
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }
 }
 

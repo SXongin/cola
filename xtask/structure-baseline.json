@@ -292,8 +292,8 @@
       "path": "src/bridge/request/kind.rs",
       "function": "impl RequestKind for PermissionKind",
       "metric": "too_many_lines",
-      "value": 470,
-      "body": "6d37d32c5559cd6e"
+      "value": 462,
+      "body": "bc41464f1e8437c2"
     },
     {
       "path": "src/bridge/request/kind.rs",

@@ -3429,6 +3429,7 @@ mod tests {
             metadata: None,
             always: vec![],
             always_supported: true,
+            decision: Default::default(),
         })
     }
 

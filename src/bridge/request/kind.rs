@@ -432,42 +432,15 @@ impl RequestKind for PermissionKind {
         // Auto-Accept is a delegation of the decision, not a surface: it
         // returns before the companion step and renders no card. A target past
         // the card budget is approved unseen, and the log line names its length
-        // — that record is what keeps the decision auditable without a card
-        // (#892).
-        match should_auto_accept(flow, &handles.sessions, &handles.backend, &sid, dir).await {
+        // — that record is what keeps the decision auditable without a card (#892).
+        match should_auto_accept(flow, &handles.sessions, &handles.backend, &sid, dir, p.decision).await {
             AutoAcceptFlag::On => {}
             AutoAcceptFlag::Off | AutoAcceptFlag::Capped => return Prepared::NotHandled,
             // Unknown: retry rather than surface a card the toggle may have
             // replaced (see `should_auto_accept`).
             AutoAcceptFlag::Unknown => return Prepared::Retry,
         }
-        match handles
-            .backend
-            .clone()
-            .for_directory(dir)
-            .reply_permission(&sid, &p.request_id, "once")
-            .await
-        {
-            Ok(()) => {
-                tracing::info!(
-                    "Auto-accepted permission {} on session {} ({})",
-                    p.request_id,
-                    sid,
-                    p.permission.as_deref().unwrap_or("?")
-                );
-                log_unshowable_auto_accept(p);
-                flow.note_autoaccept_success(&p.request_id).await;
-                Prepared::Handled
-            }
-            // The request is still pending: hand it back to the sweep instead
-            // of retiring it in `seen` with no card (see `Prepared::Retry`).
-            // The latch WARNs the first failure and DEBUGs identical repeats
-            // (ADR-0048) — a broken reply path must not flood the log.
-            Err(e) => {
-                flow.note_autoaccept_failure(&p.request_id, &e).await;
-                Prepared::Retry
-            }
-        }
+        auto_accept_permission(flow, handles, dir, p, &sid).await
     }
 
     async fn add_inline(
@@ -506,17 +479,7 @@ impl RequestKind for PermissionKind {
         let PendingRequest::Permission(p) = req else {
             return serde_json::json!({});
         };
-        let companion = flow.companion_for(req);
-        let body = describe_permission_for(p, companion.as_ref());
-        let summary_digest = companion.as_ref().map(|_| patterns_target_digest(p));
-        crate::feishu::card::question::build_permission_card(
-            p.session_id.as_deref().unwrap_or(""),
-            &p.request_id,
-            &body,
-            dir,
-            p.always_supported,
-            summary_digest,
-        )
+        permission_card(flow, p, dir)
     }
 
     fn summary(&self, flow: &RequestFlow, req: &PendingRequest) -> String {
@@ -703,10 +666,11 @@ impl RequestKind for PermissionKind {
                     .await,
                 );
             };
-            let card = crate::feishu::card::question::build_fallback_permission_card(
+            let card = fallback_card_from_callback(
+                value,
                 session_id,
                 req_id,
-                directory.unwrap_or(""),
+                directory,
                 &summary,
                 always_supported,
                 risk_digest.unwrap_or_default(),
@@ -724,16 +688,7 @@ impl RequestKind for PermissionKind {
         // "autoaccept" as a reply; `set_auto_accept` approves the pending ones
         // with "once" and flips the cola-side flag.
         if reply == "autoaccept" {
-            let dir = match directory {
-                Some(d) => d.to_string(),
-                None => handles
-                    .sessions
-                    .store
-                    .lock()
-                    .await
-                    .directory_for_session(session_id)
-                    .unwrap_or_default(),
-            };
+            let dir = action_directory(directory, handles, session_id).await;
             let mut cached = None;
             if flow.try_mark_answered(&handles.requests, req_id).await {
                 // The reply below unblocks the turn; reserve the mode receipt's
@@ -1196,7 +1151,14 @@ async fn should_auto_accept(
     backend: &Arc<dyn crate::backend::Backend>,
     session_id: &str,
     directory: &str,
+    decision: crate::backend::types::PermissionDecision,
 ) -> AutoAcceptFlag {
+    // A privileged request is the user's decision: `/autoaccept` must never
+    // answer a browser authorization or a host-only verification. Returning
+    // Off surfaces the ordinary card without walking the parent chain.
+    if !decision.auto_acceptable() {
+        return AutoAcceptFlag::Off;
+    }
     // The walk calls `session_info`, which has no timeout of its own; it runs in
     // the sweep before any surface exists, so a half-open server would freeze
     // permission surfacing for every session. Bound it like the companion and
@@ -1430,6 +1392,12 @@ async fn approve_pending_inner(
     let mut approved = Vec::new();
     for p in &perms {
         // Match the session itself or a sub-task child (its parent chain).
+        // A privileged approval (`browser_auth`, `mcp_tool_call`, a host-only
+        // verification) is outside `/autoaccept`: enabling the flag must leave
+        // it pending for the user (issue #1054).
+        if !p.decision.auto_acceptable() {
+            continue;
+        }
         let sid = p.session_id.clone().unwrap_or_default();
         if !session_belongs_to(sessions, backend, &sid, session_id, directory).await {
             continue;
@@ -1742,6 +1710,7 @@ async fn recover_from_risk_mismatch(
             dir,
             &card_summary,
             p.always_supported,
+            p.decision,
             digest,
             loss,
         )),
@@ -1869,6 +1838,110 @@ fn question_surface(
             paint.open,
             &paint.drafts,
         )
+    }
+}
+
+/// Answer one auto-accepted permission with the ordinary "once" reply and
+/// record the outcome. Extracted from `PermissionKind::prepare` so the
+/// auto-accept decision and the reply keep one home each.
+async fn auto_accept_permission(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    dir: &str,
+    p: &crate::backend::types::PermissionRequest,
+    sid: &str,
+) -> Prepared {
+    match handles
+        .backend
+        .clone()
+        .for_directory(dir)
+        .reply_permission(sid, &p.request_id, "once")
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                "Auto-accepted permission {} on session {} ({})",
+                p.request_id,
+                sid,
+                p.permission.as_deref().unwrap_or("?")
+            );
+            log_unshowable_auto_accept(p);
+            flow.note_autoaccept_success(&p.request_id).await;
+            Prepared::Handled
+        }
+        // The request is still pending: hand it back to the sweep instead of
+        // retiring it in `seen` with no card (see `Prepared::Retry`). The latch
+        // WARNs the first failure and DEBUGs identical repeats (ADR-0048) — a
+        // broken reply path must not flood the log.
+        Err(e) => {
+            flow.note_autoaccept_failure(&p.request_id, &e).await;
+            Prepared::Retry
+        }
+    }
+}
+
+/// Rebuild a fallback card from the click's own callback. The callback carries
+/// the decision it was rendered with, so a rebuild cannot re-introduce a
+/// control the surface withheld (issue #1094).
+#[allow(clippy::too_many_arguments)] // the callback's routing triple and its paint
+fn fallback_card_from_callback(
+    value: &serde_json::Value,
+    session_id: &str,
+    req_id: &str,
+    directory: Option<&str>,
+    summary: &str,
+    always_supported: bool,
+    digest: u64,
+    loss: FallbackLoss,
+) -> serde_json::Value {
+    let decision = crate::backend::types::PermissionDecision::from_callback_key(
+        value.get("permission_decision").and_then(|v| v.as_str()),
+    );
+    crate::feishu::card::question::build_fallback_permission_card(
+        session_id,
+        req_id,
+        directory.unwrap_or(""),
+        summary,
+        always_supported,
+        decision,
+        digest,
+        loss,
+    )
+}
+
+/// The standalone permission card for one request: its body (with the
+/// companion summary when one was delivered) and the decision controls.
+fn permission_card(
+    flow: &RequestFlow,
+    p: &crate::backend::types::PermissionRequest,
+    dir: &str,
+) -> serde_json::Value {
+    let companion = flow.companion_for(&PendingRequest::Permission(p.clone()));
+    let body = describe_permission_for(p, companion.as_ref());
+    let summary_digest = companion.as_ref().map(|_| patterns_target_digest(p));
+    crate::feishu::card::question::build_permission_card(
+        p.session_id.as_deref().unwrap_or(""),
+        &p.request_id,
+        &body,
+        dir,
+        p.always_supported,
+        p.decision,
+        summary_digest,
+    )
+}
+
+/// The directory a permission click answers in: the callback's when it has
+/// one, else the session's own (a card from before the directory rode it).
+async fn action_directory(directory: Option<&str>, handles: &FlowHandles, session_id: &str) -> String {
+    match directory {
+        Some(directory) => directory.to_string(),
+        None => handles
+            .sessions
+            .store
+            .lock()
+            .await
+            .directory_for_session(session_id)
+            .unwrap_or_default(),
     }
 }
 
@@ -2041,15 +2114,8 @@ impl RequestKind for QuestionKind {
         // server/message/directory context plus the shared-connection caveat
         // (ADR-0103). A session-backed form keeps its ordinary card (and its
         // uncollectable variant), unchanged.
-        if !q.is_location()
-            && let Some(reason) = q.uncollectable
-        {
-            return crate::feishu::card::question::build_uncollectable_card(
-                reason,
-                &q.id,
-                &q.session_id,
-                dir,
-            );
+        if !q.is_location() && q.uncollectable.is_some() {
+            return crate::feishu::card::question::build_uncollectable_card(q, dir);
         }
         let paint = crate::bridge::question::QuestionPaint::blank(q.questions.len());
         question_surface(q, dir, &paint)
@@ -3093,8 +3159,20 @@ pub(crate) fn describe_permission(p: &crate::backend::types::PermissionRequest) 
         }
     }
 
-    s.push_str("\nAI 想要执行这个操作，是否允许？");
+    s.push_str(permission_ask_line(p.decision));
     s
+}
+
+/// The closing ask a permission body renders. A host-only request has no
+/// approval on this surface — the card's only control is reject — so the ask
+/// must not promise one (issue #1094).
+fn permission_ask_line(decision: crate::backend::types::PermissionDecision) -> &'static str {
+    if decision.approvable() {
+        "\nAI 想要执行这个操作，是否允许？"
+    } else {
+        "\n该请求需要在 Desktop 或原始客户端完成，cola 无法在这里代答；\
+         你可以在那边处理，或在这里拒绝。"
+    }
 }
 
 /// The character count of the body `describe_permission` renders, after the
@@ -3198,6 +3276,7 @@ mod tests {
             metadata: Some(metadata),
             always: vec![],
             always_supported: true,
+            decision: Default::default(),
         }
     }
 
@@ -3352,6 +3431,7 @@ Index: /proj/src/main.rs
             metadata: None,
             always: vec![],
             always_supported: true,
+            decision: Default::default(),
         };
         let rendered = describe_permission(&p);
         assert!(
@@ -3390,6 +3470,7 @@ Index: /proj/src/main.rs
             metadata: None,
             always: vec![],
             always_supported: true,
+            decision: Default::default(),
         };
         let bare = rendered_permission_chars(&p);
         assert!(
@@ -3432,6 +3513,7 @@ Index: /proj/src/main.rs
             metadata: Some(serde_json::json!({ "cwd": "" })),
             always: vec![],
             always_supported: true,
+            decision: Default::default(),
         };
         assert_eq!(
             rendered_permission_chars(&p),
@@ -3487,6 +3569,7 @@ Index: /proj/src/main.rs
             })),
             always: vec![],
             always_supported: true,
+            decision: Default::default(),
         };
         assert!(
             rendered_permission_chars(&p) > crate::backend::PERMISSION_BODY_MAX_CHARS,
@@ -3537,6 +3620,7 @@ Index: /proj/src/main.rs
             })),
             always: vec![],
             always_supported: true,
+            decision: Default::default(),
         };
         assert!(
             p.total_target_len() > crate::backend::PERMISSION_TARGET_MAX_CHARS,

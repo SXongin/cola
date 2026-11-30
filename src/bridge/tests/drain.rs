@@ -1339,6 +1339,7 @@ async fn pending_permission_app() -> (
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());

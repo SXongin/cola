@@ -354,6 +354,7 @@ mod tests {
                 metadata: None,
                 always: Vec::new(),
                 always_supported: true,
+                decision: Default::default(),
             },
             crate::backend::types::PermissionRequest {
                 request_id: "per_long".into(),
@@ -363,6 +364,7 @@ mod tests {
                 metadata: None,
                 always: Vec::new(),
                 always_supported: true,
+                decision: Default::default(),
             },
         ]);
 
@@ -553,6 +555,7 @@ mod tests {
                 metadata: None,
                 always: vec![],
                 always_supported: true,
+                decision: Default::default(),
             },
             PermissionRequest {
                 request_id: "req_other".into(),
@@ -562,6 +565,7 @@ mod tests {
                 metadata: None,
                 always: vec![],
                 always_supported: true,
+                decision: Default::default(),
             },
         ]);
         mock.ask_questions(vec![

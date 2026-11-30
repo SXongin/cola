@@ -15,6 +15,7 @@ async fn permission_poller_sends_card_and_card_action_replies() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let (app, _platform) = build_app(cfg, backend).await;
 
@@ -390,6 +391,7 @@ async fn inline_permission_click_carries_the_receipt_in_the_ack() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let (app, platform) = build_app(cfg, backend).await;
 
@@ -647,6 +649,7 @@ async fn permission_poller_recovers_when_a_list_call_hangs() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     // The first list call hangs forever, like a request in flight when the
     // server was SIGTERM'd; later calls serve normally.
@@ -697,6 +700,7 @@ async fn autoaccept_toggle_on_permission_card_flips_flag_and_approves() {
             metadata: None,
             always: Vec::new(),
             always_supported: true,
+            decision: Default::default(),
         },
         // A second, already-pending request for the same session — the
         // toggle approves it too and must drop its inline section in the
@@ -711,6 +715,7 @@ async fn autoaccept_toggle_on_permission_card_flips_flag_and_approves() {
             metadata: Some(serde_json::json!({ "filepath": "src/main.rs" })),
             always: Vec::new(),
             always_supported: true,
+            decision: Default::default(),
         },
     ]);
     let perm_calls = backend.reply_permission_calls.clone();
@@ -1114,6 +1119,42 @@ async fn autoaccept_approval_claims_the_requests_it_answers() {
     );
 }
 
+/// #1094: `/autoaccept on` answers the pending requests it may answer, but a
+/// host-only / user-only decision (an Explicit browser authorization) stays
+/// pending for its card.
+#[tokio::test]
+async fn autoaccept_skips_an_explicit_pending_permission() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_explicit".into(),
+        session_id: Some("ses_1".into()),
+        permission: Some("browser_auth".into()),
+        patterns: vec!["https://example.com".into()],
+        metadata: None,
+        always: Vec::new(),
+        always_supported: false,
+        decision: crate::backend::types::PermissionDecision::Explicit,
+    }]);
+    let backend = Arc::new(backend);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform).unwrap());
+    seed_session(&app, "ses_1", "/work").await;
+
+    let approved = app.core.approve_pending_for_session("ses_1", "/work").await;
+
+    assert!(
+        approved.is_empty(),
+        "an Explicit request is never approved by enabling the flag"
+    );
+    assert!(
+        !backend.replied_permissions.lock().await.contains("per_explicit"),
+        "the request must stay pending"
+    );
+}
+
 /// A standalone permission card (no accumulator, no card handle) must keep its
 /// `sent_cards` entry when `/autoaccept on` approves it: clearing it would
 /// strand the card's live buttons. `mark_stale_cards` owns that lifecycle and
@@ -1188,6 +1229,7 @@ async fn auto_accept_session_answers_permission_without_card() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
     let reply_sessions = mock.reply_permission_sessions.clone();
@@ -1269,6 +1311,7 @@ async fn autoaccept_on_approves_already_pending_permission() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
     let (app, _platform) = build_app(cfg, mock).await;
@@ -1331,6 +1374,7 @@ async fn autoaccept_on_approves_child_session_permission() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     mock.with_session_parent("ses_child", "ses_test");
     let perm_calls = mock.reply_permission_calls.clone();
@@ -1383,6 +1427,7 @@ async fn a_childs_approval_still_rehomes_to_the_parents_card() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     });
     backend.with_session_parent("ses_child", "ses_test");
     // The parent's read names the child as a launched run: the run's identity
@@ -1599,6 +1644,7 @@ async fn separate_permission_card_sent_into_topic_for_topic_session() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let (app, platform) = build_app(cfg, backend).await;
 
@@ -1668,6 +1714,7 @@ fn perm_req(id: &str, session: &str, pattern: &str) -> crate::backend::types::Pe
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }
 }
 
@@ -3730,6 +3777,7 @@ async fn an_over_budget_permission_surfaces_with_a_post_companion_and_approves()
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -3850,6 +3898,7 @@ async fn a_body_overflow_summary_allow_is_proven_by_the_delivered_description() 
         metadata: Some(serde_json::json!({ "command": "y".repeat(200) })),
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     };
     assert_eq!(
         crate::bridge::request::kind::permission_overflow(&request),
@@ -3930,6 +3979,7 @@ async fn an_over_budget_diff_permission_takes_the_body_companion() {
         })),
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     };
     assert_eq!(
         crate::bridge::request::kind::permission_overflow(&request),
@@ -3988,6 +4038,7 @@ async fn a_normal_diff_permission_stays_on_the_card_and_needs_no_companion() {
         })),
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     };
     assert_eq!(
         crate::bridge::request::kind::permission_overflow(&request),
@@ -4052,6 +4103,7 @@ async fn a_stale_companion_digest_is_refused_at_the_click() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -4125,6 +4177,7 @@ async fn a_sweep_replaces_a_stale_companion_record_before_surfacing() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     };
     let mut backend = MockBackend::new(realistic_parts());
     backend.ask_permissions(vec![request.clone()]);
@@ -4266,6 +4319,7 @@ async fn an_over_budget_permission_without_a_reply_target_sends_the_companion_in
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -4408,6 +4462,7 @@ async fn an_over_budget_permission_without_a_card_target_is_refused() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -4446,6 +4501,7 @@ async fn a_definitely_failed_post_falls_to_a_file_companion() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -4508,6 +4564,7 @@ async fn an_ambiguous_companion_send_surfaces_the_fallback_card_and_is_not_retri
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -4611,6 +4668,7 @@ async fn an_allow_click_on_an_uncertain_companion_is_refused() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -4688,6 +4746,7 @@ async fn an_ambiguous_file_after_a_definite_post_failure_is_uncertain() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -4768,6 +4827,7 @@ async fn an_empty_companion_message_id_is_not_a_delivery() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     backend
         .fail_reply_permission_count
@@ -4814,6 +4874,7 @@ async fn an_over_budget_allow_result_card_names_the_target() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let (app, _platform) = build_app(cfg, backend).await;
     seed_live_card(&app, "ses_test", "om_live").await;
@@ -4879,6 +4940,7 @@ async fn an_over_budget_post_body_falls_to_a_file_companion() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -5104,6 +5166,7 @@ async fn an_over_summed_permission_surfaces_with_a_companion() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -5163,6 +5226,7 @@ async fn a_body_overflow_also_takes_the_companion_lane() {
         metadata: Some(serde_json::json!({ "command": "y".repeat(200) })),
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -5230,6 +5294,7 @@ async fn a_failed_companion_and_failed_fallback_send_keep_the_request_retryable(
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -5309,6 +5374,7 @@ async fn auto_accept_approves_an_unshowable_permission() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, platform) = build_app(cfg, backend).await;
@@ -5401,6 +5467,7 @@ async fn autoaccept_on_approves_an_already_pending_unshowable_permission() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -5443,6 +5510,7 @@ async fn autoaccept_on_with_an_unwritable_store_approves_nothing() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -5488,6 +5556,7 @@ async fn a_failed_auto_accept_of_an_unshowable_permission_is_retried() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     backend
         .fail_reply_permission_count
@@ -5568,6 +5637,7 @@ async fn an_unknown_auto_accept_flag_never_declines_an_unshowable_permission() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     backend.fail_session_infos(1);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -5629,6 +5699,7 @@ async fn an_unknown_auto_accept_flag_retries_a_showable_permission() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     backend.fail_session_infos(1);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -5746,6 +5817,7 @@ async fn a_permission_toggle_whose_flag_write_fails_approves_nothing() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let perm_calls = backend.reply_permission_calls.clone();
     let (app, _platform) = build_app(cfg, backend).await;
@@ -5818,6 +5890,7 @@ async fn a_failing_auto_accept_warns_once_then_debugs_and_reports_recovery() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     backend.fail_permission_replies(2);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);

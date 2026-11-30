@@ -12081,6 +12081,7 @@ Index: /x/src/main.rs
                 metadata: None,
                 always: Vec::new(),
                 always_supported: true,
+                decision: Default::default(),
             },
             "/work",
         )
@@ -12313,6 +12314,7 @@ Index: /x/src/main.rs
                 metadata: None,
                 always: Vec::new(),
                 always_supported: true,
+                decision: Default::default(),
             },
             "/work",
         )
