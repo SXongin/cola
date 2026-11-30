@@ -33,7 +33,7 @@ const WORK: &str = "/work/cola";
 /// The Feishu question card's session-scope note, mirrored as text so this
 /// adapter test does not import the platform layer; the platform's own test
 /// pins the real constant.
-const SESSION_SCOPE_NOTE: &str = "🔁 始终允许：本会话内后续同类请求将自动批准";
+const ALWAYS_SCOPE_NOTE: &str = "🔁 始终允许：按服务端提供的范围记住该选择";
 
 async fn connect(url: &str) -> CodexClient {
     let endpoint = Endpoint::parse(url).expect("endpoint");
@@ -3290,8 +3290,8 @@ async fn a_tui_command_approval_is_answered_from_the_feishu_card() {
         "the advertised decision is offered: {card}"
     );
     assert!(
-        text.contains(SESSION_SCOPE_NOTE),
-        "the card explains the session scope: {card}"
+        text.contains(ALWAYS_SCOPE_NOTE),
+        "the card explains the persistent scope: {card}"
     );
 
     let once = button_value(&card, "once").expect("the allow-once button");
@@ -3601,7 +3601,7 @@ async fn a_permission_grant_offers_only_what_cola_can_express() {
         "the session decision was not advertised, so it is not offered: {card}"
     );
     assert!(
-        !text.contains(SESSION_SCOPE_NOTE),
+        !text.contains(ALWAYS_SCOPE_NOTE),
         "no scope copy for a decision the card does not offer: {card}"
     );
 

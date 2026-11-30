@@ -27,10 +27,12 @@ pub(crate) const NUMERIC_INPUT_MAX_CHARS: usize = 40;
 /// value keep the raw text.
 const CUSTOM_ANSWER_LABEL_CHARS: usize = 20;
 
-/// The copy that explains what the session-scoped Always button means. Pinned
-/// here, beside the button, so the card cannot describe a scope it does not
-/// offer — and an adapter never writes UI copy.
-pub(crate) const SESSION_ALWAYS_NOTE: &str = "🔁 始终允许：本会话内后续同类请求将自动批准";
+/// The copy that explains what the Always button means. Pinned here, beside
+/// the button, so the card cannot describe a scope it does not offer — and an
+/// adapter never writes UI copy. The scope is the request's own (`session` or
+/// `always`); the card says "按服务端提供的范围" rather than claiming session
+/// for a permanent offer.
+pub(crate) const ALWAYS_SCOPE_NOTE: &str = "🔁 始终允许：按服务端提供的范围记住该选择";
 
 use super::vocab::PERMISSION_ASK;
 
@@ -88,7 +90,7 @@ fn permission_control_elements(
     let (session_scope, auto_acceptable) = permission_control_plan(always_supported, decision);
     let mut elements = Vec::new();
     if session_scope {
-        elements.push(json!({ "tag": "markdown", "content": SESSION_ALWAYS_NOTE }));
+        elements.push(json!({ "tag": "markdown", "content": ALWAYS_SCOPE_NOTE }));
     }
     elements.push(json!({
         "tag": "button",
@@ -497,7 +499,7 @@ pub(crate) fn permission_block_estimate(
     let routing = json_escaped_len(request_id) + json_escaped_len(session_id) + json_escaped_len(directory);
     let buttons = permission_button_count(always_supported, decision);
     let note = if always_supported {
-        json_escaped_len(&CardMarkdown::new().element(SESSION_ALWAYS_NOTE)) + 60
+        json_escaped_len(&CardMarkdown::new().element(ALWAYS_SCOPE_NOTE)) + 60
     } else {
         0
     };
@@ -2784,7 +2786,7 @@ mod tests {
         assert!(
             elements
                 .iter()
-                .any(|element| element["content"] == SESSION_ALWAYS_NOTE),
+                .any(|element| element["content"] == ALWAYS_SCOPE_NOTE),
             "the session scope copy is on the card"
         );
         // The Auto-Accept toggle carries the session id so it can flip the flag.
@@ -2817,7 +2819,7 @@ mod tests {
         assert!(
             !elements
                 .iter()
-                .any(|element| element["content"] == SESSION_ALWAYS_NOTE),
+                .any(|element| element["content"] == ALWAYS_SCOPE_NOTE),
             "no scope copy without the decision: {card}"
         );
     }

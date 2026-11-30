@@ -74,10 +74,15 @@ pub(super) fn permission_result(
         "mcp_tool_call" => Some(match reply {
             "once" => Ok(json!({ "action": "accept" })),
             // The session scope is echoed only when this request offered it.
-            "always" if always_offered => Ok(json!({
-                "action": "accept",
-                "_meta": { "persist": "session" },
-            })),
+            "always" if always_offered => {
+                let persist = ElicitationMeta::parse(params.get("_meta"))
+                    .offered_persist()
+                    .unwrap_or("session");
+                Ok(json!({
+                    "action": "accept",
+                    "_meta": { "persist": persist },
+                }))
+            }
             "always" => {
                 tracing::warn!(
                     "codex mcp_tool_call did not offer a session decision; declining instead of approximating"
@@ -91,7 +96,10 @@ pub(super) fn permission_result(
         // flow; the credential stays on the host, so there is no `content`.
         "browser_auth" => Some(match reply {
             "once" => Ok(accept(params, None)),
-            "always" if always_offered => Ok(accept(params, Some("session"))),
+            "always" if always_offered => Ok(accept(
+                params,
+                ElicitationMeta::parse(params.get("_meta")).offered_persist(),
+            )),
             "always" => {
                 tracing::warn!(
                     "codex browser_auth did not offer a session decision; declining instead of approximating"
@@ -234,12 +242,21 @@ impl<'a> ElicitationMeta<'a> {
         self.approval_kind.is_some() || self.request_type == Some("approval_request")
     }
 
-    /// Whether the request offers a session-scoped "always" decision.
-    fn offers_session_persist(&self) -> bool {
-        match self.persist {
-            Some(Value::String(mode)) => mode == "session",
-            Some(Value::Array(modes)) => modes.iter().any(|mode| mode.as_str() == Some("session")),
+    /// The persistent mode this request offers, if any. `session` wins when
+    /// both are offered, so the card's one 「始终允许」 control grants the
+    /// narrower scope.
+    fn offered_persist(&self) -> Option<&'static str> {
+        let offers = |mode: &str| match self.persist {
+            Some(Value::String(value)) => value == mode,
+            Some(Value::Array(values)) => values.iter().any(|value| value.as_str() == Some(mode)),
             _ => false,
+        };
+        if offers("session") {
+            Some("session")
+        } else if offers("always") {
+            Some("always")
+        } else {
+            None
         }
     }
 }
@@ -289,7 +306,7 @@ fn permission_from_mcp_tool_call(elicitation: &Elicitation, meta: &ElicitationMe
         metadata(&[("reason", reason)]),
         // The session scope is this request's offer, not the method's
         // advertised variant (the decode step leaves elicitations alone).
-        meta.offers_session_persist(),
+        meta.offered_persist().is_some(),
     );
     // The operator's decision (2026-11-30, #1094): `/autoaccept` covers MCP
     // tool calls like any other permission, so the card keeps the ordinary
@@ -317,7 +334,7 @@ fn permission_from_browser_auth(elicitation: &Elicitation, meta: &ElicitationMet
         metadata(&[("reason", reason)]),
         // A browser authorization may itself offer a session scope; the card
         // and the answer follow this request's `_meta.persist`.
-        meta.offers_session_persist(),
+        meta.offered_persist().is_some(),
     );
     // Approving here only lets the host's browser broker start the sign-in;
     // the credential/flow itself stays on the host. The decision is still the
@@ -334,17 +351,21 @@ const SECRET_PARAM_MARKERS: &[&str] = &[
     "passwd",
     "secret",
     "token",
-    "api_key",
     "apikey",
     "authorization",
     "cookie",
     "credential",
-    "private_key",
-    "client_secret",
+    "privatekey",
+    "clientsecret",
 ];
 
 fn is_secret_param(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    // Normalise separators so `api-key`, `api_key` and `apiKey` are one key.
+    let name: String = name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
     SECRET_PARAM_MARKERS.iter().any(|marker| name.contains(marker))
 }
 
@@ -628,13 +649,15 @@ mod tests {
     #[test]
     fn meta_persist_accepts_string_array_and_other() {
         let value = json!({ "persist": "session" });
-        assert!(meta(&value).offers_session_persist());
+        assert!(meta(&value).offered_persist().is_some());
         let value = json!({ "persist": ["always", "session"] });
-        assert!(meta(&value).offers_session_persist());
+        assert!(meta(&value).offered_persist().is_some());
         let value = json!({ "persist": ["always"] });
-        assert!(!meta(&value).offers_session_persist());
+        assert_eq!(meta(&value).offered_persist(), Some("always"));
+        let value = json!({ "persist": "always" });
+        assert_eq!(meta(&value).offered_persist(), Some("always"));
         let value = json!({ "persist": 42 });
-        assert!(!meta(&value).offers_session_persist());
+        assert!(meta(&value).offered_persist().is_none());
     }
 
     #[test]
@@ -836,11 +859,12 @@ mod tests {
 
     #[test]
     fn permission_result_covers_every_kind_and_reply() {
-        let mcp_params = json!({});
+        let mcp_params = json!({ "_meta": { "persist": "session" } });
         let browser_params = json!({
             "_meta": {
                 "codex_approval_kind": "browser_auth",
-                "browser_auth_challenge_id": "challenge-1"
+                "browser_auth_challenge_id": "challenge-1",
+                "persist": "session"
             }
         });
         let accept = json!({ "action": "accept" });
@@ -909,6 +933,78 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_persist_always_offer_is_echoed() {
+        let params = json!({
+            "_meta": { "codex_approval_kind": "mcp_tool_call", "persist": "always" }
+        });
+        assert_eq!(
+            permission_result(Some("mcp_tool_call"), "always", true, &params)
+                .unwrap()
+                .unwrap(),
+            json!({ "action": "accept", "_meta": { "persist": "always" } })
+        );
+        let both = json!({
+            "_meta": {
+                "codex_approval_kind": "mcp_tool_call",
+                "persist": ["session", "always"]
+            }
+        });
+        assert_eq!(
+            permission_result(Some("mcp_tool_call"), "always", true, &both)
+                .unwrap()
+                .unwrap(),
+            json!({ "action": "accept", "_meta": { "persist": "session" } })
+        );
+        let browser = json!({
+            "_meta": {
+                "codex_approval_kind": "browser_auth",
+                "browser_auth_challenge_id": "challenge-1",
+                "persist": "always"
+            }
+        });
+        assert_eq!(
+            permission_result(Some("browser_auth"), "always", true, &browser)
+                .unwrap()
+                .unwrap(),
+            json!({
+                "action": "accept",
+                "_meta": {
+                    "persist": "always",
+                    "browser_auth_challenge_id": "challenge-1"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn hyphenated_secret_keys_are_redacted() {
+        let e = elicitation("form", "");
+        let value = json!({
+            "tool_params": {
+                "api-key": "sk-secret",
+                "x-api-key": "sk-secret-2",
+                "access-token": "token-secret",
+                "private-key": "private-secret",
+                "client-secret": "client-secret-value",
+                "keep": "visible"
+            }
+        });
+        let request = permission_from_mcp_tool_call(&e, &meta(&value));
+        let summary = request.patterns.join(" ");
+        assert!(summary.contains("visible"), "{summary}");
+        for secret in [
+            "sk-secret",
+            "sk-secret-2",
+            "token-secret",
+            "private-secret",
+            "client-secret-value",
+        ] {
+            assert!(!summary.contains(secret), "{secret} leaked: {summary}");
+        }
+        assert!(summary.contains("[redacted]"), "{summary}");
     }
 
     #[test]
