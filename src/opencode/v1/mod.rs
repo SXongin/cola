@@ -797,6 +797,7 @@ impl WirePermission {
             metadata: self.metadata,
             always: self.always,
             always_supported: true,
+            decision: Default::default(),
         }
     }
 }

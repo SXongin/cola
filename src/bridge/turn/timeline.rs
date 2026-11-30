@@ -2902,6 +2902,7 @@ mod tests {
             target: "⚡ ls".into(),
             directory: "/w".into(),
             always_supported: true,
+            decision: Default::default(),
             summary_digest: None,
             asked_at: Some(1_000),
         }));
@@ -3002,6 +3003,7 @@ mod tests {
             target: "⚡ ls".into(),
             directory: "/w".into(),
             always_supported: true,
+            decision: Default::default(),
             summary_digest: None,
             asked_at: None,
         }));

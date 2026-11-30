@@ -484,6 +484,7 @@ mod tests {
             metadata,
             always: Vec::new(),
             always_supported: true,
+            decision: Default::default(),
         }
     }
 

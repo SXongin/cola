@@ -639,6 +639,10 @@ pub(super) struct PendingPermission {
     /// Whether the backend advertised a session-scoped Always reply for this
     /// request; the block then offers the button and its scope copy.
     pub(super) always_supported: bool,
+    /// The request's decision surface (issue #1094): a privileged approval
+    /// renders without the auto-accept control, and a host-only one without
+    /// any approval control.
+    pub(super) decision: crate::backend::types::PermissionDecision,
     /// The patterns digest of a summary surface (a confirmed companion
     /// delivered the full content). `None` for an ordinary in-budget block,
     /// which does not need the surface proof.
@@ -5249,6 +5253,34 @@ impl StreamAccumulator {
         crate::feishu::card::sanitize::neutralize_tail(&prefix, text)
     }
 
+    /// The element count and byte estimate of the live permission blocks. The
+    /// body is charged once and its routing triple once per button (see
+    /// [`crate::feishu::card::question::permission_block_estimate`]), so
+    /// charging only the element would let a near-budget card append a long
+    /// command or a long directory past Feishu's hard limit.
+    fn charge_permission_blocks(&self) -> (usize, usize) {
+        let mut components = 0;
+        let mut size = 0;
+        for block in &self.interactions {
+            if let InteractionBlock::Permission(p) = block {
+                components += crate::feishu::card::question::permission_block_components(
+                    p.always_supported,
+                    p.decision,
+                );
+                size += crate::feishu::card::question::permission_block_estimate(
+                    &p.body,
+                    p.always_supported,
+                    p.decision,
+                    p.summary_digest.is_some(),
+                    &p.request_id,
+                    &p.session_id,
+                    &p.directory,
+                );
+            }
+        }
+        (components, size)
+    }
+
     /// First timeline index whose items would push the estimated component
     /// count over `MAX_CARD_COMPONENTS`, the estimated JSON size over
     /// `MAX_CARD_JSON_CHARS`, or the accumulated text over
@@ -5325,24 +5357,9 @@ impl StreamAccumulator {
                     self.directory.as_deref().unwrap_or_default(),
                 );
             }
-            // The live interaction blocks ride this tail too. A permission
-            // block's body is charged once, and its routing triple once per
-            // button (see `permission_block_estimate`), so charging only the
-            // element would let a near-budget card append a long command or a
-            // long directory past Feishu's hard limit.
-            for block in &self.interactions {
-                if let InteractionBlock::Permission(p) = block {
-                    comps += crate::feishu::card::question::permission_block_components(p.always_supported);
-                    size += crate::feishu::card::question::permission_block_estimate(
-                        &p.body,
-                        p.always_supported,
-                        p.summary_digest.is_some(),
-                        &p.request_id,
-                        &p.session_id,
-                        &p.directory,
-                    );
-                }
-            }
+            let (block_components, block_size) = self.charge_permission_blocks();
+            comps += block_components;
+            size += block_size;
         }
         for (i, item) in self.timeline.iter().enumerate().skip(start) {
             let (c, s, t) = match item.kind() {
@@ -5484,6 +5501,7 @@ impl StreamAccumulator {
                             &p.request_id,
                             &p.directory,
                             p.always_supported,
+                            p.decision,
                             p.summary_digest,
                         ) {
                             builder = builder.with_element(btn);
@@ -9106,6 +9124,7 @@ mod tests {
             target: "⚡ 执行 Shell 命令 `ls -la`".into(),
             directory: "/w".into(),
             always_supported: true,
+            decision: Default::default(),
             summary_digest: None,
             asked_at: None,
         }));
@@ -9165,6 +9184,7 @@ mod tests {
             target: "⚡ 执行 Shell 命令 `rm -rf target`".into(),
             directory: "/w".into(),
             always_supported: true,
+            decision: Default::default(),
             summary_digest: None,
             asked_at: None,
         })
@@ -9580,6 +9600,7 @@ mod tests {
             target: "⚡ 执行 Shell 命令 `ls -la`".into(),
             directory: "/w".into(),
             always_supported: true,
+            decision: Default::default(),
             summary_digest: None,
             asked_at: None,
         }));
@@ -9759,6 +9780,7 @@ mod tests {
             target: "⚡ ls".into(),
             directory: "/w".into(),
             always_supported: true,
+            decision: Default::default(),
             summary_digest: None,
             asked_at: Some(1_000),
         }));

@@ -2292,15 +2292,7 @@ impl RequestFlow {
         }
         let card = match (&fallback_summary, req) {
             (Some(summary), PendingRequest::Permission(p)) => {
-                crate::feishu::card::question::build_fallback_permission_card(
-                    p.session_id.as_deref().unwrap_or(""),
-                    &p.request_id,
-                    dir,
-                    summary,
-                    p.always_supported,
-                    patterns_target_digest(p),
-                    fallback_loss,
-                )
+                fallback_permission_card(p, dir, summary, fallback_loss)
             }
             _ => self.kind.build_card(self, req, dir),
         };
@@ -2890,6 +2882,7 @@ impl RequestFlow {
                 dir,
                 &card_summary,
                 p.always_supported,
+                p.decision,
                 patterns_target_digest(p),
                 loss,
             );
@@ -3946,6 +3939,27 @@ pub(crate) async fn reject_leftovers_for_turn(
         );
     }
     rejected
+}
+
+/// The fallback card for a permission whose full target no companion lane
+/// delivered, built from its recorded summary. One helper, so the surfacing
+/// path and every rebuild ask the same builder for the same surface.
+fn fallback_permission_card(
+    p: &crate::backend::types::PermissionRequest,
+    dir: &str,
+    summary: &str,
+    loss: crate::feishu::card::question::FallbackLoss,
+) -> serde_json::Value {
+    crate::feishu::card::question::build_fallback_permission_card(
+        p.session_id.as_deref().unwrap_or(""),
+        &p.request_id,
+        dir,
+        summary,
+        p.always_supported,
+        p.decision,
+        patterns_target_digest(p),
+        loss,
+    )
 }
 
 #[cfg(test)]

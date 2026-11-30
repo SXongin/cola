@@ -71,7 +71,6 @@ use serde_json::{Map, Value, json};
 
 use crate::backend::types::{
     FormAnswer, FormFieldKind, FormValue, PermissionRequest, QuestionInfo, QuestionOption, QuestionRequest,
-    UncollectableReason,
 };
 use crate::error::{BridgeError, Result};
 
@@ -595,7 +594,7 @@ impl Approvals {
     pub(crate) async fn reject_question(&self, connection: &RpcConnection, request_id: &str) -> Result<()> {
         let mut guard = self.take_question(request_id)?;
         let result = match guard.pending().method.as_str() {
-            "mcpServer/elicitation/request" => json!({ "action": "decline" }),
+            "mcpServer/elicitation/request" => super::elicitation::decline(&guard.pending().params),
             _ => json!({ "answers": {} }),
         };
         self.respond(connection, guard.pending().id.clone(), result)
@@ -747,7 +746,7 @@ fn bridge_error(error: CodexError) -> BridgeError {
 
 /// Why a server request did not become a card.
 #[derive(Debug)]
-enum Decode {
+pub(super) enum Decode {
     /// This adapter has no handler for the method.
     Unsupported,
     /// The request is one cola knows, but this instance's answer cannot be
@@ -1062,6 +1061,11 @@ fn decode_outcome(result: &std::result::Result<Decoded, Decode>) -> String {
     match result {
         Ok(decoded) => match (&decoded.permission, &decoded.question) {
             (Some(_), _) => "permission".to_string(),
+            // An uncollectable request has no answerable field by design; say
+            // so rather than reporting a zero-field form (issue #1094).
+            (None, Some(question)) if question.uncollectable.is_some() => {
+                "question (uncollectable)".to_string()
+            }
             (None, Some(question)) => format!("question ({} fields)", question.questions.len()),
             (None, None) => "nothing".to_string(),
         },
@@ -1139,14 +1143,12 @@ fn decode_request(
             }
         }
         "mcpServer/elicitation/request" => {
-            let elicitation: Elicitation = decode(method, params)?;
-            let question = question_from_elicitation(&elicitation)
-                .ok_or(Decode::CannotExpress("only form-mode elicitations have a card"))?;
+            let elicitation = super::elicitation::decode(params)?;
             let directory = projections.cwd(&elicitation.thread_id);
             Decoded {
                 directory,
-                permission: None,
-                question: Some(question),
+                permission: elicitation.permission,
+                question: elicitation.question,
             }
         }
         _ => return Err(Decode::Unsupported),
@@ -1154,7 +1156,13 @@ fn decode_request(
     // The session control is a property of the **method** — whether the
     // server's response schema advertises the variant — so it is decided once
     // here from the attached surface, never inferred from a request payload.
-    if let Some(permission) = &mut decoded.permission {
+    //
+    // An elicitation is the exception: its session scope is a **per-request**
+    // offer (`_meta.persist`), which the projection already read. Applying the
+    // method-level set here would erase it.
+    if let Some(permission) = &mut decoded.permission
+        && method != "mcpServer/elicitation/request"
+    {
         permission.always_supported = advertises_session_decision(session_decisions, method);
     }
     Ok(decoded)
@@ -1309,30 +1317,7 @@ struct ToolOption {
     description: String,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Elicitation {
-    server_name: String,
-    thread_id: String,
-    #[serde(default)]
-    turn_id: Option<String>,
-    message: String,
-    mode: String,
-    #[serde(default)]
-    requested_schema: Option<Value>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    elicitation_id: Option<String>,
-    /// The privileged-approval discriminator (`codex_approval_kind`, and the
-    /// facts beside it). Captured so the wire shape survives decoding; no
-    /// projection reads it yet — that is ticket #1094's.
-    #[serde(default, rename = "_meta")]
-    meta: Option<Value>,
-}
-
-fn metadata(fields: &[(&str, Option<String>)]) -> Option<Value> {
+pub(super) fn metadata(fields: &[(&str, Option<String>)]) -> Option<Value> {
     let mut object = Map::new();
     for (key, value) in fields {
         if let Some(value) = value.as_ref().filter(|value| !value.trim().is_empty()) {
@@ -1348,7 +1333,7 @@ fn metadata(fields: &[(&str, Option<String>)]) -> Option<Value> {
 /// `false`: the session control is the **attached server's** answer, so
 /// `decode_request` fills it from the advertised variants (ticket #882) rather
 /// than each mapping claiming it.
-fn permission(
+pub(super) fn permission(
     id: &str,
     thread_id: &str,
     action: &str,
@@ -1364,6 +1349,7 @@ fn permission(
         metadata,
         always: Vec::new(),
         always_supported,
+        decision: Default::default(),
     }
 }
 
@@ -1716,143 +1702,6 @@ fn question_from_tool_input(input: &ToolInput) -> std::result::Result<QuestionRe
     })
 }
 
-/// A form-mode elicitation projected onto the neutral typed form. `None` when
-/// the mode is `url` (a browser interaction cola cannot deliver) or a field's
-/// schema cannot be expressed (a nested object): the caller declines rather
-/// than inventing a control.
-fn question_from_elicitation(elicitation: &Elicitation) -> Option<QuestionRequest> {
-    if elicitation.mode == "url" {
-        let _ = (&elicitation.url, &elicitation.elicitation_id);
-        return None;
-    }
-    let schema = elicitation.requested_schema.as_ref()?;
-    let properties = schema.get("properties")?.as_object()?;
-    let required: Vec<&str> = schema
-        .get("required")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-
-    let mut questions = Vec::with_capacity(properties.len());
-    for (name, field) in properties {
-        questions.push(elicitation_field(
-            name,
-            field,
-            required.iter().any(|key| *key == name),
-        )?);
-    }
-    // A secret-format field is uncollectable whichever owner the form has: the
-    // card is a shared surface either way (ADR-0103's 2026-11-09 update), and
-    // the renderer refuses `secret` fields independently.
-    let uncollectable = questions
-        .iter()
-        .any(|question| question.secret)
-        .then_some(UncollectableReason::SecretInput);
-    Some(QuestionRequest {
-        id: String::new(),
-        session_id: elicitation.thread_id.clone(),
-        // The elicitation's message is its human explanation; with sparse
-        // field schemas it is the only text that says what is being asked.
-        // The server name is the fallback when the message is empty.
-        title: if elicitation.message.trim().is_empty() {
-            elicitation.server_name.clone()
-        } else {
-            elicitation.message.clone()
-        },
-        questions,
-        uncollectable,
-        // Codex elicitations are thread-backed: they keep the session path.
-        scope: crate::backend::types::RequestScope::Session,
-        server: None,
-        message: None,
-    })
-}
-
-fn elicitation_field(name: &str, field: &Value, required: bool) -> Option<QuestionInfo> {
-    let kind_name = field.get("type").and_then(Value::as_str)?;
-    let description = field
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let title = field.get("title").and_then(Value::as_str).unwrap_or(name);
-    let (kind, options, custom) = match kind_name {
-        "boolean" => (FormFieldKind::Boolean, Vec::new(), false),
-        "number" => (FormFieldKind::Number, Vec::new(), false),
-        "integer" => (FormFieldKind::Integer, Vec::new(), false),
-        "string" => {
-            let options = enum_options(field);
-            let custom = options.is_empty();
-            (FormFieldKind::String, options, custom)
-        }
-        "array" => {
-            let items = field.get("items")?;
-            let options = enum_options(items);
-            if options.is_empty() {
-                return None;
-            }
-            (FormFieldKind::Multiselect, options, false)
-        }
-        _ => return None,
-    };
-    let question = if field.get("description").is_some() {
-        description.to_string()
-    } else {
-        title.to_string()
-    };
-    // The MCP schema has no `password` format today; the guard covers the
-    // shape the protocol permits, matching the V2 decoder (`password`, and
-    // defensively `secret`) and the renderer's own refusal.
-    let secret = field
-        .get("format")
-        .and_then(Value::as_str)
-        .is_some_and(|format| matches!(format, "password" | "secret"));
-    Some(QuestionInfo {
-        key: name.to_string(),
-        question,
-        header: title.to_string(),
-        kind,
-        options,
-        custom: Some(custom),
-        required,
-        url: None,
-        secret,
-    })
-}
-
-fn enum_options(field: &Value) -> Vec<QuestionOption> {
-    if let Some(values) = field.get("enum").and_then(Value::as_array) {
-        return values
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|value| QuestionOption {
-                value: value.to_string(),
-                label: value.to_string(),
-                description: String::new(),
-            })
-            .collect();
-    }
-    field
-        .get("oneOf")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|option| {
-            let value = option.get("const").and_then(Value::as_str)?;
-            Some(QuestionOption {
-                value: value.to_string(),
-                label: option
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or(value)
-                    .to_string(),
-                description: String::new(),
-            })
-        })
-        .collect()
-}
-
 // ---------------------------------------------------------------------------
 // Neutral reply → wire result
 // ---------------------------------------------------------------------------
@@ -1935,6 +1784,20 @@ fn permission_result(pending: &Pending, reply: &str) -> Result<Value> {
             };
             Ok(json!({ "permissions": permissions, "scope": scope }))
         }
+        "mcpServer/elicitation/request" => {
+            let action = pending
+                .permission
+                .as_ref()
+                .and_then(|permission| permission.permission.as_deref());
+            super::elicitation::permission_result(action, reply, always_offered, &pending.params)
+                .unwrap_or_else(|| {
+                    Err(BridgeError::Client {
+                        client: "codex",
+                        detail: "`mcpServer/elicitation/request` is not an approval this adapter answers"
+                            .into(),
+                    })
+                })
+        }
         other => Err(BridgeError::Client {
             client: "codex",
             detail: format!("`{other}` is not an approval this adapter answers"),
@@ -1985,7 +1848,9 @@ fn form_value_json(value: &FormValue) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::elicitation::Elicitation;
     use super::*;
+    use crate::backend::types::{PermissionDecision, UncollectableReason};
     use tokio_tungstenite::tungstenite::Message;
 
     fn pending(method: &str, permissions: PermissionRequest, params: Value) -> Pending {
@@ -2801,6 +2666,264 @@ mod tests {
         assert_eq!(confirm.kind, FormFieldKind::Boolean);
     }
 
+    fn decode_elicitation(params: &Value) -> Decoded {
+        decode_request(
+            "mcpServer/elicitation/request",
+            params,
+            &Projections::default(),
+            &pinned_decisions(),
+        )
+        .expect("the elicitation decodes")
+    }
+
+    fn mcp_tool_call(persist: Value) -> Value {
+        json!({
+            "serverName": "codex-apps",
+            "threadId": "thread-1",
+            "message": "Allow write_record?",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_request_type": "approval_request",
+                "codex_approval_kind": "mcp_tool_call",
+                "tool_name": "write_record",
+                "tool_params": { "value": 42 },
+                "persist": persist
+            }
+        })
+    }
+
+    /// #1094: a tool-call approval is a real permission card (not a zero-field
+    /// form), its session scope comes from `_meta.persist`, and the answer
+    /// echoes exactly that scope.
+    #[test]
+    fn an_mcp_tool_call_is_an_ordinary_permission_with_the_offered_scope() {
+        let params = mcp_tool_call(json!(["session", "always"]));
+        let Decoded {
+            permission, question, ..
+        } = decode_elicitation(&params);
+        let permission = permission.expect("a permission");
+        assert!(question.is_none());
+        assert_eq!(permission.permission.as_deref(), Some("mcp_tool_call"));
+        assert!(permission.always_supported, "the wire offered a session scope");
+        assert_eq!(permission.decision, PermissionDecision::Ordinary);
+        assert!(
+            permission.patterns.iter().any(|p| p.contains("write_record")),
+            "the tool is named: {:?}",
+            permission.patterns
+        );
+        assert!(
+            permission.patterns.iter().any(|p| p.contains("42")),
+            "the bounded params summary is shown: {:?}",
+            permission.patterns
+        );
+
+        let pending = pending("mcpServer/elicitation/request", permission, params);
+        assert_eq!(
+            permission_result(&pending, "once").expect("accept"),
+            json!({ "action": "accept" })
+        );
+        assert_eq!(
+            permission_result(&pending, "always").expect("accept for session"),
+            json!({ "action": "accept", "_meta": { "persist": "session" } })
+        );
+        assert_eq!(
+            permission_result(&pending, "reject").expect("decline"),
+            json!({ "action": "decline" })
+        );
+    }
+
+    /// A request that did not offer a session scope must not gain one from a
+    /// stale "always" click.
+    #[test]
+    fn an_mcp_tool_call_without_a_session_offer_declines_always() {
+        let params = mcp_tool_call(json!("always"));
+        let permission = decode_elicitation(&params).permission.expect("a permission");
+        assert!(
+            !permission.always_supported,
+            "only `session` opens the session control"
+        );
+        let pending = pending("mcpServer/elicitation/request", permission, params);
+        assert_eq!(
+            permission_result(&pending, "always").expect("decline"),
+            json!({ "action": "decline" })
+        );
+    }
+
+    /// #1094: browser sign-in is approvable (the host starts the flow), but it
+    /// is the user's decision — never `/autoaccept`'s — and the challenge id
+    /// rides both answers.
+    #[test]
+    fn a_browser_auth_is_approvable_but_never_auto_accepted() {
+        let params = json!({
+            "serverName": "browser",
+            "threadId": "thread-1",
+            "message": "Sign in to continue browsing.",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_approval_kind": "browser_auth",
+                "browser_auth_challenge_id": "challenge-1",
+                "origin": "https://example.com",
+                "reason": "Sign in to continue browsing.",
+                "fields": [
+                    { "id": "password", "label": "Password", "type": "password", "required": true }
+                ]
+            }
+        });
+        let Decoded {
+            permission, question, ..
+        } = decode_elicitation(&params);
+        let permission = permission.expect("a permission");
+        assert!(
+            question.is_none(),
+            "credentials are never projected onto a shared form"
+        );
+        assert_eq!(permission.permission.as_deref(), Some("browser_auth"));
+        assert_eq!(permission.decision, PermissionDecision::Explicit);
+        assert!(!permission.always_supported);
+        assert_eq!(permission.patterns, vec!["https://example.com".to_string()]);
+
+        let pending = pending("mcpServer/elicitation/request", permission, params);
+        assert_eq!(
+            permission_result(&pending, "once").expect("accept"),
+            json!({ "action": "accept", "_meta": { "browser_auth_challenge_id": "challenge-1" } })
+        );
+        assert_eq!(
+            permission_result(&pending, "reject").expect("decline"),
+            json!({ "action": "decline", "_meta": { "browser_auth_challenge_id": "challenge-1" } })
+        );
+        assert_eq!(
+            permission_result(&pending, "always").expect("decline"),
+            json!({ "action": "decline", "_meta": { "browser_auth_challenge_id": "challenge-1" } })
+        );
+    }
+
+    /// Device verification belongs to the host: cola shows it and refuses, and
+    /// an "allow" click cannot become a grant.
+    #[test]
+    fn a_user_verification_is_host_only_and_never_accepted() {
+        let params = json!({
+            "serverName": "verification",
+            "threadId": "thread-1",
+            "title": "Verify action",
+            "description": "Confirm this action on the device.",
+            "mode": "openai/userVerification",
+            "challenge": "AQID"
+        });
+        let permission = decode_elicitation(&params).permission.expect("a permission");
+        assert_eq!(permission.permission.as_deref(), Some("user_verification"));
+        assert_eq!(permission.decision, PermissionDecision::DenyOnly);
+        let pending = pending("mcpServer/elicitation/request", permission, params);
+        assert_eq!(
+            permission_result(&pending, "once").expect("decline"),
+            json!({ "action": "decline" })
+        );
+    }
+
+    /// #1094: an empty schema never becomes a zero-field (reject-only) form.
+    #[test]
+    fn an_empty_form_is_action_required_not_a_zero_field_form() {
+        let params = json!({
+            "serverName": "files",
+            "threadId": "thread-1",
+            "message": "Anything else?",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} }
+        });
+        let Decoded {
+            permission, question, ..
+        } = decode_elicitation(&params);
+        assert!(permission.is_none());
+        let question = question.expect("an action-required card");
+        assert!(question.questions.is_empty());
+        assert_eq!(question.uncollectable, Some(UncollectableReason::ActionRequired));
+    }
+
+    /// An approval kind cola does not know is still shown, never declined.
+    #[test]
+    fn an_unknown_privileged_approval_is_action_required() {
+        let params = json!({
+            "serverName": "future",
+            "threadId": "thread-1",
+            "message": "Approve the new thing?",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_request_type": "approval_request",
+                "codex_approval_kind": "a_kind_from_a_newer_build"
+            }
+        });
+        let question = decode_elicitation(&params)
+            .question
+            .expect("an action-required card");
+        assert_eq!(question.uncollectable, Some(UncollectableReason::ActionRequired));
+    }
+
+    /// An absent or changed `_meta` degrades to the ordinary form projection.
+    #[test]
+    fn an_absent_or_changed_meta_keeps_the_form_projection() {
+        let form = json!({
+            "serverName": "files",
+            "threadId": "thread-1",
+            "message": "Pick a folder",
+            "mode": "form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "folder": { "type": "string" } }
+            }
+        });
+        let mut unknown = form.clone();
+        unknown["_meta"] = json!({ "some_future_key": { "nested": true } });
+        let mut wrong_type = form.clone();
+        wrong_type["_meta"] = json!({ "codex_approval_kind": 42 });
+        for params in [form, unknown, wrong_type] {
+            let decoded = decode_elicitation(&params);
+            let question = decoded.question.expect("the ordinary form");
+            assert_eq!(question.questions.len(), 1);
+            assert!(question.uncollectable.is_none());
+        }
+    }
+
+    /// #1094's peer AC: a privileged request cola cannot express must not be
+    /// resolved behind another client's back — ingest writes no response and
+    /// keeps the request pending for the user's card.
+    #[tokio::test]
+    async fn a_privileged_approval_is_not_declined_behind_a_peer() {
+        let (connection, mut frames, _closing) = RpcConnection::test_connection(4);
+        let approvals = Approvals::default();
+        let params = json!({
+            "serverName": "future",
+            "threadId": "thread-1",
+            "message": "Approve the new thing?",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_request_type": "approval_request",
+                "codex_approval_kind": "a_kind_from_a_newer_build"
+            }
+        });
+        approvals
+            .ingest(
+                &connection,
+                &Arc::new(Projections::default()),
+                json!(1),
+                "mcpServer/elicitation/request".into(),
+                params,
+                TraceMode::Off,
+            )
+            .await;
+        assert!(
+            frames.try_recv().is_err(),
+            "a privileged request is never declined automatically"
+        );
+        assert_eq!(
+            approvals.questions(None).len(),
+            1,
+            "the request stays pending for the user's card"
+        );
+    }
+
     /// The neutral tag a trace test pins; production mints it per connection.
     fn trace_summary(method: &str, params: &Value) -> String {
         trace_request(TraceMode::Summary, method, Some("n:1@tag"), &json!(1), params)
@@ -2884,10 +3007,13 @@ mod tests {
             params["mode"] = json!("openaiForm");
             params
         };
+        // The real wire shape: `title`/`description`/`challenge`, no `message`
+        // (the pinned `McpServerElicitationRequest::UserVerification`).
         let user_verification = json!({
             "serverName": "verification",
             "threadId": "thread-1",
-            "message": "Verify action",
+            "title": "Verify action",
+            "description": "Confirm this action on the device.",
             "mode": "openai/userVerification",
             "challenge": "AQID"
         });
@@ -2906,7 +3032,7 @@ mod tests {
                 "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
                  params: 347 bytes, keys: _meta, message, mode, requestedSchema, serverName, threadId \
                  mode=form kind=mcp_tool_call tool=access_browser_origin persist=session fields=0",
-                "question (0 fields)",
+                "permission",
             ),
             (
                 &browser_auth,
@@ -2915,7 +3041,7 @@ mod tests {
                  mode=form kind=browser_auth origin=https://example.com \
                  reason=Sign in to continue browsing. \
                  challenge=test_browser_auth_challenge_0123456789 meta_fields=1[password] fields=0",
-                "question (0 fields)",
+                "permission",
             ),
             (
                 &url,
@@ -2929,21 +3055,21 @@ mod tests {
                 "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
                  params: 247 bytes, keys: message, mode, requestedSchema, serverName, threadId \
                  mode=openai/form fields=1[template]",
-                cannot_express,
+                "question (uncollectable)",
             ),
             (
                 &openai_form_lower,
                 "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
                  params: 246 bytes, keys: message, mode, requestedSchema, serverName, threadId \
                  mode=openaiForm fields=1[template]",
-                cannot_express,
+                "question (uncollectable)",
             ),
             (
                 &user_verification,
                 "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
-                 params: 129 bytes, keys: challenge, message, mode, serverName, threadId \
+                 params: 178 bytes, keys: challenge, description, mode, serverName, threadId, title \
                  mode=openai/userVerification",
-                cannot_express,
+                "permission",
             ),
         ] {
             assert_eq!(trace_summary("mcpServer/elicitation/request", params), line);
@@ -3040,7 +3166,7 @@ mod tests {
             line.contains("mode=form kind=browser_auth origin=https://example.com"),
             "{line}"
         );
-        let decoded = line_with(&logs, "decoded: question (0 fields)");
+        let decoded = line_with(&logs, "decoded: permission");
         assert_eq!(
             line_level(decoded),
             "DEBUG",
@@ -3255,7 +3381,7 @@ mod tests {
         .await;
         assert!(logs.contains("id=null"), "the raw id names the request: {logs}");
         assert!(
-            logs.contains("decoded: question (0 fields)"),
+            logs.contains("decoded: question (uncollectable)"),
             "the outcome is logged before the id check: {logs}"
         );
         assert!(
@@ -3294,7 +3420,7 @@ mod tests {
         })
         .await;
         assert!(
-            logs.contains("decoded: question (0 fields)"),
+            logs.contains("decoded: question (uncollectable)"),
             "the outcome is still logged: {logs}"
         );
         assert!(

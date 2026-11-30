@@ -27,6 +27,7 @@ pub(crate) mod authorship;
 pub(crate) mod backend;
 pub(crate) mod client;
 pub(crate) mod discovery;
+mod elicitation;
 pub(crate) mod error;
 pub(crate) mod lifecycle;
 pub(crate) mod model_surface;

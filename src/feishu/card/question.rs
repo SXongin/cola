@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::backend::types::UncollectableReason;
+use crate::backend::types::{PermissionDecision, UncollectableReason};
 
 use super::budget::SurfaceBudget;
 use super::clip;
@@ -43,6 +43,7 @@ pub fn permission_buttons(
     request_id: &str,
     directory: &str,
     always_supported: bool,
+    decision: PermissionDecision,
     target_digest: Option<u64>,
 ) -> Vec<serde_json::Value> {
     // The callback carries routing plus the decision and its display labels —
@@ -51,7 +52,7 @@ pub fn permission_buttons(
     // rebuilds the result body from what it already has (the verified pending
     // request, or the block's recorded target).
     let summary_digest = target_digest.map(target_digest_hex);
-    permission_control_elements(always_supported, |reply, _decision, label, color| {
+    permission_control_elements(always_supported, decision, |reply, _decision, label, color| {
         let mut value = json!({
             "action": "perm",
             "reply": reply,
@@ -79,19 +80,24 @@ pub fn permission_buttons(
 /// decision and differ only in what a click means.
 fn permission_control_elements(
     always_supported: bool,
+    decision: PermissionDecision,
     mut value: impl FnMut(&str, Option<&str>, &str, &str) -> serde_json::Value,
 ) -> Vec<serde_json::Value> {
+    let approvable = decision.approvable();
+    let session_scope = always_supported && approvable;
     let mut elements = Vec::new();
-    if always_supported {
+    if session_scope {
         elements.push(json!({ "tag": "markdown", "content": SESSION_ALWAYS_NOTE }));
     }
-    elements.push(json!({
-        "tag": "button",
-        "text": { "tag": "plain_text", "content": "✅ 允许一次" },
-        "type": "primary",
-        "value": value("once", Some("once"), "✅ 已允许一次", "green"),
-    }));
-    if always_supported {
+    if approvable {
+        elements.push(json!({
+            "tag": "button",
+            "text": { "tag": "plain_text", "content": "✅ 允许一次" },
+            "type": "primary",
+            "value": value("once", Some("once"), "✅ 已允许一次", "green"),
+        }));
+    }
+    if session_scope {
         elements.push(json!({
             "tag": "button",
             "text": { "tag": "plain_text", "content": "🔁 始终允许" },
@@ -99,20 +105,22 @@ fn permission_control_elements(
             "value": value("always", Some("always"), "✅ 已始终允许", "green"),
         }));
     }
-    elements.extend([
-        json!({
-            "tag": "button",
-            "text": { "tag": "plain_text", "content": "🚫 拒绝" },
-            "type": "danger",
-            "value": value("reject", None, "🚫 已拒绝", "red"),
-        }),
-        json!({
+    elements.push(json!({
+        "tag": "button",
+        "text": { "tag": "plain_text", "content": "🚫 拒绝" },
+        "type": "danger",
+        "value": value("reject", None, "🚫 已拒绝", "red"),
+    }));
+    // A privileged approval is never `/autoaccept`'s decision, so offering the
+    // toggle beside it would promise an approval it will not make.
+    if decision.auto_acceptable() {
+        elements.push(json!({
             "tag": "button",
             "text": { "tag": "plain_text", "content": "⚡ 开启自动授权" },
             "type": "primary",
             "value": value("autoaccept", None, "✅ 已开启自动授权", "blue"),
-        }),
-    ]);
+        }));
+    }
     elements
 }
 
@@ -127,6 +135,7 @@ pub fn build_permission_card(
     body: &str,
     directory: &str,
     always_supported: bool,
+    decision: PermissionDecision,
     target_digest: Option<u64>,
 ) -> serde_json::Value {
     let body = super::sanitize::CardMarkdown::new().clean(body);
@@ -136,9 +145,15 @@ pub fn build_permission_card(
         request_id,
         directory,
         always_supported,
+        decision,
         target_digest,
     ));
-    card_shell("🔐 权限请求", "orange", elements)
+    let header = if decision.approvable() {
+        "🔐 权限请求"
+    } else {
+        "🔐 需要在客户端完成"
+    };
+    card_shell(header, "orange", elements)
 }
 
 /// The risk paragraph the fallback card and its confirmation step share when
@@ -255,11 +270,12 @@ fn fallback_permission_buttons(
     request_id: &str,
     directory: &str,
     always_supported: bool,
+    surface: PermissionDecision,
     target_digest: u64,
     loss: FallbackLoss,
 ) -> Vec<serde_json::Value> {
     let digest = target_digest_hex(target_digest);
-    permission_control_elements(always_supported, |reply, decision, label, color| {
+    permission_control_elements(always_supported, surface, |reply, decision, label, color| {
         let first_step = matches!(reply, "once" | "always");
         // The allow buttons are a first step, not a decision: the click opens
         // the confirmation card and never reaches the backend.
@@ -283,6 +299,7 @@ fn fallback_permission_buttons(
             "always_supported": always_supported,
             "target_digest": digest,
             "loss": loss.key(),
+            "permission_decision": surface.callback_key(),
         });
         if let Some(decision) = decision {
             value["decision"] = json!(decision);
@@ -306,25 +323,33 @@ pub(crate) fn target_digest_hex(digest: u64) -> String {
 ///
 /// It is standalone by construction: the click ack replaces *this* card, never
 /// a streaming card that happens to be live for the same session.
+#[allow(clippy::too_many_arguments)] // routing triple, target, scope and loss — #1094
 pub(crate) fn build_fallback_permission_card(
     session_id: &str,
     request_id: &str,
     directory: &str,
     summary: &str,
     always_supported: bool,
+    decision: PermissionDecision,
     target_digest: u64,
     loss: FallbackLoss,
 ) -> serde_json::Value {
-    let body = format!(
-        "{}\n\nAI 想要执行这个操作，是否允许？",
-        super::sanitize::CardMarkdown::new().clean(summary)
-    );
+    let summary = super::sanitize::CardMarkdown::new().clean(summary);
+    // A host-only request has no approval to confirm; the fallback body must
+    // not ask for one (issue #1094). In practice its bounded body never takes
+    // this lane, but the copy must not depend on that.
+    let body = if decision.approvable() {
+        format!("{summary}\n\nAI 想要执行这个操作，是否允许？")
+    } else {
+        summary
+    };
     let mut elements = vec![json!({ "tag": "markdown", "content": body })];
     elements.extend(fallback_permission_buttons(
         session_id,
         request_id,
         directory,
         always_supported,
+        decision,
         target_digest,
         loss,
     ));
@@ -415,14 +440,21 @@ pub(crate) const FALLBACK_PERMISSION_MOVED_RECEIPT: &str = "🔄 已改为单独
 /// The streaming card's split estimate charges this beside the build, so a
 /// near-budget card reserves room for the block instead of appending it past
 /// Feishu's limit.
-pub(crate) fn permission_block_components(always_supported: bool) -> usize {
-    1 + permission_button_count(always_supported)
+pub(crate) fn permission_block_components(always_supported: bool, decision: PermissionDecision) -> usize {
+    1 + permission_button_count(always_supported, decision)
 }
 
 /// How many elements [`permission_buttons`] renders: `once`, `always` (only
-/// when advertised), `reject` and `autoaccept`, plus the scope note.
-fn permission_button_count(always_supported: bool) -> usize {
-    3 + 2 * usize::from(always_supported)
+/// when advertised and approvable), `reject`, `autoaccept` (only when
+/// `/autoaccept` may answer this request), plus the scope note.
+fn permission_button_count(always_supported: bool, decision: PermissionDecision) -> usize {
+    let approvable = decision.approvable();
+    let session_scope = always_supported && approvable;
+    usize::from(session_scope)
+        + usize::from(approvable)
+        + usize::from(session_scope)
+        + 1
+        + usize::from(decision.auto_acceptable())
 }
 
 /// The serialized-JSON size estimate of one permission block.
@@ -445,6 +477,7 @@ fn permission_button_count(always_supported: bool) -> usize {
 pub(crate) fn permission_block_estimate(
     body: &str,
     always_supported: bool,
+    decision: PermissionDecision,
     summary: bool,
     request_id: &str,
     session_id: &str,
@@ -469,8 +502,8 @@ pub(crate) fn permission_block_estimate(
     let fenced = json_escaped_len(body) + crate::feishu::card::fenced_block_overhead(body);
     let element = cleaned.max(fenced);
     let routing = json_escaped_len(request_id) + json_escaped_len(session_id) + json_escaped_len(directory);
-    let buttons = permission_button_count(always_supported);
-    let note = if always_supported {
+    let buttons = permission_button_count(always_supported, decision);
+    let note = if always_supported && decision.approvable() {
         json_escaped_len(&CardMarkdown::new().element(SESSION_ALWAYS_NOTE)) + 60
     } else {
         0
@@ -556,6 +589,9 @@ pub(crate) fn uncollectable_note(reason: UncollectableReason) -> &'static str {
     match reason {
         UncollectableReason::SecretInput => {
             "该提问需要私密输入，cola 无法在卡片上安全收集；请在这里拒绝，必要时请在原始客户端重新发起该提问。"
+        }
+        UncollectableReason::ActionRequired => {
+            "该请求没有可在卡片上作答的字段（或需要客户端专属能力）；请到原始客户端或 Desktop 查看并处理，或在这里拒绝。"
         }
     }
 }
@@ -1687,28 +1723,51 @@ pub fn build_location_form_deferred_card(server: Option<&str>, message: Option<&
     )
 }
 
-/// The standalone card for a request cola cannot collect at all: the reason's
-/// copy and the ordinary reject control, never a field the answer could be
-/// typed into.
+/// The standalone card for a request cola cannot collect at all: the request's
+/// own title/message (so the user knows what it was about), the reason's copy,
+/// and the ordinary reject control — never a field the answer could be typed
+/// into.
 pub fn build_uncollectable_card(
-    reason: UncollectableReason,
-    request_id: &str,
-    session_id: &str,
+    req: &crate::backend::types::QuestionRequest,
     directory: &str,
 ) -> serde_json::Value {
-    let elements = question_elements(
+    let reason = req.uncollectable.or_else(|| {
+        req.questions
+            .iter()
+            .any(|question| question.secret)
+            .then_some(UncollectableReason::SecretInput)
+    });
+    let mut md = CardMarkdown::new();
+    let mut elements = Vec::new();
+    if !req.title.is_empty() {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": md.clean(&format!("**{}**", req.title)),
+        }));
+    }
+    if let Some(message) = req.message.as_deref().filter(|message| !message.is_empty()) {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": md.clean(message),
+        }));
+    }
+    elements.extend(question_elements(
         "",
-        Some(reason),
-        request_id,
-        session_id,
-        &[],
+        reason,
+        &req.id,
+        &req.session_id,
+        &req.questions,
         directory,
         &[],
         &[],
         0,
         &[],
-    );
-    card_shell(UNCOLLECTABLE_HEADER, "orange", elements)
+    ));
+    let header = match reason {
+        Some(UncollectableReason::ActionRequired) => "❓ 需要在客户端处理",
+        _ => UNCOLLECTABLE_HEADER,
+    };
+    card_shell(header, "orange", elements)
 }
 
 #[cfg(test)]
@@ -2594,7 +2653,13 @@ mod tests {
 
     #[test]
     fn a_standalone_uncollectable_card_uses_the_copy_table() {
-        let card = build_uncollectable_card(UncollectableReason::SecretInput, "req_1", "ses_1", "/w");
+        let request = crate::backend::types::QuestionRequest {
+            id: "req_1".into(),
+            session_id: "ses_1".into(),
+            uncollectable: Some(UncollectableReason::SecretInput),
+            ..Default::default()
+        };
+        let card = build_uncollectable_card(&request, "/w");
         assert_eq!(
             card["header"]["title"]["content"].as_str().unwrap(),
             UNCOLLECTABLE_HEADER
@@ -2602,6 +2667,81 @@ mod tests {
         let text = card.to_string();
         assert!(text.contains("私密输入"), "{text}");
         assert!(!text.contains("\"tag\":\"input\""), "{text}");
+    }
+
+    /// #1094: an action-required request names what it was about and offers
+    /// only the reject control — never a zero-field form.
+    #[test]
+    fn an_action_required_card_names_the_request_and_offers_only_reject() {
+        let request = crate::backend::types::QuestionRequest {
+            id: "req_1".into(),
+            session_id: "ses_1".into(),
+            title: "Approve the new thing?".into(),
+            uncollectable: Some(UncollectableReason::ActionRequired),
+            ..Default::default()
+        };
+        let card = build_uncollectable_card(&request, "/w");
+        assert_eq!(
+            card["header"]["title"]["content"].as_str().unwrap(),
+            "❓ 需要在客户端处理"
+        );
+        let text = card.to_string();
+        assert!(text.contains("Approve the new thing?"), "{text}");
+        assert!(text.contains("客户端"), "{text}");
+        let buttons: Vec<_> = card["body"]["elements"]
+            .as_array()
+            .expect("body elements")
+            .iter()
+            .filter(|element| element["tag"] == "button")
+            .collect();
+        assert_eq!(buttons.len(), 1, "only the reject control: {text}");
+        assert_eq!(buttons[0]["value"]["reply"], "reject");
+    }
+
+    /// #1094: an approvable-but-privileged card drops the Auto-Accept control
+    /// (it would not approve this request), and a host-only card drops every
+    /// approval control.
+    #[test]
+    fn a_privileged_card_hides_only_the_controls_it_cannot_offer() {
+        let explicit = build_permission_card(
+            "ses",
+            "per",
+            "body",
+            "/w",
+            true,
+            PermissionDecision::Explicit,
+            None,
+        );
+        let replies: Vec<String> = explicit["body"]["elements"]
+            .as_array()
+            .expect("body elements")
+            .iter()
+            .filter(|element| element["tag"] == "button")
+            .filter_map(|element| element["value"]["reply"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(replies, vec!["once", "always", "reject"]);
+
+        let deny_only = build_permission_card(
+            "ses",
+            "per",
+            "body",
+            "/w",
+            false,
+            PermissionDecision::DenyOnly,
+            None,
+        );
+        assert_eq!(
+            deny_only["header"]["title"]["content"].as_str().unwrap(),
+            "🔐 需要在客户端完成"
+        );
+        let replies: Vec<String> = deny_only["body"]["elements"]
+            .as_array()
+            .expect("body elements")
+            .iter()
+            .filter(|element| element["tag"] == "button")
+            .filter_map(|element| element["value"]["reply"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(replies, vec!["reject"]);
     }
 
     #[test]
@@ -2612,6 +2752,7 @@ mod tests {
             "AI 想要执行 bash",
             "/tmp/proj/lib",
             true,
+            PermissionDecision::Ordinary,
             None,
         );
         assert_eq!(
@@ -2669,6 +2810,7 @@ mod tests {
             "AI 想要申请额外权限",
             "/tmp/proj/lib",
             false,
+            PermissionDecision::Ordinary,
             None,
         );
         let elements = card["body"]["elements"].as_array().unwrap();
@@ -2698,7 +2840,15 @@ mod tests {
         let command = "啊".repeat(budget);
         let body =
             format!("⚡ **执行 Shell 命令**\n**对象**:\n- `{command}`\n\nAI 想要执行这个操作，是否允许？");
-        let card = build_permission_card("ses_abc", "n:1", &body, "/tmp/proj", true, None);
+        let card = build_permission_card(
+            "ses_abc",
+            "n:1",
+            &body,
+            "/tmp/proj",
+            true,
+            PermissionDecision::Ordinary,
+            None,
+        );
         let len = card.to_string().len();
         assert!(
             len <= crate::feishu::card::MAX_CARD_JSON_CHARS,
@@ -2724,13 +2874,22 @@ mod tests {
             metadata: None,
             always: Vec::new(),
             always_supported: true,
+            decision: Default::default(),
         };
 
         // 3,000 CJK characters: 3 bytes each, ~9 KB of JSON plus the card's
         // chrome. The target budget's worst case must still serialize.
         let cjk = request("啊".repeat(PERMISSION_TARGET_MAX_CHARS));
         let full_body = crate::bridge::request::kind::describe_permission(&cjk);
-        let full_card = build_permission_card("ses", "n:1", &full_body, "/tmp/proj", true, None);
+        let full_card = build_permission_card(
+            "ses",
+            "n:1",
+            &full_body,
+            "/tmp/proj",
+            true,
+            PermissionDecision::Ordinary,
+            None,
+        );
         assert!(
             full_card.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
             "a full-budget CJK card is {} bytes",
@@ -2747,8 +2906,15 @@ mod tests {
         };
         let summary = crate::bridge::request::companion::describe_permission_summary(&long, &delivery);
         let summary_digest = crate::bridge::request::companion::patterns_target_digest(&long);
-        let summary_card =
-            build_permission_card("ses", "n:1", &summary, "/tmp/proj", true, Some(summary_digest));
+        let summary_card = build_permission_card(
+            "ses",
+            "n:1",
+            &summary,
+            "/tmp/proj",
+            true,
+            PermissionDecision::Ordinary,
+            Some(summary_digest),
+        );
         let len = summary_card.to_string().len();
         assert!(
             len <= crate::feishu::card::MAX_CARD_JSON_CHARS,
@@ -2772,7 +2938,15 @@ mod tests {
     #[test]
     fn a_permission_card_at_the_json_escape_worst_case_fits_the_card_budget() {
         let body = "\u{0}".repeat(crate::backend::types::PERMISSION_BODY_MAX_CHARS);
-        let card = build_permission_card("ses_abc", "n:1", &body, "/tmp/proj", true, None);
+        let card = build_permission_card(
+            "ses_abc",
+            "n:1",
+            &body,
+            "/tmp/proj",
+            true,
+            PermissionDecision::Ordinary,
+            None,
+        );
         let len = card.to_string().len();
         assert!(
             len <= crate::feishu::card::MAX_CARD_JSON_CHARS,
@@ -2830,16 +3004,32 @@ mod tests {
                 Some(42),
             ),
         ] {
-            let card = build_permission_card("ses", "n:1", body, directory, always, digest);
+            let card = build_permission_card(
+                "ses",
+                "n:1",
+                body,
+                directory,
+                always,
+                PermissionDecision::Ordinary,
+                digest,
+            );
             let elements = card["body"]["elements"].as_array().expect("body elements");
             let rendered: usize = elements.iter().map(|element| element.to_string().len()).sum();
-            let estimate = permission_block_estimate(body, always, digest.is_some(), "n:1", "ses", directory);
+            let estimate = permission_block_estimate(
+                body,
+                always,
+                PermissionDecision::Ordinary,
+                digest.is_some(),
+                "n:1",
+                "ses",
+                directory,
+            );
             assert!(
                 estimate >= rendered,
                 "estimate {estimate} under the block's {rendered} bytes (directory {directory:?})"
             );
             assert_eq!(
-                permission_block_components(always),
+                permission_block_components(always, PermissionDecision::Ordinary),
                 elements.len(),
                 "the component count is exactly what the block renders"
             );
@@ -2851,12 +3041,28 @@ mod tests {
     /// fixed per-button slack.
     #[test]
     fn a_summary_block_estimate_charges_its_callback_keys() {
-        let plain = permission_block_estimate("body", true, false, "n:1", "ses", "/d");
-        let summary = permission_block_estimate("body", true, true, "n:1", "ses", "/d");
+        let plain = permission_block_estimate(
+            "body",
+            true,
+            PermissionDecision::Ordinary,
+            false,
+            "n:1",
+            "ses",
+            "/d",
+        );
+        let summary = permission_block_estimate(
+            "body",
+            true,
+            PermissionDecision::Ordinary,
+            true,
+            "n:1",
+            "ses",
+            "/d",
+        );
         let per_button = json_escaped_len("\"summary\":true,\"target_digest\":\"0123456789abcdef\",");
         assert_eq!(
             summary - plain,
-            permission_button_count(true) * per_button,
+            permission_button_count(true, PermissionDecision::Ordinary) * per_button,
             "every summary button charges the marker and digest"
         );
     }
@@ -2874,10 +3080,26 @@ mod tests {
             body.len() - 150 + 150 * "&#60;".len(),
             "the sanitizer expands every '<'"
         );
-        let card = build_permission_card("ses", "n:1", &body, "/d", true, None);
+        let card = build_permission_card(
+            "ses",
+            "n:1",
+            &body,
+            "/d",
+            true,
+            PermissionDecision::Ordinary,
+            None,
+        );
         let elements = card["body"]["elements"].as_array().expect("body elements");
         let rendered: usize = elements.iter().map(|element| element.to_string().len()).sum();
-        let estimate = permission_block_estimate(&body, true, false, "n:1", "ses", "/d");
+        let estimate = permission_block_estimate(
+            &body,
+            true,
+            PermissionDecision::Ordinary,
+            false,
+            "n:1",
+            "ses",
+            "/d",
+        );
         assert!(
             estimate >= rendered,
             "estimate {estimate} under the rendered block's {rendered} bytes"
@@ -2901,7 +3123,15 @@ mod tests {
             "⚡ **执行 Shell 命令**\n**对象**:\n- `{}`\n",
             "`".repeat(crate::backend::types::PERMISSION_TARGET_MAX_CHARS)
         );
-        let estimate = permission_block_estimate(&body, false, false, "n:1", "ses", "/d");
+        let estimate = permission_block_estimate(
+            &body,
+            false,
+            PermissionDecision::Ordinary,
+            false,
+            "n:1",
+            "ses",
+            "/d",
+        );
         // What the fallback writes: the fenced element plus the routing-only
         // buttons (the body is not echoed into them).
         let fenced = crate::feishu::card::fenced_code(&body, None);
@@ -2923,7 +3153,7 @@ mod tests {
         })
         .to_string()
         .len();
-        let buttons = permission_block_components(false) - 1;
+        let buttons = permission_block_components(false, PermissionDecision::Ordinary) - 1;
         assert!(
             estimate >= element + buttons * echoed,
             "estimate {estimate} under the fallback's {} bytes",
@@ -2936,10 +3166,26 @@ mod tests {
     /// fixed overhead would let the streaming card's split exceed its budget.
     #[test]
     fn a_long_directory_is_charged_in_the_permission_block_estimate() {
-        let short = permission_block_estimate("body", true, false, "n:1", "ses", "/d");
+        let short = permission_block_estimate(
+            "body",
+            true,
+            PermissionDecision::Ordinary,
+            false,
+            "n:1",
+            "ses",
+            "/d",
+        );
         let directory = format!("/work/{}", "a-project-directory/".repeat(12));
-        let long = permission_block_estimate("body", true, false, "n:1", "ses", &directory);
-        let buttons = permission_block_components(true) - 1;
+        let long = permission_block_estimate(
+            "body",
+            true,
+            PermissionDecision::Ordinary,
+            false,
+            "n:1",
+            "ses",
+            &directory,
+        );
+        let buttons = permission_block_components(true, PermissionDecision::Ordinary) - 1;
         assert_eq!(
             long - short,
             buttons * json_escaped_len(&directory).saturating_sub(2),

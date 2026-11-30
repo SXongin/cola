@@ -1386,6 +1386,7 @@ async fn autoaccept_card_write_failure_approves_nothing() {
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }]);
     let perm_calls = backend.reply_permission_calls.clone();
     let (app, _platform) = build_app(cfg, backend).await;

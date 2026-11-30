@@ -41,6 +41,7 @@ fn permission_without_session(request_id: &str) -> crate::backend::types::Permis
         metadata: None,
         always: Vec::new(),
         always_supported: true,
+        decision: Default::default(),
     }
 }
 

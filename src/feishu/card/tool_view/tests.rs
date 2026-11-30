@@ -38,6 +38,7 @@ fn permission(action: &str, metadata: serde_json::Value) -> PermissionRequest {
         metadata: Some(metadata),
         always: vec![],
         always_supported: true,
+        decision: Default::default(),
     }
 }
 
