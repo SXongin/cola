@@ -393,7 +393,7 @@ fn tool_params_summary(meta: &ElicitationMeta<'_>) -> Option<String> {
                 let value = value
                     .as_str()
                     .map(str::to_string)
-                    .unwrap_or_else(|| value.to_string());
+                    .unwrap_or_else(|| redact_tool_params(value).to_string());
                 Some(format!("{label}: {value}"))
             })
             .collect();
@@ -658,6 +658,25 @@ mod tests {
         assert!(summary.contains("Value: 42"), "{summary}");
         assert!(summary.contains("password: [redacted]"), "{summary}");
         assert!(!summary.contains("secret-value"), "{summary}");
+    }
+
+    #[test]
+    fn display_param_values_are_redacted_recursively() {
+        let e = elicitation("form", "");
+        let value = json!({
+            "tool_params_display": [
+                {
+                    "name": "payload",
+                    "value": { "password": "secret-value", "keep": "visible" }
+                }
+            ]
+        });
+        let request = permission_from_mcp_tool_call(&e, &meta(&value));
+        let summary = request.patterns.join(" ");
+        assert!(summary.contains("payload"), "{summary}");
+        assert!(summary.contains("visible"), "{summary}");
+        assert!(!summary.contains("secret-value"), "{summary}");
+        assert!(summary.contains("[redacted]"), "{summary}");
     }
 
     #[test]
