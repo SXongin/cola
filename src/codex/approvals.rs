@@ -90,10 +90,11 @@ const TOO_MANY_PENDING: i64 = -32000;
 /// The operator-only diagnostic trace for server-initiated requests (#1093).
 ///
 /// Any set value (`summary`, `1`, an empty string) emits a bounded summary at
-/// INFO; `raw` inlines the whole params object at DEBUG, because ADR-0048's
-/// level policy keeps full payload dumps off INFO. Unset means no trace line
-/// at all, so production's log volume is unchanged. This var only observes:
-/// no projection, card or answer depends on it.
+/// INFO plus the decode outcome at DEBUG; `raw` inlines the whole params
+/// object at DEBUG, because ADR-0048's level policy keeps full payload dumps
+/// off INFO. Unset means neither line exists, so production's log volume is
+/// unchanged. This var only observes: no projection, card or answer depends
+/// on it.
 const TRACE_ENV: &str = "COLA_CODEX_TRACE_REQUESTS";
 
 /// How long one traced scalar may be before it is clipped, in chars. The
@@ -783,7 +784,9 @@ fn start_request_diagnostics(
     id: &Value,
     params: &Value,
 ) -> Option<tracing::Span> {
-    if trace == TraceMode::Off && !tracing::enabled!(tracing::Level::DEBUG) {
+    // Unset means both lines are off: the decode outcome is part of the same
+    // diagnostic and must not add volume to a default run (AC #1093).
+    if trace == TraceMode::Off {
         return None;
     }
     let span = request_span(params);
@@ -792,6 +795,8 @@ fn start_request_diagnostics(
 }
 
 /// The successful decode's debug line, inside the request's `session` span.
+/// Every wire-supplied scalar is clipped here too: the neutral key embeds the
+/// server's string id, and the method is wire data.
 fn log_decode_outcome(
     span: Option<&tracing::Span>,
     key: &str,
@@ -803,8 +808,10 @@ fn log_decode_outcome(
     };
     span.in_scope(|| {
         tracing::debug!(
-            "codex server request {key} {method} decoded: {}",
-            decode_outcome(decoded)
+            "codex server request {} {} decoded: {}",
+            clip(key),
+            clip(method),
+            clip(&decode_outcome(decoded))
         );
     });
 }
@@ -3121,6 +3128,49 @@ mod tests {
         assert!(
             !logs.contains("params: "),
             "no bounded summary may be emitted: {logs}"
+        );
+        assert!(
+            !logs.contains("decoded:"),
+            "the decode outcome is part of the trace and off with it: {logs}"
+        );
+    }
+
+    /// The neutral key embeds the server's string id; a newline in it cannot
+    /// forge a line through the decode-outcome log.
+    #[tokio::test]
+    async fn the_decode_outcome_cannot_be_forged_by_a_string_id() {
+        use crate::bridge::test_support::capture_logs;
+
+        let (connection, _frames, _closing) = RpcConnection::test_connection(8);
+        let approvals = Approvals::default();
+        let projections = Arc::new(Projections::default());
+        let params = json!({
+            "serverName": "browser",
+            "threadId": "thread-1",
+            "message": "Sign in",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} }
+        });
+        let ((), logs) = capture_logs(async {
+            approvals
+                .ingest(
+                    &connection,
+                    &projections,
+                    json!("id\nINFO forged"),
+                    "mcpServer/elicitation/request".into(),
+                    params,
+                    TraceMode::Summary,
+                )
+                .await;
+        })
+        .await;
+        assert!(
+            logs.contains("decoded: question (0 fields)"),
+            "the outcome is still logged: {logs}"
+        );
+        assert!(
+            !logs.contains("\nINFO forged"),
+            "the key cannot forge a physical line: {logs}"
         );
     }
 
