@@ -273,9 +273,8 @@ impl Approvals {
                 // before this task first ran has no pending `changed()` to
                 // wake it.
                 if *closing.borrow() {
-                    if let Some(approvals) = approvals.upgrade() {
-                        approvals.clear();
-                    }
+                    Self::drain_and_clear(&approvals, &connection, &projections, &mut server_events, trace)
+                        .await;
                     return;
                 }
                 let event = tokio::select! {
@@ -285,9 +284,14 @@ impl Approvals {
                         // the connection is gone for good rather than merely
                         // still-closing.
                         if changed.is_err() {
-                            if let Some(approvals) = approvals.upgrade() {
-                                approvals.clear();
-                            }
+                            Self::drain_and_clear(
+                                &approvals,
+                                &connection,
+                                &projections,
+                                &mut server_events,
+                                trace,
+                            )
+                            .await;
                             return;
                         }
                         continue;
@@ -313,15 +317,46 @@ impl Approvals {
                     // may stay clickable. The watcher holds a connection clone,
                     // so it is this frame — not the drop — that ends the loop.
                     Some(ServerEvent::Closed) | None => {
-                        if let Some(approvals) = approvals.upgrade() {
-                            approvals.clear();
-                        }
+                        Self::drain_and_clear(
+                            &approvals,
+                            &connection,
+                            &projections,
+                            &mut server_events,
+                            trace,
+                        )
+                        .await;
                         return;
                     }
                 }
             }
         });
         self.tasks.lock().expect("approval tasks").push(task);
+    }
+
+    /// Drain requests the transport already queued before the close was seen,
+    /// then forget every pending request. #1093 promises one trace line per
+    /// dispatched request, so the close edge must not drop the frames the
+    /// watcher had not consumed; their replies now fail on the closed socket
+    /// and are logged like any other failed reply, but the diagnostic line is
+    /// what must survive.
+    async fn drain_and_clear(
+        approvals: &std::sync::Weak<Approvals>,
+        connection: &RpcConnection,
+        projections: &Arc<Projections>,
+        server_events: &mut tokio::sync::mpsc::Receiver<ServerEvent>,
+        trace: TraceMode,
+    ) {
+        let Some(approvals) = approvals.upgrade() else {
+            return;
+        };
+        while let Ok(event) = server_events.try_recv() {
+            if let ServerEvent::Request { id, method, params } = event {
+                approvals
+                    .ingest(connection, projections, id, method, params, trace)
+                    .await;
+            }
+        }
+        approvals.clear();
     }
 
     /// Forget every pending request: the connection they arrived on is gone,
@@ -383,16 +418,17 @@ impl Approvals {
         // the trace and the decode outcome must answer the same
         // `rg 'session=<id>'` (ADR-0048).
         let span = start_request_diagnostics(trace, &method, key.as_deref(), &id, &params);
+        // Decode before the id is checked: the outcome is a fact of the
+        // payload, and an unroutable id must not hide it from the trace.
+        let decoded = decode_request(&method, &params, projections, &self.session_decisions);
+        // The success arms used to have no line of their own: only a card
+        // appearing (or not) showed that a request decoded. The trace var
+        // gates this line too, so a default run's volume is unchanged.
+        log_decode_outcome(span.as_ref(), key.as_deref(), &id, &method, &decoded);
         let Some(key) = key else {
             tracing::warn!("codex server request {method} carries no routable id");
             return;
         };
-
-        let decoded = decode_request(&method, &params, projections, &self.session_decisions);
-        // The success arms used to have no line of their own: only a card
-        // appearing (or not) showed that a request decoded. Debug keeps the
-        // default INFO log volume unchanged.
-        log_decode_outcome(span.as_ref(), &key, &method, &decoded);
         let mut decoded = match decoded {
             Ok(request) => request,
             Err(Decode::Unsupported) => {
@@ -799,17 +835,23 @@ fn start_request_diagnostics(
 /// server's string id, and the method is wire data.
 fn log_decode_outcome(
     span: Option<&tracing::Span>,
-    key: &str,
+    key: Option<&str>,
+    id: &Value,
     method: &str,
     decoded: &std::result::Result<Decoded, Decode>,
 ) {
     let Some(span) = span else {
         return;
     };
+    // An unroutable id has no neutral key; the raw id keeps the line
+    // identifiable (and is clipped like every other wire scalar).
+    let identity = match key {
+        Some(key) => format!("key={}", clip(key)),
+        None => format!("id={}", clip(&id.to_string())),
+    };
     span.in_scope(|| {
         tracing::debug!(
-            "codex server request {} {} decoded: {}",
-            clip(key),
+            "codex server request {identity} {} decoded: {}",
             clip(method),
             clip(&decode_outcome(decoded))
         );
@@ -3132,6 +3174,92 @@ mod tests {
         assert!(
             !logs.contains("decoded:"),
             "the decode outcome is part of the trace and off with it: {logs}"
+        );
+    }
+
+    /// A request the transport queued just before the close is still traced:
+    /// the close path drains the stream before forgetting the pending set.
+    #[tokio::test]
+    async fn a_queued_request_is_drained_and_traced_on_close() {
+        use crate::bridge::test_support::capture_logs;
+
+        let (connection, _frames, _closing) = RpcConnection::test_connection(8);
+        let approvals = Arc::new(Approvals::default());
+        let projections = Arc::new(Projections::default());
+        let (sender, mut server_events) = tokio::sync::mpsc::channel(8);
+        sender
+            .send(ServerEvent::Request {
+                id: json!(0),
+                method: "mcpServer/elicitation/request".into(),
+                params: json!({
+                    "serverName": "browser",
+                    "threadId": "thread-1",
+                    "message": "Sign in",
+                    "mode": "form",
+                    "requestedSchema": { "type": "object", "properties": {} }
+                }),
+            })
+            .await
+            .expect("queue one request");
+        let weak = Arc::downgrade(&approvals);
+        let ((), logs) = capture_logs(async {
+            Approvals::drain_and_clear(
+                &weak,
+                &connection,
+                &projections,
+                &mut server_events,
+                TraceMode::Summary,
+            )
+            .await;
+        })
+        .await;
+        assert!(
+            logs.contains("codex server request `mcpServer/elicitation/request`"),
+            "the queued request is traced before the close: {logs}"
+        );
+        assert!(
+            approvals.questions(None).is_empty(),
+            "the close still forgets every pending request"
+        );
+    }
+
+    /// An id cola cannot route still gets its decode outcome: the line is a
+    /// fact of the payload, and the request is simply not stored.
+    #[tokio::test]
+    async fn an_unroutable_id_still_logs_the_decode_outcome() {
+        use crate::bridge::test_support::capture_logs;
+
+        let (connection, _frames, _closing) = RpcConnection::test_connection(8);
+        let approvals = Approvals::default();
+        let projections = Arc::new(Projections::default());
+        let params = json!({
+            "serverName": "browser",
+            "threadId": "thread-1",
+            "message": "Sign in",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} }
+        });
+        let ((), logs) = capture_logs(async {
+            approvals
+                .ingest(
+                    &connection,
+                    &projections,
+                    Value::Null,
+                    "mcpServer/elicitation/request".into(),
+                    params,
+                    TraceMode::Summary,
+                )
+                .await;
+        })
+        .await;
+        assert!(logs.contains("id=null"), "the raw id names the request: {logs}");
+        assert!(
+            logs.contains("decoded: question (0 fields)"),
+            "the outcome is logged before the id check: {logs}"
+        );
+        assert!(
+            approvals.questions(None).is_empty(),
+            "an unroutable request is never stored"
         );
     }
 
