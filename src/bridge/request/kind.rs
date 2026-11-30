@@ -1884,7 +1884,7 @@ async fn auto_accept_permission(
 /// Rebuild a fallback card from the click's own callback. The callback carries
 /// the decision it was rendered with, so a rebuild cannot re-introduce a
 /// control the surface withheld (issue #1094).
-#[allow(clippy::too_many_arguments)] // the callback's routing triple and its paint
+#[allow(clippy::too_many_arguments)] // the callback's routing triple and its paint — #1094
 fn fallback_card_from_callback(
     value: &serde_json::Value,
     session_id: &str,

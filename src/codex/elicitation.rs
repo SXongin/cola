@@ -90,10 +90,11 @@ pub(super) fn permission_result(
         // A browser sign-in: accepting lets the host's browser broker start the
         // flow; the credential stays on the host, so there is no `content`.
         "browser_auth" => Some(match reply {
-            "once" => Ok(accept(params)),
+            "once" => Ok(accept(params, None)),
+            "always" if always_offered => Ok(accept(params, Some("session"))),
             "always" => {
                 tracing::warn!(
-                    "codex browser_auth offers no session decision; declining instead of approximating"
+                    "codex browser_auth did not offer a session decision; declining instead of approximating"
                 );
                 Ok(decline(params))
             }
@@ -122,14 +123,21 @@ pub(super) fn decline(params: &Value) -> Value {
     result
 }
 
-/// The accept frame for a browser authorization, with the same challenge
-/// correlation.
-fn accept(params: &Value) -> Value {
-    let mut result = json!({ "action": "accept" });
+/// The accept frame for a browser authorization: the challenge correlation
+/// and, when the request offered one, the session persist echo.
+fn accept(params: &Value, persist: Option<&str>) -> Value {
+    let mut meta = serde_json::Map::new();
     if let Some(challenge) = browser_auth_challenge(params) {
-        result["_meta"] = json!({ "browser_auth_challenge_id": challenge });
+        meta.insert("browser_auth_challenge_id".into(), json!(challenge));
     }
-    result
+    if let Some(persist) = persist {
+        meta.insert("persist".into(), json!(persist));
+    }
+    if meta.is_empty() {
+        json!({ "action": "accept" })
+    } else {
+        json!({ "action": "accept", "_meta": meta })
+    }
 }
 
 fn browser_auth_challenge(params: &Value) -> Option<&str> {
@@ -307,7 +315,9 @@ fn permission_from_browser_auth(elicitation: &Elicitation, meta: &ElicitationMet
         "browser_auth",
         patterns,
         metadata(&[("reason", reason)]),
-        false,
+        // A browser authorization may itself offer a session scope; the card
+        // and the answer follow this request's `_meta.persist`.
+        meta.offers_session_persist(),
     );
     // Approving here only lets the host's browser broker start the sign-in;
     // the credential/flow itself stays on the host. The decision is still the
@@ -386,6 +396,11 @@ fn question_from_elicitation(
     if elicitation.mode == "url" {
         let _ = (&elicitation.url, &elicitation.elicitation_id);
         return None;
+    }
+    // Device verification is host-only whatever schema it carries: never a
+    // form cola could submit, even if a future wire adds fields.
+    if elicitation.mode == "openai/userVerification" {
+        return Some(action_required_question(elicitation));
     }
     let openai_form = matches!(elicitation.mode.as_str(), "openai/form" | "openaiForm");
     let Some(schema) = elicitation.requested_schema.as_ref() else {
