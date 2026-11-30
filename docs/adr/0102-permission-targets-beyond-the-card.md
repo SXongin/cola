@@ -192,7 +192,9 @@ is allowed only when the full content was delivered for that request.
   request id, the crossed bound, the summed target length, the rendered content
   length and a bounded first line. The
   completeness proof never applies there because no approval surface exists to
-  guard.
+  guard. **Amendment (2026-11-30, #1094):** "every" now means every request whose
+  neutral `decision` is `Ordinary`; an `Explicit` (browser authorization) or
+  `DenyOnly` (host-only) request is never auto-answered — see ADR-0121.
 - The proof depends on persisted state, which is why the record is client-scoped
   and versioned with the other surfaces (ADR-0091). A lost or corrupt record
   fails closed: the click is refused, never approved unseen.
