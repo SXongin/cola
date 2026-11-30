@@ -32,9 +32,7 @@ const CUSTOM_ANSWER_LABEL_CHARS: usize = 20;
 /// offer — and an adapter never writes UI copy.
 pub(crate) const SESSION_ALWAYS_NOTE: &str = "🔁 始终允许：本会话内后续同类请求将自动批准";
 
-/// The closing ask a permission body renders. The ONE source for both the
-/// ordinary card body and the fallback card, so their copy cannot drift.
-pub(crate) const PERMISSION_ASK: &str = "AI 想要执行这个操作，是否允许？";
+use super::vocab::PERMISSION_ASK;
 
 /// The permission controls, as body elements: Allow Once / Allow Always (only
 /// when the backend advertised a session-scoped grant) / Deny / Auto-Accept.
@@ -348,7 +346,7 @@ pub(crate) fn build_fallback_permission_card(
 /// Build the second-step confirmation card: the same summary and risk, then
 /// 确认批准 (which carries the original decision, `risk_confirmed`, and the
 /// target digest) and 取消 (which returns to the fallback card without a reply).
-#[allow(clippy::too_many_arguments)] // the routing triple, decision and copy context
+#[allow(clippy::too_many_arguments)] // routing, summary, decision and surface — #1094
 pub(crate) fn build_fallback_permission_confirm_card(
     session_id: &str,
     request_id: &str,
@@ -356,6 +354,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
     summary: &str,
     target_digest: u64,
     decision: &str,
+    surface: PermissionDecision,
     always_supported: bool,
     loss: FallbackLoss,
 ) -> serde_json::Value {
@@ -382,6 +381,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "target_digest": digest,
         "always_supported": always_supported,
         "loss": loss.key(),
+        "permission_decision": surface.callback_key(),
     });
     let cancel = json!({
         "action": "perm",
@@ -395,6 +395,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "target_digest": digest,
         "always_supported": always_supported,
         "loss": loss.key(),
+        "permission_decision": surface.callback_key(),
     });
     card_shell(
         FALLBACK_PERMISSION_CONFIRM_HEADER,
@@ -1765,6 +1766,30 @@ pub fn build_uncollectable_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1094's gate finding: the fallback confirmation's Cancel must carry the
+    /// surface decision, or its rebuild treats an Explicit request as Ordinary
+    /// and re-offers Auto-Accept.
+    #[test]
+    fn a_fallback_confirmation_cancel_keeps_the_explicit_surface() {
+        let card = build_fallback_permission_confirm_card(
+            "ses",
+            "per",
+            "/w",
+            "summary",
+            1,
+            "once",
+            PermissionDecision::Explicit,
+            true,
+            FallbackLoss::NotDelivered,
+        );
+        let elements = card["body"]["elements"].as_array().expect("body elements");
+        let cancel = elements
+            .iter()
+            .find(|element| element["text"]["content"] == "取消")
+            .expect("the cancel button");
+        assert_eq!(cancel["value"]["permission_decision"], "explicit");
+    }
 
     /// The reason card is itself a surface, so it names the undelivered
     /// companion without claiming there is no chat target; the retry note and

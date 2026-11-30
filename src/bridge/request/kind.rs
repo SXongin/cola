@@ -569,10 +569,7 @@ impl RequestKind for PermissionKind {
         // The fallback card's allow buttons are FIRST-STEP only: they show a
         // confirmation card and must not reply, claim, or touch any block.
         if reply == "confirm" {
-            let decision = match value.get("decision").and_then(|v| v.as_str()) {
-                Some("always") => "always",
-                _ => "once",
-            };
+            let (decision, surface) = confirm_decision(value);
             // A card from an older build carries a numeric digest (or none):
             // re-read the request and rebuild an actionable fallback card
             // instead of ending on a buttonless ack.
@@ -599,6 +596,7 @@ impl RequestKind for PermissionKind {
                     session_id,
                     dir,
                     decision,
+                    surface,
                     always_supported,
                     risk_digest,
                     fallback_loss,
@@ -1526,6 +1524,7 @@ async fn fallback_confirmation_card(
     session_id: &str,
     directory: &str,
     decision: &str,
+    surface: crate::backend::types::PermissionDecision,
     always_supported: bool,
     target_digest: Option<u64>,
     loss: FallbackLoss,
@@ -1542,10 +1541,25 @@ async fn fallback_confirmation_card(
             &summary,
             target_digest?,
             decision,
+            surface,
             always_supported,
             loss,
         ),
     )
+}
+
+/// The confirmation card's two facts from the first-step click: the decision
+/// being confirmed and the surface it belongs to (issue #1094 — the Cancel
+/// callback must keep an Explicit request Explicit).
+fn confirm_decision(value: &serde_json::Value) -> (&'static str, crate::backend::types::PermissionDecision) {
+    let decision = match value.get("decision").and_then(|v| v.as_str()) {
+        Some("always") => "always",
+        _ => "once",
+    };
+    let surface = crate::backend::types::PermissionDecision::from_callback_key(
+        value.get("permission_decision").and_then(|v| v.as_str()),
+    );
+    (decision, surface)
 }
 
 /// Re-read a request whose surface digest did not parse (a card from an older
@@ -3161,7 +3175,7 @@ pub(crate) fn describe_permission(p: &crate::backend::types::PermissionRequest) 
     }
 
     s.push('\n');
-    s.push_str(crate::feishu::card::question::PERMISSION_ASK);
+    s.push_str(crate::feishu::card::vocab::PERMISSION_ASK);
     s
 }
 

@@ -326,9 +326,55 @@ fn permission_from_browser_auth(elicitation: &Elicitation, meta: &ElicitationMet
     request
 }
 
+/// Parameter names whose values must never reach the shared card. The check is
+/// a case-insensitive substring match so a vendor's `db_password` or
+/// `refreshToken` is covered too.
+const SECRET_PARAM_MARKERS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "credential",
+    "private_key",
+    "client_secret",
+];
+
+fn is_secret_param(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    SECRET_PARAM_MARKERS.iter().any(|marker| name.contains(marker))
+}
+
+/// A recursive redaction of a `tool_params` tree. A value under a secret-like
+/// key becomes `"[redacted]"`; everything else is kept for the bounded summary.
+fn redact_tool_params(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(key, value)| {
+                    let value = if is_secret_param(key) {
+                        Value::String("[redacted]".into())
+                    } else {
+                        redact_tool_params(value)
+                    };
+                    (key.clone(), value)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact_tool_params).collect()),
+        other => other.clone(),
+    }
+}
+
 /// A bounded, one-line summary of a tool call's arguments. The rendered
 /// display params are preferred (they are already the wire's human shape);
-/// the raw JSON is the fallback.
+/// the raw JSON is the fallback. **Secret-like values are redacted** before
+/// either shape reaches the shared card (issue #1094's review): a tool argument
+/// is not a credential surface.
 fn tool_params_summary(meta: &ElicitationMeta<'_>) -> Option<String> {
     if let Some(entries) = meta.tool_params_display.and_then(Value::as_array) {
         let lines: Vec<String> = entries
@@ -340,6 +386,9 @@ fn tool_params_summary(meta: &ElicitationMeta<'_>) -> Option<String> {
                     .or_else(|| entry.get("displayName"))
                     .and_then(Value::as_str)
                     .unwrap_or(name);
+                if is_secret_param(name) || is_secret_param(label) {
+                    return Some(format!("{label}: [redacted]"));
+                }
                 let value = entry.get("value")?;
                 let value = value
                     .as_str()
@@ -353,7 +402,10 @@ fn tool_params_summary(meta: &ElicitationMeta<'_>) -> Option<String> {
         }
     }
     let params = meta.tool_params.filter(|params| !params.is_null())?;
-    Some(clip::clip(&params.to_string()).cut(SurfaceBudget::chars(TOOL_PARAMS_SUMMARY_MAX)))
+    Some(
+        clip::clip(&redact_tool_params(params).to_string())
+            .cut(SurfaceBudget::chars(TOOL_PARAMS_SUMMARY_MAX)),
+    )
 }
 
 /// The card for a privileged request whose shape cola cannot express: visible
@@ -537,4 +589,295 @@ fn enum_options(field: &Value) -> Vec<QuestionOption> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn elicitation(mode: &str, message: &str) -> Elicitation {
+        Elicitation {
+            server_name: "srv".into(),
+            thread_id: "thread".into(),
+            turn_id: None,
+            message: message.into(),
+            mode: mode.into(),
+            requested_schema: None,
+            url: None,
+            elicitation_id: None,
+            title: String::new(),
+            description: String::new(),
+            challenge: None,
+            meta: None,
+        }
+    }
+
+    fn meta(value: &Value) -> ElicitationMeta<'_> {
+        ElicitationMeta::parse(Some(value))
+    }
+
+    #[test]
+    fn meta_persist_accepts_string_array_and_other() {
+        let value = json!({ "persist": "session" });
+        assert!(meta(&value).offers_session_persist());
+        let value = json!({ "persist": ["always", "session"] });
+        assert!(meta(&value).offers_session_persist());
+        let value = json!({ "persist": ["always"] });
+        assert!(!meta(&value).offers_session_persist());
+        let value = json!({ "persist": 42 });
+        assert!(!meta(&value).offers_session_persist());
+    }
+
+    #[test]
+    fn meta_privileged_from_kind_or_request_type() {
+        assert!(meta(&json!({ "codex_approval_kind": "mcp_tool_call" })).privileged());
+        assert!(meta(&json!({ "codex_request_type": "approval_request" })).privileged());
+        assert!(!meta(&json!({ "unrelated": true })).privileged());
+        assert!(!meta(&json!("not-an-object")).privileged());
+        assert!(!meta(&json!({ "codex_approval_kind": 7 })).privileged());
+    }
+
+    #[test]
+    fn mcp_tool_call_uses_display_params_and_redacts_secrets() {
+        let e = elicitation("form", "Allow the call?");
+        let value = json!({
+            "tool_name": "write_record",
+            "connector_name": "connector",
+            "persist": "session",
+            "tool_params_display": [
+                { "name": "value", "display_name": "Value", "value": "42" },
+                { "name": "password", "value": "secret-value" }
+            ]
+        });
+        let request = permission_from_mcp_tool_call(&e, &meta(&value));
+        assert_eq!(request.permission.as_deref(), Some("mcp_tool_call"));
+        assert!(request.always_supported);
+        assert_eq!(request.decision, PermissionDecision::Ordinary);
+        let summary = request.patterns.join(" ");
+        assert!(summary.contains("connector · write_record"), "{summary}");
+        assert!(summary.contains("Value: 42"), "{summary}");
+        assert!(summary.contains("password: [redacted]"), "{summary}");
+        assert!(!summary.contains("secret-value"), "{summary}");
+    }
+
+    #[test]
+    fn raw_tool_params_redact_secret_keys_recursively() {
+        let e = elicitation("form", "");
+        let value = json!({
+            "tool_params": {
+                "ok": "visible",
+                "password": "secret-value",
+                "nested": { "refreshToken": "token-value", "keep": "kept" }
+            }
+        });
+        let request = permission_from_mcp_tool_call(&e, &meta(&value));
+        let summary = request.patterns.join(" ");
+        assert!(summary.contains("visible"), "{summary}");
+        assert!(summary.contains("kept"), "{summary}");
+        assert!(!summary.contains("secret-value"), "{summary}");
+        assert!(!summary.contains("token-value"), "{summary}");
+    }
+
+    #[test]
+    fn browser_auth_falls_back_to_the_message_and_empty_origin() {
+        let e = elicitation("form", "Sign in to continue.");
+        let request = permission_from_browser_auth(&e, &meta(&json!({})));
+        assert_eq!(request.permission.as_deref(), Some("browser_auth"));
+        assert_eq!(request.decision, PermissionDecision::Explicit);
+        assert!(request.patterns.is_empty());
+        assert_eq!(
+            request
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("reason"))
+                .and_then(Value::as_str),
+            Some("Sign in to continue.")
+        );
+    }
+
+    #[test]
+    fn action_required_question_falls_back_to_the_server_name() {
+        let e = elicitation("form", "");
+        let request = action_required_question(&e);
+        assert_eq!(request.title, "srv");
+        assert_eq!(request.uncollectable, Some(UncollectableReason::ActionRequired));
+    }
+
+    #[test]
+    fn url_mode_has_no_card() {
+        let mut e = elicitation("url", "Open this");
+        e.url = Some("https://example.test/consent".into());
+        assert!(question_from_elicitation(&e, &meta(&json!({}))).is_none());
+    }
+
+    #[test]
+    fn missing_or_malformed_schema_is_action_required() {
+        let e = elicitation("form", "Continue?");
+        assert_eq!(
+            question_from_elicitation(&e, &meta(&json!({})))
+                .unwrap()
+                .uncollectable,
+            Some(UncollectableReason::ActionRequired)
+        );
+        let mut e = elicitation("form", "Continue?");
+        e.requested_schema = Some(json!({ "properties": [] }));
+        assert_eq!(
+            question_from_elicitation(&e, &meta(&json!({})))
+                .unwrap()
+                .uncollectable,
+            Some(UncollectableReason::ActionRequired)
+        );
+        let e = elicitation("openai/form", "Continue?");
+        assert_eq!(
+            question_from_elicitation(&e, &meta(&json!({})))
+                .unwrap()
+                .uncollectable,
+            Some(UncollectableReason::ActionRequired)
+        );
+    }
+
+    #[test]
+    fn field_kinds_are_projected() {
+        let mut e = elicitation("form", "Fill");
+        e.requested_schema = Some(json!({
+            "type": "object",
+            "properties": {
+                "flag": { "type": "boolean" },
+                "count": { "type": "number" },
+                "whole": { "type": "integer" },
+                "choice": { "type": "string", "enum": ["a", "b"] },
+                "many": { "type": "array", "items": { "type": "string", "enum": ["x"] } },
+                "one": { "type": "string", "oneOf": [{ "const": "c", "title": "C" }] }
+            }
+        }));
+        let request = question_from_elicitation(&e, &meta(&json!({}))).unwrap();
+        assert_eq!(request.questions.len(), 6);
+        assert_eq!(request.uncollectable, None);
+        let kinds: Vec<FormFieldKind> = request.questions.iter().map(|q| q.kind).collect();
+        assert!(kinds.contains(&FormFieldKind::Boolean));
+        assert!(kinds.contains(&FormFieldKind::Number));
+        assert!(kinds.contains(&FormFieldKind::Integer));
+        assert!(kinds.contains(&FormFieldKind::Multiselect));
+    }
+
+    #[test]
+    fn unexpressible_field_keeps_the_plain_form_decline() {
+        let mut e = elicitation("form", "Fill");
+        e.requested_schema = Some(json!({
+            "type": "object",
+            "properties": { "many": { "type": "array", "items": { "type": "string" } } }
+        }));
+        assert!(question_from_elicitation(&e, &meta(&json!({}))).is_none());
+        e.mode = "openai/form".into();
+        assert_eq!(
+            question_from_elicitation(&e, &meta(&json!({})))
+                .unwrap()
+                .uncollectable,
+            Some(UncollectableReason::ActionRequired)
+        );
+    }
+
+    #[test]
+    fn a_secret_field_makes_the_form_uncollectable() {
+        let mut e = elicitation("form", "Fill");
+        e.requested_schema = Some(json!({
+            "type": "object",
+            "properties": { "password": { "type": "string", "format": "password" } }
+        }));
+        let request = question_from_elicitation(&e, &meta(&json!({}))).unwrap();
+        assert_eq!(request.uncollectable, Some(UncollectableReason::SecretInput));
+    }
+
+    #[test]
+    fn permission_result_covers_every_kind_and_reply() {
+        let mcp_params = json!({});
+        let browser_params = json!({
+            "_meta": {
+                "codex_approval_kind": "browser_auth",
+                "browser_auth_challenge_id": "challenge-1"
+            }
+        });
+        let accept = json!({ "action": "accept" });
+        let accept_session = json!({ "action": "accept", "_meta": { "persist": "session" } });
+        let accept_challenge = json!({
+            "action": "accept",
+            "_meta": { "browser_auth_challenge_id": "challenge-1" }
+        });
+        let decline = json!({ "action": "decline" });
+        let decline_challenge = json!({
+            "action": "decline",
+            "_meta": { "browser_auth_challenge_id": "challenge-1" }
+        });
+        assert_eq!(
+            permission_result(Some("mcp_tool_call"), "once", true, &mcp_params)
+                .unwrap()
+                .unwrap(),
+            accept
+        );
+        assert_eq!(
+            permission_result(Some("mcp_tool_call"), "always", true, &mcp_params)
+                .unwrap()
+                .unwrap(),
+            accept_session
+        );
+        assert_eq!(
+            permission_result(Some("mcp_tool_call"), "always", false, &mcp_params)
+                .unwrap()
+                .unwrap(),
+            decline
+        );
+        assert_eq!(
+            permission_result(Some("mcp_tool_call"), "reject", true, &mcp_params)
+                .unwrap()
+                .unwrap(),
+            decline
+        );
+        assert_eq!(
+            permission_result(Some("browser_auth"), "once", false, &browser_params)
+                .unwrap()
+                .unwrap(),
+            accept_challenge
+        );
+        assert_eq!(
+            permission_result(Some("browser_auth"), "always", true, &browser_params)
+                .unwrap()
+                .unwrap(),
+            json!({
+                "action": "accept",
+                "_meta": {
+                    "persist": "session",
+                    "browser_auth_challenge_id": "challenge-1"
+                }
+            })
+        );
+        assert_eq!(
+            permission_result(Some("browser_auth"), "reject", false, &browser_params)
+                .unwrap()
+                .unwrap(),
+            decline_challenge
+        );
+        assert!(permission_result(Some("user_verification"), "once", false, &mcp_params).is_none());
+        assert!(permission_result(None, "once", false, &mcp_params).is_none());
+        assert!(
+            permission_result(Some("mcp_tool_call"), "other", true, &mcp_params)
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn decode_reports_malformed_and_unexpressible() {
+        assert!(matches!(decode(&json!({})), Err(Decode::Malformed(_))));
+        let params = json!({
+            "serverName": "srv",
+            "threadId": "thread",
+            "message": "Fill",
+            "mode": "form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "many": { "type": "array", "items": { "type": "string" } } }
+            }
+        });
+        assert!(matches!(decode(&params), Err(Decode::CannotExpress(_))));
+    }
 }

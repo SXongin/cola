@@ -292,8 +292,8 @@
       "path": "src/bridge/request/kind.rs",
       "function": "impl RequestKind for PermissionKind",
       "metric": "too_many_lines",
-      "value": 462,
-      "body": "bc41464f1e8437c2"
+      "value": 460,
+      "body": "ce570ae70fc07f3a"
     },
     {
       "path": "src/bridge/request/kind.rs",
@@ -946,6 +946,10 @@
     }
   ],
   "cfg_test": [
+    {
+      "path": "src/codex/elicitation.rs",
+      "count": 1
+    },
     {
       "path": "src/autostart.rs",
       "count": 2
