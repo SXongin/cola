@@ -978,17 +978,27 @@ fn elicitation_facts(params: &Value) -> Option<String> {
         match meta.as_object() {
             Some(object) => {
                 // The order is fixed so two traces of the same shape diff
-                // cleanly; a missing key is simply absent, never `None`.
+                // cleanly; a missing key is simply absent, never `None`. Only
+                // shape facts carry a value: `origin`, `reason` and the
+                // challenge id can hold private context, so summary mode names
+                // their presence and never their value (the trace contract at
+                // the top of this module).
                 for (wire, label) in [
                     ("codex_approval_kind", "kind"),
                     ("tool_name", "tool"),
                     ("persist", "persist"),
+                ] {
+                    if let Some(value) = object.get(wire).and_then(Value::as_str) {
+                        facts.push(format!("{label}={}", clip(value)));
+                    }
+                }
+                for (wire, label) in [
                     ("origin", "origin"),
                     ("reason", "reason"),
                     ("browser_auth_challenge_id", "challenge"),
                 ] {
-                    if let Some(value) = object.get(wire).and_then(Value::as_str) {
-                        facts.push(format!("{label}={}", clip(value)));
+                    if object.get(wire).and_then(Value::as_str).is_some() {
+                        facts.push(format!("{label}=set"));
                     }
                 }
                 if let Some(fields) = object.get("fields").and_then(Value::as_array) {
@@ -3161,9 +3171,8 @@ mod tests {
                 &browser_auth,
                 "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
                  params: 424 bytes, keys: _meta, message, mode, requestedSchema, serverName, threadId \
-                 mode=form kind=browser_auth origin=https://example.com \
-                 reason=Sign in to continue browsing. \
-                 challenge=test_browser_auth_challenge_0123456789 meta_fields=1[password] fields=0",
+                 mode=form kind=browser_auth origin=set reason=set challenge=set \
+                 meta_fields=1[password] fields=0",
                 "permission",
             ),
             (
@@ -3285,10 +3294,7 @@ mod tests {
             line.contains("session=thread-1"),
             "the trace must carry the Session: {line}"
         );
-        assert!(
-            line.contains("mode=form kind=browser_auth origin=https://example.com"),
-            "{line}"
-        );
+        assert!(line.contains("mode=form kind=browser_auth origin=set"), "{line}");
         let decoded = line_with(&logs, "decoded: permission");
         assert_eq!(
             line_level(decoded),
@@ -3574,7 +3580,11 @@ mod tests {
             "a newline would fake another log line: {line}"
         );
         assert!(line.contains("mode=form�second line"), "{line}");
-        assert!(line.contains("line one�line two"), "{line}");
+        assert!(line.contains("reason=set"), "{line}");
+        assert!(
+            !line.contains("line one") && !line.contains("line two"),
+            "summary mode must not echo the reason value: {line}"
+        );
         assert!(
             line.contains("... +28"),
             "40 ids show 12 and count the rest: {line}"

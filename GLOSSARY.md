@@ -435,7 +435,7 @@ _Avoid_: Skill panel, instruction fold
 A request from the AI backend to perform an action on a resource. Presented to the user as an interactive card with Allow/Deny/Always options. When the card cannot show the target in full, the full content rides beside it as a **Companion Message**, so the request is still approved from the chat rather than declined; only a request with no usable card target at all stays declined. A request carries a neutral `decision` (`Ordinary` or `Explicit`) that says whether **Auto-Accept** may answer it (ADR-0121).
 _Avoid_: Approval, authorization, consent
 
-**Privileged Approval** (特权审批):
+**Privileged Permission** (特权审批):
 A **Permission** whose decision belongs to the user, not to a blanket flag: a Codex MCP tool call, a browser sign-in (`browser_auth`), or a device verification. The first is `Ordinary` by the operator's 2026-11-30 decision (so `/autoaccept` covers it); the browser authorization is `Explicit`, so it is never auto-answered. A privileged request cola cannot express — a device verification, an unknown kind, an empty/absent schema — is shown as an action-required card and left pending, never declined on another client's behalf (ADR-0090, ADR-0121).
 _Avoid_: Sensitive action (that is one wire `_meta` flag), MCP approval (one member of the family)
 
@@ -456,7 +456,7 @@ A **Permission** whose summed targets pass the **Permission Display Budget**, or
 _Avoid_: Over-budget request (the budget is one of two bounds), long command
 
 **Auto-Accept**:
-cola's per-session blanket flag (`auto_accept` in the SessionStore, `/autoaccept`). When on, cola answers every pending permission for that session whose decision is `Ordinary` with "once" automatically — no permission card is surfaced at all. An `Explicit` **Privileged Approval** is never answered by the flag (ADR-0121). Lives in cola's store and persists. Sessions cola creates can start with it on via `[bridge] default_auto_accept` (never an adopted session — that keeps its own state). Distinct from the backend's per-type "Always" rule: Auto-Accept is session-wide (all ordinary permission types) and cola-side, while "Always" is scoped to one permission type, lives on the backend instance, and makes the backend skip the ask entirely.
+cola's per-session blanket flag (`auto_accept` in the SessionStore, `/autoaccept`). When on, cola answers every pending permission for that session whose decision is `Ordinary` with "once" automatically — no permission card is surfaced at all. An `Explicit` **Privileged Permission** is never answered by the flag (ADR-0121). Lives in cola's store and persists. Sessions cola creates can start with it on via `[bridge] default_auto_accept` (never an adopted session — that keeps its own state). Distinct from the backend's per-type "Always" rule: Auto-Accept is session-wide (all ordinary permission types) and cola-side, while "Always" is scoped to one permission type, lives on the backend instance, and makes the backend skip the ask entirely.
 _Avoid_: Auto-approve mode, always-allow (that is the backend's per-type rule, not this)
 
 **Permission Toggle**:

@@ -370,6 +370,18 @@ fn redact_tool_params(value: &Value) -> Value {
     }
 }
 
+/// A display value as it reaches the card: a JSON-encoded string is parsed and
+/// recursively redacted; plain text is left as-is.
+fn redact_display_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(parsed) => redact_tool_params(&parsed).to_string(),
+            Err(_) => text.clone(),
+        },
+        other => redact_tool_params(other).to_string(),
+    }
+}
+
 /// A bounded, one-line summary of a tool call's arguments. The rendered
 /// display params are preferred (they are already the wire's human shape);
 /// the raw JSON is the fallback. **Secret-like values are redacted** before
@@ -390,10 +402,7 @@ fn tool_params_summary(meta: &ElicitationMeta<'_>) -> Option<String> {
                     return Some(format!("{label}: [redacted]"));
                 }
                 let value = entry.get("value")?;
-                let value = value
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| redact_tool_params(value).to_string());
+                let value = redact_display_value(value);
                 Some(format!("{label}: {value}"))
             })
             .collect();
@@ -674,6 +683,24 @@ mod tests {
         let request = permission_from_mcp_tool_call(&e, &meta(&value));
         let summary = request.patterns.join(" ");
         assert!(summary.contains("payload"), "{summary}");
+        assert!(summary.contains("visible"), "{summary}");
+        assert!(!summary.contains("secret-value"), "{summary}");
+        assert!(summary.contains("[redacted]"), "{summary}");
+    }
+
+    #[test]
+    fn display_param_json_strings_are_redacted() {
+        let e = elicitation("form", "");
+        let value = json!({
+            "tool_params_display": [
+                {
+                    "name": "payload",
+                    "value": "{\"password\":\"secret-value\",\"keep\":\"visible\"}"
+                }
+            ]
+        });
+        let request = permission_from_mcp_tool_call(&e, &meta(&value));
+        let summary = request.patterns.join(" ");
         assert!(summary.contains("visible"), "{summary}");
         assert!(!summary.contains("secret-value"), "{summary}");
         assert!(summary.contains("[redacted]"), "{summary}");
