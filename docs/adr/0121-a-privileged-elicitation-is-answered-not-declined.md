@@ -52,7 +52,11 @@ question.
 - **`browser_auth`** → `Explicit` permission. The card shows `origin` and
   `reason`; it never renders a credential field. Approving only lets the host's
   browser broker start the sign-in — the credential stays on the host — so the
-  reply echoes `browser_auth_challenge_id` on both accept and decline.
+  reply echoes `browser_auth_challenge_id` on both accept and decline. A
+  browser authorization that offers its own `_meta.persist` gets the same
+  per-request session scope as an MCP tool call: the card offers 「始终允许」
+  only then, and the accept echoes `{"persist": "session"}` beside the
+  challenge id.
 - **`openai/userVerification`** → an action-required question. The device
   proof belongs to the host; cola names the request and offers only reject.
 - **An empty or absent schema, an unexpressible OpenAI form, or an unknown
