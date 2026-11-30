@@ -87,6 +87,22 @@ const METHOD_NOT_FOUND: i64 = -32601;
 /// decisions.
 const TOO_MANY_PENDING: i64 = -32000;
 
+/// The operator-only diagnostic trace for server-initiated requests (#1093).
+///
+/// Set it to `raw` to inline the whole params object; any other value
+/// (`summary`, `1`, an empty string) emits a bounded summary instead. Unset
+/// means no trace line at all, so production's log volume is unchanged. This
+/// var only observes: no projection, card or answer depends on it.
+const TRACE_ENV: &str = "COLA_CODEX_TRACE_REQUESTS";
+
+/// How long one traced scalar may be before it is clipped, in chars. The
+/// trace exists to identify a shape, not to echo a payload: a `reason` can be
+/// a paragraph, and an origin or challenge id can itself be sensitive.
+const TRACE_VALUE_MAX: usize = 120;
+
+/// How many params keys the summary lists before it counts the rest.
+const TRACE_KEYS_MAX: usize = 12;
+
 /// How many unresolved server decisions one connection may retain.
 ///
 /// The stream that feeds this record is bounded (transport
@@ -355,12 +371,24 @@ impl Approvals {
         method: String,
         params: Value,
     ) {
-        let Some(key) = self.request_key(&id) else {
+        let key = self.request_key(&id);
+        if let Some(line) = trace_request(TraceMode::from_env(), &method, key.as_deref(), &id, &params) {
+            tracing::info!("{line}");
+        }
+        let Some(key) = key else {
             tracing::warn!("codex server request {method} carries no routable id");
             return;
         };
 
-        let mut decoded = match decode_request(&method, &params, projections, &self.session_decisions) {
+        let decoded = decode_request(&method, &params, projections, &self.session_decisions);
+        // The success arms used to have no line of their own: only a card
+        // appearing (or not) showed that a request decoded. Debug keeps the
+        // default INFO log volume unchanged.
+        tracing::debug!(
+            "codex server request {key} {method} decoded: {}",
+            decode_outcome(&decoded)
+        );
+        let mut decoded = match decoded {
             Ok(request) => request,
             Err(Decode::Unsupported) => {
                 tracing::warn!(
@@ -693,6 +721,180 @@ enum Decode {
     Malformed(String),
 }
 
+/// How much of a server request [`TRACE_ENV`] asks the trace to emit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceMode {
+    /// The var is absent: no trace line is built at all.
+    Off,
+    /// One bounded line: byte size, the params' key names, and the
+    /// elicitation facts a shape can be identified by.
+    Summary,
+    /// The explicit `raw` value: the whole params object, inline.
+    Raw,
+}
+
+impl TraceMode {
+    fn from_env() -> Self {
+        match std::env::var(TRACE_ENV) {
+            Ok(value) if value.eq_ignore_ascii_case("raw") => Self::Raw,
+            Ok(_) => Self::Summary,
+            Err(_) => Self::Off,
+        }
+    }
+}
+
+/// One trace line for a server-initiated request, or `None` when the var is
+/// unset. `key` is the neutral id this connection minted (absent only for a
+/// wire id cola cannot route).
+///
+/// The summary deliberately drops values: it names the params' keys and the
+/// `_meta` facts that decide the elicitation's shape, so a Windows run can
+/// answer "did a frame arrive, in which mode/kind" from the log without
+/// publishing an approval's `tool_params` or a credential challenge. `raw` is
+/// the explicit opt-in that prints them.
+fn trace_request(
+    mode: TraceMode,
+    method: &str,
+    key: Option<&str>,
+    id: &Value,
+    params: &Value,
+) -> Option<String> {
+    if mode == TraceMode::Off {
+        return None;
+    }
+    let mut line = format!("codex server request `{method}` id={id}");
+    if let Some(key) = key {
+        line.push_str(&format!(" key={key}"));
+    }
+    if mode == TraceMode::Raw {
+        line.push_str(&format!(" params(raw): {params}"));
+    } else {
+        line.push_str(&format!(
+            " params: {} bytes, keys: {}",
+            params.to_string().len(),
+            summary_keys(params)
+        ));
+    }
+    if let Some(facts) = elicitation_facts(params) {
+        line.push(' ');
+        line.push_str(&facts);
+    }
+    Some(line)
+}
+
+/// The bounded key list of a params object: what the summary kept, never what
+/// the values were.
+fn summary_keys(params: &Value) -> String {
+    let Some(object) = params.as_object() else {
+        return "<non-object>".to_string();
+    };
+    if object.is_empty() {
+        return "<none>".to_string();
+    }
+    let total = object.len();
+    let keys: Vec<&str> = object.keys().map(String::as_str).take(TRACE_KEYS_MAX).collect();
+    let mut list = keys.join(", ");
+    if total > keys.len() {
+        list.push_str(&format!(", ... +{}", total - keys.len()));
+    }
+    list
+}
+
+/// The facts that identify an elicitation shape: its mode, the privileged
+/// `_meta` discriminator and its companions, and the requested fields. Absent
+/// for a request that is not shaped like an elicitation.
+fn elicitation_facts(params: &Value) -> Option<String> {
+    let mode = params.get("mode").and_then(Value::as_str);
+    let meta = params.get("_meta");
+    let schema = params.get("requestedSchema");
+    if mode.is_none() && meta.is_none() && schema.is_none() {
+        return None;
+    }
+
+    let mut facts: Vec<String> = Vec::new();
+    if let Some(mode) = mode {
+        facts.push(format!("mode={}", clip(mode)));
+    }
+    if let Some(meta) = meta {
+        match meta.as_object() {
+            Some(object) => {
+                // The order is fixed so two traces of the same shape diff
+                // cleanly; a missing key is simply absent, never `None`.
+                for (wire, label) in [
+                    ("codex_approval_kind", "kind"),
+                    ("tool_name", "tool"),
+                    ("persist", "persist"),
+                    ("origin", "origin"),
+                    ("reason", "reason"),
+                    ("browser_auth_challenge_id", "challenge"),
+                ] {
+                    if let Some(value) = object.get(wire).and_then(Value::as_str) {
+                        facts.push(format!("{label}={}", clip(value)));
+                    }
+                }
+                if let Some(fields) = object.get("fields").and_then(Value::as_array) {
+                    let ids = field_ids(fields.iter());
+                    facts.push(format!("meta_fields={}", field_count(&ids)));
+                }
+            }
+            None => facts.push("meta=<non-object>".to_string()),
+        }
+    }
+    if let Some(properties) = schema
+        .and_then(|schema| schema.get("properties"))
+        .and_then(Value::as_object)
+    {
+        let ids: Vec<&str> = properties.keys().map(String::as_str).collect();
+        facts.push(format!("fields={}", field_count(&ids)));
+    }
+    (!facts.is_empty()).then(|| facts.join(" "))
+}
+
+/// The `id` of each requested `_meta` field, in the order the request listed
+/// them.
+fn field_ids<'a>(fields: impl Iterator<Item = &'a Value>) -> Vec<String> {
+    fields
+        .filter_map(|field| field.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `0` for an empty form, `2[a, b]` otherwise: the field count and its ids.
+fn field_count<T: AsRef<str>>(ids: &[T]) -> String {
+    if ids.is_empty() {
+        return "0".to_string();
+    }
+    let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
+    format!("{}[{}]", ids.len(), ids.join(", "))
+}
+
+/// Clip a traced scalar by **chars**, never bytes, so a UTF-8 value cannot be
+/// split.
+fn clip(value: &str) -> String {
+    if value.chars().count() <= TRACE_VALUE_MAX {
+        return value.to_string();
+    }
+    let mut clipped: String = value.chars().take(TRACE_VALUE_MAX).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// The one-line outcome of [`decode_request`], for the debug log. It names
+/// what the request became, so a silent success is visible where the error
+/// arms already log at WARN.
+fn decode_outcome(result: &std::result::Result<Decoded, Decode>) -> String {
+    match result {
+        Ok(decoded) => match (&decoded.permission, &decoded.question) {
+            (Some(_), _) => "permission".to_string(),
+            (None, Some(question)) => format!("question ({} fields)", question.questions.len()),
+            (None, None) => "nothing".to_string(),
+        },
+        Err(Decode::Unsupported) => "unsupported".to_string(),
+        Err(Decode::CannotExpress(why)) => format!("cannot-express ({why})"),
+        Err(Decode::Malformed(detail)) => format!("malformed ({detail})"),
+    }
+}
+
 struct Decoded {
     directory: Option<String>,
     permission: Option<PermissionRequest>,
@@ -947,6 +1149,11 @@ struct Elicitation {
     url: Option<String>,
     #[serde(default)]
     elicitation_id: Option<String>,
+    /// The privileged-approval discriminator (`codex_approval_kind`, and the
+    /// facts beside it). Captured so the wire shape survives decoding; no
+    /// projection reads it yet — that is ticket #1094's.
+    #[serde(default, rename = "_meta")]
+    meta: Option<Value>,
 }
 
 fn metadata(fields: &[(&str, Option<String>)]) -> Option<Value> {
@@ -2414,6 +2621,229 @@ mod tests {
         assert!(folder.required);
         let confirm = question.questions.iter().find(|q| q.key == "confirm").unwrap();
         assert_eq!(confirm.kind, FormFieldKind::Boolean);
+    }
+
+    /// The neutral tag a trace test pins; production mints it per connection.
+    fn trace_summary(method: &str, params: &Value) -> String {
+        trace_request(TraceMode::Summary, method, Some("n:1@tag"), &json!(1), params)
+            .expect("summary mode emits a line")
+    }
+
+    /// #1093's AC: each pinned elicitation shape yields one exact trace line
+    /// and one exact decode outcome. The facts are the wire's own (`_meta`,
+    /// `requestedSchema`); the summary never echoes a value.
+    #[test]
+    fn each_elicitation_shape_traces_and_decodes_as_pinned() {
+        let form = json!({
+            "serverName": "files",
+            "threadId": "thread-1",
+            "message": "Pick a folder",
+            "mode": "form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": { "type": "string", "enum": ["/a", "/b"] },
+                    "confirm": { "type": "boolean" }
+                },
+                "required": ["folder"]
+            }
+        });
+        let mcp_tool_call = json!({
+            "serverName": "codex-apps",
+            "threadId": "thread-1",
+            "message": "Allow access_browser_origin?",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_request_type": "approval_request",
+                "codex_approval_kind": "mcp_tool_call",
+                "tool_name": "access_browser_origin",
+                "tool_params": { "origin": "https://example.com" },
+                "persist": "session"
+            }
+        });
+        let browser_auth = json!({
+            "serverName": "browser",
+            "threadId": "thread-1",
+            "message": "Sign in to continue browsing.",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_approval_kind": "browser_auth",
+                "browser_auth_challenge_id": "test_browser_auth_challenge_0123456789",
+                "origin": "https://example.com",
+                "reason": "Sign in to continue browsing.",
+                "fields": [
+                    { "id": "password", "label": "Password", "type": "password", "required": true }
+                ]
+            }
+        });
+        let url = json!({
+            "serverName": "files",
+            "threadId": "thread-1",
+            "message": "Open this",
+            "mode": "url",
+            "url": "https://example.test/consent",
+            "elicitationId": "e-1"
+        });
+        let openai_form = json!({
+            "serverName": "openai",
+            "threadId": "thread-1",
+            "message": "Select a template",
+            "mode": "openai/form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "template": {
+                        "type": "openai/imagePicker",
+                        "items": [{ "id": "monthly-review", "title": "Monthly review" }]
+                    }
+                }
+            }
+        });
+        let openai_form_lower = {
+            let mut params = openai_form.clone();
+            params["mode"] = json!("openaiForm");
+            params
+        };
+        let user_verification = json!({
+            "serverName": "verification",
+            "threadId": "thread-1",
+            "message": "Verify action",
+            "mode": "openai/userVerification",
+            "challenge": "AQID"
+        });
+
+        let cannot_express = "cannot-express (only form-mode elicitations have a card)";
+        for (params, line, outcome) in [
+            (
+                &form,
+                "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
+                 params: 232 bytes, keys: message, mode, requestedSchema, serverName, threadId \
+                 mode=form fields=2[confirm, folder]",
+                "question (2 fields)",
+            ),
+            (
+                &mcp_tool_call,
+                "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
+                 params: 347 bytes, keys: _meta, message, mode, requestedSchema, serverName, threadId \
+                 mode=form kind=mcp_tool_call tool=access_browser_origin persist=session fields=0",
+                "question (0 fields)",
+            ),
+            (
+                &browser_auth,
+                "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
+                 params: 424 bytes, keys: _meta, message, mode, requestedSchema, serverName, threadId \
+                 mode=form kind=browser_auth origin=https://example.com \
+                 reason=Sign in to continue browsing. \
+                 challenge=test_browser_auth_challenge_0123456789 meta_fields=1[password] fields=0",
+                "question (0 fields)",
+            ),
+            (
+                &url,
+                "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
+                 params: 138 bytes, keys: elicitationId, message, mode, serverName, threadId, url \
+                 mode=url",
+                cannot_express,
+            ),
+            (
+                &openai_form,
+                "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
+                 params: 247 bytes, keys: message, mode, requestedSchema, serverName, threadId \
+                 mode=openai/form fields=1[template]",
+                cannot_express,
+            ),
+            (
+                &openai_form_lower,
+                "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
+                 params: 246 bytes, keys: message, mode, requestedSchema, serverName, threadId \
+                 mode=openaiForm fields=1[template]",
+                cannot_express,
+            ),
+            (
+                &user_verification,
+                "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
+                 params: 129 bytes, keys: challenge, message, mode, serverName, threadId \
+                 mode=openai/userVerification",
+                cannot_express,
+            ),
+        ] {
+            assert_eq!(trace_summary("mcpServer/elicitation/request", params), line);
+            let decoded = decode_request(
+                "mcpServer/elicitation/request",
+                params,
+                &Projections::default(),
+                &pinned_decisions(),
+            );
+            assert_eq!(decode_outcome(&decoded), outcome);
+        }
+    }
+
+    /// The summary names the params keys but never a value; `tool_params` is
+    /// where an origin, a path or a credential-adjacent argument lives.
+    #[test]
+    fn the_request_trace_summary_never_echoes_a_value() {
+        let params = json!({
+            "serverName": "mcp",
+            "threadId": "thread-1",
+            "message": "Allow the tool call?",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_approval_kind": "mcp_tool_call",
+                "tool_name": "write_record",
+                "tool_params": { "value": "SECRET-MARKER-42" }
+            }
+        });
+        let line = trace_summary("mcpServer/elicitation/request", &params);
+        assert!(
+            !line.contains("SECRET-MARKER-42"),
+            "the summary must drop tool_params: {line}"
+        );
+        assert!(line.contains("keys: _meta, message, mode, requestedSchema, serverName, threadId"));
+        assert!(line.contains("kind=mcp_tool_call tool=write_record"));
+    }
+
+    /// Off is the production default: no line is built at all. `raw` is the
+    /// explicit opt-in that inlines the params.
+    #[test]
+    fn the_request_trace_is_off_by_default_and_raw_on_request() {
+        let params = json!({ "tool_params": { "value": "SECRET-MARKER-42" } });
+        assert_eq!(
+            trace_request(TraceMode::Off, "item/tool/call", None, &json!(7), &params),
+            None
+        );
+        let raw = trace_request(TraceMode::Raw, "item/tool/call", None, &json!(7), &params)
+            .expect("raw emits a line");
+        assert!(raw.contains("params(raw): {\"tool_params\":{\"value\":\"SECRET-MARKER-42\"}}"));
+    }
+
+    /// A `_meta` that is not an object is a shape cola cannot rely on; the
+    /// trace says so instead of dropping the request's line.
+    #[test]
+    fn a_non_object_meta_degrades_to_a_traced_marker() {
+        let params = json!({ "mode": "form", "requestedSchema": { "type": "object", "properties": {} }, "_meta": "opaque" });
+        let line = trace_summary("mcpServer/elicitation/request", &params);
+        assert!(line.contains("mode=form meta=<non-object> fields=0"), "{line}");
+    }
+
+    /// #1093 captures `_meta` on the wire struct: the projection is #1094's,
+    /// but the shape must already survive decoding.
+    #[test]
+    fn an_elicitation_keeps_its_meta_payload() {
+        let params = json!({
+            "serverName": "browser",
+            "threadId": "thread-1",
+            "message": "Sign in",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": { "codex_approval_kind": "browser_auth" }
+        });
+        let elicitation: Elicitation = serde_json::from_value(params).expect("decodes");
+        assert_eq!(
+            elicitation.meta,
+            Some(json!({ "codex_approval_kind": "browser_auth" }))
+        );
     }
 
     #[test]
