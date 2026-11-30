@@ -38,8 +38,10 @@ absent or changed discriminator keeps the ordinary form projection, so a newer
 wire shape degrades instead of failing the request.
 
 **2. A privileged kind is projected onto the surface it can be answered on.**
-`PermissionRequest` gains a neutral `decision` — `Ordinary`, `Explicit`, or
-`DenyOnly` (ADR-0107: the adapter names the decision, the surface owns copy).
+`PermissionRequest` gains a neutral `decision` — `Ordinary` or `Explicit`
+(ADR-0107: the adapter names the decision, the surface owns copy). A request
+cola cannot express at all is not a permission: it becomes an action-required
+question.
 
 - **`mcp_tool_call`** → `Ordinary` permission. The card names the server/tool
   and a **bounded** `tool_params` summary; the session scope comes from **this
@@ -51,13 +53,13 @@ wire shape degrades instead of failing the request.
   `reason`; it never renders a credential field. Approving only lets the host's
   browser broker start the sign-in — the credential stays on the host — so the
   reply echoes `browser_auth_challenge_id` on both accept and decline.
-- **`openai/userVerification`** → `DenyOnly` permission. The device proof
-  belongs to the host; cola names the request and offers only reject.
-- **An empty schema, an unexpressible OpenAI form, or an unknown privileged
-  kind** → a question card with `UncollectableReason::ActionRequired`: the
-  request's title and the reason copy, and only the reject control. Never a
-  zero-field form, never a silent decline. The request stays **pending**, so a
-  peer client can still answer it.
+- **`openai/userVerification`** → an action-required question. The device
+  proof belongs to the host; cola names the request and offers only reject.
+- **An empty or absent schema, an unexpressible OpenAI form, or an unknown
+  privileged kind (any mode, `url` included)** → a question card with
+  `UncollectableReason::ActionRequired`: the request's title and the reason
+  copy, and only the reject control. Never a zero-field form, never a silent
+  decline. The request stays **pending**, so a peer client can still answer it.
 
 **3. A secret field is still uncollectable.** The shared-card rule is unchanged
 (`UncollectableReason::SecretInput`): a secret-format field makes the whole form
@@ -65,11 +67,11 @@ uncollectable. A `browser_auth` goes further and never projects its fields at
 all, because the credential never travels through cola.
 
 **4. Auto-Accept's scope is the request's decision.** `/autoaccept` answers only
-`Ordinary` requests. `Explicit` (a browser authorization) and `DenyOnly` are
-never auto-approved, at either entry point (the sweep's `prepare` and
-`/autoaccept on`'s pending-approval pass). The card also omits the
-「开启自动授权」 control for them, because enabling the flag would not approve
-that request — a promise the surface must not make.
+`Ordinary` requests. `Explicit` (a browser authorization) is never auto-approved,
+at either entry point (the sweep's `prepare` and `/autoaccept on`'s
+pending-approval pass). The card also omits the 「开启自动授权」 control for it,
+because enabling the flag would not approve that request — a promise the surface
+must not make.
 
 `mcp_tool_call` is `Ordinary` by the operator's **2026-11-30 decision**: an MCP
 tool call is treated like any other permission, so the persisted flag covers it.

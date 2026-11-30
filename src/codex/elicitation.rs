@@ -10,10 +10,10 @@
 //!   with the session scope taken from this request's `_meta.persist`;
 //! - `browser_auth` -> a Permission ask (approving starts the host's browser
 //!   flow; the credential never reaches cola);
-//! - `openai/userVerification` -> a reject-only Permission ask (the host owns
-//!   the device proof);
-//! - an unknown privileged kind / an empty schema -> an action-required card,
-//!   never a zero-field form and never a silent decline.
+//! - `openai/userVerification` and an unknown privileged kind -> an
+//!   action-required card (the host owns the proof);
+//! - an empty or absent schema -> an action-required card, never a zero-field
+//!   form and never a silent decline.
 //!
 //! Absent or changed `_meta` keys degrade to the ordinary form projection: the
 //! discriminator is a newer contract than the pinned shape, so it is read
@@ -27,6 +27,8 @@ use crate::backend::types::{
     UncollectableReason,
 };
 use crate::error::{BridgeError, Result};
+use crate::feishu::card::budget::SurfaceBudget;
+use crate::feishu::card::clip;
 
 use super::approvals::{Decode, metadata, permission};
 
@@ -93,15 +95,6 @@ pub(super) fn permission_result(
                 tracing::warn!(
                     "codex browser_auth offers no session decision; declining instead of approximating"
                 );
-                Ok(decline(params))
-            }
-            "reject" => Ok(decline(params)),
-            other => Err(unknown_reply(other)),
-        }),
-        // Device verification needs the host's proof; cola can only refuse it.
-        "user_verification" => Some(match reply {
-            "once" | "always" => {
-                tracing::warn!("codex user_verification cannot be completed from cola; declining instead");
                 Ok(decline(params))
             }
             "reject" => Ok(decline(params)),
@@ -196,6 +189,7 @@ struct ElicitationMeta<'a> {
     tool_params: Option<&'a Value>,
     tool_params_display: Option<&'a Value>,
     connector_name: Option<&'a str>,
+    requires_user_input: bool,
     /// A string or an array of offered modes (`session`, `always`).
     persist: Option<&'a Value>,
     origin: Option<&'a str>,
@@ -214,6 +208,10 @@ impl<'a> ElicitationMeta<'a> {
             tool_params: value("tool_params"),
             tool_params_display: value("tool_params_display"),
             connector_name: text("connector_name"),
+            requires_user_input: object
+                .and_then(|meta| meta.get("codex_requires_user_input"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             persist: value("persist"),
             origin: text("origin"),
             reason: text("reason"),
@@ -241,7 +239,7 @@ impl<'a> ElicitationMeta<'a> {
 /// The bound on a `tool_params` summary projected onto a permission target.
 /// The card exists to identify the call, not to echo an argument payload — a
 /// `tool_params` can carry a path, a URL or a credential-adjacent value.
-const TOOL_PARAMS_SUMMARY_MAX: usize = 700;
+pub(super) const TOOL_PARAMS_SUMMARY_MAX: usize = 700;
 
 fn permission_from_elicitation(
     elicitation: &Elicitation,
@@ -250,13 +248,11 @@ fn permission_from_elicitation(
     match meta.approval_kind {
         Some("mcp_tool_call") => Some(permission_from_mcp_tool_call(elicitation, meta)),
         // Browser sign-in belongs to the host's browser broker: the credential
-        // form cannot be collected on a shared card, and the flow cannot be
-        // completed from Feishu. The card says so and offers only reject.
+        // form is never collected on a shared card. Approving lets the host
+        // start the flow; the decision is still the user's, never the flag's.
         Some("browser_auth") => Some(permission_from_browser_auth(elicitation, meta)),
-        // Device verification likewise needs the host's proof (`challenge`).
-        _ if elicitation.mode == "openai/userVerification" => {
-            Some(permission_from_user_verification(elicitation))
-        }
+        // Device verification and an unknown approval kind fall through to
+        // the action-required card below: the host owns the proof.
         _ => None,
     }
 }
@@ -320,25 +316,6 @@ fn permission_from_browser_auth(elicitation: &Elicitation, meta: &ElicitationMet
     request
 }
 
-fn permission_from_user_verification(elicitation: &Elicitation) -> PermissionRequest {
-    let reason = [&elicitation.description, &elicitation.title, &elicitation.message]
-        .into_iter()
-        .find(|text| !text.trim().is_empty())
-        .cloned();
-    let headline = (!elicitation.title.trim().is_empty() && elicitation.title != elicitation.description)
-        .then(|| elicitation.title.clone());
-    let mut request = permission(
-        "",
-        &elicitation.thread_id,
-        "user_verification",
-        Vec::new(),
-        metadata(&[("reason", reason), ("description", headline)]),
-        false,
-    );
-    request.decision = PermissionDecision::DenyOnly;
-    request
-}
-
 /// A bounded, one-line summary of a tool call's arguments. The rendered
 /// display params are preferred (they are already the wire's human shape);
 /// the raw JSON is the fallback.
@@ -362,20 +339,11 @@ fn tool_params_summary(meta: &ElicitationMeta<'_>) -> Option<String> {
             })
             .collect();
         if !lines.is_empty() {
-            return Some(clip_tool_params(&lines.join(", ")));
+            return Some(clip::clip(&lines.join(", ")).cut(SurfaceBudget::chars(TOOL_PARAMS_SUMMARY_MAX)));
         }
     }
     let params = meta.tool_params.filter(|params| !params.is_null())?;
-    Some(clip_tool_params(&params.to_string()))
-}
-
-fn clip_tool_params(text: &str) -> String {
-    if text.chars().count() <= TOOL_PARAMS_SUMMARY_MAX {
-        return text.to_string();
-    }
-    let mut clipped: String = text.chars().take(TOOL_PARAMS_SUMMARY_MAX).collect();
-    clipped.push('…');
-    clipped
+    Some(clip::clip(&params.to_string()).cut(SurfaceBudget::chars(TOOL_PARAMS_SUMMARY_MAX)))
 }
 
 /// The card for a privileged request whose shape cola cannot express: visible
@@ -408,21 +376,23 @@ fn question_from_elicitation(
     elicitation: &Elicitation,
     meta: &ElicitationMeta<'_>,
 ) -> Option<QuestionRequest> {
+    // An approval cola does not know how to project is still shown, never
+    // declined behind a peer client's back. This check precedes `url` on
+    // purpose: a privileged request must not be auto-declined just because its
+    // shape is the (otherwise unsupported) browser-handoff mode.
+    if meta.privileged() {
+        return Some(action_required_question(elicitation));
+    }
     if elicitation.mode == "url" {
         let _ = (&elicitation.url, &elicitation.elicitation_id);
         return None;
     }
     let openai_form = matches!(elicitation.mode.as_str(), "openai/form" | "openaiForm");
-    // An approval cola does not know how to project is still shown, never
-    // declined behind a peer client's back.
-    if meta.privileged() {
-        return Some(action_required_question(elicitation));
-    }
     let Some(schema) = elicitation.requested_schema.as_ref() else {
-        return openai_form.then(|| action_required_question(elicitation));
+        return Some(action_required_question(elicitation));
     };
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-        return openai_form.then(|| action_required_question(elicitation));
+        return Some(action_required_question(elicitation));
     };
     let required: Vec<&str> = schema
         .get("required")
@@ -435,7 +405,7 @@ fn question_from_elicitation(
     let mut questions = Vec::with_capacity(properties.len());
     for (name, field) in properties {
         let Some(question) = elicitation_field(name, field, required.iter().any(|key| *key == name)) else {
-            return openai_form.then(|| action_required_question(elicitation));
+            return (openai_form || meta.requires_user_input).then(|| action_required_question(elicitation));
         };
         questions.push(question);
     }
