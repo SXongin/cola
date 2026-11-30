@@ -89,10 +89,11 @@ const TOO_MANY_PENDING: i64 = -32000;
 
 /// The operator-only diagnostic trace for server-initiated requests (#1093).
 ///
-/// Set it to `raw` to inline the whole params object; any other value
-/// (`summary`, `1`, an empty string) emits a bounded summary instead. Unset
-/// means no trace line at all, so production's log volume is unchanged. This
-/// var only observes: no projection, card or answer depends on it.
+/// Any set value (`summary`, `1`, an empty string) emits a bounded summary at
+/// INFO; `raw` inlines the whole params object at DEBUG, because ADR-0048's
+/// level policy keeps full payload dumps off INFO. Unset means no trace line
+/// at all, so production's log volume is unchanged. This var only observes:
+/// no projection, card or answer depends on it.
 const TRACE_ENV: &str = "COLA_CODEX_TRACE_REQUESTS";
 
 /// How long one traced scalar may be before it is clipped, in chars. The
@@ -732,7 +733,8 @@ enum TraceMode {
     /// One bounded line: byte size, the params' key names, and the
     /// elicitation facts a shape can be identified by.
     Summary,
-    /// The explicit `raw` value: the whole params object, inline.
+    /// The explicit `raw` value: the whole params object, inline at DEBUG
+    /// (ADR-0048 keeps full payload dumps off INFO).
     Raw,
 }
 
@@ -751,6 +753,11 @@ impl TraceMode {
 /// only Session fact an approval carries, so without this line
 /// `rg 'session=<id>'` cannot retrieve it. The span covers the emission only —
 /// the guard is created and dropped without an await.
+///
+/// The level follows ADR-0048: a summary is INFO, a full params dump (`raw`)
+/// is DEBUG. The session value is clipped and control-sanitised like every
+/// other server-supplied scalar, so it cannot forge a line through the span
+/// prefix.
 fn log_request_trace(mode: TraceMode, method: &str, key: Option<&str>, id: &Value, params: &Value) {
     let Some(line) = trace_request(mode, method, key, id, params) else {
         return;
@@ -758,12 +765,17 @@ fn log_request_trace(mode: TraceMode, method: &str, key: Option<&str>, id: &Valu
     // `field::display` matches `bridge::span`'s recording: a plain `&str`
     // renders quoted (`session="thread-1"`) and `rg 'session=thread-1'` would
     // miss it.
+    let session = request_session(params).map(clip);
     let span = tracing::info_span!("codex_request", session = tracing::field::Empty);
-    if let Some(session) = request_session(params) {
+    if let Some(session) = &session {
         span.record("session", tracing::field::display(session));
     }
     let _entered = span.enter();
-    tracing::info!("{line}");
+    if mode == TraceMode::Raw {
+        tracing::debug!("{line}");
+    } else {
+        tracing::info!("{line}");
+    }
 }
 
 /// The Session an approval belongs to, as the wire names it. The codex
@@ -2880,7 +2892,7 @@ mod tests {
     /// call were removed.
     #[tokio::test]
     async fn ingest_logs_the_request_trace_in_the_session_span() {
-        use crate::bridge::test_support::{capture_logs, line_with};
+        use crate::bridge::test_support::{capture_logs, line_level, line_with};
 
         let (connection, _frames, _closing) = RpcConnection::test_connection(8);
         let approvals = Approvals::default();
@@ -2917,6 +2929,54 @@ mod tests {
         assert!(
             line.contains("mode=form kind=browser_auth origin=https://example.com"),
             "{line}"
+        );
+        let decoded = line_with(&logs, "decoded: question (0 fields)");
+        assert_eq!(
+            line_level(decoded),
+            "DEBUG",
+            "the success outcome stays at debug: {decoded}"
+        );
+    }
+
+    /// `raw` is a full payload dump, so ADR-0048 puts it at DEBUG, never INFO;
+    /// the session value is sanitised like every other wire scalar.
+    #[tokio::test]
+    async fn ingest_logs_raw_at_debug_and_sanitises_the_session() {
+        use crate::bridge::test_support::{capture_logs, line_level, line_with};
+
+        let (connection, _frames, _closing) = RpcConnection::test_connection(8);
+        let approvals = Approvals::default();
+        let projections = Arc::new(Projections::default());
+        let params = json!({
+            "serverName": "browser",
+            "threadId": "thread-1\nINFO forged",
+            "message": "Sign in",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": { "codex_approval_kind": "browser_auth" }
+        });
+        let ((), logs) = capture_logs(async {
+            approvals
+                .ingest(
+                    &connection,
+                    &projections,
+                    json!(0),
+                    "mcpServer/elicitation/request".into(),
+                    params,
+                    TraceMode::Raw,
+                )
+                .await;
+        })
+        .await;
+        let line = line_with(&logs, "params(raw):");
+        assert_eq!(line_level(line), "DEBUG", "raw is a payload dump: {line}");
+        assert!(
+            !logs.contains("\nINFO forged"),
+            "the session value cannot forge a line: {logs}"
+        );
+        assert!(
+            logs.contains("session=thread-1�INFO forged"),
+            "the sanitised session is still identifiable: {logs}"
         );
     }
 
