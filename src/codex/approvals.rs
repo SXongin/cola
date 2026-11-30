@@ -261,6 +261,10 @@ impl Approvals {
         let approvals = Arc::downgrade(self);
         let connection = connection.clone();
         let projections = Arc::clone(projections);
+        // Resolved once per connection: the diagnostic var is an operator's
+        // restart-time switch, not something a running process is expected to
+        // pick up mid-stream.
+        let trace = TraceMode::from_env();
         let task = tokio::spawn(async move {
             loop {
                 // Checked before the select as well: a connection closed
@@ -293,7 +297,7 @@ impl Approvals {
                             return;
                         };
                         approvals
-                            .ingest(&connection, &projections, id, method, params)
+                            .ingest(&connection, &projections, id, method, params, trace)
                             .await;
                     }
                     Some(ServerEvent::Resolved { params }) => {
@@ -370,11 +374,10 @@ impl Approvals {
         id: Value,
         method: String,
         params: Value,
+        trace: TraceMode,
     ) {
         let key = self.request_key(&id);
-        if let Some(line) = trace_request(TraceMode::from_env(), &method, key.as_deref(), &id, &params) {
-            tracing::info!("{line}");
-        }
+        log_request_trace(trace, &method, key.as_deref(), &id, &params);
         let Some(key) = key else {
             tracing::warn!("codex server request {method} carries no routable id");
             return;
@@ -743,6 +746,35 @@ impl TraceMode {
     }
 }
 
+/// Emit the trace line inside a `session` span (ADR-0048): the watcher task
+/// itself has no span, and the request's own `threadId`/`conversationId` is the
+/// only Session fact an approval carries, so without this line
+/// `rg 'session=<id>'` cannot retrieve it. The span covers the emission only —
+/// the guard is created and dropped without an await.
+fn log_request_trace(mode: TraceMode, method: &str, key: Option<&str>, id: &Value, params: &Value) {
+    let Some(line) = trace_request(mode, method, key, id, params) else {
+        return;
+    };
+    // `field::display` matches `bridge::span`'s recording: a plain `&str`
+    // renders quoted (`session="thread-1"`) and `rg 'session=thread-1'` would
+    // miss it.
+    let span = tracing::info_span!("codex_request", session = tracing::field::Empty);
+    if let Some(session) = request_session(params) {
+        span.record("session", tracing::field::display(session));
+    }
+    let _entered = span.enter();
+    tracing::info!("{line}");
+}
+
+/// The Session an approval belongs to, as the wire names it. The codex
+/// adapter's Session is the thread (`QuestionRequest.session_id` is the same
+/// `threadId`); the legacy approval families call it `conversationId`.
+fn request_session(params: &Value) -> Option<&str> {
+    ["threadId", "conversationId", "thread_id"]
+        .into_iter()
+        .find_map(|key| params.get(key).and_then(Value::as_str))
+}
+
 /// One trace line for a server-initiated request, or `None` when the var is
 /// unset. `key` is the neutral id this connection minted (absent only for a
 /// wire id cola cannot route).
@@ -762,9 +794,16 @@ fn trace_request(
     if mode == TraceMode::Off {
         return None;
     }
-    let mut line = format!("codex server request `{method}` id={id}");
+    // Every server-supplied scalar is clipped and control-char-sanitised: a
+    // method or a string id is wire data too, and a newline in any of them
+    // would turn one trace line into several.
+    let mut line = format!(
+        "codex server request `{}` id={}",
+        clip(method),
+        clip(&id.to_string())
+    );
     if let Some(key) = key {
-        line.push_str(&format!(" key={key}"));
+        line.push_str(&format!(" key={}", clip(key)));
     }
     if mode == TraceMode::Raw {
         line.push_str(&format!(" params(raw): {params}"));
@@ -792,12 +831,11 @@ fn summary_keys(params: &Value) -> String {
         return "<none>".to_string();
     }
     let total = object.len();
-    let keys: Vec<&str> = object.keys().map(String::as_str).take(TRACE_KEYS_MAX).collect();
-    let mut list = keys.join(", ");
+    let mut keys: Vec<String> = object.keys().take(TRACE_KEYS_MAX).map(|key| clip(key)).collect();
     if total > keys.len() {
-        list.push_str(&format!(", ... +{}", total - keys.len()));
+        keys.push(format!("... +{}", total - keys.len()));
     }
-    list
+    keys.join(", ")
 }
 
 /// The facts that identify an elicitation shape: its mode, the privileged
@@ -859,23 +897,39 @@ fn field_ids<'a>(fields: impl Iterator<Item = &'a Value>) -> Vec<String> {
         .collect()
 }
 
-/// `0` for an empty form, `2[a, b]` otherwise: the field count and its ids.
+/// `0` for an empty form, `2[a, b]` otherwise: the field count and its ids,
+/// with both the number of ids shown and each id's length bounded.
 fn field_count<T: AsRef<str>>(ids: &[T]) -> String {
     if ids.is_empty() {
         return "0".to_string();
     }
-    let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
-    format!("{}[{}]", ids.len(), ids.join(", "))
+    let mut shown: Vec<String> = ids
+        .iter()
+        .take(TRACE_KEYS_MAX)
+        .map(|id| clip(id.as_ref()))
+        .collect();
+    if ids.len() > shown.len() {
+        shown.push(format!("... +{}", ids.len() - shown.len()));
+    }
+    format!("{}[{}]", ids.len(), shown.join(", "))
 }
 
 /// Clip a traced scalar by **chars**, never bytes, so a UTF-8 value cannot be
-/// split.
+/// split; control characters (and Unicode line separators) become `�` so no
+/// server-supplied value can forge a second physical log line.
 fn clip(value: &str) -> String {
-    if value.chars().count() <= TRACE_VALUE_MAX {
-        return value.to_string();
+    let mut clipped = String::new();
+    for (count, ch) in value.chars().enumerate() {
+        if count == TRACE_VALUE_MAX {
+            clipped.push('…');
+            break;
+        }
+        clipped.push(if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            '�'
+        } else {
+            ch
+        });
     }
-    let mut clipped: String = value.chars().take(TRACE_VALUE_MAX).collect();
-    clipped.push('…');
     clipped
 }
 
@@ -2285,6 +2339,7 @@ mod tests {
                 json!(0),
                 "item/commandExecution/requestApproval".into(),
                 params.clone(),
+                TraceMode::Off,
             )
             .await;
         second
@@ -2294,6 +2349,7 @@ mod tests {
                 json!(0),
                 "item/commandExecution/requestApproval".into(),
                 params,
+                TraceMode::Off,
             )
             .await;
 
@@ -2818,6 +2874,130 @@ mod tests {
         assert!(raw.contains("params(raw): {\"tool_params\":{\"value\":\"SECRET-MARKER-42\"}}"));
     }
 
+    /// The production path: `ingest` emits the trace inside a `session` span,
+    /// so a busy process can retrieve it with `rg 'session=…'` (ADR-0048). The
+    /// per-shape tests call the formatter directly and would still pass if this
+    /// call were removed.
+    #[tokio::test]
+    async fn ingest_logs_the_request_trace_in_the_session_span() {
+        use crate::bridge::test_support::{capture_logs, line_with};
+
+        let (connection, _frames, _closing) = RpcConnection::test_connection(8);
+        let approvals = Approvals::default();
+        let projections = Arc::new(Projections::default());
+        let params = json!({
+            "serverName": "browser",
+            "threadId": "thread-1",
+            "message": "Sign in",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_approval_kind": "browser_auth",
+                "origin": "https://example.com"
+            }
+        });
+        let ((), logs) = capture_logs(async {
+            approvals
+                .ingest(
+                    &connection,
+                    &projections,
+                    json!(0),
+                    "mcpServer/elicitation/request".into(),
+                    params,
+                    TraceMode::Summary,
+                )
+                .await;
+        })
+        .await;
+        let line = line_with(&logs, "codex server request `mcpServer/elicitation/request`");
+        assert!(
+            line.contains("session=thread-1"),
+            "the trace must carry the Session: {line}"
+        );
+        assert!(
+            line.contains("mode=form kind=browser_auth origin=https://example.com"),
+            "{line}"
+        );
+    }
+
+    /// Off is the production default: `ingest` builds no trace line (the debug
+    /// decode line is a different event).
+    #[tokio::test]
+    async fn ingest_with_the_trace_off_logs_no_request_trace() {
+        use crate::bridge::test_support::capture_logs;
+
+        let (connection, _frames, _closing) = RpcConnection::test_connection(8);
+        let approvals = Approvals::default();
+        let projections = Arc::new(Projections::default());
+        let params = json!({
+            "serverName": "browser",
+            "threadId": "thread-1",
+            "message": "Sign in",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} }
+        });
+        let ((), logs) = capture_logs(async {
+            approvals
+                .ingest(
+                    &connection,
+                    &projections,
+                    json!(0),
+                    "mcpServer/elicitation/request".into(),
+                    params,
+                    TraceMode::Off,
+                )
+                .await;
+        })
+        .await;
+        assert!(
+            !logs.contains("params: "),
+            "no bounded summary may be emitted: {logs}"
+        );
+    }
+
+    /// A server-supplied value cannot forge a second physical line, and neither
+    /// the shown field ids nor the key list may grow without bound.
+    #[test]
+    fn a_trace_is_bounded_and_single_line() {
+        let fields: Vec<Value> = (0..40)
+            .map(|index| json!({ "id": format!("field-{index}-{}", "x".repeat(200)) }))
+            .collect();
+        let params = json!({
+            "mode": "form\nsecond line",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_approval_kind": "browser_auth",
+                "reason": "line one\nline two\r\nline three",
+                "fields": fields
+            }
+        });
+        let line = trace_summary("mcpServer/elicitation/request", &params);
+        assert!(
+            !line.contains('\n') && !line.contains('\r'),
+            "a newline would fake another log line: {line}"
+        );
+        assert!(line.contains("mode=form�second line"), "{line}");
+        assert!(line.contains("line one�line two"), "{line}");
+        assert!(
+            line.contains("... +28"),
+            "40 ids show 12 and count the rest: {line}"
+        );
+        assert!(line.len() < 4096, "the summary is bounded: {} bytes", line.len());
+
+        let forged = trace_request(
+            TraceMode::Summary,
+            "mcp\nServer",
+            Some("k\n1"),
+            &json!("i\n0"),
+            &json!({}),
+        )
+        .expect("a trace line");
+        assert!(
+            !forged.contains('\n'),
+            "method/key/id are wire data too: {forged}"
+        );
+    }
+
     /// A `_meta` that is not an object is a shape cola cannot rely on; the
     /// trace says so instead of dropping the request's line.
     #[test]
@@ -3272,6 +3452,7 @@ mod tests {
                     json!(id),
                     "item/commandExecution/requestApproval".into(),
                     params.clone(),
+                    TraceMode::Off,
                 )
                 .await;
         }
@@ -3284,6 +3465,7 @@ mod tests {
                 json!(MAX_PENDING),
                 "item/commandExecution/requestApproval".into(),
                 params,
+                TraceMode::Off,
             )
             .await;
         assert_eq!(
