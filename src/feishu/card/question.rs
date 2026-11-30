@@ -331,9 +331,6 @@ pub(crate) fn build_fallback_permission_card(
     loss: FallbackLoss,
 ) -> serde_json::Value {
     let summary = super::sanitize::CardMarkdown::new().clean(summary);
-    // A host-only request has no approval to confirm; the fallback body must
-    // not ask for one (issue #1094). In practice its bounded body never takes
-    // this lane, but the copy must not depend on that.
     let body = format!("{summary}\n\n{PERMISSION_ASK}");
     let mut elements = vec![json!({ "tag": "markdown", "content": body })];
     elements.extend(fallback_permission_buttons(

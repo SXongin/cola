@@ -2799,6 +2799,38 @@ mod tests {
         );
     }
 
+    /// A browser authorization may itself offer a session scope; the card and
+    /// the answer follow this request's `_meta.persist`.
+    #[test]
+    fn a_browser_auth_session_offer_is_echoed() {
+        let params = json!({
+            "serverName": "browser",
+            "threadId": "thread-1",
+            "message": "Sign in to continue browsing.",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_approval_kind": "browser_auth",
+                "browser_auth_challenge_id": "challenge-1",
+                "origin": "https://example.com",
+                "persist": ["session", "always"]
+            }
+        });
+        let permission = decode_elicitation(&params).permission.expect("a permission");
+        assert!(permission.always_supported, "the wire offered a session scope");
+        let pending = pending("mcpServer/elicitation/request", permission, params);
+        assert_eq!(
+            permission_result(&pending, "always").expect("accept for session"),
+            json!({
+                "action": "accept",
+                "_meta": {
+                    "persist": "session",
+                    "browser_auth_challenge_id": "challenge-1"
+                }
+            })
+        );
+    }
+
     /// Device verification belongs to the host: cola shows the request as
     /// action-required and never projects it as an answerable permission.
     #[test]
@@ -2811,13 +2843,31 @@ mod tests {
             "mode": "openai/userVerification",
             "challenge": "AQID"
         });
-        let Decoded {
-            permission, question, ..
-        } = decode_elicitation(&params);
-        assert!(permission.is_none(), "a device proof is not a permission");
-        let question = question.expect("an action-required card");
-        assert_eq!(question.title, "Verify action");
-        assert_eq!(question.uncollectable, Some(UncollectableReason::ActionRequired));
+        for params in [
+            params,
+            // A future wire that adds an expressible field must still not
+            // become a form cola could submit.
+            json!({
+                "serverName": "verification",
+                "threadId": "thread-1",
+                "title": "Verify action",
+                "description": "Confirm this action on the device.",
+                "mode": "openai/userVerification",
+                "challenge": "AQID",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": { "code": { "type": "string" } }
+                }
+            }),
+        ] {
+            let Decoded {
+                permission, question, ..
+            } = decode_elicitation(&params);
+            assert!(permission.is_none(), "a device proof is not a permission");
+            let question = question.expect("an action-required card");
+            assert_eq!(question.title, "Verify action");
+            assert_eq!(question.uncollectable, Some(UncollectableReason::ActionRequired));
+        }
     }
 
     /// A form with no schema at all (or the `codex_requires_user_input`
