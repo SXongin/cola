@@ -378,7 +378,10 @@ impl Approvals {
         trace: TraceMode,
     ) {
         let key = self.request_key(&id);
-        log_request_trace(trace, &method, key.as_deref(), &id, &params);
+        // The request-scoped span is shared by both diagnostic lines below:
+        // the trace and the decode outcome must answer the same
+        // `rg 'session=<id>'` (ADR-0048).
+        let span = start_request_diagnostics(trace, &method, key.as_deref(), &id, &params);
         let Some(key) = key else {
             tracing::warn!("codex server request {method} carries no routable id");
             return;
@@ -388,10 +391,7 @@ impl Approvals {
         // The success arms used to have no line of their own: only a card
         // appearing (or not) showed that a request decoded. Debug keeps the
         // default INFO log volume unchanged.
-        tracing::debug!(
-            "codex server request {key} {method} decoded: {}",
-            decode_outcome(&decoded)
-        );
+        log_decode_outcome(span.as_ref(), &key, &method, &decoded);
         let mut decoded = match decoded {
             Ok(request) => request,
             Err(Decode::Unsupported) => {
@@ -739,29 +739,29 @@ enum TraceMode {
 }
 
 impl TraceMode {
-    fn from_env() -> Self {
-        match std::env::var(TRACE_ENV) {
-            Ok(value) if value.eq_ignore_ascii_case("raw") => Self::Raw,
-            Ok(_) => Self::Summary,
-            Err(_) => Self::Off,
+    /// The operator's value, parsed apart from the environment so the mapping
+    /// is testable without mutating process state.
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some(value) if value.eq_ignore_ascii_case("raw") => Self::Raw,
+            Some(_) => Self::Summary,
+            None => Self::Off,
         }
+    }
+
+    fn from_env() -> Self {
+        Self::parse(std::env::var(TRACE_ENV).ok().as_deref())
     }
 }
 
-/// Emit the trace line inside a `session` span (ADR-0048): the watcher task
-/// itself has no span, and the request's own `threadId`/`conversationId` is the
-/// only Session fact an approval carries, so without this line
-/// `rg 'session=<id>'` cannot retrieve it. The span covers the emission only —
-/// the guard is created and dropped without an await.
+/// The request's `session` span (ADR-0048): both diagnostic lines below run
+/// inside it, so a busy process retrieves them with `rg 'session=<id>'`. The
+/// watcher task itself has no span, and the request's own
+/// `threadId`/`conversationId` is the only Session fact an approval carries.
 ///
-/// The level follows ADR-0048: a summary is INFO, a full params dump (`raw`)
-/// is DEBUG. The session value is clipped and control-sanitised like every
-/// other server-supplied scalar, so it cannot forge a line through the span
-/// prefix.
-fn log_request_trace(mode: TraceMode, method: &str, key: Option<&str>, id: &Value, params: &Value) {
-    let Some(line) = trace_request(mode, method, key, id, params) else {
-        return;
-    };
+/// The session value is clipped and control-sanitised like every other
+/// server-supplied scalar, so it cannot forge a line through the span prefix.
+fn request_span(params: &Value) -> tracing::Span {
     // `field::display` matches `bridge::span`'s recording: a plain `&str`
     // renders quoted (`session="thread-1"`) and `rg 'session=thread-1'` would
     // miss it.
@@ -770,19 +770,72 @@ fn log_request_trace(mode: TraceMode, method: &str, key: Option<&str>, id: &Valu
     if let Some(session) = &session {
         span.record("session", tracing::field::display(session));
     }
-    let _entered = span.enter();
-    if mode == TraceMode::Raw {
-        tracing::debug!("{line}");
-    } else {
-        tracing::info!("{line}");
+    span
+}
+
+/// Start a request's diagnostics: create its `session` span when either
+/// diagnostic line needs one, and emit the trace line inside it. The span is
+/// returned for [`log_decode_outcome`], so both lines share one request span.
+fn start_request_diagnostics(
+    trace: TraceMode,
+    method: &str,
+    key: Option<&str>,
+    id: &Value,
+    params: &Value,
+) -> Option<tracing::Span> {
+    if trace == TraceMode::Off && !tracing::enabled!(tracing::Level::DEBUG) {
+        return None;
     }
+    let span = request_span(params);
+    log_request_trace(trace, method, key, id, params, &span);
+    Some(span)
+}
+
+/// The successful decode's debug line, inside the request's `session` span.
+fn log_decode_outcome(
+    span: Option<&tracing::Span>,
+    key: &str,
+    method: &str,
+    decoded: &std::result::Result<Decoded, Decode>,
+) {
+    let Some(span) = span else {
+        return;
+    };
+    span.in_scope(|| {
+        tracing::debug!(
+            "codex server request {key} {method} decoded: {}",
+            decode_outcome(decoded)
+        );
+    });
+}
+
+/// Emit the trace line inside `span`. The level follows ADR-0048: a summary
+/// is INFO, a full params dump (`raw`) is DEBUG.
+fn log_request_trace(
+    mode: TraceMode,
+    method: &str,
+    key: Option<&str>,
+    id: &Value,
+    params: &Value,
+    span: &tracing::Span,
+) {
+    let Some(line) = trace_request(mode, method, key, id, params) else {
+        return;
+    };
+    span.in_scope(|| {
+        if mode == TraceMode::Raw {
+            tracing::debug!("{line}");
+        } else {
+            tracing::info!("{line}");
+        }
+    });
 }
 
 /// The Session an approval belongs to, as the wire names it. The codex
 /// adapter's Session is the thread (`QuestionRequest.session_id` is the same
 /// `threadId`); the legacy approval families call it `conversationId`.
 fn request_session(params: &Value) -> Option<&str> {
-    ["threadId", "conversationId", "thread_id"]
+    ["threadId", "conversationId"]
         .into_iter()
         .find_map(|key| params.get(key).and_then(Value::as_str))
 }
@@ -2935,6 +2988,62 @@ mod tests {
             line_level(decoded),
             "DEBUG",
             "the success outcome stays at debug: {decoded}"
+        );
+        assert!(
+            decoded.contains("session=thread-1"),
+            "the decode outcome is session-scoped too: {decoded}"
+        );
+    }
+
+    /// The operator's value mapping, apart from the process environment.
+    #[test]
+    fn trace_mode_parses_the_operator_value() {
+        assert_eq!(TraceMode::parse(None), TraceMode::Off);
+        assert_eq!(TraceMode::parse(Some("")), TraceMode::Summary);
+        assert_eq!(TraceMode::parse(Some("summary")), TraceMode::Summary);
+        assert_eq!(TraceMode::parse(Some("1")), TraceMode::Summary);
+        assert_eq!(TraceMode::parse(Some("raw")), TraceMode::Raw);
+        assert_eq!(TraceMode::parse(Some("RAW")), TraceMode::Raw);
+    }
+
+    /// Every decode arm is named, not just the question one the shape table
+    /// exercises.
+    #[test]
+    fn decode_outcomes_name_permission_unsupported_and_malformed() {
+        let command = json!({
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "itemId": "item-1",
+            "command": "ls",
+            "cwd": "/work"
+        });
+        assert_eq!(
+            decode_outcome(&decode_request(
+                "item/commandExecution/requestApproval",
+                &command,
+                &Projections::default(),
+                &pinned_decisions()
+            )),
+            "permission"
+        );
+        assert_eq!(
+            decode_outcome(&decode_request(
+                "item/tool/call",
+                &json!({}),
+                &Projections::default(),
+                &pinned_decisions()
+            )),
+            "unsupported"
+        );
+        let malformed = decode_outcome(&decode_request(
+            "mcpServer/elicitation/request",
+            &json!({}),
+            &Projections::default(),
+            &pinned_decisions(),
+        ));
+        assert!(
+            malformed.starts_with("malformed ("),
+            "a missing elicitation field is malformed: {malformed}"
         );
     }
 
