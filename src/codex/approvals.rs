@@ -2743,15 +2743,29 @@ mod tests {
         );
     }
 
-    /// A request that did not offer a session scope must not gain one from a
+    /// A permanent-only offer still gets the single 「始终允许」 control and
+    /// the answer echoes the mode the server offered.
+    #[test]
+    fn an_mcp_tool_call_always_offer_opens_the_persist_control() {
+        let params = mcp_tool_call(json!("always"));
+        let permission = decode_elicitation(&params).permission.expect("a permission");
+        assert!(permission.always_supported, "the offered mode opens always");
+        let pending = pending("mcpServer/elicitation/request", permission, params);
+        assert_eq!(
+            permission_result(&pending, "always").expect("accept"),
+            json!({ "action": "accept", "_meta": { "persist": "always" } })
+        );
+    }
+
+    /// A request that offered no persistent mode must not gain one from a
     /// stale "always" click.
     #[test]
-    fn an_mcp_tool_call_without_a_session_offer_declines_always() {
-        let params = mcp_tool_call(json!("always"));
+    fn an_mcp_tool_call_without_a_persist_offer_declines_always() {
+        let params = mcp_tool_call(json!([]));
         let permission = decode_elicitation(&params).permission.expect("a permission");
         assert!(
             !permission.always_supported,
-            "only `session` opens the session control"
+            "no persist offer means no always control"
         );
         let pending = pending("mcpServer/elicitation/request", permission, params);
         assert_eq!(
