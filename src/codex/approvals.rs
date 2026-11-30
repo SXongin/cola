@@ -1848,7 +1848,7 @@ fn form_value_json(value: &FormValue) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::super::elicitation::Elicitation;
+    use super::super::elicitation::{Elicitation, TOOL_PARAMS_SUMMARY_MAX};
     use super::*;
     use crate::backend::types::{PermissionDecision, UncollectableReason};
     use tokio_tungstenite::tungstenite::Message;
@@ -2799,10 +2799,10 @@ mod tests {
         );
     }
 
-    /// Device verification belongs to the host: cola shows it and refuses, and
-    /// an "allow" click cannot become a grant.
+    /// Device verification belongs to the host: cola shows the request as
+    /// action-required and never projects it as an answerable permission.
     #[test]
-    fn a_user_verification_is_host_only_and_never_accepted() {
+    fn a_user_verification_is_action_required_and_never_accepted() {
         let params = json!({
             "serverName": "verification",
             "threadId": "thread-1",
@@ -2811,14 +2811,44 @@ mod tests {
             "mode": "openai/userVerification",
             "challenge": "AQID"
         });
-        let permission = decode_elicitation(&params).permission.expect("a permission");
-        assert_eq!(permission.permission.as_deref(), Some("user_verification"));
-        assert_eq!(permission.decision, PermissionDecision::DenyOnly);
-        let pending = pending("mcpServer/elicitation/request", permission, params);
-        assert_eq!(
-            permission_result(&pending, "once").expect("decline"),
-            json!({ "action": "decline" })
-        );
+        let Decoded {
+            permission, question, ..
+        } = decode_elicitation(&params);
+        assert!(permission.is_none(), "a device proof is not a permission");
+        let question = question.expect("an action-required card");
+        assert_eq!(question.title, "Verify action");
+        assert_eq!(question.uncollectable, Some(UncollectableReason::ActionRequired));
+    }
+
+    /// A form with no schema at all (or the `codex_requires_user_input`
+    /// marker) is an action-required card, never a silent decline.
+    #[test]
+    fn an_absent_schema_or_requires_user_input_is_action_required() {
+        let no_schema = json!({
+            "serverName": "files",
+            "threadId": "thread-1",
+            "message": "Continue?",
+            "mode": "form"
+        });
+        let marked = json!({
+            "serverName": "files",
+            "threadId": "thread-1",
+            "message": "Continue?",
+            "mode": "form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "shape": { "type": "openai/imagePicker" }
+                }
+            },
+            "_meta": { "codex_requires_user_input": true }
+        });
+        for params in [no_schema, marked] {
+            let question = decode_elicitation(&params)
+                .question
+                .expect("an action-required card");
+            assert_eq!(question.uncollectable, Some(UncollectableReason::ActionRequired));
+        }
     }
 
     /// #1094: an empty schema never becomes a zero-field (reject-only) form.
@@ -2858,6 +2888,49 @@ mod tests {
             .question
             .expect("an action-required card");
         assert_eq!(question.uncollectable, Some(UncollectableReason::ActionRequired));
+    }
+
+    /// A privileged approval in the otherwise unsupported `url` mode is still
+    /// shown: it must not be auto-declined behind a peer's back.
+    #[test]
+    fn a_privileged_url_mode_is_action_required_not_declined() {
+        let params = json!({
+            "serverName": "future",
+            "threadId": "thread-1",
+            "message": "Approve the new thing?",
+            "mode": "url",
+            "url": "https://example.test/consent",
+            "elicitationId": "e-1",
+            "_meta": {
+                "codex_request_type": "approval_request",
+                "codex_approval_kind": "a_kind_from_a_newer_build"
+            }
+        });
+        let question = decode_elicitation(&params)
+            .question
+            .expect("an action-required card");
+        assert_eq!(question.uncollectable, Some(UncollectableReason::ActionRequired));
+    }
+
+    /// The card-side `tool_params` summary is bounded by the shared clip
+    /// entry point; a huge payload is cut, never echoed whole.
+    #[test]
+    fn a_tool_params_summary_is_bounded() {
+        let params = mcp_tool_call(json!("session"));
+        let mut params = params;
+        params["_meta"]["tool_params"] = json!({ "blob": "x".repeat(TOOL_PARAMS_SUMMARY_MAX * 2) });
+        let permission = decode_elicitation(&params).permission.expect("a permission");
+        let summary = permission
+            .patterns
+            .iter()
+            .find(|pattern| pattern.contains("blob"))
+            .expect("the params summary");
+        assert!(
+            summary.chars().count() <= TOOL_PARAMS_SUMMARY_MAX + 1,
+            "the summary is clipped: {} chars",
+            summary.chars().count()
+        );
+        assert!(summary.ends_with('…'), "a cut says so: {summary}");
     }
 
     /// An absent or changed `_meta` degrades to the ordinary form projection.
@@ -3069,7 +3142,7 @@ mod tests {
                 "codex server request `mcpServer/elicitation/request` id=1 key=n:1@tag \
                  params: 178 bytes, keys: challenge, description, mode, serverName, threadId, title \
                  mode=openai/userVerification",
-                "permission",
+                "question (uncollectable)",
             ),
         ] {
             assert_eq!(trace_summary("mcpServer/elicitation/request", params), line);

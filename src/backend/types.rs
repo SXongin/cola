@@ -856,12 +856,12 @@ fn always_supported_default() -> bool {
 
 /// The decision surface a permission ask owns (issue #1094).
 ///
-/// Most asks are [`Self::Ordinary`]. A **privileged** approval — a Codex MCP
-/// tool call, a browser sign-in — is still a real decision, but it is the
-/// user's alone: Auto-Accept must never answer it, because the delegated
-/// decision would grant an individual tool/browser action the user has not
-/// seen (ADR-0101's scope, issue #1054). A request cola cannot express at all
-/// on a shared card ([`Self::DenyOnly`]) keeps only the reject control.
+/// Most asks are [`Self::Ordinary`]. A **privileged** approval — a Codex
+/// browser sign-in — is still a real decision, but it is the user's alone:
+/// Auto-Accept must never answer it, because the delegated decision would
+/// start a host-side authorization the user has not seen (ADR-0121). A
+/// request cola cannot express at all is not a permission at all; the adapter
+/// projects it as an action-required question (ADR-0121).
 ///
 /// The variant travels in the neutral model, never inferred from a client's
 /// action name: an adapter names the decision, the surface owns how to render
@@ -876,9 +876,6 @@ pub enum PermissionDecision {
     /// Allow once / allow always (when advertised) / reject, but never
     /// automatically: the approval is privileged, so the user must answer it.
     Explicit,
-    /// No approval can be expressed here (a host-only flow): the surface
-    /// offers only reject.
-    DenyOnly,
 }
 
 impl PermissionDecision {
@@ -887,18 +884,12 @@ impl PermissionDecision {
         matches!(self, Self::Ordinary)
     }
 
-    /// Whether the surface may offer an approval control at all.
-    pub fn approvable(self) -> bool {
-        !matches!(self, Self::DenyOnly)
-    }
-
     /// The stable spelling a card callback carries, so a rebuild from a
     /// callback value keeps the decision it was rendered with.
     pub fn callback_key(self) -> &'static str {
         match self {
             Self::Ordinary => "ordinary",
             Self::Explicit => "explicit",
-            Self::DenyOnly => "deny_only",
         }
     }
 
@@ -907,7 +898,6 @@ impl PermissionDecision {
     pub fn from_callback_key(key: Option<&str>) -> Self {
         match key {
             Some("explicit") => Self::Explicit,
-            Some("deny_only") => Self::DenyOnly,
             _ => Self::Ordinary,
         }
     }

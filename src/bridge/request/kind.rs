@@ -1392,9 +1392,10 @@ async fn approve_pending_inner(
     let mut approved = Vec::new();
     for p in &perms {
         // Match the session itself or a sub-task child (its parent chain).
-        // A privileged approval (`browser_auth`, `mcp_tool_call`, a host-only
-        // verification) is outside `/autoaccept`: enabling the flag must leave
-        // it pending for the user (issue #1054).
+        // A browser authorization is outside `/autoaccept`: enabling the flag
+        // must leave it pending for the user (issue #1054 / ADR-0121). An MCP
+        // tool call is Ordinary by the operator's 2026-11-30 decision, so it
+        // is approved here like any other permission.
         if !p.decision.auto_acceptable() {
             continue;
         }
@@ -3159,20 +3160,9 @@ pub(crate) fn describe_permission(p: &crate::backend::types::PermissionRequest) 
         }
     }
 
-    s.push_str(permission_ask_line(p.decision));
+    s.push('\n');
+    s.push_str(crate::feishu::card::question::PERMISSION_ASK);
     s
-}
-
-/// The closing ask a permission body renders. A host-only request has no
-/// approval on this surface — the card's only control is reject — so the ask
-/// must not promise one (issue #1094).
-fn permission_ask_line(decision: crate::backend::types::PermissionDecision) -> &'static str {
-    if decision.approvable() {
-        "\nAI 想要执行这个操作，是否允许？"
-    } else {
-        "\n该请求需要在 Desktop 或原始客户端完成，cola 无法在这里代答；\
-         你可以在那边处理，或在这里拒绝。"
-    }
 }
 
 /// The character count of the body `describe_permission` renders, after the
@@ -3278,6 +3268,41 @@ mod tests {
             always_supported: true,
             decision: Default::default(),
         }
+    }
+
+    /// A rebuilt fallback card reads the decision its callback carried, so it
+    /// cannot re-introduce the Auto-Accept control a privileged surface
+    /// withheld (issue #1094).
+    #[test]
+    fn a_rebuilt_fallback_card_keeps_its_decision() {
+        let explicit = serde_json::json!({ "permission_decision": "explicit" });
+        let card = fallback_card_from_callback(
+            &explicit,
+            "ses",
+            "per",
+            Some("/w"),
+            "summary",
+            true,
+            1,
+            FallbackLoss::NotDelivered,
+        );
+        let text = card.to_string();
+        assert!(!text.contains("开启自动授权"), "{text}");
+        assert!(text.contains("允许一次"), "{text}");
+
+        // A card from an older build carries no key: the ordinary surface.
+        let ordinary = serde_json::json!({});
+        let card = fallback_card_from_callback(
+            &ordinary,
+            "ses",
+            "per",
+            Some("/w"),
+            "summary",
+            true,
+            1,
+            FallbackLoss::NotDelivered,
+        );
+        assert!(card.to_string().contains("开启自动授权"));
     }
 
     /// A switch click's toast names what happened — including the arms a stale

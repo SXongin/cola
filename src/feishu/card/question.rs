@@ -32,6 +32,10 @@ const CUSTOM_ANSWER_LABEL_CHARS: usize = 20;
 /// offer — and an adapter never writes UI copy.
 pub(crate) const SESSION_ALWAYS_NOTE: &str = "🔁 始终允许：本会话内后续同类请求将自动批准";
 
+/// The closing ask a permission body renders. The ONE source for both the
+/// ordinary card body and the fallback card, so their copy cannot drift.
+pub(crate) const PERMISSION_ASK: &str = "AI 想要执行这个操作，是否允许？";
+
 /// The permission controls, as body elements: Allow Once / Allow Always (only
 /// when the backend advertised a session-scoped grant) / Deny / Auto-Accept.
 /// Shared by the standalone permission card and the inline section on the
@@ -83,20 +87,17 @@ fn permission_control_elements(
     decision: PermissionDecision,
     mut value: impl FnMut(&str, Option<&str>, &str, &str) -> serde_json::Value,
 ) -> Vec<serde_json::Value> {
-    let approvable = decision.approvable();
-    let session_scope = always_supported && approvable;
+    let (session_scope, auto_acceptable) = permission_control_plan(always_supported, decision);
     let mut elements = Vec::new();
     if session_scope {
         elements.push(json!({ "tag": "markdown", "content": SESSION_ALWAYS_NOTE }));
     }
-    if approvable {
-        elements.push(json!({
-            "tag": "button",
-            "text": { "tag": "plain_text", "content": "✅ 允许一次" },
-            "type": "primary",
-            "value": value("once", Some("once"), "✅ 已允许一次", "green"),
-        }));
-    }
+    elements.push(json!({
+        "tag": "button",
+        "text": { "tag": "plain_text", "content": "✅ 允许一次" },
+        "type": "primary",
+        "value": value("once", Some("once"), "✅ 已允许一次", "green"),
+    }));
     if session_scope {
         elements.push(json!({
             "tag": "button",
@@ -113,7 +114,7 @@ fn permission_control_elements(
     }));
     // A privileged approval is never `/autoaccept`'s decision, so offering the
     // toggle beside it would promise an approval it will not make.
-    if decision.auto_acceptable() {
+    if auto_acceptable {
         elements.push(json!({
             "tag": "button",
             "text": { "tag": "plain_text", "content": "⚡ 开启自动授权" },
@@ -148,12 +149,7 @@ pub fn build_permission_card(
         decision,
         target_digest,
     ));
-    let header = if decision.approvable() {
-        "🔐 权限请求"
-    } else {
-        "🔐 需要在客户端完成"
-    };
-    card_shell(header, "orange", elements)
+    card_shell("🔐 权限请求", "orange", elements)
 }
 
 /// The risk paragraph the fallback card and its confirmation step share when
@@ -338,11 +334,7 @@ pub(crate) fn build_fallback_permission_card(
     // A host-only request has no approval to confirm; the fallback body must
     // not ask for one (issue #1094). In practice its bounded body never takes
     // this lane, but the copy must not depend on that.
-    let body = if decision.approvable() {
-        format!("{summary}\n\nAI 想要执行这个操作，是否允许？")
-    } else {
-        summary
-    };
+    let body = format!("{summary}\n\n{PERMISSION_ASK}");
     let mut elements = vec![json!({ "tag": "markdown", "content": body })];
     elements.extend(fallback_permission_buttons(
         session_id,
@@ -444,17 +436,20 @@ pub(crate) fn permission_block_components(always_supported: bool, decision: Perm
     1 + permission_button_count(always_supported, decision)
 }
 
+/// The controls a permission surface offers: `(session_scope,
+/// auto_acceptable)`. [`permission_control_elements`] and
+/// [`permission_button_count`] read this ONE plan, so the render and its count
+/// cannot disagree.
+fn permission_control_plan(always_supported: bool, decision: PermissionDecision) -> (bool, bool) {
+    (always_supported, decision.auto_acceptable())
+}
+
 /// How many elements [`permission_buttons`] renders: `once`, `always` (only
-/// when advertised and approvable), `reject`, `autoaccept` (only when
-/// `/autoaccept` may answer this request), plus the scope note.
+/// when advertised), `reject`, `autoaccept` (only when `/autoaccept` may
+/// answer this request), plus the scope note.
 fn permission_button_count(always_supported: bool, decision: PermissionDecision) -> usize {
-    let approvable = decision.approvable();
-    let session_scope = always_supported && approvable;
-    usize::from(session_scope)
-        + usize::from(approvable)
-        + usize::from(session_scope)
-        + 1
-        + usize::from(decision.auto_acceptable())
+    let (session_scope, auto_acceptable) = permission_control_plan(always_supported, decision);
+    2 + 2 * usize::from(session_scope) + usize::from(auto_acceptable)
 }
 
 /// The serialized-JSON size estimate of one permission block.
@@ -503,7 +498,7 @@ pub(crate) fn permission_block_estimate(
     let element = cleaned.max(fenced);
     let routing = json_escaped_len(request_id) + json_escaped_len(session_id) + json_escaped_len(directory);
     let buttons = permission_button_count(always_supported, decision);
-    let note = if always_supported && decision.approvable() {
+    let note = if always_supported {
         json_escaped_len(&CardMarkdown::new().element(SESSION_ALWAYS_NOTE)) + 60
     } else {
         0
@@ -2698,11 +2693,10 @@ mod tests {
         assert_eq!(buttons[0]["value"]["reply"], "reject");
     }
 
-    /// #1094: an approvable-but-privileged card drops the Auto-Accept control
-    /// (it would not approve this request), and a host-only card drops every
-    /// approval control.
+    /// #1094: a privileged-but-approvable card drops the Auto-Accept control
+    /// (it would not approve this request); the approval itself stays.
     #[test]
-    fn a_privileged_card_hides_only_the_controls_it_cannot_offer() {
+    fn a_privileged_card_hides_only_the_auto_accept_control() {
         let explicit = build_permission_card(
             "ses",
             "per",
@@ -2720,28 +2714,6 @@ mod tests {
             .filter_map(|element| element["value"]["reply"].as_str().map(str::to_string))
             .collect();
         assert_eq!(replies, vec!["once", "always", "reject"]);
-
-        let deny_only = build_permission_card(
-            "ses",
-            "per",
-            "body",
-            "/w",
-            false,
-            PermissionDecision::DenyOnly,
-            None,
-        );
-        assert_eq!(
-            deny_only["header"]["title"]["content"].as_str().unwrap(),
-            "🔐 需要在客户端完成"
-        );
-        let replies: Vec<String> = deny_only["body"]["elements"]
-            .as_array()
-            .expect("body elements")
-            .iter()
-            .filter(|element| element["tag"] == "button")
-            .filter_map(|element| element["value"]["reply"].as_str().map(str::to_string))
-            .collect();
-        assert_eq!(replies, vec!["reject"]);
     }
 
     #[test]

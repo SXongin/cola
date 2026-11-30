@@ -580,7 +580,6 @@ const PERMISSION_VIEWS: &[(&str, PermissionView)] = &[
         "browser_auth",
         view(Some(ToolFamily::Fetch), "🌐", "授权浏览器站点", false),
     ),
-    ("user_verification", view(None, "🛡️", "完成设备验证", false)),
     ("read", view(Some(ToolFamily::Read), "📖", "读取文件", false)),
     (
         "write",
