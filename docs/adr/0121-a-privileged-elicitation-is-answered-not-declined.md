@@ -44,11 +44,13 @@ cola cannot express at all is not a permission: it becomes an action-required
 question.
 
 - **`mcp_tool_call`** → `Ordinary` permission. The card names the server/tool
-  and a **bounded** `tool_params` summary; the session scope comes from **this
-  request's** `_meta.persist` (`session` in the string or array), not from the
-  method-level advertised set. Accept echoes `_meta: {"persist": "session"}`
-  only when that offer exists; a stale "always" against a request without it
-  declines rather than approximating.
+  and a **bounded** `tool_params` summary; secret-like keys (`password`,
+  `token`, `secret`, …) are redacted before the summary reaches the shared
+  card. The session scope comes from **this request's** `_meta.persist`
+  (`session` in the string or array), not from the method-level advertised set.
+  Accept echoes `_meta: {"persist": "session"}` only when that offer exists; a
+  stale "always" against a request without it declines rather than
+  approximating.
 - **`browser_auth`** → `Explicit` permission. The card shows `origin` and
   `reason`; it never renders a credential field. Approving only lets the host's
   browser broker start the sign-in — the credential stays on the host — so the

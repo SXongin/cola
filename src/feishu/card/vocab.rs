@@ -77,6 +77,10 @@ pub(crate) const PHASE_RESPONDING: &str = "responding";
 pub(crate) const INPUT_LABEL: &str = "输入";
 pub(crate) const OUTPUT_LABEL: &str = "输出";
 
+/// The closing ask a permission body renders. Shared by the permission body
+/// (`bridge/request/kind.rs`) and the fallback card, so their copy cannot drift.
+pub(crate) const PERMISSION_ASK: &str = "AI 想要执行这个操作，是否允许？";
+
 /// The wait words (`等待你的授权` / `等待你的回答`) the header title and the
 /// liveness line share (ADR-0054). Copy, because a translator would touch
 /// them; one constant because two surfaces render them.
