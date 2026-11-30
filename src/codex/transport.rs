@@ -1201,7 +1201,13 @@ fn close(inner: &ConnectionInner) {
 fn send_server_event(inner: &Arc<ConnectionInner>, event: ServerEvent) {
     match inner.server_events.try_send(event) {
         Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) => {
+        Err(mpsc::error::TrySendError::Full(event)) => {
+            // The dropped frame still gets its diagnostic line: the overflow
+            // is exactly when a trace is wanted, and the line must not be a
+            // casualty of the queue that dropped the decision.
+            if let ServerEvent::Request { id, method, params } = &event {
+                super::approvals::trace_dropped_request(id, method, params);
+            }
             tracing::error!(
                 "the codex connection's server-request stream is full \
                  ({SERVER_EVENT_CAPACITY} decisions unread); closing the connection rather than \

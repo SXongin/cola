@@ -273,8 +273,7 @@ impl Approvals {
                 // before this task first ran has no pending `changed()` to
                 // wake it.
                 if *closing.borrow() {
-                    Self::drain_and_clear(&approvals, &connection, &projections, &mut server_events, trace)
-                        .await;
+                    Self::drain_and_clear(&approvals, &projections, &mut server_events, trace).await;
                     return;
                 }
                 let event = tokio::select! {
@@ -284,13 +283,7 @@ impl Approvals {
                         // the connection is gone for good rather than merely
                         // still-closing.
                         if changed.is_err() {
-                            Self::drain_and_clear(
-                                &approvals,
-                                &connection,
-                                &projections,
-                                &mut server_events,
-                                trace,
-                            )
+                            Self::drain_and_clear(&approvals, &projections, &mut server_events, trace)
                             .await;
                             return;
                         }
@@ -317,14 +310,7 @@ impl Approvals {
                     // may stay clickable. The watcher holds a connection clone,
                     // so it is this frame — not the drop — that ends the loop.
                     Some(ServerEvent::Closed) | None => {
-                        Self::drain_and_clear(
-                            &approvals,
-                            &connection,
-                            &projections,
-                            &mut server_events,
-                            trace,
-                        )
-                        .await;
+                        Self::drain_and_clear(&approvals, &projections, &mut server_events, trace).await;
                         return;
                     }
                 }
@@ -341,7 +327,6 @@ impl Approvals {
     /// what must survive.
     async fn drain_and_clear(
         approvals: &std::sync::Weak<Approvals>,
-        connection: &RpcConnection,
         projections: &Arc<Projections>,
         server_events: &mut tokio::sync::mpsc::Receiver<ServerEvent>,
         trace: TraceMode,
@@ -351,9 +336,10 @@ impl Approvals {
         };
         while let Ok(event) = server_events.try_recv() {
             if let ServerEvent::Request { id, method, params } = event {
-                approvals
-                    .ingest(connection, projections, id, method, params, trace)
-                    .await;
+                // Trace only: the socket is gone, so inserting the request
+                // would expose a card whose reply cannot be sent.
+                let key = approvals.request_key(&id);
+                let _ = approvals.trace_and_decode(trace, &method, key.as_deref(), &id, &params, projections);
             }
         }
         approvals.clear();
@@ -364,6 +350,24 @@ impl Approvals {
     /// clickable.
     fn clear(&self) {
         self.pending.lock().expect("pending approvals").clear();
+    }
+
+    /// The diagnostic half of [`Self::ingest`]: one `session` span, the trace
+    /// line, and the decode-outcome line, returned for the caller to store (or
+    /// ignore, on the close path).
+    fn trace_and_decode(
+        &self,
+        trace: TraceMode,
+        method: &str,
+        key: Option<&str>,
+        id: &Value,
+        params: &Value,
+        projections: &Arc<Projections>,
+    ) -> std::result::Result<Decoded, Decode> {
+        let span = start_request_diagnostics(trace, method, key, id, params);
+        let decoded = decode_request(method, params, projections, &self.session_decisions);
+        log_decode_outcome(span.as_ref(), key, id, method, &decoded);
+        decoded
     }
 
     /// The neutral id of one wire request on **this** connection: a
@@ -414,17 +418,9 @@ impl Approvals {
         trace: TraceMode,
     ) {
         let key = self.request_key(&id);
-        // The request-scoped span is shared by both diagnostic lines below:
-        // the trace and the decode outcome must answer the same
-        // `rg 'session=<id>'` (ADR-0048).
-        let span = start_request_diagnostics(trace, &method, key.as_deref(), &id, &params);
         // Decode before the id is checked: the outcome is a fact of the
         // payload, and an unroutable id must not hide it from the trace.
-        let decoded = decode_request(&method, &params, projections, &self.session_decisions);
-        // The success arms used to have no line of their own: only a card
-        // appearing (or not) showed that a request decoded. The trace var
-        // gates this line too, so a default run's volume is unchanged.
-        log_decode_outcome(span.as_ref(), key.as_deref(), &id, &method, &decoded);
+        let decoded = self.trace_and_decode(trace, &method, key.as_deref(), &id, &params, projections);
         let Some(key) = key else {
             tracing::warn!("codex server request {method} carries no routable id");
             return;
@@ -878,6 +874,18 @@ fn log_request_trace(
             tracing::info!("{line}");
         }
     });
+}
+
+/// Trace a request the lossless stream could not queue. The overflow closes
+/// the connection, but #1093's one-line-per-dispatched-request promise still
+/// holds for the frame that caused it.
+pub(crate) fn trace_dropped_request(id: &Value, method: &str, params: &Value) {
+    let trace = TraceMode::from_env();
+    if trace == TraceMode::Off {
+        return;
+    }
+    let span = request_span(params);
+    log_request_trace(trace, method, None, id, params, &span);
 }
 
 /// The Session an approval belongs to, as the wire names it. The codex
@@ -3183,7 +3191,7 @@ mod tests {
     async fn a_queued_request_is_drained_and_traced_on_close() {
         use crate::bridge::test_support::capture_logs;
 
-        let (connection, _frames, _closing) = RpcConnection::test_connection(8);
+        let (_connection, _frames, _closing) = RpcConnection::test_connection(8);
         let approvals = Arc::new(Approvals::default());
         let projections = Arc::new(Projections::default());
         let (sender, mut server_events) = tokio::sync::mpsc::channel(8);
@@ -3203,14 +3211,7 @@ mod tests {
             .expect("queue one request");
         let weak = Arc::downgrade(&approvals);
         let ((), logs) = capture_logs(async {
-            Approvals::drain_and_clear(
-                &weak,
-                &connection,
-                &projections,
-                &mut server_events,
-                TraceMode::Summary,
-            )
-            .await;
+            Approvals::drain_and_clear(&weak, &projections, &mut server_events, TraceMode::Summary).await;
         })
         .await;
         assert!(
