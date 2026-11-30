@@ -1718,6 +1718,11 @@ pub fn build_location_form_deferred_card(server: Option<&str>, message: Option<&
     )
 }
 
+/// The bound on a request's own title/message on an uncollectable card. The
+/// card is a single shared surface; a 6,000-character `<` message expands to
+/// `&#60;` in the sanitizer and would pass Feishu's 25 KB JSON cap.
+const UNCOLLECTABLE_TEXT_MAX: usize = 1_000;
+
 /// The standalone card for a request cola cannot collect at all: the request's
 /// own title/message (so the user knows what it was about), the reason's copy,
 /// and the ordinary reject control — never a field the answer could be typed
@@ -1735,15 +1740,17 @@ pub fn build_uncollectable_card(
     let mut md = CardMarkdown::new();
     let mut elements = Vec::new();
     if !req.title.is_empty() {
+        let title = clip::clip(&req.title).cut(SurfaceBudget::chars(UNCOLLECTABLE_TEXT_MAX));
         elements.push(json!({
             "tag": "markdown",
-            "content": md.clean(&format!("**{}**", req.title)),
+            "content": md.clean(&format!("**{title}**")),
         }));
     }
     if let Some(message) = req.message.as_deref().filter(|message| !message.is_empty()) {
+        let message = clip::clip(message).cut(SurfaceBudget::chars(UNCOLLECTABLE_TEXT_MAX));
         elements.push(json!({
             "tag": "markdown",
-            "content": md.clean(message),
+            "content": md.clean(&message),
         }));
     }
     elements.extend(question_elements(
@@ -2686,6 +2693,26 @@ mod tests {
         let text = card.to_string();
         assert!(text.contains("私密输入"), "{text}");
         assert!(!text.contains("\"tag\":\"input\""), "{text}");
+    }
+
+    /// #1094's gate finding: the uncollectable card clips a huge request
+    /// message before the sanitizer expands `<` to `&#60;`, so it stays under
+    /// Feishu's JSON cap.
+    #[test]
+    fn an_uncollectable_card_bounds_a_huge_message() {
+        let request = crate::backend::types::QuestionRequest {
+            id: "req_1".into(),
+            session_id: "ses_1".into(),
+            title: "<".repeat(6_000),
+            uncollectable: Some(UncollectableReason::ActionRequired),
+            ..Default::default()
+        };
+        let card = build_uncollectable_card(&request, "/w");
+        let len = card.to_string().len();
+        assert!(
+            len <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+            "the clipped card is {len} bytes"
+        );
     }
 
     /// #1094: an action-required request names what it was about and offers
