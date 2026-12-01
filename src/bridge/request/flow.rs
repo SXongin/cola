@@ -427,6 +427,13 @@ const WITHDRAWAL_PATCH_TIMEOUT_MS: u64 = 5_000;
 /// stays live, and one that landed is terminal but already recorded dismissed.
 const DEFER_WITHDRAWAL_TIMEOUT_MS: u64 = 1_500;
 
+/// The budget for the ONE PATCH a 「稍后」 may issue: the tracked card when it
+/// is not the card the Host clicked (the clicked card rides the click's ack).
+/// It runs while the click's answer claim is held, so no answer can settle on
+/// that card meanwhile, and the short bound keeps the dismissal write, this
+/// PATCH and the pin release inside the click's 2 s ack budget.
+const DEFER_OTHER_CARD_TIMEOUT_MS: u64 = 800;
+
 /// The budget for one standalone card send (`reply_card`/`send_card`). A card
 /// callback runs on a deadline, and the sweep must not hang on a stalled
 /// Feishu call either: a timeout is a retry next sweep, exactly like a send
@@ -906,12 +913,31 @@ impl RequestFlow {
     /// send survives. Returns whether the **dismissal is committed** — not
     /// whether the card PATCH landed; the in-flight state stays, because the
     /// form is still pending.
+    ///
+    /// **The click's ack is the clicked card's write** (ADR-0103). A PATCH
+    /// issued from inside a card-action handler is undone when the callback's
+    /// ack lands without a card — Feishu restores the pre-click card — so the
+    /// caller returns the deferred body as the ack and this function never
+    /// PATCHes the clicked card.
+    ///
+    /// A tracked card that is **not** the one clicked (a reopen while the
+    /// previous card was still live) is the one case the ack cannot reach. It
+    /// gets a single PATCH, issued here **while the click's answer claim is
+    /// still held**: a concurrent answer on that card takes the replay path
+    /// instead of settling, and the budget (`DEFER_OTHER_CARD_TIMEOUT_MS`)
+    /// leaves the click's 2 s ack room. A failure leaves it the accepted orphan
+    /// ADR-0103 describes.
+    ///
+    /// The tracked `sent_cards` entry can also be missing (a lost record);
+    /// both shapes are reported, because the entry is what a sweep, a pin and a
+    /// restart trust (issue #1254).
     pub(crate) async fn defer_standalone_surface(
         &self,
         handles: &FlowHandles,
         req_id: &str,
         directory: &str,
         replacement: &serde_json::Value,
+        clicked: Option<&str>,
     ) -> bool {
         let lock = self.location_form_lock(req_id).await;
         let _guard = lock.lock().await;
@@ -927,22 +953,55 @@ impl RequestFlow {
             );
             return false;
         }
-        let sent = self.sent_cards.lock().await.get(req_id).cloned();
-        if let Some(sent) = sent
-            && !self
-                .withdraw_card(handles, req_id, &sent.message_id, replacement, "defer withdrawal")
-                .await
-        {
-            // The dismissal is committed, so the form is no longer a waiting
-            // push: drop the sent-card entry and let the caller release the
-            // pin. A definite failure leaves the live card answerable; an
-            // ambiguous one may have landed. Either way the old card is now an
-            // accepted orphan/duplicate and `/mcp` reopens the form.
-            tracing::warn!(
-                "{} {}: dismissal committed but the card PATCH did not land; the live card is no longer tracked",
-                self.kind.label(),
-                req_id
-            );
+        let tracked = self.sent_cards.lock().await.get(req_id).cloned();
+        let clicked = clicked.map(str::trim).filter(|id| !id.is_empty());
+        match (&tracked, clicked) {
+            (None, Some(clicked)) => {
+                // The entry this flow is supposed to own is gone; the click's
+                // ack is the only write. A WARN because the tracked entry is
+                // what a sweep, a pin and a restart trust.
+                tracing::warn!(
+                    "{} {}: no tracked standalone card at defer time; the clicked card {} is painted by this click's ack",
+                    self.kind.label(),
+                    req_id,
+                    clicked
+                );
+            }
+            (None, None) => {
+                tracing::warn!(
+                    "{} {}: dismissal committed with neither a tracked card nor a clicked card; `/mcp` reopens the form",
+                    self.kind.label(),
+                    req_id
+                );
+            }
+            (Some(sent), clicked) if clicked != Some(sent.message_id.as_str()) => {
+                tracing::info!(
+                    "{} {}: the clicked card {} differs from the tracked card {}; the ack paints one and the other is PATCHed",
+                    self.kind.label(),
+                    req_id,
+                    clicked.unwrap_or("-"),
+                    sent.message_id
+                );
+                if !self
+                    .withdraw_card(
+                        handles,
+                        req_id,
+                        &sent.message_id,
+                        replacement,
+                        "defer withdrawal",
+                        DEFER_OTHER_CARD_TIMEOUT_MS,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "{} {}: dismissal committed but the card PATCH on {} did not land; the live card is no longer tracked",
+                        self.kind.label(),
+                        req_id,
+                        sent.message_id
+                    );
+                }
+            }
+            _ => {}
         }
         self.sent_cards.lock().await.remove(req_id);
         true
@@ -2704,13 +2763,12 @@ impl RequestFlow {
         message_id: &str,
         replacement: &serde_json::Value,
         purpose: &str,
+        budget_ms: u64,
     ) -> bool {
         // A card callback has a ~2 s ack budget: leave it room, while still
-        // letting tests lower the bound.
-        let timeout_ms = self
-            .withdrawal_timeout_ms
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .min(DEFER_WITHDRAWAL_TIMEOUT_MS);
+        // letting tests lower the bound. The caller's budget is clamped to the
+        // defer bound, so no site can spend the whole ack window.
+        let timeout_ms = budget_ms.min(DEFER_WITHDRAWAL_TIMEOUT_MS);
         let patched = crate::bridge::bounded_call(
             &format!("{} {} {}", self.kind.label(), req_id, purpose),
             timeout_ms,
@@ -2784,7 +2842,10 @@ impl RequestFlow {
         let Some(deferred) = Self::deferred_card(req) else {
             return false;
         };
-        self.withdraw_card(handles, req.id(), message_id, &deferred, purpose)
+        let budget_ms = self
+            .withdrawal_timeout_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.withdraw_card(handles, req.id(), message_id, &deferred, purpose, budget_ms)
             .await
     }
 

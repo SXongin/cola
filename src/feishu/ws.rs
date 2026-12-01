@@ -169,6 +169,21 @@ fn card_action_field<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
     value.get(key).and_then(|v| v.as_str()).unwrap_or("-")
 }
 
+/// The receipt line one card click logs: the verb, its subject, the card the
+/// click landed on and who clicked. Ids only, never form values. The card's own
+/// message id is what a deferred Location Form withdraws (issue #1254), so it
+/// must be recoverable from a user's report.
+fn card_action_receipt(value: &serde_json::Value) -> String {
+    format!(
+        "action={} reply={} request_id={} message_id={} principal={}",
+        card_action_field(value, "action"),
+        card_action_field(value, "reply"),
+        card_action_field(value, "request_id"),
+        card_action_field(value, "open_message_id"),
+        card_action_field(value, "operator_open_id"),
+    )
+}
+
 /// Build the ack frame Feishu requires for EVERY ordinary event (message
 /// receive, bot added, ...). The Lark SDK sends this after handling each
 /// `MessageTypeEvent`; without it Feishu re-delivers the event forever and
@@ -817,13 +832,7 @@ async fn handle_binary_frame(
             // cannot hold the ack hostage; only a result that beats the budget
             // rides the response.
             tracing::debug!("card action value: {:?}", value.to_string());
-            tracing::info!(
-                "card action: action={} reply={} request_id={} principal={}",
-                card_action_field(&value, "action"),
-                card_action_field(&value, "reply"),
-                card_action_field(&value, "request_id"),
-                card_action_field(&value, "operator_open_id"),
-            );
+            tracing::info!("card action: {}", card_action_receipt(&value));
             let started = std::time::Instant::now();
             let mut handler = tokio::spawn({
                 let sink = sink.clone();
@@ -837,12 +846,14 @@ async fn handle_binary_frame(
                     build_response_frame(&frame, None)
                 }
                 Err(_) => {
-                    // The handler is stuck. Answer now and drop its late
-                    // result; the handler keeps running, because cancelling it
-                    // would strand whatever it already mutated mid-settle. The
-                    // next render poll repaints the current card; a standalone
-                    // or non-current clicked card keeps its controls until the
-                    // settled result re-serves on a second click.
+                    // The handler is stuck. Answer now and drop its late result;
+                    // the handler keeps running, because cancelling it would
+                    // strand whatever it already mutated mid-settle. The next
+                    // render poll repaints the current card; a standalone or
+                    // non-current clicked card keeps its controls until the
+                    // settled result re-serves on a second click. (A late card
+                    // write cannot help here: it would race newer writes and
+                    // would also be undone by this ack when it lands first.)
                     tracing::warn!(
                         "card action exceeded the {}ms ack budget; answered early",
                         state.card_ack_budget.as_millis()
@@ -2007,7 +2018,7 @@ mod transport_tests {
     /// state the transport tests drive. `_http` must outlive the test: dropping
     /// it aborts its accept task, and the dial-in fetches its token first.
     struct TestRig {
-        _http: TestHttpServer,
+        http: TestHttpServer,
         ws: TestWsServer,
         feishu: Arc<dyn Platform>,
         state: Arc<WsState>,
@@ -2024,7 +2035,7 @@ mod transport_tests {
         TestRig {
             feishu: test_client(http.base_url()),
             state: Arc::new(WsState::with_card_ack_budget(card_ack_budget)),
-            _http: http,
+            http,
             ws,
         }
     }
@@ -2074,6 +2085,7 @@ mod transport_tests {
         serde_json::json!({
             "header": { "event_type": "card.action.trigger", "event_id": "e_card" },
             "event": {
+                "context": { "open_message_id": "om_1", "open_chat_id": "c1" },
                 "action": {
                     "tag": "button",
                     "value": {
@@ -2184,20 +2196,20 @@ mod transport_tests {
     #[tokio::test]
     async fn file_and_post_events_download_their_attachments_through_the_receive_path() {
         let rig = rig().await;
-        rig._http.route(
+        rig.http.route(
             "POST",
             "/open-apis/auth/v3/tenant_access_token/internal",
             200,
             r#"{"code":0,"msg":"ok","tenant_access_token":"t-abc","expire":7200}"#,
         );
-        rig._http.route_raw(
+        rig.http.route_raw(
             "GET",
             "/open-apis/im/v1/messages/om_file/resources/file_v3_1",
             200,
             "application/pdf",
             b"%PDF-1.7".to_vec(),
         );
-        rig._http.route_raw(
+        rig.http.route_raw(
             "GET",
             "/open-apis/im/v1/messages/om_post/resources/file_v3_2",
             200,
@@ -2381,7 +2393,13 @@ mod transport_tests {
         .await;
 
         crate::bridge::test_support::assert_line_level(&logs, "Sent card action ack", "DEBUG");
-        crate::bridge::test_support::assert_line_level(&logs, "card action: action=", "INFO");
+        let receipt = crate::bridge::test_support::assert_line_level(&logs, "card action: action=", "INFO");
+        // The clicked card's own message id is what a deferred Location Form's
+        // ack paints (issue #1254), so the receipt must name it.
+        assert!(
+            receipt.contains("message_id=om_1"),
+            "the click receipt names the card it landed on: {receipt}"
+        );
     }
 
     /// A card action stuck in its handler must still be answered before Feishu's
@@ -2407,10 +2425,7 @@ mod transport_tests {
         socket.send_binary(event_bytes(&card_action_payload())).await;
         tokio::time::timeout(Duration::from_secs(5), recorder.started.notified())
             .await
-            .expect("the card action never reached the sink");
-
-        // The handler is blocked; the ack must arrive anyway. With no budget it
-        // would wait for the handler forever.
+            .expect("the handler is in flight");
         let resp = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await).expect("ack decodes");
         let resp_json: serde_json::Value = serde_json::from_slice(&resp.payload).unwrap();
         assert_eq!(resp_json["code"], 200);
@@ -2538,7 +2553,7 @@ mod transport_tests {
         let rig = rig().await;
         // The drain's retry needs a working token fetch: the rig's HTTP server
         // only answers the WS-endpoint route by default.
-        rig._http.route(
+        rig.http.route(
             "POST",
             "/open-apis/auth/v3/tenant_access_token/internal",
             200,
@@ -2546,7 +2561,7 @@ mod transport_tests {
         );
         let patch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&patch_calls);
-        rig._http
+        rig.http
             .route_dynamic("PATCH", "/open-apis/im/v1/messages/om_pending", move |_| {
                 if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     crate::test_http::DynamicResponse::new(
