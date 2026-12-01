@@ -2318,6 +2318,7 @@ async fn a_resume_click_without_an_unreceived_card_answers_a_typed_refusal() {
             &app.cards_handle(),
             "ses_test",
             &turn_anchor(2_000),
+            &SessionTranscript::new(Vec::new()),
             ContinuationFacts {
                 reply_to: Some("msg_1"),
                 chat_id: "chat_1",

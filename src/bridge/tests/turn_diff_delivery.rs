@@ -540,6 +540,67 @@ async fn the_terminal_card_index_is_the_settle_session_diff_read() {
     );
 }
 
+/// #1210: a Wake continuation card is anchored at the Wake — the Backend's
+/// `synthetic` message — and `session.diff` accepts only a user message as
+/// `from`. Both the settle read and the card's complete-diff button must name
+/// the user message that Wake continues, so the index appears and its click
+/// opens the same window instead of the server's 400.
+#[tokio::test]
+async fn a_wake_continuation_scopes_its_index_at_the_user_message_it_continues() {
+    let _wd = test_work_dir();
+    let resumed = SessionTranscript::new(vec![
+        super::drain::user("msg_cola_anchor", 1_000, "跑一下 CI"),
+        super::drain::assistant(2_000, "已经交给后台了。"),
+        crate::bridge::test_support::wake_message(2_900),
+        super::drain::assistant(3_100, "CI 通过了。"),
+    ])
+    .with_executions(vec![
+        crate::bridge::test_support::execution(2_500),
+        crate::bridge::test_support::execution(4_000),
+    ])
+    .with_wakes(vec![crate::bridge::test_support::shell_wake(2_900)]);
+    let (_dir, app, backend, platform) = super::drain::scripted_app_prepared(
+        vec![resumed],
+        Some(crate::backend::types::SessionStatus::Idle),
+        |_| {},
+        |backend| {
+            backend.given_session_diff(TurnDiff(vec![diff_file("src/a.rs", 2, 1)]));
+        },
+    )
+    .await;
+
+    super::drain::spawn_sync(&app);
+
+    let card = wait_for("the continuation card's settled change index", || async {
+        platform
+            .updated_cards()
+            .await
+            .into_iter()
+            .find(|card| has_turn_diff_index(card) && card_text(card).contains("CI 通过了。"))
+    })
+    .await;
+    let button = card["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|element| element["value"]["op"] == "turn_diff")
+        .unwrap_or_else(|| panic!("the continuation carries the button: {card}"));
+    assert_eq!(
+        button["value"]["from"], "msg_cola_anchor",
+        "the button names the user message the Wake continues, never the synthetic Wake"
+    );
+    assert_eq!(
+        backend.session_diff_calls.lock().await.as_slice(),
+        &[(
+            "ses_test".to_string(),
+            Some("msg_cola_anchor".to_string()),
+            None,
+            Some(0)
+        )],
+        "the settle read is scoped at that same user message"
+    );
+}
+
 /// Issue #830's shape, inverted: an EMPTY authoritative answer means no entry.
 /// The transcript may record edits, but the card must not claim a change the
 /// artifact cannot show — and it still spends the one settle read.

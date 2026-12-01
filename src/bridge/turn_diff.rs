@@ -3,11 +3,17 @@
 //!
 //! The card's `📝 本轮期间工作区变化 · N files · +A −D` line and its
 //! complete-diff button read the SAME source as the click's HTML artifact: V2's
-//! `session.diff` scoped by the Turn's user-message anchor.
-//! [`settle_turn_diff_stats`] is that one read. It runs at a terminal ending,
-//! outside every card lock, bounded by the caller; a non-empty answer is the
-//! index and an empty answer, a failure or a timeout is no index at all. The
-//! card therefore never claims a change the artifact cannot show (issue #830).
+//! `session.diff` scoped by the Turn's user message. [`settle_turn_diff_stats`]
+//! is that one read. It runs at a terminal ending, outside every card lock,
+//! bounded by the caller; a non-empty answer is the index and an empty answer, a
+//! failure or a timeout is no index at all. The card therefore never claims a
+//! change the artifact cannot show (issue #830).
+//!
+//! The scope is always a USER message (#1210): a Wake continuation card is
+//! anchored at the Wake's synthetic notice, so its card carries the user
+//! message the continuation continues instead (the accumulator's resolved
+//! `DiffScope`). The settle read and the button read that one fact, so they
+//! name the same message.
 //!
 //! The read diffs two **worktree** snapshots, so the numbers are the worktree's
 //! change during the Turn's window, not an authorship claim: a concurrent
@@ -21,14 +27,16 @@
 //! second source is exactly what produced the mismatch. The Tool Panel's own
 //! per-call diff is a different surface and is unaffected.
 
-use crate::backend::{Backend, TurnAnchor, TurnDiffStats};
+use crate::backend::{Backend, MessageId, TurnDiffStats};
 
 /// The card's change index, resolved once at a terminal ending.
 ///
-/// `None` means the card renders neither the line nor the button: there is no
-/// anchor to scope the Turn, the generation has no `session.diff` (`Ok(None)`),
-/// the server answered `data: []` (a net-zero Turn), or the read failed or timed
-/// out. An empty answer is never replaced by a tool-metadata estimate.
+/// `from` names the user message that scopes the read (#1210); only the id
+/// matters, so an untimed message works. `None` means the card renders neither
+/// the line nor the button: there is no message to scope the Turn, the
+/// generation has no `session.diff` (`Ok(None)`), the server answered `data: []`
+/// (a net-zero Turn), or the read failed or timed out. An empty answer is never
+/// replaced by a tool-metadata estimate.
 ///
 /// `context = 0` keeps the read to the counts' cost: this is a settle step on
 /// every terminal V2 card, not only on a click. The artifact's own click reads
@@ -36,14 +44,13 @@ use crate::backend::{Backend, TurnAnchor, TurnDiffStats};
 pub(crate) async fn settle_turn_diff_stats(
     backend: &dyn Backend,
     session_id: &str,
-    anchor: Option<&TurnAnchor>,
+    from: Option<&MessageId>,
     timeout_ms: u64,
 ) -> Option<TurnDiffStats> {
-    let anchor = anchor?;
-    let from = anchor.message_id.as_str();
+    let from = from?;
     let read = tokio::time::timeout(
         std::time::Duration::from_millis(timeout_ms),
-        backend.session_diff(session_id, Some(from), None, Some(0)),
+        backend.session_diff(session_id, Some(from.as_str()), None, Some(0)),
     )
     .await;
     match read {
@@ -70,11 +77,8 @@ mod tests {
     use crate::backend::{MessageId, TurnDiff, TurnDiffFile};
     use crate::bridge::test_support::MockBackend;
 
-    fn anchor() -> TurnAnchor {
-        TurnAnchor {
-            message_id: MessageId::new("msg_user"),
-            created_ms: 1_000,
-        }
+    fn from() -> MessageId {
+        MessageId::new("msg_user")
     }
 
     fn diff_file(path: &str, additions: usize, deletions: usize) -> TurnDiffFile {
@@ -97,7 +101,7 @@ mod tests {
             diff_file("src/b.rs", 0, 3),
         ]));
 
-        let stats = settle_turn_diff_stats(&backend, "ses_1", Some(&anchor()), 1_000)
+        let stats = settle_turn_diff_stats(&backend, "ses_1", Some(&from()), 1_000)
             .await
             .expect("a non-empty answer is the index");
 
@@ -124,7 +128,7 @@ mod tests {
         backend.given_session_diff(TurnDiff::default());
 
         assert!(
-            settle_turn_diff_stats(&backend, "ses_1", Some(&anchor()), 1_000)
+            settle_turn_diff_stats(&backend, "ses_1", Some(&from()), 1_000)
                 .await
                 .is_none()
         );
@@ -138,7 +142,7 @@ mod tests {
         let backend = MockBackend::new(Vec::new());
 
         assert!(
-            settle_turn_diff_stats(&backend, "ses_1", Some(&anchor()), 1_000)
+            settle_turn_diff_stats(&backend, "ses_1", Some(&from()), 1_000)
                 .await
                 .is_none()
         );
@@ -170,7 +174,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         assert!(
-            settle_turn_diff_stats(&backend, "ses_1", Some(&anchor()), 20)
+            settle_turn_diff_stats(&backend, "ses_1", Some(&from()), 20)
                 .await
                 .is_none()
         );

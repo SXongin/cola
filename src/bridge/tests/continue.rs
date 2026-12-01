@@ -618,6 +618,62 @@ async fn continue_on_a_live_session_after_a_restart_seeds_the_clicked_card() {
     );
 }
 
+/// #1210: the out-of-turn follow resolves its change index at the card's own
+/// user message — the anchor the click carried — and spends no "latest" read.
+#[tokio::test]
+async fn a_follow_settles_its_change_index_at_the_cards_user_message() {
+    use crate::backend::types::SessionStatus;
+    use crate::backend::{TurnDiff, TurnDiffFile};
+
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Busy))
+        .await;
+    backend.session_diff_available.store(true, Ordering::SeqCst);
+    *backend
+        .session_diff
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TurnDiff(vec![TurnDiffFile {
+        path: "src/a.rs".into(),
+        patch: String::new(),
+        additions: 2,
+        deletions: 1,
+        status: "modified".into(),
+    }]));
+    let value = continue_value(&platform).await;
+    // A fresh process: only the button value and the durable mapping survive.
+    app.cards_handle().remove("ses_test").await;
+    app.host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+
+    // The re-attached follow renders the live run, then the session ends and
+    // its own terminal read resolves the index.
+    wait_for_card_update(&platform, "the re-attached card", CardUpdates::Latest, |card| {
+        card_header(card).contains(vocab::PHASE_RESPONDING)
+    })
+    .await;
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Idle))
+        .await;
+    wait_for_card_update(&platform, "the ended follow card", CardUpdates::Latest, |card| {
+        card_header(card) == "❌ 出错"
+    })
+    .await;
+
+    let calls = backend.session_diff_calls.lock().await.clone();
+    assert_eq!(
+        calls.len(),
+        2,
+        "the failed Turn's read plus the follow's own settle read: {calls:?}"
+    );
+    assert_eq!(
+        calls[1],
+        ("ses_test".to_string(), Some(ANCHOR.to_string()), None, Some(0)),
+        "the follow's settle read is scoped at the card's user message: {calls:?}"
+    );
+}
+
 /// AC6 with a LIVE status: the newer user message wins over the live read —
 /// the click refuses as stale instead of re-attaching the older card.
 #[tokio::test]
