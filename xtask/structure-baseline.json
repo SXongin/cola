@@ -300,7 +300,7 @@
       "function": "impl RequestKind for QuestionKind",
       "metric": "too_many_lines",
       "value": 513,
-      "body": "4a0c1c0a7793ba62"
+      "body": "7a885a6913f3b08e"
     },
     {
       "path": "src/bridge/terminal.rs",

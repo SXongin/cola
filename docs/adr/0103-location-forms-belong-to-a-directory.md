@@ -1,5 +1,9 @@
 # Location forms belong to a directory Chat/Topic
 
+> **Amended (2026-12-01, issue #1254)**: 「稍后」 paints the clicked card through
+> the click's ack, never through a PATCH; only a tracked card that is not the one
+> clicked is PATCHed.
+
 ## Context
 
 OpenCode raises an MCP elicitation as a **Location Form**: the MCP server belongs
@@ -311,3 +315,45 @@ Question route, card and reminder — only one carrying a secret-format
 (`password`, and defensively `secret`) field becomes decline-only. The rest of
 the ownership split is unchanged; the exception narrows collection, never
 routing.
+
+## Update (2026-12-01): 「稍后」 withdraws the card the Host clicked
+
+The **Dismissal** decision above said 「稍后」 withdraws *the card*; the code
+withdrew the one message its `sent_cards` entry named. Those are not the same
+card. A reopen can leave the previous card live (its withdrawal PATCH lost), and
+a lost record leaves no entry at all, so the click landed on a card the flow was
+not tracking: the dismissal committed, the pin was released and the click
+reported 已稍后处理, while the form in front of the Host stayed on screen and
+every later click reported the same success. Issue #1254 records the observed
+run.
+
+The clicked card is now the **click's own write**, carried in the callback's
+ack: `CardActionResult.card` returns the deferred body, and the click's ack is
+what Feishu applies. The clicked card is NEVER PATCHed. A live retest showed
+why: the PATCH landed and the card reverted ~300 ms later, because a card PATCH
+issued inside a card-action handler is overwritten when that click's ack
+arrives without a card (Feishu restores the pre-click card). That is the flash
+「稍后」 showed — the grey card for a moment, then the form again — and it made
+every earlier defer look ignored. The ack card is returned only once the
+dismissal is durable (`committed`); a failed record write answers with no card,
+so the live form stays fully answerable. A handler that misses the 2 s ack
+budget is the one residual the ack cannot cover: the cardless ack restores the
+pre-click card, the dismissal stands, and the old card is the accepted orphan
+while `/mcp` reopens the form. The defer handler therefore never PATCHes the
+clicked card: its ack is that card's only write.
+
+A tracked card that is **not** the one clicked (a reopen while the previous card
+was still live) is the one case the ack cannot reach. It gets a single PATCH,
+issued **while the click's answer claim is still held** (`try_mark_answered` is
+taken before the dismissal and released after it): a concurrent answer on that
+card takes the replay path instead of settling, so the PATCH cannot land over a
+settled card. The budget (`DEFER_OTHER_CARD_TIMEOUT_MS`, 800 ms) keeps the
+dismissal write, that PATCH and the pin release inside the click's 2 s ack
+budget; a failure leaves that card the accepted orphan the **Dismissal**
+decision describes, and the click WARNs naming it. Two diagnostics complete the
+shape: no tracked entry at all WARNs with the clicked card (the entry is what a
+sweep, a pin and a restart trust), and a click with neither id WARNs that there
+is nothing to make terminal, while the dismissal stands and `/mcp` still reopens
+the form. The
+toast reports the dismissal, never the card write (the **Dismissal** decision's
+ordering is unchanged: the durable decision comes first).

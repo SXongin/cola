@@ -2733,7 +2733,7 @@ impl RequestKind for QuestionKind {
                     _ => flow.question_dir(req_id).await.unwrap_or_default(),
                 };
                 let committed = flow
-                    .defer_standalone_surface(handles, req_id, &owner_dir, &card)
+                    .defer_standalone_surface(handles, req_id, &owner_dir, &card, clicked)
                     .await;
                 // A defer is not an answer: release the claim so a reopened
                 // (or still-clickable) card can answer later.
@@ -2751,11 +2751,17 @@ impl RequestKind for QuestionKind {
                     )
                     .await;
                 }
-                // Never return a replacement card here: the explicit PATCH
-                // owns the card update, and a failed/unlanded PATCH's ack must
-                // not paint a terminal card over a still-live one.
+                // The ack card is the clicked card's write: a card PATCH issued
+                // inside a card-action handler is overwritten when the
+                // callback's own ack lands without a card (Feishu restores the
+                // pre-click card), which is why every 稍后 PATCH before this
+                // change flashed the grey card for ~300 ms and then put the form
+                // straight back. `defer_standalone_surface` therefore PATCHes
+                // only a tracked card that is not the clicked one. Only a
+                // COMMITTED dismissal may be painted: a failed record write
+                // leaves the live card fully answerable.
                 return Some(CardActionResult {
-                    card: None,
+                    card: committed.then(|| card.clone()),
                     toast: Some(if committed {
                         "已稍后处理".to_string()
                     } else {

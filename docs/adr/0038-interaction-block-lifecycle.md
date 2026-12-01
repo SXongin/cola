@@ -12,6 +12,7 @@
 > **Amended by ADR-0114** (issue #1103): the typed-answer freeze below has one
 > bounded exception — a live block whose carrying write was refused is not on
 > the card, so it guards nothing and the next pass may write it.
+>
 
 A pending Permission/Question is rendered inline on the card the Host is already
 reading (an **Interaction Block**). It stays inline and follows the live card,
@@ -483,3 +484,4 @@ and **Interaction Receipt** (回执).
 Origins: #173, #180, #187, #309, #917, #1023, #1040 (spec), #945; ADR-0004,
 ADR-0014, ADR-0043, ADR-0049, ADR-0059, ADR-0071, ADR-0091, ADR-0100, ADR-0102,
 ADR-0103, ADR-0104.
+

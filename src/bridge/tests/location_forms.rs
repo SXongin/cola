@@ -852,20 +852,24 @@ async fn defer_withdraws_the_card_and_releases_the_pin_without_declining() {
     );
     let card = posted_card(&fixture.platform).await;
     let defer = button_with_reply(&card, "defer").expect("a 稍后 control");
-    let result = fixture.app.host_action(defer).await.expect("a click result");
+    // A real click names the card it landed on; the ack is that card's only
+    // write (a PATCH from inside the handler is undone by the ack).
+    let result = fixture
+        .app
+        .host_action_on_message(defer, "msg_sent")
+        .await
+        .expect("a click result");
     assert_eq!(result.toast.as_deref(), Some("已稍后处理"), "the defer landed");
     assert!(
-        result.card.is_none(),
-        "the explicit PATCH owns the card update; the ack must not double-write it"
+        result
+            .card
+            .as_ref()
+            .is_some_and(|card| card_text(card).contains("已稍后处理") && card_text(card).contains("/mcp")),
+        "the ack paints the deferred card and names the way back through /mcp"
     );
     assert!(
-        fixture
-            .platform
-            .updated_cards()
-            .await
-            .iter()
-            .any(|card| { card_text(card).contains("已稍后处理") && card_text(card).contains("/mcp") }),
-        "the deferred card names the way back through /mcp"
+        updates_with_targets(&fixture.platform).await.is_empty(),
+        "the clicked card is not PATCHed"
     );
 
     assert!(
@@ -906,6 +910,253 @@ async fn defer_withdraws_the_card_and_releases_the_pin_without_declining() {
         fixture.backend.location_reply_calls.lock().await.len(),
         1,
         "the later click reaches the backend"
+    );
+}
+
+/// The in-place card PATCHes, as `(message_id, text)` in call order.
+async fn updates_with_targets(platform: &RecordingPlatform) -> Vec<(String, String)> {
+    platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .filter_map(|call| match call {
+            PlatformCall::UpdateMessage { message_id, card } => Some((message_id.clone(), card_text(card))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The ordinary click — the Host hits 「稍后」 on the very card the flow tracks
+/// — needs no PATCH: the click's own ack paints the deferred card, and a PATCH
+/// issued inside the handler would be undone when that ack lands (ADR-0103).
+#[tokio::test]
+async fn a_defer_on_the_tracked_card_rides_the_ack_alone() {
+    let fixture = fixture(
+        false,
+        &[("/work", location_form("frm_defer_same"))],
+        &[entry("chat_1", "ses_1", "/work")],
+        |_| {},
+    )
+    .await;
+    sweep(&fixture).await;
+    let card = posted_card(&fixture.platform).await;
+    let defer = button_with_reply(&card, "defer").expect("a 稍后 control");
+    let tracked = fixture
+        .app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get("frm_defer_same")
+        .expect("the push tracked its card")
+        .message_id
+        .clone();
+
+    let result = fixture
+        .app
+        .host_action_on_message(defer, &tracked)
+        .await
+        .expect("a click result");
+    assert_eq!(result.toast.as_deref(), Some("已稍后处理"));
+    assert!(
+        result
+            .card
+            .as_ref()
+            .is_some_and(|card| card_text(card).contains("已稍后处理")),
+        "the ack carries the deferred card"
+    );
+    assert!(
+        updates_with_targets(&fixture.platform).await.is_empty(),
+        "the ack is the clicked card's only write"
+    );
+}
+
+/// With no tracked entry the click's ack is the only write; the click still
+/// defers instead of reporting success over an unchanged form (issue #1254).
+#[tokio::test]
+async fn a_defer_without_a_tracked_card_paints_the_clicked_one_through_the_ack() {
+    let fixture = fixture(
+        false,
+        &[("/work", location_form("frm_defer_untracked"))],
+        &[entry("chat_1", "ses_1", "/work")],
+        |_| {},
+    )
+    .await;
+    sweep(&fixture).await;
+    let card = posted_card(&fixture.platform).await;
+    let defer = button_with_reply(&card, "defer").expect("a 稍后 control");
+    // The tracked entry is lost — the production shape the log shows: the
+    // dismissal commits, the pin is released, and no card write is attempted.
+    fixture
+        .app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .remove("frm_defer_untracked");
+
+    let (result, logs) = capture_logs(fixture.app.host_action_on_message(defer, "om_clicked")).await;
+    let result = result.expect("a click result");
+    assert_eq!(result.toast.as_deref(), Some("已稍后处理"));
+    assert_line_level(&logs, "no tracked standalone card at defer time", "WARN");
+    assert!(
+        result
+            .card
+            .as_ref()
+            .is_some_and(|card| card_text(card).contains("已稍后处理")),
+        "the clicked card is painted by the ack"
+    );
+    assert!(
+        updates_with_targets(&fixture.platform).await.is_empty(),
+        "nothing tracked means nothing to PATCH"
+    );
+    assert_eq!(
+        persisted_location_form(&fixture.session_file(), "frm_defer_untracked").unwrap()["state"],
+        "Dismissed",
+        "the durable dismissal still leads"
+    );
+}
+
+/// When the clicked card is not the tracked one (an older card still live after
+/// a reopen), the ack paints the clicked card and the tracked one is PATCHed —
+/// the one case an ack cannot reach. The PATCH runs while the click's answer
+/// claim is held, so an answer on that card cannot settle underneath it.
+#[tokio::test]
+async fn a_defer_patches_only_the_tracked_card_and_acks_the_clicked_one() {
+    let fixture = fixture(
+        false,
+        &[("/work", location_form("frm_defer_two"))],
+        &[entry("chat_1", "ses_1", "/work")],
+        |_| {},
+    )
+    .await;
+    sweep(&fixture).await;
+    let card = posted_card(&fixture.platform).await;
+    let defer = button_with_reply(&card, "defer").expect("a 稍后 control");
+    assert!(
+        fixture
+            .app
+            .question
+            .sent_cards
+            .lock()
+            .await
+            .contains_key("frm_defer_two"),
+        "the push tracked its card"
+    );
+
+    let (result, logs) = capture_logs(fixture.app.host_action_on_message(defer, "om_older")).await;
+    let result = result.expect("a click result");
+    assert_eq!(result.toast.as_deref(), Some("已稍后处理"));
+    assert_line_level(
+        &logs,
+        "the clicked card om_older differs from the tracked card",
+        "INFO",
+    );
+    assert!(
+        result
+            .card
+            .as_ref()
+            .is_some_and(|card| card_text(card).contains("已稍后处理")),
+        "the clicked card is painted by the ack"
+    );
+    let updates = updates_with_targets(&fixture.platform).await;
+    assert_eq!(
+        updates
+            .iter()
+            .map(|(target, _)| target.as_str())
+            .collect::<Vec<_>>(),
+        vec!["msg_sent"],
+        "only the non-clicked tracked card is PATCHed: {updates:?}"
+    );
+    assert!(updates[0].1.contains("已稍后处理"));
+    assert!(
+        !fixture
+            .app
+            .question
+            .sent_cards
+            .lock()
+            .await
+            .contains_key("frm_defer_two"),
+        "the deferred form has no tracked card"
+    );
+}
+
+/// A failed PATCH of the non-clicked tracked card is the accepted orphan: the
+/// click still paints the card the Host is looking at, and the dismissal holds.
+#[tokio::test]
+async fn a_failed_other_card_patch_still_paints_the_clicked_card_through_the_ack() {
+    let fixture = fixture(
+        false,
+        &[("/work", location_form("frm_defer_retry"))],
+        &[entry("chat_1", "ses_1", "/work")],
+        |_| {},
+    )
+    .await;
+    sweep(&fixture).await;
+    let card = posted_card(&fixture.platform).await;
+    let defer = button_with_reply(&card, "defer").expect("a 稍后 control");
+    fixture.platform.fail_update(UpdateFailure::Permanent, 1);
+
+    let (result, logs) = capture_logs(fixture.app.host_action_on_message(defer, "om_clicked")).await;
+    let result = result.expect("a click result");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("已稍后处理"),
+        "the dismissal commits even when a PATCH fails"
+    );
+    assert_line_level(&logs, "the card PATCH on msg_sent did not land", "WARN");
+    assert!(
+        result
+            .card
+            .as_ref()
+            .is_some_and(|card| card_text(card).contains("已稍后处理")),
+        "the clicked card's ack does not depend on the other PATCH"
+    );
+    assert_eq!(
+        persisted_location_form(&fixture.session_file(), "frm_defer_retry").unwrap()["state"],
+        "Dismissed"
+    );
+}
+
+/// With no tracked entry and no clicked card the dismissal still commits; the
+/// click only WARNs, and `/mcp` remains the way back.
+#[tokio::test]
+async fn a_defer_with_no_card_to_withdraw_still_commits_the_dismissal() {
+    let fixture = fixture(
+        false,
+        &[("/work", location_form("frm_defer_none"))],
+        &[entry("chat_1", "ses_1", "/work")],
+        |_| {},
+    )
+    .await;
+    sweep(&fixture).await;
+    fixture
+        .app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .remove("frm_defer_none");
+    let deferred = crate::feishu::card::question::build_location_form_deferred_card(Some("x"), None);
+    let handles = fixture.app.flow_handles();
+    let (committed, logs) = capture_logs(fixture.app.question.defer_standalone_surface(
+        &handles,
+        "frm_defer_none",
+        "/work",
+        &deferred,
+        None,
+    ))
+    .await;
+    assert!(committed, "the dismissal commits");
+    assert_line_level(&logs, "neither a tracked card nor a clicked card", "WARN");
+    assert!(
+        fixture.platform.updated_cards().await.is_empty(),
+        "nothing was PATCHed"
+    );
+    assert_eq!(
+        fixture.app.question.location_form_state("frm_defer_none"),
+        Some(crate::bridge::surfaces::LocationFormState::Dismissed)
     );
 }
 
@@ -1394,8 +1645,11 @@ async fn a_failed_card_patch_still_commits_the_defer_and_releases_the_pin() {
         "the durable dismissal commits even when its card PATCH fails"
     );
     assert!(
-        result.card.is_none(),
-        "the ack must not replace the still-live card"
+        result
+            .card
+            .as_ref()
+            .is_some_and(|card| card_text(card).contains("已稍后处理")),
+        "a committed dismissal paints the deferred card through the ack even when the PATCH failed"
     );
     assert_eq!(
         fixture.platform.message_pins().await,
@@ -2416,7 +2670,7 @@ async fn a_defer_during_the_push_send_wins() {
         fixture
             .app
             .question
-            .defer_standalone_surface(&handles, "frm_push_defer", "/work", &deferred)
+            .defer_standalone_surface(&handles, "frm_push_defer", "/work", &deferred, None)
             .await,
         "the dismissal records before the push commits"
     );
@@ -2642,10 +2896,11 @@ async fn a_reopen_without_a_mapped_chat_reports_no_target() {
         fixture
             .app
             .question
-            .defer_standalone_surface(&handles, "frm_reopen_unmapped", "/work", &deferred)
+            .defer_standalone_surface(&handles, "frm_reopen_unmapped", "/work", &deferred, None)
             .await,
         "the dismissal records"
     );
+    let handles = fixture.app.flow_handles();
     let req = PendingRequest::Question(location_form("frm_reopen_unmapped"));
     assert_eq!(
         fixture
@@ -2686,10 +2941,11 @@ async fn a_reopen_with_an_unresolved_topic_anchor_reports_no_target() {
         fixture
             .app
             .question
-            .defer_standalone_surface(&handles, "frm_reopen_topic", "/work", &deferred)
+            .defer_standalone_surface(&handles, "frm_reopen_topic", "/work", &deferred, None)
             .await,
         "the dismissal records"
     );
+    let handles = fixture.app.flow_handles();
     let req = PendingRequest::Question(location_form("frm_reopen_topic"));
     assert_eq!(
         fixture
@@ -2867,7 +3123,7 @@ async fn a_failed_dismissal_write_leaves_a_live_answerable_card() {
     );
     assert!(
         result.card.is_none(),
-        "the ack must not replace the still-live card"
+        "a failed record write must not paint a terminal card over the still-live form"
     );
     assert_eq!(
         fixture.platform.updated_cards().await.len(),
@@ -2925,11 +3181,11 @@ async fn a_failed_dismissal_write_leaves_a_live_answerable_card() {
     );
 }
 
-/// A PATCH that times out **after landing** must not strand the form: the
-/// dismissal is already durable, so the terminal card is reopenable through
-/// `/mcp` instead of sitting under a `Pushed` record with no control.
+/// A defer is a dismissal, not a decision: the form stays pending, the click's
+/// ack is its only card write, and `/mcp` reopens it. (There is no card PATCH to
+/// time out any more — the ack is the write.)
 #[tokio::test]
-async fn a_timed_out_but_landed_withdrawal_is_reopenable() {
+async fn a_defer_leaves_the_form_reopenable() {
     let fixture = fixture(
         true,
         &[("/work", location_form("frm_defer_timeout"))],
@@ -2944,55 +3200,31 @@ async fn a_timed_out_but_landed_withdrawal_is_reopenable() {
         "the waiting card is pinned"
     );
     let card = posted_card(&fixture.platform).await;
-    fixture
-        .app
-        .question
-        .withdrawal_timeout_ms
-        .store(25, std::sync::atomic::Ordering::Relaxed);
-    // The PATCH is recorded as accepted, then held past the caller's bound:
-    // exactly a timed-out response for a landed write.
-    let (entered, release) = fixture.platform.pause_after_accept("update", "msg_sent");
     let defer = button_with_reply(&card, "defer").expect("a 稍后 control");
-    let app = fixture.app.clone();
-    let click = tokio::spawn(async move { app.host_action(defer).await });
-    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+    let result = fixture
+        .app
+        .host_action_on_message(defer, "msg_sent")
         .await
-        .expect("the withdrawal PATCH is in flight");
-    let result = tokio::time::timeout(std::time::Duration::from_secs(2), click)
-        .await
-        .expect("the bounded PATCH does not wedge the click")
-        .expect("the click task ran")
         .expect("a click result");
-    assert_eq!(
-        result.toast.as_deref(),
-        Some("已稍后处理"),
-        "the durable dismissal commits even when the PATCH response is lost"
+    assert_eq!(result.toast.as_deref(), Some("已稍后处理"));
+    assert!(
+        result
+            .card
+            .as_ref()
+            .is_some_and(|card| card_text(card).contains("已稍后处理")),
+        "the ack paints the deferred card"
+    );
+    assert!(
+        updates_with_targets(&fixture.platform).await.is_empty(),
+        "no card PATCH is issued"
     );
     assert_eq!(
         fixture.platform.message_pins().await,
         vec![("msg_sent".to_string(), true), ("msg_sent".to_string(), false)],
-        "an ambiguous-but-committed defer releases the pin"
-    );
-    release.notify_waiters();
-    // The call was accepted before its response was lost: the card is terminal
-    // on Feishu's side.
-    assert!(
-        fixture
-            .platform
-            .updated_cards()
-            .await
-            .iter()
-            .any(|card| card_text(card).contains("已稍后处理")),
-        "the withdrawal landed despite the timeout"
-    );
-    assert_eq!(
-        persisted_location_form(&fixture.session_file(), "frm_defer_timeout").unwrap()["state"],
-        "Dismissed",
-        "the durable dismissal was written before the card became terminal"
+        "the committed defer releases the pin"
     );
 
-    // `/mcp` sees a dismissed form and can reopen it: the terminal card is not
-    // stranded behind a pushed record.
+    // `/mcp` sees a dismissed form and can reopen it.
     let req = PendingRequest::Question(location_form("frm_defer_timeout"));
     let handles = fixture.app.flow_handles();
     assert_eq!(
@@ -3006,7 +3238,7 @@ async fn a_timed_out_but_landed_withdrawal_is_reopenable() {
             .reopen_location_form(&handles, &req, "/work")
             .await,
         ReopenOutcome::Reopened,
-        "the terminal card is reopenable"
+        "the deferred form is reopenable"
     );
 }
 

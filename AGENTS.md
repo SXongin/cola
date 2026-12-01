@@ -223,6 +223,20 @@ and the map from the old numbers.
   last SHOWED, so a stale one makes the next render tick re-PATCH an identical
   body — the "it refreshed by itself and ate my text" report. The render pass
   never pre-advances it, so a suppressed or refused write still owes its PATCH.
+
+  **A PATCH issued inside a card-action handler is undone by that click's ack.**
+  Feishu restores the pre-click card when the callback response carries no
+  `card`, so a terminal replacement written only by `update_message` flashes for
+  ~300 ms and then reverts to the live controls (the 「稍后」 form, #1254: the
+  PATCH lands, `update_message` returns success, no WARN, and the raw card is
+  the form again). A control-less replacement must ride the **ack**
+  (`CardActionResult.card`, which the reject/answer completions already use);
+  never PATCH the card the click landed on. A card the click did NOT land on may
+  be PATCHed, but only while the click's own answer claim is held (so a
+  concurrent answer there takes the replay path instead of settling under the
+  write) and with a short budget (`DEFER_OTHER_CARD_TIMEOUT_MS`) that leaves the
+  2 s ack room. A handler that misses the budget cannot repair the clicked card
+  afterwards — the late result is dropped (ADR-0038).
 - **`card-inputs`** — a typed card input (`form` + `input`, the only free-text
   component Feishu has) must sit at the card's **end**: the Android client
   scrolls the **message's bottom** to the keyboard's top when an input takes
