@@ -4619,11 +4619,13 @@ async fn a_wake_does_not_replace_a_done_card_that_owes_a_continuation() {
         directory: "/work",
         variant: None,
     };
+    let transcript = SessionTranscript::new(vec![user("msg_user", 1_000, "hi")]);
     assert!(
         Turn::arm_wake_continuation(
             &cards,
             "ses_test",
             &anchor,
+            &transcript,
             facts(),
             crate::backend::AgentCapabilities::full()
         )
@@ -4645,6 +4647,7 @@ async fn a_wake_does_not_replace_a_done_card_that_owes_a_continuation() {
         &cards,
         "ses_test",
         &anchor,
+        &transcript,
         facts(),
         crate::backend::AgentCapabilities::full(),
     )
@@ -4685,7 +4688,8 @@ async fn the_wake_initial_send_carries_the_attachments_capability_declaration() 
         usage: crate::backend::UsageMode::None,
         ..crate::backend::AgentCapabilities::full()
     };
-    let armed = Turn::arm_wake_continuation(&cards, "ses_test", &anchor, facts, capabilities)
+    let transcript = SessionTranscript::new(vec![user("msg_user", 1_000, "hi")]);
+    let armed = Turn::arm_wake_continuation(&cards, "ses_test", &anchor, &transcript, facts, capabilities)
         .await
         .expect("a fresh session's Wake arms");
     assert_eq!(
@@ -5264,11 +5268,13 @@ async fn a_wake_does_not_replace_a_lost_contact_card_with_a_live_block() {
         directory: "/work",
         variant: None,
     };
+    let transcript = SessionTranscript::new(vec![user("msg_user", 1_000, "hi")]);
     assert!(
         Turn::arm_wake_continuation(
             &cards,
             "ses_test",
             &anchor,
+            &transcript,
             facts,
             crate::backend::AgentCapabilities::full()
         )
@@ -5351,11 +5357,13 @@ async fn a_wake_replaces_a_bare_actionable_terminal_card() {
             directory: "/work",
             variant: None,
         };
+        let transcript = SessionTranscript::new(vec![user("msg_user", 1_000, "hi")]);
         assert!(
             Turn::arm_wake_continuation(
                 &cards,
                 "ses_test",
                 &anchor,
+                &transcript,
                 facts,
                 crate::backend::AgentCapabilities::full()
             )

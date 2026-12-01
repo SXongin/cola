@@ -1,5 +1,9 @@
 # The Turn Diff index is the artifact's own terminal read
 
+> **Amended (2026-12-02)**: the terminal Turn Diff read is scoped at a **user**
+> message — the Turn's own anchor, or for a Wake continuation the message that
+> Wake continues — never the Wake's synthetic anchor (issue #1210).
+
 ## Context
 
 Spec #797 split the Turn's diff into two surfaces: a card-tail index
@@ -110,3 +114,37 @@ The counts, the terminal-card gate, the 5 s bound and the "authority or
 nothing" rule are untouched. A future source with per-write provenance (an
 upstream turn-attribution API) is what would let the copy claim authorship
 again.
+
+## Amendment — 2026-12-02 (#1210): the scope is always a user message
+
+The decision above says the settle read is scoped by "the Turn's anchor", and a
+normal Turn's anchor is its submitted user message — but a **Wake continuation**
+is anchored at the Wake (ADR-0066), and a Wake's message is the Backend's
+`synthetic` notice, never a user message. OpenCode's `session.diff` accepts only
+a user message as `from` (`Message … is not a user message`), so every
+Wake-anchored continuation's settle read answered `400`: the card lost its
+index and each occurrence logged two WARNs.
+
+The scope is now the **user message the continuation continues**:
+
+- `SessionTranscript::user_message_at_or_before` resolves the nearest user
+  message in read order before the card's anchor (an anchor that is itself a
+  user message answers itself). Read order alone decides while the anchor is in
+  the read — a clock can be out of order, and filtering on it would silently
+  pick an older turn's message; an untimed message still scopes the read, which
+  needs only its id. Only a truncated read that omits the anchor falls back to
+  the clock as the available bound;
+- the accumulator stores that resolution as its `DiffScope` — `User(…)` for a
+  continuation card, the card's own anchor otherwise — when the card is armed
+  (`arm_wake_continuation`, `arm_projected_card`). It survives a size split,
+  a supplement split and an in-place resume, which never rebuild the
+  accumulator;
+- the settle read and the card's complete-diff button both read that one fact,
+  so the index and the click name the same message (the card used to name its
+  anchor, which for a continuation would have made every button a second 400);
+- a read that carried no user message before the Wake — a truncated read that
+  starts after the Turn's user message — has no valid `from`: the card spends
+  no read and renders no index, never the synthetic anchor.
+
+An ordinary Turn's anchor is a user message, so its read, button and index are
+unchanged.

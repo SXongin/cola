@@ -623,7 +623,7 @@ The Card footer line summarizing what a turn ran on: working directory (project 
 _Avoid_: Tail, footer bar, status line
 
 **Turn Diff**:
-A Turn's net file changes as the server's recorded snapshot for that Turn reports them — scoped to the Turn's user-message anchor. The card's index line and the complete-diff HTML artifact read the same Turn Diff; it is V2-only, and a Turn the server cannot answer has no index at all (ADR-0087).
+A Turn's net file changes as the server's recorded snapshot for that Turn reports them — scoped to a **user** message: the Turn's own anchor, or, for a Wake continuation (whose card is anchored at the Wake's synthetic message), the user message that Wake continues. The card's index line and the complete-diff HTML artifact read the same Turn Diff; it is V2-only, and a Turn the server cannot answer has no index at all (ADR-0087).
 _Avoid_: tool diff, per-call diff, estimated diff, 本次改动统计 (when it means the estimate)
 
 **Dirty**:

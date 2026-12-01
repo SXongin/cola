@@ -343,6 +343,10 @@ impl Turn {
         let mut acc = StreamAccumulator::new(title);
         acc.set_capabilities(backend.capabilities());
         acc.adopt_turn_anchor(anchor);
+        // The recorded anchor may be a Wake's synthetic message for a
+        // continuation chain; the diff read needs the user message it continues
+        // (#1210).
+        acc.arm_diff_scope(transcript, anchor);
         acc.set_session(session_id);
         // The chain's reply target (issue #580) is the target the successor's
         // create actually lands on — the durable reply target, or the recorded
@@ -940,7 +944,10 @@ impl Turn {
     /// only the Wake's own work — scoped at
     /// `anchor` — opens with the 承接 line, carries the session's work context,
     /// answers to `facts.reply_to` and is marked a continuation (it offers no
-    /// Continue). Returns the card to send; the caller attaches its id with
+    /// Continue). `transcript` is the read that decided the continuation: the
+    /// card's Turn Diff scope is the user message that read places before the
+    /// Wake (#1210), because the Wake's own message can never be `session.diff`'s
+    /// `from`. Returns the card to send; the caller attaches its id with
     /// [`Self::take_over_card`]. `None` when the current card is not
     /// supersedable — it is still running, still owes a queued continuation, or
     /// is a `LostContact` card that keeps a live Permission/Question answerable
@@ -959,6 +966,7 @@ impl Turn {
         cards: &CardsHandle,
         session_id: &str,
         anchor: &TurnAnchor,
+        transcript: &SessionTranscript,
         facts: ContinuationFacts<'_>,
         capabilities: crate::backend::AgentCapabilities,
     ) -> Option<serde_json::Value> {
@@ -1006,6 +1014,9 @@ impl Turn {
         // ticket #672).
         Self::seed_durable_announcements(cards, session_id, &mut acc);
         acc.adopt_turn_anchor(anchor);
+        // The Wake's own message is synthetic and can never be the diff read's
+        // `from`; scope the index at the user message it continues (#1210).
+        acc.arm_diff_scope(transcript, anchor);
         acc.set_session(session_id);
         acc.set_reply_target(facts.reply_to.map(str::to_string));
         acc.set_variant(facts.variant);
@@ -1066,9 +1077,16 @@ impl Turn {
         };
         let disposition = settle::run(flow, session_id, directory, timing, &ticket).await?;
         // The terminal card's change index, from the artifact's own source
-        // (ADR-0087), before the ownership-checked stamp below.
-        let index =
-            super::terminal_change_index(flow.backend.as_ref(), session_id, &disposition, Some(anchor)).await;
+        // (ADR-0087), before the ownership-checked stamp below — scoped at the
+        // card's resolved user message (#1210).
+        let diff_anchor = super::card_diff_anchor(&flow.cards, session_id).await;
+        let index = super::terminal_change_index(
+            flow.backend.as_ref(),
+            session_id,
+            &disposition,
+            diff_anchor.as_ref(),
+        )
+        .await;
         // The same post-run gap as the follow's: the loop's last probe may be
         // stale by now, so the ending is applied atomically with a fresh
         // ownership check. Ownership lost is a loop that ended nothing — the

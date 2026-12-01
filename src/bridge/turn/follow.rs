@@ -162,7 +162,7 @@ async fn run(handles: TurnHandles, facts: FollowFacts, timing: SettleTiming) {
         thread_key: _,
         directory,
         started_at,
-        anchor,
+        anchor: _,
     } = facts;
     let flow = handles.flow();
     let disposition = settle::run(&flow, &session_id, &directory, timing, &ticket).await;
@@ -171,19 +171,14 @@ async fn run(handles: TurnHandles, facts: FollowFacts, timing: SettleTiming) {
         return;
     };
     // The terminal card's change index, resolved from the artifact's own source
-    // before the ownership-checked stamp (ADR-0087). The read is bounded and
-    // can never block the ending. An initially unlanded follow captures its
-    // anchor during the settle loop, so fall back to the live card's anchor:
-    // the Turn that just ended is still the one to scope.
-    let index_anchor = match anchor {
-        Some(anchor) => Some(anchor),
-        None => super::Turn::armed_turn_anchor(&flow.cards, &session_id).await,
-    };
+    // before the ownership-checked stamp (ADR-0087), scoped at the card's
+    // resolved user message (#1210).
+    let diff_anchor = super::card_diff_anchor(&flow.cards, &session_id).await;
     let index = super::terminal_change_index(
         flow.backend.as_ref(),
         &session_id,
         &disposition,
-        index_anchor.as_ref(),
+        diff_anchor.as_ref(),
     )
     .await;
     // The ownership re-check and the stamp share ONE cards lock (#539): the

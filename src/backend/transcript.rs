@@ -526,6 +526,40 @@ impl SessionTranscript {
             .and_then(TranscriptMessage::anchor)
     }
 
+    /// The nearest user message at or before `anchor` — the message a Turn Diff
+    /// read can be scoped at when `anchor` itself is not a user message (#1210,
+    /// ADR-0087's amendment). A Wake continuation is anchored at the Wake, whose
+    /// message is the Backend's synthetic notice, and `session.diff` rejects a
+    /// non-user `from`; this is the user message that Wake continues.
+    ///
+    /// **Read order decides, not the clock.** While the anchor is in the read,
+    /// a user message before it IS the one it continues even when its clock
+    /// reads later (the decoder preserves the Backend's order, and clocks can
+    /// be out of order or skewed) or it carries no time at all — the read needs
+    /// only its id. Only a truncated read that omits the anchor leaves the
+    /// clock as the one available bound, and there an untimed message cannot be
+    /// placed. An anchor that is itself a user message answers itself. `None`
+    /// when the read carries no qualifying user message.
+    pub fn user_message_at_or_before(&self, anchor: &TurnAnchor) -> Option<&TranscriptMessage> {
+        let anchor_position = self
+            .messages
+            .iter()
+            .position(|message| message.id == anchor.message_id);
+        let window = match anchor_position {
+            Some(index) => &self.messages[..=index],
+            None => &self.messages[..],
+        };
+        window
+            .iter()
+            .filter(|message| message.role == MessageRole::User)
+            .rfind(|message| {
+                // In-read: read order alone bounds the scan. Absent: the clock is
+                // the only bound a truncated read leaves.
+                anchor_position.is_some()
+                    || message.time.is_some_and(|time| time.created <= anchor.created_ms)
+            })
+    }
+
     /// The Turn anchored on the user message `anchor` names: the assistant
     /// messages that belong to it, in transcript order, plus whether it has
     /// finished.
@@ -2727,6 +2761,127 @@ mod tests {
             vec![],
         )]);
         assert!(only_assistant.newest_user().is_none());
+    }
+
+    /// #1210: a Turn Diff read accepts only a user message as `from`, so a
+    /// synthetic Wake anchor resolves to the nearest user message before it in
+    /// READ ORDER — never a later message on a shared or skewed millisecond.
+    #[test]
+    fn the_scope_is_the_nearest_user_message_before_the_wake() {
+        let (first, _) = anchored("msg_u1", 1_000);
+        let (second, _) = anchored("msg_u2", 1_500);
+        let wake = message(
+            "msg_wake",
+            MessageRole::Other("synthetic".into()),
+            Some(MessageTime {
+                created: 2_000,
+                completed: Some(2_000),
+            }),
+            vec![],
+        );
+        let wake_anchor = wake.anchor().expect("the wake carries its server time");
+        // A user message at an EARLIER server time but placed after the Wake in
+        // the read: read order, not the clock, decides.
+        let (late, _) = anchored("msg_late", 1_900);
+        let transcript = SessionTranscript::new(vec![first, second, wake, late]);
+
+        assert_eq!(
+            transcript
+                .user_message_at_or_before(&wake_anchor)
+                .map(|message| message.id.as_str()),
+            Some("msg_u2")
+        );
+    }
+
+    /// #1210's trap (the gate's finding): the message immediately before the
+    /// Wake in the read may carry a LATER clock — the decoder preserves the
+    /// Backend's order, and a clock is not an order. Read order still scopes the
+    /// Wake at that message; a timestamp filter here would silently pick the
+    /// older turn's message and measure the wrong window.
+    #[test]
+    fn a_later_clock_before_the_wake_in_read_order_still_scopes_the_wake() {
+        let (older, _) = anchored("msg_u1", 1_000);
+        let (out_of_time, _) = anchored("msg_u2", 3_000);
+        let wake = message(
+            "msg_wake",
+            MessageRole::Other("synthetic".into()),
+            Some(MessageTime {
+                created: 2_000,
+                completed: Some(2_000),
+            }),
+            vec![],
+        );
+        let wake_anchor = wake.anchor().expect("the wake carries its server time");
+        let transcript = SessionTranscript::new(vec![older, out_of_time, wake]);
+
+        assert_eq!(
+            transcript
+                .user_message_at_or_before(&wake_anchor)
+                .map(|message| message.id.as_str()),
+            Some("msg_u2")
+        );
+    }
+
+    /// #1210's second trap: the nearest user message before the Wake may carry
+    /// NO time at all — the V2 decoder permits it, and the diff read needs only
+    /// its id. Skipping it would scope the index at an older turn.
+    #[test]
+    fn an_untimed_user_message_before_the_wake_still_scopes_the_wake() {
+        let (older, _) = anchored("msg_u1", 1_000);
+        let untimed = message("msg_u2", MessageRole::User, None, vec![text_part("无时间")]);
+        let wake = message(
+            "msg_wake",
+            MessageRole::Other("synthetic".into()),
+            Some(MessageTime {
+                created: 2_000,
+                completed: Some(2_000),
+            }),
+            vec![],
+        );
+        let wake_anchor = wake.anchor().expect("the wake carries its server time");
+        let transcript = SessionTranscript::new(vec![older, untimed, wake]);
+
+        assert_eq!(
+            transcript
+                .user_message_at_or_before(&wake_anchor)
+                .map(|message| message.id.as_str()),
+            Some("msg_u2")
+        );
+    }
+
+    /// #1210: an anchor that IS a user message is already a valid `from`, so it
+    /// answers itself.
+    #[test]
+    fn a_user_anchor_is_its_own_scope() {
+        let (message, anchor) = anchored("msg_u1", 1_000);
+        let (later, _) = anchored("msg_u2", 2_000);
+        let transcript = SessionTranscript::new(vec![message, later]);
+
+        assert_eq!(
+            transcript
+                .user_message_at_or_before(&anchor)
+                .map(|message| message.id.as_str()),
+            Some("msg_u1")
+        );
+    }
+
+    /// #1210: no user message before the Wake is no scope at all — never the
+    /// synthetic anchor.
+    #[test]
+    fn no_user_message_before_the_wake_is_no_scope() {
+        let wake = message(
+            "msg_wake",
+            MessageRole::Other("synthetic".into()),
+            Some(MessageTime {
+                created: 2_000,
+                completed: Some(2_000),
+            }),
+            vec![],
+        );
+        let wake_anchor = wake.anchor().expect("the wake carries its server time");
+        let transcript = SessionTranscript::new(vec![wake]);
+
+        assert!(transcript.user_message_at_or_before(&wake_anchor).is_none());
     }
 
     #[test]

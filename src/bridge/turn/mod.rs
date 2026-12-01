@@ -128,10 +128,14 @@ pub(crate) const COMPLETION_NOTICE_DELAY_MS: u64 = 3_000;
 const TURN_DIFF_INDEX_TIMEOUT_MS: u64 = 5_000;
 
 /// The change index a TERMINAL card carries (spec #797, ticket #477;
-/// ADR-0087): one bounded `session.diff` read scoped to the Turn's anchor,
-/// resolved from the same source the complete-diff click reads. `None` for a
-/// non-terminal ending (a Waiting yield), an anchorless card, an empty answer
-/// or a failed read — the card then renders neither the line nor the button.
+/// ADR-0087): one bounded `session.diff` read scoped to the Turn's user
+/// message, resolved from the same source the complete-diff click reads.
+/// `from` must name a **user** message — a Wake continuation's own anchor is
+/// the Backend's synthetic notice, so its caller passes the user message the
+/// card resolved when it was armed instead (#1210).
+/// `None` for a non-terminal ending (a Waiting yield), a card with no user
+/// message to name, an empty answer or a failed read — the card then renders
+/// neither the line nor the button.
 ///
 /// Shared by the in-Turn finalization and the out-of-turn ending application,
 /// so a Wake continuation or a followed external run gets the same index as a
@@ -140,7 +144,7 @@ pub(super) async fn terminal_change_index(
     backend: &dyn crate::backend::Backend,
     session_id: &str,
     disposition: &Disposition,
-    anchor: Option<&TurnAnchor>,
+    from: Option<&MessageId>,
 ) -> Option<TurnDiffStats> {
     // The change index and its button are a diff surface (ADR-0106): a client
     // with no turn-diff read renders neither, and spends no read.
@@ -150,8 +154,19 @@ pub(super) async fn terminal_change_index(
     if !disposition.card_state().is_some_and(|state| state.is_terminal()) {
         return None;
     }
-    crate::bridge::turn_diff::settle_turn_diff_stats(backend, session_id, anchor, TURN_DIFF_INDEX_TIMEOUT_MS)
+    crate::bridge::turn_diff::settle_turn_diff_stats(backend, session_id, from, TURN_DIFF_INDEX_TIMEOUT_MS)
         .await
+}
+
+/// The user message id the card's Turn Diff read is scoped at (#1210): the
+/// accumulator's resolved scope, which a continuation stored when it was armed
+/// and every later split or in-place resume inherits. `None` when the card is
+/// gone or carries no valid `from` (no read is then spent).
+pub(super) async fn card_diff_anchor(cards: &CardsHandle, session_id: &str) -> Option<MessageId> {
+    cards
+        .card(session_id)
+        .await
+        .and_then(|card| card.acc.diff_anchor().cloned())
 }
 
 /// The ending the finalization stamps when the prompt reported no error: the
@@ -1517,7 +1532,7 @@ impl Turn {
             handles.backend.as_ref(),
             &self.session_id,
             &disposition,
-            settle_anchor.as_ref(),
+            settle_anchor.as_ref().map(|anchor| &anchor.message_id),
         )
         .await
         .unwrap_or_default();
@@ -4450,7 +4465,7 @@ impl Turn {
         // The external render's terminal card resolves the same index as the
         // in-Turn and out-of-turn endings (ADR-0087), before the ownership-
         // checked stamp.
-        let index = terminal_change_index(backend, session_id, disposition, Some(anchor)).await;
+        let index = terminal_change_index(backend, session_id, disposition, Some(&anchor.message_id)).await;
         let stamped = {
             match cards.card(session_id).await {
                 Some(mut card) if card.acc.turn_anchor() == Some(anchor) => {
@@ -6289,7 +6304,13 @@ mod tests {
             created_ms: 1_000,
         };
 
-        let index = terminal_change_index(&backend, "ses_test", &Disposition::Waiting, Some(&anchor)).await;
+        let index = terminal_change_index(
+            &backend,
+            "ses_test",
+            &Disposition::Waiting,
+            Some(&anchor.message_id),
+        )
+        .await;
 
         assert_eq!(index, None, "a yield carries no terminal index");
         assert!(
@@ -6315,7 +6336,7 @@ mod tests {
             created_ms: 1_000,
         };
 
-        let index = terminal_change_index(&backend, "ses_test", &Disposition::Done, Some(&anchor))
+        let index = terminal_change_index(&backend, "ses_test", &Disposition::Done, Some(&anchor.message_id))
             .await
             .expect("a non-empty answer is the index");
 

@@ -211,11 +211,12 @@ async fn a_retired_request_blocks_neither_a_wake_nor_a_replacement() {
         variant: None,
     };
     let capabilities = app.client.capabilities();
+    let transcript = crate::backend::SessionTranscript::new(Vec::new());
 
     // The Wake completion: an Interrupted card no longer defers it forever.
     ended_card_with_a_live_question(&app, "om_interrupted", CardState::Interrupted).await;
     assert!(
-        Turn::arm_wake_continuation(&cards, "ses_test", &anchor, facts(), capabilities)
+        Turn::arm_wake_continuation(&cards, "ses_test", &anchor, &transcript, facts(), capabilities)
             .await
             .is_some(),
         "a retired request must not defer a Wake completion"
@@ -238,7 +239,7 @@ async fn a_retired_request_blocks_neither_a_wake_nor_a_replacement() {
     // carries is still answerable and every gate keeps refusing.
     ended_card_with_a_live_question(&app, "om_lost", CardState::LostContact).await;
     assert!(
-        Turn::arm_wake_continuation(&cards, "ses_test", &anchor, facts(), capabilities)
+        Turn::arm_wake_continuation(&cards, "ses_test", &anchor, &transcript, facts(), capabilities)
             .await
             .is_none(),
         "a LostContact card keeps deferring the Wake: its controls may still work"

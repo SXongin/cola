@@ -1102,11 +1102,8 @@ impl ExternalFlow {
         // render) whatever arrives — never double-render into a second card.
         // The same ownership verdict's routing rule the prompt router reads
         // (ADR-0062, ADR-0070).
-        if CardOwnership::read(&handles.cards, &handles.waits, sid)
-            .await
-            .routing_label()
-            .is_some()
-        {
+        let owned = CardOwnership::read(&handles.cards, &handles.waits, sid).await;
+        if owned.routing_label().is_some() {
             return false;
         }
         let Some(continuation) = Turn::wake_continuation(
@@ -1260,6 +1257,7 @@ impl ExternalFlow {
                     &handles.cards,
                     sid,
                     &anchor,
+                    transcript,
                     ContinuationFacts {
                         reply_to: reply_target.as_deref(),
                         chat_id: &thread_key.chat_id,

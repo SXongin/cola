@@ -1308,6 +1308,24 @@ pub(super) struct CompactionRow {
     pub(super) fact: Compaction,
 }
 
+/// Which user message a Turn Diff read is scoped at (#1210, ADR-0087's
+/// amendment). OpenCode's `session.diff` accepts only a user message as `from`,
+/// and a Wake continuation card is anchored at the Wake — the Backend's
+/// synthetic notice, never a user message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum DiffScope {
+    /// The Turn's own anchor, a submitted user message on an ordinary Turn
+    /// (and on an external render's card). The anchor IS the read's `from`.
+    #[default]
+    TurnAnchor,
+    /// A card armed from a known read (a Wake continuation, a projection
+    /// successor): the user message that read places at or before the card's
+    /// anchor. `None` when that read carried none — no user message before a
+    /// synthetic Wake anchor means no valid `from` at all, so the card shows no
+    /// index rather than spending a read it knows the server will reject.
+    User(Option<MessageId>),
+}
+
 /// Accumulates streaming state for one session.
 #[derive(Default, Clone)]
 pub(super) struct StreamAccumulator {
@@ -1807,6 +1825,13 @@ pub(super) struct StreamAccumulator {
     /// the rendering fixtures. Read through [`Self::turn_anchor`] /
     /// [`Self::has_turn_anchor`].
     turn_anchor: Option<TurnAnchor>,
+    /// What this card's Turn Diff read passes as `from` (#1210, ADR-0087's
+    /// amendment) — the one fact the settle read and the card's button share.
+    /// Resolved once by [`Self::arm_diff_scope`] and kept across
+    /// [`Self::continue_on_new_card`], so a split or an in-place resume names
+    /// the same message. Private to this module: read through
+    /// [`Self::diff_anchor`].
+    diff_scope: DiffScope,
     /// The Turn's change-index counts (spec #797, ticket #477; ADR-0087): the
     /// [`TurnDiffStats`] resolved ONCE at the Turn's settle by
     /// [`crate::bridge::turn_diff::settle_turn_diff_stats`] from V2's
@@ -2501,18 +2526,42 @@ impl StreamAccumulator {
         self.turn_anchor = Some(anchor.clone());
     }
 
+    /// Resolve what this card's Turn Diff read passes as `from` (#1210,
+    /// ADR-0087's amendment) from the read that armed it: the user message at or
+    /// before `anchor`, which is the anchor itself on an ordinary Turn and the
+    /// message a synthetic Wake anchor continues. Only the id matters to the
+    /// read, so an untimed message scopes it too. Stored once, so the settle read
+    /// and the card's button agree through a split or an in-place resume.
+    pub(super) fn arm_diff_scope(&mut self, transcript: &SessionTranscript, anchor: &TurnAnchor) {
+        self.diff_scope = DiffScope::User(
+            transcript
+                .user_message_at_or_before(anchor)
+                .map(|message| message.id.clone()),
+        );
+    }
+
+    /// The user message id this card's Turn Diff read is scoped at (#1210) — the
+    /// card's own anchor on an ordinary Turn, else the resolved continuation
+    /// scope. `None` means no valid `from` exists, so no read is spent.
+    pub(super) fn diff_anchor(&self) -> Option<&MessageId> {
+        match &self.diff_scope {
+            DiffScope::TurnAnchor => self.turn_anchor.as_ref().map(|anchor| &anchor.message_id),
+            DiffScope::User(scope) => scope.as_ref(),
+        }
+    }
+
     /// The change-index facts the card tail renders (#477), or `None` when it
     /// must render nothing: no count was captured at the Turn's settle (zero
-    /// files), the card is not terminal yet, it has no [`TurnAnchor`] to name
-    /// the Turn by (`from`), or no session id to route the click — an entry it
+    /// files), the card is not terminal yet, it has no user message to name the
+    /// Turn by (`from`), or no session id to route the click — an entry it
     /// could not make work is exactly the dead button the ticket forbids. The
     /// whole index is a terminal-card fact: the counts only exist once the
     /// settle read has run, and the artifact is one-shot (ADR-0087).
-    fn turn_diff_index(&self) -> Option<(TurnDiffStats, &TurnAnchor)> {
+    fn turn_diff_index(&self) -> Option<(TurnDiffStats, &MessageId)> {
         if !self.card_state.is_terminal() {
             return None;
         }
-        let anchor = self.turn_anchor.as_ref()?;
+        let anchor = self.diff_anchor()?;
         if self.session_id.as_deref().is_none_or(str::is_empty) {
             return None;
         }
@@ -5353,7 +5402,7 @@ impl StreamAccumulator {
                 size += crate::feishu::card::turn_diff::index_estimate(
                     stats,
                     self.session_id.as_deref().unwrap_or_default(),
-                    anchor.message_id.as_str(),
+                    anchor.as_str(),
                     self.directory.as_deref().unwrap_or_default(),
                 );
             }
@@ -5832,7 +5881,7 @@ impl StreamAccumulator {
                 for element in crate::feishu::card::turn_diff::index_elements(
                     stats,
                     self.session_id.as_deref().unwrap_or_default(),
-                    anchor.message_id.as_str(),
+                    anchor.as_str(),
                     self.directory.as_deref().unwrap_or_default(),
                 ) {
                     builder = builder.with_element(element);
@@ -10111,6 +10160,76 @@ mod tests {
             vec![(ending_run("call_1"), TaskEndingClass::Evidence)],
             "the continuation claims the ending it renders"
         );
+    }
+
+    /// The #1210 fixture: the user message a Wake continues plus the Wake's own
+    /// synthetic message.
+    fn wake_continuation_transcript() -> crate::backend::SessionTranscript {
+        use crate::backend::MessageRole;
+        crate::backend::SessionTranscript::new(vec![
+            crate::bridge::test_support::typed_message(
+                "msg_user",
+                MessageRole::User,
+                Some(1_000),
+                Vec::new(),
+            ),
+            crate::bridge::test_support::typed_message(
+                "msg_wake",
+                MessageRole::Other("synthetic".into()),
+                Some(2_000),
+                Vec::new(),
+            ),
+        ])
+    }
+
+    fn wake_anchor() -> TurnAnchor {
+        TurnAnchor {
+            message_id: MessageId::new("msg_wake"),
+            created_ms: 2_000,
+        }
+    }
+
+    fn settled_continuation(scope: &crate::backend::SessionTranscript) -> StreamAccumulator {
+        let anchor = wake_anchor();
+        let mut acc = StreamAccumulator::new("test");
+        acc.set_card_state(CardState::Done);
+        acc.set_session("ses_test");
+        acc.repoint_turn_anchor(&anchor);
+        acc.set_turn_diff_stats(TurnDiffStats {
+            files: 1,
+            additions: 1,
+            deletions: 0,
+        });
+        acc.arm_diff_scope(scope, &anchor);
+        acc
+    }
+
+    /// #1210: a continuation card's Turn Diff is scoped at the user message the
+    /// Wake continues, never the card's synthetic Wake anchor.
+    #[test]
+    fn a_continuation_scopes_its_turn_diff_at_the_user_message_it_continues() {
+        let acc = settled_continuation(&wake_continuation_transcript());
+        let (_, anchor) = acc.turn_diff_index().expect("the continuation carries its index");
+        assert_eq!(
+            anchor.as_str(),
+            "msg_user",
+            "the synthetic Wake anchor is never the diff scope"
+        );
+    }
+
+    /// #1210: a read that carried no user message before the Wake has no valid
+    /// `from`, so the card renders no index at all.
+    #[test]
+    fn a_continuation_with_no_user_message_before_the_wake_renders_no_index() {
+        let acc = settled_continuation(&crate::backend::SessionTranscript::new(vec![
+            crate::bridge::test_support::typed_message(
+                "msg_wake",
+                crate::backend::MessageRole::Other("synthetic".into()),
+                Some(2_000),
+                Vec::new(),
+            ),
+        ]));
+        assert!(acc.turn_diff_index().is_none());
     }
 
     /// Ticket #477's size-budget acceptance: a card near the JSON budget stays
