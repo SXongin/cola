@@ -257,15 +257,15 @@
       "path": "src/bridge/request/flow.rs",
       "function": "surface",
       "metric": "cognitive_complexity",
-      "value": 72,
-      "body": "e6be17d7e9c7ae2e"
+      "value": 73,
+      "body": "374120a30badd2f7"
     },
     {
       "path": "src/bridge/request/flow.rs",
       "function": "surface",
       "metric": "too_many_lines",
-      "value": 295,
-      "body": "e6be17d7e9c7ae2e"
+      "value": 298,
+      "body": "374120a30badd2f7"
     },
     {
       "path": "src/bridge/request/flow.rs",
@@ -292,15 +292,15 @@
       "path": "src/bridge/request/kind.rs",
       "function": "impl RequestKind for PermissionKind",
       "metric": "too_many_lines",
-      "value": 460,
-      "body": "ce570ae70fc07f3a"
+      "value": 461,
+      "body": "137bb0d000bfeb02"
     },
     {
       "path": "src/bridge/request/kind.rs",
       "function": "impl RequestKind for QuestionKind",
       "metric": "too_many_lines",
       "value": 513,
-      "body": "7a885a6913f3b08e"
+      "body": "1bd302088d5128de"
     },
     {
       "path": "src/bridge/terminal.rs",

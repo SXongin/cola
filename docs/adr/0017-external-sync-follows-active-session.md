@@ -47,6 +47,7 @@ resource-management work (roles, "can I continue someone else's session").
 ## Update (2026-12-02, issue #815)
 
 Such a card is no longer anonymous. A standalone permission/question card
-carries the Session's short hash and directory in its header subtitle
-(ADR-0038, "Amendment (2026-12-02, issue #815)"), so a card from a historical
-session is attributable even though the delivery policy above is unchanged.
+carries the Session's title (when the server has one), short hash and directory
+in its header subtitle (ADR-0038, "Amendment (2026-12-02, issue #815)"), so a
+card from a historical session is attributable even though the delivery policy
+above is unchanged.

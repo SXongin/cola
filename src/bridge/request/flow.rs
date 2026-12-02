@@ -55,6 +55,20 @@ pub struct SentCard {
     pub summary: String,
     pub directory: String,
     pub session_id: String,
+    /// The Session title captured when the card was sent — the persisted
+    /// surface record's identity line (issue #815), mirrored here so a rebuild
+    /// that refreshes the record keeps it.
+    pub session_title: String,
+}
+
+/// The text a standalone send records beside its card (ADR-0038 rule 6): the
+/// summary a stale or replacement surface shows, and the Session title the
+/// card's identity line names (issue #815). Bundled because both are stored in
+/// the same surface record and travel through the same send/record helpers.
+#[derive(Clone, Copy)]
+struct StandaloneText<'a> {
+    summary: &'a str,
+    session_title: &'a str,
 }
 
 /// The fused permission/question flow. The poll sweep, the in-flight state and
@@ -478,6 +492,13 @@ pub(crate) const LOCATION_FORM_OMISSION_GRACE_SWEEPS: u32 = 3;
 /// sweep is for, the drain is an improvement.
 pub(crate) const SURFACING_DRAIN_TIMEOUT_MS: u64 = 5_000;
 
+/// How long a fresh standalone send may spend reading the Session's title for
+/// its identity line (issue #815). Much shorter than [`SESSION_INFO_TIMEOUT`]:
+/// the title is cosmetic, and a wedged server must degrade the line to its hash
+/// and directory rather than delay a blocked turn's card. A local read answers
+/// in milliseconds; a cold Owned Server loses only the title on its first card.
+const SESSION_TITLE_TIMEOUT_MS: u64 = 500;
+
 /// The asking tool part's server time in a surfacing read (issue #1023): the
 /// newest server timestamp the read carries.
 ///
@@ -586,6 +607,7 @@ impl RequestFlow {
                         summary: s.summary.clone(),
                         directory: s.directory.clone(),
                         session_id: s.session_id.clone(),
+                        session_title: s.session_title.clone(),
                     },
                 )
             })
@@ -2304,6 +2326,10 @@ impl RequestFlow {
             // has been inserted or repainted.
             drop(host_guard);
         }
+        // The identity line's title (issue #815) is read BEFORE the owning
+        // lock: it is a network read, and the card-write lock must never hold
+        // one. It is persisted with the surface record, so a repaint reuses it.
+        let session_title = self.session_title(handles, req.session_id(), dir).await;
         // Standalone path: the request Session's OWN write lock covers its
         // decision, send and surface record. The host's lock is already
         // released here — the two are never nested.
@@ -2365,7 +2391,17 @@ impl RequestFlow {
             .clone()
             .unwrap_or_else(|| self.kind.summary(self, req));
         if self
-            .send_standalone_surface(handles, req, dir, target, &card, &summary)
+            .send_standalone_surface(
+                handles,
+                req,
+                dir,
+                target,
+                &card,
+                StandaloneText {
+                    summary: &summary,
+                    session_title: &session_title,
+                },
+            )
             .await
         {
             // The card landed: this request is surfaced from now on. A failed
@@ -2412,7 +2448,17 @@ impl RequestFlow {
         let card = self.location_form_card(req, dir).await;
         let summary = self.kind.summary(self, req);
         if self
-            .send_standalone_surface(handles, req, dir, Some(target), &card, &summary)
+            .send_standalone_surface(
+                handles,
+                req,
+                dir,
+                Some(target),
+                &card,
+                StandaloneText {
+                    summary: &summary,
+                    session_title: "",
+                },
+            )
             .await
         {
             // The card just sent is built from the remembered state; persist
@@ -2563,7 +2609,7 @@ impl RequestFlow {
             );
             return ReopenOutcome::SendFailed;
         };
-        let surface = self.standalone_surface(req, dir, message_id.clone(), &summary);
+        let surface = self.standalone_surface(req, dir, message_id.clone(), &summary, "");
         // Clear the dismissal and register the new surface in ONE lock
         // acquisition: a 「稍后」 either lands before this (mismatched
         // generation, clear refused) or after it (it finds the registered
@@ -2581,6 +2627,7 @@ impl RequestFlow {
                         summary: summary.clone(),
                         directory: dir.to_string(),
                         session_id: req.session_id().to_string(),
+                        session_title: String::new(),
                     },
                 );
             }
@@ -2704,6 +2751,7 @@ impl RequestFlow {
         dir: &str,
         message_id: String,
         summary: &str,
+        session_title: &str,
     ) -> StandaloneSurface {
         StandaloneSurface {
             client_id: String::new(),
@@ -2712,6 +2760,40 @@ impl RequestFlow {
             summary: summary.to_string(),
             directory: dir.to_string(),
             session_id: req.session_id().to_string(),
+            session_title: session_title.to_string(),
+        }
+    }
+
+    /// The Session title recorded for a standalone card, or empty when the
+    /// record is gone (an older build's card, or a request resolved between the
+    /// click and the rebuild): the identity line then falls back to the hash
+    /// and directory, never to a fresh — and possibly hung — read.
+    pub(crate) fn standalone_session_title(&self, request_id: &str) -> String {
+        self.surfaces
+            .standalone(request_id)
+            .map(|surface| surface.session_title)
+            .unwrap_or_default()
+    }
+
+    /// The Session's server title for a **fresh** standalone send (issue #815),
+    /// bounded like every card-path read: a server that cannot answer in time
+    /// degrades the identity line to its hash and directory, never the send.
+    async fn session_title(&self, handles: &FlowHandles, session_id: &str, directory: &str) -> String {
+        if session_id.is_empty() {
+            return String::new();
+        }
+        let read = crate::bridge::bounded_call_quiet(SESSION_TITLE_TIMEOUT_MS, async {
+            handles
+                .backend
+                .clone()
+                .for_directory(directory)
+                .session_info(session_id)
+                .await
+        })
+        .await;
+        match read {
+            Some(Ok(info)) => info.title.unwrap_or_default(),
+            _ => String::new(),
         }
     }
 
@@ -2727,14 +2809,15 @@ impl RequestFlow {
         req: &PendingRequest,
         dir: &str,
         message_id: String,
-        summary: &str,
+        text: StandaloneText<'_>,
     ) -> bool {
-        let surface = self.standalone_surface(req, dir, message_id.clone(), summary);
+        let surface = self.standalone_surface(req, dir, message_id.clone(), text.summary, text.session_title);
         let sent = SentCard {
             message_id,
-            summary: summary.to_string(),
+            summary: text.summary.to_string(),
             directory: dir.to_string(),
             session_id: req.session_id().to_string(),
+            session_title: text.session_title.to_string(),
         };
         if req.is_location() {
             let lock = self.location_form_lock(req.id()).await;
@@ -2861,15 +2944,22 @@ impl RequestFlow {
         dir: &str,
         target: Option<CardTarget>,
         card: &serde_json::Value,
-        summary: &str,
+        text: StandaloneText<'_>,
     ) -> bool {
-        let Some(mid) = self.send_standalone_card(handles, req, target, card).await else {
+        // Name the Session on the card before it leaves (issue #815): the
+        // standalone builders render the generic header, and this is the one
+        // send path every fresh card takes.
+        let mut card = card.clone();
+        crate::feishu::card::question::name_session(
+            &mut card,
+            req.session_id(),
+            dir,
+            Some(text.session_title).filter(|title| !title.is_empty()),
+        );
+        let Some(mid) = self.send_standalone_card(handles, req, target, &card).await else {
             return false;
         };
-        if self
-            .record_standalone_surface(req, dir, mid.clone(), summary)
-            .await
-        {
+        if self.record_standalone_surface(req, dir, mid.clone(), text).await {
             return true;
         }
         // A 「稍后」 landed while this send was in flight. The dismissal is
@@ -2922,6 +3012,11 @@ impl RequestFlow {
             .cards
             .write_lock(p.session_id.as_deref().unwrap_or(""))
             .await;
+        // The identity line's title (issue #815): read before the lock, bounded,
+        // so a hung server cannot hold the Session's write lock.
+        let session_title = self
+            .session_title(handles, p.session_id.as_deref().unwrap_or(""), dir)
+            .await;
         // Compute the card, its stored summary and the request record under the
         // lock, then release it for the send. A card callback runs on a
         // deadline: the send is bounded by [`STANDALONE_SEND_TIMEOUT_MS`] and
@@ -2937,7 +3032,7 @@ impl RequestFlow {
                 crate::feishu::card::question::fallback_permission_summary(&target_summary, loss, false);
             let card_summary =
                 crate::feishu::card::question::fallback_permission_summary(&target_summary, loss, changed);
-            let card = crate::feishu::card::question::build_fallback_permission_card(
+            let mut card = crate::feishu::card::question::build_fallback_permission_card(
                 p.session_id.as_deref().unwrap_or(""),
                 &p.request_id,
                 dir,
@@ -2947,14 +3042,28 @@ impl RequestFlow {
                 patterns_target_digest(p),
                 loss,
             );
+            crate::feishu::card::question::name_session(
+                &mut card,
+                p.session_id.as_deref().unwrap_or(""),
+                dir,
+                Some(session_title.as_str()).filter(|title| !title.is_empty()),
+            );
             (PendingRequest::Permission(p.clone()), card, stored_summary)
         };
         let Some(message_id) = self.send_standalone_card(handles, &req, target, &card).await else {
             return false;
         };
         let _guard = owning_lock.lock().await;
-        self.record_standalone_surface(&req, dir, message_id, &stored_summary)
-            .await;
+        self.record_standalone_surface(
+            &req,
+            dir,
+            message_id,
+            StandaloneText {
+                summary: &stored_summary,
+                session_title: &session_title,
+            },
+        )
+        .await;
         true
     }
 

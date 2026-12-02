@@ -664,7 +664,7 @@ impl RequestKind for PermissionKind {
                     .await,
                 );
             };
-            let card = fallback_card_from_callback(
+            let mut card = fallback_card_from_callback(
                 value,
                 session_id,
                 req_id,
@@ -674,6 +674,7 @@ impl RequestKind for PermissionKind {
                 risk_digest.unwrap_or_default(),
                 fallback_loss,
             );
+            name_surface(flow, &mut card, req_id, session_id, directory.unwrap_or(""));
             return Some(CardActionResult {
                 card: Some(card),
                 toast: Some("已取消".to_string()),
@@ -1513,6 +1514,26 @@ fn permission_receipt(target: &str, reply: &str) -> String {
     clip::clip(&line).cut(SurfaceBudget::chars(RECEIPT_MAX_CHARS))
 }
 
+/// Name the Session on a rebuilt standalone card (issue #815). The title was
+/// captured when the card was first sent and persisted with its surface record,
+/// so a repaint reproduces the same identity line without a `session_info` read
+/// — and without depending on which builder this rebuild used.
+fn name_surface(
+    flow: &RequestFlow,
+    card: &mut serde_json::Value,
+    req_id: &str,
+    session_id: &str,
+    directory: &str,
+) {
+    let title = flow.standalone_session_title(req_id);
+    crate::feishu::card::question::name_session(
+        card,
+        session_id,
+        directory,
+        Some(title.as_str()).filter(|title| !title.is_empty()),
+    );
+}
+
 /// Build the second step's confirmation card from the summary the fallback
 /// card already showed. The summary is the standalone record's, so the two
 /// steps cannot disagree about the target. Returns `None` when no record backs
@@ -1533,19 +1554,19 @@ async fn fallback_confirmation_card(
     if summary.is_empty() {
         return None;
     }
-    Some(
-        crate::feishu::card::question::build_fallback_permission_confirm_card(
-            session_id,
-            req_id,
-            directory,
-            &summary,
-            target_digest?,
-            decision,
-            surface,
-            always_supported,
-            loss,
-        ),
-    )
+    let mut card = crate::feishu::card::question::build_fallback_permission_confirm_card(
+        session_id,
+        req_id,
+        directory,
+        &summary,
+        target_digest?,
+        decision,
+        surface,
+        always_supported,
+        loss,
+    );
+    name_surface(flow, &mut card, req_id, session_id, directory);
+    Some(card)
 }
 
 /// The confirmation card's two facts from the first-step click: the decision
@@ -1667,6 +1688,7 @@ async fn recover_from_risk_mismatch(
                 summary: stored_summary,
                 directory: sent.directory,
                 session_id: sent.session_id,
+                session_title: sent.session_title,
             },
         );
     }
@@ -1718,17 +1740,19 @@ async fn recover_from_risk_mismatch(
         }
         return failed_result_card(true, "无法发送新的权限卡片，请重试。", "无法发送新的权限卡片");
     }
+    let mut card = crate::feishu::card::question::build_fallback_permission_card(
+        session_id,
+        req_id,
+        dir,
+        &card_summary,
+        p.always_supported,
+        p.decision,
+        digest,
+        loss,
+    );
+    name_surface(flow, &mut card, req_id, session_id, dir);
     CardActionResult {
-        card: Some(crate::feishu::card::question::build_fallback_permission_card(
-            session_id,
-            req_id,
-            dir,
-            &card_summary,
-            p.always_supported,
-            p.decision,
-            digest,
-            loss,
-        )),
+        card: Some(card),
         toast: Some(toast),
     }
 }
@@ -1828,11 +1852,12 @@ pub(crate) fn permission_receipt_target(
 /// chooser, so every rebuild (first surface, partial answer, a resumed
 /// question) cannot pick a different shape.
 fn question_surface(
+    flow: &RequestFlow,
     req: &crate::backend::types::QuestionRequest,
     directory: &str,
     paint: &crate::bridge::question::QuestionPaint,
 ) -> serde_json::Value {
-    if req.is_location() {
+    let mut card = if req.is_location() {
         crate::feishu::card::question::build_location_form_card(
             req,
             directory,
@@ -1853,7 +1878,13 @@ fn question_surface(
             paint.open,
             &paint.drafts,
         )
-    }
+    };
+    // A standalone question card names its Session (issue #815): a first
+    // surface has no record yet, so this writes the hash+directory line and the
+    // send path renames it with the title it read; every later rebuild finds
+    // the persisted title here.
+    name_surface(flow, &mut card, &req.id, &req.session_id, directory);
+    card
 }
 
 /// Answer one auto-accepted permission with the ordinary "once" reply and
@@ -2121,7 +2152,7 @@ impl RequestKind for QuestionKind {
         Turn::add_question_locked(cards, host, q, dir, &paint, asked_at).await
     }
 
-    fn build_card(&self, _flow: &RequestFlow, req: &PendingRequest, dir: &str) -> serde_json::Value {
+    fn build_card(&self, flow: &RequestFlow, req: &PendingRequest, dir: &str) -> serde_json::Value {
         let PendingRequest::Question(q) = req else {
             return serde_json::json!({});
         };
@@ -2133,7 +2164,7 @@ impl RequestKind for QuestionKind {
             return crate::feishu::card::question::build_uncollectable_card(q, dir);
         }
         let paint = crate::bridge::question::QuestionPaint::blank(q.questions.len());
-        question_surface(q, dir, &paint)
+        question_surface(flow, q, dir, &paint)
     }
 
     fn summary(&self, _flow: &RequestFlow, req: &PendingRequest) -> String {
@@ -2425,7 +2456,7 @@ impl RequestKind for QuestionKind {
                     let Some(req) = req else {
                         return Some(flow.missing_question_result(directory, inline).await);
                     };
-                    let card = question_surface(&req, directory.unwrap_or(""), &paint);
+                    let card = question_surface(flow, &req, directory.unwrap_or(""), &paint);
                     let mut r = CardActionResult {
                         card: Some(card),
                         toast: None,
@@ -2569,7 +2600,7 @@ impl RequestKind for QuestionKind {
                         toast: Some(toast),
                     });
                 }
-                let card = question_surface(&req, directory.unwrap_or(""), &paint);
+                let card = question_surface(flow, &req, directory.unwrap_or(""), &paint);
                 Some(CardActionResult {
                     card: Some(card),
                     toast: Some(toast),
