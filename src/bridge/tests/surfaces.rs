@@ -464,6 +464,7 @@ async fn restart_readopts_a_pending_standalone_question() {
 
     let mut backend = MockBackend::new(realistic_parts());
     backend.ask_question(question_request("que_1", "ses_1"));
+    backend.with_session_title("ses_1", "登录目录");
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(test_config(&session_file), backend.clone(), platform.clone()).unwrap());
@@ -511,6 +512,13 @@ async fn restart_readopts_a_pending_standalone_question() {
         .expect("a card-action result");
     let ack1 = card_text(r1.card.as_ref().expect("the ack carries the card"));
     assert!(ack1.contains("已选：/a"), "marker missing: {ack1}");
+    // The restarted process's mock has no title for this Session, so the line
+    // can only come from the persisted surface record (issue #815): a rebuild
+    // must reproduce the title the first send captured, not re-read the server.
+    assert!(
+        ack1.contains("会话 登录目录 · 1 · /work"),
+        "the ack keeps the captured identity: {ack1}"
+    );
 
     // The final answer resolves the request through the re-adopted card.
     let r2 = app
@@ -586,6 +594,7 @@ async fn a_standalone_card_names_the_session_it_belongs_to() {
     let session_file = dir.path().join("sessions.json");
     let mut backend = MockBackend::new(realistic_parts());
     backend.ask_permission(perm_request("per_1", "ses_asking", "ls -la"));
+    backend.with_session_title("ses_asking", "修复卡片标题");
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(test_config(&session_file), backend.clone(), platform.clone()).unwrap());
@@ -600,7 +609,7 @@ async fn a_standalone_card_names_the_session_it_belongs_to() {
     assert_eq!(posted.len(), 1, "one standalone card for the asking Session");
     assert_eq!(
         posted[0]["header"]["subtitle"]["content"].as_str(),
-        Some("会话 asking · /work/proj"),
+        Some("会话 修复卡片标题 · asking · /work/proj"),
         "the card names its own Session, not the active one: {}",
         card_text(&posted[0])
     );
@@ -794,6 +803,7 @@ async fn a_vanished_standalone_card_reads_the_interrupted_copy_when_the_run_is_g
             summary: "⚡ 执行 Shell 命令 `ls -la`".into(),
             directory: "/work".into(),
             session_id: "ses_1".into(),
+            session_title: String::new(),
         },
     );
 
@@ -831,6 +841,7 @@ async fn a_legacy_standalone_card_without_an_owner_keeps_the_neutral_copy() {
             directory: "/work".into(),
             // The pre-persistence record shape: no owner to classify.
             session_id: String::new(),
+            session_title: String::new(),
         },
     );
 
@@ -975,6 +986,7 @@ fn seed_stale_surface(session_file: &std::path::Path, request_id: &str, inline: 
                 summary: "⚡ **执行 Shell 命令**\n**对象**:\n- `echo …`".into(),
                 directory: "/work".into(),
                 session_id: "ses_1".into(),
+                session_title: String::new(),
             },
         );
     }
@@ -2508,7 +2520,10 @@ async fn a_stalled_parent_walk_never_holds_the_sweep_card_lock() {
         .expect("the parent walk must not hold the Session's card write lock");
     drop(guard);
 
-    let seen = tokio::time::timeout(std::time::Duration::from_secs(2), sweep)
+    // Three bounded reads happen before the standalone send (the target walk,
+    // the inline host walk, and the identity line's title); the sweep must
+    // finish without any of them holding the Session lock.
+    let seen = tokio::time::timeout(std::time::Duration::from_secs(4), sweep)
         .await
         .expect("the bounded walk must let the sweep finish")
         .unwrap();

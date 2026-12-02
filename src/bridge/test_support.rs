@@ -5650,6 +5650,7 @@ pub(crate) async fn assert_failed_dir_keeps_surfaces(
             summary: "待处理的请求".into(),
             directory: "/work".into(),
             session_id: "ses_1".into(),
+            session_title: String::new(),
         },
     );
     let cards = app.core.cards_handle();

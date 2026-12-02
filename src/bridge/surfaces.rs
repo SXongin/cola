@@ -137,6 +137,13 @@ pub struct StandaloneSurface {
     /// build: an unknown owner keeps the neutral copy.
     #[serde(default)]
     pub session_id: String,
+    /// The Session's title when the card was first sent (issue #815). The
+    /// card's header identity line shows it, and a repaint reproduces the SAME
+    /// line from this record instead of paying a `session_info` read inside a
+    /// click's ack. Defaults to empty for a record written by an older build,
+    /// which then shows the hash and directory alone.
+    #[serde(default)]
+    pub session_title: String,
 }
 
 /// The durable push/dismissal decision for a directory-owned **Location Form**
@@ -517,6 +524,11 @@ impl Surfaces {
         self.mutate(|state| state.cards.remove(&self.client_id, message_id).is_some());
     }
 
+    /// The standalone card record sent for `request_id`, when one exists.
+    pub fn standalone(&self, request_id: &str) -> Option<StandaloneSurface> {
+        self.lock().standalone.get(&self.client_id, request_id).cloned()
+    }
+
     /// Record the standalone card cola sent for `request_id`.
     pub fn set_standalone(&self, request_id: &str, mut surface: StandaloneSurface) {
         surface.client_id = self.client_id.clone();
@@ -847,6 +859,7 @@ mod tests {
             summary: "Context7 登录".into(),
             directory: "/work".into(),
             session_id: String::new(),
+            session_title: String::new(),
         }
     }
 
@@ -871,6 +884,7 @@ mod tests {
                     summary: "ls".into(),
                     directory: "/work".into(),
                     session_id: "ses_1".into(),
+                    session_title: String::new(),
                 },
             );
             surfaces.set_companion(

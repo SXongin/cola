@@ -285,6 +285,7 @@ async fn an_allow_click_without_a_pending_request_uses_the_recorded_summary() {
             summary: "⚡ **执行 Shell 命令**\n- `ls -la`".into(),
             directory: "/work".into(),
             session_id: "ses_1".into(),
+            session_title: String::new(),
         },
     );
 
@@ -1179,6 +1180,7 @@ async fn autoaccept_command_keeps_the_standalone_card_for_the_sweep() {
             summary: "bash ls -la".into(),
             directory: "/work".into(),
             session_id: "ses_1".into(),
+            session_title: String::new(),
         },
     );
 
@@ -1504,6 +1506,7 @@ async fn stale_permission_card_marked_handled_when_resolved_elsewhere() {
             summary: "bash ls -la".into(),
             directory: "/work".into(),
             session_id: "ses_1".into(),
+            session_title: String::new(),
         },
     );
 
@@ -1598,6 +1601,7 @@ async fn skipped_dead_directory_keeps_live_permission_surfaces() {
             summary: "待处理的请求".into(),
             directory: work.clone(),
             session_id: "ses_1".into(),
+            session_title: String::new(),
         },
     );
     std::fs::remove_dir(&work).unwrap();
@@ -3405,6 +3409,7 @@ async fn a_sweep_reads_each_vanished_sessions_status_once() {
             summary: "bash ls".into(),
             directory: "/work".into(),
             session_id: "ses_1".into(),
+            session_title: String::new(),
         },
     );
 

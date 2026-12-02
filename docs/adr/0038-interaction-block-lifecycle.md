@@ -491,9 +491,11 @@ ADR-0103, ADR-0104.
 A standalone permission or question card is sent rather than inlined on a live
 card, so it can land in a Chat shared by several Sessions (a p2p or group
 lobby) while the reader is looking at another one. Its header subtitle now
-carries the Session's short hash and owning directory — `会话 <hash> · <dir>` —
-on every standalone builder (the ordinary permission and question cards, the
-fallback permission card and its confirmation step, and the uncollectable
-question card). The identity needs no server read, so a repaint (a click's ack,
-a partial answer) neither changes nor drops it. Delivery policy is unchanged:
-this names the card, it does not scope who receives one.
+names the Session — `会话 <title> · <hash> · <dir>`, falling back to
+`会话 <hash> · <dir>` when the server has no title — on every standalone
+builder (the ordinary permission and question cards, the fallback permission
+card and its confirmation step, and the uncollectable question card). The title
+is read once, bounded, when the card is first sent and stored on its persisted
+surface record, so a repaint (a click's ack, a partial answer) reproduces the
+same line without another server read. Delivery policy is unchanged: this names
+the card, it does not scope who receives one.

@@ -108,27 +108,13 @@ fn card_with_header(header: serde_json::Value, elements: Vec<serde_json::Value>)
 /// template. Every non-streaming card goes through this shell, so schema churn
 /// happens in exactly one place.
 pub(crate) fn card_shell(title: &str, template: &str, elements: Vec<serde_json::Value>) -> serde_json::Value {
-    card_shell_with_subtitle(title, template, None, elements)
-}
-
-/// [`card_shell`] with a subtitle line under the title: a standalone request
-/// card names the Session it belongs to (issue #815), since the card can land
-/// in a Chat shared by every Session. An empty subtitle is omitted, exactly
-/// like [`CardBuilder::with_subtitle`].
-pub(crate) fn card_shell_with_subtitle(
-    title: &str,
-    template: &str,
-    subtitle: Option<&str>,
-    elements: Vec<serde_json::Value>,
-) -> serde_json::Value {
-    let mut header = json!({
-        "title": CardElement::plain_text(title).into_value(),
-        "template": template
-    });
-    if let Some(subtitle) = subtitle.filter(|line| !line.is_empty()) {
-        header["subtitle"] = CardElement::plain_text(subtitle).into_value();
-    }
-    card_with_header(header, elements)
+    card_with_header(
+        json!({
+            "title": CardElement::plain_text(title).into_value(),
+            "template": template
+        }),
+        elements,
+    )
 }
 
 impl CardBuilder {
@@ -1045,19 +1031,6 @@ mod tests {
         assert_eq!(card["header"]["title"]["content"], "标题");
         assert_eq!(card["header"]["template"], "blue");
         assert_eq!(card["body"]["elements"][0]["content"], "正文");
-    }
-
-    /// A standalone request card's identity line (issue #815) rides the
-    /// header subtitle; a plain shell has none, and an empty subtitle is
-    /// omitted rather than rendered blank.
-    #[test]
-    fn card_shell_adds_only_a_non_empty_subtitle() {
-        let plain = card_shell("标题", "blue", vec![]);
-        assert!(plain["header"].get("subtitle").is_none(), "{plain}");
-        let empty = card_shell_with_subtitle("标题", "blue", Some(""), vec![]);
-        assert!(empty["header"].get("subtitle").is_none(), "{empty}");
-        let named = card_shell_with_subtitle("标题", "blue", Some("会话 abc · /w"), vec![]);
-        assert_eq!(named["header"]["subtitle"]["content"], "会话 abc · /w");
     }
 
     #[test]

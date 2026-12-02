@@ -5,7 +5,7 @@ use crate::backend::types::{PermissionDecision, UncollectableReason};
 use super::budget::SurfaceBudget;
 use super::clip;
 use super::sanitize::CardMarkdown;
-use super::shell::{card_shell, card_shell_with_subtitle};
+use super::shell::card_shell;
 use super::tool_render::json_escaped_len;
 
 /// A single-select question with more options than this collapses them all
@@ -38,6 +38,11 @@ pub(crate) const ALWAYS_SCOPE_NOTE: &str = "🔁 始终允许：按服务端提�
 /// Wide enough for the short hash plus an ordinary absolute directory; a
 /// deeper path is clipped `…` at its end, and the hash (first) survives.
 const SESSION_SUBTITLE_MAX_CHARS: usize = 120;
+
+/// How much of the Session's server title the identity line spends on the
+/// title itself: a subtitle is a header strip, so a long title must leave room
+/// for the hash and directory that disambiguate it.
+const SESSION_TITLE_MAX_CHARS: usize = 40;
 
 use super::vocab::PERMISSION_ASK;
 
@@ -154,35 +159,65 @@ pub fn build_permission_card(
         decision,
         target_digest,
     ));
-    let subtitle = session_identity_line(session_id, directory);
-    card_shell_with_subtitle("🔐 权限请求", "orange", subtitle.as_deref(), elements)
+    card_shell("🔐 权限请求", "orange", elements)
 }
 
 /// The identity line a **standalone** request card carries (issue #815): the
-/// Session's short hash and owning directory. A Chat can hold several Sessions
-/// (a p2p lobby, a group lobby), so a card that was sent rather than inlined
-/// on a live card otherwise looks like it came from nowhere. The streaming
-/// card's subtitle already names its Session, which is why only the standalone
-/// builders use this.
+/// Session's title when the caller has one, its short hash, and the owning
+/// directory. A Chat can hold several Sessions (a p2p lobby, a group lobby),
+/// so a card that was sent rather than inlined on a live card otherwise looks
+/// like it came from nowhere.
 ///
-/// The short hash is the one `/switch` and the topic notices already display,
-/// and it resolves when pasted into `resolve_session`; the title is deliberately
-/// not read here, because every repaint (a click's ack, a partial answer) would
-/// pay a `session_info` round trip for a line that could then change between
-/// paints. An empty Session id (a request with no Session behind it) has
-/// nothing to name, and the header gets no blank subtitle.
-pub(crate) fn session_identity_line(session_id: &str, directory: &str) -> Option<String> {
+/// The line is assembled here and written by [`name_session`] at the surface
+/// boundary, never by a builder: a fresh send reads the title once (bounded)
+/// and stores it on the card's persisted surface record, so a later repaint (a
+/// click's ack, a partial answer) reproduces the SAME line without another
+/// `session_info` read. An empty Session id (a request with no Session behind
+/// it) has nothing to name, and the header gets no blank subtitle.
+pub(crate) fn session_identity_line(
+    session_id: &str,
+    directory: &str,
+    title: Option<&str>,
+) -> Option<String> {
     if session_id.is_empty() {
         return None;
     }
     let tail = crate::bridge::display::id_tail(session_id);
-    let directory = directory.trim();
-    let line = if directory.is_empty() {
-        format!("会话 {tail}")
-    } else {
-        format!("会话 {tail} · {directory}")
+    let title = title
+        .map(crate::feishu::card::clean_session_label)
+        .map(|title| clip::clip(&title).cut(SurfaceBudget::chars(SESSION_TITLE_MAX_CHARS)))
+        .filter(|title| !title.is_empty());
+    let mut line = match title {
+        Some(title) => format!("会话 {title} · {tail}"),
+        None => format!("会话 {tail}"),
     };
+    let directory = directory.trim();
+    if !directory.is_empty() {
+        line.push_str(" · ");
+        line.push_str(directory);
+    }
     Some(clip::clip(&line).cut(SurfaceBudget::chars(SESSION_SUBTITLE_MAX_CHARS)))
+}
+
+/// Write [`session_identity_line`] into a standalone card's header. Every
+/// standalone sink (a fresh send and each rebuild the flow returns as a click
+/// ack) calls this with the Session the request belongs to, so one builder
+/// gaining or dropping the line cannot diverge from the others.
+pub(crate) fn name_session(
+    card: &mut serde_json::Value,
+    session_id: &str,
+    directory: &str,
+    title: Option<&str>,
+) {
+    let Some(line) = session_identity_line(session_id, directory, title) else {
+        return;
+    };
+    if let Some(header) = card.get_mut("header").and_then(serde_json::Value::as_object_mut) {
+        header.insert(
+            "subtitle".to_string(),
+            super::element::CardElement::plain_text(&line).into_value(),
+        );
+    }
 }
 
 /// The risk paragraph the fallback card and its confirmation step share when
@@ -375,13 +410,7 @@ pub(crate) fn build_fallback_permission_card(
         target_digest,
         loss,
     ));
-    let subtitle = session_identity_line(session_id, directory);
-    card_shell_with_subtitle(
-        FALLBACK_PERMISSION_HEADER,
-        "orange",
-        subtitle.as_deref(),
-        elements,
-    )
+    card_shell(FALLBACK_PERMISSION_HEADER, "orange", elements)
 }
 
 /// Build the second-step confirmation card: the same summary and risk, then
@@ -438,11 +467,9 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "loss": loss.key(),
         "permission_decision": surface.callback_key(),
     });
-    let subtitle = session_identity_line(session_id, directory);
-    card_shell_with_subtitle(
+    card_shell(
         FALLBACK_PERMISSION_CONFIRM_HEADER,
         "red",
-        subtitle.as_deref(),
         vec![
             json!({ "tag": "markdown", "content": body }),
             json!({
@@ -1563,8 +1590,7 @@ pub fn build_question_card(
     } else {
         format!("❓ {title}")
     };
-    let subtitle = session_identity_line(session_id, directory);
-    card_shell_with_subtitle(&header, "blue", subtitle.as_deref(), elements)
+    card_shell(&header, "blue", elements)
 }
 
 /// The header of a directory-owned Location Form card (ADR-0103).
@@ -1811,8 +1837,7 @@ pub fn build_uncollectable_card(
         Some(UncollectableReason::ActionRequired) => "❓ 需要在客户端处理",
         _ => UNCOLLECTABLE_HEADER,
     };
-    let subtitle = session_identity_line(&req.session_id, directory);
-    card_shell_with_subtitle(header, "orange", subtitle.as_deref(), elements)
+    card_shell(header, "orange", elements)
 }
 
 #[cfg(test)]
@@ -2865,12 +2890,71 @@ mod tests {
         assert_eq!(autoaccept["request_id"], "per_123");
     }
 
-    /// Issue #815: a standalone permission card says which Session it belongs
-    /// to, so a card from a Session the reader is not looking at cannot look
-    /// like it came from nowhere in a shared Chat.
+    /// Issue #815: the identity line a standalone request card carries names
+    /// the Session's title, short hash and directory.
     #[test]
-    fn a_standalone_permission_card_names_its_session() {
-        let card = build_permission_card(
+    fn the_session_identity_line_names_the_title_hash_and_directory() {
+        assert_eq!(
+            session_identity_line(
+                "ses_dc9f9ae6cffeF3r1JsqbJCdDmL",
+                "/root/workspace/dev/cola",
+                Some("修复卡片标题"),
+            )
+            .as_deref(),
+            Some("会话 修复卡片标题 · dc9f9ae · /root/workspace/dev/cola"),
+        );
+    }
+
+    /// A Session whose title the server has not set yet (or whose title is the
+    /// meaningless default) still names itself by hash and directory.
+    #[test]
+    fn the_session_identity_line_falls_back_to_the_hash() {
+        assert_eq!(
+            session_identity_line("ses_dc9f9ae6cffeF3r1JsqbJCdDmL", "/w", None).as_deref(),
+            Some("会话 dc9f9ae · /w"),
+        );
+        assert_eq!(
+            session_identity_line(
+                "ses_dc9f9ae6cffeF3r1JsqbJCdDmL",
+                "/w",
+                Some("New session - 2026-12-02T12:00:00.000Z"),
+            )
+            .as_deref(),
+            Some("会话 dc9f9ae · /w"),
+            "the server's default title is not an identity",
+        );
+    }
+
+    /// A request with no Session behind it (an empty id) has nothing to name.
+    #[test]
+    fn the_session_identity_line_is_none_without_a_session() {
+        assert_eq!(session_identity_line("", "/w", Some("title")), None);
+    }
+
+    /// The identity line is a header strip: a deep directory is clipped within
+    /// its own budget, and the title and hash (written first) survive.
+    #[test]
+    fn a_long_session_identity_stays_within_the_subtitle_budget() {
+        let directory = format!("/root/{}", "nested/".repeat(40));
+        let line = session_identity_line("ses_dc9f9ae6cffeF3r1JsqbJCdDmL", &directory, Some("修复卡片标题"))
+            .expect("a session names itself");
+        assert_eq!(
+            line.chars().count(),
+            SESSION_SUBTITLE_MAX_CHARS + 1,
+            "the budget plus its `…` marker: {line:?}"
+        );
+        assert!(
+            line.starts_with("会话 修复卡片标题 · dc9f9ae · /root/") && line.ends_with('…'),
+            "the title, hash and path head survive: {line:?}"
+        );
+    }
+
+    /// The browser-facing rule: every standalone surface writes the line into
+    /// its header through one helper, so a builder that changes its title
+    /// cannot drop the Session.
+    #[test]
+    fn name_session_writes_the_identity_into_the_header() {
+        let mut card = build_permission_card(
             "ses_dc9f9ae6cffeF3r1JsqbJCdDmL",
             "per_1",
             "body",
@@ -2879,76 +2963,23 @@ mod tests {
             PermissionDecision::Ordinary,
             None,
         );
+        name_session(
+            &mut card,
+            "ses_dc9f9ae6cffeF3r1JsqbJCdDmL",
+            "/root/workspace/dev/cola",
+            Some("修复卡片标题"),
+        );
         assert_eq!(
             card["header"]["subtitle"]["content"].as_str(),
-            Some("会话 dc9f9ae · /root/workspace/dev/cola"),
+            Some("会话 修复卡片标题 · dc9f9ae · /root/workspace/dev/cola"),
             "{card}"
         );
     }
 
-    /// The same identity on the standalone question card: the header carries
-    /// the model's title, so only the subtitle can name the Session.
+    /// A session-less card keeps its plain header: no blank subtitle element.
     #[test]
-    fn a_standalone_question_card_names_its_session() {
-        let card = build_question_card(
-            "选择目录",
-            "que_1",
-            "ses_dc9f9ae6cffeF3r1JsqbJCdDmL",
-            &[many_option_question()],
-            "/root/workspace/dev/cola",
-            &[None],
-            &[false],
-            0,
-            &[],
-        );
-        assert_eq!(
-            card["header"]["subtitle"]["content"].as_str(),
-            Some("会话 dc9f9ae · /root/workspace/dev/cola"),
-            "{card}"
-        );
-    }
-
-    /// The fallback permission card is standalone by construction (ADR-0102),
-    /// and its second step replaces the first through the click ack: both
-    /// steps keep the Session identity, or the identity would vanish on
-    /// confirmation.
-    #[test]
-    fn a_fallback_permission_card_keeps_its_session_on_both_steps() {
-        let first = build_fallback_permission_card(
-            "ses_dc9f9ae6cffeF3r1JsqbJCdDmL",
-            "per_1",
-            "/root/workspace/dev/cola",
-            "summary",
-            true,
-            PermissionDecision::Ordinary,
-            1,
-            FallbackLoss::NotDelivered,
-        );
-        let confirm = build_fallback_permission_confirm_card(
-            "ses_dc9f9ae6cffeF3r1JsqbJCdDmL",
-            "per_1",
-            "/root/workspace/dev/cola",
-            "summary",
-            1,
-            "once",
-            PermissionDecision::Ordinary,
-            true,
-            FallbackLoss::NotDelivered,
-        );
-        for card in [&first, &confirm] {
-            assert_eq!(
-                card["header"]["subtitle"]["content"].as_str(),
-                Some("会话 dc9f9ae · /root/workspace/dev/cola"),
-                "{card}"
-            );
-        }
-    }
-
-    /// A request whose Session id is empty has nothing to name, and the header
-    /// gains no empty subtitle element.
-    #[test]
-    fn a_session_less_request_card_has_no_subtitle() {
-        let card = build_permission_card(
+    fn name_session_leaves_a_session_less_card_unchanged() {
+        let mut card = build_permission_card(
             "",
             "per_1",
             "body",
@@ -2957,47 +2988,10 @@ mod tests {
             PermissionDecision::Ordinary,
             None,
         );
+        name_session(&mut card, "", "/w", None);
         assert!(
             card["header"].get("subtitle").is_none(),
             "no identity for a session-less request: {card}"
-        );
-    }
-
-    /// The identity line is a header strip, not a body: a deep directory is
-    /// clipped within its own budget, and the hash stays readable because it
-    /// is written first.
-    #[test]
-    fn a_long_session_identity_stays_within_the_subtitle_budget() {
-        let directory = format!("/root/{}", "nested/".repeat(40));
-        let subtitle = session_identity_line("ses_dc9f9ae6cffeF3r1JsqbJCdDmL", &directory)
-            .expect("a session names itself");
-        assert_eq!(
-            subtitle.chars().count(),
-            SESSION_SUBTITLE_MAX_CHARS + 1,
-            "the budget plus its `…` marker: {subtitle:?}"
-        );
-        assert!(
-            subtitle.starts_with("会话 dc9f9ae · /root/") && subtitle.ends_with('…'),
-            "the hash and the path's head survive: {subtitle:?}"
-        );
-    }
-
-    /// The uncollectable question card is a standalone surface too, so it
-    /// carries the same identity line as the answerable one.
-    #[test]
-    fn a_standalone_uncollectable_card_names_its_session() {
-        let request = crate::backend::types::QuestionRequest {
-            id: "req_1".into(),
-            session_id: "ses_dc9f9ae6cffeF3r1JsqbJCdDmL".into(),
-            title: "Approve the new thing?".into(),
-            uncollectable: Some(UncollectableReason::ActionRequired),
-            ..Default::default()
-        };
-        let card = build_uncollectable_card(&request, "/root/workspace/dev/cola");
-        assert_eq!(
-            card["header"]["subtitle"]["content"].as_str(),
-            Some("会话 dc9f9ae · /root/workspace/dev/cola"),
-            "{card}"
         );
     }
 
