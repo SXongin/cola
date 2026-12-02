@@ -7,10 +7,13 @@
 //! those records against each Session's own reads lives beside them.
 
 mod decision;
+mod delivered;
 mod reconcile;
 mod records;
+mod reply;
 
 pub(crate) use decision::{FreshDisposition, FreshReads, fresh};
+pub(crate) use delivered::DeliveredCompaction;
 pub(crate) use reconcile::{
     AdoptedFollow, collect_orphan, collect_orphan_after_takeover, collect_orphan_after_takeover_detached,
     reconcile, restamped_keeping_body, stamp_taken_over,

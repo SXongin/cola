@@ -40,6 +40,7 @@ async fn stage_live_slice(
         &built.cursor,
         built.gap.as_ref(),
         built.rendered_endings.clone(),
+        built.rendered_compactions.clone(),
     )
     .await;
     let watermark = staged_watermark_id(cards, session_id).await;
@@ -56,6 +57,7 @@ fn commit_delivered_slice(cards: &CardsHandle, session_id: &str, card_id: &str, 
         &built.cursor,
         built.gap.as_ref().map(|gap| (&gap.frontier, gap.complete)),
         &built.rendered_endings,
+        &built.rendered_compactions,
     );
 }
 
@@ -467,12 +469,17 @@ async fn stage_rendered_cursor(
     cursor: &RenderedCursor,
     gap: Option<&crate::bridge::turn::state::GapCoverage>,
     rendered: Vec<EndingKey>,
+    compactions: Vec<crate::bridge::chain::DeliveredCompaction>,
 ) -> crate::bridge::turn::state::StagedCursorId {
     match cards.card(session_id).await {
         Some(mut card) => {
-            let id = card
-                .acc
-                .stage_cursor(card_message_id, cursor.clone(), gap.cloned(), rendered);
+            let id = card.acc.stage_cursor(
+                card_message_id,
+                cursor.clone(),
+                gap.cloned(),
+                rendered,
+                compactions,
+            );
             crate::bridge::turn::state::StagedCursorId {
                 id,
                 awaiting_seq: None,
@@ -503,6 +510,7 @@ async fn confirm_staged_cursor(
     chain_id: Option<u64>,
     expected: crate::bridge::turn::state::StagedCursorId,
     rendered: &[EndingKey],
+    delivered: &[crate::bridge::chain::DeliveredCompaction],
 ) {
     // ONE critical section (spec #561, review #569): the stage comparison —
     // `take_staged_cursor`'s last-applied guard — and the durable record write
@@ -520,15 +528,15 @@ async fn confirm_staged_cursor(
     // (ADR-0080): the same rule a lost projection takeover follows, and the only
     // thing that stops an already-seeded chain from re-planning the entry.
     let Some(mut card) = cards.card(session_id).await else {
-        record_landed_rendered(cards, None, session_id, rendered);
+        record_landed_rendered(cards, None, session_id, rendered, delivered);
         return;
     };
     if chain_id.is_some_and(|chain_id| card.chain_id() != chain_id) {
-        record_landed_rendered(cards, Some(&mut card), session_id, rendered);
+        record_landed_rendered(cards, Some(&mut card), session_id, rendered, delivered);
         return;
     }
     let Some(confirmed) = card.acc.take_staged_cursor(card_message_id, expected) else {
-        record_landed_rendered(cards, Some(&mut card), session_id, rendered);
+        record_landed_rendered(cards, Some(&mut card), session_id, rendered, delivered);
         return;
     };
     // ONE record write (spec #561, review #569): this very body carried the
@@ -546,6 +554,7 @@ async fn confirm_staged_cursor(
         &confirmed.cursor,
         confirmed.gap.as_ref().map(|gap| (&gap.frontier, gap.complete)),
         &confirmed.rendered_endings,
+        &confirmed.rendered_compactions,
     );
     // The owed mirror's job is done: this body's endings were flipped by the
     // very write above (or by the superseded confirmation that already won,
@@ -573,15 +582,18 @@ async fn note_cursor_write_failure(
     cards: &CardsHandle,
     session_id: &str,
     card_message_id: Option<&str>,
-    card: &serde_json::Value,
+    built: &BuiltCard,
     error: &crate::error::BridgeError,
     stage: crate::bridge::turn::state::StagedCursorId,
-    rendered: &[EndingKey],
 ) {
     if (error.is_recoverable_card_write() || error.is_rate_limited())
         && let Some(card_message_id) = card_message_id
     {
-        if let Some(seq) = cards.feishu.delivery().pending_card_write(card_message_id, card) {
+        if let Some(seq) = cards
+            .feishu
+            .delivery()
+            .pending_card_write(card_message_id, &built.card)
+        {
             // Still owed: the drain reconcile confirms the cursor once that
             // payload delivers. The body's endings are mirrored on the Chain
             // Records, keyed by this card (ADR-0080) — held there, not on the
@@ -590,7 +602,7 @@ async fn note_cursor_write_failure(
             // fact's only copy.
             cards
                 .chains
-                .note_owed_rendered(card_message_id, session_id, seq, rendered);
+                .note_owed_rendered(card_message_id, session_id, seq, &built.rendered_endings);
             if let Some(mut session) = cards.card(session_id).await {
                 session.acc.await_cursor_write(stage, card_message_id, seq);
             }
@@ -601,13 +613,25 @@ async fn note_cursor_write_failure(
         // success — a cached repaint that may omit this body's delta — must
         // never advance the cursor, so the sequence asked about is the one
         // THIS payload failed at, not the entry's newest.
-        if let Some(seq) = cards.feishu.delivery().failed_card_write(card_message_id, card)
+        if let Some(seq) = cards
+            .feishu
+            .delivery()
+            .failed_card_write(card_message_id, &built.card)
             && cards.feishu.delivery().card_write_delivered(card_message_id, seq)
         {
             // The drain delivered this payload first: the write landed, so
             // confirm the exact stage this body carried — the mark and the
             // cursor in ONE write (issue #671, ticket #672).
-            confirm_staged_cursor(cards, session_id, card_message_id, None, stage, rendered).await;
+            confirm_staged_cursor(
+                cards,
+                session_id,
+                card_message_id,
+                None,
+                stage,
+                &built.rendered_endings,
+                &built.rendered_compactions,
+            )
+            .await;
             return;
         }
     }
@@ -649,7 +673,7 @@ pub(crate) async fn reconcile_staged_cursors(cards: &CardsHandle) {
             // Only the stage whose delivery was just verified is confirmed: a
             // body staged since (a fresh flush whose PATCH is still pending) is
             // left for its own confirmation (review #569).
-            confirm_staged_cursor(cards, &session_id, &card_message_id, None, expected, &[]).await;
+            confirm_staged_cursor(cards, &session_id, &card_message_id, None, expected, &[], &[]).await;
         } else if cards
             .feishu
             .delivery()
@@ -1020,10 +1044,9 @@ pub(super) async fn flush_card_locked(
                                         cards,
                                         session_id,
                                         Some(&card_id),
-                                        &built.card,
+                                        &built,
                                         &e,
                                         stage,
-                                        &built.rendered_endings,
                                     )
                                     .await;
                                     tracing::warn!(
@@ -1068,16 +1091,7 @@ pub(super) async fn flush_card_locked(
                         // renders the tail and keeps its render-pass retry.
                         let owed =
                             claim_rate_limited_unsent(cards, &card_id, &built.card, terminal, false, &e);
-                        note_cursor_write_failure(
-                            cards,
-                            session_id,
-                            Some(&card_id),
-                            &built.card,
-                            &e,
-                            stage,
-                            &built.rendered_endings,
-                        )
-                        .await;
+                        note_cursor_write_failure(cards, session_id, Some(&card_id), &built, &e, stage).await;
                         // The delivery layer's own split (ADR-0067): a
                         // recoverable failure — or a rate limit this flush has
                         // just queued — stays owed a retry and counts as
@@ -1110,8 +1124,16 @@ pub(super) async fn flush_card_locked(
                     // The body's endings ride the same confirmation, so a
                     // superseded or replaced chain still flips their shown bits
                     // (ADR-0080; issue #671, ticket #672).
-                    confirm_staged_cursor(cards, session_id, &card_id, None, stage, &built.rendered_endings)
-                        .await;
+                    confirm_staged_cursor(
+                        cards,
+                        session_id,
+                        &card_id,
+                        None,
+                        stage,
+                        &built.rendered_endings,
+                        &built.rendered_compactions,
+                    )
+                    .await;
                     // The PATCH carried this slice's completion entries: the
                     // staged Wake Watermark is now user-visible (ADR-0061).
                     drain_wake_watermark(cards, session_id, watermark).await;
@@ -1208,6 +1230,7 @@ pub(super) async fn flush_card_locked(
                         &finalized.cursor,
                         finalized.gap.as_ref(),
                         finalized.rendered_endings.clone(),
+                        finalized.rendered_compactions.clone(),
                     )
                     .await,
                 )
@@ -1234,6 +1257,7 @@ pub(super) async fn flush_card_locked(
                             &finalized.cursor,
                             finalized.gap.as_ref().map(|gap| (&gap.frontier, gap.complete)),
                             &finalized.rendered_endings,
+                            &finalized.rendered_compactions,
                         );
                         wrote = true;
                         true
@@ -1283,10 +1307,9 @@ pub(super) async fn flush_card_locked(
                                 cards,
                                 session_id,
                                 Some(&card_id),
-                                &finalized.card,
+                                &finalized,
                                 &e,
                                 stage,
-                                &finalized.rendered_endings,
                             )
                             .await;
                             tracing::warn!(
@@ -1342,16 +1365,8 @@ pub(super) async fn flush_card_locked(
                         park_held_prefix(cards, session_id, &card_id, hold).await;
                         let owed =
                             claim_rate_limited_unsent(cards, &card_id, &finalized.card, true, hold, &e);
-                        note_cursor_write_failure(
-                            cards,
-                            session_id,
-                            Some(&card_id),
-                            &finalized.card,
-                            &e,
-                            stage,
-                            &finalized.rendered_endings,
-                        )
-                        .await;
+                        note_cursor_write_failure(cards, session_id, Some(&card_id), &finalized, &e, stage)
+                            .await;
                         // The delivery layer's own split (ADR-0067): a
                         // recoverable failure — or a rate limit this flush has
                         // just queued — stays owed a retry and counts as
@@ -1397,6 +1412,7 @@ pub(super) async fn flush_card_locked(
                         None,
                         stage,
                         &finalized.rendered_endings,
+                        &finalized.rendered_compactions,
                     )
                     .await;
                 }
@@ -1463,6 +1479,7 @@ pub(super) async fn flush_card_locked(
             &built.cursor,
             built.gap.as_ref(),
             built.rendered_endings.clone(),
+            built.rendered_compactions.clone(),
         )
         .await;
         let watermark = staged_watermark_id(cards, session_id).await;
@@ -1531,8 +1548,15 @@ pub(super) async fn flush_card_locked(
                 // finalized the outgoing card itself — and a crash right after
                 // Feishu accepted the create can never leave the record naming
                 // this card with the predecessor's frontier.
-                Turn::track_continuation_card(cards, session_id, &new_id, stage, &built.rendered_endings)
-                    .await;
+                Turn::track_continuation_card(
+                    cards,
+                    session_id,
+                    &new_id,
+                    stage,
+                    &built.rendered_endings,
+                    &built.rendered_compactions,
+                )
+                .await;
                 // The continuation takes the blocks over from the finalized
                 // slice it follows (its spans are the tail this card renders).
                 cards
@@ -1567,16 +1591,7 @@ pub(super) async fn flush_card_locked(
                 .await;
                 // The create reached no card and is never retried: its staged
                 // cursor is dropped (a fenced retry rebuilds and re-stages).
-                note_cursor_write_failure(
-                    cards,
-                    session_id,
-                    None,
-                    &built.card,
-                    &e,
-                    stage,
-                    &built.rendered_endings,
-                )
-                .await;
+                note_cursor_write_failure(cards, session_id, None, &built, &e, stage).await;
                 let retry_fenced = content_rejected
                     && matches!(
                         advance_card_fallback(cards, session_id).await,
@@ -2779,12 +2794,15 @@ mod tests {
             None,
             None,
         );
-        let card = serde_json::json!({ "schema": "2.0" });
+        let built = {
+            let mut card = cards.card("ses_test").await.expect("the live card");
+            card.acc.build_card_with_info()
+        };
         // The write fails recoverably: the payload is owed...
         platform.fail_update(UpdateFailure::Transport, 1);
         let error = cards
             .feishu
-            .update_message("om_live", &card)
+            .update_message("om_live", &built.card)
             .await
             .expect_err("the transport failure");
         // ...and a NEWER cached repaint — a different, older body that may omit
@@ -2813,7 +2831,7 @@ mod tests {
             live_calls: Default::default(),
         };
         let stage = Turn::stage_cursor(&cards, "ses_test", Some("om_live"), &cursor).await;
-        note_cursor_write_failure(&cards, "ses_test", Some("om_live"), &card, &error, stage, &[]).await;
+        note_cursor_write_failure(&cards, "ses_test", Some("om_live"), &built, &error, stage).await;
 
         assert_eq!(
             cards.chains.cursor("ses_test"),
@@ -2841,12 +2859,15 @@ mod tests {
             None,
             None,
         );
-        let card = serde_json::json!({ "schema": "2.0" });
+        let built = {
+            let mut card = cards.card("ses_test").await.expect("the live card");
+            card.acc.build_card_with_info()
+        };
         // The write fails recoverably: the payload is owed...
         platform.fail_update(UpdateFailure::Transport, 1);
         let error = cards
             .feishu
-            .update_message("om_live", &card)
+            .update_message("om_live", &built.card)
             .await
             .expect_err("the transport failure");
         assert!(
@@ -2874,7 +2895,7 @@ mod tests {
             live_calls: Default::default(),
         };
         let stage = Turn::stage_cursor(&cards, "ses_test", Some("om_live"), &cursor).await;
-        note_cursor_write_failure(&cards, "ses_test", Some("om_live"), &card, &error, stage, &[]).await;
+        note_cursor_write_failure(&cards, "ses_test", Some("om_live"), &built, &error, stage).await;
 
         assert_eq!(
             cards.chains.cursor("ses_test"),
@@ -2932,6 +2953,7 @@ mod tests {
             &built.cursor,
             built.gap.as_ref(),
             built.rendered_endings.clone(),
+            built.rendered_compactions.clone(),
         )
         .await;
 
@@ -2943,16 +2965,7 @@ mod tests {
             .update_message("om_live", &built.card)
             .await
             .expect_err("the transport failure");
-        note_cursor_write_failure(
-            &cards,
-            "ses_test",
-            Some("om_live"),
-            &built.card,
-            &error,
-            stage,
-            &built.rendered_endings,
-        )
-        .await;
+        note_cursor_write_failure(&cards, "ses_test", Some("om_live"), &built, &error, stage).await;
         assert!(
             !cards
                 .chains
@@ -2987,6 +3000,110 @@ mod tests {
         );
     }
 
+    /// Issue #1049: a confirmed card write records the Compaction revision it
+    /// showed — the body's own `rendered_compactions`, carried through the same
+    /// one confirmation as its endings — and a write that never confirms records
+    /// nothing, so the revision stays owed and retryable.
+    #[tokio::test]
+    async fn a_confirmed_compaction_revision_is_recorded_and_a_refused_one_is_not() {
+        use crate::backend::{CompactionReason, CompactionStatus, MessageId};
+
+        let (app, _platform) = app_with_live_card("回答。").await;
+        let cards = app.cards_handle();
+        let fact = crate::backend::Compaction {
+            status: CompactionStatus::Completed,
+            reason: CompactionReason::Auto,
+            summary: "保留了结论。".into(),
+            usage: None,
+            error: None,
+            recent: String::new(),
+        };
+        let built = {
+            let mut card = cards.card("ses_test").await.expect("the live card");
+            card.acc.push_compaction_at(
+                Some(1_500),
+                crate::bridge::turn::timeline::PartSource::at(MessageId::new("msg_comp"), 0),
+                &fact,
+            );
+            card.acc.build_card_with_info()
+        };
+        assert_eq!(built.rendered_compactions.len(), 1, "the body shows the row");
+        assert!(
+            cards.chains.delivered_compactions("ses_test").is_empty(),
+            "building the body delivers nothing"
+        );
+
+        super::commit_delivered_slice(&cards, "ses_test", "om_live", &built);
+        let recorded = cards.chains.delivered_compactions("ses_test");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].status, CompactionStatus::Completed);
+        assert_eq!(
+            recorded[0].digest,
+            crate::feishu::card::compaction::revision_digest(&fact),
+            "the delivered revision is the row's own rendering identity"
+        );
+    }
+
+    /// Issue #1049: a recoverably refused write records nothing, and the
+    /// revision stays owed until the queued retry actually delivers and the
+    /// staged cursor's confirmation records it.
+    #[tokio::test]
+    async fn a_refused_compaction_write_stays_owed_until_the_retry_lands() {
+        use crate::backend::{CompactionReason, CompactionStatus, MessageId};
+
+        let (app, platform) = app_with_live_card("回答。").await;
+        let cards = app.cards_handle();
+        let fact = crate::backend::Compaction {
+            status: CompactionStatus::Completed,
+            reason: CompactionReason::Auto,
+            summary: "保留了结论。".into(),
+            usage: None,
+            error: None,
+            recent: String::new(),
+        };
+        let built = {
+            let mut card = cards.card("ses_test").await.expect("the live card");
+            card.acc.push_compaction_at(
+                Some(1_500),
+                crate::bridge::turn::timeline::PartSource::at(MessageId::new("msg_comp"), 0),
+                &fact,
+            );
+            card.acc.build_card_with_info()
+        };
+        let stage = super::stage_rendered_cursor(
+            &cards,
+            "ses_test",
+            Some("om_live"),
+            &built.cursor,
+            built.gap.as_ref(),
+            built.rendered_endings.clone(),
+            built.rendered_compactions.clone(),
+        )
+        .await;
+
+        platform.fail_update(UpdateFailure::Transport, 1);
+        let error = cards
+            .feishu
+            .update_message("om_live", &built.card)
+            .await
+            .expect_err("the transport failure");
+        note_cursor_write_failure(&cards, "ses_test", Some("om_live"), &built, &error, stage).await;
+        assert!(
+            cards.chains.delivered_compactions("ses_test").is_empty(),
+            "a refused write records nothing, so the revision stays owed"
+        );
+
+        platform.clear_fail_update();
+        cards.feishu.delivery().drain_pending_card_updates(true).await;
+        crate::bridge::turn::reconcile_staged_cursors(&cards).await;
+        let recorded = cards.chains.delivered_compactions("ses_test");
+        assert_eq!(recorded.len(), 1, "the retry's delivery records the revision");
+        assert_eq!(
+            recorded[0].digest,
+            crate::feishu::card::compaction::revision_digest(&fact)
+        );
+    }
+
     /// Issue #671 / ticket #672 (CI gate): a delivered body's confirmation
     /// whose stage can no longer be taken — a fresh Turn replaced the chain
     /// while the write was in flight — still marks its keys durably AND tells
@@ -3008,6 +3125,7 @@ mod tests {
                 Default::default(),
                 None,
                 vec![staged("call_1", TaskEndingClass::Evidence)],
+                Vec::new(),
             );
             StagedCursorId {
                 id,
@@ -3034,6 +3152,7 @@ mod tests {
             None,
             stage,
             &[staged("call_1", TaskEndingClass::Evidence)],
+            &[],
         )
         .await;
 
@@ -3093,6 +3212,7 @@ mod tests {
             &built.cursor,
             built.gap.as_ref(),
             built.rendered_endings.clone(),
+            built.rendered_compactions.clone(),
         )
         .await;
         // A recoverable failure: the payload is queued and the keys are
@@ -3103,16 +3223,7 @@ mod tests {
             .update_message("om_live", &built.card)
             .await
             .expect_err("the transport failure");
-        note_cursor_write_failure(
-            &cards,
-            "ses_test",
-            Some("om_live"),
-            &built.card,
-            &error,
-            stage,
-            &built.rendered_endings,
-        )
-        .await;
+        note_cursor_write_failure(&cards, "ses_test", Some("om_live"), &built, &error, stage).await;
         super::discard_staged_cursor(&cards, "ses_test", stage).await;
 
         // A fresh Turn installs its own accumulator (carrying the owed mirror)
@@ -3196,6 +3307,7 @@ mod tests {
             &built.cursor,
             built.gap.as_ref(),
             built.rendered_endings.clone(),
+            built.rendered_compactions.clone(),
         )
         .await;
         platform.fail_update(UpdateFailure::Transport, 1);
@@ -3207,16 +3319,7 @@ mod tests {
         // The session is gone before the failure is noted: no accumulator can
         // host the mirror.
         Turn::drop_card(&cards, "ses_test").await;
-        note_cursor_write_failure(
-            &cards,
-            "ses_test",
-            Some("om_live"),
-            &built.card,
-            &error,
-            stage,
-            &built.rendered_endings,
-        )
-        .await;
+        note_cursor_write_failure(&cards, "ses_test", Some("om_live"), &built, &error, stage).await;
 
         // Delivery arrives; the reconcile records the mark even though no
         // accumulator remains.

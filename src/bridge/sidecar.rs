@@ -31,12 +31,21 @@ pub(crate) enum DeclaredVersion {
     Legacy,
     /// The version this build writes.
     Current,
+    /// The immediately preceding version of a file that bumped its own format
+    /// ahead of the rest of the sidecars: readable, with the additions defaulted,
+    /// and rewritten once at load.
+    Previous,
     /// Any other declared value, carrying its raw JSON spelling for the message.
     Unsupported(String),
 }
 
-/// Classify a parsed header's `version` value.
-pub(crate) fn classify_version(value: Option<&serde_json::Value>) -> DeclaredVersion {
+/// Classify a parsed header's `version` against one file's own current version
+/// (ADR-0091): a file whose shape grows a section ahead of the rest of the
+/// sidecars bumps only its own number, and its immediately preceding version
+/// stays readable as [`DeclaredVersion::Previous`] so the addition can default
+/// and the file be rewritten once at load. A file sharing the build's version
+/// keeps the original rule — only `0` and the current integer are readable.
+pub(crate) fn classify_version_at(value: Option<&serde_json::Value>, current: u32) -> DeclaredVersion {
     let Some(value) = value else {
         return DeclaredVersion::Legacy;
     };
@@ -46,8 +55,11 @@ pub(crate) fn classify_version(value: Option<&serde_json::Value>) -> DeclaredVer
         if integer == 0 {
             return DeclaredVersion::Legacy;
         }
-        if integer == u64::from(crate::state::STATE_FORMAT_VERSION) {
+        if integer == u64::from(current) {
             return DeclaredVersion::Current;
+        }
+        if current > 1 && integer == u64::from(current - 1) {
+            return DeclaredVersion::Previous;
         }
     }
     DeclaredVersion::Unsupported(value.to_string())
@@ -59,10 +71,15 @@ pub(crate) fn classify_version(value: Option<&serde_json::Value>) -> DeclaredVer
 /// depth-aware and skips strings, so a nested record body's `version` field and
 /// a `"version"` string value never trip it.
 pub(crate) fn classify_raw_version(raw: &str, value: &serde_json::Value) -> DeclaredVersion {
+    classify_raw_version_at(raw, value, crate::state::STATE_FORMAT_VERSION)
+}
+
+/// [`classify_raw_version`] against one file's own current version (ADR-0091).
+pub(crate) fn classify_raw_version_at(raw: &str, value: &serde_json::Value, current: u32) -> DeclaredVersion {
     if duplicate_top_level_version_keys(raw) {
         return DeclaredVersion::Unsupported("duplicate \"version\" keys".to_string());
     }
-    classify_version(value.get("version"))
+    classify_version_at(value.get("version"), current)
 }
 
 /// Whether the top-level object spells a `version` key more than once.
@@ -139,6 +156,9 @@ pub(crate) enum VersionedRead {
     Legacy(String),
     /// The version this build writes.
     Current(String),
+    /// The preceding version of a file with its own format version: a version-1
+    /// Chain Record beside this build's version-2 chain shape, for example.
+    Previous(String),
     /// Any other version, with its raw value.
     Unsupported(String),
 }
@@ -150,6 +170,14 @@ pub(crate) enum VersionedRead {
 /// caller must refuse rather than rewrite as its own older shape. `what` names
 /// the record in the warning lines ("Wake watermark", "Chain Record", ...).
 pub(crate) fn read_versioned(path: &Path, what: &str) -> VersionedRead {
+    read_versioned_at(path, what, crate::state::STATE_FORMAT_VERSION)
+}
+
+/// [`read_versioned`] against one file's own current version (ADR-0091): the
+/// file's immediately preceding version is reported as
+/// [`VersionedRead::Previous`] rather than refused, so its caller can default
+/// the added section and rewrite it once.
+pub(crate) fn read_versioned_at(path: &Path, what: &str, current: u32) -> VersionedRead {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return VersionedRead::Missing,
@@ -171,9 +199,10 @@ pub(crate) fn read_versioned(path: &Path, what: &str) -> VersionedRead {
             return VersionedRead::Corrupt;
         }
     };
-    match classify_raw_version(&raw, &value) {
+    match classify_raw_version_at(&raw, &value, current) {
         DeclaredVersion::Legacy => VersionedRead::Legacy(raw),
         DeclaredVersion::Current => VersionedRead::Current(raw),
+        DeclaredVersion::Previous => VersionedRead::Previous(raw),
         DeclaredVersion::Unsupported(declared) => VersionedRead::Unsupported(declared),
     }
 }
@@ -187,16 +216,18 @@ where
     T: DeserializeOwned + Default,
 {
     match read_versioned(path, what) {
-        VersionedRead::Legacy(raw) | VersionedRead::Current(raw) => match serde_json::from_str::<T>(&raw) {
-            Ok(record) => record,
-            Err(e) => {
-                tracing::warn!(
-                    "could not parse {} ({e}); starting with an empty {what}",
-                    path.display()
-                );
-                T::default()
+        VersionedRead::Legacy(raw) | VersionedRead::Current(raw) | VersionedRead::Previous(raw) => {
+            match serde_json::from_str::<T>(&raw) {
+                Ok(record) => record,
+                Err(e) => {
+                    tracing::warn!(
+                        "could not parse {} ({e}); starting with an empty {what}",
+                        path.display()
+                    );
+                    T::default()
+                }
             }
-        },
+        }
         VersionedRead::Missing | VersionedRead::Unreadable | VersionedRead::Corrupt => T::default(),
         VersionedRead::Unsupported(version) => {
             tracing::error!(

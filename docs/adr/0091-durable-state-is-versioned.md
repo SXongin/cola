@@ -1,5 +1,9 @@
 # Durable state is versioned, and a Session record names its client
 
+> **Amended by ADR-0122**: the Chain Record's format version is its own (2); a
+> version-1 file is read with the added section defaulted and rewritten once.
+> See the amendment at the end.
+
 cola's durable state was written for exactly one agent client and had no format
 version. Spec #860's second client turns that from a detail into a data-loss
 risk: a Codex process and an OpenCode process would key their records by the
@@ -227,3 +231,22 @@ state-file table.
   guessed.
 - The rule that a client-id rename re-keys state is now written down in the ADR
   and the user guide; it is a manual migration until a command earns its place.
+
+## Amendment (2026-12-03): a file's format version is its own
+
+Decision 1 wrote "the version this build writes" over every file. Issue #1049
+added a section to the Chain Record whose older readers would drop it on their
+next rewrite, so the file must declare a newer version — but only that file
+changed, and bumping the shared `STATE_FORMAT_VERSION` would force every
+sidecar to version 2 and make an older build refuse state whose shape did not
+change.
+
+The Chain Record now writes `CHAIN_RECORD_FORMAT_VERSION` (2) while the other
+durable files keep `STATE_FORMAT_VERSION` (1). `sidecar::read_versioned_at`
+classifies the file's immediately preceding version as `Previous`, so a
+version-1 Chain Record is read with `delivered_compactions` defaulted empty and
+rewritten once as version 2. A build whose Chain Record reader knows only
+version 1 sees 2 and refuses the file (decision 5) rather than dropping the
+section, while continuing to read its other state. Decision 1's rule is
+therefore read per file: the header is *the file's* format version, and a
+section addition bumps only the file whose shape changed.

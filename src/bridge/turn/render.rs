@@ -15,10 +15,10 @@ use crate::backend::runs::{
     TaskEndingState, TaskRunIdentity,
 };
 use crate::backend::{
-    BackgroundTask, Compaction, FileContent, MessageId, Part, SessionTranscript, TaskRetirementEnding,
-    ToolStatus, TurnAnchor, Wake,
+    BackgroundTask, Compaction, CompactionStatus, FileContent, MessageId, Part, SessionTranscript,
+    TaskRetirementEnding, ToolStatus, TurnAnchor, Wake,
 };
-use crate::bridge::chain::{EndingFacts, EndingKey};
+use crate::bridge::chain::{DeliveredCompaction, EndingFacts, EndingKey};
 use crate::bridge::core::SESSION_INFO_TIMEOUT;
 use crate::bridge::handles::{
     CONTENT_CACHE_CAP, CardsHandle, ContentCell, ContentCellCache, ContentCellHold, FILE_MESSAGE_SENDS_CAP,
@@ -33,7 +33,7 @@ use crate::bridge::turn::timeline::{
     MessageScope, PartFacts, PartForm, PartSource, Timeline, part_order_times,
 };
 use crate::config::ThreadKey;
-use crate::feishu::card::compaction::same_row;
+use crate::feishu::card::compaction::{revision_digest, same_row};
 use crate::feishu::card::ledger::{TaskCompletionEntry, TaskEnding, TaskKind, TaskOutput};
 use crate::feishu::card::tool_render::FileDelivery;
 use crate::feishu::card::tool_view::TaskLiveness;
@@ -1815,7 +1815,7 @@ pub(super) fn apply_ledger_read(
 /// bridge instead (see `tests::compaction`).
 #[cfg(test)]
 pub(super) fn render_new_turn_parts(acc: &mut StreamAccumulator, transcript: &SessionTranscript) -> bool {
-    let rendered = render_turn_parts(acc, transcript, None);
+    let rendered = render_turn_parts(acc, transcript, &CompactionDelivery::default());
     let plans = plan_ledger_entries(acc, transcript, acc.turn_anchor(), Endings::none());
     let entries = commit_planned_entries(acc, plans, Endings::none());
     rendered
@@ -1853,18 +1853,19 @@ pub(super) fn plan_finalization_entries(
 /// OUTSIDE the cards lock and commits here, so a shell completion first seen
 /// on the final read carries its tail — or 「输出已不可用」 — like every other
 /// venue (spec #588, #593). The commit's announce gate keeps the entry exactly
-/// once whatever racing venue announced it first. `bound` is the durable
-/// delivered frontier ([`rendered_bound`]), the same bound
+/// once whatever racing venue announced it first. `delivery` is the Session's
+/// compaction delivery facts ([`compaction_delivery`]) — the durable bound and
+/// the revisions a confirmed write delivered — the same input
 /// [`render_turn_parts`] scopes its session-scoped compaction walk with.
 pub(super) fn render_new_turn_parts_committing(
     acc: &mut StreamAccumulator,
     transcript: &SessionTranscript,
-    bound: Option<usize>,
+    delivery: &CompactionDelivery,
     endings: Endings<'_>,
     plans: Vec<PlannedEntry>,
     live_runs: bool,
 ) -> bool {
-    let rendered = render_turn_parts(acc, transcript, bound);
+    let rendered = render_turn_parts(acc, transcript, delivery);
     let entries = commit_planned_entries(acc, plans, endings);
     rendered
         | refresh_ledger(
@@ -1915,14 +1916,15 @@ pub(super) fn read_position_map(transcript: &SessionTranscript) -> std::collecti
 /// turn began — while one that finished before the anchor stays the previous
 /// turn's and never bleeds in (#190).
 ///
-/// `bound` is the durable delivered frontier ([`rendered_bound`]): the position
-/// the session-scoped compaction walk skips past. It is the SESSION's delivered
-/// past, not this card's, which is why it is passed in rather than read off
-/// `acc` — a fresh Turn's accumulator is deliberately cursorless.
+/// `delivery` is the Session's compaction delivery facts ([`compaction_delivery`]):
+/// the durable bound the walk skips past and the revisions a confirmed write has
+/// delivered. It is the SESSION's delivered past, not this card's, which is why
+/// it is passed in rather than read off `acc` — a fresh Turn's accumulator is
+/// deliberately cursorless.
 pub(super) fn render_turn_parts(
     acc: &mut StreamAccumulator,
     transcript: &SessionTranscript,
-    bound: Option<usize>,
+    delivery: &CompactionDelivery,
 ) -> bool {
     acc.capture_turn_anchor(transcript);
     // The orphan gap this accumulator owes (spec #561, review #569) renders
@@ -1948,10 +1950,10 @@ pub(super) fn render_turn_parts(
     // for the same reason the live set does: a compaction is a fact of the
     // SESSION, not of this Turn's window, so one that ran while the session was
     // idle — before this Turn's anchor, or before the anchor is observed at all
-    // — still belongs on this card, at its own server time. `bound` is the
-    // chain's durable delivered frontier ([`rendered_bound`]), so a row an
+    // — still belongs on this card, at its own server time. `delivery` carries
+    // the Session's confirmed revisions and positional bound, so a row an
     // earlier card already showed is never replayed onto this one.
-    rendered_any |= render_compactions(acc, transcript, bound);
+    rendered_any |= render_compactions(acc, transcript, delivery);
     // The seed (spec #561) resolves against THIS read: its at-or-before-the-
     // frontier rule uses the read's own message order. The positions map serves
     // both walks below — the seed's own scope and the accumulator's window.
@@ -2097,7 +2099,7 @@ pub(super) fn render_turn_parts(
         // cap sees every later same-message entry.
         scope.finish(acc.timeline_mut(), &following);
     }
-    hand_over_absorbed_wakes(acc, transcript, &read_positions, bound, &anchor);
+    hand_over_absorbed_wakes(acc, transcript, &read_positions, delivery, &anchor);
     rendered_any
 }
 
@@ -2126,7 +2128,7 @@ fn hand_over_absorbed_wakes(
     acc: &mut StreamAccumulator,
     transcript: &SessionTranscript,
     read_positions: &std::collections::HashMap<&str, usize>,
-    bound: Option<usize>,
+    delivery: &CompactionDelivery,
     anchor: &TurnAnchor,
 ) {
     let mut absorbed = Vec::new();
@@ -2141,7 +2143,7 @@ fn hand_over_absorbed_wakes(
         {
             continue;
         }
-        if wake_work_covered(acc, transcript, read_positions, wake, bound) {
+        if wake_work_covered(acc, transcript, read_positions, wake, delivery) {
             absorbed.push(wake.id.as_str().to_string());
         }
     }
@@ -2165,14 +2167,14 @@ pub(super) fn hand_over_absorbed_wake(
     transcript: &SessionTranscript,
     read_positions: &std::collections::HashMap<&str, usize>,
     newest_wake: Option<&Wake>,
-    bound: Option<usize>,
+    delivery: &CompactionDelivery,
 ) {
     if card.is_chain_card()
         && !card.is_running()
         && let Some(wake) = newest_wake
         && wake.source.is_completion()
         && !card.acc.has_handed_over_wake(wake.id.as_str())
-        && wake_work_covered(&card.acc, transcript, read_positions, wake, bound)
+        && wake_work_covered(&card.acc, transcript, read_positions, wake, delivery)
     {
         card.acc.hand_over_wake(wake.id.as_str());
     }
@@ -2192,7 +2194,7 @@ pub(super) fn wake_work_covered(
     transcript: &SessionTranscript,
     read_positions: &std::collections::HashMap<&str, usize>,
     wake: &Wake,
-    bound: Option<usize>,
+    delivery: &CompactionDelivery,
 ) -> bool {
     let (Some(anchor), Some(wake_at)) = (wake.anchor(), read_positions.get(wake.id.as_str())) else {
         return false;
@@ -2202,7 +2204,7 @@ pub(super) fn wake_work_covered(
             .and_then(|source| read_positions.get(source.message_id().as_str()))
             .is_some_and(|position| position > wake_at)
     });
-    shows_later && !renders_new_content(acc, transcript, &anchor, bound)
+    shows_later && !renders_new_content(acc, transcript, &anchor, delivery)
 }
 
 /// Whether the Wake's OWN content is unrendered on this card (issue #1229).
@@ -2236,7 +2238,7 @@ pub(super) fn wake_renders_new_content(
     read_positions: &std::collections::HashMap<&str, usize>,
     facts: &EndingFacts,
     wake: &Wake,
-    bound: Option<usize>,
+    delivery: &CompactionDelivery,
 ) -> bool {
     if wake.source.is_genuine_resumption() || crate::bridge::tasks::wake_task_kind(&wake.source).is_none() {
         return false;
@@ -2244,7 +2246,7 @@ pub(super) fn wake_renders_new_content(
     let Some(position) = read_positions.get(wake.id.as_str()).copied() else {
         return false;
     };
-    if bound.is_some_and(|bound| position < bound) {
+    if delivery.bound.is_some_and(|bound| position < bound) {
         return false;
     }
     // At or below the durable Wake Watermark: an earlier card already announced
@@ -2620,6 +2622,45 @@ fn render_seed_scope(
     rendered
 }
 
+/// The Session's compaction delivery facts one render pass consults (ADR-0082
+/// §3, issue #1049): the durable positional bound the pre-#1049 rule leaned on,
+/// and the revisions a **confirmed** card write has delivered. The bound alone
+/// could not tell a terminal revision's update from a replay across a split or
+/// a restart, because a confirmed `running` row advances it too; the revision
+/// set can, and falls back to the bound for a position it does not know
+/// (a version-1 sidecar, or one evicted past its cap).
+#[derive(Clone, Debug, Default)]
+pub(super) struct CompactionDelivery {
+    /// The read position of the newest message a confirmed card write surfaced
+    /// ([`rendered_bound`]).
+    pub(super) bound: Option<usize>,
+    /// The revisions a confirmed card write delivered, oldest-confirmed first.
+    pub(super) delivered: Vec<DeliveredCompaction>,
+}
+
+impl CompactionDelivery {
+    /// The revision recorded at `source`'s position, if one was delivered.
+    fn recorded(&self, source: &PartSource) -> Option<&DeliveredCompaction> {
+        self.delivered
+            .iter()
+            .find(|recorded| recorded.names(source.message_id(), source.index()))
+    }
+}
+
+/// Read the Session's compaction delivery facts (issue #1049) — the durable
+/// bound and the revisions a confirmed write delivered — under the caller's
+/// existing card lock, so the probe and the render it guards see one instant.
+pub(super) fn compaction_delivery(
+    cards: &CardsHandle,
+    session_id: &str,
+    transcript: &SessionTranscript,
+) -> CompactionDelivery {
+    CompactionDelivery {
+        bound: rendered_bound(cards, session_id, transcript),
+        delivered: cards.chains.delivered_compactions(session_id),
+    }
+}
+
 /// Render the Session's compaction facts this card does not carry yet
 /// (ADR-0082). A compaction is a fact of the **Session**, not of a Turn, so the
 /// rows come from the transcript's own [`Part::Compaction`] positions — never
@@ -2628,20 +2669,20 @@ fn render_seed_scope(
 /// at its own server time among the parts. The walk runs before the anchor gate
 /// for the same reason: a compaction needs no Turn anchor to be placed.
 ///
-/// Everything at or before the bound `rendered_bound` resolves from the durable
-/// record (ADR-0082 §3) is skipped unless the card already carries a row at that very
-/// position: a compaction an earlier card already showed is never replayed, while
-/// a `running` fact that ended updates its own row in place rather than adding a
-/// second. Returns whether a row entered the card.
+/// A position whose terminal revision a confirmed write already delivered, or
+/// whose row this card's live slice already carries at that revision, is
+/// skipped; one the Session's timeline is already showing at an older revision
+/// updates in place, and one a split finalized is placed fresh on the successor.
+/// Returns whether a row entered the card.
 fn render_compactions(
     acc: &mut StreamAccumulator,
     transcript: &SessionTranscript,
-    bound: Option<usize>,
+    delivery: &CompactionDelivery,
 ) -> bool {
     if !acc.capabilities().compaction {
         return false;
     }
-    let owed = owed_compactions(acc, transcript, bound);
+    let owed = owed_compactions(acc, transcript, delivery);
     if owed.is_empty() {
         return false;
     }
@@ -2656,12 +2697,12 @@ fn render_compactions(
 
 /// Whether the session-scoped compaction walk would add a row to `acc` — the
 /// probe half of [`render_compactions`], so the settled-read gate and the render
-/// it guards can never disagree. Both read the one `bound`
-/// [`rendered_bound`] resolves for the Session.
+/// it guards can never disagree. Both read the one [`CompactionDelivery`]
+/// [`compaction_delivery`] resolves for the Session.
 pub(super) fn renders_compactions(
     acc: &StreamAccumulator,
     transcript: &SessionTranscript,
-    bound: Option<usize>,
+    delivery: &CompactionDelivery,
 ) -> bool {
     if !acc.capabilities().compaction {
         return false;
@@ -2677,36 +2718,61 @@ pub(super) fn renders_compactions(
                     &PartSource::at(message.id.clone(), index),
                     position,
                     fact,
-                    bound,
+                    delivery,
                 )
             })
     })
 }
 
-/// Whether the compaction `fact` at transcript `position` is owed this card: the
-/// card carries no row at its position — or carries one whose rendered revision
-/// has changed — and, for a position the card has never shown, the session's
-/// durable delivered position has not already passed it ([`rendered_bound`]).
-/// The one decision [`render_compactions`] and [`renders_compactions`] share, so
-/// the probe can early-exit without cloning a fact.
+/// Whether the compaction `fact` at transcript `position` is owed this card
+/// (ADR-0082 §3, issue #1049). The decision has three sources, strongest first:
+///
+/// 1. **This card's live slice** already carries the row at that position: the
+///    fact updates it in place iff its rendered revision changed. A finalized
+///    or sealed entry is not this card's, so it is not consulted — that is the
+///    split case, where the row is on an earlier card.
+/// 2. **A confirmed delivery** at the position: an identical revision is a
+///    replay; a different terminal revision is the update the old positional
+///    bound wrongly suppressed; a `running` fact after a delivered terminal
+///    one is a stale read and must not regress the row. This is the restart
+///    case.
+/// 3. **Nothing delivered at the position**: the positional bound keeps
+///    exactly-once for a pre-#1049 or evicted delivery, so a fresh Turn never
+///    replays an older card's row.
 fn compaction_owed(
     acc: &StreamAccumulator,
     source: &PartSource,
     position: usize,
     fact: &Compaction,
-    bound: Option<usize>,
+    delivery: &CompactionDelivery,
 ) -> bool {
-    // The row this card already carries AT THIS POSITION, at whatever revision.
-    // It is the only thing a fact dedupes against: two distinct compactions may
-    // render the same fields, and only their positions tell them apart. A
-    // carried row is an UPDATE, never a replay: the row's own confirmed write
-    // advanced the chain cursor past the position, so the bound must not skip
-    // the terminal revision of a row the card is already showing.
-    let carried = acc.compaction_row(source);
-    if carried.is_none() && bound.is_some_and(|bound| position <= bound) {
-        return false;
+    // The row this body's live slice already carries AT THIS POSITION, at
+    // whatever revision. Two distinct compactions may render the same fields,
+    // and only their positions tell them apart; a carried row is an UPDATE,
+    // never a replay.
+    if let Some(carried) = acc.live_compaction_row(source) {
+        if same_row(carried, fact) {
+            return false;
+        }
+        // A terminal row this card already shows is not regressed by a stale
+        // `running` read, the same guard the delivered set applies below.
+        return !(carried.status != CompactionStatus::Running && fact.status == CompactionStatus::Running);
     }
-    !carried.is_some_and(|row| same_row(row, fact))
+    if let Some(recorded) = delivery.recorded(source) {
+        // A different revision at a position a confirmed write delivered is
+        // owed — that is the terminal revision a split finalized or a restart
+        // outlived. Equality is the row's own rendered revision, the same
+        // identity `same_row` uses; `status` and the digest are both its
+        // fields.
+        let same = recorded.status == fact.status && recorded.digest == revision_digest(fact);
+        if same {
+            return false;
+        }
+        // A delivered terminal row read back as `running` is a stale read, not
+        // a revision update: keep the terminal row rather than regress it.
+        return !(recorded.status != CompactionStatus::Running && fact.status == CompactionStatus::Running);
+    }
+    !delivery.bound.is_some_and(|bound| position <= bound)
 }
 
 /// The compaction facts this read owes this card, in server order: every
@@ -2716,7 +2782,7 @@ fn compaction_owed(
 fn owed_compactions(
     acc: &StreamAccumulator,
     transcript: &SessionTranscript,
-    bound: Option<usize>,
+    delivery: &CompactionDelivery,
 ) -> Vec<CompactionRow> {
     let mut owed = Vec::new();
     for (position, message) in transcript.messages.iter().enumerate() {
@@ -2726,7 +2792,7 @@ fn owed_compactions(
         for (index, part) in message.parts.iter().enumerate() {
             let Part::Compaction(fact) = part else { continue };
             let source = PartSource::at(message.id.clone(), index);
-            if !compaction_owed(acc, &source, position, fact, bound) {
+            if !compaction_owed(acc, &source, position, fact, delivery) {
                 continue;
             }
             owed.push(CompactionRow {
@@ -2989,15 +3055,15 @@ fn refresh_ledger(
 /// The scan covers the same two scopes the real render walks: this Turn's own
 /// window, and the Session's compaction facts ([`renders_compactions`]), which
 /// no Turn window reaches because a compaction is a Session-scoped fact — both
-/// reading the durable delivered frontier as the compaction bound, so the probe
-/// and the render agree on which rows are already surfaced.
+/// reading the one [`CompactionDelivery`], so the probe and the render agree on
+/// which revisions are already surfaced.
 pub(super) fn renders_new_content(
     acc: &StreamAccumulator,
     transcript: &SessionTranscript,
     anchor: &TurnAnchor,
-    bound: Option<usize>,
+    delivery: &CompactionDelivery,
 ) -> bool {
-    renders_compactions(acc, transcript, bound)
+    renders_compactions(acc, transcript, delivery)
         || transcript.turn_for_user(anchor).messages.iter().any(|message| {
             !acc.baseline_suppresses(message.id.as_str())
                 && message
@@ -3291,12 +3357,12 @@ async fn render_and_flush_inner(
                 Endings::of(cards, session_id),
             )
         };
-        // The durable delivered frontier, read under the SAME lock that renders:
-        // the session-scoped compaction walk skips every position it has already
-        // passed, so a row an earlier card surfaced is never replayed onto this
-        // one.
-        let bound = rendered_bound(cards, session_id, transcript);
-        let changed = render_turn_parts(&mut card.acc, transcript, bound) || capabilities_changed;
+        // The Session's compaction delivery facts, read under the SAME lock that
+        // renders: the walk skips every revision a confirmed write already
+        // delivered, so a row an earlier card surfaced is never replayed onto
+        // this one.
+        let delivery = compaction_delivery(cards, session_id, transcript);
+        let changed = render_turn_parts(&mut card.acc, transcript, &delivery) || capabilities_changed;
         if changed {
             // Mark the progress NOW: a later stage of this pass may be
             // abandoned by the caller's timeout (#457), and the external
@@ -4345,7 +4411,7 @@ mod tests {
         // The delivering body's confirmation is what flips the bit.
         cards
             .chains
-            .record_shown("ses_test", &[(run.clone(), TaskEndingClass::Wake)]);
+            .record_shown("ses_test", &[(run.clone(), TaskEndingClass::Wake)], &[]);
         assert!(
             ChainRecords::load(path).ending_shown("ses_test", &run, TaskEndingClass::Wake),
             "the confirmation flips the Wake ending's shown bit"
@@ -4889,7 +4955,7 @@ mod tests {
 
         let mut without = StreamAccumulator::new("test");
         without.capture_turn_anchor(&transcript);
-        render_turn_parts(&mut without, &transcript, None);
+        render_turn_parts(&mut without, &transcript, &CompactionDelivery::default());
         assert!(
             !refresh_ledger(
                 &mut without,
@@ -4908,7 +4974,7 @@ mod tests {
         // The control: the same read on a client WITH the surface renders both.
         let mut with = StreamAccumulator::new("test");
         with.adopt_turn_anchor(&transcript.anchor_of_user("msg_user").expect("the turn anchor"));
-        render_turn_parts(&mut with, &transcript, None);
+        render_turn_parts(&mut with, &transcript, &CompactionDelivery::default());
         assert!(
             refresh_ledger(
                 &mut with,
@@ -5422,7 +5488,7 @@ mod tests {
         let mut acc = StreamAccumulator::new("test");
 
         assert!(
-            renders_new_content(&acc, &transcript, &anchor, None),
+            renders_new_content(&acc, &transcript, &anchor, &CompactionDelivery::default()),
             "the read that delivered the row reports new part content"
         );
         render_new_turn_parts(&mut acc, &transcript);
@@ -5431,17 +5497,32 @@ mod tests {
             "the row reached the card"
         );
         assert!(
-            !renders_new_content(&acc, &transcript, &anchor, None),
+            !renders_new_content(&acc, &transcript, &anchor, &CompactionDelivery::default()),
             "the card carries the row now: the same read owes nothing"
         );
     }
 
-    /// The session-scoped compaction walk's bound is positional and explicit
-    /// (ADR-0082 §3): a compaction at or before it — one a confirmed card write
-    /// already surfaced — is not owed, one past it is, and a row the card
-    /// already carries is an in-place UPDATE whatever the bound says.
+    /// The delivery facts a test render consults (issue #1049).
+    fn delivery(bound: Option<usize>, delivered: Vec<DeliveredCompaction>) -> CompactionDelivery {
+        CompactionDelivery { bound, delivered }
+    }
+
+    /// The revision record of `fact` at `message`'s part `index`, as a
+    /// confirmed write would persist it.
+    fn delivered_revision(message: &str, index: usize, fact: &Compaction) -> DeliveredCompaction {
+        DeliveredCompaction {
+            message_id: MessageId::new(message),
+            part_index: index,
+            status: fact.status,
+            digest: revision_digest(fact),
+        }
+    }
+
+    /// The session-scoped compaction walk (ADR-0082 §3, issue #1049): the
+    /// positional bound still suppresses a position nothing confirmed, while a
+    /// delivered revision distinguishes an in-place update from a replay.
     #[test]
-    fn the_compaction_walk_skips_only_what_is_at_or_before_its_bound() {
+    fn the_compaction_walk_uses_the_delivered_revision_before_the_bound() {
         let compaction_typed = |summary: &str| {
             typed_message(
                 "msg_comp",
@@ -5464,23 +5545,35 @@ mod tests {
             crate::bridge::tests::drain::assistant(3_000, "回答。"),
         ]);
         let acc = StreamAccumulator::new("test");
+        let terminal = Compaction {
+            status: CompactionStatus::Completed,
+            reason: CompactionReason::Auto,
+            summary: "保留了结论。".into(),
+            usage: None,
+            error: None,
+            recent: String::new(),
+        };
+        let running = Compaction {
+            status: CompactionStatus::Running,
+            ..terminal.clone()
+        };
 
         assert_eq!(
-            owed_compactions(&acc, &transcript, None).len(),
+            owed_compactions(&acc, &transcript, &delivery(None, Vec::new())).len(),
             1,
             "nothing surfaced bounds nothing: the row is owed"
         );
         assert_eq!(
-            owed_compactions(&acc, &transcript, Some(0)).len(),
+            owed_compactions(&acc, &transcript, &delivery(Some(0), Vec::new())).len(),
             1,
             "a bound before the row does not reach it"
         );
         assert!(
-            owed_compactions(&acc, &transcript, Some(1)).is_empty(),
+            owed_compactions(&acc, &transcript, &delivery(Some(1), Vec::new())).is_empty(),
             "the row's own position is surfaced: not owed again"
         );
         assert!(
-            owed_compactions(&acc, &transcript, Some(2)).is_empty(),
+            owed_compactions(&acc, &transcript, &delivery(Some(2), Vec::new())).is_empty(),
             "a bound past the row (the reply a confirmed card delivered) covers it"
         );
 
@@ -5489,6 +5582,125 @@ mod tests {
         // bound — the row the card shows must resolve in place.
         let mut carried = StreamAccumulator::new("test");
         let source = PartSource::at(MessageId::new("msg_comp"), 0);
+        carried.push_compaction_at(Some(2_000), source, &running);
+        let ended = SessionTranscript::new(vec![
+            crate::bridge::tests::drain::user("msg_cola_anchor", 1_000, "问题"),
+            compaction_typed("保留了结论。"),
+            crate::bridge::tests::drain::assistant(3_000, "回答。"),
+        ]);
+        assert_eq!(
+            owed_compactions(&carried, &ended, &delivery(Some(2), Vec::new())).len(),
+            1,
+            "a carried row's terminal revision is owed however far the bound went"
+        );
+
+        // The RESTART case (issue #1049): a fresh accumulator carries no row,
+        // but the Session's durable set records the confirmed running
+        // revision — so the terminal revision is owed even though the bound
+        // has passed the position.
+        let restarted = StreamAccumulator::new("test");
+        let recorded_running = delivered_revision("msg_comp", 0, &running);
+        assert_eq!(
+            owed_compactions(&restarted, &ended, &delivery(Some(2), vec![recorded_running])).len(),
+            1,
+            "a confirmed running revision makes its terminal revision owed after a restart"
+        );
+        // The same terminal revision already delivered is a replay, never owed
+        // twice.
+        let recorded_terminal = delivered_revision("msg_comp", 0, &terminal);
+        assert!(
+            owed_compactions(
+                &restarted,
+                &ended,
+                &delivery(Some(2), vec![recorded_terminal.clone()])
+            )
+            .is_empty(),
+            "a delivered terminal revision is not owed again"
+        );
+        // A DIFFERENT terminal revision at the same position is not suppressed.
+        let revised = compaction_typed("另一版摘要。");
+        let revised_transcript = SessionTranscript::new(vec![
+            crate::bridge::tests::drain::user("msg_cola_anchor", 1_000, "问题"),
+            revised,
+            crate::bridge::tests::drain::assistant(3_000, "回答。"),
+        ]);
+        assert_eq!(
+            owed_compactions(
+                &restarted,
+                &revised_transcript,
+                &delivery(Some(2), vec![recorded_terminal])
+            )
+            .len(),
+            1,
+            "a different terminal revision at the same position is owed"
+        );
+    }
+
+    /// Issue #1049's stale-read guard: a positional-updated terminal row read
+    /// back as `running` must not regress the card to an in-progress state.
+    #[test]
+    fn a_delivered_terminal_compaction_is_not_regressed_by_a_running_read() {
+        let transcript = SessionTranscript::new(vec![
+            crate::bridge::tests::drain::user("msg_cola_anchor", 1_000, "问题"),
+            typed_message(
+                "msg_comp",
+                MessageRole::Other("compaction".into()),
+                Some(2_000),
+                vec![Part::Compaction(Compaction {
+                    status: CompactionStatus::Running,
+                    reason: CompactionReason::Auto,
+                    summary: String::new(),
+                    usage: None,
+                    error: None,
+                    recent: String::new(),
+                })],
+            ),
+        ]);
+        let terminal = Compaction {
+            status: CompactionStatus::Completed,
+            reason: CompactionReason::Auto,
+            summary: "保留了结论。".into(),
+            usage: None,
+            error: None,
+            recent: String::new(),
+        };
+        let acc = StreamAccumulator::new("test");
+        assert!(
+            owed_compactions(
+                &acc,
+                &transcript,
+                &delivery(Some(1), vec![delivered_revision("msg_comp", 0, &terminal)]),
+            )
+            .is_empty(),
+            "a stale running read does not overwrite a delivered terminal row"
+        );
+
+        // The same guard for a row this card's live slice already shows: the
+        // terminal row stays terminal even without a delivery record.
+        let mut carried = StreamAccumulator::new("test");
+        let source = PartSource::at(MessageId::new("msg_comp"), 0);
+        carried.push_compaction_at(Some(2_000), source.clone(), &terminal);
+        assert!(
+            !compaction_owed(
+                &carried,
+                &source,
+                1,
+                &Compaction {
+                    status: CompactionStatus::Running,
+                    ..terminal
+                },
+                &delivery(None, Vec::new())
+            ),
+            "a live terminal row is not regressed by a stale running read"
+        );
+    }
+
+    /// Issue #1049's split case: the `running` row was confirmed on the
+    /// finalized card; the terminal revision must render on the successor as a
+    /// NEW row (the finalized slice is not part of the body), never update the
+    /// entry the earlier card already shows.
+    #[test]
+    fn a_split_renders_the_terminal_revision_on_the_successor() {
         let running = Compaction {
             status: CompactionStatus::Running,
             reason: CompactionReason::Auto,
@@ -5497,16 +5709,46 @@ mod tests {
             error: None,
             recent: String::new(),
         };
-        carried.push_compaction_at(Some(2_000), source, &running);
-        let ended = SessionTranscript::new(vec![
+        let terminal = Compaction {
+            status: CompactionStatus::Completed,
+            summary: "保留了结论。".into(),
+            ..running.clone()
+        };
+        let transcript = SessionTranscript::new(vec![
             crate::bridge::tests::drain::user("msg_cola_anchor", 1_000, "问题"),
-            compaction_typed("保留了结论。"),
-            crate::bridge::tests::drain::assistant(3_000, "回答。"),
+            typed_message(
+                "msg_comp",
+                MessageRole::Other("compaction".into()),
+                Some(2_000),
+                vec![Part::Compaction(terminal.clone())],
+            ),
         ]);
+        let mut acc = StreamAccumulator::new("test");
+        let source = PartSource::at(MessageId::new("msg_comp"), 0);
+        acc.push_compaction_at(Some(2_000), source, &running);
+        // The split finalized the running row: the successor body starts after
+        // it, exactly as `build_card_with_info` leaves `render_from`.
+        acc.test_set_render_from(acc.timeline().len());
+        let delivery = delivery(Some(1), vec![delivered_revision("msg_comp", 0, &running)]);
         assert_eq!(
-            owed_compactions(&carried, &ended, Some(2)).len(),
+            owed_compactions(&acc, &transcript, &delivery).len(),
             1,
-            "a carried row's terminal revision is owed however far the bound went"
+            "the terminal revision is owed on the successor"
+        );
+        render_compactions(&mut acc, &transcript, &delivery);
+        assert_eq!(
+            acc.timeline()
+                .entries()
+                .iter()
+                .filter(|item| matches!(item.kind(), TimelineKind::Compaction(_)))
+                .count(),
+            2,
+            "a fresh row is placed on the live slice, not an in-place update of the finalized one"
+        );
+        let built = acc.build_card_with_info();
+        assert!(
+            built.card.to_string().contains("已压缩上下文（自动）"),
+            "the successor card shows the terminal revision"
         );
     }
 
@@ -9375,14 +9617,22 @@ Index: /x/src/main.rs
         );
 
         assert!(acc.awaits_typed_answer());
-        assert!(!render_turn_parts(&mut acc, &transcript, None));
+        assert!(!render_turn_parts(
+            &mut acc,
+            &transcript,
+            &CompactionDelivery::default()
+        ));
         assert!(
             acc.todo_panel().is_none(),
             "the frozen pass must not consume the plan update"
         );
         assert!(acc.dismiss_interaction("q_plan"));
         assert!(!acc.awaits_typed_answer());
-        assert!(render_turn_parts(&mut acc, &transcript, None));
+        assert!(render_turn_parts(
+            &mut acc,
+            &transcript,
+            &CompactionDelivery::default()
+        ));
         assert!(
             acc.todo_panel().is_some(),
             "the next unfrozen pass renders the owed plan"

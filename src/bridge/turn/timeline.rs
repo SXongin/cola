@@ -1500,23 +1500,30 @@ impl Timeline {
         })
     }
 
-    /// The Compaction row the timeline carries at `source`'s position, whatever
-    /// its key or revision (ADR-0082): one scan for the in-place update and the
-    /// dedup read.
+    /// The Compaction row the LIVE slice carries at `source`'s position,
+    /// whatever its key or revision (ADR-0082): one scan for the in-place
+    /// update and the dedup read. A FINALIZED row is not carried — the current
+    /// body does not render it, so a split's successor must place a fresh row
+    /// rather than update a slice already on an earlier card. A SEALED row is
+    /// not carried either: its payload was refused, so presence in the Timeline
+    /// is not delivery (issue #1049).
     fn carried_compaction(&self, source: &PartSource) -> Option<(usize, &Compaction)> {
         self.items
             .iter()
             .enumerate()
+            .skip(self.render_from)
             .find_map(|(index, item)| match (&item.kind, item.source.as_ref()) {
-                (TimelineKind::Compaction(fact), Some(item_source)) if item_source.same_part(source) => {
+                (TimelineKind::Compaction(fact), Some(item_source))
+                    if item_source.same_part(source) && !self.sealed_entries.contains(&item.seq) =>
+                {
                     Some((index, fact))
                 }
                 _ => None,
             })
     }
 
-    /// The Compaction row the timeline carries at `source`'s position.
-    pub(super) fn compaction_row(&self, source: &PartSource) -> Option<&Compaction> {
+    /// The Compaction row the card's LIVE slice carries at `source`'s position.
+    pub(super) fn live_compaction_row(&self, source: &PartSource) -> Option<&Compaction> {
         self.carried_compaction(source).map(|(_, fact)| fact)
     }
 

@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use crate::backend::{MessageId, SessionTranscript, TurnAnchor, WakeSource};
-use crate::bridge::chain::{ChainRecord, EndingKey, RenderedCursor};
+use crate::bridge::chain::{ChainRecord, DeliveredCompaction, EndingKey, RenderedCursor};
 use crate::bridge::handles::{CardsHandle, FlowHandles, TurnHandles};
 use crate::bridge::turn::state::StreamAccumulator;
 
@@ -168,6 +168,9 @@ pub(crate) struct ProjectedCard {
     /// session was replaced meanwhile, by the takeover's own refused-path
     /// write.
     pub(crate) rendered_endings: Vec<EndingKey>,
+    /// The Compaction revisions this body showed (issue #1049): the create
+    /// landed, so they are delivered even when the armed session was replaced.
+    pub(crate) rendered_compactions: Vec<DeliveredCompaction>,
     /// The stage generation of the Wake Watermark the armed body carries, if
     /// any: the create's drain names it, so a watermark staged since is left
     /// untouched.
@@ -188,6 +191,9 @@ pub(crate) struct ProjectedSlice {
     /// they owe their shown bits even when a fresh Turn took the session over
     /// before the re-point.
     pub(crate) rendered_endings: Vec<EndingKey>,
+    /// The Compaction revisions this slice showed (issue #1049): a landed
+    /// create delivers them even when a fresh Turn took the session over.
+    pub(crate) rendered_compactions: Vec<DeliveredCompaction>,
     pub(crate) watermark_stage: Option<u64>,
     /// More content remains after this slice.
     pub(crate) full: bool,
@@ -209,11 +215,12 @@ pub(super) fn record_landed_rendered(
     live: Option<&mut state::CardSession>,
     session_id: &str,
     rendered: &[EndingKey],
+    delivered: &[crate::bridge::chain::DeliveredCompaction],
 ) {
-    if rendered.is_empty() {
+    if rendered.is_empty() && delivered.is_empty() {
         return;
     }
-    cards.chains.record_shown(session_id, rendered);
+    cards.chains.record_shown(session_id, rendered, delivered);
     if let Some(card) = live {
         for (run, class) in rendered {
             card.acc.announce_ending(run, *class);
@@ -268,11 +275,12 @@ fn continuation_owes_render(
     positions: &std::collections::HashMap<&str, usize>,
     facts: &crate::bridge::chain::EndingFacts,
     newest_wake: Option<&crate::backend::Wake>,
-    bound: Option<usize>,
+    delivery: &render::CompactionDelivery,
 ) -> bool {
-    let wake_renders = newest_wake
-        .is_some_and(|wake| render::wake_renders_new_content(acc, transcript, positions, facts, wake, bound));
-    wake_renders || render::renders_new_content(acc, transcript, anchor, bound)
+    let wake_renders = newest_wake.is_some_and(|wake| {
+        render::wake_renders_new_content(acc, transcript, positions, facts, wake, delivery)
+    });
+    wake_renders || render::renders_new_content(acc, transcript, anchor, delivery)
 }
 
 /// The Wake-continuation interface (ADR-0059): the decision Session Sync asks,
@@ -407,8 +415,8 @@ impl Turn {
                 // any planned entry they now cover — so the successor never re-shows one
                 // the delivered body already showed.
                 let endings = render::Endings::of(cards, session_id);
-                let bound = render::rendered_bound(cards, session_id, transcript);
-                let rendered = render::render_turn_parts(&mut acc, transcript, bound);
+                let delivery = render::compaction_delivery(cards, session_id, transcript);
+                let rendered = render::render_turn_parts(&mut acc, transcript, &delivery);
                 render::apply_ledger_read(
                     &mut acc,
                     transcript,
@@ -445,6 +453,7 @@ impl Turn {
                         built.cursor.clone(),
                         built.gap.clone(),
                         built.rendered_endings.clone(),
+                        built.rendered_compactions.clone(),
                     ),
                     awaiting_seq: None,
                 };
@@ -465,6 +474,7 @@ impl Turn {
                     chain_id,
                     cursor_stage,
                     rendered_endings: built.rendered_endings,
+                    rendered_compactions: built.rendered_compactions,
                     watermark_stage,
                     full: built.full,
                 })
@@ -702,7 +712,7 @@ impl Turn {
         // frontier, both read once: the Fresh floor below and the chain arms
         // judge the same read, and the bound is a sync read of the store.
         let positions = render::read_position_map(transcript);
-        let bound = render::rendered_bound(cards, session_id, transcript);
+        let delivery = render::compaction_delivery(cards, session_id, transcript);
         let mut not_live = false;
         if let Some(mut card) = cards.card(session_id).await {
             // Issue #1087's floor: a terminal chain card that already SHOWS the
@@ -715,7 +725,7 @@ impl Turn {
             // resumption and the Fresh arm would re-post work the card already
             // carries. A restart/interrupt Wake is deliberately outside this
             // floor: ADR-0066 keeps its 承接 split, rendered work or not.
-            render::hand_over_absorbed_wake(&mut card, transcript, &positions, newest_wake, bound);
+            render::hand_over_absorbed_wake(&mut card, transcript, &positions, newest_wake, &delivery);
             not_live = !card.is_running();
             // A terminal card with a genuine un-handed-over Wake is not the
             // chain this Wake continues: skip the chain arms and let the Fresh
@@ -747,7 +757,7 @@ impl Turn {
                     &positions,
                     &render::Endings::of(cards, session_id).facts(),
                     newest_wake,
-                    bound,
+                    &delivery,
                 ) {
                     return None;
                 }
@@ -900,11 +910,11 @@ impl Turn {
             // declares the surface absent, so it must not arm a Wake that then
             // renders nothing (ADR-0106).
             probe.set_capabilities(capabilities);
-            let bound = render::rendered_bound(cards, session_id, transcript);
+            let delivery = render::compaction_delivery(cards, session_id, transcript);
             reads.renders = reads
                 .wake
                 .as_ref()
-                .is_some_and(|anchor| render::renders_new_content(&probe, transcript, anchor, bound));
+                .is_some_and(|anchor| render::renders_new_content(&probe, transcript, anchor, &delivery));
         }
         match crate::bridge::chain::fresh(&reads) {
             crate::bridge::chain::FreshDisposition::Announce(anchor) => {
@@ -1178,6 +1188,7 @@ impl Turn {
         directory: Option<&str>,
         cursor_stage: state::StagedCursorId,
         rendered: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) -> ArmedTakeover {
         match Self::attach_and_repoint(
             cards,
@@ -1190,6 +1201,7 @@ impl Turn {
             directory,
             cursor_stage,
             rendered,
+            delivered,
         )
         .await
         {
@@ -1222,6 +1234,7 @@ impl Turn {
         directory: Option<&str>,
         cursor_stage: state::StagedCursorId,
         rendered: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) -> bool {
         Self::attach_and_repoint(
             cards,
@@ -1234,6 +1247,7 @@ impl Turn {
             directory,
             cursor_stage,
             rendered,
+            delivered,
         )
         .await
         .is_some()
@@ -1259,6 +1273,7 @@ impl Turn {
         directory: Option<&str>,
         cursor_stage: state::StagedCursorId,
         rendered: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) -> Option<Option<Box<ChainRecord>>> {
         cards
             .with_map(|live| {
@@ -1266,7 +1281,7 @@ impl Turn {
                     // The session is gone entirely: no record to re-point, but the
                     // create landed, so the endings it rendered still get their shown
                     // bits (ADR-0080) — session-scoped, independent of the record.
-                    record_landed_rendered(cards, None, session_id, rendered);
+                    record_landed_rendered(cards, None, session_id, rendered, delivered);
                     return None;
                 };
                 if card.chain_id() != chain_id || (require_unattached && card.card_message_id.is_some()) {
@@ -1275,7 +1290,7 @@ impl Turn {
                     // bits are still flipped — the successor card showed them — and the
                     // Turn's own accumulator is told, so it cannot re-render them
                     // (ADR-0080).
-                    record_landed_rendered(cards, Some(card), session_id, rendered);
+                    record_landed_rendered(cards, Some(card), session_id, rendered, delivered);
                     return None;
                 }
                 if let Some(card_is_live) = card_is_live {
@@ -1323,7 +1338,7 @@ impl Turn {
                 // create still DELIVERED, though, so its endings are flipped and the
                 // session's gate told (ADR-0080).
                 let Some(message_id) = message_id else {
-                    record_landed_rendered(cards, Some(card), session_id, rendered);
+                    record_landed_rendered(cards, Some(card), session_id, rendered, delivered);
                     return Some(None);
                 };
                 let directory = directory
@@ -1353,6 +1368,7 @@ impl Turn {
                             .as_ref()
                             .map(|coverage| (&coverage.frontier, coverage.complete)),
                         &confirmed.rendered_endings,
+                        &confirmed.rendered_compactions,
                     ),
                     // No staged cursor matched the create's stage (the cap evicted it,
                     // or a raced write consumed it): the body still DELIVERED, so its
@@ -1375,6 +1391,7 @@ impl Turn {
                             directory.as_deref(),
                             reply_to.as_deref(),
                             rendered,
+                            delivered,
                         );
                         // The successor's own accumulator seeded before this landing:
                         // take the delivered keys into its gate too, or its next read
@@ -1432,6 +1449,7 @@ impl Turn {
                 built.cursor.clone(),
                 built.gap.clone(),
                 built.rendered_endings.clone(),
+                built.rendered_compactions.clone(),
             ),
             awaiting_seq: None,
         };
@@ -1439,6 +1457,7 @@ impl Turn {
             card: built.card,
             cursor_stage,
             rendered_endings: built.rendered_endings,
+            rendered_compactions: built.rendered_compactions,
             watermark_stage: card.acc.pending_watermark_id(),
             full: built.full,
         })
@@ -1473,6 +1492,7 @@ impl Turn {
                 built.cursor.clone(),
                 built.gap.clone(),
                 built.rendered_endings.clone(),
+                built.rendered_compactions.clone(),
             ),
             awaiting_seq: None,
         };
@@ -1480,6 +1500,7 @@ impl Turn {
             card: built.card,
             cursor_stage,
             rendered_endings: built.rendered_endings,
+            rendered_compactions: built.rendered_compactions,
             watermark_stage: card.acc.pending_watermark_id(),
             full: built.full,
         })
@@ -1579,6 +1600,7 @@ mod tests {
                         id: 0,
                         awaiting_seq: None,
                     },
+                    &[],
                     &[],
                 )
                 .await
@@ -1695,6 +1717,7 @@ mod tests {
                     // takeover must still flip them, because the create is what
                     // put the body on a card.
                     &[landed("call_1")],
+                    &[],
                 )
                 .await,
                 ArmedTakeover::Lost
@@ -1784,6 +1807,7 @@ mod tests {
                         awaiting_seq: None,
                     },
                     &[landed("call_1")],
+                    &[],
                 )
                 .await,
                 ArmedTakeover::Took(_)

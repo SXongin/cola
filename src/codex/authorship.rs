@@ -275,6 +275,20 @@ impl Authorship {
                     state.untrusted = true;
                 }
             },
+            // A file one version behind this build's (ADR-0091): its shape is
+            // the current one minus whatever the bump added, which `serde`
+            // defaults, so it parses as current and is rewritten once.
+            VersionedRead::Previous(raw) => match serde_json::from_str::<AuthorshipFile>(&raw) {
+                Ok(file) => {
+                    state.turns = file.turns;
+                    state.pending = file.pending;
+                    migrate = true;
+                }
+                Err(error) => {
+                    untrusted(&path, &format!("the record did not parse: {error}"));
+                    state.untrusted = true;
+                }
+            },
         }
         let record = Arc::new(Self {
             path: Some(path),

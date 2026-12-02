@@ -833,6 +833,16 @@ enum ProjectTarget {
     TopLevel(String),
 }
 
+/// The landing rung a projection slice reports after its create: the reply
+/// target's id, or `None` for the Chat's top level (#582). One rule for the
+/// continuation and the takeover paths, so their re-points cannot disagree.
+fn landing_reply_to(target: &ProjectTarget) -> Option<&str> {
+    match target {
+        ProjectTarget::Reply(id) => Some(id.as_str()),
+        ProjectTarget::TopLevel(_) => None,
+    }
+}
+
 /// The projection's successor delivery targets (issue #580), in the spec's
 /// fallback order: the chain's durable reply target — the Feishu user message
 /// the chain answers, never an OpenCode message id (`record.message_id`,
@@ -976,10 +986,7 @@ async fn send_projected_chain(
         // This slice's landing rung rides the re-point (#582): a later slice
         // can fall to a different rung than the first, so the durable reply
         // target adopts what THIS create reached — a top level clears it.
-        let landing_reply_to = match &targets[rung] {
-            ProjectTarget::Reply(id) => Some(id.as_str()),
-            ProjectTarget::TopLevel(_) => None,
-        };
+        let landing_reply_to = landing_reply_to(&targets[rung]);
         if !Turn::track_projected_continuation(
             &handles.cards,
             session_id,
@@ -990,6 +997,7 @@ async fn send_projected_chain(
             Some(directory),
             slice.cursor_stage,
             &slice.rendered_endings,
+            &slice.rendered_compactions,
         )
         .await
         {
@@ -1124,6 +1132,7 @@ async fn send_projected_successor(
         card: projected.card,
         cursor_stage: projected.cursor_stage,
         rendered_endings: projected.rendered_endings,
+        rendered_compactions: projected.rendered_compactions,
         watermark_stage: projected.watermark_stage,
         full: projected.full,
     };
@@ -1223,10 +1232,7 @@ async fn send_projected_successor(
         return Some(Projection::Retryable);
     };
     let landing_target = &targets[landing_index];
-    let landing_reply_to = match landing_target {
-        ProjectTarget::Reply(id) => Some(id.as_str()),
-        ProjectTarget::TopLevel(_) => None,
-    };
+    let landing_reply_to = landing_reply_to(landing_target);
     // The successor takes the chain over in ONE cards-map critical section
     // (review #569): verify the armed session is still current, attach its
     // identity, re-point the record and confirm the create's staged Rendered
@@ -1243,6 +1249,7 @@ async fn send_projected_successor(
         Some(route_directory),
         slice.cursor_stage,
         &slice.rendered_endings,
+        &slice.rendered_compactions,
     )
     .await
     else {
