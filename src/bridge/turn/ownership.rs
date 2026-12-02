@@ -128,8 +128,8 @@ pub(crate) enum StopDisposition {
     /// A yielded card: it has no render owner left, and the stop only decides
     /// its quiet true end (ADR-0060) — a completion Wake that resumes the turn
     /// is new work and clears the marker (ADR-0043), so the command acks the
-    /// task that survives and the card that keeps updating instead of staying
-    /// silent.
+    /// surviving task and both endings (the card keeps updating, or settles ⏹)
+    /// instead of staying silent.
     QuietEndAck,
     /// No card, or one whose chain has already spent itself (terminal or
     /// restart-stamped): nothing will ever show the stop, so the command says
@@ -295,12 +295,11 @@ impl CardOwnership {
     /// reads. A render-owned card is stamped by its owner on the next tick and
     /// needs no reply; a yielded card has no render loop left and its stop only
     /// decides the quiet true end (ADR-0060) — a content-ful Wake resumes the
-    /// turn instead — so it is acked with the surviving task and the updating
-    /// card; every other class —
-    /// no card, a terminal chain, the restart-stamped orphan — can never show
-    /// the stop, so the command says nothing ran. The claim half is
-    /// deliberately irrelevant: a guard beside the card does not change who
-    /// renders it.
+    /// turn instead — so it is acked with the surviving task and both endings;
+    /// every other class — no card, a terminal chain, the restart-stamped
+    /// orphan — can never show the stop, so the command says nothing ran. The
+    /// claim half is deliberately irrelevant: a guard beside the card does not
+    /// change who renders it.
     pub(crate) fn stop_disposition(&self) -> StopDisposition {
         match self.card_class() {
             CardClass::RenderOwned => StopDisposition::OwnerStamps,
