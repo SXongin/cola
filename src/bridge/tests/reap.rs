@@ -5226,6 +5226,53 @@ async fn a_restart_projects_the_missed_tail_of_an_ended_run() {
     );
 }
 
+/// Issue #570 through the REAL projection path: a restart whose confirmed
+/// frontier cuts inside a table's header row must project a successor whose
+/// first line completes that row. Otherwise the remaining rows (and the
+/// delimiter) render as literal pipe text, the malformed successor the issue
+/// describes. This drives `render_seeded_part_scoped`/`render_gap_part_scoped`
+/// — the lead is composed by the caller, not by `neutralize_tail` alone.
+#[tokio::test]
+async fn a_restart_cut_inside_a_table_header_projects_a_parseable_table() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let delivered = "| 名称 | Va";
+    let missed = "lue |\n|---|---|\n| 一 | 1 |\n";
+    let full = format!("{delivered}{missed}");
+    seed_cursor_record(
+        &session_file,
+        "om_frozen",
+        "msg_cola_anchor",
+        Some(1_000),
+        Some("/work"),
+        Some(text_frontier(delivered)),
+        &[],
+    );
+    let transcript = SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "问题"),
+        assistant(2_000, &full),
+    ])
+    .with_executions(vec![execution(2_500)]);
+    let (app, platform, _backend) =
+        restarted_app_with_backend(&session_file, transcript, Some(SessionStatus::Idle)).await;
+    platform.given_card_view("om_frozen", realistic_card_view());
+
+    spawn_sync(&app);
+    let (successor, successor_text) = wait_for_projection(&platform, "om_frozen").await;
+
+    assert!(
+        successor_text.contains("| 名称 | Value |\n|---|---|\n| 一 | 1 |"),
+        "the successor's lead joins the cut header row into one table: {successor}"
+    );
+    // The mangling the join prevents: the delivered fragment repeated on its
+    // own line, which is not a table and renders as literal pipe text.
+    assert!(
+        !successor_text.contains("Va\nlue"),
+        "the cut header is not re-emitted as two lines: {successor}"
+    );
+}
+
 /// Issue #580: the projection's successor replies to the chain's durable
 /// reply target — the Feishu user message the chain answers — never the
 /// OpenCode message id the record scopes its settle decision with. Live,
