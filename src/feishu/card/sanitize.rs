@@ -213,13 +213,18 @@ enum OpenConstruct<'a> {
     Table {
         header: &'a str,
         delimiter: Option<&'a str>,
+        /// The cut lands inside the header or the delimiter row itself, so the
+        /// tail's first line completes that line: the lead must end at the cut,
+        /// without a trailing newline, or the two halves render apart (#570).
+        joins: bool,
     },
 }
 
 /// The construction `prefix` leaves open at its end, if any. A fence is
 /// tracked line by line exactly as [`CardMarkdown::clean`] tracks it; a table
 /// is recognised by its header/delimiter block ending on the prefix's last
-/// non-blank line.
+/// non-blank line. A cut mid-line leaves that line a fragment, which the tail's
+/// first line completes (see [`neutralize_tail`]).
 fn open_construct(prefix: &str) -> Option<OpenConstruct<'_>> {
     let lines: Vec<&str> = prefix.split('\n').collect();
     let mut fence: Option<usize> = None;
@@ -258,6 +263,9 @@ fn open_construct(prefix: &str) -> Option<OpenConstruct<'_>> {
         return None;
     }
     let last = lines.iter().rposition(|line| !line.trim().is_empty())?;
+    // A prefix that does not end at a line boundary was cut MID-LINE: its last
+    // line is a fragment the tail completes (#570).
+    let cut_mid_line = !prefix.ends_with('\n');
     if !lines[last].contains('|') {
         return None;
     }
@@ -266,9 +274,13 @@ fn open_construct(prefix: &str) -> Option<OpenConstruct<'_>> {
         .get(header + 1)
         .filter(|line| is_delimiter_row(line))
         .copied();
+    // Only the header or the delimiter row itself can be the cut line; after a
+    // body row the tail starts on a new line instead.
+    let joins = cut_mid_line && (header == last || (delimiter.is_some() && header + 1 == last));
     Some(OpenConstruct::Table {
         header: lines[header],
         delimiter,
+        joins,
     })
 }
 
@@ -294,25 +306,118 @@ fn table_header_index(lines: &[&str], last: usize) -> Option<usize> {
 /// The markdown lead a projection's cut tail needs before its own text so the
 /// cut renders intact (spec #561, ticket #563): a fence opener matching the
 /// one the delivered prefix left unclosed, or the header/delimiter rows a
-/// table's remaining body rows need to parse as the table they continue.
+/// table's remaining body rows need to parse as the table they continue. A cut
+/// inside a header or delimiter row ends the lead at the cut, so the tail's
+/// first line completes that row instead of starting a new one (#570).
 /// `None` when the prefix ends in a neutral state — or when the tail no
 /// longer carries the construct's content (a plain line after a table ends
 /// it), where a lead would only invent markdown.
 pub(crate) fn neutralize_tail(prefix: &str, suffix: &str) -> Option<String> {
-    match open_construct(prefix)? {
-        OpenConstruct::Fence { ticks } => Some(format!("{}\n", "`".repeat(ticks))),
-        OpenConstruct::Table { header, delimiter } => {
-            if !suffix.lines().next().is_some_and(|line| line.contains('|')) {
-                return None;
+    let construct = match open_construct(prefix) {
+        // A fence's lines are code: never reinterpret them as table rows.
+        Some(fence @ OpenConstruct::Fence { .. }) => Some(fence),
+        // A cut MID-LINE whose prefix-only view names the last line the
+        // header: only the tail's completion can tell that fragment from the
+        // delimiter row it may really be (#570). Every other shape already has
+        // a sound prefix-only answer, and the completed view must not shadow it
+        // (a body row cut before a delimiter-shaped line is not a new table).
+        Some(
+            table @ OpenConstruct::Table {
+                delimiter: None,
+                joins: true,
+                ..
+            },
+        ) => partial_table(prefix, suffix).or(Some(table)),
+        // A fragment the prefix alone does not even see as a table (its last
+        // line carries no pipe yet) is still completed by the tail.
+        None => partial_table(prefix, suffix),
+        // Any other open construct is already a sound prefix-only answer.
+        Some(table) => Some(table),
+    };
+    construct?.lead(suffix)
+}
+
+impl OpenConstruct<'_> {
+    /// The lead a cut tail needs before its own text so the construct renders
+    /// intact, or `None` when the tail no longer carries its content (a plain
+    /// line after a table ends it), where a lead would only invent markdown.
+    fn lead(&self, suffix: &str) -> Option<String> {
+        match self {
+            Self::Fence { ticks } => Some(format!("{}\n", "`".repeat(*ticks))),
+            Self::Table {
+                header,
+                delimiter,
+                joins,
+            } => {
+                if !tail_continues_table(suffix, *joins) {
+                    return None;
+                }
+                let mut lead = String::from(*header);
+                if let Some(delimiter) = delimiter {
+                    lead.push('\n');
+                    lead.push_str(delimiter);
+                }
+                // A cut MID-LINE (`joins`) is completed by the tail's own first
+                // line, so the lead must stop at the cut; any other cut starts
+                // the tail on a fresh line.
+                if !joins {
+                    lead.push('\n');
+                }
+                Some(lead)
             }
-            let mut lead = String::from(header);
-            lead.push('\n');
-            if let Some(delimiter) = delimiter {
-                lead.push_str(delimiter);
-                lead.push('\n');
-            }
-            Some(lead)
         }
+    }
+}
+
+/// The table a MID-LINE cut leaves open, read from the prefix and the tail
+/// together: the prefix's last line is a fragment whose first pipe (or first
+/// dash) may still be in the tail, so [`open_construct`] alone cannot tell a
+/// header from the delimiter row it is. The tail's first line completes it, and
+/// only a completion that actually reads as the table's delimiter or header row
+/// counts — a setext heading's `---` after a prose line stays prose (#570).
+fn partial_table<'a>(prefix: &'a str, suffix: &str) -> Option<OpenConstruct<'a>> {
+    if prefix.ends_with('\n') {
+        return None;
+    }
+    let lines: Vec<&'a str> = prefix.split('\n').collect();
+    let last = lines.len().checked_sub(1)?;
+    let mut rest = suffix.lines();
+    let completed = format!("{}{}", lines[last], rest.next().unwrap_or_default());
+    if is_delimiter_row(&completed) {
+        let header = lines.get(last.checked_sub(1)?)?;
+        // The line above a delimiter row is the table's header.
+        if !header.contains('|') || is_delimiter_row(header) {
+            return None;
+        }
+        return Some(OpenConstruct::Table {
+            header,
+            delimiter: Some(lines[last]),
+            joins: true,
+        });
+    }
+    // A header row cut before its first pipe: the fragment plus the tail's
+    // first line is the header, and the delimiter follows on the next line.
+    if completed.contains('|') && rest.next().is_some_and(is_delimiter_row) {
+        return Some(OpenConstruct::Table {
+            header: lines[last],
+            delimiter: None,
+            joins: true,
+        });
+    }
+    None
+}
+
+/// Whether the tail still carries the table's content. A plain line after the
+/// table ends it, where a lead would only invent markdown; a MID-LINE cut
+/// (`joins`) already continues the cut line, and a cut exactly on the line
+/// break leaves its continuation on the tail's next line.
+fn tail_continues_table(suffix: &str, joins: bool) -> bool {
+    let mut lines = suffix.lines();
+    let first = lines.next().unwrap_or_default();
+    if joins {
+        first.contains('|') || lines.next().is_some_and(|line| line.contains('|'))
+    } else {
+        first.contains('|')
     }
 }
 
@@ -1747,5 +1852,116 @@ mod tests {
             "| 二 | 2 |",
             "the mangling the lead prevents"
         );
+    }
+
+    /// A tail cut MID-HEADER (issue #570): the prefix's last line and the
+    /// suffix's first line are one line. The lead must end at the cut with no
+    /// newline, so the two halves join into the original header and the
+    /// delimiter and rows that follow parse as the table they continue.
+    #[test]
+    fn a_tail_cut_inside_a_table_header_joins_at_the_cut() {
+        let prefix = "| 名称 | Va";
+        let suffix = "lue |\n|---|---|\n| 一 | 1 |\n";
+        let lead = neutralize_tail(prefix, suffix).expect("a cut inside a header keeps the table");
+        assert_eq!(lead, "| 名称 | Va", "the lead joins the suffix's first line");
+        assert_eq!(
+            CardMarkdown::new().clean(&format!("{lead}{suffix}")),
+            "| 名称 | Value |\n|---|---|\n| 一 | 1 |\n"
+        );
+        // Without the join the header repeats as a second, unparseable row.
+        assert_eq!(
+            CardMarkdown::new().clean(&format!("{prefix}\n{suffix}")),
+            "| 名称 | Va\nlue |\n|---|---|\n| 一 | 1 |\n",
+            "the mangling the join prevents"
+        );
+    }
+
+    /// A tail cut MID-DELIMITER (issue #570): the header is complete in the
+    /// prefix, the delimiter row is split across the cut. The lead re-emits the
+    /// header and the delimiter's own beginning, with no trailing newline, so
+    /// the suffix's fragment completes the delimiter and the rows parse.
+    #[test]
+    fn a_tail_cut_inside_a_table_delimiter_joins_at_the_cut() {
+        let prefix = "| 名称 | Value |\n|---|--";
+        let suffix = "-|\n| 一 | 1 |\n";
+        let lead = neutralize_tail(prefix, suffix).expect("a cut inside a delimiter keeps the table");
+        assert_eq!(lead, "| 名称 | Value |\n|---|--");
+        assert_eq!(
+            CardMarkdown::new().clean(&format!("{lead}{suffix}")),
+            "| 名称 | Value |\n|---|---|\n| 一 | 1 |\n"
+        );
+        // A cut before the delimiter has reached its first pipe leaves a
+        // delimiter-shaped fragment that is still the table's own delimiter.
+        let prefix = "| 名称 | Value |\n|---|";
+        let suffix = "---|\n| 一 | 1 |\n";
+        assert_eq!(
+            neutralize_tail(prefix, suffix).as_deref(),
+            Some("| 名称 | Value |\n|---|")
+        );
+        assert_eq!(
+            CardMarkdown::new().clean(&format!("{prefix}{suffix}")),
+            "| 名称 | Value |\n|---|---|\n| 一 | 1 |\n"
+        );
+    }
+
+    /// A setext heading's `---` is not a table delimiter: a cut must be
+    /// completed by the tail to count as one, so a prose line cut before its
+    /// underline stays prose (#570).
+    #[test]
+    fn a_setext_underline_is_not_a_partial_table_delimiter() {
+        assert_eq!(neutralize_tail("标题文字 | 带竖线\n--", "-\n正文"), None);
+    }
+
+    /// A cut inside the delimiter row before its first dash is still that
+    /// delimiter: read alone the prefix's fragment looks like a header, so the
+    /// tail-completed view has to win or the authored header is lost (#570).
+    #[test]
+    fn a_cut_inside_a_delimiter_before_its_first_dash_keeps_the_header() {
+        let prefix = "| h |\n|";
+        let suffix = "---|\n| b |\n";
+        let lead = neutralize_tail(prefix, suffix).expect("the fragment is the delimiter");
+        assert_eq!(lead, "| h |\n|");
+        assert_eq!(
+            CardMarkdown::new().clean(&format!("{lead}{suffix}")),
+            "| h |\n|---|\n| b |\n"
+        );
+    }
+
+    /// A header row (no outer pipes) cut before its first pipe: the fragment
+    /// carries none, so only the tail completes it into the header (#570).
+    #[test]
+    fn a_cut_before_a_header_rows_first_pipe_joins_at_the_cut() {
+        let prefix = "h";
+        let suffix = " | v\n---|---\n| b | c |\n";
+        let lead = neutralize_tail(prefix, suffix).expect("the fragment is the header");
+        assert_eq!(lead, "h");
+        assert_eq!(
+            CardMarkdown::new().clean(&format!("{lead}{suffix}")),
+            "h | v\n---|---\n| b | c |\n"
+        );
+    }
+
+    /// A cut exactly on the newline after a complete header: the newline rides
+    /// the tail, so the lead must not add one of its own (#570).
+    #[test]
+    fn a_cut_exactly_on_the_newline_keeps_the_tables_continuation() {
+        let prefix = "| 名称 | 值 |";
+        let suffix = "\n|---|---|\n| 一 | 1 |\n";
+        assert_eq!(neutralize_tail(prefix, suffix).as_deref(), Some("| 名称 | 值 |"));
+        assert_eq!(
+            CardMarkdown::new().clean(&format!("{prefix}{suffix}")),
+            "| 名称 | 值 |\n|---|---|\n| 一 | 1 |\n"
+        );
+    }
+
+    /// A cut inside a BODY row keeps the table's own header: the tail's next
+    /// delimiter-shaped line must not reframe the cut row as a new table's
+    /// header, which would repeat a native table against the per-card cap
+    /// (#570, #1096).
+    #[test]
+    fn a_cut_in_a_body_row_keeps_the_tables_own_header() {
+        let prefix = "| a |\n|---|\n| b";
+        let suffix = " |\n|---|\n| c |\n";
+        assert_eq!(neutralize_tail(prefix, suffix).as_deref(), Some("| a |\n|---|\n"));
     }
 }
