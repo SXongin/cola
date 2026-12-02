@@ -21,7 +21,7 @@ use crate::backend::{
     AgentCapabilities, BackgroundTask, Compaction, FileContent, MessageId, Part, PromptSkill,
     SessionTranscript, ToolCall, TurnAnchor, TurnDiffStats,
 };
-use crate::bridge::chain::{CursorFrontier, CursorPartKind, EndingKey, RenderedCursor};
+use crate::bridge::chain::{CursorFrontier, CursorPartKind, DeliveredCompaction, EndingKey, RenderedCursor};
 use crate::bridge::handles::CardsHandle;
 use crate::bridge::tasks::TaskCell;
 use crate::feishu::card::first_n_chars_bytes;
@@ -431,6 +431,12 @@ pub(super) struct BuiltCard {
     /// split's prefix carries only its own, and the continuation carries the
     /// rest.
     pub(super) rendered_endings: Vec<EndingKey>,
+    /// The Compaction revisions THIS body's timeline range showed (issue
+    /// #1049): the revisions whose confirmed delivery the Chain Record
+    /// remembers, so a split or a restart can tell a delivered `running` row
+    /// from one whose terminal revision never reached a card. A split's prefix
+    /// carries only its own rows, the continuation the rest.
+    pub(super) rendered_compactions: Vec<DeliveredCompaction>,
 }
 
 /// A cheap content identity of the timeline slice one card body rendered
@@ -1223,6 +1229,10 @@ pub(super) struct StagedCursor {
     /// recoverably-failed body's are mirrored on the Chain Records, so eviction
     /// or a cancelled confirmation can only lose the cursor, never the bit.
     pub(super) rendered_endings: Vec<EndingKey>,
+    /// The Compaction revisions THIS body showed (issue #1049), riding the same
+    /// stage for the same reason: only a delivered write may record them, so a
+    /// refused or still-owed body leaves its terminal revision owed.
+    pub(super) rendered_compactions: Vec<DeliveredCompaction>,
 }
 
 impl StagedCursor {
@@ -1261,6 +1271,7 @@ pub(super) struct ConfirmedBody {
     pub(super) cursor: RenderedCursor,
     pub(super) gap: Option<GapCoverage>,
     pub(super) rendered_endings: Vec<EndingKey>,
+    pub(super) rendered_compactions: Vec<DeliveredCompaction>,
 }
 
 /// The Wake Watermark staged for the card body about to be written (ADR-0061):
@@ -3520,13 +3531,15 @@ impl StreamAccumulator {
     ///
     /// `rendered_endings` is the Task Endings the body actually rendered
     /// (ADR-0080) — exactly the entries its delivered write may flip, taken from
-    /// [`Self::rendered_ledger_keys`] at build time.
+    /// [`Self::rendered_ledger_keys`] at build time — and `rendered_compactions`
+    /// the Compaction revisions it showed (issue #1049).
     pub(super) fn stage_cursor(
         &mut self,
         card_message_id: Option<&str>,
         cursor: RenderedCursor,
         gap: Option<GapCoverage>,
         rendered_endings: Vec<EndingKey>,
+        rendered_compactions: Vec<DeliveredCompaction>,
     ) -> u64 {
         // The stamp comes from the process-global space (issue #1186): the
         // accumulator's own numbering restarts with every replacement, while
@@ -3543,6 +3556,7 @@ impl StreamAccumulator {
             // body's own content is what its confirmation may flip, so a split's
             // prefix never claims an entry its continuation shows.
             rendered_endings,
+            rendered_compactions,
         });
         if self.staged_cursors.len() > MAX_STAGED_CURSORS {
             let excess = self.staged_cursors.len() - MAX_STAGED_CURSORS;
@@ -3607,6 +3621,7 @@ impl StreamAccumulator {
                 cursor: self.cursor.clone(),
                 gap: None,
                 rendered_endings: staged.rendered_endings,
+                rendered_compactions: staged.rendered_compactions,
             });
         }
         self.confirmed_cursor_stage = staged.id;
@@ -3615,6 +3630,7 @@ impl StreamAccumulator {
             cursor: staged.cursor,
             gap: staged.gap,
             rendered_endings: staged.rendered_endings,
+            rendered_compactions: staged.rendered_compactions,
         })
     }
 
@@ -3643,17 +3659,16 @@ impl StreamAccumulator {
         self.pending_gap = Some(gap);
     }
 
-    /// The Compaction row THIS card carries at `source`'s position, whatever
-    /// revision it holds (ADR-0082): the row's own confirmed write advances the
-    /// session's durable delivered position past the position, so a later
-    /// revision of the same compaction — its `running` row ending — must update
-    /// the row in place rather than be read as a replay and skipped. `None` when
-    /// the card carries no row there: the position is then bounded by the
-    /// Session's delivered past
-    /// ([`crate::bridge::turn::render::rendered_bound`]), and a compaction no
-    /// confirmed card has shown yet renders.
-    pub(super) fn compaction_row(&self, source: &PartSource) -> Option<&Compaction> {
-        self.timeline.compaction_row(source)
+    /// The Compaction row THIS card's **live slice** carries at `source`'s
+    /// position, whatever revision it holds (ADR-0082): a later revision of the
+    /// same compaction — its `running` row ending — updates the row in place
+    /// rather than being read as a replay. A row on a FINALIZED slice is not
+    /// carried: this body does not render it, so a split's successor places a
+    /// fresh row instead. `None` when the live slice carries no row there: the
+    /// position is then decided by the Session's delivered revisions and the
+    /// positional bound ([`crate::bridge::turn::render::compaction_owed`]).
+    pub(super) fn live_compaction_row(&self, source: &PartSource) -> Option<&Compaction> {
+        self.timeline.live_compaction_row(source)
     }
 
     /// The accumulator's confirmed Rendered Cursor (spec #561): the frontier a
@@ -3763,6 +3778,29 @@ impl StreamAccumulator {
             .filter_map(|item| match item.kind() {
                 TimelineKind::LedgerEntry(_, ending) => ending.as_deref().cloned(),
                 _ => None,
+            })
+            .collect()
+    }
+
+    /// The Compaction revisions the timeline slice `from..to` renders (issue
+    /// #1049), for the confirmed write to record. A row the slice does not
+    /// reach is not the body's own delivery, exactly like
+    /// [`Self::rendered_ledger_keys`].
+    fn rendered_compactions(&self, from: usize, to: usize) -> Vec<DeliveredCompaction> {
+        self.timeline
+            .range(from, to)
+            .iter()
+            .filter_map(|item| {
+                let TimelineKind::Compaction(fact) = item.kind() else {
+                    return None;
+                };
+                let source = item.source()?;
+                Some(DeliveredCompaction {
+                    message_id: source.message_id().clone(),
+                    part_index: source.index(),
+                    status: fact.status,
+                    digest: crate::feishu::card::compaction::revision_digest(fact),
+                })
             })
             .collect()
     }
@@ -5132,6 +5170,7 @@ impl StreamAccumulator {
         // The ledger entries THIS slice renders (issue #671, ticket #672): a
         // prefix's confirmation may mark only these, never the continuation's.
         let rendered_endings = self.rendered_ledger_keys(start, split);
+        let rendered_compactions = self.rendered_compactions(start, split);
         let (card, spans, cursor, gap) = self.build_card_inner(start, split, !full, state);
         // Advance `render_from` ONLY on an actual split: while the card still
         // fits, subsequent flushes must re-render from the SAME start so the
@@ -5148,6 +5187,7 @@ impl StreamAccumulator {
             cursor,
             gap,
             rendered_endings,
+            rendered_compactions,
         }
     }
 
@@ -5180,6 +5220,7 @@ impl StreamAccumulator {
             cursor,
             gap,
             rendered_endings: self.rendered_ledger_keys(start, end),
+            rendered_compactions: self.rendered_compactions(start, end),
         }
     }
 
@@ -5207,6 +5248,7 @@ impl StreamAccumulator {
             cursor: built.2,
             gap: built.3,
             rendered_endings: self.rendered_ledger_keys(start, end),
+            rendered_compactions: self.rendered_compactions(start, end),
         }
     }
 
@@ -10048,6 +10090,7 @@ mod tests {
             RenderedCursor::default(),
             None,
             vec![(ending_run("call_1"), TaskEndingClass::Evidence)],
+            Vec::new(),
         );
         let confirmed = acc
             .take_staged_cursor(
@@ -10065,7 +10108,13 @@ mod tests {
         );
 
         // A body that rendered no entry stages none.
-        let empty = acc.stage_cursor(Some("om_card"), RenderedCursor::default(), None, Vec::new());
+        let empty = acc.stage_cursor(
+            Some("om_card"),
+            RenderedCursor::default(),
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
         let confirmed = acc
             .take_staged_cursor(
                 "om_card",
@@ -10084,8 +10133,15 @@ mod tests {
             RenderedCursor::default(),
             None,
             vec![(ending_run("call_2"), TaskEndingClass::Cleanup)],
+            Vec::new(),
         );
-        let newer = acc.stage_cursor(Some("om_card"), RenderedCursor::default(), None, Vec::new());
+        let newer = acc.stage_cursor(
+            Some("om_card"),
+            RenderedCursor::default(),
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
         assert!(
             acc.take_staged_cursor(
                 "om_card",

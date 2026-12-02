@@ -368,7 +368,14 @@ impl Surfaces {
         // by an intermediate build). Repair it once and persist the repair, so
         // the next load does not repeat it.
         let mut repaired = false;
-        let state = match sidecar::read_versioned(&path, "surface record") {
+        let read = sidecar::read_versioned(&path, "surface record");
+        // A file one version behind this build's (ADR-0091) parses as the
+        // current shape — `serde` defaults the added fields — and is rewritten
+        // once, exactly like a version-0 file.
+        if matches!(read, sidecar::VersionedRead::Previous(_)) {
+            rewrite = true;
+        }
+        let state = match read {
             sidecar::VersionedRead::Missing
             | sidecar::VersionedRead::Unreadable
             | sidecar::VersionedRead::Corrupt => SurfaceFile {
@@ -414,48 +421,24 @@ impl Surfaces {
                     }
                 }
             },
-            sidecar::VersionedRead::Current(raw) => match serde_json::from_str::<SurfaceFile>(&raw) {
-                Ok(mut file) => {
-                    // A record written by an intermediate build may carry the
-                    // client in the scope but not in the surface itself; keep
-                    // the two spellings agreeing.
-                    for (client, surfaces) in file.inline.clients_mut() {
-                        for surface in surfaces.values_mut() {
-                            if surface.client_id.is_empty() {
-                                surface.client_id = client.clone();
-                                repaired = true;
-                            }
-                        }
+            sidecar::VersionedRead::Current(raw) | sidecar::VersionedRead::Previous(raw) => {
+                match serde_json::from_str::<SurfaceFile>(&raw) {
+                    Ok(mut file) => {
+                        repaired |= Self::repair_client_ids(&mut file);
+                        file
                     }
-                    for (client, surfaces) in file.standalone.clients_mut() {
-                        for surface in surfaces.values_mut() {
-                            if surface.client_id.is_empty() {
-                                surface.client_id = client.clone();
-                                repaired = true;
-                            }
+                    Err(error) => {
+                        tracing::warn!(
+                            "could not parse {} ({error}); starting with an empty surface record",
+                            path.display()
+                        );
+                        SurfaceFile {
+                            version: crate::state::STATE_FORMAT_VERSION,
+                            ..SurfaceFile::default()
                         }
-                    }
-                    for (client, records) in file.location_forms.clients_mut() {
-                        for record in records.values_mut() {
-                            if record.client_id.is_empty() {
-                                record.client_id = client.clone();
-                                repaired = true;
-                            }
-                        }
-                    }
-                    file
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        "could not parse {} ({error}); starting with an empty surface record",
-                        path.display()
-                    );
-                    SurfaceFile {
-                        version: crate::state::STATE_FORMAT_VERSION,
-                        ..SurfaceFile::default()
                     }
                 }
-            },
+            }
         };
         let surfaces = Self {
             path,
@@ -469,6 +452,39 @@ impl Surfaces {
             sidecar::store(&surfaces.path, "surface record", &*state, false);
         }
         Ok(surfaces)
+    }
+
+    /// Repair an intermediate build's embedded client ids from their scope: a
+    /// record may carry the client in the map key but not in the surface
+    /// itself, and the two spellings must agree. Returns whether anything
+    /// changed (the caller persists the repair once).
+    fn repair_client_ids(file: &mut SurfaceFile) -> bool {
+        let mut repaired = false;
+        for (client, surfaces) in file.inline.clients_mut() {
+            for surface in surfaces.values_mut() {
+                if surface.client_id.is_empty() {
+                    surface.client_id = client.clone();
+                    repaired = true;
+                }
+            }
+        }
+        for (client, surfaces) in file.standalone.clients_mut() {
+            for surface in surfaces.values_mut() {
+                if surface.client_id.is_empty() {
+                    surface.client_id = client.clone();
+                    repaired = true;
+                }
+            }
+        }
+        for (client, records) in file.location_forms.clients_mut() {
+            for record in records.values_mut() {
+                if record.client_id.is_empty() {
+                    record.client_id = client.clone();
+                    repaired = true;
+                }
+            }
+        }
+        repaired
     }
 
     /// The persisted record for this process's client, cloned for startup

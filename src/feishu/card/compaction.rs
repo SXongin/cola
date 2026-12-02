@@ -66,6 +66,57 @@ pub(crate) fn same_row(left: &Compaction, right: &Compaction) -> bool {
         && left.usage.map(|usage| usage.total) == right.usage.map(|usage| usage.total)
 }
 
+/// The durable fingerprint of a compaction row's revision (issue #1049): the
+/// fields [`same_row`] compares, hashed so the Chain Record never stores the
+/// summary, plus nothing else. `status` is hashed here as well — the persisted
+/// record also carries it typed, so a confirmed `running` revision is
+/// recognisable without decoding a digest — and two facts the card would render
+/// identically must fingerprint identically. `recent` is excluded for the same
+/// reason `same_row` excludes it.
+///
+/// SHA-256 over a length-prefixed encoding, not a `DefaultHasher`: the value is
+/// durable, so it must not change with a toolchain's hasher implementation.
+pub(crate) fn revision_digest(fact: &Compaction) -> u64 {
+    use sha2::{Digest, Sha256};
+    fn field(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+    let mut hasher = Sha256::new();
+    field(
+        &mut hasher,
+        match fact.status {
+            CompactionStatus::Running => b"running",
+            CompactionStatus::Completed => b"completed",
+            CompactionStatus::Failed => b"failed",
+        },
+    );
+    field(
+        &mut hasher,
+        match fact.reason {
+            CompactionReason::Auto => b"auto",
+            CompactionReason::Manual => b"manual",
+        },
+    );
+    field(&mut hasher, fact.summary.as_bytes());
+    match fact.error.as_deref() {
+        Some(error) => {
+            hasher.update([1]);
+            field(&mut hasher, error.as_bytes());
+        }
+        None => hasher.update([0]),
+    }
+    match fact.usage.map(|usage| usage.total) {
+        Some(total) => {
+            hasher.update([1]);
+            hasher.update(total.to_be_bytes());
+        }
+        None => hasher.update([0]),
+    }
+    let hash = hasher.finalize();
+    u64::from_be_bytes(hash[..8].try_into().expect("sha256 is 32 bytes"))
+}
+
 /// The title one Compaction row carries (ADR-0082): the reason it ran, and the
 /// usage of the compaction's OWN request as a trailing segment when the server
 /// reports one. A completion carrying `providerContext` — V2's provider-native
@@ -1113,6 +1164,80 @@ mod tests {
                     "{render} on {attempt}: the ceiling must cover the payload"
                 );
             }
+        }
+    }
+
+    /// Issue #1049: the durable revision fingerprint must agree with
+    /// [`same_row`] — two facts the card renders identically fingerprint
+    /// identically, and every field the row shows changes the fingerprint.
+    /// `recent` is excluded on both sides for the same reason.
+    #[test]
+    fn a_revisions_digest_agrees_with_same_row() {
+        let base = Compaction {
+            status: CompactionStatus::Completed,
+            reason: CompactionReason::Auto,
+            summary: "保留了结论。".into(),
+            usage: Some(crate::backend::TokenUsage {
+                total: 100,
+                ..Default::default()
+            }),
+            error: None,
+            recent: "tail".into(),
+        };
+        let same = Compaction {
+            recent: "a different recent tail".into(),
+            ..base.clone()
+        };
+        assert!(same_row(&base, &same));
+        assert_eq!(revision_digest(&base), revision_digest(&same));
+
+        for (name, changed) in [
+            (
+                "status",
+                Compaction {
+                    status: CompactionStatus::Failed,
+                    error: Some("boom".into()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "reason",
+                Compaction {
+                    reason: CompactionReason::Manual,
+                    ..base.clone()
+                },
+            ),
+            (
+                "summary",
+                Compaction {
+                    summary: "另一版摘要。".into(),
+                    ..base.clone()
+                },
+            ),
+            (
+                "error",
+                Compaction {
+                    error: Some("boom".into()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "usage",
+                Compaction {
+                    usage: Some(crate::backend::TokenUsage {
+                        total: 101,
+                        ..Default::default()
+                    }),
+                    ..base.clone()
+                },
+            ),
+        ] {
+            assert!(!same_row(&base, &changed), "{name} must change the row");
+            assert_ne!(
+                revision_digest(&base),
+                revision_digest(&changed),
+                "{name} must change the fingerprint"
+            );
         }
     }
 }

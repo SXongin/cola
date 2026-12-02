@@ -91,7 +91,8 @@ fn migrate_pins_file(path: &Path) -> Option<String> {
     };
     match crate::bridge::sidecar::classify_raw_version(&raw, &value) {
         crate::bridge::sidecar::DeclaredVersion::Current => None,
-        crate::bridge::sidecar::DeclaredVersion::Legacy => {
+        crate::bridge::sidecar::DeclaredVersion::Legacy
+        | crate::bridge::sidecar::DeclaredVersion::Previous => {
             match serde_json::from_str::<PinnedChatsFile>(&raw) {
                 // A migration lands the version even for an empty pin set; the
                 // normal writer removes an empty file only for later mutations.

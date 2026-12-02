@@ -1904,7 +1904,8 @@ pub struct Compaction {
 
 /// How a compaction ended. A payload that reports no `status` (V1's shape,
 /// which has no such field) is [completed](CompactionStatus::Completed).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CompactionStatus {
     /// Still summarizing. No summary is readable yet.
     Running,

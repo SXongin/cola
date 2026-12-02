@@ -70,10 +70,12 @@ impl AccessList {
                         None
                     }
                     crate::bridge::sidecar::DeclaredVersion::Legacy
-                    | crate::bridge::sidecar::DeclaredVersion::Current => {
+                    | crate::bridge::sidecar::DeclaredVersion::Current
+                    | crate::bridge::sidecar::DeclaredVersion::Previous => {
                         match serde_json::from_value::<AccessFile>(value.clone()) {
                             Ok(file) => {
-                                legacy = matches!(&declared, crate::bridge::sidecar::DeclaredVersion::Legacy);
+                                legacy =
+                                    !matches!(&declared, crate::bridge::sidecar::DeclaredVersion::Current);
                                 file.host
                             }
                             Err(_) => None,

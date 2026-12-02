@@ -433,6 +433,13 @@ impl SessionStore {
                 Some((entries, pending)) => (entries, pending, false),
                 None => (Vec::new(), Vec::new(), false),
             },
+            // A file one version behind this build's (ADR-0091): its shape is
+            // the current one minus whatever the bump added, which `serde`
+            // defaults, so it parses as current and is rewritten once.
+            sidecar::VersionedRead::Previous(raw) => match parse_store(&raw, &path) {
+                Some((entries, pending)) => (entries, pending, true),
+                None => (Vec::new(), Vec::new(), false),
+            },
         };
         let writer = match crate::bridge::store_writer::StoreWriter::start(path.clone()) {
             Ok(writer) => Some(writer),

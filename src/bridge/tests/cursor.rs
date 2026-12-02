@@ -697,7 +697,7 @@ async fn the_direct_patch_advance_outranks_an_older_stage_confirmed_later() {
     };
     cards
         .chains
-        .advance_cursor_and_gap("ses_test", "om_live", &newer, None, &[]);
+        .advance_cursor_and_gap("ses_test", "om_live", &newer, None, &[], &[]);
     assert_ne!(
         staged_a, newer,
         "precondition: the two bodies are different render points"
@@ -742,7 +742,7 @@ async fn the_direct_patch_advance_outranks_an_older_stage_confirmed_later() {
     };
     cards
         .chains
-        .advance_cursor_and_gap("ses_test", "om_live", &latest, None, &[]);
+        .advance_cursor_and_gap("ses_test", "om_live", &latest, None, &[], &[]);
     assert_eq!(
         cards.chains.cursor("ses_test"),
         Some(latest),

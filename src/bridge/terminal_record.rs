@@ -258,7 +258,7 @@ fn migrate_record_dir(
                 );
             }
             sidecar::DeclaredVersion::Current => continue,
-            sidecar::DeclaredVersion::Legacy => {}
+            sidecar::DeclaredVersion::Legacy | sidecar::DeclaredVersion::Previous => {}
         }
         let Ok(file) = serde_json::from_slice::<TerminalRecordFile>(&raw) else {
             continue;

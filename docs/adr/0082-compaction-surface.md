@@ -13,6 +13,10 @@
 > Compaction markers for #1002's equal-body contract, so a followed card may
 > show the same compaction twice — once in the lead, once in the timeline. See
 > the amendment at the end.
+>
+> **Amended by ADR-0122**: §3's positional bound is backed by a revision-keyed
+> delivery set, so a terminal revision a split or a restart outlived is owed
+> again while an already delivered one is not. See the amendment at the end.
 
 V2 persists a compaction as a first-class message (`status` running/completed/failed,
 `reason` auto|manual, `summary`, `recent`, and the compaction request's own usage), and
@@ -227,3 +231,27 @@ The cursor's exactly-once guarantee is unchanged: a marker surfaced by the live
 timeline still advances the Rendered Cursor once, and no later card or restart
 projection replays it. The static lead's copy is presentation of the same read,
 not a second delivery.
+
+## Amendment (2026-12-03): a delivered revision outlives the positional bound
+
+§3's exactly-once leaned on the Session's positional `delivered` frontier. That
+bound cannot distinguish a terminal revision updating the `running` row an
+earlier card showed from the same row replaying: the confirmed running write
+advances the bound past the position either way. A split finalizes the row
+before the successor exists, and a restart begins with no row at all, so in
+both cases the terminal revision was silently suppressed.
+
+ADR-0122 adds a session-scoped `delivered_compactions` set: the revision
+(status plus a fingerprint of the row's rendered fields) a **confirmed** card
+write delivered, keyed by part position. The walk consults it before the
+positional bound — an identical revision is a replay, a different terminal
+revision is owed, a delivered terminal read back as `running` is stale — and
+falls back to the bound for a position it does not know (a version-1 sidecar, or
+one evicted past the set's cap). The row's presence in the Timeline is not
+delivery: a finalized or sealed entry is not "carried", and a split's successor
+seats a fresh row rather than updating one an earlier card already shows.
+
+The exactly-once contract is unchanged in spirit: a confirmed delivered
+revision still renders once. The bounded trade is explicit — an evicted
+position falls back to the positional bound, and an evicted stage's queued
+payload may replay its row once after a restart (duplicate, never a swallow).

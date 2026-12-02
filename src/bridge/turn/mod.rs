@@ -80,7 +80,7 @@ use crate::backend::{
     MessageError, MessageId, MessageRole, PromptSkill, SessionTranscript, TurnAnchor, TurnDiffStats,
     TurnSettle,
 };
-use crate::bridge::chain::{ChainRecord, EndingKey, RenderedCursor};
+use crate::bridge::chain::{ChainRecord, DeliveredCompaction, EndingKey, RenderedCursor};
 use crate::bridge::handles::{CardsHandle, NoticeRules, RequestsHandle, SessionsHandle, TurnHandles};
 use crate::bridge::span;
 use crate::bridge::turn::state::{EndingWrite, StreamAccumulator};
@@ -1470,10 +1470,11 @@ impl Turn {
                 let acc = &mut card.acc;
                 settled_chain = Some(chain);
                 if let Some(transcript) = &final_transcript {
+                    let delivery = render::compaction_delivery(&handles.cards, &self.session_id, transcript);
                     render::render_new_turn_parts_committing(
                         acc,
                         transcript,
-                        render::rendered_bound(&handles.cards, &self.session_id, transcript),
+                        &delivery,
                         render::Endings::of(&handles.cards, &self.session_id),
                         plans,
                         handles.backend.reports_live_runs(),
@@ -2094,10 +2095,10 @@ impl Turn {
                 // The durable delivered frontier (ADR-0082 §3): the compaction
                 // walk's bound on this card, so a row an earlier card surfaced is
                 // not counted as content this read owes.
-                let bound = render::rendered_bound(&handles.cards, &self.session_id, transcript);
+                let delivery = render::compaction_delivery(&handles.cards, &self.session_id, transcript);
                 match card.acc.turn_anchor().cloned() {
-                    Some(anchor) => render::renders_new_content(&card.acc, transcript, &anchor, bound),
-                    None => render::renders_compactions(&card.acc, transcript, bound),
+                    Some(anchor) => render::renders_new_content(&card.acc, transcript, &anchor, &delivery),
+                    None => render::renders_compactions(&card.acc, transcript, &delivery),
                 }
             }
             None => false,
@@ -2785,13 +2786,14 @@ impl Turn {
         card_message_id: &str,
         expected: state::StagedCursorId,
         rendered: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) {
         let (message_id, created_ms, context_directory, reply_to, confirmed) = {
             let Some(mut card) = cards.card(session_id).await else {
                 // The session is gone, but the create DELIVERED: flip its
                 // endings' shown bits — session-scoped, and there is no live
                 // chain to tell (ADR-0080).
-                cards.chains.record_shown(session_id, rendered);
+                cards.chains.record_shown(session_id, rendered, delivered);
                 return;
             };
             let confirmed = card.acc.take_staged_cursor(card_message_id, expected);
@@ -2814,12 +2816,19 @@ impl Turn {
             Some(confirmed) => confirmed.rendered_endings.clone(),
             None => rendered.to_vec(),
         };
+        // The Compaction revisions the same body delivered (issue #1049): the
+        // confirmed stage's own, or the caller's for a create whose stage was
+        // gone.
+        let compactions: Vec<DeliveredCompaction> = match &confirmed {
+            Some(confirmed) => confirmed.rendered_compactions.clone(),
+            None => delivered.to_vec(),
+        };
         // A card with no Turn message to scope a settle decision with cannot be
         // reaped: no record, no reap attempt after a restart — the same rule
         // [`Self::track_live_card`] applies. The create still DELIVERED, though,
         // so its endings' shown bits are flipped (ADR-0080).
         let Some(message_id) = message_id else {
-            cards.chains.record_shown(session_id, &keys);
+            cards.chains.record_shown(session_id, &keys, &compactions);
             return;
         };
         let previous = match confirmed.as_ref() {
@@ -2839,6 +2848,7 @@ impl Turn {
                     .as_ref()
                     .map(|coverage| (&coverage.frontier, coverage.complete)),
                 &confirmed.rendered_endings,
+                &confirmed.rendered_compactions,
             ),
             _ => cards.chains.track_carrying_rendered(
                 session_id,
@@ -2848,6 +2858,7 @@ impl Turn {
                 context_directory.as_deref(),
                 reply_to.as_deref(),
                 rendered,
+                delivered,
             ),
         };
         {
@@ -5300,7 +5311,7 @@ impl Turn {
             Some(mut card) => state::StagedCursorId {
                 id: card
                     .acc
-                    .stage_cursor(card_message_id, cursor.clone(), None, Vec::new()),
+                    .stage_cursor(card_message_id, cursor.clone(), None, Vec::new(), Vec::new()),
                 awaiting_seq: None,
             },
             None => state::StagedCursorId {
@@ -5680,6 +5691,7 @@ mod tests {
                 awaiting_seq: None,
             },
             &[landed("call_1")],
+            &[],
         )
         .await;
         assert!(
@@ -5723,6 +5735,7 @@ mod tests {
                 awaiting_seq: None,
             },
             &[landed("call_2")],
+            &[],
         )
         .await;
         assert!(
@@ -5744,6 +5757,7 @@ mod tests {
                 awaiting_seq: None,
             },
             &[landed("call_3")],
+            &[],
         )
         .await;
         assert!(

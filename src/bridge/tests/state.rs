@@ -238,7 +238,14 @@ fn a_release_written_fixture_loads_every_section_and_upgrades_once() {
     ] {
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join(name)).unwrap()).unwrap();
-        assert_eq!(raw["version"], STATE_FORMAT_VERSION, "{name} is versioned");
+        let expected = if name == "chain_records.json" {
+            // The Chain Record's own format version (ADR-0122); its module
+            // pins the constant.
+            2
+        } else {
+            STATE_FORMAT_VERSION
+        };
+        assert_eq!(raw["version"], expected, "{name} is versioned");
     }
     for name in ["sessions.json", "chain_records.json", "interactive_surfaces.json"] {
         let raw: serde_json::Value =
@@ -347,7 +354,11 @@ fn a_future_version_refuses_to_load_instead_of_reading_version_zero() {
         "a future sessions.json is refused"
     );
 
-    let chain = format!("{{\"version\": {}, \"records\": {{}}}}", STATE_FORMAT_VERSION + 1);
+    let chain = format!(
+        "{{\"version\": {}, \"records\": {{}}}}",
+        // The Chain Record's own format version (ADR-0122) plus one.
+        2 + 1
+    );
     std::fs::write(dir.path().join("chain_records.json"), &chain).unwrap();
     assert!(
         ChainRecords::load_for(dir.path().join("chain_records.json"), DEFAULT_CLIENT_ID).is_err(),

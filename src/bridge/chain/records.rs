@@ -39,6 +39,15 @@
 //!   the chain whose card showed it. Read only by the compaction walk's bound
 //!   ([`crate::bridge::turn::render::rendered_bound`]); the chain cursor stays
 //!   chain-level (ADR-0071).
+//! - **delivered_compactions** — the Compaction **revisions** a confirmed card
+//!   write delivered, one entry per part position (ADR-0122, issue #1049).
+//!   Session-scoped like `delivered`: a positional bound cannot tell a
+//!   `running` row's terminal update from a replay after a split or a restart,
+//!   because the confirmed `running` write advances the bound too. Bounded to
+//!   [`MAX_DELIVERED_COMPACTIONS`] positions, oldest-confirmed first out; an
+//!   evicted position falls back to the positional bound. The section is the
+//!   reason the file's format version is [`CHAIN_RECORD_FORMAT_VERSION`] rather
+//!   than the shared one (ADR-0091's 2026-12-03 amendment).
 //!
 //! The load fails open (a missing or corrupt file reads as empty) and the
 //! write is best-effort and atomic (the shared [`sidecar`] mechanics). The
@@ -65,6 +74,9 @@ use crate::bridge::handles::CardsHandle;
 use crate::bridge::sidecar;
 use crate::bridge::turn::next_cursor_stage;
 use crate::state::ClientScoped;
+
+use super::delivered::{DeliveredCompaction, push_delivered_compactions};
+use super::reply::{ReplyToUpdate, known_or_carry, resolved_reply_to};
 
 /// The orphan gap a restart must still deliver (spec #561, review #569): the
 /// message-first takeover's undelivered tail, recorded durably because the
@@ -482,9 +494,9 @@ impl EndingFacts {
 
 /// The persisted Chain Record; a wrapper so the on-disk shape can grow.
 ///
-/// ADR-0091: version 1. Every section is keyed by Agent Client first, then
-/// Session, so one bare Session id can hold two clients' facts without either
-/// overwriting the other.
+/// ADR-0091: version 2 since issue #1049 added `delivered_compactions`; every
+/// other section is keyed by Agent Client first, then Session, so one bare
+/// Session id can hold two clients' facts without either overwriting the other.
 #[derive(Debug, Serialize, Deserialize)]
 struct ChainRecordFile {
     version: u32,
@@ -501,7 +513,23 @@ struct ChainRecordFile {
     /// reads as "nothing delivered", exactly as it read before.
     #[serde(default)]
     delivered: ClientScoped<MessageId>,
+    /// session_id → the Compaction revisions a **confirmed** card write has
+    /// delivered (issue #1049): one entry per part position, carrying the
+    /// revision that reached a card. A restart or a split reads it to tell "this
+    /// position's terminal revision was never delivered" from "an earlier card
+    /// already showed it", which the positional `delivered` bound alone cannot.
+    /// A version-1 file has no such section and reads as empty, falling back to
+    /// the positional bound (the pre-#1049 rule).
+    #[serde(default)]
+    delivered_compactions: ClientScoped<Vec<DeliveredCompaction>>,
 }
+
+/// The Chain Record's own format version (ADR-0091, issue #1049): the file grew
+/// a `delivered_compactions` section, so only this sidecar bumps — a version-1
+/// file reads with the section empty and is rewritten once at load. A binary
+/// that predates the section sees version 2 and refuses the file rather than
+/// silently dropping the fact.
+pub(crate) const CHAIN_RECORD_FORMAT_VERSION: u32 = 2;
 
 /// The pre-ADR-0091 shape (version 0): one flat map per section, keyed by bare
 /// Session id and read as the default client's. The `rendered` section is
@@ -520,45 +548,12 @@ struct ChainRecordFileV0 {
     delivered: HashMap<String, MessageId>,
 }
 
-/// How a re-point updates the chain's durable reply target (#580/#582): the
-/// carry-only rule a plain re-point needs, and the landing rule the
-/// projection's create paths need — the record adopts the rung the create
-/// actually landed on, `Set(None)` included.
-#[derive(Clone, Copy)]
-enum ReplyToUpdate<'a> {
-    /// Carry the previous record's target: a re-point that learns no new one
-    /// never loses the one it had.
-    Keep,
-    /// Write the caller's target; `Set(None)` clears it. In the SAME record
-    /// write as the re-point, so no crash can leave a refused target behind
-    /// (#582).
-    Set(Option<&'a str>),
-}
-
-/// [`ChainRecords::track`]'s rule as a [`ReplyToUpdate`]: a known target
-/// sets, an unknown one carries.
-fn known_or_carry(reply_to: Option<&str>) -> ReplyToUpdate<'_> {
-    match reply_to {
-        Some(reply_to) => ReplyToUpdate::Set(Some(reply_to)),
-        None => ReplyToUpdate::Keep,
-    }
-}
-
-/// The durable reply target a track leaves on the new record (issue #580):
-/// the update's value, one rule for all three re-point entries.
-fn resolved_reply_to(previous: Option<&ChainRecord>, update: ReplyToUpdate<'_>) -> Option<String> {
-    match update {
-        ReplyToUpdate::Keep => previous.and_then(|previous| previous.reply_to.clone()),
-        ReplyToUpdate::Set(reply_to) => reply_to.map(str::to_string),
-    }
-}
-
 /// Follow a Session's re-key forwarding to its CURRENT id (issue #671, ticket
 /// #672): a writer that captured the id before a recreate must still record
 /// under the recreated Session. The visited set bounds a corrupt cycle without
 /// capping the depth — a Session recreated repeatedly keeps forwarding past any
 /// fixed limit.
-fn resolved_session(state: &State, session_id: &str) -> String {
+pub(super) fn resolved_session(state: &State, session_id: &str) -> String {
     let mut current = session_id.to_string();
     let mut seen = std::collections::HashSet::new();
     while seen.insert(current.clone()) {
@@ -568,6 +563,38 @@ fn resolved_session(state: &State, session_id: &str) -> String {
         }
     }
     current
+}
+
+/// Read a version-0 Chain Record (ADR-0091) into the current [`State`]:
+/// translate the migration-only `rendered` marks and merge the file's own
+/// `endings` into them (ADR-0080's oldest-shape rule), all under the default
+/// client. `None` when the body does not parse; the caller fails open and
+/// leaves the bytes untouched.
+fn migrate_legacy(raw: &str, client_id: &str) -> Option<State> {
+    let file: ChainRecordFileV0 = serde_json::from_str(raw).ok()?;
+    let mut endings = translate_legacy_rendered(&file.rendered);
+    for (session_id, records) in file.endings {
+        if records.is_empty() {
+            continue;
+        }
+        let kept = endings.entry(session_id.clone()).or_default();
+        for record in records {
+            for ending in record.endings {
+                insert_ending(kept, &record.run, ending);
+            }
+            bound_run_records(&session_id, kept);
+        }
+    }
+    Some(State {
+        client_id: client_id.to_string(),
+        records: ClientScoped::from_flat(crate::config::DEFAULT_CLIENT_ID, file.records),
+        announcements: ClientScoped::from_flat(crate::config::DEFAULT_CLIENT_ID, file.announcements),
+        delivered: ClientScoped::from_flat(crate::config::DEFAULT_CLIENT_ID, file.delivered),
+        delivered_compactions: ClientScoped::default(),
+        endings: ClientScoped::from_flat(crate::config::DEFAULT_CLIENT_ID, endings),
+        owed: HashMap::new(),
+        renamed: ClientScoped::default(),
+    })
 }
 
 /// Record the Session's **delivered position** (ADR-0082 §3) as a released
@@ -874,13 +901,13 @@ impl<T> Default for LegacySessions<T> {
 /// The in-memory mirror of the Chain Record, under one lock: every mutation
 /// happens and persists under it, so the two sections can never be observed
 /// half-written against each other.
-struct State {
+pub(super) struct State {
     /// The Agent Client this process is attached to (ADR-0091): every lookup
     /// and write is scoped to it, while the other clients' sections stay in the
     /// maps untouched so a switch cannot overwrite them.
-    client_id: String,
-    records: ClientScoped<ChainRecord>,
-    announcements: ClientScoped<WakeMark>,
+    pub(super) client_id: String,
+    pub(super) records: ClientScoped<ChainRecord>,
+    pub(super) announcements: ClientScoped<WakeMark>,
     /// session_id → the **delivered position** — the newest content a CONFIRMED
     /// card write has surfaced for this Session (ADR-0082 §3). Session-scoped,
     /// exactly like the announcements and the run records: [`Self::release`]
@@ -889,7 +916,7 @@ struct State {
     /// must not replay across Turns — a **Compaction** row — loses its bound at
     /// every Turn boundary. Written only from a record's own confirmed cursor as
     /// that record is released, never by a refused or merely owed write.
-    delivered: ClientScoped<MessageId>,
+    pub(super) delivered: ClientScoped<MessageId>,
     /// card_message_id → the endings a recoverably-failed body still owes the
     /// durable Record, waiting on the Pending Card Update payload at
     /// [`OwedRendered::seq`] (ADR-0080). In-memory only, and held here rather
@@ -898,7 +925,12 @@ struct State {
     /// are this fact's only copy. Keyed by the card, whose id is stable across
     /// all of that; the Session id it names is corrected by
     /// [`ChainRecords::rename`].
-    owed: HashMap<String, OwedRendered>,
+    pub(super) owed: HashMap<String, OwedRendered>,
+    /// session_id → the Compaction revisions a confirmed card write delivered
+    /// (issue #1049). Session-scoped like `delivered`: a fact about the Session,
+    /// not the card that showed it, so it outlives the chain's record. Bounded
+    /// to the delivered set's cap.
+    pub(super) delivered_compactions: ClientScoped<Vec<DeliveredCompaction>>,
     /// A recreated Session's OLD id → its new one (issue #671, ticket #672):
     /// in-memory forwarding so a concurrent writer that captured the id before
     /// [`ChainRecords::rename`] still lands under the recreated Session, never
@@ -906,13 +938,13 @@ struct State {
     /// a rename under one client cannot redirect another's writes. Not
     /// persisted — the rename moved the durable facts, and no writer outlives
     /// the process.
-    renamed: ClientScoped<String>,
+    pub(super) renamed: ClientScoped<String>,
     /// session_id → the Session's run records, oldest first (ADR-0080): one
     /// record per [`RunKey`], each carrying at most one ending per class.
     /// Insertion order is what the bound evicts from — the OLDEST record with no
     /// owed ending first. Session-scoped like the announcements: `release`
     /// drops only the chain's record.
-    endings: ClientScoped<Vec<TaskRunRecord>>,
+    pub(super) endings: ClientScoped<Vec<TaskRunRecord>>,
 }
 
 /// The most run records one Session retains (ADR-0080) — the shared bound the
@@ -962,13 +994,15 @@ impl ChainRecords {
     /// empty record, never an error: a lost record only means a restart reaps
     /// nothing and a Fresh path may re-announce once.
     ///
-    /// ADR-0091: version 1 scopes every section by Agent Client first. A
-    /// version-0 file is read as the **default** client's and rewritten once in
-    /// the current form (exactly like the fold's marker write); a newer version
-    /// is refused rather than read as 0.
+    /// ADR-0091: the file's own format version scopes every section by Agent
+    /// Client first. A version-0 file is read as the **default** client's and
+    /// rewritten once in the current form (exactly like the fold's marker
+    /// write); a version-1 file reads with `delivered_compactions` defaulted and
+    /// is rewritten once as version 2 (ADR-0122); any other version is refused
+    /// rather than read as 0.
     pub(crate) fn load_for(path: PathBuf, client_id: &str) -> anyhow::Result<Self> {
         let mut rewrite = false;
-        let state = match sidecar::read_versioned(&path, "Chain Record") {
+        let state = match sidecar::read_versioned_at(&path, "Chain Record", CHAIN_RECORD_FORMAT_VERSION) {
             sidecar::VersionedRead::Missing => {
                 // ADR-0069: presence of the file is the fold's marker, so only
                 // an absent file folds, and the fold materializes the file.
@@ -986,6 +1020,7 @@ impl ChainRecords {
                     records: ClientScoped::from_flat(crate::config::DEFAULT_CLIENT_ID, records),
                     announcements: ClientScoped::from_flat(crate::config::DEFAULT_CLIENT_ID, announcements),
                     delivered: ClientScoped::default(),
+                    delivered_compactions: ClientScoped::default(),
                     owed: HashMap::new(),
                     renamed: ClientScoped::default(),
                     endings: ClientScoped::default(),
@@ -999,68 +1034,48 @@ impl ChainRecords {
                     "{} declares unsupported format version {version} (this build writes {}); \
                      refusing to read it as version 0",
                     path.display(),
-                    crate::state::STATE_FORMAT_VERSION
+                    CHAIN_RECORD_FORMAT_VERSION
                 );
             }
-            sidecar::VersionedRead::Legacy(raw) => {
-                // The `rendered` marks are the OLDER shape, so they are
-                // translated first and the file's own `endings` merge into them
-                // (ADR-0080): the section keeps its oldest-first order, a run the
-                // marks already name resolves instead of being minted a second
-                // time, and a class both shapes carry stays the derivation the
-                // marks already recorded. The translated section is never
-                // carried into [`State`]: this read is the migration's only
-                // consumer.
-                match serde_json::from_str::<ChainRecordFileV0>(&raw) {
-                    Ok(file) => {
-                        let mut endings = translate_legacy_rendered(&file.rendered);
-                        for (session_id, records) in file.endings {
-                            if records.is_empty() {
-                                continue;
-                            }
-                            let kept = endings.entry(session_id.clone()).or_default();
-                            for record in records {
-                                for ending in record.endings {
-                                    insert_ending(kept, &record.run, ending);
-                                }
-                                bound_run_records(&session_id, kept);
-                            }
-                        }
-                        rewrite = true;
-                        State {
-                            client_id: client_id.to_string(),
-                            records: ClientScoped::from_flat(crate::config::DEFAULT_CLIENT_ID, file.records),
-                            announcements: ClientScoped::from_flat(
-                                crate::config::DEFAULT_CLIENT_ID,
-                                file.announcements,
-                            ),
-                            delivered: ClientScoped::from_flat(
-                                crate::config::DEFAULT_CLIENT_ID,
-                                file.delivered,
-                            ),
-                            endings: ClientScoped::from_flat(crate::config::DEFAULT_CLIENT_ID, endings),
-                            owed: HashMap::new(),
-                            renamed: ClientScoped::default(),
-                        }
-                    }
-                    Err(error) => {
-                        // A file with a version header but a body this build
-                        // cannot read is corrupt, and a corrupt file fails open
-                        // as it always has — untouched, so nothing is lost.
-                        tracing::warn!(
-                            "could not parse {} ({error}); starting with an empty Chain Record",
-                            path.display()
-                        );
-                        Self::empty_state(client_id)
-                    }
+            sidecar::VersionedRead::Legacy(raw) => match migrate_legacy(&raw, client_id) {
+                Some(state) => {
+                    rewrite = true;
+                    state
                 }
-            }
+                None => {
+                    // A file with a version header but a body this build
+                    // cannot read is corrupt, and a corrupt file fails open as
+                    // it always has — untouched, so nothing is lost.
+                    tracing::warn!(
+                        "could not parse {}; starting with an empty Chain Record",
+                        path.display()
+                    );
+                    Self::empty_state(client_id)
+                }
+            },
+            sidecar::VersionedRead::Previous(raw) => match super::delivered::migrate_v1(&raw, client_id) {
+                Some(state) => {
+                    // A version-1 file predates `delivered_compactions`: the
+                    // section defaults empty and the walk falls back to the
+                    // positional bound. Rewrite once, in the version-2 form.
+                    rewrite = true;
+                    state
+                }
+                None => {
+                    tracing::warn!(
+                        "could not parse {}; starting with an empty Chain Record",
+                        path.display()
+                    );
+                    Self::empty_state(client_id)
+                }
+            },
             sidecar::VersionedRead::Current(raw) => match serde_json::from_str::<ChainRecordFile>(&raw) {
                 Ok(file) => State {
                     client_id: client_id.to_string(),
                     records: file.records,
                     announcements: file.announcements,
                     delivered: file.delivered,
+                    delivered_compactions: file.delivered_compactions,
                     endings: file.endings,
                     owed: HashMap::new(),
                     renamed: ClientScoped::default(),
@@ -1097,6 +1112,7 @@ impl ChainRecords {
             records: ClientScoped::default(),
             announcements: ClientScoped::default(),
             delivered: ClientScoped::default(),
+            delivered_compactions: ClientScoped::default(),
             owed: HashMap::new(),
             renamed: ClientScoped::default(),
             endings: ClientScoped::default(),
@@ -1180,6 +1196,7 @@ impl ChainRecords {
             directory,
             known_or_carry(reply_to),
             &[],
+            &[],
         )
     }
 
@@ -1203,6 +1220,7 @@ impl ChainRecords {
         directory: Option<&str>,
         reply_to: Option<&str>,
         shown: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) -> Option<ChainRecord> {
         self.track_with(
             session_id,
@@ -1212,6 +1230,7 @@ impl ChainRecords {
             directory,
             ReplyToUpdate::Set(reply_to),
             shown,
+            delivered,
         )
     }
 
@@ -1230,6 +1249,7 @@ impl ChainRecords {
         directory: Option<&str>,
         reply_to: Option<&str>,
         shown: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) -> Option<ChainRecord> {
         self.track_with(
             session_id,
@@ -1239,6 +1259,7 @@ impl ChainRecords {
             directory,
             known_or_carry(reply_to),
             shown,
+            delivered,
         )
     }
 
@@ -1252,6 +1273,7 @@ impl ChainRecords {
         directory: Option<&str>,
         reply_to: ReplyToUpdate<'_>,
         shown: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) -> Option<ChainRecord> {
         let mut state = self.lock();
         let client = state.client_id.clone();
@@ -1287,8 +1309,9 @@ impl ChainRecords {
         state.records.insert(&client, session_id, record);
         // The delivered body's endings ride this SAME write (ADR-0080): a crash
         // must never leave a shown bit apart from the re-point that confirmed
-        // it.
+        // it. Its Compaction revisions ride it too (issue #1049).
         push_shown(&mut state, session_id, shown);
+        push_delivered_compactions(&mut state, session_id, delivered);
         self.write(&state);
         previous
     }
@@ -1383,6 +1406,7 @@ impl ChainRecords {
         cursor: &RenderedCursor,
         gap: Option<(&CursorFrontier, bool)>,
         shown: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) -> Option<ChainRecord> {
         self.track_carrying_cursor_with(
             session_id,
@@ -1394,6 +1418,7 @@ impl ChainRecords {
             cursor,
             gap,
             shown,
+            delivered,
         )
     }
 
@@ -1412,6 +1437,7 @@ impl ChainRecords {
         cursor: &RenderedCursor,
         gap: Option<(&CursorFrontier, bool)>,
         shown: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) -> Option<ChainRecord> {
         self.track_carrying_cursor_with(
             session_id,
@@ -1423,6 +1449,7 @@ impl ChainRecords {
             cursor,
             gap,
             shown,
+            delivered,
         )
     }
 
@@ -1438,6 +1465,7 @@ impl ChainRecords {
         cursor: &RenderedCursor,
         gap: Option<(&CursorFrontier, bool)>,
         shown: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) -> Option<ChainRecord> {
         let mut state = self.lock();
         let client = state.client_id.clone();
@@ -1476,6 +1504,7 @@ impl ChainRecords {
         // SAME write as the re-point (ADR-0080): a crash between two writes
         // could drop the bit and let the entry replay on a later card.
         push_shown(&mut state, session_id, shown);
+        push_delivered_compactions(&mut state, session_id, delivered);
         self.write(&state);
         previous
     }
@@ -1553,7 +1582,16 @@ impl ChainRecords {
         // §3): the recreated id names the same Session, so content a card
         // already surfaced must not be surfaced again under it.
         let delivered = state.delivered.remove(&client, from);
-        if record.is_none() && announcement.is_none() && endings.is_none() && delivered.is_none() {
+        // The delivered Compaction revisions move with the logical Session too
+        // (issue #1049): the recreated id names the same Session, so a revision
+        // a card already showed must not be treated as undelivered under it.
+        let delivered_compactions = state.delivered_compactions.remove(&client, from);
+        if record.is_none()
+            && announcement.is_none()
+            && endings.is_none()
+            && delivered.is_none()
+            && delivered_compactions.is_none()
+        {
             return;
         }
         if let Some(record) = record {
@@ -1567,6 +1605,11 @@ impl ChainRecords {
         }
         if let Some(delivered) = delivered {
             state.delivered.insert(&client, to, delivered);
+        }
+        if let Some(delivered_compactions) = delivered_compactions {
+            state
+                .delivered_compactions
+                .insert(&client, to, delivered_compactions);
         }
         self.write(&state);
     }
@@ -1638,7 +1681,7 @@ impl ChainRecords {
     /// helpers' form of [`Self::advance_cursor_and_gap`].
     #[cfg(test)]
     pub(crate) fn advance_cursor(&self, session_id: &str, card_message_id: &str, cursor: &RenderedCursor) {
-        self.advance_cursor_and_gap(session_id, card_message_id, cursor, None, &[]);
+        self.advance_cursor_and_gap(session_id, card_message_id, cursor, None, &[], &[]);
     }
 
     /// Advance the Rendered Cursor AND settle the orphan gap in ONE record
@@ -1664,6 +1707,7 @@ impl ChainRecords {
         cursor: &RenderedCursor,
         gap: Option<(&CursorFrontier, bool)>,
         shown: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) {
         self.write_cursor_and_gap(
             next_cursor_stage(),
@@ -1672,6 +1716,7 @@ impl ChainRecords {
             cursor,
             gap,
             shown,
+            delivered,
         );
     }
 
@@ -1680,6 +1725,7 @@ impl ChainRecords {
     /// write when a newer body — the accepted live PATCH's direct advance
     /// included — has already overtaken it. The body did deliver its endings
     /// either way, and those still land.
+    #[allow(clippy::too_many_arguments)] // issue #1049: the confirmed write's whole fixture
     pub(crate) fn advance_staged_cursor_and_gap(
         &self,
         session_id: &str,
@@ -1688,8 +1734,9 @@ impl ChainRecords {
         cursor: &RenderedCursor,
         gap: Option<(&CursorFrontier, bool)>,
         shown: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) {
-        self.write_cursor_and_gap(stage, session_id, card_message_id, cursor, gap, shown);
+        self.write_cursor_and_gap(stage, session_id, card_message_id, cursor, gap, shown, delivered);
     }
 
     /// The one write both forms share: the record keeps the newest stamp it was
@@ -1701,6 +1748,7 @@ impl ChainRecords {
     /// comparison lives here, inside the one lock that also writes, because the
     /// direct advance and a staged confirmation are two writers and only this
     /// section orders them.
+    #[allow(clippy::too_many_arguments)] // issue #1049: the confirmed write's whole fixture
     fn write_cursor_and_gap(
         &self,
         stage: u64,
@@ -1709,6 +1757,7 @@ impl ChainRecords {
         cursor: &RenderedCursor,
         gap: Option<(&CursorFrontier, bool)>,
         shown: &[EndingKey],
+        delivered: &[DeliveredCompaction],
     ) {
         let mut state = self.lock();
         let client = state.client_id.clone();
@@ -1756,9 +1805,12 @@ impl ChainRecords {
         // The body's completion entries ride the SAME write as the cursor and
         // the gap it confirmed (ADR-0080): a crash between two writes would
         // leave the card having shown the entry with its bit still owed, and a
-        // restart would re-post it.
+        // restart would re-post it. Its Compaction revisions ride the same write
+        // (issue #1049) — session-scoped, so they land even when the record
+        // moved on, because the body DID deliver.
         let shown_change = push_shown(&mut state, session_id, shown);
-        if !cursor_change && !shown_change {
+        let delivered_change = push_delivered_compactions(&mut state, session_id, delivered);
+        if !cursor_change && !shown_change && !delivered_change {
             return;
         }
         self.write(&state);
@@ -1903,9 +1955,16 @@ impl ChainRecords {
     /// cursor they were confirmed with; this plain form is that path's
     /// fallback, session-scoped like the endings themselves. Returns whether
     /// anything changed.
-    pub(crate) fn record_shown(&self, session_id: &str, shown: &[EndingKey]) -> bool {
+    pub(crate) fn record_shown(
+        &self,
+        session_id: &str,
+        shown: &[EndingKey],
+        delivered: &[DeliveredCompaction],
+    ) -> bool {
         let mut state = self.lock();
-        if push_shown(&mut state, session_id, shown) {
+        if push_shown(&mut state, session_id, shown)
+            | push_delivered_compactions(&mut state, session_id, delivered)
+        {
             self.write(&state);
             return true;
         }
@@ -2154,18 +2213,19 @@ impl ChainRecords {
     /// again (ADR-0069). The migration-only `rendered` field is
     /// `skip_serializing`, so the first write after a load drops the old
     /// section for good.
-    fn write(&self, state: &State) {
+    pub(super) fn write(&self, state: &State) {
         #[cfg(test)]
         self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         sidecar::store(
             &self.path,
             "Chain Record",
             &ChainRecordFile {
-                version: crate::state::STATE_FORMAT_VERSION,
+                version: CHAIN_RECORD_FORMAT_VERSION,
                 records: state.records.clone(),
                 announcements: state.announcements.clone(),
                 endings: state.endings.clone(),
                 delivered: state.delivered.clone(),
+                delivered_compactions: state.delivered_compactions.clone(),
             },
             false,
         );
@@ -2178,7 +2238,7 @@ impl ChainRecords {
         self.writes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -2298,7 +2358,7 @@ pub(crate) async fn release_spent(cards: &CardsHandle, session_id: &str) {
 mod tests {
     use super::*;
     use crate::backend::runs::TaskEndingEvidence;
-    use crate::backend::{Wake, WakeSource};
+    use crate::backend::{CompactionStatus, Wake, WakeSource};
     use crate::bridge::test_support::launch_task;
 
     const FILE: &str = "chain_records.json";
@@ -2372,6 +2432,7 @@ mod tests {
             None,
             None,
             &[],
+            &[],
         );
         assert_eq!(
             chains.get("ses_a").expect("the record").reply_to,
@@ -2393,6 +2454,7 @@ mod tests {
             None,
             None,
             Some("om_user_2"),
+            &[],
             &[],
         );
         assert_eq!(
@@ -2428,6 +2490,7 @@ mod tests {
             None,
             &RenderedCursor::default(),
             None,
+            &[],
             &[],
         );
         let record = chains.get("ses_a").expect("the record");
@@ -2488,6 +2551,7 @@ mod tests {
             &RenderedCursor::default(),
             None,
             &[],
+            &[],
         );
         assert_eq!(
             chains.get("ses_a").expect("the record").pending_gap,
@@ -2510,7 +2574,7 @@ mod tests {
             frontier: Some(frontier.clone()),
             ..RenderedCursor::default()
         };
-        chains.advance_cursor_and_gap("ses_a", "om_new", &body, Some((&frontier, false)), &[]);
+        chains.advance_cursor_and_gap("ses_a", "om_new", &body, Some((&frontier, false)), &[], &[]);
         assert_eq!(
             chains
                 .get("ses_a")
@@ -2543,7 +2607,7 @@ mod tests {
             "an ordinary re-point carries the advanced gap"
         );
 
-        chains.advance_cursor_and_gap("ses_a", "om_third", &body, Some((&frontier, true)), &[]);
+        chains.advance_cursor_and_gap("ses_a", "om_third", &body, Some((&frontier, true)), &[], &[]);
         assert!(
             ChainRecords::load(path.clone())
                 .get("ses_a")
@@ -3205,7 +3269,7 @@ mod tests {
         );
         // A writer that captured the OLD id — a PATCH accepted after the rename —
         // flips the bit under the recreated Session, never the dead one.
-        chains.record_shown("ses_1", std::slice::from_ref(&delivered));
+        chains.record_shown("ses_1", std::slice::from_ref(&delivered), &[]);
         assert!(
             chains.ending_shown("ses_2", &delivered.0, TaskEndingClass::Evidence),
             "a stale id resolves through the rename"
@@ -3312,6 +3376,7 @@ mod tests {
             &RenderedCursor::default(),
             None,
             std::slice::from_ref(&one),
+            &[],
         );
         assert!(
             ChainRecords::load(path.clone()).ending_shown("ses_a", &one.0, TaskEndingClass::Evidence),
@@ -3327,6 +3392,7 @@ mod tests {
             &RenderedCursor::default(),
             None,
             std::slice::from_ref(&two),
+            &[],
         );
         assert!(
             ChainRecords::load(path).ending_shown("ses_a", &two.0, TaskEndingClass::Evidence),
@@ -3492,9 +3558,9 @@ mod tests {
         let stage = next_cursor_stage();
         // An accepted PATCH re-affirms the very cursor the record holds, with
         // no gap riding it: nothing to write, everything to supersede.
-        chains.advance_cursor_and_gap("ses_a", "om_card_1", &recorded, None, &[]);
+        chains.advance_cursor_and_gap("ses_a", "om_card_1", &recorded, None, &[], &[]);
         // The late confirmation of the older body names its own stage.
-        chains.advance_staged_cursor_and_gap("ses_a", "om_card_1", stage, &stage_cursor, None, &[]);
+        chains.advance_staged_cursor_and_gap("ses_a", "om_card_1", stage, &stage_cursor, None, &[], &[]);
 
         assert_eq!(
             chains.cursor("ses_a"),
@@ -3753,6 +3819,7 @@ mod tests {
             None,
             &RenderedCursor::default(),
             None,
+            &[],
             &[],
         );
         assert_eq!(
@@ -5063,7 +5130,10 @@ mod tests {
             "the version-0 file is the marker: the legacy sidecars are not folded"
         );
         let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(raw["version"], 1, "the marker file was rewritten in the new form");
+        assert_eq!(
+            raw["version"], CHAIN_RECORD_FORMAT_VERSION,
+            "the marker file was rewritten in the new form"
+        );
 
         // A second load reads version 1 and never looks at the legacy files,
         // even if something writes them again.
@@ -5181,7 +5251,7 @@ mod tests {
 
         // Every section survives per client in one file.
         let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(raw["version"], 1);
+        assert_eq!(raw["version"], CHAIN_RECORD_FORMAT_VERSION);
         assert_eq!(
             raw["records"]["default"]["ses_shared"]["card_message_id"],
             "om_default"
@@ -5225,6 +5295,104 @@ mod tests {
         assert_eq!(
             codex_again.delivered("ses_shared"),
             Some(MessageId::new("msg_codex"))
+        );
+    }
+
+    /// Issue #1049: the Chain Record's `delivered_compactions` section is
+    /// client-scoped like every Session fact, replaces a position's older
+    /// revision with the newer one, and is bounded. A version-1 file (the shape
+    /// before this section existed) reads the section as empty and is rewritten
+    /// once as version 2 — an older build then refuses it rather than dropping
+    /// the fact.
+    #[test]
+    fn delivered_compactions_are_versioned_client_scoped_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        // A version-1 record: the sections the section addition left alone.
+        std::fs::write(
+            &path,
+            r#"{"version":1,"records":{"default":{"ses_a":{"card_message_id":"om_1","message_id":"msg_1"}}},
+                "announcements":{},"endings":{},"delivered":{}}"#,
+        )
+        .unwrap();
+        let chains = ChainRecords::load(path.clone());
+        assert!(
+            chains.delivered_compactions("ses_a").is_empty(),
+            "a version-1 file carries no delivered revisions"
+        );
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw["version"], 2,
+            "the version-1 file is rewritten once as version 2"
+        );
+        assert_eq!(
+            raw["delivered_compactions"],
+            serde_json::json!({}),
+            "the added section is materialized empty"
+        );
+
+        let revision = |status, digest| DeliveredCompaction {
+            message_id: MessageId::new("msg_comp"),
+            part_index: 0,
+            status,
+            digest,
+        };
+        let running = revision(CompactionStatus::Running, 11);
+        let terminal = revision(CompactionStatus::Completed, 22);
+        assert!(chains.record_shown("ses_a", &[], std::slice::from_ref(&running)));
+        assert!(
+            !chains.record_shown("ses_a", &[], std::slice::from_ref(&running)),
+            "re-recording the same revision changes nothing"
+        );
+        assert!(
+            chains.record_shown("ses_a", &[], std::slice::from_ref(&terminal)),
+            "the terminal revision replaces the running one at the same position"
+        );
+        assert_eq!(
+            ChainRecords::load(path.clone()).delivered_compactions("ses_a"),
+            vec![terminal.clone()],
+            "one entry per position, the newest confirmed revision"
+        );
+
+        // A different client's section never sees or replaces this one.
+        let codex = ChainRecords::load_for(path.clone(), "codex").unwrap();
+        assert!(codex.delivered_compactions("ses_a").is_empty());
+        codex.record_shown("ses_a", &[], &[revision(CompactionStatus::Failed, 33)]);
+        assert_eq!(
+            ChainRecords::load(path.clone()).delivered_compactions("ses_a"),
+            vec![terminal.clone()],
+            "the default client's revisions are untouched"
+        );
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["version"], 2);
+        assert_eq!(raw["delivered_compactions"]["default"]["ses_a"][0]["digest"], 22);
+        assert_eq!(raw["delivered_compactions"]["codex"]["ses_a"][0]["digest"], 33);
+
+        // The bound evicts the oldest-confirmed position.
+        let mut positions = Vec::new();
+        for index in 0..40u64 {
+            positions.push(DeliveredCompaction {
+                message_id: MessageId::new(format!("msg_{index}")),
+                part_index: 0,
+                status: CompactionStatus::Completed,
+                digest: index,
+            });
+        }
+        chains.record_shown("ses_a", &[], &positions);
+        let kept = ChainRecords::load(path.clone()).delivered_compactions("ses_a");
+        assert_eq!(kept.len(), 32, "the section is bounded");
+        assert_eq!(
+            kept.last().expect("the newest revision").message_id,
+            MessageId::new("msg_39"),
+            "the oldest-confirmed positions are evicted first"
+        );
+
+        // A recreated Session id carries the revisions to the new id.
+        chains.rename("ses_a", "ses_b");
+        assert_eq!(
+            ChainRecords::load(path).delivered_compactions("ses_b"),
+            kept,
+            "a rename moves the Session's delivered revisions"
         );
     }
 }
