@@ -47,8 +47,8 @@
 //!   probe in the Chain Record module.
 //! - [`CardOwnership::stop_disposition`] — the `/stop` acknowledgement's
 //!   three-way answer (#394): a render-owned card is stamped by its owner, a
-//!   yielded card is acked for the quiet true end it can only reach, and every
-//!   other class will never show the stop.
+//!   yielded card is acked with the quiet true end and the resuming Wake it may
+//!   instead reach, and every other class will never show the stop.
 //!
 //! The classification carries the identities the rules compare — the card's
 //! message id, its Turn anchor and its chain identity — so those rules read
@@ -125,9 +125,10 @@ pub(crate) enum StopDisposition {
     /// A render-owned card: its owner stamps 「⏹ 已停止」 on its next tick, and
     /// that stamp IS the acknowledgement — the command sends no reply.
     OwnerStamps,
-    /// A yielded card: it has no render owner and only reaches the quiet true
-    /// end (ADR-0060), so the command acks the deferred settle instead of
-    /// staying silent.
+    /// A yielded card: it has no render owner left, and the stop only decides
+    /// its quiet true end (ADR-0060) — a completion Wake that resumes the turn
+    /// is new work and clears the marker (ADR-0043), so the command acks both
+    /// outcomes instead of staying silent.
     QuietEndAck,
     /// No card, or one whose chain has already spent itself (terminal or
     /// restart-stamped): nothing will ever show the stop, so the command says
@@ -291,8 +292,9 @@ impl CardOwnership {
 
     /// The `/stop` disposition (#394): what the command's acknowledgement
     /// reads. A render-owned card is stamped by its owner on the next tick and
-    /// needs no reply; a yielded card has no render loop left and only settles
-    /// at the quiet true end (ADR-0060), so it is acked; every other class —
+    /// needs no reply; a yielded card has no render loop left and its stop only
+    /// decides the quiet true end (ADR-0060) — a content-ful Wake resumes the
+    /// turn instead — so it is acked with both outcomes; every other class —
     /// no card, a terminal chain, the restart-stamped orphan — can never show
     /// the stop, so the command says nothing ran. The claim half is
     /// deliberately irrelevant: a guard beside the card does not change who

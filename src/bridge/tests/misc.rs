@@ -137,12 +137,12 @@ async fn a_stop_over_a_terminal_card_replies_that_nothing_ran() {
     );
 }
 
-/// A `/stop` over a card that yielded 「⏳ 等待后台任务」 must ack: the Turn has
-/// no render loop, and the card only settles at the quiet true end — after the
-/// last Background Task retires (ADR-0059/0060) — so the command names the
-/// ending that will land then and leaves the card waiting.
+/// A `/stop` over a card that yielded 「⏳ 等待后台任务」 must ack: nothing is
+/// running to interrupt, and the marker only decides the wait's quiet true end
+/// (ADR-0059/0060) — a content-ful Wake resumes the turn instead (#492) — so
+/// the command names both outcomes and leaves the card waiting.
 #[tokio::test]
-async fn a_stop_over_a_waiting_card_acks_the_deferred_settle() {
+async fn a_stop_over_a_waiting_card_acks_both_possible_endings() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
@@ -170,7 +170,14 @@ async fn a_stop_over_a_waiting_card_acks_the_deferred_settle() {
     let texts = platform.texts().await.join("\n");
     assert!(
         texts.contains(STOPPED_WAITING),
-        "a deferred settle must be acked: {texts}"
+        "the wait's stop must be acked: {texts}"
+    );
+    // The ack must not repeat #492's over-promise: the background task keeps
+    // running, and a content-ful Wake resumes the card, so only the quiet path
+    // settles ⏹.
+    assert!(
+        texts.contains("不会被取消") && texts.contains("否则会标记为已停止"),
+        "the ack names both outcomes: {texts}"
     );
     assert_eq!(
         Turn::card_state(&app.cards_handle(), "ses_test").await,

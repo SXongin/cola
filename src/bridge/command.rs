@@ -266,11 +266,16 @@ const NO_SESSION_TO_READ: &str = "当前没有可读取的会话。";
 /// acknowledgement.
 pub(crate) const NO_RUNNING_TASK: &str = "当前没有正在执行的任务。";
 
-/// `/stop` on a card that yielded 「⏳ 等待后台任务」 (ADR-0059/0060): the Turn
-/// has no render loop to stamp the stop promptly, and the card only settles at
-/// the quiet true end — once the last Background Task retires — so the command
-/// acks and names the ending that will land then.
-pub(crate) const STOPPED_WAITING: &str = "⏹ 已停止等待；后台任务结束后卡片会标记为已停止。";
+/// `/stop` on a card that yielded 「⏳ 等待后台任务」 (ADR-0059/0060): nothing is
+/// running to interrupt — upstream treats an idle interrupt as a no-op — and
+/// the wait's background work is not cancelled. The marker the command records
+/// only decides the wait's **quiet true end**: ⏹ 已停止 instead of ✅. A
+/// completion Wake that resumes the turn is new work the marker never owned
+/// (ADR-0043's stale-marker rule), so the card keeps updating in place. The ack
+/// names both outcomes instead of promising a settle only the quiet path
+/// produces (#492).
+pub(crate) const STOPPED_WAITING: &str =
+    "⏹ 已记录停止；后台任务不会被取消，结束后若有后续内容，卡片会继续更新，否则会标记为已停止。";
 
 /// `/compact` on a mapped session: the submit acknowledgement, and the only
 /// thing the command replies — no result is rendered here. The compaction itself
@@ -2100,13 +2105,14 @@ pub(crate) async fn handle_command(
                 // verdict's one classified read (ADR-0070). A render-owned
                 // card (a live Turn, follow or external renderer) is stamped
                 // 「⏹ 已停止」 by that owner on its next tick (#394) and IS the
-                // acknowledgement; a yielded card has no render owner and only
-                // settles at the quiet true end (ADR-0060), so it needs an ack
-                // naming that ending; anything else (no card, a spent chain)
-                // will never show the stop. The pre-stop read is deliberate —
-                // after the interrupt a render-owned card may already be
-                // stamped, and a post-read could not tell that from a card
-                // that was terminal all along.
+                // acknowledgement; a yielded card has no render owner, and its
+                // stop only decides the quiet true end — a content-ful Wake
+                // resumes the turn instead (ADR-0043's stale-marker rule) — so
+                // it needs an ack naming both outcomes; anything else (no card,
+                // a spent chain) will never show the stop. The pre-stop read is
+                // deliberate — after the interrupt a render-owned card may
+                // already be stamped, and a post-read could not tell that from
+                // a card that was terminal all along.
                 let disposition = CardOwnership::read(&handles.flow.cards, &handles.flow.waits, &id)
                     .await
                     .stop_disposition();
