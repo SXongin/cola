@@ -289,9 +289,12 @@ other new-work path) already applies — so the card keeps updating and never
 shows ⏹.
 
 The command's acknowledgement (`STOPPED_WAITING`, `src/bridge/command.rs`) names
-the task that keeps running and the card that keeps updating, instead of
-promising the settle that only the quiet path produces.
+the surviving task and both endings — the card keeps updating when the
+completion resumes it, and settles ⏹ when nothing does — instead of promising
+the latter only for the quiet path.
 `a_stop_over_a_waiting_card_acks_both_possible_endings`
 (`src/bridge/tests/misc.rs`) pins the ack and the untouched waiting card;
-`a_wake_clears_a_stale_stop_marker` (`src/bridge/tests/wake.rs`) drives the same
-`/stop` through the command and then resumes with a content-ful Wake.
+`a_stop_during_the_wait_settles_the_card_as_stopped` (`src/bridge/tests/ledger.rs`)
+drives the same `/stop` through the command and then retires the wait quietly;
+`a_wake_clears_a_stale_stop_marker` (`src/bridge/tests/wake.rs`) drives it into a
+content-ful Wake.

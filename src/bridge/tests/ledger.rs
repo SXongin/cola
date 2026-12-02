@@ -40,6 +40,7 @@ use crate::backend::{
     ToolIdentity, ToolKind, ToolOutput, ToolStatus, TranscriptMessage, Wake, WakeSource,
 };
 use crate::bridge::chain::ChainRecords;
+use crate::bridge::command::STOPPED_WAITING;
 use crate::bridge::test_support::*;
 use crate::bridge::turn::{PromptContext, Turn};
 use crate::feishu::card::CardState;
@@ -4985,9 +4986,15 @@ async fn a_stop_during_the_wait_settles_the_card_as_stopped() {
     context.is_group = true;
     context.requester_open_id = Some(TEST_HOST.to_string());
     yield_one_task_card(&app, &platform, context).await;
-    // The user stops while the card waits: the marker is sticky until a Wake
-    // clears it (a quiet retirement never does).
-    app.stopped_sessions.lock().await.insert("ses_test".to_string());
+    // The user stops while the card waits, through the real command: the ack
+    // names the surviving task and both endings, and the marker it records is
+    // sticky until a Wake clears it (a quiet retirement never does).
+    send_command(&app, "/stop", "msg_stop").await;
+    let texts = platform.texts().await.join("\n");
+    assert!(
+        texts.contains(STOPPED_WAITING),
+        "the waiting card's stop is acked: {texts}"
+    );
 
     script_quiet_true_end(&backend).await;
     spawn_sync(&app);
