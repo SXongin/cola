@@ -485,3 +485,15 @@ Origins: #173, #180, #187, #309, #917, #1023, #1040 (spec), #945; ADR-0004,
 ADR-0014, ADR-0043, ADR-0049, ADR-0059, ADR-0071, ADR-0091, ADR-0100, ADR-0102,
 ADR-0103, ADR-0104.
 
+
+## Amendment (2026-12-02, issue #815): a standalone request card names its Session
+
+A standalone permission or question card is sent rather than inlined on a live
+card, so it can land in a Chat shared by several Sessions (a p2p or group
+lobby) while the reader is looking at another one. Its header subtitle now
+carries the Session's short hash and owning directory — `会话 <hash> · <dir>` —
+on every standalone builder (the ordinary permission and question cards, the
+fallback permission card and its confirmation step, and the uncollectable
+question card). The identity needs no server read, so a repaint (a click's ack,
+a partial answer) neither changes nor drops it. Delivery policy is unchanged:
+this names the card, it does not scope who receives one.

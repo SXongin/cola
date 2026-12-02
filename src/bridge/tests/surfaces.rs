@@ -575,6 +575,37 @@ async fn a_fresh_app_surfaces_a_pending_request_standalone() {
     assert!(raw.contains("per_1"), "{raw}");
 }
 
+/// Issue #815: a standalone card names the Session it belongs to. The asking
+/// Session is mapped to this Chat but is NOT the active one — a p2p lobby
+/// shares one Chat across Sessions, which is exactly where a nameless card
+/// looks like it came from nowhere.
+#[tokio::test]
+async fn a_standalone_card_names_the_session_it_belongs_to() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permission(perm_request("per_1", "ses_asking", "ls -la"));
+    let backend = Arc::new(backend);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(test_config(&session_file), backend.clone(), platform.clone()).unwrap());
+    // Seeded last is the lobby's active Session; the requester stays mapped
+    // beside it, as a `/switch`ed-away Session does.
+    seed_session(&app, "ses_asking", "/work/proj").await;
+    seed_session(&app, "ses_current", "/work/proj").await;
+
+    sweep(&app.permission, &app).await;
+
+    let posted = posted_cards(&platform).await;
+    assert_eq!(posted.len(), 1, "one standalone card for the asking Session");
+    assert_eq!(
+        posted[0]["header"]["subtitle"]["content"].as_str(),
+        Some("会话 asking · /work/proj"),
+        "the card names its own Session, not the active one: {}",
+        card_text(&posted[0])
+    );
+}
+
 /// ADR-0100 regression: taking a session over no longer embeds/claims its
 /// pending requests, so the sweep is the ONLY surface for them. An unmapped
 /// session's request is listed (its directory is known through a mapped

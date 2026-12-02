@@ -5,7 +5,7 @@ use crate::backend::types::{PermissionDecision, UncollectableReason};
 use super::budget::SurfaceBudget;
 use super::clip;
 use super::sanitize::CardMarkdown;
-use super::shell::card_shell;
+use super::shell::{card_shell, card_shell_with_subtitle};
 use super::tool_render::json_escaped_len;
 
 /// A single-select question with more options than this collapses them all
@@ -33,6 +33,11 @@ const CUSTOM_ANSWER_LABEL_CHARS: usize = 20;
 /// `always`); the card says "按服务端提供的范围" rather than claiming session
 /// for a permanent offer.
 pub(crate) const ALWAYS_SCOPE_NOTE: &str = "🔁 始终允许：按服务端提供的范围记住该选择";
+
+/// How many characters a standalone card's Session identity line may carry.
+/// Wide enough for the short hash plus an ordinary absolute directory; a
+/// deeper path is clipped `…` at its end, and the hash (first) survives.
+const SESSION_SUBTITLE_MAX_CHARS: usize = 120;
 
 use super::vocab::PERMISSION_ASK;
 
@@ -149,7 +154,35 @@ pub fn build_permission_card(
         decision,
         target_digest,
     ));
-    card_shell("🔐 权限请求", "orange", elements)
+    let subtitle = session_identity_line(session_id, directory);
+    card_shell_with_subtitle("🔐 权限请求", "orange", subtitle.as_deref(), elements)
+}
+
+/// The identity line a **standalone** request card carries (issue #815): the
+/// Session's short hash and owning directory. A Chat can hold several Sessions
+/// (a p2p lobby, a group lobby), so a card that was sent rather than inlined
+/// on a live card otherwise looks like it came from nowhere. The streaming
+/// card's subtitle already names its Session, which is why only the standalone
+/// builders use this.
+///
+/// The short hash is the one `/switch` and the topic notices already display,
+/// and it resolves when pasted into `resolve_session`; the title is deliberately
+/// not read here, because every repaint (a click's ack, a partial answer) would
+/// pay a `session_info` round trip for a line that could then change between
+/// paints. An empty Session id (a request with no Session behind it) has
+/// nothing to name, and the header gets no blank subtitle.
+pub(crate) fn session_identity_line(session_id: &str, directory: &str) -> Option<String> {
+    if session_id.is_empty() {
+        return None;
+    }
+    let tail = crate::bridge::display::id_tail(session_id);
+    let directory = directory.trim();
+    let line = if directory.is_empty() {
+        format!("会话 {tail}")
+    } else {
+        format!("会话 {tail} · {directory}")
+    };
+    Some(clip::clip(&line).cut(SurfaceBudget::chars(SESSION_SUBTITLE_MAX_CHARS)))
 }
 
 /// The risk paragraph the fallback card and its confirmation step share when
@@ -342,7 +375,13 @@ pub(crate) fn build_fallback_permission_card(
         target_digest,
         loss,
     ));
-    card_shell(FALLBACK_PERMISSION_HEADER, "orange", elements)
+    let subtitle = session_identity_line(session_id, directory);
+    card_shell_with_subtitle(
+        FALLBACK_PERMISSION_HEADER,
+        "orange",
+        subtitle.as_deref(),
+        elements,
+    )
 }
 
 /// Build the second-step confirmation card: the same summary and risk, then
@@ -399,9 +438,11 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "loss": loss.key(),
         "permission_decision": surface.callback_key(),
     });
-    card_shell(
+    let subtitle = session_identity_line(session_id, directory);
+    card_shell_with_subtitle(
         FALLBACK_PERMISSION_CONFIRM_HEADER,
         "red",
+        subtitle.as_deref(),
         vec![
             json!({ "tag": "markdown", "content": body }),
             json!({
@@ -1522,7 +1563,8 @@ pub fn build_question_card(
     } else {
         format!("❓ {title}")
     };
-    card_shell(&header, "blue", elements)
+    let subtitle = session_identity_line(session_id, directory);
+    card_shell_with_subtitle(&header, "blue", subtitle.as_deref(), elements)
 }
 
 /// The header of a directory-owned Location Form card (ADR-0103).
@@ -1769,7 +1811,8 @@ pub fn build_uncollectable_card(
         Some(UncollectableReason::ActionRequired) => "❓ 需要在客户端处理",
         _ => UNCOLLECTABLE_HEADER,
     };
-    card_shell(header, "orange", elements)
+    let subtitle = session_identity_line(&req.session_id, directory);
+    card_shell_with_subtitle(header, "orange", subtitle.as_deref(), elements)
 }
 
 #[cfg(test)]
@@ -2820,6 +2863,142 @@ mod tests {
         let autoaccept = values.iter().find(|v| v["reply"] == "autoaccept").unwrap();
         assert_eq!(autoaccept["session_id"], "ses_abc");
         assert_eq!(autoaccept["request_id"], "per_123");
+    }
+
+    /// Issue #815: a standalone permission card says which Session it belongs
+    /// to, so a card from a Session the reader is not looking at cannot look
+    /// like it came from nowhere in a shared Chat.
+    #[test]
+    fn a_standalone_permission_card_names_its_session() {
+        let card = build_permission_card(
+            "ses_dc9f9ae6cffeF3r1JsqbJCdDmL",
+            "per_1",
+            "body",
+            "/root/workspace/dev/cola",
+            true,
+            PermissionDecision::Ordinary,
+            None,
+        );
+        assert_eq!(
+            card["header"]["subtitle"]["content"].as_str(),
+            Some("会话 dc9f9ae · /root/workspace/dev/cola"),
+            "{card}"
+        );
+    }
+
+    /// The same identity on the standalone question card: the header carries
+    /// the model's title, so only the subtitle can name the Session.
+    #[test]
+    fn a_standalone_question_card_names_its_session() {
+        let card = build_question_card(
+            "选择目录",
+            "que_1",
+            "ses_dc9f9ae6cffeF3r1JsqbJCdDmL",
+            &[many_option_question()],
+            "/root/workspace/dev/cola",
+            &[None],
+            &[false],
+            0,
+            &[],
+        );
+        assert_eq!(
+            card["header"]["subtitle"]["content"].as_str(),
+            Some("会话 dc9f9ae · /root/workspace/dev/cola"),
+            "{card}"
+        );
+    }
+
+    /// The fallback permission card is standalone by construction (ADR-0102),
+    /// and its second step replaces the first through the click ack: both
+    /// steps keep the Session identity, or the identity would vanish on
+    /// confirmation.
+    #[test]
+    fn a_fallback_permission_card_keeps_its_session_on_both_steps() {
+        let first = build_fallback_permission_card(
+            "ses_dc9f9ae6cffeF3r1JsqbJCdDmL",
+            "per_1",
+            "/root/workspace/dev/cola",
+            "summary",
+            true,
+            PermissionDecision::Ordinary,
+            1,
+            FallbackLoss::NotDelivered,
+        );
+        let confirm = build_fallback_permission_confirm_card(
+            "ses_dc9f9ae6cffeF3r1JsqbJCdDmL",
+            "per_1",
+            "/root/workspace/dev/cola",
+            "summary",
+            1,
+            "once",
+            PermissionDecision::Ordinary,
+            true,
+            FallbackLoss::NotDelivered,
+        );
+        for card in [&first, &confirm] {
+            assert_eq!(
+                card["header"]["subtitle"]["content"].as_str(),
+                Some("会话 dc9f9ae · /root/workspace/dev/cola"),
+                "{card}"
+            );
+        }
+    }
+
+    /// A request whose Session id is empty has nothing to name, and the header
+    /// gains no empty subtitle element.
+    #[test]
+    fn a_session_less_request_card_has_no_subtitle() {
+        let card = build_permission_card(
+            "",
+            "per_1",
+            "body",
+            "/w",
+            true,
+            PermissionDecision::Ordinary,
+            None,
+        );
+        assert!(
+            card["header"].get("subtitle").is_none(),
+            "no identity for a session-less request: {card}"
+        );
+    }
+
+    /// The identity line is a header strip, not a body: a deep directory is
+    /// clipped within its own budget, and the hash stays readable because it
+    /// is written first.
+    #[test]
+    fn a_long_session_identity_stays_within_the_subtitle_budget() {
+        let directory = format!("/root/{}", "nested/".repeat(40));
+        let subtitle = session_identity_line("ses_dc9f9ae6cffeF3r1JsqbJCdDmL", &directory)
+            .expect("a session names itself");
+        assert_eq!(
+            subtitle.chars().count(),
+            SESSION_SUBTITLE_MAX_CHARS + 1,
+            "the budget plus its `…` marker: {subtitle:?}"
+        );
+        assert!(
+            subtitle.starts_with("会话 dc9f9ae · /root/") && subtitle.ends_with('…'),
+            "the hash and the path's head survive: {subtitle:?}"
+        );
+    }
+
+    /// The uncollectable question card is a standalone surface too, so it
+    /// carries the same identity line as the answerable one.
+    #[test]
+    fn a_standalone_uncollectable_card_names_its_session() {
+        let request = crate::backend::types::QuestionRequest {
+            id: "req_1".into(),
+            session_id: "ses_dc9f9ae6cffeF3r1JsqbJCdDmL".into(),
+            title: "Approve the new thing?".into(),
+            uncollectable: Some(UncollectableReason::ActionRequired),
+            ..Default::default()
+        };
+        let card = build_uncollectable_card(&request, "/root/workspace/dev/cola");
+        assert_eq!(
+            card["header"]["subtitle"]["content"].as_str(),
+            Some("会话 dc9f9ae · /root/workspace/dev/cola"),
+            "{card}"
+        );
     }
 
     /// A request whose backend did not advertise a session-scoped decision

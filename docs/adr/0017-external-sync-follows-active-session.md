@@ -43,3 +43,10 @@ Permission and question cards still deliver to any mapped session (via
 `resolve_card_target`), so a blocked external run on a historical session can
 still pop a card into the lobby. Scoping those follows the future multi-user
 resource-management work (roles, "can I continue someone else's session").
+
+## Update (2026-12-02, issue #815)
+
+Such a card is no longer anonymous. A standalone permission/question card
+carries the Session's short hash and directory in its header subtitle
+(ADR-0038, "Amendment (2026-12-02, issue #815)"), so a card from a historical
+session is attributable even though the delivery policy above is unchanged.
