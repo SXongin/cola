@@ -47,6 +47,7 @@ use crate::backend::{
     SessionTranscript, ShellEnd, ShellRuntime, StepFinish, TextPart, ToolCall, ToolIdentity, ToolOutput,
     ToolStatus, TranscriptMessage, Wake, WakeSource,
 };
+use crate::bridge::command::STOPPED_WAITING;
 use crate::bridge::test_support::*;
 use crate::bridge::turn::{CardOwnership, ContinuationFacts, Turn};
 use crate::feishu::card::CardState;
@@ -3189,10 +3190,12 @@ async fn a_second_wake_resumes_the_same_card_again() {
     );
 }
 
-/// A `/stop` from BEFORE the Wake is not the resumed run's ending — the marker
-/// is cleared when the continuation arms (the same rule a fresh Turn applies,
-/// ADR-0043), so "a later Wake continues on a new card" holds after a stop. A
-/// stop landing after the arm still finalizes ⏹ (the test above).
+/// A `/stop` over a still-waiting card is not the ending of the Wake that
+/// follows: nothing was running to interrupt, so the command only records the
+/// marker and acks both possible endings (#492), and the marker is cleared when
+/// the continuation arms — the same rule a fresh Turn applies (ADR-0043). So
+/// "a later Wake continues on a new card" holds after a stop. A stop landing
+/// after the arm still finalizes ⏹ (the test above).
 #[tokio::test]
 async fn a_wake_clears_a_stale_stop_marker() {
     let _wd = test_work_dir();
@@ -3201,9 +3204,24 @@ async fn a_wake_clears_a_stale_stop_marker() {
     Turn::run(&app.turn_handles(), ctx("ses_test", "跑一下 CI"))
         .await
         .unwrap();
-    // The operator stopped the (already idle) session before the Wake arrived:
-    // the marker is sticky until a Turn — or this Wake — starts new work.
-    app.stopped_sessions.lock().await.insert("ses_test".to_string());
+    // The operator stops the still-waiting card: the interrupt is a no-op
+    // upstream, so the ack names the quiet true end AND the resuming Wake it
+    // may instead reach, and the card stays waiting.
+    send_command(&app, "/stop", "msg_stop").await;
+    assert!(
+        app.stopped_sessions.lock().await.contains("ses_test"),
+        "the stop records its marker"
+    );
+    let texts = platform.texts().await.join("\n");
+    assert!(
+        texts.contains(STOPPED_WAITING),
+        "the waiting card is acked: {texts}"
+    );
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Waiting),
+        "the command does not restamp the waiting card — the quiet end or its Wake does"
+    );
 
     script_transcript(
         &backend,
@@ -3215,8 +3233,8 @@ async fn a_wake_clears_a_stale_stop_marker() {
     .await;
 
     spawn_sync(&app);
-    // The waiting card is not ✅; the resumed text ties the wait to the
-    // continuation that answers the stale-marker rule under test.
+    // The waiting card is not ✅ on its own; the resumed text ties the wait to
+    // the continuation that answers the stale-marker rule under test.
     wait_for_card_update(
         &platform,
         "the continuation's done card",
@@ -3225,6 +3243,10 @@ async fn a_wake_clears_a_stale_stop_marker() {
     )
     .await;
 
+    assert!(
+        !app.stopped_sessions.lock().await.contains("ses_test"),
+        "the Wake that started new work clears the stale marker"
+    );
     let last = platform.updated_cards().await.last().cloned().unwrap();
     assert!(
         !card_header(&last).contains("已停止"),

@@ -276,3 +276,21 @@ terminal, neither 完成 nor 出错.
 Origins: #244, #246, #247, #249, #284, #386, #391 (spec), #394, #602, #945, #999,
 #1056; ADR-0014, ADR-0026, ADR-0038, ADR-0050, ADR-0059, ADR-0063, ADR-0071,
 ADR-0074, ADR-0092, ADR-0100, ADR-0109.
+
+## Amendment (2026-12-02, #492): a stop over a yielded card decides only the quiet end
+
+`/stop` on a card that yielded 「⏳ 等待后台任务」 has no live run to interrupt —
+OpenCode treats an idle interrupt as a no-op — and does not cancel the
+background work still running. The marker it records therefore decides only how
+the wait's **quiet true end** settles: ⏹ 已停止 instead of ✅ (ADR-0060). A
+shell/subagent completion **Wake** that resumes the turn in place is new work
+the marker never owned — the same stale-marker rule a fresh Turn (and every
+other new-work path) already applies — so the card keeps updating and never
+shows ⏹.
+
+The command's acknowledgement (`STOPPED_WAITING`, `src/bridge/command.rs`) names
+both outcomes instead of promising the settle that only the quiet path
+produces. `a_stop_over_a_waiting_card_acks_both_possible_endings`
+(`src/bridge/tests/misc.rs`) pins the ack and the untouched waiting card;
+`a_wake_clears_a_stale_stop_marker` (`src/bridge/tests/wake.rs`) drives the same
+`/stop` through the command and then resumes with a content-ful Wake.
