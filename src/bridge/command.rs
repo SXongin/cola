@@ -269,13 +269,11 @@ pub(crate) const NO_RUNNING_TASK: &str = "当前没有正在执行的任务。";
 /// `/stop` on a card that yielded 「⏳ 等待后台任务」 (ADR-0059/0060): nothing is
 /// running to interrupt — upstream treats an idle interrupt as a no-op — and
 /// the wait's background work is not cancelled. The marker the command records
-/// only decides the wait's **quiet true end**: ⏹ 已停止 instead of ✅. A
+/// only decides the wait's **quiet true end** (⏹ 已停止 instead of ✅); a
 /// completion Wake that resumes the turn is new work the marker never owned
 /// (ADR-0043's stale-marker rule), so the card keeps updating in place. The ack
-/// names both outcomes instead of promising a settle only the quiet path
-/// produces (#492).
-pub(crate) const STOPPED_WAITING: &str =
-    "⏹ 已记录停止；后台任务不会被取消，结束后若有后续内容，卡片会继续更新，否则会标记为已停止。";
+/// names the task that keeps running and the card that keeps updating (#492).
+pub(crate) const STOPPED_WAITING: &str = "⏹ 已记录停止；后台任务不会被取消，完成后卡片会继续更新。";
 
 /// `/compact` on a mapped session: the submit acknowledgement, and the only
 /// thing the command replies — no result is rendered here. The compaction itself
@@ -2108,8 +2106,9 @@ pub(crate) async fn handle_command(
                 // acknowledgement; a yielded card has no render owner, and its
                 // stop only decides the quiet true end — a content-ful Wake
                 // resumes the turn instead (ADR-0043's stale-marker rule) — so
-                // it needs an ack naming both outcomes; anything else (no card,
-                // a spent chain) will never show the stop. The pre-stop read is
+                // it needs an ack naming the task that keeps running and the
+                // card that keeps updating; anything else (no card, a spent
+                // chain) will never show the stop. The pre-stop read is
                 // deliberate — after the interrupt a render-owned card may
                 // already be stamped, and a post-read could not tell that from
                 // a card that was terminal all along.

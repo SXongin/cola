@@ -173,11 +173,11 @@ async fn a_stop_over_a_waiting_card_acks_both_possible_endings() {
         "the wait's stop must be acked: {texts}"
     );
     // The ack must not repeat #492's over-promise: the background task keeps
-    // running, and a content-ful Wake resumes the card, so only the quiet path
-    // settles ⏹.
+    // running and the card keeps updating; the old "会标记为已停止" promise only
+    // holds for the quiet path.
     assert!(
-        texts.contains("不会被取消") && texts.contains("否则会标记为已停止"),
-        "the ack names both outcomes: {texts}"
+        texts.contains("不会被取消") && texts.contains("卡片会继续更新"),
+        "the ack names the surviving task and the updating card: {texts}"
     );
     assert_eq!(
         Turn::card_state(&app.cards_handle(), "ses_test").await,
