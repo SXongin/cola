@@ -36,9 +36,10 @@
 //!   carries becomes its percent-encoded octet, and an unbalanced parenthesis
 //!   in the destination is backslash-escaped — CommonMark resolves it to the
 //!   same target. A `<uri>` that is already a link's destination
-//!   (`[a](<https://x>)`, `[a]: <https://x>`) keeps the escape: the explicit
-//!   link would land inside the destination and break the link the author
-//!   wrote.
+//!   (`[a](<https://x>)`, `[a]: <https://x>`) is normalized to a plain
+//!   destination instead (#1235): Feishu does not implement CommonMark's
+//!   angle-bracket form, so the escaped `<` decodes back to a bogus target and
+//!   a tap opens an external app rather than the authored URL.
 //! - markdown images outside code become plain links (an image key must be
 //!   uploaded by the app; the model cannot hold one, so `![…](…)` is always an
 //!   invalid key),
@@ -107,12 +108,12 @@ pub(crate) fn sanitize_markdown(text: &str) -> String {
 
 /// The JSON-string bytes the card will carry for `text`: the same per-line
 /// content pass [`CardMarkdown::clean`] applies — an autolink becomes an
-/// explicit link, a `<uri>` that is an authored link's destination keeps the
-/// escape, an image collapses to a link, any other `<` becomes the five-byte
-/// `&#60;` — applied first, then the text encoded as a JSON string value by
-/// [`serde_json`] — so control characters (`\u0000` costs six), quotes,
-/// backslashes and non-ASCII are measured by the encoder that will write them,
-/// with no per-character table to keep in sync.
+/// explicit link, a `<uri>` that is an authored link's destination becomes a
+/// plain destination, an image collapses to a link, any other `<` becomes the
+/// five-byte `&#60;` — applied first, then the text encoded as a JSON string
+/// value by [`serde_json`] — so control characters (`\u0000` costs six),
+/// quotes, backslashes and non-ASCII are measured by the encoder that will
+/// write them, with no per-character table to keep in sync.
 ///
 /// A pure function of the text. One deliberate over-charge keeps it an upper
 /// bound, the safe side for a per-row cap or a splitter, which must never
@@ -138,10 +139,11 @@ pub(crate) fn serialized_len(text: &str) -> usize {
 /// [`serialized_len`]'s content expansion: the same per-line pass
 /// [`CardMarkdown::clean`] applies and the same cross-line link state it keeps,
 /// so a `<uri>` that is already an authored link's destination is measured as
-/// the escape the card carries, not as a duplicated link. Two deliberate
-/// over-charges keep it an upper bound (the safe direction for a size cap): a
-/// line inside a fenced block is charged `<` escapes though the card renders
-/// it verbatim, and a table the card would fence is charged escaped rows.
+/// the plain destination the card carries, not as a duplicated link. Two
+/// deliberate over-charges keep it an upper bound (the safe direction for a
+/// size cap): a line inside a fenced block is charged `<` escapes though the
+/// card renders it verbatim, and a table the card would fence is charged
+/// escaped rows.
 fn expand_angle_brackets(text: &str) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
@@ -828,7 +830,13 @@ fn escape_line_with(line: &str, destination_open: bool, label_carry: usize) -> S
             } else if (destination_open && line[..i].trim_matches([' ', '\t']).is_empty())
                 || is_link_destination(line, i, label_carry)
             {
-                (Cow::Borrowed(LESS_THAN_ESCAPE), i + 1)
+                // An authored pointy link destination: normalize it to the
+                // plain form Feishu parses (#1235), or keep the escape when it
+                // does not close on this line.
+                match pointy_destination(line, i) {
+                    Some((end, destination)) => (Cow::Owned(destination), end),
+                    None => (Cow::Borrowed(LESS_THAN_ESCAPE), i + 1),
+                }
             } else {
                 angle_expansion(line, i)
             };
@@ -914,10 +922,8 @@ fn autolink_span(text: &str, start: usize) -> Option<(usize, String)> {
 /// label shows the URI unchanged, so a markdown-significant character becomes
 /// its numeric entity — `|` included, which would otherwise split a table cell
 /// (the platform decodes the entity back as text, as the ledger's labels
-/// already rely on). The destination drops a character no URI may carry as its
-/// percent-encoded octet, backslash-escapes an unbalanced parenthesis —
-/// CommonMark's own destination escape — and leaves the rest verbatim, so the
-/// target is byte-for-byte the authored URI wherever the grammar allows it.
+/// already rely on). The destination keeps the authored target wherever the URI
+/// grammar allows it (see [`push_destination`]).
 fn explicit_link(uri: &str) -> String {
     let mut link = String::with_capacity(uri.len() * 2 + 5);
     link.push('[');
@@ -936,19 +942,65 @@ fn explicit_link(uri: &str) -> String {
         }
     }
     link.push_str("](");
+    push_destination(&mut link, uri);
+    link.push(')');
+    link
+}
+
+/// Append `uri` as a markdown link destination that resolves to the authored
+/// target: a character the URI grammar carries is emitted verbatim, an
+/// unbalanced parenthesis is backslash-escaped (CommonMark's own destination
+/// escape, which the renderer unescapes to the same target), and any other
+/// character — whitespace included — becomes its percent-encoded octets.
+fn push_destination(out: &mut String, uri: &str) {
     let balanced = balanced_parens(uri);
     for c in uri.chars() {
         match c {
             '(' | ')' if !balanced => {
-                link.push('\\');
-                link.push(c);
+                out.push('\\');
+                out.push(c);
             }
-            c if is_uri_char(c) => link.push(c),
-            c => push_percent_encoded(&mut link, c),
+            c if is_uri_char(c) => out.push(c),
+            c => push_percent_encoded(out, c),
         }
     }
-    link.push(')');
-    link
+}
+
+/// The authored pointy link destination starting at `start` (a `<`) as the plain
+/// destination Feishu's card markdown parses (#1235): the byte offset just past
+/// the closing `>` and the replacement. The platform does not implement
+/// CommonMark's angle-bracket form — it decodes the escaped `<` back and its
+/// destination parser then produces a bogus target, so a tap tries an external
+/// app. A backslash escapes only an ASCII punctuation character (§2.4); before
+/// anything else it is literal destination content. `None` when no `>` closes
+/// the destination on this line, where the caller keeps the `<` escape.
+fn pointy_destination(text: &str, start: usize) -> Option<(usize, String)> {
+    let mut raw = String::new();
+    let mut i = start + 1;
+    while i < text.len() {
+        let c = text[i..].chars().next().expect("index on a char boundary");
+        i += c.len_utf8();
+        match c {
+            '>' => {
+                let mut destination = String::with_capacity(raw.len());
+                push_destination(&mut destination, &raw);
+                return Some((i, destination));
+            }
+            '\\' => {
+                let escaped = text[i..].chars().next()?;
+                i += escaped.len_utf8();
+                // CommonMark strips the backslash only before ASCII
+                // punctuation; `\q` is a literal backslash and `q`, so the
+                // target keeps both rather than silently losing the former.
+                if !escaped.is_ascii_punctuation() {
+                    raw.push('\\');
+                }
+                raw.push(escaped);
+            }
+            _ => raw.push(c),
+        }
+    }
+    None
 }
 
 /// Append `c` as the percent-encoded octets of its UTF-8 bytes: the canonical
@@ -1056,9 +1108,10 @@ fn ends_definition_label(label_carry: usize, text: &str) -> bool {
 }
 
 /// Whether the `<` at `start` is already the destination of an authored link —
-/// `[a](<https://x>)` or a reference definition's `[a]: <https://x>` — where
-/// the rewrite would put link syntax inside the destination and break it. The
-/// escape leaves the pointy destination intact once the platform decodes it.
+/// `[a](<https://x>)` or a reference definition's `[a]: <https://x>` — so it is
+/// normalized to a plain destination instead of an autolink rewrite (which
+/// would put link syntax inside the destination and break the link the author
+/// wrote).
 fn is_link_destination(text: &str, start: usize, label_carry: usize) -> bool {
     let before = text[..start].trim_end_matches([' ', '\t']);
     // Inline link: a label's `](` immediately before the destination's `<`.
@@ -1297,26 +1350,27 @@ mod tests {
         // the second span is the authored link's destination.
         assert_eq!(
             escape_line(r"\<https://x/[a>](<https://example.com/y>)"),
-            r"\&#60;https://x/[a>](&#60;https://example.com/y>)"
+            r"\&#60;https://x/[a>](https://example.com/y)"
         );
     }
 
-    /// A `<url>` that is already a link's DESTINATION keeps the escape: the
-    /// explicit link syntax would land inside the destination and break the
-    /// authored link. A bare autolink in prose parentheses is still rewritten.
+    /// A `<url>` that is already a link's DESTINATION is normalized to the
+    /// plain form (#1235): Feishu does not implement CommonMark's angle-bracket
+    /// destination, so the escaped `<` decodes back to a bogus external-app
+    /// target. A bare autolink in prose parentheses is still rewritten.
     #[test]
-    fn an_autolink_inside_a_link_destination_keeps_the_escape() {
+    fn an_authored_link_destination_is_normalized() {
         assert_eq!(
             escape_line("[docs](<https://example.com/x>)"),
-            "[docs](&#60;https://example.com/x>)"
+            "[docs](https://example.com/x)"
         );
         assert_eq!(
             escape_line("[docs]( <https://example.com/x>)"),
-            "[docs]( &#60;https://example.com/x>)"
+            "[docs]( https://example.com/x)"
         );
         assert_eq!(
             escape_line("[docs]: <https://example.com/x>"),
-            "[docs]: &#60;https://example.com/x>"
+            "[docs]: https://example.com/x"
         );
         assert_eq!(
             escape_line("见 (<https://example.com/x>)"),
@@ -1325,7 +1379,7 @@ mod tests {
         // An empty label is still a link label.
         assert_eq!(
             escape_line("[](<https://example.com/x>)"),
-            "[](&#60;https://example.com/x>)"
+            "[](https://example.com/x)"
         );
         // A `](` with no `[` opener is prose, not a link: the autolink is real —
         // including after a link that already closed.
@@ -1353,18 +1407,18 @@ mod tests {
     }
 
     /// CommonMark allows one line ending in a link destination's gap: a `<uri>`
-    /// opening the line after `](` is still that link's destination and keeps
-    /// the escape. A line that only looks similar — the gap closed on an
+    /// opening the line after `](` is still that link's destination and is
+    /// normalized. A line that only looks similar — the gap closed on an
     /// earlier line — is prose again.
     #[test]
-    fn an_autolink_destination_on_the_next_line_keeps_the_escape() {
+    fn an_autolink_destination_on_the_next_line_is_normalized() {
         assert_eq!(
             CardMarkdown::new().clean("[docs](\n<https://example.com/x>)"),
-            "[docs](\n&#60;https://example.com/x>)"
+            "[docs](\nhttps://example.com/x)"
         );
         assert_eq!(
             CardMarkdown::new().clean("[docs](  \n  <https://example.com/x> )"),
-            "[docs](  \n  &#60;https://example.com/x> )"
+            "[docs](  \n  https://example.com/x )"
         );
         assert_eq!(
             CardMarkdown::new().clean("<https://example.com/x>\n见 <https://example.com/y>"),
@@ -1380,17 +1434,17 @@ mod tests {
         // makes the second line's `](` a destination.
         assert_eq!(
             CardMarkdown::new().clean("[docs\nmore](<https://example.com/x>)"),
-            "[docs\nmore](&#60;https://example.com/x>)"
+            "[docs\nmore](https://example.com/x)"
         );
         // A reference definition's destination may also open the next line,
         // and its label may itself span lines.
         assert_eq!(
             CardMarkdown::new().clean("[a]:\n<https://example.com/x>"),
-            "[a]:\n&#60;https://example.com/x>"
+            "[a]:\nhttps://example.com/x"
         );
         assert_eq!(
             CardMarkdown::new().clean("[foo\nbar]: <https://example.com/x>"),
-            "[foo\nbar]: &#60;https://example.com/x>"
+            "[foo\nbar]: https://example.com/x"
         );
         // A definition must start its line: the same brackets mid-line leave
         // the autolink to rewrite.
@@ -1442,17 +1496,80 @@ mod tests {
         );
     }
 
-    /// An authored link destination is measured as the escape the card writes,
-    /// not as a duplicated link: over-charging it truncates a compaction
-    /// summary whose rendered body fits (#1233 gate, round 3).
+    /// An authored link destination is measured exactly as the card writes it —
+    /// normalized to the plain form (#1235), not as an escape or a duplicated
+    /// link.
     #[test]
-    fn serialized_len_measures_a_link_destination_as_the_escape() {
+    fn serialized_len_measures_a_link_destination_as_the_normalized_form() {
         let text = "[文](<https://x/中文>)";
         let cleaned = CardMarkdown::new().clean(text);
-        assert!(cleaned.contains("(&#60;https"), "{cleaned}");
+        assert_eq!(cleaned, "[文](https://x/中文)");
         assert_eq!(
             serialized_len(text),
             serde_json::to_string(&cleaned).unwrap().len() - 2
+        );
+    }
+
+    /// A pointy link destination is normalized to the plain form Feishu parses
+    /// (issue #1235): the platform does not implement CommonMark's
+    /// angle-bracket destination, so the escaped `<` decodes back and a tap
+    /// opens a bogus external app instead of the authored URL.
+    #[test]
+    fn an_authored_pointy_link_destination_is_normalized() {
+        assert_eq!(
+            CardMarkdown::new().clean("[docs](<https://example.com/dest>)"),
+            "[docs](https://example.com/dest)"
+        );
+        // A reference definition normalizes the same way — and is never
+        // rewritten into a nested link inside the destination.
+        assert_eq!(
+            CardMarkdown::new().clean("[docs]: <https://example.com/dest>"),
+            "[docs]: https://example.com/dest"
+        );
+        // A destination on the line after `](` is the same link.
+        assert_eq!(
+            CardMarkdown::new().clean("[docs](\n<https://example.com/dest>)"),
+            "[docs](\nhttps://example.com/dest)"
+        );
+        // A destination the URI grammar does not carry is percent-encoded (a
+        // space included), and an unbalanced parenthesis is backslash-escaped,
+        // so the target stays the authored resource. A non-ASCII character an
+        // IRI carries stays verbatim (`is_uri_char`).
+        assert_eq!(
+            CardMarkdown::new().clean("[文档](<https://example.com/中文 路径>)"),
+            "[文档](https://example.com/中文%20路径)"
+        );
+        assert_eq!(
+            CardMarkdown::new().clean("[a](<https://example.com/a)b>)"),
+            "[a](https://example.com/a\\)b)"
+        );
+        // A backslash-escaped `>` inside the destination is content, not its
+        // end, and is percent-encoded like any character a URI cannot carry.
+        assert_eq!(
+            CardMarkdown::new().clean(r"[a](<https://example.com/a\>b>)"),
+            "[a](https://example.com/a%3Eb)"
+        );
+        // Only ASCII punctuation may be backslash-escaped (CommonMark §2.4):
+        // before anything else the backslash is literal destination content, so
+        // the target keeps it (encoded) instead of silently dropping it.
+        assert_eq!(
+            CardMarkdown::new().clean(r"[a](<https://example.com/a\q>)"),
+            "[a](https://example.com/a%5Cq)"
+        );
+        // An unterminated pointy destination closes on no line: the `<` keeps
+        // its escape rather than inventing a target.
+        assert_eq!(
+            CardMarkdown::new().clean("[a](<https://example.com/x"),
+            "[a](&#60;https://example.com/x"
+        );
+        // Code contexts keep the authored text unchanged.
+        assert_eq!(
+            CardMarkdown::new().clean("```\n[a](<https://example.com/x>)\n```"),
+            "```\n[a](<https://example.com/x>)\n```"
+        );
+        assert_eq!(
+            CardMarkdown::new().clean("`[a](<https://example.com/x>)`"),
+            "`[a](<https://example.com/x>)`"
         );
     }
 
