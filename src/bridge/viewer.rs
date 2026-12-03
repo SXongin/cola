@@ -635,6 +635,100 @@ async fn retire_rich_message(
     }
 }
 
+/// How long one rate-limited rich-text edit waits before its single retry
+/// (issue #1205). The per-message **frequency limit** is a short update window,
+/// and the viewer edits the message only on explicit re-reads, so the burst
+/// that trips it is a double click — not the render loop's repeated PATCHes
+/// that ADR-0114's longer arrival window covers. One short wait is enough: a
+/// longer exponential schedule would only delay a click-driven card, with no
+/// background queue to absorb the wait.
+const RICH_EDIT_RATE_LIMIT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What one rich-text edit attempt proved about the carried message.
+enum RichEditAttempt {
+    /// The new body landed.
+    Updated,
+    /// The message's edit budget is spent; the caller sends a fresh copy.
+    BudgetSpent,
+    /// The edit did not land and will not on this attempt: keep the old copy.
+    Failed,
+    /// The frequency limit refused it; nothing was written, so a retry is safe.
+    RateLimited,
+}
+
+/// What a rich-text edit settled on after the rate-limit retry.
+enum RichEdit {
+    Updated,
+    BudgetSpent,
+    Failed,
+}
+
+/// One bounded edit attempt. A plain refusal, an ambiguous error and a timeout
+/// all end the refresh; only the frequency limit is retryable (issue #1205).
+async fn edit_rich_once(
+    platform: &Arc<dyn Platform>,
+    message_id: &str,
+    content: &serde_json::Value,
+    timeout_ms: u64,
+) -> RichEditAttempt {
+    match crate::bridge::bounded_call(
+        "viewer Rich Text Message edit",
+        timeout_ms,
+        platform.edit_message(message_id, "post", content),
+    )
+    .await
+    {
+        Some(Ok(crate::feishu::MessageEditOutcome::Updated)) => RichEditAttempt::Updated,
+        Some(Ok(crate::feishu::MessageEditOutcome::EditLimitReached)) => RichEditAttempt::BudgetSpent,
+        Some(Ok(crate::feishu::MessageEditOutcome::RateLimited)) => RichEditAttempt::RateLimited,
+        Some(Ok(crate::feishu::MessageEditOutcome::Refused)) => {
+            tracing::warn!(
+                "viewer Rich Text Message edit refused for {message_id}; keeping the existing copy"
+            );
+            RichEditAttempt::Failed
+        }
+        Some(Err(error)) => {
+            tracing::warn!("viewer Rich Text Message edit failed: {error}");
+            RichEditAttempt::Failed
+        }
+        None => RichEditAttempt::Failed,
+    }
+}
+
+/// Edit the carried message, retrying the frequency limit exactly once
+/// (issue #1205). The limit proves nothing was written, so the identical body
+/// is safe to send again; every other failure keeps the existing copy.
+async fn edit_rich_with_retry(
+    platform: &Arc<dyn Platform>,
+    message_id: &str,
+    content: &serde_json::Value,
+    timeout_ms: u64,
+) -> RichEdit {
+    match edit_rich_once(platform, message_id, content, timeout_ms).await {
+        RichEditAttempt::RateLimited => {
+            tracing::info!(
+                "viewer Rich Text Message {message_id} hit Feishu's frequency limit; retrying once in {}ms",
+                RICH_EDIT_RATE_LIMIT_BACKOFF.as_millis()
+            );
+            tokio::time::sleep(RICH_EDIT_RATE_LIMIT_BACKOFF).await;
+            match edit_rich_once(platform, message_id, content, timeout_ms).await {
+                RichEditAttempt::Updated => RichEdit::Updated,
+                RichEditAttempt::BudgetSpent => RichEdit::BudgetSpent,
+                RichEditAttempt::RateLimited => {
+                    tracing::warn!(
+                        "viewer Rich Text Message {message_id} is still frequency limited; keeping the existing copy"
+                    );
+                    RichEdit::Failed
+                }
+                RichEditAttempt::Failed => RichEdit::Failed,
+            }
+        }
+        RichEditAttempt::Updated => RichEdit::Updated,
+        RichEditAttempt::BudgetSpent => RichEdit::BudgetSpent,
+        RichEditAttempt::Failed => RichEdit::Failed,
+    }
+}
+
 /// Edit the carried message when possible. Only a definite platform refusal
 /// triggers a fresh send; a transport error is ambiguous and never duplicated.
 async fn refresh_rich_message(
@@ -645,32 +739,18 @@ async fn refresh_rich_message(
     timeout_ms: u64,
 ) -> (FileDelivery, Option<String>, bool) {
     if let Some(message_id) = existing_message_id {
-        match crate::bridge::bounded_call(
-            "viewer Rich Text Message edit",
-            timeout_ms,
-            platform.edit_message(message_id, "post", content),
-        )
-        .await
-        {
-            Some(Ok(crate::feishu::MessageEditOutcome::Updated)) => {
+        match edit_rich_with_retry(platform, message_id, content, timeout_ms).await {
+            RichEdit::Updated => {
                 return (FileDelivery::SentAsRichText, Some(message_id.to_string()), false);
             }
-            Some(Ok(crate::feishu::MessageEditOutcome::EditLimitReached)) => {
+            RichEdit::BudgetSpent => {
                 tracing::info!(
                     "viewer Rich Text Message edit budget exhausted for {message_id}; sending a fresh copy"
                 );
             }
-            Some(Ok(crate::feishu::MessageEditOutcome::Refused)) => {
-                tracing::warn!(
-                    "viewer Rich Text Message edit refused for {message_id}; keeping the existing copy"
-                );
+            RichEdit::Failed => {
                 return (FileDelivery::Undelivered, Some(message_id.to_string()), true);
             }
-            Some(Err(error)) => {
-                tracing::warn!("viewer Rich Text Message edit failed: {error}");
-                return (FileDelivery::Undelivered, Some(message_id.to_string()), true);
-            }
-            None => return (FileDelivery::Undelivered, Some(message_id.to_string()), true),
         }
     }
 
@@ -1980,10 +2060,11 @@ mod rich_message_edit_wire_tests {
         assert_eq!(body["msg_type"], "post");
     }
 
-    /// HTTP 400 + 230020 is the frequency limit, not edit-budget exhaustion;
-    /// preserve the carried message and do not issue a duplicate POST.
+    /// HTTP 400 + 230020 is the frequency limit, not edit-budget exhaustion:
+    /// one short retry, then the carried message is kept and no duplicate POST
+    /// is issued (issue #1205).
     #[tokio::test]
-    async fn http_400_frequency_limit_keeps_the_existing_message_without_resend() {
+    async fn http_400_frequency_limit_retries_once_then_keeps_the_existing_message() {
         let (server, platform) = client_for_edit_response(230020).await;
         let content = rich_post_content("updated overflow");
 
@@ -1994,12 +2075,68 @@ mod rich_message_edit_wire_tests {
         assert_eq!(message_id.as_deref(), Some("om_rich"));
         assert!(refresh_failed);
         let requests = server.requests();
-        assert_eq!(requests.len(), 2, "token + refused PUT; no duplicate POST");
+        assert_eq!(
+            requests.len(),
+            3,
+            "token + refused PUT + the one retried PUT; no duplicate POST"
+        );
         assert_eq!(requests[1].method, "PUT");
         assert_eq!(requests[1].path, "/open-apis/im/v1/messages/om_rich");
+        assert_eq!(requests[2].method, "PUT");
+        assert_eq!(requests[2].path, "/open-apis/im/v1/messages/om_rich");
         assert!(
             !requests.iter().any(|request| request.path.ends_with("/reply")),
             "rate limiting must never send a fresh copy"
+        );
+    }
+
+    /// The retry is the fix: the first PUT is the frequency limit, the identical
+    /// body lands on the second, and no fresh message is sent (issue #1205).
+    #[tokio::test]
+    async fn http_400_frequency_limit_retries_once_and_lands() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        server.route(
+            "POST",
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            200,
+            r#"{"code":0,"msg":"ok","tenant_access_token":"test-token","expire":7200}"#,
+        );
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first = Arc::clone(&served);
+        server.route_dynamic("PUT", "/open-apis/im/v1/messages/om_rich", move |_request| {
+            if first.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                crate::test_http::DynamicResponse::new(
+                    400,
+                    "application/json",
+                    r#"{"code":230020,"msg":"This operation triggers the frequency limit."}"#,
+                )
+            } else {
+                crate::test_http::DynamicResponse::new(200, "application/json", r#"{"code":0,"msg":"ok"}"#)
+            }
+        });
+        let client = Client::for_test_server(
+            crate::config::FeishuConfig {
+                app_id: "test-app".into(),
+                app_secret: "test-secret".into(),
+            },
+            server.base_url(),
+        );
+        let platform: Arc<dyn Platform> = Arc::new(client);
+        let content = rich_post_content("updated overflow");
+
+        let (delivery, message_id, refresh_failed) =
+            refresh_rich_message(&platform, "om_card", &content, Some("om_rich"), 2_000).await;
+
+        assert_eq!(delivery, FileDelivery::SentAsRichText);
+        assert_eq!(message_id.as_deref(), Some("om_rich"));
+        assert!(!refresh_failed);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3, "token + refused PUT + the successful retry");
+        assert_eq!(requests[1].method, "PUT");
+        assert_eq!(requests[2].method, "PUT");
+        assert!(
+            !requests.iter().any(|request| request.path.ends_with("/reply")),
+            "an in-place retry never duplicates the message"
         );
     }
 }
