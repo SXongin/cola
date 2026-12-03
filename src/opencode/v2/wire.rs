@@ -2942,13 +2942,66 @@ mod tests {
 
         assert_eq!(
             label(
+                "generate_image",
+                Some("/tmp/out/cat"),
+                "<background-result kind=\"image\" id=\"job_gen\" state=\"completed\">\n\
+                 Image request finished. Saved image: /tmp/cat (1).png (acme/image).\n\
+                 </background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/cat (1).png"),
+            "a path's own parentheses are not the model suffix"
+        );
+
+        assert_eq!(
+            label(
+                "generate_image",
+                None,
+                "<background-result kind=\"image\" id=\"job_gen\" state=\"completed\">\n\
+                 Image request finished. Saved image: /tmp/out/cat.png (acme/image). \
+                 Use the read tool on this path to view the image.\n</background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/out/cat.png"),
+            "prose after the sentence on the same line never joins the path"
+        );
+
+        assert_eq!(
+            label(
                 "generate_video",
                 Some("/tmp/out/live.mp4"),
                 "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
+                 Video request finished. Saved video: /tmp/out/live.mp4. \
+                 Use the read tool on this path to view the video.\n</background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/out/live.mp4"),
+            "prose after the sentence on the same line never joins the path"
+        );
+
+        assert_eq!(
+            label(
+                "generate_video",
+                Some("/tmp/out/live.mp4"),
+                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
+                 Video request finished. Saved video: /tmp/out/a, b.mp4.\n</background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/out/a, b.mp4"),
+            "a single path keeps its own comma"
+        );
+
+        assert_eq!(
+            label(
+                "generate_video",
+                Some("/tmp/out/stem"),
+                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
+                 Schema note: Saved stale.mp4\n\
                  Video request finished. Saved video: /tmp/out/live.mp4.\n</background-result>",
             )
             .as_deref(),
-            Some("/tmp/out/live.mp4")
+            Some("/tmp/out/stem"),
+            "only the body's first line is read; a later line never labels it"
         );
 
         assert_eq!(
