@@ -146,6 +146,12 @@ pub struct SharedCore {
     /// value so the drain's branches run without real seconds (the
     /// external-poller atomics pattern).
     pub turn_render_poll_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// How often a live Turn makes the cheap HEAD probe that refreshes the
+    /// footer's branch/dirty halves mid-turn (ms, #1219). Ten seconds by
+    /// default: a `rev-parse` pair without a `status` scan, so it is cheap
+    /// enough not to take the index lock the AI's own git commands need.
+    /// Tests store a small value to observe the refresh without real seconds.
+    pub turn_work_context_probe_ms: Arc<std::sync::atomic::AtomicU64>,
     /// The single grace on the post-prompt path (ms, #284/#386/#603): the
     /// merged unbounded Turn drain has NO total budget — a readable run may
     /// take as long as it takes, and a wait for the operator is unbounded (a
@@ -363,6 +369,13 @@ impl SharedCore {
         // did. Attach is idempotent and replaceable.
         let tasks = client.tasks().clone();
         tasks.attach_chains(Arc::clone(&chains));
+        // The notice rules the external flow's settle path reads.
+        let notice_rules = crate::bridge::handles::NoticeRules::new(
+            cfg.bridge.group_completion_notice,
+            cfg.bridge.long_task_notice,
+            Arc::clone(&long_task_notice_ms),
+            Arc::clone(&completion_notice_delay_ms),
+        );
         Ok(Self {
             sessions: Arc::new(Mutex::new(session_store)),
             cards: crate::bridge::handles::card_map::CardMap::new(),
@@ -379,14 +392,7 @@ impl SharedCore {
                 Box::new(crate::bridge::request::kind::QuestionKind),
                 Arc::clone(&surfaces),
             )),
-            external: Arc::new(crate::bridge::external::ExternalFlow::new(
-                crate::bridge::handles::NoticeRules::new(
-                    cfg.bridge.group_completion_notice,
-                    cfg.bridge.long_task_notice,
-                    Arc::clone(&long_task_notice_ms),
-                    Arc::clone(&completion_notice_delay_ms),
-                ),
-            )),
+            external: Arc::new(crate::bridge::external::ExternalFlow::new(notice_rules)),
             answered_requests: Arc::new(Mutex::new(HashSet::new())),
             settling_requests: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),
@@ -395,6 +401,7 @@ impl SharedCore {
             inbound: Arc::new(Mutex::new(HashMap::new())),
             stopped_sessions: Arc::new(Mutex::new(HashSet::new())),
             turn_render_poll_ms: Arc::new(std::sync::atomic::AtomicU64::new(1_500)),
+            turn_work_context_probe_ms: Arc::new(std::sync::atomic::AtomicU64::new(10_000)),
             turn_follow_grace_ms: Arc::new(std::sync::atomic::AtomicU64::new(600_000)),
             turn_follow_read_timeout_ms: Arc::new(std::sync::atomic::AtomicU64::new(30_000)),
             cover_titles: Arc::new(Mutex::new(HashMap::new())),
@@ -592,6 +599,7 @@ impl SharedCore {
             self.long_task_notice,
             Arc::clone(&self.long_task_notice_ms),
             Arc::clone(&self.turn_render_poll_ms),
+            Arc::clone(&self.turn_work_context_probe_ms),
             Arc::clone(&self.turn_follow_grace_ms),
             Arc::clone(&self.turn_follow_read_timeout_ms),
             Arc::clone(&self.completion_notice_delay_ms),

@@ -1836,7 +1836,19 @@ impl Turn {
         let hint_at = self.started_at + grace;
         let mut last_contact = tokio::time::Instant::now();
         let mut stuck_since: Option<tokio::time::Instant> = None;
+        // #1219: the footer's git halves are captured at turn start and
+        // refreshed at turn end, so a long Turn that switches branch kept
+        // showing the old one. A cheap HEAD probe on its own cadence refreshes
+        // both halves when HEAD moved; the probe never runs `status`.
+        let probe_ms = handles.config.work_context_probe_ms();
+        let mut probe_at = tokio::time::Instant::now() + std::time::Duration::from_millis(probe_ms);
         loop {
+            if tokio::time::Instant::now() >= probe_at {
+                Turn::probe_work_context(&handles.cards, &self.session_id).await;
+                // Re-arm from the completion instant, so a slow read cannot
+                // stack probes back to back.
+                probe_at = tokio::time::Instant::now() + std::time::Duration::from_millis(probe_ms);
+            }
             // The first check runs before any sleep: a Supplement that missed
             // the run is already on the Backend when the submit returns.
             let tick = self.drain_tick(handles, read_timeout_ms).await;
@@ -4449,14 +4461,26 @@ impl Turn {
         state::seed_work_context(cards, session_id, directory).await;
     }
 
-    /// Test seam for #450's follow: the card's `(directory, branch, worktree,
-    /// project name)`.
+    /// Test seam for #450's follow and #1219's probe: the card's `(directory,
+    /// branch, worktree, dirty, project name)`.
     #[cfg(test)]
     pub(crate) async fn card_work_context(
         cards: &CardsHandle,
         session_id: &str,
-    ) -> Option<(Option<String>, Option<String>, bool, Option<String>)> {
+    ) -> Option<(Option<String>, Option<String>, bool, bool, Option<String>)> {
         state::card_work_context(cards, session_id).await
+    }
+
+    /// #1219: the mid-turn work-context probe. A cheap HEAD check, then a full
+    /// read applied as one snapshot when it moved; a real change is flushed
+    /// here because the footer is outside the render gate's signatures. The
+    /// flush stands down while an answer form holds typed text (#917).
+    pub(crate) async fn probe_work_context(cards: &CardsHandle, session_id: &str) -> bool {
+        if !state::probe_work_context(cards, session_id).await {
+            return false;
+        }
+        Self::flush_card_unless_typed_answer(cards, session_id).await;
+        true
     }
 
     /// Apply an ending `disposition` only while the card's accumulator is

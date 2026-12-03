@@ -160,6 +160,103 @@ async fn turn_footer_shows_dirty_left_by_the_ai() {
     );
 }
 
+/// #1219: a long Turn samples HEAD on a cadence. When the AI switches branch
+/// mid-turn, BOTH footer halves are re-read into one snapshot and the live card
+/// is patched before the turn's final flush — never the new branch beside the
+/// old branch's ⚠.
+#[tokio::test]
+async fn a_mid_turn_branch_switch_refreshes_both_footer_halves() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let repo_path = repo.path().to_path_buf();
+    // The turn starts on a dirty `main`: the start capture shows `main ⚠`.
+    std::fs::write(repo_path.join("wip.txt"), "work in progress").unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
+
+    let cards = app.cards_handle();
+    let sid = "ses_mid_turn_branch";
+    Turn::seed_card(&cards, sid, Some("om_mid_turn")).await;
+    Turn::seed_work_context(&cards, sid, &repo_path.to_string_lossy()).await;
+    assert_eq!(
+        Turn::card_work_context(&cards, sid)
+            .await
+            .map(|(_, branch, _, dirty, _)| (branch, dirty)),
+        Some((Some("main".to_string()), true)),
+        "the start snapshot pairs main with its dirty tree"
+    );
+
+    // An unchanged HEAD is the cheap path: it takes no full read.
+    assert!(!Turn::probe_work_context(&cards, sid).await);
+
+    // The AI's mid-turn work: branch off and commit everything.
+    git_in(&repo_path, &["switch", "-c", "feat/ai-work"]);
+    git_in(&repo_path, &["add", "wip.txt"]);
+    git_in(&repo_path, &["commit", "-m", "mid-turn work"]);
+
+    assert!(
+        Turn::probe_work_context(&cards, sid).await,
+        "the probe sees the new HEAD and takes a full read"
+    );
+    assert_eq!(
+        Turn::card_work_context(&cards, sid)
+            .await
+            .map(|(_, branch, _, dirty, _)| (branch, dirty)),
+        Some((Some("feat/ai-work".to_string()), false)),
+        "both halves came from the SAME read: the new branch and its clean tree"
+    );
+    let text = platform
+        .updated_cards()
+        .await
+        .last()
+        .map(|card| card.to_string())
+        .unwrap_or_default();
+    assert!(
+        text.contains("· feat/ai-work"),
+        "the live card carries the new branch: {text}"
+    );
+    assert!(
+        !text.contains("⚠"),
+        "the clean tree drops the start capture's ⚠: {text}"
+    );
+    assert!(!text.contains("· main"), "the old branch is gone: {text}");
+}
+
+/// #1219: a changed HEAD whose full read fails keeps the last snapshot — the
+/// new branch must never appear beside the old branch's tree.
+#[tokio::test]
+async fn a_failed_mid_turn_read_keeps_the_last_footer_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let repo_path = repo.path().to_path_buf();
+    std::fs::write(repo_path.join("wip.txt"), "wip").unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, _platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
+
+    let cards = app.cards_handle();
+    let sid = "ses_mid_turn_failed_read";
+    Turn::seed_card(&cards, sid, Some("om_failed_read")).await;
+    Turn::seed_work_context(&cards, sid, &repo_path.to_string_lossy()).await;
+
+    // HEAD moves, then the index breaks: the probe sees the change but the
+    // full read's status half fails.
+    git_in(&repo_path, &["branch", "feat/ai-work"]);
+    git_in(&repo_path, &["switch", "-f", "feat/ai-work"]);
+    break_git_index(&repo_path);
+
+    assert!(
+        !Turn::probe_work_context(&cards, sid).await,
+        "a failed full read refreshes nothing"
+    );
+    assert_eq!(
+        Turn::card_work_context(&cards, sid)
+            .await
+            .map(|(_, branch, _, dirty, _)| (branch, dirty)),
+        Some((Some("main".to_string()), true)),
+        "the start snapshot stays whole: no new branch beside the old ⚠"
+    );
+}
+
 /// ADR-0019: a PARTIAL turn-end read — the branch still resolves but the
 /// `status` command fails (e.g. index lock contention) — must keep the
 /// start capture. A failed status read is not a clean tree; clearing the
@@ -178,9 +275,7 @@ async fn turn_footer_keeps_start_capture_when_the_end_status_read_fails() {
     mock.on_prompt(move || {
         // Break the index mid-turn: `rev-parse` reads HEAD and still
         // resolves `main`, while `git status --porcelain` fails.
-        let index = repo_path.join(".git/index");
-        std::fs::remove_file(&index).unwrap();
-        std::fs::create_dir(&index).unwrap();
+        break_git_index(&repo_path);
     });
     let (app, platform) = build_app(cfg, mock).await;
 

@@ -5088,6 +5088,16 @@ pub(crate) fn git_repo() -> tempfile::TempDir {
     dir
 }
 
+/// Break a repository's index (a directory cannot be mapped as the index
+/// file): `git status --porcelain` fails while `git rev-parse` still reads
+/// HEAD. Lets a test prove a cheap HEAD read did not touch the index (#1219)
+/// and that a failed status read yields no full state (ADR-0019).
+pub(crate) fn break_git_index(repo: &std::path::Path) {
+    let index = repo.join(".git/index");
+    std::fs::remove_file(&index).unwrap();
+    std::fs::create_dir(&index).unwrap();
+}
+
 /// Every visible text string on a card, in walk order: `content` fields
 /// (markdown / plain_text, including nested panels) and `text` fields. Button
 /// payloads (`value`) are not visible text and stay out, so an assertion on

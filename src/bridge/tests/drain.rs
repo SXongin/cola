@@ -799,6 +799,69 @@ async fn a_long_healthy_run_finishes_on_one_card() {
     assert_no_further_rendering(&backend, &platform).await;
 }
 
+/// #1219: a branch switch during a long, healthy run reaches the live footer
+/// before the turn ends, with BOTH halves taken from the new checkout's own
+/// read — the start branch's ⚠ must not travel onto the new branch.
+#[tokio::test]
+async fn a_mid_run_branch_switch_reaches_the_live_footer() {
+    let _wd = test_work_dir();
+    let repo = git_repo();
+    let repo_path = repo.path().to_path_buf();
+    // Dirty at turn start: a branch-only refresh would leave the ⚠ behind and
+    // read as "the new branch has uncommitted work" — the bug this guards.
+    std::fs::write(repo_path.join("a.txt"), "modified").unwrap();
+    let timeline = vec![
+        user("msg_cola_anchor", 1_000, "第一条消息"),
+        assistant(2_000, "第一轮回答。"),
+    ];
+    let (_dir, app, backend, platform) =
+        scripted_app(vec![SessionTranscript::new(timeline)], Some(SessionStatus::Busy)).await;
+    app.turn_render_poll_ms.store(5, Ordering::Relaxed);
+    app.turn_work_context_probe_ms.store(10, Ordering::Relaxed);
+    // A grace the readable run never trips: only the test's idle switch ends it.
+    app.turn_follow_grace_ms.store(60_000, Ordering::Relaxed);
+    seed_session(&app, "ses_test", &repo_path.to_string_lossy()).await;
+
+    let turn = spawn_turn(&app, ctx("ses_test", "第一条消息"));
+    wait_for_card_text(&platform, "第一轮回答。").await;
+    let start = platform.updated_cards().await.last().cloned().unwrap();
+    assert!(
+        card_text(&start).contains("· main ⚠"),
+        "the turn starts on a dirty main: {}",
+        card_text(&start)
+    );
+
+    // One command, then no git write: a new branch with the committed tree, so
+    // the probe's one full read cannot contend with the test's own git index
+    // commands. The branch switch and the clean tree land together.
+    git_in(&repo_path, &["branch", "feat/ai-work"]);
+    git_in(&repo_path, &["switch", "-f", "feat/ai-work"]);
+
+    // The probe may catch the switch before the commit (branch changed, still
+    // dirty); only the clean state is the post-commit snapshot this asserts.
+    let refreshed = wait_for("the live footer names the new clean branch", || {
+        let platform = Arc::clone(&platform);
+        async move {
+            platform.updated_cards().await.into_iter().find(|card| {
+                let text = card_text(card);
+                text.contains("· feat/ai-work") && !text.contains("⚠")
+            })
+        }
+    })
+    .await;
+    let text = card_text(&refreshed);
+    assert!(!text.contains("· main"), "the start branch must be gone: {text}");
+
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Idle))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("the idle session must end the drain")
+        .unwrap()
+        .unwrap();
+}
+
 /// #284 regression: a Supplement whose tool part is still `running` must not
 /// freeze the card. The merged drain keeps rendering the SAME card — not Done,
 /// the panel still live — refuses to finalize even when the session reports
