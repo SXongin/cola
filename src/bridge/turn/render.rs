@@ -663,11 +663,11 @@ fn wake_retired_task(wake: &Wake, transcript: &SessionTranscript) -> Option<Back
 /// Wake actually completed; the launch's start time gives the fold's duration.
 /// A job-sourced run has no tool-part task to retire, so its launch is joined by
 /// `metadata.jobID` ([`job_launch`]) for the label (a script's first line, a
-/// saved path) and the start clock, and its id is the job id. A read that no
-/// longer carries the launch renders the entry from the durable ending's own
-/// captured identity ([`EndingFacts::identity`], ADR-0080) — the label and the
-/// start clock the derivation recorded, so compaction and a truncated read
-/// change nothing — and only then from the Wake's own named keys.
+/// saved path) and the start clock, and its id is the job id. The notice's own
+/// facts name the entry first — an image/video's saved path is exact, where the
+/// launch's `metadata.path` may be only a requested stem — then the launching
+/// part (a Code Mode script's first line, whose notice names none), then the
+/// durable ending's captured identity ([`EndingFacts::identity`], ADR-0080).
 /// `finished_at` is the Wake's server time — the caller's own, already checked
 /// for orderability, so the entry's clock is never guessed here.
 fn wake_completion_entry(
@@ -708,13 +708,16 @@ fn wake_completion_entry(
     };
     Some(TaskCompletionEntry {
         kind,
-        // A shell or subagent's own text names its work; a job's label comes
-        // from the part that launched it, because the job notice names none
-        // (ADR-0118). The durable identity's captured label stands in when the
-        // read no longer carries the launch.
+        // A shell or subagent's own text names its work. A job's notice names
+        // it first — an image/video's saved path is exact, where the launch's
+        // `metadata.path` may be only the requested stem — then the launching
+        // part (a Code Mode script's first line, whose notice names none), then
+        // the durable identity's captured label. A job notice that names none
+        // renders bare — the label is never invented.
         label: if job {
-            launch
-                .and_then(|launch| launch.job_launch_label())
+            wake.label
+                .clone()
+                .or_else(|| launch.and_then(|launch| launch.job_launch_label()))
                 .or_else(|| durable.and_then(|identity| identity.label.clone()))
         } else {
             wake.label
@@ -4761,9 +4764,9 @@ mod tests {
     }
 
     /// A job notice is `Other`, so it is not a genuine resumption: its entry
-    /// still renders in place, and a read that no longer carries the launch
-    /// invents no label. (The non-resumption predicate is pinned in
-    /// `bridge::tasks::model`.)
+    /// still renders in place, and a read that no longer carries the launch and
+    /// whose notice names no label invents none. (The non-resumption predicate
+    /// is pinned in `bridge::tasks::model`.)
     #[test]
     fn a_job_notice_without_its_launch_invents_no_label() {
         let acc = StreamAccumulator::new("test");
@@ -4775,7 +4778,72 @@ mod tests {
         assert_eq!(plans[0].entry.id.as_deref(), Some("job_vid"));
         assert_eq!(
             plans[0].entry.label, None,
-            "a launch that left the read invents no label"
+            "a launch and a notice that both name nothing invent no label"
+        );
+    }
+
+    /// A job's completion notice names its own saved path (ADR-0118): a job
+    /// started inside Code Mode has no top-level launch part, so the notice's
+    /// facts are the entry's only label — the path the file was really saved to.
+    #[test]
+    fn a_job_notice_names_its_saved_path_without_its_launch() {
+        let acc = StreamAccumulator::new("test");
+        let mut wake = job_wake("generate_video", "job_vid", 5_000);
+        wake.label = Some("/tmp/out/live.mp4".into());
+        let transcript = SessionTranscript::new(vec![]).with_wakes(vec![wake]);
+
+        let plans = plan_wake_entries(&acc, &transcript, &turn_anchor(0), &EndingFacts::default());
+        assert_eq!(plans.len(), 1);
+        let entry = &plans[0].entry;
+        assert_eq!(entry.kind, TaskKind::Video);
+        assert_eq!(entry.id.as_deref(), Some("job_vid"));
+        assert_eq!(
+            entry.label.as_deref(),
+            Some("/tmp/out/live.mp4"),
+            "the notice's saved path is the entry's label"
+        );
+        assert_eq!(entry.started_at, None, "a launchless notice names no start");
+    }
+
+    /// The label precedence is notice → launch → durable identity: an
+    /// image/video's notice names the exact saved path the launch only knows as
+    /// a stem, and a Code Mode notice names none, so its launch's script line
+    /// stands in. The durable identity covers a later card.
+    #[test]
+    fn a_job_entry_prefers_the_notice_then_the_launch() {
+        let acc = StreamAccumulator::new("test");
+        let mut image_wake = job_wake("generate_image", "job_img", 5_000);
+        image_wake.label = Some("/work/out/apple.png".into());
+        let transcript = SessionTranscript::new(vec![message(
+            "msg_launch",
+            2_000,
+            vec![image_launch_part("call_img", "job_img", 2_000, "/work/out/apple")],
+        )])
+        .with_wakes(vec![image_wake]);
+        let plans = plan_wake_entries(&acc, &transcript, &turn_anchor(0), &EndingFacts::default());
+        assert_eq!(
+            plans[0].entry.label.as_deref(),
+            Some("/work/out/apple.png"),
+            "the notice's exact path wins over the launch's stem"
+        );
+
+        // A Code Mode notice names no label, so the launch's script line stands in.
+        let transcript = SessionTranscript::new(vec![message(
+            "msg_launch",
+            2_000,
+            vec![codemode_launch_part(
+                "call_exec",
+                "job_cc",
+                2_000,
+                "const answer = 42",
+            )],
+        )])
+        .with_wakes(vec![job_wake("codemode", "job_cc", 3_000)]);
+        let plans = plan_wake_entries(&acc, &transcript, &turn_anchor(0), &EndingFacts::default());
+        assert_eq!(
+            plans[0].entry.label.as_deref(),
+            Some("const answer = 42"),
+            "the launch's own label stands in for a notice that names none"
         );
     }
 

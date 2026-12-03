@@ -784,7 +784,9 @@ fn video_notice(created_ms: i64, job_id: &str, path: &str) -> (Wake, TranscriptM
             job_id: Some(job_id.into()),
             child_id: None,
             state: Some("completed".into()),
-            label: None,
+            // The notice's own facts name the saved path (ADR-0118); decode
+            // reads it from the body, else the notice's `metadata.path`.
+            label: Some(path.into()),
         },
         typed_message(
             &format!("msg_wake_{created_ms}"),
@@ -792,6 +794,39 @@ fn video_notice(created_ms: i64, job_id: &str, path: &str) -> (Wake, TranscriptM
             Some(created_ms),
             vec![text_part(&text)],
         ),
+    )
+}
+
+/// A Code Mode `execute` part whose nested call started the job (issue #1231's
+/// live shape): there is NO top-level `generate_video` part, and the `execute`
+/// metadata carries only its nested `toolCalls`, so the job cannot be joined by
+/// `metadata.jobID` the way a direct generation can.
+fn codemode_execute_with_nested_video(created: i64, call_id: &str) -> TranscriptMessage {
+    typed_message(
+        &format!("msg_launch_{call_id}"),
+        MessageRole::Assistant,
+        Some(created),
+        vec![Part::Tool(ToolCall {
+            identity: ToolIdentity {
+                name: "execute".into(),
+                call_id: call_id.into(),
+            },
+            status: ToolStatus::Completed,
+            started_at: Some(created),
+            input: Some(serde_json::json!({
+                "code": "const video = await generate_video({ prompt: '一只猫在跑' })"
+            })),
+            metadata: Some(serde_json::json!({
+                "toolCalls": [{
+                    "tool": "generate_video",
+                    "status": "completed",
+                    "input": { "prompt": "一只猫在跑" }
+                }],
+                "truncated": false
+            })),
+            output: ToolOutput::default(),
+            ..ToolCall::default()
+        })],
     )
 }
 
@@ -887,6 +922,68 @@ async fn a_job_notice_with_no_assistant_follow_up_renders_on_the_yielded_card() 
             .any(|card| card_header(card).contains("后台任务完成，继续处理中")),
         "the notice resumes the yielded card before it settles: {:?}",
         platform.updated_cards().await
+    );
+}
+
+/// Issue #1231: a video job started INSIDE Code Mode leaves no top-level launch
+/// part — the `execute` metadata carries only its nested `toolCalls` — so the
+/// completion entry's label must come from the notice's own saved path instead
+/// of degrading to the job id.
+#[tokio::test]
+async fn a_video_started_inside_codemode_names_its_saved_path_on_the_entry() {
+    const JOB: &str = "video_nested_1";
+    const PATH: &str = "/tmp/out/nested.mp4";
+    let _wd = test_work_dir();
+    let yielding = SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "拍一个视频"),
+        assistant(2_000, "已经交给后台了。"),
+        codemode_execute_with_nested_video(1_500, "call_exec"),
+    ])
+    .with_executions(vec![execution(2_500)])
+    .with_background_tasks(vec![live_video_job(1_500, JOB, PATH)]);
+    let (_dir, app, backend, platform) = scripted_app(vec![yielding], Some(SessionStatus::Idle)).await;
+
+    Turn::run(&app.turn_handles(), ctx("ses_test", "拍一个视频"))
+        .await
+        .unwrap();
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Waiting),
+        "the live video job yields the card"
+    );
+
+    // The notice's own facts name the saved path (decode's arm, pinned in
+    // `opencode::v2::wire`); this read carries no launch part that could join
+    // the job by `metadata.jobID`.
+    let (wake, notice) = video_notice(2_900, JOB, PATH);
+    let woken = SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "拍一个视频"),
+        assistant(2_000, "已经交给后台了。"),
+        codemode_execute_with_nested_video(1_500, "call_exec"),
+        notice,
+    ])
+    .with_executions(vec![execution(2_500), execution(3_500)])
+    .with_wakes(vec![wake]);
+    script_transcript(&backend, vec![woken]).await;
+
+    spawn_sync(&app);
+    wait_for_card_update(
+        &platform,
+        "the nested video's completion entry",
+        CardUpdates::Latest,
+        |card| card_header(card).contains("✅") && card_text(card).contains(&format!("video 完成：{PATH}")),
+    )
+    .await;
+
+    let last = platform.updated_cards().await.last().cloned().unwrap();
+    assert!(
+        card_text(&last).contains(&format!("🔔 video 完成：{PATH}")),
+        "the entry names the saved path, not the job id: {last}"
+    );
+    assert_eq!(
+        card_text(&last).matches("video 完成").count(),
+        1,
+        "exactly one completion entry: {last}"
     );
 }
 

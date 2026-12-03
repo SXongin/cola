@@ -1298,11 +1298,14 @@ pub struct Wake {
     /// The finished task's state as the Wake reported it (`completed`,
     /// `cancelled`, `error`), when it reported one.
     pub state: Option<String>,
-    /// The finished work's label as the Wake's OWN text named it: the shell
-    /// command from `<shell … command="…">`, or the subagent's task
-    /// description from `<subagent … description="…">`. `None` when the
-    /// payload carried none — the label is never invented from the Wake's
-    /// prose, and a receipt then claims only that something finished.
+    /// The finished work's label as the Wake's OWN facts named it: the shell
+    /// command from `<shell … command="…">`, the subagent's task description
+    /// from `<subagent … description="…">`, or the saved path an image/video
+    /// generation's notice names (`Saved image/video: …`, else the notice's
+    /// `metadata.path`). A `codemode` notice carries arbitrary script output
+    /// and names none. `None` when the payload carried none — the label is
+    /// never invented from the Wake's prose, and a receipt then claims only
+    /// that something finished.
     pub label: Option<String>,
 }
 

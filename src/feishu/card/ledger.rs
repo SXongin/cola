@@ -1415,6 +1415,68 @@ mod tests {
         );
     }
 
+    /// Each kind's completion entry renders one shape — its own noun, the label
+    /// (a job's saved path when its notice names one, ADR-0118), and the fold
+    /// body's identity, clock and duration — so the job kinds cannot drift from
+    /// the shell/subagent pair (issue #1231).
+    #[test]
+    fn every_kind_renders_its_completion_entry() {
+        let finished = crate::feishu::card::test_local_ms(2026, 9, 29, 14, 2);
+        let started = finished - 12 * 60_000;
+        let entry = |kind: TaskKind, label: Option<&str>, id: &str| TaskCompletionEntry {
+            kind,
+            label: label.map(str::to_string),
+            id: Some(id.into()),
+            started_at: Some(started),
+            finished_at: Some(finished),
+            ending: TaskEnding::Wake {
+                state: Some("completed".into()),
+            },
+            output: None,
+        };
+        let cases = [
+            (
+                TaskKind::Shell,
+                Some("npm run build"),
+                "sh_abc",
+                "🔔 shell 完成：npm run build",
+                "shell sh_abc · 14:02 · 12m",
+            ),
+            (
+                TaskKind::Subagent,
+                Some("review the diff"),
+                "ses_child",
+                "🔔 subagent 完成：review the diff",
+                "subagent ses_child · 14:02 · 12m",
+            ),
+            (
+                TaskKind::CodeMode,
+                Some("const answer = 42"),
+                "cm_abc",
+                "🔔 codemode 完成：const answer = 42",
+                "codemode cm_abc · 14:02 · 12m",
+            ),
+            (
+                TaskKind::Image,
+                Some("/tmp/out/cat.png"),
+                "image_abc",
+                "🔔 image 完成：/tmp/out/cat.png",
+                "image image_abc · 14:02 · 12m",
+            ),
+            (
+                TaskKind::Video,
+                Some("/tmp/out/live.mp4"),
+                "video_abc",
+                "🔔 video 完成：/tmp/out/live.mp4",
+                "video video_abc · 14:02 · 12m",
+            ),
+        ];
+        for (kind, label, id, title, body) in cases {
+            assert_eq!(task_entry_title(&entry(kind, label, id)), title, "{kind:?} title");
+            assert_eq!(task_entry_body(&entry(kind, label, id)), body, "{kind:?} body");
+        }
+    }
+
     /// Spec #588 / #590: the manual cleanup's entry names the ending as the
     /// user's, not the runtime's or a Wake's — the broom replaces the completion
     /// bell and the title marks the ending 人工 — while the fold body keeps the
