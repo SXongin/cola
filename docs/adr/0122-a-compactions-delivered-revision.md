@@ -47,11 +47,13 @@ confirmation path carry them beside the Task Endings, so they land in the same
 one record write. A refused, discarded or still-owed write records nothing and
 the revision stays owed. A superseded confirmation whose body nevertheless
 delivered still records its revisions, exactly as it still flips its endings —
-but recording is monotone in the row's lifecycle: a `running` delivery never
-replaces a recorded terminal revision at the same position. A parked split
+but recording is monotone in the row's lifecycle and ordered by the body: a
+`running` delivery never replaces a recorded terminal revision at the same
+position, and a **superseded** body (one the record's cursor stage has already
+overtaken) never replaces a terminal revision already recorded. A parked split
 prefix that drains after its successor recorded the terminal revision must not
-regress the fact, or the terminal revision would be owed and rendered again on
-a later card.
+regress the fact or overwrite it with an older terminal; either would re-owe the
+revision a later card already showed.
 
 **3. The walk decides in this order** (`compaction_owed`):
 
