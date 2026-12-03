@@ -4443,7 +4443,7 @@ mod tests {
         // The delivering body's confirmation is what flips the bit.
         cards
             .chains
-            .record_shown("ses_test", &[(run.clone(), TaskEndingClass::Wake)], &[]);
+            .record_shown("ses_test", &[(run.clone(), TaskEndingClass::Wake)], &[], None);
         assert!(
             ChainRecords::load(path).ending_shown("ses_test", &run, TaskEndingClass::Wake),
             "the confirmation flips the Wake ending's shown bit"

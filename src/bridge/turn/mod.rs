@@ -2793,7 +2793,9 @@ impl Turn {
                 // The session is gone, but the create DELIVERED: flip its
                 // endings' shown bits — session-scoped, and there is no live
                 // chain to tell (ADR-0080).
-                cards.chains.record_shown(session_id, rendered, delivered);
+                cards
+                    .chains
+                    .record_shown(session_id, rendered, delivered, Some(expected.id));
                 return;
             };
             let confirmed = card.acc.take_staged_cursor(card_message_id, expected);
@@ -2828,7 +2830,9 @@ impl Turn {
         // [`Self::track_live_card`] applies. The create still DELIVERED, though,
         // so its endings' shown bits are flipped (ADR-0080).
         let Some(message_id) = message_id else {
-            cards.chains.record_shown(session_id, &keys, &compactions);
+            cards
+                .chains
+                .record_shown(session_id, &keys, &compactions, Some(expected.id));
             return;
         };
         let previous = match confirmed.as_ref() {

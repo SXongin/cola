@@ -528,15 +528,29 @@ async fn confirm_staged_cursor(
     // (ADR-0080): the same rule a lost projection takeover follows, and the only
     // thing that stops an already-seeded chain from re-planning the entry.
     let Some(mut card) = cards.card(session_id).await else {
-        record_landed_rendered(cards, None, session_id, rendered, delivered);
+        record_landed_rendered(cards, None, session_id, rendered, delivered, Some(expected.id));
         return;
     };
     if chain_id.is_some_and(|chain_id| card.chain_id() != chain_id) {
-        record_landed_rendered(cards, Some(&mut card), session_id, rendered, delivered);
+        record_landed_rendered(
+            cards,
+            Some(&mut card),
+            session_id,
+            rendered,
+            delivered,
+            Some(expected.id),
+        );
         return;
     }
     let Some(confirmed) = card.acc.take_staged_cursor(card_message_id, expected) else {
-        record_landed_rendered(cards, Some(&mut card), session_id, rendered, delivered);
+        record_landed_rendered(
+            cards,
+            Some(&mut card),
+            session_id,
+            rendered,
+            delivered,
+            Some(expected.id),
+        );
         return;
     };
     // ONE record write (spec #561, review #569): this very body carried the
@@ -3267,6 +3281,84 @@ mod tests {
             recorded[0].digest,
             crate::feishu::card::compaction::revision_digest(&newer),
             "a late older terminal never overwrites the successor's terminal"
+        );
+    }
+
+    /// Issue #1049, acceptance criterion 3: a PERMANENTLY refused terminal
+    /// write never records the revision. The durable record keeps the last
+    /// confirmed `running` revision, so a later card owes the terminal — the
+    /// gate's permanently-refused case, distinct from the queued retry.
+    #[tokio::test]
+    async fn a_permanently_refused_terminal_write_leaves_the_revision_owed() {
+        use crate::backend::{CompactionReason, CompactionStatus, MessageId};
+
+        let (app, platform) = app_with_live_card("回答。").await;
+        let cards = app.cards_handle();
+        cards.chains.track(
+            "ses_test",
+            "om_live",
+            MessageId::new("msg_anchor"),
+            Some(1_000),
+            None,
+            None,
+        );
+        let source = crate::bridge::turn::timeline::PartSource::at(MessageId::new("msg_comp"), 0);
+        let running = crate::backend::Compaction {
+            status: CompactionStatus::Running,
+            reason: CompactionReason::Auto,
+            summary: String::new(),
+            usage: None,
+            error: None,
+            recent: String::new(),
+        };
+        let terminal = crate::backend::Compaction {
+            status: CompactionStatus::Completed,
+            summary: "保留了结论。".into(),
+            ..running.clone()
+        };
+        let first = {
+            let mut card = cards.card("ses_test").await.expect("the live card");
+            card.acc.push_compaction_at(Some(1_500), source.clone(), &running);
+            card.acc.build_card_with_info()
+        };
+        super::commit_delivered_slice(&cards, "ses_test", "om_live", &first);
+
+        // The terminal body's write is refused permanently (not a content
+        // rejection, no queued retry).
+        let second = {
+            let mut card = cards.card("ses_test").await.expect("the live card");
+            card.acc.push_compaction_at(Some(1_500), source, &terminal);
+            card.acc.build_card_with_info()
+        };
+        let stage = super::stage_rendered_cursor(
+            &cards,
+            "ses_test",
+            Some("om_live"),
+            &second.cursor,
+            second.gap.as_ref(),
+            second.rendered_endings.clone(),
+            second.rendered_compactions.clone(),
+        )
+        .await;
+        platform.fail_update(UpdateFailure::Permanent, 1);
+        let error = cards
+            .feishu
+            .update_message("om_live", &second.card)
+            .await
+            .expect_err("the permanent refusal");
+        note_cursor_write_failure(&cards, "ses_test", Some("om_live"), &second, &error, stage).await;
+
+        let recorded = cards.chains.delivered_compactions("ses_test");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].status,
+            CompactionStatus::Running,
+            "a permanently refused terminal revision is not recorded as delivered"
+        );
+        assert_eq!(
+            recorded[0].digest,
+            crate::feishu::card::compaction::revision_digest(&running),
+            "the last confirmed revision remains the owed fact for a later card"
         );
     }
 

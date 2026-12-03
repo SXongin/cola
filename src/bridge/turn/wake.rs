@@ -216,11 +216,14 @@ pub(super) fn record_landed_rendered(
     session_id: &str,
     rendered: &[EndingKey],
     delivered: &[crate::bridge::chain::DeliveredCompaction],
+    stage_id: Option<u64>,
 ) {
     if rendered.is_empty() && delivered.is_empty() {
         return;
     }
-    cards.chains.record_shown(session_id, rendered, delivered);
+    cards
+        .chains
+        .record_shown(session_id, rendered, delivered, stage_id);
     if let Some(card) = live {
         for (run, class) in rendered {
             card.acc.announce_ending(run, *class);
@@ -1253,6 +1256,23 @@ impl Turn {
         .is_some()
     }
 
+    /// The landing identity a card's accumulator carries: the cola message, its
+    /// server time, the Session directory and the durable reply target — the
+    /// tuple a projection's re-point records.
+    fn landing_facts(
+        card: &state::CardSession,
+    ) -> (Option<MessageId>, Option<i64>, Option<String>, Option<String>) {
+        (
+            card.acc
+                .cola_message_id()
+                .map(MessageId::new)
+                .or_else(|| card.acc.turn_anchor().map(|anchor| anchor.message_id.clone())),
+            card.acc.turn_anchor().map(|anchor| anchor.created_ms),
+            card.acc.directory().map(str::to_string),
+            card.acc.reply_to_message_id().map(str::to_string),
+        )
+    }
+
     /// The shared projection transition (spec #561, review #569): under ONE
     /// cards-map lock, check the session is `chain_id`'s (and, for the armed
     /// case, never attached), attach `card_message_id`, mark the live/finalized
@@ -1281,7 +1301,14 @@ impl Turn {
                     // The session is gone entirely: no record to re-point, but the
                     // create landed, so the endings it rendered still get their shown
                     // bits (ADR-0080) — session-scoped, independent of the record.
-                    record_landed_rendered(cards, None, session_id, rendered, delivered);
+                    record_landed_rendered(
+                        cards,
+                        None,
+                        session_id,
+                        rendered,
+                        delivered,
+                        Some(cursor_stage.id),
+                    );
                     return None;
                 };
                 if card.chain_id() != chain_id || (require_unattached && card.card_message_id.is_some()) {
@@ -1290,7 +1317,14 @@ impl Turn {
                     // bits are still flipped — the successor card showed them — and the
                     // Turn's own accumulator is told, so it cannot re-render them
                     // (ADR-0080).
-                    record_landed_rendered(cards, Some(card), session_id, rendered, delivered);
+                    record_landed_rendered(
+                        cards,
+                        Some(card),
+                        session_id,
+                        rendered,
+                        delivered,
+                        Some(cursor_stage.id),
+                    );
                     return None;
                 }
                 if let Some(card_is_live) = card_is_live {
@@ -1305,15 +1339,7 @@ impl Turn {
                 // landing adopts its rung in ONE write, never a second clear (which a
                 // crash could lose, leaving a refused target persisted).
                 card.acc.set_reply_target(reply_to.map(str::to_string));
-                let (message_id, created_ms, context_directory, reply_to) = (
-                    card.acc
-                        .cola_message_id()
-                        .map(MessageId::new)
-                        .or_else(|| card.acc.turn_anchor().map(|anchor| anchor.message_id.clone())),
-                    card.acc.turn_anchor().map(|anchor| anchor.created_ms),
-                    card.acc.directory().map(str::to_string),
-                    card.acc.reply_to_message_id().map(str::to_string),
-                );
+                let (message_id, created_ms, context_directory, reply_to) = Self::landing_facts(card);
                 card.card_message_id = Some(card_message_id.to_string());
                 // The create landed: take its exact staged Rendered Cursor NOW, inside
                 // this critical section (review #569). A confirmation after this lock —
@@ -1338,7 +1364,14 @@ impl Turn {
                 // create still DELIVERED, though, so its endings are flipped and the
                 // session's gate told (ADR-0080).
                 let Some(message_id) = message_id else {
-                    record_landed_rendered(cards, Some(card), session_id, rendered, delivered);
+                    record_landed_rendered(
+                        cards,
+                        Some(card),
+                        session_id,
+                        rendered,
+                        delivered,
+                        Some(cursor_stage.id),
+                    );
                     return Some(None);
                 };
                 let directory = directory

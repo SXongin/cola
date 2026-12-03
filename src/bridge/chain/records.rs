@@ -1949,10 +1949,24 @@ impl ChainRecords {
         session_id: &str,
         shown: &[EndingKey],
         delivered: &[DeliveredCompaction],
+        stage_id: Option<u64>,
     ) -> bool {
         let mut state = self.lock();
+        let client = state.client_id.clone();
+        let session = resolved_session(&state, session_id);
+        // A lost-stage confirmation may describe an older body: the record's
+        // cursor stage is the newest body it accepted, so an older terminal must
+        // not overwrite a newer one.
+        let superseded = stage_id
+            .zip(
+                state
+                    .records
+                    .get(&client, &session)
+                    .and_then(|record| record.cursor_stage),
+            )
+            .is_some_and(|(stage, written)| stage < written);
         if push_shown(&mut state, session_id, shown)
-            | push_delivered_compactions(&mut state, session_id, delivered, false)
+            | push_delivered_compactions(&mut state, session_id, delivered, superseded)
         {
             self.write(&state);
             return true;
@@ -3170,7 +3184,7 @@ mod tests {
         );
         // A writer that captured the OLD id — a PATCH accepted after the rename —
         // flips the bit under the recreated Session, never the dead one.
-        chains.record_shown("ses_1", std::slice::from_ref(&delivered), &[]);
+        chains.record_shown("ses_1", std::slice::from_ref(&delivered), &[], None);
         assert!(
             chains.ending_shown("ses_2", &delivered.0, TaskEndingClass::Evidence),
             "a stale id resolves through the rename"
@@ -5240,13 +5254,13 @@ mod tests {
         };
         let running = revision(CompactionStatus::Running, 11);
         let terminal = revision(CompactionStatus::Completed, 22);
-        assert!(chains.record_shown("ses_a", &[], std::slice::from_ref(&running)));
+        assert!(chains.record_shown("ses_a", &[], std::slice::from_ref(&running), None));
         assert!(
-            !chains.record_shown("ses_a", &[], std::slice::from_ref(&running)),
+            !chains.record_shown("ses_a", &[], std::slice::from_ref(&running), None),
             "re-recording the same revision changes nothing"
         );
         assert!(
-            chains.record_shown("ses_a", &[], std::slice::from_ref(&terminal)),
+            chains.record_shown("ses_a", &[], std::slice::from_ref(&terminal), None),
             "the terminal revision replaces the running one at the same position"
         );
         assert_eq!(
@@ -5259,7 +5273,7 @@ mod tests {
         // adversarial review). The domain's compaction lifecycle only moves
         // running -> terminal, so a running delivery is always the older fact.
         assert!(
-            !chains.record_shown("ses_a", &[], std::slice::from_ref(&running)),
+            !chains.record_shown("ses_a", &[], std::slice::from_ref(&running), None),
             "a late running delivery changes nothing"
         );
         assert_eq!(
@@ -5271,7 +5285,7 @@ mod tests {
         // A different client's section never sees or replaces this one.
         let codex = ChainRecords::load_for(path.clone(), "codex").unwrap();
         assert!(codex.delivered_compactions("ses_a").is_empty());
-        codex.record_shown("ses_a", &[], &[revision(CompactionStatus::Failed, 33)]);
+        codex.record_shown("ses_a", &[], &[revision(CompactionStatus::Failed, 33)], None);
         assert_eq!(
             ChainRecords::load(path.clone()).delivered_compactions("ses_a"),
             vec![terminal.clone()],
@@ -5292,7 +5306,7 @@ mod tests {
                 digest: index,
             });
         }
-        chains.record_shown("ses_a", &[], &positions);
+        chains.record_shown("ses_a", &[], &positions, None);
         let kept = ChainRecords::load(path.clone()).delivered_compactions("ses_a");
         assert_eq!(kept.len(), 32, "the section is bounded");
         assert_eq!(
@@ -5326,7 +5340,7 @@ mod tests {
         };
         let newer = revision(22);
         let older = revision(11);
-        chains.record_shown("ses_a", &[], std::slice::from_ref(&newer));
+        chains.record_shown("ses_a", &[], std::slice::from_ref(&newer), None);
         {
             let mut state = chains.lock();
             assert!(!super::super::delivered::push_delivered_compactions(
@@ -5344,7 +5358,29 @@ mod tests {
 
         // A current (non-superseded) body's different terminal revision is the
         // update the issue says must not be suppressed.
-        assert!(chains.record_shown("ses_a", &[], std::slice::from_ref(&older)));
-        assert_eq!(chains.delivered_compactions("ses_a"), vec![older]);
+        assert!(chains.record_shown("ses_a", &[], std::slice::from_ref(&older), None));
+        assert_eq!(chains.delivered_compactions("ses_a"), vec![older.clone()]);
+
+        // The lost-stage fallback (`record_shown` with a body stage) applies the
+        // same order: a stage older than the record's current one is superseded.
+        chains.track(
+            "ses_a",
+            "om_live",
+            MessageId::new("msg_cola_1"),
+            Some(1_000),
+            None,
+            None,
+        );
+        chains.advance_cursor_and_gap("ses_a", "om_live", &RenderedCursor::default(), None, &[], &[]);
+        assert!(chains.record_shown("ses_a", &[], std::slice::from_ref(&newer), Some(u64::MAX)));
+        assert!(
+            !chains.record_shown("ses_a", &[], std::slice::from_ref(&older), Some(0)),
+            "an older lost-stage body is superseded"
+        );
+        assert_eq!(
+            chains.delivered_compactions("ses_a"),
+            vec![newer.clone()],
+            "a lost-stage fallback never overwrites a newer terminal"
+        );
     }
 }
