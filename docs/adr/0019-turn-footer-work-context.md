@@ -50,3 +50,29 @@ reads as a worktree context rather than a bare branch. Detection is one extra
 end): a turn's git subprocess count goes from four to six. A main checkout and
 a submodule resolve the two paths to one directory and are not marked. Source:
 #433.
+
+## Amendment (2026-12-03): a mid-turn HEAD change refreshes both halves
+
+A long Turn showed the branch it **started** on even after the AI ran
+`git switch` mid-turn; only the turn-end refresh caught up (#1219). The
+post-prompt drain now makes a cheap **HEAD probe** on its own cadence (10 s by
+default, `work_context_probe_ms`): `git rev-parse --abbrev-ref HEAD` plus
+`git rev-parse HEAD`, with no `status` call and no index lock. Only when either
+half differs from the card's last full snapshot does it pay for one
+`read_state` (branch, dirty and 🌲 together) and flush the live card.
+
+The pairing rule survives: the probe never writes a partial state, and the
+accumulator's `apply_git_state` still swaps branch/head/dirty/worktree as one
+unit and never regresses on a failed read. The footer's ⚠ therefore always
+describes the branch it is shown beside — the tree at the turn start or at the
+last HEAD change — and a mid-turn commit now clears it too, because the probe
+compares the commit hash as well as the branch name. Dirty-only changes with an
+unchanged HEAD (a stash, an edit, `git add`) remain unrefreshed until the turn
+ends, which is the cost this buys: no `status` scan while the AI is working.
+
+`read_state` now also carries the full commit hash, so a start/end snapshot and
+the probe compare the same identity. The probe runs in the Turn's drain, the
+owner of a live Turn; an out-of-turn renderer (a restart's external render) still
+refreshes at its own capture points. It shares that loop, so a drain read that
+stalls past its own bound can delay the next probe by that read; in the normal
+path it lands within one probe period.

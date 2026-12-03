@@ -2710,6 +2710,9 @@ pub(crate) struct TurnConfig {
     pub(crate) completion_notice_delay_ms: Arc<AtomicU64>,
     /// A Turn's render poll cadence (ms); injectable for tests.
     pub(crate) turn_render_poll_ms: Arc<AtomicU64>,
+    /// How often the live Turn probes HEAD for a mid-turn footer refresh (ms,
+    /// #1219); injectable for tests.
+    pub(crate) turn_work_context_probe_ms: Arc<AtomicU64>,
     /// The single grace (ms) on the post-prompt path (#603): the merged
     /// unbounded drain's lost-contact / panel-grace bound (#284/#386) and the
     /// unreceived waiting-hint delay (ADR-0062) — deliberately one knob;
@@ -2739,6 +2742,7 @@ impl TurnConfig {
         long_task_notice: bool,
         long_task_notice_ms: Arc<AtomicU64>,
         turn_render_poll_ms: Arc<AtomicU64>,
+        turn_work_context_probe_ms: Arc<AtomicU64>,
         turn_follow_grace_ms: Arc<AtomicU64>,
         turn_follow_read_timeout_ms: Arc<AtomicU64>,
         completion_notice_delay_ms: Arc<AtomicU64>,
@@ -2752,6 +2756,7 @@ impl TurnConfig {
             long_task_notice,
             long_task_notice_ms,
             turn_render_poll_ms,
+            turn_work_context_probe_ms,
             turn_follow_grace_ms,
             turn_follow_read_timeout_ms,
             completion_notice_delay_ms,
@@ -2795,6 +2800,12 @@ impl TurnConfig {
     /// The render poll cadence for a Turn (ms).
     pub(crate) fn render_poll_ms(&self) -> u64 {
         self.turn_render_poll_ms.load(Ordering::Relaxed)
+    }
+
+    /// How often the live Turn probes HEAD for a mid-turn footer refresh (ms,
+    /// #1219).
+    pub(crate) fn work_context_probe_ms(&self) -> u64 {
+        self.turn_work_context_probe_ms.load(Ordering::Relaxed)
     }
 
     /// The single grace (ms) on the post-prompt path: the merged drain's

@@ -1570,10 +1570,16 @@ pub(super) struct StreamAccumulator {
     /// Private to this module (no external reader or writer): set by
     /// [`Self::apply_work_context`].
     project_name: Option<String>,
-    /// Git branch: captured at turn start, refreshed at turn end (ADR-0019);
-    /// the short commit hash when detached. Private to this module (no external
-    /// reader or writer): set by [`Self::apply_git_state`].
+    /// Git branch: captured at turn start, refreshed at turn end (ADR-0019)
+    /// and on a mid-turn HEAD change (#1219); the short commit hash when
+    /// detached. Private to this module (no external reader or writer): set by
+    /// [`Self::apply_git_state`].
     branch: Option<String>,
+    /// The full commit hash at HEAD, moving with [`Self::branch`]: the cheap
+    /// mid-turn probe compares it so a commit refreshes the footer too
+    /// (#1219). Private to this module (no external reader or writer): set by
+    /// [`Self::apply_git_state`].
+    head: Option<String>,
     /// Working tree differs from HEAD, including untracked files: captured at
     /// turn start, refreshed at turn end. Only set alongside `branch`
     /// (ADR-0019: the halves are omitted together). Private to this module (no
@@ -1995,6 +2001,7 @@ impl StreamAccumulator {
         self.directory = Some(ctx.directory);
         self.project_name = ctx.project_name;
         self.branch = ctx.git.branch;
+        self.head = ctx.git.head;
         self.dirty = ctx.git.dirty;
         self.worktree = ctx.git.worktree;
     }
@@ -2012,10 +2019,12 @@ impl StreamAccumulator {
     /// Apply freshly read git state to the work-context halves. The halves move
     /// together and never regress: only a resolved branch overwrites them, so a
     /// failed or empty read (transient git failure, repo gone) keeps the last
-    /// known state rather than dropping `branch ⚠` from the footer.
+    /// known state rather than dropping `branch ⚠` from the footer. `head`
+    /// moves in the same swap — the mid-turn probe's baseline (#1219).
     pub(super) fn apply_git_state(&mut self, state: crate::git::GitState) {
         if let Some(branch) = state.branch {
             self.branch = Some(branch);
+            self.head = state.head;
             self.dirty = state.dirty;
             self.worktree = state.worktree;
         }
@@ -6389,15 +6398,62 @@ pub(super) async fn refresh_work_context(cards: &CardsHandle, session_id: &str) 
     let dir = { cards.card(session_id).await.and_then(|c| c.acc.directory.clone()) };
     let Some(dir) = dir else { return };
     let state = crate::git::read_state(&dir).await;
-    if let Some(mut card) = cards.card(session_id).await
-        // The move-follow may have re-pointed the card while the git read was
-        // in flight (#450): applying this read's state then would restore the
-        // pre-move branch. Only the card still captured at the directory this
-        // read is for may take it.
-        && card.acc.directory.as_deref() == Some(dir.as_str())
-    {
-        card.acc.apply_git_state(state);
+    apply_read_at(cards, session_id, &dir, state).await;
+}
+
+/// Land a full git read on the card, but only while the card is still captured
+/// at `dir`. The move-follow may have re-pointed it while the read was in
+/// flight (#450): applying the state then would restore the pre-move branch.
+/// Returns whether the read landed — a vanished or re-pointed card keeps its
+/// state (and a failed read is a no-op inside `apply_git_state`).
+async fn apply_read_at(
+    cards: &CardsHandle,
+    session_id: &str,
+    dir: &str,
+    state: crate::git::GitState,
+) -> bool {
+    let Some(mut card) = cards.card(session_id).await else {
+        return false;
+    };
+    if card.acc.directory.as_deref() != Some(dir) {
+        return false;
     }
+    let landed = state.branch.is_some();
+    card.acc.apply_git_state(state);
+    landed
+}
+
+/// Refresh a live card's git halves mid-turn when HEAD moved (#1219). The
+/// cheap [`crate::git::probe_head`] compares the branch display and commit
+/// hash against the card's last full snapshot; only a difference pays for a
+/// full [`crate::git::read_state`], and the halves land in ONE
+/// [`StreamAccumulator::apply_git_state`] swap. Returns whether the card took
+/// a full read — a failed read keeps the previous snapshot and returns false,
+/// so the next probe retries.
+///
+/// The read runs OUTSIDE the cards lock; the lock only wraps the field swap,
+/// and the swap is gated on the card still being captured at the directory
+/// this probe started for — a move-follow is the one other writer that can
+/// re-point the halves mid-drain (#450), and it changes the directory. No
+/// other writer touches the git halves while a Turn drains, so re-checking the
+/// directory is enough to keep this read from landing on another checkout.
+pub(super) async fn probe_work_context(cards: &CardsHandle, session_id: &str) -> bool {
+    let Some((dir, branch, head)) = cards.card(session_id).await.and_then(|card| {
+        card.acc
+            .directory
+            .clone()
+            .map(|dir| (dir, card.acc.branch.clone(), card.acc.head.clone()))
+    }) else {
+        return false;
+    };
+    let Some(probe) = crate::git::probe_head(&dir).await else {
+        return false;
+    };
+    if Some(probe.branch.as_str()) == branch.as_deref() && Some(probe.head.as_str()) == head.as_deref() {
+        return false;
+    }
+    let state = crate::git::read_state(&dir).await;
+    apply_read_at(cards, session_id, &dir, state).await
 }
 
 /// Re-point a live card whose turn started at `from` to `to` after the Session
@@ -6454,18 +6510,21 @@ pub(super) async fn seed_work_context(cards: &CardsHandle, session_id: &str, dir
     }
 }
 
-/// Test seam for #450's follow: the card's captured `(directory, branch,
-/// worktree, project name)`. The fields are private to this module.
+/// Test seam for #450's follow and #1219's probe: the card's captured
+/// `(directory, branch, worktree, dirty, project name)`. The fields are private
+/// to this module; `dirty` is exposed so a mid-turn refresh can be asserted to
+/// move both git halves together.
 #[cfg(test)]
 pub(super) async fn card_work_context(
     cards: &CardsHandle,
     session_id: &str,
-) -> Option<(Option<String>, Option<String>, bool, Option<String>)> {
+) -> Option<(Option<String>, Option<String>, bool, bool, Option<String>)> {
     cards.card(session_id).await.map(|card| {
         (
             card.acc.directory.clone(),
             card.acc.branch.clone(),
             card.acc.worktree,
+            card.acc.dirty,
             card.acc.project_name.clone(),
         )
     })
@@ -7192,29 +7251,36 @@ mod tests {
     fn apply_git_state_refreshes_halves_and_never_regresses() {
         use crate::git::GitState;
 
+        let start_head = "a".repeat(40);
+        let end_head = "b".repeat(40);
         let mut acc = StreamAccumulator::new("test");
         acc.apply_git_state(GitState {
             branch: Some("main".into()),
+            head: Some(start_head.clone()),
             dirty: true,
             worktree: false,
         });
         assert_eq!(acc.branch.as_deref(), Some("main"));
+        assert_eq!(acc.head.as_deref(), Some(start_head.as_str()));
         assert!(acc.dirty);
         assert!(!acc.worktree);
 
-        // Failed/empty end read: the start capture stays.
+        // Failed/empty end read: the start capture stays, commit hash included.
         acc.apply_git_state(GitState::default());
         assert_eq!(acc.branch.as_deref(), Some("main"));
+        assert_eq!(acc.head.as_deref(), Some(start_head.as_str()));
         assert!(acc.dirty);
         assert!(!acc.worktree);
 
         // Successful end read: the AI switched branch and committed.
         acc.apply_git_state(GitState {
             branch: Some("feat/ai-work".into()),
+            head: Some(end_head.clone()),
             dirty: false,
             worktree: true,
         });
         assert_eq!(acc.branch.as_deref(), Some("feat/ai-work"));
+        assert_eq!(acc.head.as_deref(), Some(end_head.as_str()));
         assert!(!acc.dirty);
         assert!(acc.worktree, "the worktree marker rides the refreshed halves");
     }

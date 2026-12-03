@@ -5,12 +5,27 @@
 pub struct GitState {
     /// Current branch name; the short commit hash when detached.
     pub branch: Option<String>,
+    /// The full commit hash at HEAD — the half the cheap mid-turn probe
+    /// compares so a commit refreshes the footer too (#1219). Only set
+    /// alongside `branch`.
+    pub head: Option<String>,
     /// Working tree differs from HEAD, including untracked files.
     pub dirty: bool,
     /// The directory is a LINKED git worktree (#433): an extra checkout the
     /// main repository manages (`.git/worktrees/<name>`), not the main
     /// checkout and not a submodule. Only meaningful alongside a branch.
     pub worktree: bool,
+}
+
+/// HEAD as the cheap mid-turn probe reads it (#1219): the branch display the
+/// footer shows, plus the full commit hash, and nothing that touches the index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadProbe {
+    /// Same value [`GitState::branch`] carries — the branch name, or the short
+    /// commit hash when detached.
+    pub branch: String,
+    /// The full commit hash at HEAD.
+    pub head: String,
 }
 
 /// The project name — the basename of a working directory (e.g. "cola" for
@@ -30,22 +45,33 @@ pub fn project_name(dir: &str) -> Option<String> {
 /// clean tree at the `git()` level — yields no state at all, so a turn-end
 /// refresh keeps the start capture instead of clearing its ⚠ as if clean.
 pub async fn read_state(dir: &str) -> GitState {
-    let branch = match git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
-        Some(branch) if branch != "HEAD" => Some(branch),
-        Some(_) => git(dir, &["rev-parse", "--short", "HEAD"]).await,
-        None => None,
-    };
-    let Some(branch) = branch else {
+    let Some(probe) = probe_head(dir).await else {
         return GitState::default();
     };
     match status_dirty(dir).await {
         Some(dirty) => GitState {
-            branch: Some(branch),
+            branch: Some(probe.branch),
+            head: Some(probe.head),
             dirty,
             worktree: linked_worktree(dir).await,
         },
         None => GitState::default(),
     }
+}
+
+/// The cheap half of [`read_state`] (#1219): the branch display and the HEAD
+/// commit, read with `rev-parse` only. It never runs `status`, so a mid-turn
+/// poll cannot scan the worktree or take git's index lock; callers compare it
+/// against the footer's last full snapshot and pay for `status` only when it
+/// moved. `None` when the directory has no git HEAD (non-git, or an empty
+/// repository), matching `read_state`'s no-state result.
+pub async fn probe_head(dir: &str) -> Option<HeadProbe> {
+    let branch = match git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await? {
+        branch if branch != "HEAD" => branch,
+        _ => git(dir, &["rev-parse", "--short", "HEAD"]).await?,
+    };
+    let head = git(dir, &["rev-parse", "HEAD"]).await?;
+    Some(HeadProbe { branch, head })
 }
 
 /// Whether `dir` is a LINKED worktree (#433): its `--git-dir` points into the
@@ -644,6 +670,10 @@ mod tests {
         let s = dir.to_string_lossy().to_string();
         let clean = read_state(&s).await;
         assert_eq!(clean.branch.as_deref(), Some("main"));
+        assert!(
+            clean.head.as_deref().is_some_and(|head| head.len() == 40),
+            "a full snapshot carries the commit hash the mid-turn probe compares"
+        );
         assert!(!clean.dirty);
 
         std::fs::write(dir.join("a.txt"), "changed").unwrap();
@@ -653,6 +683,77 @@ mod tests {
         std::fs::write(dir.join("untracked.txt"), "new").unwrap();
         let dirty2 = read_state(&s).await;
         assert!(dirty2.dirty, "untracked files count as dirty");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1219: the cheap probe reads the same branch display the footer shows
+    /// AND the full commit hash, so a mid-turn commit is detectable without a
+    /// status read.
+    #[tokio::test]
+    async fn probe_head_reads_branch_and_commit() {
+        let dir = temp_dir("git-probe");
+        run(&dir, &["init", "-b", "main"]);
+        run(&dir, &["config", "user.email", "test@example.com"]);
+        run(&dir, &["config", "user.name", "test"]);
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        run(&dir, &["add", "a.txt"]);
+        run(&dir, &["commit", "-m", "init"]);
+
+        let s = dir.to_string_lossy().to_string();
+        let main = probe_head(&s).await.expect("a repo with a commit has a HEAD");
+        assert_eq!(main.branch, "main");
+        assert_eq!(
+            main.head.len(),
+            40,
+            "the full commit hash, not a display abbreviation"
+        );
+
+        // A new branch at a new commit: both halves move.
+        run(&dir, &["switch", "-c", "feat/ai-work"]);
+        std::fs::write(dir.join("b.txt"), "done").unwrap();
+        run(&dir, &["add", "b.txt"]);
+        run(&dir, &["commit", "-m", "work"]);
+        let moved = probe_head(&s).await.expect("the new HEAD resolves");
+        assert_eq!(moved.branch, "feat/ai-work");
+        assert_ne!(moved.head, main.head, "the commit hash moved too");
+
+        // Detached: the branch half is the short hash, like the footer.
+        run(&dir, &["checkout", "--detach"]);
+        let detached = probe_head(&s).await.expect("a detached HEAD resolves");
+        assert!(
+            detached.branch.len() >= 7,
+            "detached shows a short sha: {}",
+            detached.branch
+        );
+        assert_eq!(detached.head, moved.head, "the full hash is the same commit");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1219: the probe must not touch the index. A broken index makes a full
+    /// read yield no state (its `status` half fails), while the probe still
+    /// resolves HEAD — so a probe that ever ran `status` would fail here too.
+    #[tokio::test]
+    async fn probe_head_reads_no_index() {
+        let dir = temp_dir("git-probe-no-index");
+        run(&dir, &["init", "-b", "main"]);
+        run(&dir, &["config", "user.email", "test@example.com"]);
+        run(&dir, &["config", "user.name", "test"]);
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        run(&dir, &["add", "a.txt"]);
+        run(&dir, &["commit", "-m", "init"]);
+
+        crate::bridge::test_support::break_git_index(&dir);
+
+        let s = dir.to_string_lossy().to_string();
+        assert_eq!(
+            read_state(&s).await,
+            GitState::default(),
+            "the broken index breaks a full read's status half"
+        );
+        let probe = probe_head(&s).await.expect("the cheap probe still resolves HEAD");
+        assert_eq!(probe.branch, "main");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -787,9 +888,7 @@ mod tests {
 
         // Break the index (a directory cannot be mapped as the index file):
         // `rev-parse` reads HEAD and succeeds, `status` fails.
-        let index = dir.join(".git/index");
-        std::fs::remove_file(&index).unwrap();
-        std::fs::create_dir(&index).unwrap();
+        crate::bridge::test_support::break_git_index(&dir);
 
         let s = dir.to_string_lossy().to_string();
         assert_eq!(read_state(&s).await, GitState::default());

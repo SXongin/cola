@@ -3101,7 +3101,7 @@ async fn a_followed_move_repoints_the_live_card_footer() {
     assert_eq!(
         Turn::card_work_context(&cards, "ses_moved_card")
             .await
-            .map(|(directory, branch, _, _)| (directory, branch)),
+            .map(|(directory, branch, _, _, _)| (directory, branch)),
         Some((Some(old.to_string_lossy().to_string()), Some("main".to_string()))),
         "the card starts at the pre-move checkout"
     );
@@ -3124,7 +3124,7 @@ async fn a_followed_move_repoints_the_live_card_footer() {
 
     wait_for_card_work_context(&cards, "ses_moved_card", &new).await;
 
-    let (directory, branch, worktree, project_name) = Turn::card_work_context(&cards, "ses_moved_card")
+    let (directory, branch, worktree, _, project_name) = Turn::card_work_context(&cards, "ses_moved_card")
         .await
         .expect("the card is still tracked");
     assert_eq!(directory, Some(new.to_string_lossy().to_string()));
@@ -3192,7 +3192,7 @@ async fn a_followed_move_to_a_plain_directory_clears_the_old_git_state() {
 
     wait_for_card_work_context(&cards, "ses_moved_plain", &new).await;
 
-    let (directory, branch, worktree, project_name) = Turn::card_work_context(&cards, "ses_moved_plain")
+    let (directory, branch, worktree, _, project_name) = Turn::card_work_context(&cards, "ses_moved_plain")
         .await
         .expect("the card is still tracked");
     assert_eq!(directory, Some(new.to_string_lossy().to_string()));
@@ -3261,7 +3261,7 @@ async fn a_followed_move_to_a_vanished_target_still_moves_the_card() {
 
     wait_for_card_work_context(&cards, "ses_moved_gone", &new).await;
 
-    let (directory, branch, worktree, project_name) = Turn::card_work_context(&cards, "ses_moved_gone")
+    let (directory, branch, worktree, _, project_name) = Turn::card_work_context(&cards, "ses_moved_gone")
         .await
         .expect("the card is still tracked");
     assert_eq!(directory, Some(new.to_string_lossy().to_string()));
@@ -3958,7 +3958,7 @@ async fn wait_for_card_work_context(
     wait_for(&format!("the card's work context names {expected:?}"), || async {
         (Turn::card_work_context(cards, session_id)
             .await
-            .and_then(|(directory, _, _, _)| directory)
+            .and_then(|(directory, _, _, _, _)| directory)
             .as_deref()
             == Some(expected.to_string_lossy().as_ref()))
         .then_some(())
