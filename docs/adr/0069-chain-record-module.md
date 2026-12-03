@@ -11,6 +11,11 @@
 > the mark's `Keep` mapping retired with the restart stamp's guard cluster.
 > See the amendment at the end.
 
+> **Amended by ADR-0124**: the Fresh (no-chain) Wake probe is bounded by the
+> Session's durable delivered position (ADR-0082 §3), so a restart cannot
+> re-post work a terminal card already showed once its record is spent.
+> ADR-0124 owns the decision and its rationale.
+
 ## Context
 
 A cola restart has, over ADR-0058–0068, grown one durable fact per symptom:

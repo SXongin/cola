@@ -1102,6 +1102,50 @@ async fn a_wake_after_a_done_card_continues_on_a_new_card() {
     );
 }
 
+/// The absorbed-completion shape issues #1087/#1089 share: a background shell
+/// launched in the Turn's own run completes WHILE that Turn is still running,
+/// the runtime reports it ended (so the evidence ending suppresses the Wake's
+/// own entry, #659), and the same run answers it before going idle. Returns the
+/// scripted read and the task runtime's ended shell.
+fn absorbed_completion() -> (SessionTranscript, Vec<(String, ShellRuntime)>) {
+    let now = chrono::Utc::now().timestamp_millis();
+    // The shell this Wake completes, launched in the Turn's own run and still
+    // listed live by the read (the runtime verdict is what ends it).
+    let task = BackgroundTask {
+        tool: ToolIdentity {
+            name: "shell".into(),
+            call_id: "call_bg".into(),
+        },
+        shell_id: Some("sh_call_bg".into()),
+        child_id: None,
+        started_at: Some(now - 5_000),
+        ..Default::default()
+    };
+    let mut wake = shell_wake(2_900);
+    wake.shell_id = Some("sh_call_bg".into());
+    wake.job_id = Some("sh_call_bg".into());
+    // The Turn's own read: the shell completed mid-run and the same run
+    // answered it before going idle.
+    let transcript = SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "跑一下 CI"),
+        background_shell_launch(1_500, "call_bg", "sh_call_bg", "gh run watch"),
+        assistant(2_000, "已经交给后台了。"),
+        wake_message(2_900),
+        assistant(3_100, "CI 通过了。"),
+    ])
+    .with_executions(vec![execution(4_000)])
+    .with_wakes(vec![wake])
+    .with_background_tasks(vec![task]);
+    let shells = vec![(
+        "sh_call_bg".into(),
+        ShellRuntime::Ended {
+            end: ShellEnd::Exited,
+            completed_at: Some(now - 1_000),
+        },
+    )];
+    (transcript, shells)
+}
+
 /// Issue #1087: a completion Wake that lands WHILE its Turn is still running is
 /// absorbed by that Turn — its work renders on the Turn's card, which then ends
 /// ✅. The card showed the work, so the Wake was handed over: Session Sync's
@@ -1117,43 +1161,9 @@ async fn a_wake_after_a_done_card_continues_on_a_new_card() {
 #[tokio::test]
 async fn a_wake_absorbed_by_a_live_turn_is_not_re_posted_after_the_card_ends() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
-    let started = now - 5_000;
-    // The shell this Wake completes, launched in the Turn's own run and still
-    // listed live by the read (the runtime verdict is what ends it).
-    let task = BackgroundTask {
-        tool: ToolIdentity {
-            name: "shell".into(),
-            call_id: "call_bg".into(),
-        },
-        shell_id: Some("sh_call_bg".into()),
-        child_id: None,
-        started_at: Some(started),
-        ..Default::default()
-    };
-    let mut wake = shell_wake(2_900);
-    wake.shell_id = Some("sh_call_bg".into());
-    wake.job_id = Some("sh_call_bg".into());
-    // The Turn's own read: the shell completed mid-run and the same run
-    // answered it before going idle.
-    let absorbed = SessionTranscript::new(vec![
-        user("msg_cola_anchor", 1_000, "跑一下 CI"),
-        background_shell_launch(1_500, "call_bg", "sh_call_bg", "gh run watch"),
-        assistant(2_000, "已经交给后台了。"),
-        wake_message(2_900),
-        assistant(3_100, "CI 通过了。"),
-    ])
-    .with_executions(vec![execution(4_000)])
-    .with_wakes(vec![wake])
-    .with_background_tasks(vec![task]);
+    let (absorbed, shells) = absorbed_completion();
     let (_dir, app, backend, platform) = scripted_app(vec![absorbed], Some(SessionStatus::Idle)).await;
-    backend.task_runtime.lock().unwrap().shells = vec![(
-        "sh_call_bg".into(),
-        ShellRuntime::Ended {
-            end: ShellEnd::Exited,
-            completed_at: Some(now - 1_000),
-        },
-    )];
+    backend.task_runtime.lock().unwrap().shells = shells;
 
     Turn::run(&app.turn_handles(), ctx("ses_test", "跑一下 CI"))
         .await
@@ -1197,6 +1207,91 @@ async fn a_wake_absorbed_by_a_live_turn_is_not_re_posted_after_the_card_ends() {
             .any(|card| card_text(card).contains(WAKE_LEAD)),
         "no 承接 card replays the work the finished card already showed: {:?}",
         platform.calls.lock().await
+    );
+}
+
+/// Issue #1089: the #1087 absorption must survive a RESTART. A terminal card
+/// spends its Chain Record (ADR-0063), and #659's evidence ending suppresses
+/// the Wake's own entry — so nothing durable except the Session's delivered
+/// frontier says the work was shown, and `handed_over_wakes` dies with the
+/// process. Without that frontier the Fresh step reads the finished card's
+/// work as a genuine restart continuation and re-posts it.
+#[tokio::test]
+async fn an_absorbed_wake_is_not_re_posted_after_a_restart() {
+    let _wd = test_work_dir();
+    let (absorbed, shells) = absorbed_completion();
+    let (dir, app, backend, platform) = scripted_app(vec![absorbed], Some(SessionStatus::Idle)).await;
+    backend.task_runtime.lock().unwrap().shells = shells;
+
+    Turn::run(&app.turn_handles(), ctx("ses_test", "跑一下 CI"))
+        .await
+        .unwrap();
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Done),
+        "the Turn absorbed the Wake's work and ended ✅"
+    );
+    let chains = &app.cards_handle().chains;
+    assert!(
+        chains.get("ses_test").is_none(),
+        "the terminal ending spends the chain's record (ADR-0063)"
+    );
+    assert_eq!(
+        chains.delivered("ses_test"),
+        Some(MessageId::new("msg_a_3100")),
+        "the released record hands its confirmed frontier to the Session"
+    );
+    assert!(
+        chains.announced("ses_test").is_none(),
+        "#659's evidence ending suppressed the Wake entry: the Watermark never covered it"
+    );
+    assert_eq!(
+        card_posts(&platform).await,
+        1,
+        "the finished card is the one post this Session showed"
+    );
+
+    // A restart on the SAME store: fresh cards, fresh in-memory handoffs. The
+    // delivered frontier is the only durable fact left that says the work was
+    // rendered.
+    let session_file = dir.path().join("sessions.json");
+    let restarted_platform = Arc::new(RecordingPlatform::new());
+    let restarted = Arc::new(
+        App::new(
+            test_config(&session_file),
+            backend.clone(),
+            restarted_platform.clone(),
+        )
+        .expect("the restarted app builds"),
+    );
+    assert!(
+        !Turn::has_card(&restarted.cards_handle(), "ses_test").await,
+        "the restart fixture has no card chain"
+    );
+    spawn_sync(&restarted);
+    wait_for_poll_passes(
+        &restarted.external.poll_passes,
+        0,
+        2,
+        "the restarted Session Sync",
+    )
+    .await;
+
+    assert_eq!(
+        card_posts(&restarted_platform).await,
+        0,
+        "the delivered frontier stops the restart from re-posting the absorbed work: {:?}",
+        restarted_platform.calls.lock().await
+    );
+    assert!(
+        !restarted_platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .any(|call| matches!(call, PlatformCall::UpdateMessage { .. })),
+        "and it repaints no card either: {:?}",
+        restarted_platform.calls.lock().await
     );
 }
 
