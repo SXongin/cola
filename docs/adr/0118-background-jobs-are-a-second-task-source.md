@@ -1,5 +1,13 @@
 # Background jobs are a second source of Background Tasks, discovered on the transcript read
 
+> **Amended (2026-12-04, #1231)**: a job's completion entry no longer depends on
+> the launching part still being in the read. The job's own notice facts name
+> the entry first — an image/video's `Saved image/video: <path>` sentence, else
+> the notice's `metadata.path` (a launch's image path is only the requested
+> stem) — and a Code Mode notice names none, so its launch's script line stands
+> in. This supersedes the Consequences bullet below that says the notice has no
+> label parsing; the per-kind table is in the appended amendment.
+
 > **Amends ADR-0060, ADR-0080 and ADR-0111**: the ledger's rows gain
 > job-sourced Background Tasks (the job's kind as the type word, the job's own
 > label, `↳` for a child job); and a job-sourced task's liveness is the V2
@@ -125,3 +133,42 @@ running" means the job is over.
 - The job notice for image/video/codemode still has no `<background-result>`
   label parsing (out of scope in #1216); the new completion entry's label comes
   from the launching tool part, not the notice.
+
+## Amendment 2026-12-04 (#1231): the notice names a job's saved path
+
+The completion entry is the only surface a job's facts reach: a notice's body
+is not rendered as card content (`#1229` only made it resume/settle the card),
+so a job whose launching part is not in the read showed only its id in
+`video video_ddef…`. A job started inside Code Mode's `execute` is exactly that
+shape — the `execute` metadata carries `{toolCalls, truncated}`, with no
+`jobID` and no `path`, so the `metadata.jobID` join and the durable identity
+both name nothing.
+
+The notice itself already carries the fact. OpenCode 2.4.2 writes image and
+video notices with the exact saved path in the body (`Saved image: <path>
+(<model>).`, `Saved video: <path>.`, or `Saved N videos: <path>, …`), and the
+synthetic message's own `metadata.path` is the fallback. So the label
+resolution is, per kind:
+
+| kind | completion entry label | source |
+|---|---|---|
+| `shell` | the command | Wake `<background-result command="…">` |
+| `subagent` | the task description | Wake `<background-result description="…">` |
+| `codemode` | the script's first non-empty line; bare when no launch joins (`metadata.jobID` absent) | the launching `execute` part's `input.code` |
+| `image` | the exact saved path | notice body `Saved image: <path> (<model>)`, else `metadata.path` (the requested stem) |
+| `video` | the saved path (first of several) | notice body `Saved video: …` / `Saved N videos: …`, else `metadata.path` |
+
+The entry resolves `notice → launch → durable identity`: the notice's saved path
+is exact (an image launch's `metadata.path` is only the requested stem), a Code
+Mode notice names none so its launch's script line stands in, and the durable
+identity covers a later card. `decode_wake_label` in
+`src/opencode/v2/notice.rs` is the one notice-fact reader; `identity_of_wake`
+captures its result, so a compaction after the entry was built changes nothing.
+A `codemode` notice's body is arbitrary script output, so it never labels one.
+
+Deliberately out of scope: an image's `model` stays out of the entry (the row
+keeps the path; the notice's parenthesised `(model)` is not a display field),
+file delivery as a Feishu attachment, a parent-side entry for a Child Job (the
+notice lands in the descendant session), and elapsed for a job whose launch is
+gone (the notice names no start — never invented). The `shell` naming and
+output-window differences stay with #964.

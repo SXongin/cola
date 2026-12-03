@@ -281,9 +281,10 @@ pub(crate) fn identity_of_task(
 
 /// The identity a run's **Wake** ending is recorded with when the read no longer
 /// carries the launch (ADR-0080): what the Wake itself names — the tool its
-/// source implies, the shell/child id, and the label its own text carried. The
-/// call id stays `None`: a Wake never carried one, and the record's stored key
-/// (the shell/child id it reports) stands in for it.
+/// source implies, the shell/child id, and the label its own facts carried (a
+/// command, a description, a saved path). The call id stays `None`: a Wake never
+/// carried one, and the record's stored key (the shell/child id it reports)
+/// stands in for it.
 pub(crate) fn identity_of_wake(wake: &Wake) -> TaskRunIdentity {
     let tool = match &wake.source {
         WakeSource::Subagent => "subagent",
