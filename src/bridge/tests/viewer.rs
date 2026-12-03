@@ -4272,10 +4272,127 @@ async fn refused_rich_message_edit_resends_and_tracks_the_fresh_message() {
     );
 }
 
-/// A business refusal other than the edit-budget ceiling is not a license to
-/// duplicate the overflow. The card keeps the old id and names it as current.
+/// A frequency limit that outlives the one retry is not a license to duplicate
+/// the overflow. The card keeps the old id and names it as current.
 #[tokio::test]
-async fn frequency_limit_230020_does_not_resend_rich_message() {
+async fn a_persistent_frequency_limit_keeps_the_existing_message_without_resend() {
+    let (_work_dir, _project, _state, app, platform, file, original) = open_overflow_csv_viewer().await;
+    std::fs::write(
+        &file,
+        format!(
+            "name,age\n{}",
+            (0..61)
+                .map(|i| format!("r{i},{i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    )
+    .unwrap();
+    platform
+        .rate_limit_edit_message_count
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+
+    let result = app
+        .host_action_on_message(reread_payload(&original), "msg_reply")
+        .await
+        .expect("refresh click is handled");
+    assert!(result.toast.unwrap().contains("重新读取"));
+    wait_for_card_update(&platform, "honest edit refusal", CardUpdates::Any, |card| {
+        card_text(card).contains("富文本刷新失败")
+    })
+    .await;
+    let calls = platform.calls.lock().await.clone();
+    let edits: Vec<_> = calls
+        .iter()
+        .filter(
+            |call| matches!(call, PlatformCall::EditMessage { message_id, .. } if message_id == "msg_file"),
+        )
+        .collect();
+    assert_eq!(edits.len(), 2, "the refused edit and its one retry: {calls:?}");
+    assert!(edits.iter().all(|call| matches!(
+        call,
+        PlatformCall::EditMessage {
+            outcome: crate::feishu::MessageEditOutcome::RateLimited,
+            business_code: Some(230020),
+            ..
+        }
+    )));
+    assert_eq!(
+        rich_text_messages(&platform).await.len(),
+        1,
+        "no duplicate message is sent"
+    );
+    let card = platform.updated_cards().await.pop().unwrap();
+    assert!(card_text(&card).contains("旧消息仍在 `msg_file`"));
+    assert_eq!(reread_payload(&card)["rich_message_id"], "msg_file");
+}
+
+/// A rate-limited edit is retried once in place (issue #1205): the refreshed
+/// body lands on the same message, the card tracks it as current, and nothing
+/// is duplicated.
+#[tokio::test]
+async fn a_rate_limited_rich_message_edit_is_retried_once() {
+    let (_work_dir, _project, _state, app, platform, file, original) = open_overflow_csv_viewer().await;
+    std::fs::write(
+        &file,
+        format!(
+            "name,age\n{}",
+            (0..61)
+                .map(|i| format!("r{i},{i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    )
+    .unwrap();
+    platform
+        .rate_limit_edit_message_count
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+
+    app.host_action_on_message(reread_payload(&original), "msg_reply")
+        .await
+        .expect("refresh click is handled");
+    wait_for_card_update(&platform, "refreshed after one retry", CardUpdates::Any, |card| {
+        card_text(card).contains("当前消息 `msg_file`")
+    })
+    .await;
+    let calls = platform.calls.lock().await.clone();
+    let edits: Vec<_> = calls
+        .iter()
+        .filter(
+            |call| matches!(call, PlatformCall::EditMessage { message_id, .. } if message_id == "msg_file"),
+        )
+        .collect();
+    assert_eq!(edits.len(), 2, "the refused edit and its one retry: {calls:?}");
+    assert!(matches!(
+        edits[0],
+        PlatformCall::EditMessage {
+            outcome: crate::feishu::MessageEditOutcome::RateLimited,
+            business_code: Some(230020),
+            ..
+        }
+    ));
+    assert!(matches!(
+        edits[1],
+        PlatformCall::EditMessage {
+            outcome: crate::feishu::MessageEditOutcome::Updated,
+            business_code: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        rich_text_messages(&platform).await.len(),
+        1,
+        "the retry lands in place; the original message is the only one"
+    );
+    let card = platform.updated_cards().await.pop().unwrap();
+    assert!(card_text(&card).contains("当前消息 `msg_file`"));
+    assert_eq!(reread_payload(&card)["rich_message_id"], "msg_file");
+}
+
+/// A business refusal that is neither the edit budget nor the frequency limit
+/// is not retried and not duplicated (issue #1205).
+#[tokio::test]
+async fn a_business_refusal_keeps_the_existing_message_without_resend() {
     let (_work_dir, _project, _state, app, platform, file, original) = open_overflow_csv_viewer().await;
     std::fs::write(
         &file,
@@ -4292,22 +4409,29 @@ async fn frequency_limit_230020_does_not_resend_rich_message() {
         .reject_edit_message_count
         .store(1, std::sync::atomic::Ordering::SeqCst);
 
-    let result = app
-        .host_action_on_message(reread_payload(&original), "msg_reply")
+    app.host_action_on_message(reread_payload(&original), "msg_reply")
         .await
         .expect("refresh click is handled");
-    assert!(result.toast.unwrap().contains("重新读取"));
-    wait_for_card_update(&platform, "honest edit refusal", CardUpdates::Any, |card| {
+    wait_for_card_update(&platform, "business refusal", CardUpdates::Any, |card| {
         card_text(card).contains("富文本刷新失败")
     })
     .await;
     let calls = platform.calls.lock().await.clone();
-    assert!(calls.iter().any(|call| matches!(call, PlatformCall::EditMessage {
-        message_id,
-        outcome: crate::feishu::MessageEditOutcome::Refused,
-        business_code: Some(230020),
-        ..
-    } if message_id == "msg_file")));
+    let edits: Vec<_> = calls
+        .iter()
+        .filter(
+            |call| matches!(call, PlatformCall::EditMessage { message_id, .. } if message_id == "msg_file"),
+        )
+        .collect();
+    assert_eq!(edits.len(), 1, "only a rate limit earns a retry: {calls:?}");
+    assert!(matches!(
+        edits[0],
+        PlatformCall::EditMessage {
+            outcome: crate::feishu::MessageEditOutcome::Refused,
+            business_code: Some(230099),
+            ..
+        }
+    ));
     assert_eq!(
         rich_text_messages(&platform).await.len(),
         1,
@@ -4315,7 +4439,6 @@ async fn frequency_limit_230020_does_not_resend_rich_message() {
     );
     let card = platform.updated_cards().await.pop().unwrap();
     assert!(card_text(&card).contains("旧消息仍在 `msg_file`"));
-    assert_eq!(reread_payload(&card)["rich_message_id"], "msg_file");
 }
 
 /// An ambiguous transport failure is not treated as an edit-budget refusal:

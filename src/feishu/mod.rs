@@ -66,8 +66,10 @@ pub trait Platform: Send + Sync {
 
     /// Edit an existing non-card message (e.g. a Rich Text Message) with the
     /// platform's message-edit API. `Refused` means the platform definitively
-    /// rejected the edit; transport/decoding failures remain `Err` because the
-    /// edit may have landed ambiguously.
+    /// rejected the edit, `RateLimited` that it wrote nothing and the identical
+    /// body succeeds later, and `EditLimitReached` that the message needs a
+    /// fresh copy; transport/decoding failures remain `Err` because the edit
+    /// may have landed ambiguously.
     async fn edit_message(
         &self,
         message_id: &str,
@@ -232,7 +234,12 @@ pub enum MessageEditOutcome {
     Updated,
     /// Feishu refused because this message has exhausted its edit budget.
     EditLimitReached,
-    /// A business refusal for any reason other than the exhausted edit budget.
+    /// Feishu's per-message **frequency limit** refused the edit (issue #1205):
+    /// nothing was written, and the identical body succeeds once the window
+    /// passes, so a caller may retry instead of calling it permanent.
+    RateLimited,
+    /// A business refusal for any reason other than the exhausted edit budget
+    /// or the frequency limit.
     Refused,
 }
 

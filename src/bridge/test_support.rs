@@ -568,6 +568,9 @@ pub struct RecordingPlatform {
     /// The next N non-card message edits are definitively refused by Feishu.
     pub refuse_edit_message_count: std::sync::atomic::AtomicUsize,
     /// The next N non-card edits simulate Feishu's 230020 frequency-limit refusal.
+    pub rate_limit_edit_message_count: std::sync::atomic::AtomicUsize,
+    /// The next N non-card edits are refused for a business reason other than
+    /// the edit budget or the frequency limit (the plain `Refused` verdict).
     pub reject_edit_message_count: std::sync::atomic::AtomicUsize,
     /// The next N non-card message edits fail ambiguously at transport.
     pub fail_edit_message_count: std::sync::atomic::AtomicUsize,
@@ -619,6 +622,7 @@ impl RecordingPlatform {
             fail_reply_text_count: std::sync::atomic::AtomicUsize::new(0),
             ambiguous_send_message_count: std::sync::atomic::AtomicUsize::new(0),
             refuse_edit_message_count: std::sync::atomic::AtomicUsize::new(0),
+            rate_limit_edit_message_count: std::sync::atomic::AtomicUsize::new(0),
             reject_edit_message_count: std::sync::atomic::AtomicUsize::new(0),
             fail_edit_message_count: std::sync::atomic::AtomicUsize::new(0),
             message_reply_ids: std::sync::Mutex::new(std::collections::VecDeque::new()),
@@ -1236,6 +1240,14 @@ impl feishu::Platform for RecordingPlatform {
             self.refuse_edit_message_count
                 .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
+        let rate_limited = self
+            .rate_limit_edit_message_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0;
+        if rate_limited {
+            self.rate_limit_edit_message_count
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let rejected = self
             .reject_edit_message_count
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -1246,8 +1258,10 @@ impl feishu::Platform for RecordingPlatform {
         }
         let (outcome, business_code) = if limit_reached {
             (crate::feishu::MessageEditOutcome::EditLimitReached, Some(230072))
+        } else if rate_limited {
+            (crate::feishu::MessageEditOutcome::RateLimited, Some(230020))
         } else if rejected {
-            (crate::feishu::MessageEditOutcome::Refused, Some(230020))
+            (crate::feishu::MessageEditOutcome::Refused, Some(230099))
         } else {
             (crate::feishu::MessageEditOutcome::Updated, None)
         };

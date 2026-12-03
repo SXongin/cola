@@ -159,6 +159,19 @@ fn api_error(prefix: &str, code: i64, msg: &str) -> crate::error::BridgeError {
     }
 }
 
+/// The edit endpoint's verdict for a non-zero business code (ADR-0083 §9,
+/// issue #1205): the per-message edit budget needs a fresh copy, the frequency
+/// limit is retryable in place, and everything else is a plain refusal.
+fn edit_refusal_outcome(code: i64) -> crate::feishu::MessageEditOutcome {
+    if code == i64::from(MESSAGE_EDIT_LIMIT_REACHED_CODE) {
+        crate::feishu::MessageEditOutcome::EditLimitReached
+    } else if is_rate_limit_code(code) {
+        crate::feishu::MessageEditOutcome::RateLimited
+    } else {
+        crate::feishu::MessageEditOutcome::Refused
+    }
+}
+
 /// Decode a JSON body, surfacing a snippet when it isn't JSON instead of the
 /// bare reqwest decode error. The HTTP-status half lives in
 /// [`read_body_with_diag`]; every public method pairs the two so a 5xx with a
@@ -797,7 +810,10 @@ impl Client {
     /// Edit a non-card message in place (ADR-0083 §9). Feishu rejects an edit
     /// after its per-message edit budget is exhausted; that business refusal is
     /// distinct from an ambiguous transport error so callers can safely send a
-    /// fresh copy only for the former.
+    /// fresh copy only for the former. The per-message **frequency limit** is
+    /// its own verdict (issue #1205): nothing was written and the identical body
+    /// succeeds later, so `RateLimited` tells a caller to retry in place rather
+    /// than treat the edit as permanently refused.
     pub async fn edit_message(
         &self,
         message_id: &str,
@@ -844,18 +860,23 @@ impl Client {
                     return Err(error);
                 }
                 tracing::warn!("Feishu refused message edit {}: {}", resp.code, resp.msg);
-                return Ok(if resp.code == MESSAGE_EDIT_LIMIT_REACHED_CODE {
-                    crate::feishu::MessageEditOutcome::EditLimitReached
-                } else {
-                    crate::feishu::MessageEditOutcome::Refused
-                });
+                return Ok(edit_refusal_outcome(i64::from(resp.code)));
             }
             return Err(crate::error::BridgeError::FeishuHttp {
                 status: reqwest::StatusCode::BAD_REQUEST.as_u16(),
                 detail: format!("edit message HTTP 400: {}", body_snippet(&text, 200)),
             });
         }
-        let text = classify_body(raw.status, text, "edit message")?;
+        // A non-400 refusal status can carry the same frequency-limit code (an
+        // HTTP 429 body, say). `classify_body` types it as "did not land", so
+        // normalize it to this endpoint's one verdict instead of a "may have
+        // landed" error.
+        let text = match classify_body(raw.status, text, "edit message") {
+            Err(error) if error.is_rate_limited() => {
+                return Ok(crate::feishu::MessageEditOutcome::RateLimited);
+            }
+            other => other?,
+        };
         let resp: ApiResponse = parse_json(&text, "edit message response")?;
         if resp.code == MESSAGE_EDIT_LIMIT_REACHED_CODE {
             tracing::warn!("Feishu refused message edit {}: {}", resp.code, resp.msg);
@@ -865,7 +886,7 @@ impl Client {
                 return Err(error);
             }
             tracing::warn!("Feishu refused message edit {}: {}", resp.code, resp.msg);
-            Ok(crate::feishu::MessageEditOutcome::Refused)
+            Ok(edit_refusal_outcome(i64::from(resp.code)))
         } else {
             Ok(crate::feishu::MessageEditOutcome::Updated)
         }
@@ -2263,8 +2284,11 @@ mod tests {
         assert_eq!(request.path, "/open-apis/im/v1/messages/om_rich");
     }
 
+    /// The frequency limit is its own verdict, not a plain refusal: nothing was
+    /// written, so a caller may retry the identical body once the window passes
+    /// (issue #1205). Feishu reports it on a 400 here.
     #[tokio::test]
-    async fn edit_message_treats_frequency_limit_230020_as_a_non_budget_refusal() {
+    async fn edit_message_types_the_frequency_limit_230020() {
         let (server, client) = wire_client().await;
         server.route(
             "PUT",
@@ -2276,7 +2300,63 @@ mod tests {
 
         assert_eq!(
             client.edit_message("om_rich", "post", &content).await.unwrap(),
-            crate::feishu::MessageEditOutcome::Refused
+            crate::feishu::MessageEditOutcome::RateLimited
+        );
+    }
+
+    /// The same refusal also arrives inside a 200 body, under its documented
+    /// umbrella code.
+    #[tokio::test]
+    async fn edit_message_types_the_frequency_limit_230429_on_http_200() {
+        let (server, client) = wire_client().await;
+        server.route(
+            "PUT",
+            "/open-apis/im/v1/messages/om_rich",
+            200,
+            r#"{"code":230429,"msg":"This operation triggers the frequency limit."}"#,
+        );
+        let content = serde_json::json!({"zh_cn":{"content":[[{"tag":"md","text":"updated"}]]}});
+
+        assert_eq!(
+            client.edit_message("om_rich", "post", &content).await.unwrap(),
+            crate::feishu::MessageEditOutcome::RateLimited
+        );
+    }
+
+    /// The app-level limit (`99991400`) is the same non-write one layer up.
+    #[tokio::test]
+    async fn edit_message_types_the_app_level_frequency_limit_99991400() {
+        let (server, client) = wire_client().await;
+        server.route(
+            "PUT",
+            "/open-apis/im/v1/messages/om_rich",
+            400,
+            r#"{"code":99991400,"msg":"request trigger frequency limit"}"#,
+        );
+        let content = serde_json::json!({"zh_cn":{"content":[[{"tag":"md","text":"updated"}]]}});
+
+        assert_eq!(
+            client.edit_message("om_rich", "post", &content).await.unwrap(),
+            crate::feishu::MessageEditOutcome::RateLimited
+        );
+    }
+
+    /// A non-400 refusal status carrying the limit (HTTP 429) must produce the
+    /// same verdict as the 400/200 shapes, not the "may have landed" error.
+    #[tokio::test]
+    async fn edit_message_types_the_frequency_limit_on_a_429_status() {
+        let (server, client) = wire_client().await;
+        server.route(
+            "PUT",
+            "/open-apis/im/v1/messages/om_rich",
+            429,
+            r#"{"code":230429,"msg":"This operation triggers the frequency limit."}"#,
+        );
+        let content = serde_json::json!({"zh_cn":{"content":[[{"tag":"md","text":"updated"}]]}});
+
+        assert_eq!(
+            client.edit_message("om_rich", "post", &content).await.unwrap(),
+            crate::feishu::MessageEditOutcome::RateLimited
         );
     }
 
