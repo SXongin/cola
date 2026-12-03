@@ -286,6 +286,45 @@ fn continuation_owes_render(
     wake_renders || render::renders_new_content(acc, transcript, anchor, delivery)
 }
 
+/// The Fresh (no-card) Wake gate's content probe, bounded by the Session's
+/// **durable delivered frontier** (issue #1089).
+///
+/// A Fresh post exists only when this process holds no card for the Session and
+/// no Chain Record owns it — normally because the chain reached a terminal and
+/// the release spent the record (ADR-0063). That release keeps the Session's
+/// delivered position (`note_delivered`, ADR-0082 §3), so what a
+/// confirmed card write already surfaced is still known after a restart, while
+/// the chain's in-memory `handed_over_wakes` is not. #659 suppresses an absorbed
+/// completion Wake's own entry — and with it the durable Wake Watermark — so
+/// without this bound nothing durable says the terminal card showed the work,
+/// and the empty probe reads it as a Fresh continuation and re-posts it.
+///
+/// A message at or below the frontier was surfaced by a confirmed card write,
+/// so a restart owes it nothing. Deliberately scoped to this call site: the
+/// live-chain and settled-read probes may still owe the frontier message's own
+/// tail, which a message-granular skip would swallow.
+pub(super) fn fresh_renders_new_content(
+    acc: &StreamAccumulator,
+    transcript: &SessionTranscript,
+    positions: &std::collections::HashMap<&str, usize>,
+    anchor: &TurnAnchor,
+    delivery: &render::CompactionDelivery,
+) -> bool {
+    if render::renders_compactions(acc, transcript, delivery) {
+        return true;
+    }
+    transcript.turn_for_user(anchor).messages.iter().any(|message| {
+        // Delivered by a confirmed card write: a restart owes none of it, even
+        // though this empty accumulator cannot dedupe it.
+        let delivered = delivery.bound.is_some_and(|bound| {
+            positions
+                .get(message.id.as_str())
+                .is_some_and(|position| *position <= bound)
+        });
+        !delivered && render::message_owes_render(acc, message)
+    })
+}
+
 /// The Wake-continuation interface (ADR-0059): the decision Session Sync asks,
 /// the card operations it arms the continuation with, and the out-of-turn loop
 /// its ending runs through. The accumulator and the chain's identity stay
@@ -914,10 +953,9 @@ impl Turn {
             // renders nothing (ADR-0106).
             probe.set_capabilities(capabilities);
             let delivery = render::compaction_delivery(cards, session_id, transcript);
-            reads.renders = reads
-                .wake
-                .as_ref()
-                .is_some_and(|anchor| render::renders_new_content(&probe, transcript, anchor, &delivery));
+            reads.renders = reads.wake.as_ref().is_some_and(|anchor| {
+                fresh_renders_new_content(&probe, transcript, &positions, anchor, &delivery)
+            });
         }
         match crate::bridge::chain::fresh(&reads) {
             crate::bridge::chain::FreshDisposition::Announce(anchor) => {

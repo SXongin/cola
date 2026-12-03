@@ -16,7 +16,7 @@ use crate::backend::runs::{
 };
 use crate::backend::{
     BackgroundTask, Compaction, CompactionStatus, FileContent, MessageId, Part, SessionTranscript,
-    TaskRetirementEnding, ToolStatus, TurnAnchor, Wake,
+    TaskRetirementEnding, ToolStatus, TranscriptMessage, TurnAnchor, Wake,
 };
 use crate::bridge::chain::{DeliveredCompaction, EndingFacts, EndingKey};
 use crate::bridge::core::SESSION_INFO_TIMEOUT;
@@ -3096,13 +3096,23 @@ pub(super) fn renders_new_content(
     delivery: &CompactionDelivery,
 ) -> bool {
     renders_compactions(acc, transcript, delivery)
-        || transcript.turn_for_user(anchor).messages.iter().any(|message| {
-            !acc.baseline_suppresses(message.id.as_str())
-                && message
-                    .parts
-                    .iter()
-                    .any(|part| renders_part(acc, part) && !acc.part_seeded_delivered(&message.id, part))
-        })
+        || transcript
+            .turn_for_user(anchor)
+            .messages
+            .iter()
+            .any(|message| message_owes_render(acc, message))
+}
+
+/// Whether one Turn-window message carries a part `acc` would render — the
+/// per-message half of [`renders_new_content`], shared with the Fresh gate's
+/// frontier-bounded walk (issue #1089) so the two probes cannot disagree on
+/// what a part-renderability rule means.
+pub(super) fn message_owes_render(acc: &StreamAccumulator, message: &TranscriptMessage) -> bool {
+    !acc.baseline_suppresses(message.id.as_str())
+        && message
+            .parts
+            .iter()
+            .any(|part| renders_part(acc, part) && !acc.part_seeded_delivered(&message.id, part))
 }
 
 /// What one render pass did, for the loops that log it.
@@ -4106,6 +4116,7 @@ mod tests {
         CursorSeed, InteractionBlock, PendingQuestion, StreamAccumulator, file_content_hash,
     };
     use crate::bridge::turn::timeline::TimelineKind;
+    use crate::bridge::turn::wake::fresh_renders_new_content;
     use crate::feishu::card::CardState;
     use crate::feishu::card::tool_render::ToolPanel;
     use crate::feishu::card::tool_view::ChildActivity;
@@ -5531,6 +5542,71 @@ mod tests {
         assert!(
             !renders_new_content(&acc, &transcript, &anchor, &CompactionDelivery::default()),
             "the card carries the row now: the same read owes nothing"
+        );
+    }
+
+    /// Issue #1089: the Fresh probe (a restart's empty accumulator, scoped at
+    /// the Wake) judges the Session's durable delivered frontier too. The
+    /// absorbed completion's work was surfaced by the terminal card before the
+    /// process died, so the message at or below the frontier is not content a
+    /// Fresh post owes — even though the empty accumulator dedupes nothing. Work
+    /// past the frontier still renders, so a genuine restart is unchanged.
+    #[test]
+    fn a_fresh_probe_skips_the_delivered_frontier_but_not_the_work_past_it() {
+        let transcript = SessionTranscript::new(vec![
+            crate::bridge::tests::drain::user("msg_cola_anchor", 1_000, "跑一下 CI"),
+            typed_message(
+                "msg_a_2000",
+                MessageRole::Assistant,
+                Some(2_000),
+                vec![text_part("已经交给后台了。")],
+            ),
+            typed_message(
+                "msg_a_3100",
+                MessageRole::Assistant,
+                Some(3_100),
+                vec![text_part("CI 通过了。")],
+            ),
+        ]);
+        let anchor = TurnAnchor {
+            message_id: MessageId::new("msg_wake_2900"),
+            created_ms: 2_900,
+        };
+        let positions = read_position_map(&transcript);
+        let acc = StreamAccumulator::new("test");
+
+        // The terminal card's confirmed write delivered `msg_a_3100` (read
+        // position 2): a restart owes none of it.
+        assert!(
+            !fresh_renders_new_content(
+                &acc,
+                &transcript,
+                &positions,
+                &anchor,
+                &delivery(Some(2), Vec::new())
+            ),
+            "the delivered frontier covers the absorbed work"
+        );
+        // A frontier before that message leaves the work to render.
+        assert!(
+            fresh_renders_new_content(
+                &acc,
+                &transcript,
+                &positions,
+                &anchor,
+                &delivery(Some(1), Vec::new())
+            ),
+            "work past the frontier is still new content"
+        );
+        assert!(
+            fresh_renders_new_content(
+                &acc,
+                &transcript,
+                &positions,
+                &anchor,
+                &CompactionDelivery::default()
+            ),
+            "no delivered frontier: a genuine restart still opens the continuation"
         );
     }
 
