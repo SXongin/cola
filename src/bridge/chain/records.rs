@@ -76,6 +76,7 @@ use crate::bridge::turn::next_cursor_stage;
 use crate::state::ClientScoped;
 
 use super::delivered::{DeliveredCompaction, push_delivered_compactions};
+use super::owed::OwedRendered;
 use super::reply::{ReplyToUpdate, known_or_carry, resolved_reply_to};
 
 /// The orphan gap a restart must still deliver (spec #561, review #569): the
@@ -337,19 +338,6 @@ fn chain_generation(previous: Option<&ChainRecord>, card_message_id: &str) -> u6
 pub(crate) struct WakeMark {
     pub(crate) wake_id: String,
     pub(crate) created_ms: i64,
-}
-
-/// A recoverably-failed body's endings, waiting on the delivery of the Pending
-/// Card Update payload at [`Self::seq`] (ADR-0080). Held on the Chain Records,
-/// keyed by card, so it survives a card accumulator being replaced, removed or
-/// re-keyed before the payload delivers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OwedRendered {
-    /// The Session the ending is owed to (corrected by
-    /// [`ChainRecords::rename`] when the Session is recreated).
-    pub(crate) session_id: String,
-    pub(crate) seq: u64,
-    pub(crate) shown: Vec<EndingKey>,
 }
 
 /// One entry's ending as a built body stages it (ADR-0080): the run whose entry
@@ -625,7 +613,7 @@ fn note_delivered(state: &mut State, session_id: &str, cursor: Option<&RenderedC
 /// a restart would post it again. Reports whether anything changed; a pair the
 /// section does not know is a no-op (a confirmation never mints a record), and
 /// the flip is monotonic, so an older confirmation can never clear a newer bit.
-fn push_shown(state: &mut State, session_id: &str, shown: &[EndingKey]) -> bool {
+pub(super) fn push_shown(state: &mut State, session_id: &str, shown: &[EndingKey]) -> bool {
     if shown.is_empty() {
         return false;
     }
@@ -2110,103 +2098,6 @@ impl ChainRecords {
             .any(|ending| ending.class == class && ending.state == TaskEndingState::Shown)
     }
 
-    /// Remember the endings a recoverably-failed body owes the durable Record,
-    /// tied to the Pending Card Update payload at `seq` (ADR-0080). Held here,
-    /// keyed by the CARD — whose id is stable across a Session's replace, remove
-    /// or re-key — so no card-accumulator lifecycle can drop the pair, which is
-    /// this fact's only copy. A newer failure for the same card supersedes the
-    /// older entry, exactly as the delivery layer supersedes its payload.
-    /// In-memory only: a restart that loses it lets the entry re-render once,
-    /// the same duplicate-over-loss trade the bound makes.
-    pub(crate) fn note_owed_rendered(
-        &self,
-        card_message_id: &str,
-        session_id: &str,
-        seq: u64,
-        shown: &[EndingKey],
-    ) {
-        if shown.is_empty() {
-            return;
-        }
-        self.lock().owed.insert(
-            card_message_id.to_string(),
-            OwedRendered {
-                session_id: session_id.to_string(),
-                seq,
-                shown: shown.to_vec(),
-            },
-        );
-    }
-
-    /// Every card's owed endings, with the Session they belong to and the
-    /// sequence whose delivery records them (ADR-0080).
-    pub(crate) fn owed_rendered(&self) -> Vec<(String, OwedRendered)> {
-        self.lock()
-            .owed
-            .iter()
-            .map(|(card, owed)| (card.clone(), owed.clone()))
-            .collect()
-    }
-
-    /// `session_id`'s run records together with its owed mirrors, read under ONE
-    /// lock (ADR-0080): a commit's snapshot must not mix a record and an owed
-    /// entry from two instants, or a concurrent accepted write could slip
-    /// between the two reads and be missed by both.
-    pub(crate) fn endings_and_owed(
-        &self,
-        session_id: &str,
-    ) -> (Vec<TaskRunRecord>, Vec<(String, OwedRendered)>) {
-        let state = self.lock();
-        let client = state.client_id.clone();
-        let session = resolved_session(&state, session_id);
-        let records = state.endings.get(&client, &session).cloned().unwrap_or_default();
-        let owed = state
-            .owed
-            .iter()
-            .filter(|(_, owed)| owed.session_id == session)
-            .map(|(card, owed)| (card.clone(), owed.clone()))
-            .collect();
-        (records, owed)
-    }
-
-    /// Drop a card's owed endings once their payload's fate is settled —
-    /// delivered (their shown bits flipped) or never delivering (nothing may be
-    /// recorded). A stale sequence names an entry a newer failure replaced, so
-    /// it is a no-op.
-    pub(crate) fn clear_owed_rendered(&self, card_message_id: &str, seq: u64) {
-        let mut state = self.lock();
-        if state
-            .owed
-            .get(card_message_id)
-            .is_some_and(|owed| owed.seq == seq)
-        {
-            state.owed.remove(card_message_id);
-        }
-    }
-
-    /// The payload at `seq` for `card_message_id` delivered: flip its owed
-    /// endings' shown bits AND drop the mirror, in ONE chains critical section
-    /// and write — so a [`Self::rename`] racing the delivery can neither move
-    /// the entry out from under the write nor leave it cleared without its bit
-    /// (ADR-0080). Returns the Session and the pairs, for the caller's
-    /// live-gate insert; `None` when no entry matches `seq` (a newer failure
-    /// replaced it, or it was already settled).
-    pub(crate) fn confirm_owed_rendered(
-        &self,
-        card_message_id: &str,
-        seq: u64,
-    ) -> Option<(String, Vec<EndingKey>)> {
-        let mut state = self.lock();
-        if state.owed.get(card_message_id).is_none_or(|owed| owed.seq != seq) {
-            return None;
-        }
-        let owed = state.owed.remove(card_message_id).expect("checked above");
-        if push_shown(&mut state, &owed.session_id, &owed.shown) {
-            self.write(&state);
-        }
-        Some((owed.session_id, owed.shown))
-    }
-
     /// Persist the durable sections through the shared sidecar writer. The file
     /// is kept even when every section is empty: its presence is the one-time
     /// migration marker that stops [`Self::load`] folding the legacy files
@@ -3238,10 +3129,16 @@ mod tests {
             chains.record_ending("ses_1", run, TaskEnding::owed(*class, identity("a command")));
         }
 
-        chains.note_owed_rendered("om_a", "ses_1", 3, std::slice::from_ref(&delivered));
-        chains.note_owed_rendered("om_b", "ses_1", 4, &[staged("call_2", TaskEndingClass::Evidence)]);
+        chains.note_owed_rendered("om_a", "ses_1", 3, std::slice::from_ref(&delivered), &[]);
+        chains.note_owed_rendered(
+            "om_b",
+            "ses_1",
+            4,
+            &[staged("call_2", TaskEndingClass::Evidence)],
+            &[],
+        );
         // A newer failure for the same card supersedes the older entry.
-        chains.note_owed_rendered("om_a", "ses_1", 9, std::slice::from_ref(&superseded));
+        chains.note_owed_rendered("om_a", "ses_1", 9, std::slice::from_ref(&superseded), &[]);
         let mut owed = chains.owed_rendered();
         owed.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(owed.len(), 2);
@@ -3253,6 +3150,7 @@ mod tests {
                     session_id: "ses_1".to_string(),
                     seq: 9,
                     shown: vec![superseded.clone()],
+                    rendered_compactions: Vec::new(),
                 }
             ),
             "a newer failure for the same card replaces the older entry"
@@ -3283,7 +3181,7 @@ mod tests {
 
         // A delivery confirmed AFTER a rename flips the bit under the NEW id and
         // drops the mirror, in one operation (a rename can never split the two).
-        chains.note_owed_rendered("om_c", "ses_2", 5, std::slice::from_ref(&confirmed));
+        chains.note_owed_rendered("om_c", "ses_2", 5, std::slice::from_ref(&confirmed), &[]);
         chains.rename("ses_2", "ses_3");
         let (session, shown) = chains
             .confirm_owed_rendered("om_c", 5)

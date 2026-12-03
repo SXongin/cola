@@ -600,9 +600,13 @@ async fn note_cursor_write_failure(
             // accumulator, because a stage can be evicted, a card replaced and a
             // Session re-keyed before that confirmation, and the pairs are this
             // fact's only copy.
-            cards
-                .chains
-                .note_owed_rendered(card_message_id, session_id, seq, &built.rendered_endings);
+            cards.chains.note_owed_rendered(
+                card_message_id,
+                session_id,
+                seq,
+                &built.rendered_endings,
+                &built.rendered_compactions,
+            );
             if let Some(mut session) = cards.card(session_id).await {
                 session.acc.await_cursor_write(stage, card_message_id, seq);
             }
@@ -3178,6 +3182,107 @@ mod tests {
             recorded[0].status,
             CompactionStatus::Completed,
             "a late running confirmation never regresses the terminal revision"
+        );
+        assert_eq!(
+            recorded[0].digest,
+            crate::feishu::card::compaction::revision_digest(&terminal)
+        );
+    }
+
+    /// Issue #1049, Codex gate: the cursor stage is capped at four. A queued
+    /// compaction PATCH whose stage the cap evicts must still record its
+    /// revision when the payload delivers — the owed mirror kept on the Chain
+    /// Records carries it, exactly like the endings (ADR-0080, ADR-0122), so a
+    /// delivered terminal revision is never re-owed and rendered again.
+    #[tokio::test]
+    async fn an_evicted_stage_still_records_its_owed_compaction_revision() {
+        use crate::backend::{CompactionReason, CompactionStatus, MessageId};
+
+        let (app, platform) = app_with_live_card("回答。").await;
+        let cards = app.cards_handle();
+        let source = crate::bridge::turn::timeline::PartSource::at(MessageId::new("msg_comp"), 0);
+        let running = crate::backend::Compaction {
+            status: CompactionStatus::Running,
+            reason: CompactionReason::Auto,
+            summary: String::new(),
+            usage: None,
+            error: None,
+            recent: String::new(),
+        };
+        let terminal = crate::backend::Compaction {
+            status: CompactionStatus::Completed,
+            summary: "保留了结论。".into(),
+            ..running.clone()
+        };
+        // An earlier body confirms the running revision.
+        let first = {
+            let mut card = cards.card("ses_test").await.expect("the live card");
+            card.acc.push_compaction_at(Some(1_500), source.clone(), &running);
+            card.acc.build_card_with_info()
+        };
+        super::commit_delivered_slice(&cards, "ses_test", "om_live", &first);
+        assert_eq!(
+            cards.chains.delivered_compactions("ses_test")[0].status,
+            CompactionStatus::Running
+        );
+
+        // The terminal body's PATCH fails recoverably and is queued; its
+        // stage is then evicted by the four-entry cap.
+        let second = {
+            let mut card = cards.card("ses_test").await.expect("the live card");
+            card.acc.push_compaction_at(Some(1_500), source, &terminal);
+            card.acc.build_card_with_info()
+        };
+        let stage = super::stage_rendered_cursor(
+            &cards,
+            "ses_test",
+            Some("om_live"),
+            &second.cursor,
+            second.gap.as_ref(),
+            second.rendered_endings.clone(),
+            second.rendered_compactions.clone(),
+        )
+        .await;
+        platform.fail_update(UpdateFailure::Transport, 1);
+        let error = cards
+            .feishu
+            .update_message("om_live", &second.card)
+            .await
+            .expect_err("the transport failure");
+        note_cursor_write_failure(&cards, "ses_test", Some("om_live"), &second, &error, stage).await;
+        for _ in 0..4 {
+            super::stage_rendered_cursor(
+                &cards,
+                "ses_test",
+                Some("om_live"),
+                &crate::bridge::chain::RenderedCursor::default(),
+                None,
+                Vec::new(),
+                Vec::new(),
+            )
+            .await;
+        }
+        assert!(
+            !cards
+                .card("ses_test")
+                .await
+                .expect("the live card")
+                .acc
+                .staged_cursor_due()
+                .iter()
+                .any(|(_, _, due)| due.id == stage.id),
+            "the cap evicted the compaction body's stage"
+        );
+
+        platform.clear_fail_update();
+        cards.feishu.delivery().drain_pending_card_updates(true).await;
+        crate::bridge::turn::reconcile_staged_cursors(&cards).await;
+        let recorded = cards.chains.delivered_compactions("ses_test");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].status,
+            CompactionStatus::Completed,
+            "the owed mirror records the delivered terminal revision despite the eviction"
         );
         assert_eq!(
             recorded[0].digest,
