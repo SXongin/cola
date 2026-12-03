@@ -57,14 +57,18 @@ a later card.
 
 - the card's **live slice** carries an unsealed row at the position → the fact
   is owed iff its revision differs (an in-place update);
+- a **queued delivery** at the position already carries this exact revision (a
+  recoverably-failed body's owed mirror) → not owed: it is on its way to a
+  card, and seating it here too would show it twice when the payload lands;
 - a **confirmed revision** is recorded at the position → an identical revision
   is a replay; a different terminal revision is owed; a `running` fact after a
   delivered terminal one is a stale read and is not owed;
 - otherwise the **positional bound** applies, as before.
 
-A finalized row and a sealed row are not "carried": the current body does not
-render the former, and the latter's payload was refused — presence in the
-Timeline is not delivery.
+A queued payload whose fate settles without delivering clears its owed mirror,
+so the next read re-owes the fact. A finalized row and a sealed row are not
+"carried": the current body does not render the former, and the latter's payload
+was refused — presence in the Timeline is not delivery.
 
 **4. A split places a new row; it never updates a finalized one.** The
 synthetic admission finds only a live, unsealed row to update. For a position
@@ -120,10 +124,12 @@ version, and only the file whose shape changed moves.
   recorded, so the next read re-owes it.
 - A queued payload that delivers records its Compaction revisions through the
   same owed mirror as the Task Endings, so a stage the four-entry cap evicted
-  before the payload landed does not lose them. A crash between the payload's
-  delivery and the reconcile loses the in-memory mirror — the same bounded seam
-  the endings already carry — and that row may then render once more; the next
-  confirmed write records the revision again.
+  before the payload landed does not lose them. While that payload is owed, the
+  walk does not seat the same revision on another card (a split's successor);
+  if the payload never lands, the mirror clears and the next read re-owes it. A
+  crash between the payload's delivery and the reconcile loses the in-memory
+  mirror — the same bounded seam the endings already carry — and that row may
+  then render once more; the next confirmed write records the revision again.
 - A version-1 Chain Record is rewritten as version 2 at load; no other durable
   file changes version.
 - The section is derived metadata, so a corrupt digest can at worst replay or

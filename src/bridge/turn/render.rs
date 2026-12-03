@@ -2624,11 +2624,12 @@ fn render_seed_scope(
 
 /// The Session's compaction delivery facts one render pass consults (ADR-0082
 /// §3, issue #1049): the durable positional bound the pre-#1049 rule leaned on,
-/// and the revisions a **confirmed** card write has delivered. The bound alone
-/// could not tell a terminal revision's update from a replay across a split or
-/// a restart, because a confirmed `running` row advances it too; the revision
-/// set can, and falls back to the bound for a position it does not know
-/// (a version-1 sidecar, or one evicted past its cap).
+/// the revisions a **confirmed** card write has delivered, and the revisions a
+/// queued (owed) payload is still delivering. The bound alone could not tell a
+/// terminal revision's update from a replay across a split or a restart,
+/// because a confirmed `running` row advances it too; the revision set can, and
+/// falls back to the bound for a position it does not know (a version-1
+/// sidecar, or one evicted past its cap).
 #[derive(Clone, Debug, Default)]
 pub(super) struct CompactionDelivery {
     /// The read position of the newest message a confirmed card write surfaced
@@ -2636,6 +2637,11 @@ pub(super) struct CompactionDelivery {
     pub(super) bound: Option<usize>,
     /// The revisions a confirmed card write delivered, oldest-confirmed first.
     pub(super) delivered: Vec<DeliveredCompaction>,
+    /// The revisions a recoverably-failed body's queued payload is delivering.
+    /// A fact matching one is already on its way to a card; the walk must not
+    /// seat it again while the payload's fate is open. If the payload never
+    /// lands, the owed mirror clears and the next read re-owes it.
+    pub(super) pending: Vec<DeliveredCompaction>,
 }
 
 impl CompactionDelivery {
@@ -2645,11 +2651,23 @@ impl CompactionDelivery {
             .iter()
             .find(|recorded| recorded.names(source.message_id(), source.index()))
     }
+
+    /// Whether `fact` at `source` is already being delivered by a queued
+    /// recoverably-failed body.
+    fn pending(&self, source: &PartSource, fact: &Compaction) -> bool {
+        let digest = revision_digest(fact);
+        self.pending.iter().any(|pending| {
+            pending.names(source.message_id(), source.index())
+                && pending.status == fact.status
+                && pending.digest == digest
+        })
+    }
 }
 
 /// Read the Session's compaction delivery facts (issue #1049) — the durable
-/// bound and the revisions a confirmed write delivered — under the caller's
-/// existing card lock, so the probe and the render it guards see one instant.
+/// bound, the revisions a confirmed write delivered, and the revisions a queued
+/// payload is still delivering — under the caller's existing card lock, so the
+/// probe and the render it guards see one instant.
 pub(super) fn compaction_delivery(
     cards: &CardsHandle,
     session_id: &str,
@@ -2658,6 +2676,13 @@ pub(super) fn compaction_delivery(
     CompactionDelivery {
         bound: rendered_bound(cards, session_id, transcript),
         delivered: cards.chains.delivered_compactions(session_id),
+        pending: cards
+            .chains
+            .owed_rendered()
+            .into_iter()
+            .filter(|(_, owed)| owed.session_id == session_id)
+            .flat_map(|(_, owed)| owed.rendered_compactions)
+            .collect(),
     }
 }
 
@@ -2757,6 +2782,13 @@ fn compaction_owed(
         // A terminal row this card already shows is not regressed by a stale
         // `running` read, the same guard the delivered set applies below.
         return !(carried.status != CompactionStatus::Running && fact.status == CompactionStatus::Running);
+    }
+    // A recoverably-failed body's queued payload is already carrying this exact
+    // revision to a card (a finalized split prefix, typically). Seating it here
+    // too would show it twice when that payload lands; if the payload never
+    // lands, the owed mirror clears and the next read re-owes it.
+    if delivery.pending(source, fact) {
+        return false;
     }
     if let Some(recorded) = delivery.recorded(source) {
         // A different revision at a position a confirmed write delivered is
@@ -5504,7 +5536,11 @@ mod tests {
 
     /// The delivery facts a test render consults (issue #1049).
     fn delivery(bound: Option<usize>, delivered: Vec<DeliveredCompaction>) -> CompactionDelivery {
-        CompactionDelivery { bound, delivered }
+        CompactionDelivery {
+            bound,
+            delivered,
+            pending: Vec::new(),
+        }
     }
 
     /// The revision record of `fact` at `message`'s part `index`, as a
@@ -5692,6 +5728,77 @@ mod tests {
                 &delivery(None, Vec::new())
             ),
             "a live terminal row is not regressed by a stale running read"
+        );
+    }
+
+    /// Issue #1049, Codex gate: a recoverably-failed finalized prefix can be
+    /// carrying the terminal revision while the durable record still says
+    /// `running`. The successor must not seat that terminal again while the
+    /// payload is owed; once the payload never lands, the mirror clears and the
+    /// next read re-owes it.
+    #[test]
+    fn an_owed_terminal_payload_is_not_reseated_on_the_successor() {
+        let transcript = SessionTranscript::new(vec![
+            crate::bridge::tests::drain::user("msg_cola_anchor", 1_000, "问题"),
+            typed_message(
+                "msg_comp",
+                MessageRole::Other("compaction".into()),
+                Some(2_000),
+                vec![Part::Compaction(Compaction {
+                    status: CompactionStatus::Completed,
+                    reason: CompactionReason::Auto,
+                    summary: "保留了结论。".into(),
+                    usage: None,
+                    error: None,
+                    recent: String::new(),
+                })],
+            ),
+        ]);
+        let terminal = Compaction {
+            status: CompactionStatus::Completed,
+            reason: CompactionReason::Auto,
+            summary: "保留了结论。".into(),
+            usage: None,
+            error: None,
+            recent: String::new(),
+        };
+        let running = Compaction {
+            status: CompactionStatus::Running,
+            ..terminal.clone()
+        };
+        let recorded_running = delivered_revision("msg_comp", 0, &running);
+        let acc = StreamAccumulator::new("test");
+
+        // The terminal is queued on a finalized prefix: not owed here.
+        let pending_terminal = CompactionDelivery {
+            bound: Some(1),
+            delivered: vec![recorded_running.clone()],
+            pending: vec![delivered_revision("msg_comp", 0, &terminal)],
+        };
+        assert!(
+            owed_compactions(&acc, &transcript, &pending_terminal).is_empty(),
+            "a terminal payload already on its way is not seated on the successor"
+        );
+
+        // A queued RUNNING prefix does not suppress the terminal: that is the
+        // parked-prefix case, where the successor must show the end.
+        let pending_running = CompactionDelivery {
+            bound: Some(1),
+            delivered: vec![recorded_running.clone()],
+            pending: vec![recorded_running.clone()],
+        };
+        assert_eq!(
+            owed_compactions(&acc, &transcript, &pending_running).len(),
+            1,
+            "a queued running body leaves the terminal owed on the successor"
+        );
+
+        // The payload's fate settled without delivering: the mirror is gone and
+        // the terminal is owed again.
+        assert_eq!(
+            owed_compactions(&acc, &transcript, &delivery(Some(1), vec![recorded_running])).len(),
+            1,
+            "a cleared mirror re-owes the terminal"
         );
     }
 
