@@ -71,8 +71,8 @@ unchanged HEAD (a stash, an edit, `git add`) remain unrefreshed until the turn
 ends, which is the cost this buys: no `status` scan while the AI is working.
 
 `read_state` now also carries the full commit hash, so a start/end snapshot and
-the probe compare the same identity. The probe runs in the Turn's drain, the
-owner of a live Turn; an out-of-turn renderer (a restart's external render) still
-refreshes at its own capture points. It shares that loop, so a drain read that
-stalls past its own bound can delay the next probe by that read; in the normal
-path it lands within one probe period.
+the probe compare the same identity. The probe runs on its own task for the
+lifetime of the Turn's drain, so a drain read parked at its bound cannot push the
+refresh past the cadence; the task is aborted when the drain ends, before
+finalization. An out-of-turn renderer (a restart's external render) still
+refreshes at its own capture points.

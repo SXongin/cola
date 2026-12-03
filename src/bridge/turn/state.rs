@@ -1581,9 +1581,10 @@ pub(super) struct StreamAccumulator {
     /// [`Self::apply_git_state`].
     head: Option<String>,
     /// Working tree differs from HEAD, including untracked files: captured at
-    /// turn start, refreshed at turn end. Only set alongside `branch`
-    /// (ADR-0019: the halves are omitted together). Private to this module (no
-    /// external reader or writer): set by [`Self::apply_git_state`].
+    /// turn start, refreshed at turn end, and re-read with the branch on a
+    /// mid-turn HEAD change (#1219). Only set alongside `branch` (ADR-0019:
+    /// the halves are omitted together). Private to this module (no external
+    /// reader or writer): set by [`Self::apply_git_state`].
     dirty: bool,
     /// The session's directory is a linked git worktree (#433): the 📁
     /// segment marks it with 🌲. Moves with the branch/dirty halves. Private to

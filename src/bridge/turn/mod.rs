@@ -427,6 +427,51 @@ pub(crate) struct Turn {
     stop_finalization_logged: bool,
 }
 
+/// The mid-turn work-context probe (#1219), on its own cadence. It must not
+/// share the drain loop: a drain read stalled at its bound would otherwise
+/// delay the next probe past the footer's refresh promise. Dropping the guard
+/// ends the loop; the abort also drops an in-flight git child
+/// (`kill_on_drop`).
+struct WorkContextProbe {
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl WorkContextProbe {
+    fn spawn(handles: &TurnHandles, session_id: &str, thread_key: &ThreadKey) -> Self {
+        use std::sync::atomic::Ordering;
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&done);
+        let cards = handles.cards.clone();
+        let sid = session_id.to_string();
+        let every = std::time::Duration::from_millis(handles.config.work_context_probe_ms());
+        // A spawned task does not inherit the drain's span (ADR-0048), so it
+        // is instrumented explicitly with the turn's session fields.
+        let span = span::turn(session_id, thread_key, None);
+        let handle = tokio::spawn(
+            async move {
+                loop {
+                    tokio::time::sleep(every).await;
+                    if flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    Turn::probe_work_context(&cards, &sid).await;
+                }
+            }
+            .instrument(span),
+        );
+        Self { done, handle }
+    }
+}
+
+impl Drop for WorkContextProbe {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.handle.abort();
+    }
+}
+
 impl Turn {
     /// Run one prompt end-to-end: `start` → `attempt` (→ `recreate` + `attempt`
     /// on a stale mapping) → `finish`. The lifecycle entry; the phases are
@@ -1676,6 +1721,10 @@ impl Turn {
     /// `None` when the drain settled or stopped. `finish` maps each into the
     /// card's own ending.
     async fn drain_after_prompt(&mut self, handles: &TurnHandles) -> Option<DrainState> {
+        // #1219: the footer probe has a loop of its own, so a drain read
+        // stalled at its bound cannot delay the refresh past the configured
+        // cadence. Dropping the guard ends it before finalization.
+        let _probe = WorkContextProbe::spawn(handles, &self.session_id, &self.thread_key);
         loop {
             let last = self.drain(handles).await;
             // A decided ending — the waiting yield, the Unreceived ending and
@@ -1836,19 +1885,7 @@ impl Turn {
         let hint_at = self.started_at + grace;
         let mut last_contact = tokio::time::Instant::now();
         let mut stuck_since: Option<tokio::time::Instant> = None;
-        // #1219: the footer's git halves are captured at turn start and
-        // refreshed at turn end, so a long Turn that switches branch kept
-        // showing the old one. A cheap HEAD probe on its own cadence refreshes
-        // both halves when HEAD moved; the probe never runs `status`.
-        let probe_ms = handles.config.work_context_probe_ms();
-        let mut probe_at = tokio::time::Instant::now() + std::time::Duration::from_millis(probe_ms);
         loop {
-            if tokio::time::Instant::now() >= probe_at {
-                Turn::probe_work_context(&handles.cards, &self.session_id).await;
-                // Re-arm from the completion instant, so a slow read cannot
-                // stack probes back to back.
-                probe_at = tokio::time::Instant::now() + std::time::Duration::from_millis(probe_ms);
-            }
             // The first check runs before any sleep: a Supplement that missed
             // the run is already on the Backend when the submit returns.
             let tick = self.drain_tick(handles, read_timeout_ms).await;

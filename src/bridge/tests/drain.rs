@@ -862,6 +862,65 @@ async fn a_mid_run_branch_switch_reaches_the_live_footer() {
         .unwrap();
 }
 
+/// #1219: the footer probe runs on its own task, so a drain read parked at its
+/// bound cannot delay a branch switch's refresh. The coupled-loop shape would
+/// miss the 500 ms budget by the whole read bound.
+#[tokio::test]
+async fn a_parked_drain_read_does_not_delay_the_footer_refresh() {
+    let _wd = test_work_dir();
+    let repo = git_repo();
+    let repo_path = repo.path().to_path_buf();
+    std::fs::write(repo_path.join("a.txt"), "modified").unwrap();
+    let timeline = vec![
+        user("msg_cola_anchor", 1_000, "第一条消息"),
+        assistant(2_000, "第一轮回答。"),
+    ];
+    let (_dir, app, backend, platform) =
+        scripted_app(vec![SessionTranscript::new(timeline)], Some(SessionStatus::Busy)).await;
+    app.turn_render_poll_ms.store(5, Ordering::Relaxed);
+    app.turn_work_context_probe_ms.store(10, Ordering::Relaxed);
+    // A read bound far longer than the refresh budget below.
+    app.turn_follow_read_timeout_ms.store(2_000, Ordering::Relaxed);
+    app.turn_follow_grace_ms.store(60_000, Ordering::Relaxed);
+    seed_session(&app, "ses_test", &repo_path.to_string_lossy()).await;
+
+    let turn = spawn_turn(&app, ctx("ses_test", "第一条消息"));
+    wait_for_card_text(&platform, "第一轮回答。").await;
+
+    // Park the drain's next read and let several poll cycles pass, so the
+    // drain is certainly inside it when the branch moves.
+    backend.hang_transcript_for("ses_test").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    git_in(&repo_path, &["branch", "feat/ai-work"]);
+    git_in(&repo_path, &["switch", "-f", "feat/ai-work"]);
+
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        wait_for("the parked read does not delay the refresh", || {
+            let platform = Arc::clone(&platform);
+            async move {
+                platform.updated_cards().await.into_iter().find(|card| {
+                    let text = card_text(card);
+                    text.contains("· feat/ai-work") && !text.contains("⚠")
+                })
+            }
+        }),
+    )
+    .await
+    .expect("the probe must refresh the footer while the drain read is parked");
+
+    backend.release_transcript_for("ses_test").await;
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Idle))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("the abandoned read must let the drain settle")
+        .unwrap()
+        .unwrap();
+}
+
 /// #284 regression: a Supplement whose tool part is still `running` must not
 /// freeze the card. The merged drain keeps rendering the SAME card — not Done,
 /// the panel still live — refuses to finalize even when the session reports
