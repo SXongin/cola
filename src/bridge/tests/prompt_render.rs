@@ -257,6 +257,47 @@ async fn a_failed_mid_turn_read_keeps_the_last_footer_snapshot() {
     );
 }
 
+/// #1219: a full read that stalls (the FIFO index blocks `status` forever) is
+/// bounded, so the probe returns to its cadence instead of wedging on one
+/// checkout, and the last snapshot stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stalled_full_read_does_not_wedge_the_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let repo_path = repo.path().to_path_buf();
+    std::fs::write(repo_path.join("wip.txt"), "wip").unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, _platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
+
+    let cards = app.cards_handle();
+    let sid = "ses_probe_stalled_read";
+    Turn::seed_card(&cards, sid, Some("om_stalled_read")).await;
+    Turn::seed_work_context(&cards, sid, &repo_path.to_string_lossy()).await;
+
+    git_in(&repo_path, &["branch", "feat/ai-work"]);
+    git_in(&repo_path, &["switch", "-f", "feat/ai-work"]);
+    stall_git_index(&repo_path);
+
+    let started = tokio::time::Instant::now();
+    assert!(
+        !Turn::probe_work_context(&cards, sid).await,
+        "a timed-out read refreshes nothing"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "the probe must bound its read, not wedge: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        Turn::card_work_context(&cards, sid)
+            .await
+            .map(|(_, branch, _, dirty, _)| (branch, dirty)),
+        Some((Some("main".to_string()), true)),
+        "the stalled read keeps the last snapshot"
+    );
+}
+
 /// ADR-0019: a PARTIAL turn-end read — the branch still resolves but the
 /// `status` command fails (e.g. index lock contention) — must keep the
 /// start capture. A failed status read is not a clean tree; clearing the

@@ -6447,15 +6447,34 @@ pub(super) async fn probe_work_context(cards: &CardsHandle, session_id: &str) ->
     }) else {
         return false;
     };
-    let Some(probe) = crate::git::probe_head(&dir).await else {
+    let probe = match tokio::time::timeout(WORK_CONTEXT_READ_BOUND, crate::git::probe_head(&dir)).await {
+        Ok(probe) => probe,
+        Err(_) => {
+            tracing::warn!("work-context probe: HEAD read timed out for {dir}");
+            return false;
+        }
+    };
+    let Some(probe) = probe else {
         return false;
     };
     if Some(probe.branch.as_str()) == branch.as_deref() && Some(probe.head.as_str()) == head.as_deref() {
         return false;
     }
-    let state = crate::git::read_state(&dir).await;
+    let state = match tokio::time::timeout(WORK_CONTEXT_READ_BOUND, crate::git::read_state(&dir)).await {
+        Ok(state) => state,
+        Err(_) => {
+            tracing::warn!("work-context probe: full read timed out for {dir}; keeping the last snapshot");
+            return false;
+        }
+    };
     apply_read_at(cards, session_id, &dir, state).await
 }
+
+/// The probe's per-read bound (ADR-0123): a HEAD probe or a full read that
+/// stalls — a `status` scanning a huge tree, a hung mount — cannot wedge the
+/// probe task past the footer's refresh promise. A timed-out read keeps the
+/// last snapshot and the next cadence retries.
+const WORK_CONTEXT_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Re-point a live card whose turn started at `from` to `to` after the Session
 /// Sync followed a location move (#450, #433): the card's captured directory is
