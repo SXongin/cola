@@ -604,6 +604,7 @@ async fn note_cursor_write_failure(
                 card_message_id,
                 session_id,
                 seq,
+                stage.id,
                 &built.rendered_endings,
                 &built.rendered_compactions,
             );
@@ -3186,6 +3187,86 @@ mod tests {
         assert_eq!(
             recorded[0].digest,
             crate::feishu::card::compaction::revision_digest(&terminal)
+        );
+    }
+
+    /// Issue #1049, Codex gate: a terminal revision A queued on a split prefix,
+    /// a newer terminal revision B confirmed on the successor, then A's queued
+    /// write landing — A is superseded and must not overwrite B, or the next
+    /// read would re-owe B and render it again.
+    #[tokio::test]
+    async fn a_late_terminal_prefix_never_overwrites_the_successors_terminal() {
+        use crate::backend::{CompactionReason, CompactionStatus, MessageId};
+
+        let (app, platform) = app_with_live_card("回答。").await;
+        let cards = app.cards_handle();
+        cards.chains.track(
+            "ses_test",
+            "om_live",
+            MessageId::new("msg_anchor"),
+            Some(1_000),
+            None,
+            None,
+        );
+        let source = crate::bridge::turn::timeline::PartSource::at(MessageId::new("msg_comp"), 0);
+        let fact = |summary: &str| crate::backend::Compaction {
+            status: CompactionStatus::Completed,
+            reason: CompactionReason::Auto,
+            summary: summary.into(),
+            usage: None,
+            error: None,
+            recent: String::new(),
+        };
+        let older = fact("旧的摘要。");
+        let newer = fact("新的摘要。");
+
+        // The prefix body shows the OLDER terminal revision and is queued.
+        let prefix = {
+            let mut card = cards.card("ses_test").await.expect("the live card");
+            card.acc.push_compaction_at(Some(1_500), source.clone(), &older);
+            card.acc.build_card_with_info()
+        };
+        let stage = super::stage_rendered_cursor(
+            &cards,
+            "ses_test",
+            Some("om_live"),
+            &prefix.cursor,
+            prefix.gap.as_ref(),
+            prefix.rendered_endings.clone(),
+            prefix.rendered_compactions.clone(),
+        )
+        .await;
+        platform.fail_update(UpdateFailure::Transport, 1);
+        let error = cards
+            .feishu
+            .update_message("om_live", &prefix.card)
+            .await
+            .expect_err("the transport failure");
+        note_cursor_write_failure(&cards, "ses_test", Some("om_live"), &prefix, &error, stage).await;
+
+        // The successor shows the NEWER terminal revision and lands first.
+        let successor = {
+            let mut card = cards.card("ses_test").await.expect("the live card");
+            card.acc.push_compaction_at(Some(1_500), source, &newer);
+            card.acc.build_card_with_info()
+        };
+        super::commit_delivered_slice(&cards, "ses_test", "om_live", &successor);
+        assert_eq!(
+            cards.chains.delivered_compactions("ses_test")[0].digest,
+            crate::feishu::card::compaction::revision_digest(&newer)
+        );
+
+        // The parked prefix now drains: its superseded older revision must not
+        // overwrite the newer one.
+        platform.clear_fail_update();
+        cards.feishu.delivery().drain_pending_card_updates(true).await;
+        crate::bridge::turn::reconcile_staged_cursors(&cards).await;
+        let recorded = cards.chains.delivered_compactions("ses_test");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].digest,
+            crate::feishu::card::compaction::revision_digest(&newer),
+            "a late older terminal never overwrites the successor's terminal"
         );
     }
 

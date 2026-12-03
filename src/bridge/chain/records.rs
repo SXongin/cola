@@ -1299,7 +1299,7 @@ impl ChainRecords {
         // must never leave a shown bit apart from the re-point that confirmed
         // it. Its Compaction revisions ride it too (issue #1049).
         push_shown(&mut state, session_id, shown);
-        push_delivered_compactions(&mut state, session_id, delivered);
+        push_delivered_compactions(&mut state, session_id, delivered, false);
         self.write(&state);
         previous
     }
@@ -1492,7 +1492,7 @@ impl ChainRecords {
         // SAME write as the re-point (ADR-0080): a crash between two writes
         // could drop the bit and let the entry replay on a later card.
         push_shown(&mut state, session_id, shown);
-        push_delivered_compactions(&mut state, session_id, delivered);
+        push_delivered_compactions(&mut state, session_id, delivered, false);
         self.write(&state);
         previous
     }
@@ -1750,11 +1750,12 @@ impl ChainRecords {
         let mut state = self.lock();
         let client = state.client_id.clone();
         let mut cursor_change = false;
+        let mut superseded = false;
         match state.records.get_mut(&client, session_id) {
             Some(card) if card.card_message_id == card_message_id => {
                 // The durable guard (issue #1186): a stamp older than the
                 // record's own is a body the record has already overtaken.
-                let superseded = card.cursor_stage.is_some_and(|written| stage < written);
+                superseded = card.cursor_stage.is_some_and(|written| stage < written);
                 if !superseded {
                     let cursor_current = card.cursor.as_ref() == Some(cursor);
                     let gap_change = match (card.pending_gap.as_mut(), gap) {
@@ -1797,7 +1798,7 @@ impl ChainRecords {
         // (issue #1049) — session-scoped, so they land even when the record
         // moved on, because the body DID deliver.
         let shown_change = push_shown(&mut state, session_id, shown);
-        let delivered_change = push_delivered_compactions(&mut state, session_id, delivered);
+        let delivered_change = push_delivered_compactions(&mut state, session_id, delivered, superseded);
         if !cursor_change && !shown_change && !delivered_change {
             return;
         }
@@ -1951,7 +1952,7 @@ impl ChainRecords {
     ) -> bool {
         let mut state = self.lock();
         if push_shown(&mut state, session_id, shown)
-            | push_delivered_compactions(&mut state, session_id, delivered)
+            | push_delivered_compactions(&mut state, session_id, delivered, false)
         {
             self.write(&state);
             return true;
@@ -3129,16 +3130,17 @@ mod tests {
             chains.record_ending("ses_1", run, TaskEnding::owed(*class, identity("a command")));
         }
 
-        chains.note_owed_rendered("om_a", "ses_1", 3, std::slice::from_ref(&delivered), &[]);
+        chains.note_owed_rendered("om_a", "ses_1", 3, 1, std::slice::from_ref(&delivered), &[]);
         chains.note_owed_rendered(
             "om_b",
             "ses_1",
             4,
+            2,
             &[staged("call_2", TaskEndingClass::Evidence)],
             &[],
         );
         // A newer failure for the same card supersedes the older entry.
-        chains.note_owed_rendered("om_a", "ses_1", 9, std::slice::from_ref(&superseded), &[]);
+        chains.note_owed_rendered("om_a", "ses_1", 9, 3, std::slice::from_ref(&superseded), &[]);
         let mut owed = chains.owed_rendered();
         owed.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(owed.len(), 2);
@@ -3149,6 +3151,7 @@ mod tests {
                 OwedRendered {
                     session_id: "ses_1".to_string(),
                     seq: 9,
+                    stage_id: 3,
                     shown: vec![superseded.clone()],
                     rendered_compactions: Vec::new(),
                 }
@@ -3181,7 +3184,7 @@ mod tests {
 
         // A delivery confirmed AFTER a rename flips the bit under the NEW id and
         // drops the mirror, in one operation (a rename can never split the two).
-        chains.note_owed_rendered("om_c", "ses_2", 5, std::slice::from_ref(&confirmed), &[]);
+        chains.note_owed_rendered("om_c", "ses_2", 5, 4, std::slice::from_ref(&confirmed), &[]);
         chains.rename("ses_2", "ses_3");
         let (session, shown) = chains
             .confirm_owed_rendered("om_c", 5)
@@ -5305,5 +5308,43 @@ mod tests {
             kept,
             "a rename moves the Session's delivered revisions"
         );
+    }
+
+    /// Issue #1049, adversarial review: a LATE (superseded) confirmation of an
+    /// older terminal revision must not overwrite the newer terminal revision a
+    /// card already showed — that would re-owe the newer one and render it
+    /// again. A non-superseded different terminal revision is still recorded.
+    #[test]
+    fn a_superseded_body_never_overwrites_a_newer_terminal_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let chains = ChainRecords::load(dir.path().join(FILE));
+        let revision = |digest| DeliveredCompaction {
+            message_id: MessageId::new("msg_comp"),
+            part_index: 0,
+            status: CompactionStatus::Completed,
+            digest,
+        };
+        let newer = revision(22);
+        let older = revision(11);
+        chains.record_shown("ses_a", &[], std::slice::from_ref(&newer));
+        {
+            let mut state = chains.lock();
+            assert!(!super::super::delivered::push_delivered_compactions(
+                &mut state,
+                "ses_a",
+                std::slice::from_ref(&older),
+                true,
+            ));
+        }
+        assert_eq!(
+            chains.delivered_compactions("ses_a"),
+            vec![newer.clone()],
+            "a superseded older terminal never wins over the newer one"
+        );
+
+        // A current (non-superseded) body's different terminal revision is the
+        // update the issue says must not be suppressed.
+        assert!(chains.record_shown("ses_a", &[], std::slice::from_ref(&older)));
+        assert_eq!(chains.delivered_compactions("ses_a"), vec![older]);
     }
 }

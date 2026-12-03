@@ -96,6 +96,7 @@ pub(super) fn push_delivered_compactions(
     state: &mut State,
     session_id: &str,
     delivered: &[DeliveredCompaction],
+    superseded: bool,
 ) -> bool {
     if delivered.is_empty() {
         return false;
@@ -121,6 +122,14 @@ pub(super) fn push_delivered_compactions(
                 if entries[index].status != CompactionStatus::Running
                     && new.status == CompactionStatus::Running
                 {
+                    continue;
+                }
+                // The same late body can carry a DIFFERENT terminal revision
+                // while a newer body already recorded the current one.
+                // Overwriting it would re-owe the recorded revision and render
+                // it again; a superseded body is older, so its terminal never
+                // wins over a terminal already there.
+                if superseded && entries[index].status != CompactionStatus::Running {
                     continue;
                 }
                 // Re-confirming a position moves it to the fresh end: the bound

@@ -22,6 +22,10 @@ pub(crate) struct OwedRendered {
     /// [`ChainRecords::rename`] when the Session is recreated).
     pub(crate) session_id: String,
     pub(crate) seq: u64,
+    /// The failed body's cursor-stage stamp (issue #1186), so a late delivery
+    /// can tell it is older than the record's current body and must not
+    /// overwrite a newer terminal revision.
+    pub(crate) stage_id: u64,
     pub(crate) shown: Vec<EndingKey>,
     /// The Compaction revisions the same delivered body showed (issue #1049).
     pub(crate) rendered_compactions: Vec<DeliveredCompaction>,
@@ -35,6 +39,7 @@ impl ChainRecords {
         card_message_id: &str,
         session_id: &str,
         seq: u64,
+        stage_id: u64,
         shown: &[EndingKey],
         rendered_compactions: &[DeliveredCompaction],
     ) {
@@ -46,6 +51,7 @@ impl ChainRecords {
             OwedRendered {
                 session_id: session_id.to_string(),
                 seq,
+                stage_id,
                 shown: shown.to_vec(),
                 rendered_compactions: rendered_compactions.to_vec(),
             },
@@ -114,9 +120,23 @@ impl ChainRecords {
             return None;
         }
         let owed = state.owed.remove(card_message_id).expect("checked above");
+        // A late delivery of an older body must not overwrite a newer terminal
+        // revision: the record's cursor stage is the newest body it has
+        // accepted, and an owed body whose stage is older is superseded.
+        let client = state.client_id.clone();
+        let session = resolved_session(&state, &owed.session_id);
+        let superseded = state
+            .records
+            .get(&client, &session)
+            .and_then(|record| record.cursor_stage)
+            .is_some_and(|written| owed.stage_id < written);
         let shown_changed = push_shown(&mut state, &owed.session_id, &owed.shown);
-        let compactions_changed =
-            push_delivered_compactions(&mut state, &owed.session_id, &owed.rendered_compactions);
+        let compactions_changed = push_delivered_compactions(
+            &mut state,
+            &owed.session_id,
+            &owed.rendered_compactions,
+            superseded,
+        );
         if shown_changed || compactions_changed {
             self.write(&state);
         }

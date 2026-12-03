@@ -183,7 +183,8 @@ before the new bytes are durable.
 folds `live_cards.json` / `wake_watermarks.json` only when
 `chain_records.json` is **absent**. A version-0 file is present, so it is the
 marker and the legacy files are not read; the migration then rewrites that same
-file as version 1, which remains the marker. There is no window in which the
+file as version 1 (since ADR-0122, the Chain Record's own version 2), which
+remains the marker. There is no window in which the
 fold can fire twice.
 
 **7. Renaming an `[clients.<id>]` id is a state migration.** The config edit
