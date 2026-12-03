@@ -147,28 +147,49 @@ both name nothing.
 The notice itself already carries the fact. OpenCode 2.4.2 writes image and
 video notices with the exact saved path in the body (`Saved image: <path>
 (<model>).`, `Saved video: <path>.`, or `Saved N videos: <path>, …`), and the
-synthetic message's own `metadata.path` is the fallback. So the label
-resolution is, per kind:
+synthetic message's own `metadata.path` is the fallback. So the completion
+entry's facts are, per kind (`shown` names the surface, or `no`):
 
-| kind | completion entry label | source |
-|---|---|---|
-| `shell` | the command | Wake `<background-result command="…">` |
-| `subagent` | the task description | Wake `<background-result description="…">` |
-| `codemode` | the script's first non-empty line; bare when no launch joins (`metadata.jobID` absent) | the launching `execute` part's `input.code` |
-| `image` | the exact saved path | notice body `Saved image: <path> (<model>)`, else `metadata.path` (the requested stem) |
-| `video` | the saved path (first of several) | notice body `Saved video: …` / `Saved N videos: …`, else `metadata.path` |
+| kind | field | source | shown |
+|---|---|---|---|
+| `shell` | label (command) | Wake `<shell command>` (2.3) / `<background-result command>` (2.4) | yes, title |
+| `shell` | id (shell id) | Wake `shellID`, else the launch | yes, fold body |
+| `shell` | start clock + duration | launch / Wake identity | yes, fold body when known |
+| `shell` | output tail | shell runtime record (4 KiB / 15 lines) | yes, 完成/取消/失败/结束 endings only |
+| `shell` | state (完成 / 已取消 / 失败 / 结束 / 已失联 / 已清理（人工）) | Wake `state`, the runtime verdict, or the user's Cleanup | yes, title |
+| `subagent` | label (description) | Wake `<subagent description>` (2.3) / `<background-result description>` (2.4) | yes, title |
+| `subagent` | id (child session) | Wake `childID`, else the launch | yes, fold body |
+| `subagent` | start clock + duration | launch / Wake identity | yes, fold body when known |
+| `subagent` | output | — | no |
+| `codemode` | label (script first line) | the launching `execute` part's `input.code` | yes, title when the launch joins; bare otherwise |
+| `codemode` | id (job id) | Wake `jobID` | yes, fold body |
+| `codemode` | start clock + duration | the launch / durable identity | yes, fold body when known |
+| `codemode` | output | the notice body is arbitrary script output | no |
+| `image` | label (exact saved path) | notice body `Saved image: <path> (<model>)`, else `metadata.path` (the requested stem) | yes, title |
+| `image` | id (job id) | Wake `jobID` | yes, fold body |
+| `image` | start clock + duration | the launch / durable identity | yes, fold body when known (no launch → no clock) |
+| `image` | model / size / format | notice `(<model>)`; size and format off the payload | no |
+| `image` | output | — (the path is the output) | no |
+| `video` | label (saved path, first of several) | notice body `Saved video: <path>` / `Saved N videos: <path>, …`, else `metadata.path` | yes, title |
+| `video` | id (job id) | Wake `jobID` | yes, fold body |
+| `video` | start clock + duration | the launch / durable identity | yes, fold body when known (no launch → no clock) |
+| `video` | media duration / size | not on the payload | no |
+| `video` | output | — (the path is the output) | no |
 
 The entry resolves `notice → launch → durable identity`: the notice's saved path
 is exact (an image launch's `metadata.path` is only the requested stem), a Code
 Mode notice names none so its launch's script line stands in, and the durable
-identity covers a later card. `decode_wake_label` in
+identity covers a later card. `notice::wake_label` in
 `src/opencode/v2/notice.rs` is the one notice-fact reader; `identity_of_wake`
 captures its result, so a compaction after the entry was built changes nothing.
-A `codemode` notice's body is arbitrary script output, so it never labels one.
+It reads the body's first non-envelope line and ends the path at the sentence's
+period, so following prose on the same line never joins the label; a body with
+no `Saved …` sentence falls back to `metadata.path`. A `codemode` notice's body
+is arbitrary script output, so it never labels one.
 
-Deliberately out of scope: an image's `model` stays out of the entry (the row
-keeps the path; the notice's parenthesised `(model)` is not a display field),
-file delivery as a Feishu attachment, a parent-side entry for a Child Job (the
-notice lands in the descendant session), and elapsed for a job whose launch is
-gone (the notice names no start — never invented). The `shell` naming and
+Deliberately out of scope: file delivery as a Feishu attachment, a parent-side
+entry for a Child Job (the notice lands in the descendant session), child-job
+owner-label stickiness, and everything else the table marks `no`. The exactly-once
+semantics are untouched: every announcement gate keys on run and Wake ids, never
+on the label, and each Wake still plans one entry. The `shell` naming and
 output-window differences stay with #964.
