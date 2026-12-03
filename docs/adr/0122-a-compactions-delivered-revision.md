@@ -118,10 +118,12 @@ version, and only the file whose shape changed moves.
   running revision still renders the terminal revision.
 - A permanently refused terminal write leaves the revision owed: it was never
   recorded, so the next read re-owes it.
-- A stage evicted before its queued payload delivers loses its Compaction
-  revisions (the owed mirror carries only Task Endings), so that row may render
-  once more after a restart. That is the family's duplicate-not-loss side, and
-  the next confirmed write records the revision again.
+- A queued payload that delivers records its Compaction revisions through the
+  same owed mirror as the Task Endings, so a stage the four-entry cap evicted
+  before the payload landed does not lose them. A crash between the payload's
+  delivery and the reconcile loses the in-memory mirror — the same bounded seam
+  the endings already carry — and that row may then render once more; the next
+  confirmed write records the revision again.
 - A version-1 Chain Record is rewritten as version 2 at load; no other durable
   file changes version.
 - The section is derived metadata, so a corrupt digest can at worst replay or
