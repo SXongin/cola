@@ -1256,7 +1256,7 @@ impl Turn {
         self.session_id = fresh_id;
         // The probe polls the card under the session id it was spawned with;
         // the card just moved, so restart it against the fresh session.
-        self.probe.stop();
+        self.probe.stop().await;
         self.probe = WorkContextProbe::spawn(handles, &self.session_id, &self.thread_key);
         Ok(())
     }
@@ -1274,6 +1274,32 @@ impl Turn {
     /// hand-off; the only ceilings are the lost-contact grace and the panel
     /// grace,
     /// which end a run nobody can act on.
+    /// The failure the Turn's ending carries (#602/#604): the submit's own
+    /// error, else what the final read observed, else the drain's last
+    /// observed failure. Only an authoritative final read — one still carrying
+    /// the submitted message — clears a drain-observed failure; a partial read
+    /// must never stamp Done over a hiccup.
+    fn ending_error(
+        &self,
+        prompt_resp: &crate::error::Result<()>,
+        final_transcript: Option<&SessionTranscript>,
+    ) -> Option<MessageError> {
+        match prompt_resp {
+            Err(e) => Some(MessageError::unclassified(e.to_string())),
+            Ok(()) => {
+                if let Some(observed) = final_transcript.and_then(|transcript| self.turn_error(transcript)) {
+                    Some(observed)
+                } else if final_transcript
+                    .is_some_and(|transcript| transcript.anchor_of_user(&self.cola_message_id).is_some())
+                {
+                    None
+                } else {
+                    self.last_drain_error.clone()
+                }
+            }
+        }
+    }
+
     async fn finish(&mut self, handles: &TurnHandles, prompt_resp: &crate::error::Result<()>) {
         // Post-prompt drain + finalization, as ONE loop (#603, #604). The drain
         // settles only on a rendered, quiescent read; finalization then makes
@@ -1326,10 +1352,10 @@ impl Turn {
             }
         };
 
-        // The Turn is no longer live: stop the footer probe before
-        // finalization's own end-of-turn read, so the two reads cannot
-        // interleave (#1219).
-        self.probe.stop();
+        // The Turn is no longer live: stop the footer probe and let its
+        // current read finish before finalization's own end-of-turn read, so
+        // the two git reads cannot interleave (#1219).
+        self.probe.stop().await;
 
         // A deliberate `/stop` owns this turn's ending (#394): the abort the
         // server recorded is NOT a failure, its text must never reach the
@@ -1337,29 +1363,7 @@ impl Turn {
         // the next Turn's `start` clears it. Read it AFTER the transcript read:
         // that read is an await, so a stop landing during it must still win.
         let mut stopped = handles.waits.is_stopped(&self.session_id).await;
-        let prompt_err = match prompt_resp {
-            Err(e) => Some(MessageError::unclassified(e.to_string())),
-            Ok(()) => {
-                let observed = final_transcript
-                    .as_ref()
-                    .and_then(|transcript| self.turn_error(transcript));
-                if observed.is_some() {
-                    observed
-                } else if final_transcript
-                    .as_ref()
-                    .is_some_and(|transcript| transcript.anchor_of_user(&self.cola_message_id).is_some())
-                {
-                    // An authoritative final read (the anchor is present) says
-                    // the newest assistant message is clean: no failure.
-                    None
-                } else {
-                    // A failed read, or one that does not carry the anchor yet:
-                    // keep the failure the drain observed — never Done by a
-                    // hiccup.
-                    self.last_drain_error.clone()
-                }
-            }
-        };
+        let prompt_err = self.ending_error(prompt_resp, final_transcript.as_ref());
 
         // The single settle decision (ADR-0059, ADR-0062): a Turn that idles
         // with live Background Tasks yields waiting — never ✅, never a
