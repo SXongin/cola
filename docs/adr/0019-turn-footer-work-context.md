@@ -1,5 +1,7 @@
 # Turn footer: work context captured at turn start and refreshed at turn end
 
+> **Amended by ADR-0123**: the git halves also refresh mid-turn when HEAD moves.
+
 The card footer used to appear only on the final card as `📁 full-path · 🤖 provider/model · 📊 上下文 N%` — nothing told the user which git state the AI was about to operate on. The footer now shows a **work-context line**: project basename, git branch, and a dirty marker (⚠). It is captured **before the prompt is sent** — the state the AI started from — and renders from the very first loading card, so a user can spot "AI is about to work on the wrong branch" before the turn completes. When the turn ends, the git halves are **re-read and refreshed before the final flush**, so the completed card shows where the turn landed — a branch the AI created or switched to, and whether it left uncommitted changes. The model and context-window ratio are end-of-turn facts, so the footer renders in two stages: `📁 project · branch ⚠` on every card, appended with `· 🤖 model · 📊 上下文 N%` only on the final card.
 
 The ⚠ thus carries two readings by card state: while the turn runs it means the tree had uncommitted work **before the prompt** (what the AI builds on); on the completed card it means the AI **left** uncommitted work (it did not commit). Neither reading is guaranteed: a read-only turn leaves the tree untouched, and an AI that commits (even pushes) ends clean.
@@ -54,25 +56,11 @@ a submodule resolve the two paths to one directory and are not marked. Source:
 ## Amendment (2026-12-03): a mid-turn HEAD change refreshes both halves
 
 A long Turn showed the branch it **started** on even after the AI ran
-`git switch` mid-turn; only the turn-end refresh caught up (#1219). The
-post-prompt drain now makes a cheap **HEAD probe** on its own cadence (10 s by
-default, `work_context_probe_ms`): `git rev-parse --abbrev-ref HEAD` plus
-`git rev-parse HEAD`, with no `status` call and no index lock. Only when either
-half differs from the card's last full snapshot does it pay for one
-`read_state` (branch, dirty and 🌲 together) and flush the live card.
-
-The pairing rule survives: the probe never writes a partial state, and the
-accumulator's `apply_git_state` still swaps branch/head/dirty/worktree as one
-unit and never regresses on a failed read. The footer's ⚠ therefore always
-describes the branch it is shown beside — the tree at the turn start or at the
-last HEAD change — and a mid-turn commit now clears it too, because the probe
-compares the commit hash as well as the branch name. Dirty-only changes with an
-unchanged HEAD (a stash, an edit, `git add`) remain unrefreshed until the turn
-ends, which is the cost this buys: no `status` scan while the AI is working.
-
-`read_state` now also carries the full commit hash, so a start/end snapshot and
-the probe compare the same identity. The probe runs on its own task for the
-lifetime of the Turn's drain, so a drain read parked at its bound cannot push the
-refresh past the cadence; the task is aborted when the drain ends, before
-finalization. An out-of-turn renderer (a restart's external render) still
-refreshes at its own capture points.
+`git switch` mid-turn; only the turn-end refresh caught up (#1219). See
+ADR-0123 for the decision: a cheap HEAD probe (branch display + commit hash, no
+`status`, no index lock) runs for the whole live Turn on its own task, and only
+a difference pays for one `read_state`, so branch, commit, dirty and 🌲 still
+land as one snapshot. The refresh promise is 30 s (a 10 s default cadence).
+Dirty-only changes with an unchanged HEAD still wait for the turn-end read. An
+out-of-turn renderer (a restart's external render) still refreshes at its own
+capture points.

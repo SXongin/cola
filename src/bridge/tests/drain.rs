@@ -921,6 +921,80 @@ async fn a_parked_drain_read_does_not_delay_the_footer_refresh() {
         .unwrap();
 }
 
+/// #1219: the probe covers the prompt call itself — a backend whose `prompt`
+/// stays pending after the run started must not defer a branch switch to the
+/// drain. The card must show the new branch while the call is still held.
+#[tokio::test]
+async fn a_pending_prompt_does_not_delay_the_footer_refresh() {
+    let _wd = test_work_dir();
+    let repo = git_repo();
+    let repo_path = repo.path().to_path_buf();
+    std::fs::write(repo_path.join("a.txt"), "modified").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_transcript(
+        "ses_test",
+        vec![SessionTranscript::new(vec![
+            user("msg_cola_anchor", 1_000, "第一条消息"),
+            assistant(2_000, "第一轮回答。"),
+        ])],
+    );
+    backend.with_session_status("ses_test", Some(SessionStatus::Busy));
+    let prompt_gate = backend.hold_prompts();
+    let backend = Arc::new(backend);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
+    app.turn_render_poll_ms.store(5, Ordering::Relaxed);
+    app.turn_work_context_probe_ms.store(10, Ordering::Relaxed);
+    app.turn_follow_read_timeout_ms.store(20, Ordering::Relaxed);
+    app.turn_follow_grace_ms.store(60_000, Ordering::Relaxed);
+    seed_session(&app, "ses_test", &repo_path.to_string_lossy()).await;
+
+    let turn = spawn_turn(&app, ctx("ses_test", "第一条消息"));
+    // The start capture lands before the prompt is held; only then is the
+    // probe live and the switch meaningful.
+    wait_for("the start capture", || {
+        let cards = app.cards_handle();
+        async move {
+            (Turn::card_work_context(&cards, "ses_test")
+                .await
+                .map(|(_, branch, _, dirty, _)| (branch, dirty))
+                == Some((Some("main".to_string()), true)))
+            .then_some(())
+        }
+    })
+    .await;
+
+    git_in(&repo_path, &["branch", "feat/ai-work"]);
+    git_in(&repo_path, &["switch", "-f", "feat/ai-work"]);
+
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        wait_for("the pending prompt does not delay the refresh", || {
+            let platform = Arc::clone(&platform);
+            async move {
+                platform.updated_cards().await.into_iter().find(|card| {
+                    let text = card_text(card);
+                    text.contains("· feat/ai-work") && !text.contains("⚠")
+                })
+            }
+        }),
+    )
+    .await
+    .expect("the footer must refresh while the prompt call is pending");
+
+    prompt_gate.add_permits(1);
+    backend
+        .set_session_status("ses_test", Some(SessionStatus::Idle))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("the released prompt must let the turn settle")
+        .unwrap()
+        .unwrap();
+}
+
 /// #284 regression: a Supplement whose tool part is still `running` must not
 /// freeze the card. The merged drain keeps rendering the SAME card — not Done,
 /// the panel still live — refuses to finalize even when the session reports
