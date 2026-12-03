@@ -1,5 +1,9 @@
 # A refused block arrival is the render pass's one exception
 
+> **Extended by ADR-0125**: the frequency limit is also its own verdict on
+> rich-text (`post`) edits — `MessageEditOutcome::RateLimited`, retried once in
+> place. Decision 1's card-write rule below is otherwise unchanged.
+
 > **Amended by ADR-0115**: decision 1's account of the **terminal** write is
 > superseded — the limit is still not `is_recoverable_card_write()`, but the
 > writer of a terminal body may claim the proved-unsent payload as a keyless
