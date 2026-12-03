@@ -697,7 +697,7 @@ async fn edit_rich_once(
 
 /// Edit the carried message, retrying the frequency limit exactly once
 /// (issue #1205). The limit proves nothing was written, so the identical body
-/// is safe to send again; every other failure keeps the existing copy.
+/// is safe to send again.
 async fn edit_rich_with_retry(
     platform: &Arc<dyn Platform>,
     message_id: &str,
@@ -712,20 +712,27 @@ async fn edit_rich_with_retry(
             );
             tokio::time::sleep(RICH_EDIT_RATE_LIMIT_BACKOFF).await;
             match edit_rich_once(platform, message_id, content, timeout_ms).await {
-                RichEditAttempt::Updated => RichEdit::Updated,
-                RichEditAttempt::BudgetSpent => RichEdit::BudgetSpent,
                 RichEditAttempt::RateLimited => {
                     tracing::warn!(
                         "viewer Rich Text Message {message_id} is still frequency limited; keeping the existing copy"
                     );
                     RichEdit::Failed
                 }
-                RichEditAttempt::Failed => RichEdit::Failed,
+                settled => refresh_outcome(settled),
             }
         }
+        settled => refresh_outcome(settled),
+    }
+}
+
+/// What a settled attempt means for the refresh. A `RateLimited` here is one
+/// the single retry did not clear, so it is a failure like every other
+/// non-retryable refusal.
+fn refresh_outcome(attempt: RichEditAttempt) -> RichEdit {
+    match attempt {
         RichEditAttempt::Updated => RichEdit::Updated,
         RichEditAttempt::BudgetSpent => RichEdit::BudgetSpent,
-        RichEditAttempt::Failed => RichEdit::Failed,
+        RichEditAttempt::RateLimited | RichEditAttempt::Failed => RichEdit::Failed,
     }
 }
 

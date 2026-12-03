@@ -19,12 +19,13 @@ pub(crate) const MESSAGE_PIN_SCOPE: &str = "im:message.pins:write_only";
 const MESSAGE_EDIT_LIMIT_REACHED_CODE: i32 = 230072;
 
 /// The per-message **frequency limit** business codes (issue #1103). Feishu
-/// reports them inside the response body, on a 200 or a 400 alike: `230020`
+/// reports them inside the response body rather than the status line: `230020`
 /// "This operation triggers the frequency limit" (the update window, in the
 /// Edit message error table above), `230429` ("This operation triggers the
 /// frequency limit", the same refusal under its documented umbrella code), and
 /// `99991400` (the app-level "request trigger frequency limit" — the same
-/// refusal one layer up, issue #1201). Nothing is written, so the identical
+/// refusal one layer up, issue #1201). A limit can ride a 200, a 400, or
+/// another refusal status such as a 429. Nothing is written, so the identical
 /// body succeeds once the window passes — typed so a caller retries instead of
 /// calling it permanent.
 const RATE_LIMIT_CODES: [i32; 3] = [230020, 230429, 99991400];
