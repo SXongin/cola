@@ -4040,6 +4040,51 @@ async fn fitting_reread_edit_limit_does_not_send_an_untracked_notice() {
     );
 }
 
+/// The retirement notice is best-effort (ADR-0125 decision 3): a frequency
+/// limit there keeps the old body and is not retried. That is the deliberate
+/// exception to the refresh path's retry, so it is pinned rather than prose-only.
+#[tokio::test]
+async fn a_rate_limited_retirement_is_not_retried() {
+    let (_work_dir, _project, _state, app, platform, file, original) = open_overflow_csv_viewer().await;
+    std::fs::write(&file, "name,age\nann,3\n").unwrap();
+    platform
+        .rate_limit_edit_message_count
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+
+    app.host_action_on_message(reread_payload(&original), "msg_reply")
+        .await
+        .expect("the fitting re-read acknowledges");
+    wait_for_card_update(&platform, "unretired rich copy", CardUpdates::Latest, |card| {
+        card_text(card).contains("| ann | 3 |") && card_text(card).contains("旧消息仍在 `msg_file`")
+    })
+    .await;
+
+    let calls = platform.calls.lock().await.clone();
+    let edits: Vec<_> = calls
+        .iter()
+        .filter(
+            |call| matches!(call, PlatformCall::EditMessage { message_id, .. } if message_id == "msg_file"),
+        )
+        .collect();
+    assert_eq!(edits.len(), 1, "a retirement notice is not retried: {calls:?}");
+    assert!(matches!(
+        edits[0],
+        PlatformCall::EditMessage {
+            outcome: crate::feishu::MessageEditOutcome::RateLimited,
+            business_code: Some(230020),
+            ..
+        }
+    ));
+    assert_eq!(
+        rich_text_messages(&platform).await.len(),
+        1,
+        "no untracked notice is sent"
+    );
+    let card = platform.updated_cards().await.pop().expect("viewer card patch");
+    assert!(card_text(&card).contains("旧消息仍在 `msg_file`"));
+    assert_eq!(reread_payload(&card)["rich_message_id"], "msg_file");
+}
+
 /// When a re-read's rich preview no longer fits the post budget, the old copy
 /// is retired with the post-cap notice before the File Message takes over.
 #[tokio::test]
