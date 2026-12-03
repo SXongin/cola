@@ -5098,6 +5098,17 @@ pub(crate) fn break_git_index(repo: &std::path::Path) {
     std::fs::create_dir(&index).unwrap();
 }
 
+/// Replace a repository's index with a named pipe: `git status` blocks on open
+/// forever, while `git rev-parse` never touches it — the #1219 proof that a
+/// cheap HEAD read does not open the index. Unix-only: Windows has no FIFOs.
+#[cfg(unix)]
+pub(crate) fn stall_git_index(repo: &std::path::Path) {
+    let index = repo.join(".git/index");
+    std::fs::remove_file(&index).unwrap();
+    let out = std::process::Command::new("mkfifo").arg(&index).status().unwrap();
+    assert!(out.success(), "mkfifo the index file");
+}
+
 /// Every visible text string on a card, in walk order: `content` fields
 /// (markdown / plain_text, including nested panels) and `text` fields. Button
 /// payloads (`value`) are not visible text and stay out, so an assertion on

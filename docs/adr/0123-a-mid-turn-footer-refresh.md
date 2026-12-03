@@ -34,8 +34,10 @@ when that call stays pending after the run started (the run can be live before
 the submit returns), and a stalled drain read cannot delay it.
 
 **3. The refresh promise is 30 s (the issue's upper option).** The cadence is
-`work_context_probe_ms`, 10 s by default, so a switch is picked up within one
-cadence plus one probe read — well inside 30 s on any healthy repository.
+`work_context_probe_ms`, 10 s by default, and each git read the probe makes is
+bounded at 5 s (`WORK_CONTEXT_READ_BOUND`), so a switch is picked up within one
+cadence plus two bounded reads — 20 s worst case, inside 30 s. A timed-out read
+keeps the last snapshot and the next cadence retries.
 
 **4. The dirty marker still describes one snapshot, not real time.** A
 HEAD-only change (a commit) refreshes the tree too, because the probe compares

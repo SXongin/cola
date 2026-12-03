@@ -864,7 +864,7 @@ async fn a_mid_run_branch_switch_reaches_the_live_footer() {
 
 /// #1219: the footer probe runs on its own task, so a drain read parked at its
 /// bound cannot delay a branch switch's refresh. The coupled-loop shape would
-/// miss the 500 ms budget by the whole read bound.
+/// miss the 3 s budget by the whole 4 s read bound.
 #[tokio::test]
 async fn a_parked_drain_read_does_not_delay_the_footer_refresh() {
     let _wd = test_work_dir();
@@ -879,8 +879,9 @@ async fn a_parked_drain_read_does_not_delay_the_footer_refresh() {
         scripted_app(vec![SessionTranscript::new(timeline)], Some(SessionStatus::Busy)).await;
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
     app.turn_work_context_probe_ms.store(10, Ordering::Relaxed);
-    // A read bound far longer than the refresh budget below.
-    app.turn_follow_read_timeout_ms.store(2_000, Ordering::Relaxed);
+    // A read bound far longer than the refresh budget below (Windows CI's git
+    // subprocess startup needs headroom, so the budget is seconds, not ms).
+    app.turn_follow_read_timeout_ms.store(4_000, Ordering::Relaxed);
     app.turn_follow_grace_ms.store(60_000, Ordering::Relaxed);
     seed_session(&app, "ses_test", &repo_path.to_string_lossy()).await;
 
@@ -896,7 +897,7 @@ async fn a_parked_drain_read_does_not_delay_the_footer_refresh() {
     git_in(&repo_path, &["switch", "-f", "feat/ai-work"]);
 
     tokio::time::timeout(
-        Duration::from_millis(500),
+        Duration::from_secs(3),
         wait_for("the parked read does not delay the refresh", || {
             let platform = Arc::clone(&platform);
             async move {

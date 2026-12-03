@@ -746,10 +746,7 @@ mod tests {
         run(&dir, &["add", "a.txt"]);
         run(&dir, &["commit", "-m", "init"]);
 
-        let index = dir.join(".git/index");
-        std::fs::remove_file(&index).unwrap();
-        let fifo = std::process::Command::new("mkfifo").arg(&index).status().unwrap();
-        assert!(fifo.success(), "mkfifo the index file");
+        crate::bridge::test_support::stall_git_index(&dir);
 
         let s = dir.to_string_lossy().to_string();
         let bound = std::time::Duration::from_millis(200);
