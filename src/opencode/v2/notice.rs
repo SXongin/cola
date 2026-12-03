@@ -66,29 +66,42 @@ pub(super) fn wake_label(message: &Value, source: &WakeSource) -> Option<String>
 }
 
 /// The saved path an image/video generation's notice body names, when it names
-/// one of `kind` (`image` or `video`). Only the first line is read and the first
-/// path is the label (several saved videos name the first); a body that does not
-/// open with the server's own `Saved <kind> …` sentence names none, so the
-/// caller falls back to `metadata.path`.
+/// one of `kind` (`image` or `video`). The body is the notice's first
+/// non-envelope line, and the path ends at the sentence's period — so following
+/// prose on the same line never becomes part of it. Only the first path is the
+/// label (several saved videos name the first). A body that does not open with
+/// the server's own `Saved <kind> …` sentence names none, so the caller falls
+/// back to `metadata.path`.
 fn saved_path(text: &str, kind: &str) -> Option<String> {
-    let (_, tail) = text.split_once("Saved ")?;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('<'))?;
+    let (_, tail) = line.split_once("Saved ")?;
     let (noun, rest) = tail.split_once(": ")?;
     let noun = noun.trim();
+    let plural = noun.ends_with(" videos");
     let matches_kind = match kind {
         "image" => noun == "image",
-        "video" => noun == "video" || noun.ends_with(" videos"),
+        "video" => noun == "video" || plural,
         _ => false,
     };
     if !matches_kind {
         return None;
     }
-    let line = rest.lines().next()?.trim();
-    let line = line.strip_suffix('.').unwrap_or(line);
-    let path = line.split_once(", ").map_or(line, |(first, _)| first);
-    // An image sentence follows the path with ` (<model>)`.
-    let path = match path.rfind(" (") {
-        Some(at) if path.ends_with(')') => &path[..at],
-        _ => path,
+    // The sentence's period ends the path; a body may put prose after it.
+    let sentence = rest.split_once(". ").map_or(rest, |(sentence, _)| sentence);
+    let sentence = sentence.trim();
+    let sentence = sentence.strip_suffix('.').unwrap_or(sentence);
+    let first = if plural {
+        sentence.split_once(", ").map_or(sentence, |(first, _)| first)
+    } else {
+        sentence
+    };
+    // An image sentence follows the path with ` (<model>)`; a video has none.
+    let path = match first.rfind(" (") {
+        Some(at) if kind == "image" && first.ends_with(')') => &first[..at],
+        _ => first,
     };
     let path = path.trim();
     (!path.is_empty()).then(|| path.to_string())
