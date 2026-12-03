@@ -257,6 +257,37 @@ async fn a_failed_mid_turn_read_keeps_the_last_footer_snapshot() {
     );
 }
 
+/// #1219 acceptance 6: the integrated polling path runs no full read when HEAD
+/// is unchanged. A FIFO index stalls any `status` for the 5 s read bound, so a
+/// sub-2 s return proves the path never opened the index — the counterpart of
+/// [`a_stalled_full_read_does_not_wedge_the_probe`], which changes HEAD first.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unchanged_head_probe_never_reads_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let repo_path = repo.path().to_path_buf();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, _platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
+
+    let cards = app.cards_handle();
+    let sid = "ses_probe_unchanged";
+    Turn::seed_card(&cards, sid, Some("om_probe_unchanged")).await;
+    Turn::seed_work_context(&cards, sid, &repo_path.to_string_lossy()).await;
+    stall_git_index(&repo_path);
+
+    let started = tokio::time::Instant::now();
+    assert!(
+        !Turn::probe_work_context(&cards, sid).await,
+        "an unchanged HEAD is the cheap path"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "a status call would stall on the FIFO for the 5 s read bound: {:?}",
+        started.elapsed()
+    );
+}
+
 /// #1219: a full read that stalls (the FIFO index blocks `status` forever) is
 /// bounded, so the probe returns to its cadence instead of wedging on one
 /// checkout, and the last snapshot stays.
