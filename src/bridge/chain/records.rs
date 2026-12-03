@@ -5353,6 +5353,19 @@ mod tests {
             vec![terminal.clone()],
             "one entry per position, the newest confirmed revision"
         );
+        // A LATE confirmation of an older body carries the running revision: it
+        // must not regress the terminal revision already recorded (issue #1049,
+        // adversarial review). The domain's compaction lifecycle only moves
+        // running -> terminal, so a running delivery is always the older fact.
+        assert!(
+            !chains.record_shown("ses_a", &[], std::slice::from_ref(&running)),
+            "a late running delivery changes nothing"
+        );
+        assert_eq!(
+            ChainRecords::load(path.clone()).delivered_compactions("ses_a"),
+            vec![terminal.clone()],
+            "a terminal revision is never overwritten by an older running one"
+        );
 
         // A different client's section never sees or replaces this one.
         let codex = ChainRecords::load_for(path.clone(), "codex").unwrap();
