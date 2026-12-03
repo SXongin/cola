@@ -46,7 +46,12 @@ Compaction rows its own timeline slice rendered; the stage and every
 confirmation path carry them beside the Task Endings, so they land in the same
 one record write. A refused, discarded or still-owed write records nothing and
 the revision stays owed. A superseded confirmation whose body nevertheless
-delivered still records its revisions, exactly as it still flips its endings.
+delivered still records its revisions, exactly as it still flips its endings —
+but recording is monotone in the row's lifecycle: a `running` delivery never
+replaces a recorded terminal revision at the same position. A parked split
+prefix that drains after its successor recorded the terminal revision must not
+regress the fact, or the terminal revision would be owed and rendered again on
+a later card.
 
 **3. The walk decides in this order** (`compaction_owed`):
 

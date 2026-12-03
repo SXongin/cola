@@ -86,11 +86,12 @@ impl ChainRecords {
 
 /// Record the Compaction revisions a delivered body showed (issue #1049), for a
 /// caller already holding the state lock. One entry per part position: the
-/// newest confirmed revision replaces the older one at that position (a running
-/// row's terminal revision is the same position, so the set stays bounded by
-/// positions, not deliveries), and past [`MAX_DELIVERED_COMPACTIONS`] the
-/// oldest-confirmed position falls back to the positional bound. Returns whether
-/// the section changed.
+/// newest revision **in lifecycle order** replaces the older one at that
+/// position (a running row's terminal revision is the same position, so the set
+/// stays bounded by positions, not deliveries), and a late confirmation of an
+/// older body's `running` revision never regresses a terminal one. Past
+/// [`MAX_DELIVERED_COMPACTIONS`] the oldest-confirmed position falls back to
+/// the positional bound. Returns whether the section changed.
 pub(super) fn push_delivered_compactions(
     state: &mut State,
     session_id: &str,
@@ -110,6 +111,18 @@ pub(super) fn push_delivered_compactions(
             .position(|old| old.names(&new.message_id, new.part_index))
         {
             Some(index) if entries[index] != *new => {
+                // A compaction's revision only moves `running` → terminal (a
+                // stale read is the reverse, never a real update). A LATE
+                // confirmation of an older body — a parked split prefix whose
+                // payload drains after its successor recorded the terminal
+                // revision — therefore must not regress the record, or the
+                // terminal revision would be owed and rendered again on a later
+                // card (adversarial review of issue #1049).
+                if entries[index].status != CompactionStatus::Running
+                    && new.status == CompactionStatus::Running
+                {
+                    continue;
+                }
                 // Re-confirming a position moves it to the fresh end: the bound
                 // evicts by confirmation order, not by first sight.
                 entries.remove(index);

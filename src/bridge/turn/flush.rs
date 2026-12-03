@@ -3104,6 +3104,87 @@ mod tests {
         );
     }
 
+    /// Issue #1049, adversarial review: a parked split prefix carries the
+    /// confirmed `running` row, while the successor's delivered body records
+    /// the terminal revision. When the parked prefix finally drains, its late
+    /// confirmation must not regress the record back to `running` — otherwise
+    /// the terminal revision is owed (and rendered) again on a later card.
+    #[tokio::test]
+    async fn a_parked_prefix_never_regresses_the_terminals_recorded_revision() {
+        use crate::backend::{CompactionReason, CompactionStatus, MessageId};
+
+        let (app, platform) = app_with_live_card("回答。").await;
+        let cards = app.cards_handle();
+        let source = crate::bridge::turn::timeline::PartSource::at(MessageId::new("msg_comp"), 0);
+        let running = crate::backend::Compaction {
+            status: CompactionStatus::Running,
+            reason: CompactionReason::Auto,
+            summary: String::new(),
+            usage: None,
+            error: None,
+            recent: String::new(),
+        };
+        let terminal = crate::backend::Compaction {
+            status: CompactionStatus::Completed,
+            summary: "保留了结论。".into(),
+            ..running.clone()
+        };
+        // The prefix body shows the running row, and its write is refused
+        // recoverably: the stage is parked on the pending payload.
+        let prefix = {
+            let mut card = cards.card("ses_test").await.expect("the live card");
+            card.acc.push_compaction_at(Some(1_500), source.clone(), &running);
+            card.acc.build_card_with_info()
+        };
+        let stage = super::stage_rendered_cursor(
+            &cards,
+            "ses_test",
+            Some("om_live"),
+            &prefix.cursor,
+            prefix.gap.as_ref(),
+            prefix.rendered_endings.clone(),
+            prefix.rendered_compactions.clone(),
+        )
+        .await;
+        platform.fail_update(UpdateFailure::Transport, 1);
+        let error = cards
+            .feishu
+            .update_message("om_live", &prefix.card)
+            .await
+            .expect_err("the transport failure");
+        note_cursor_write_failure(&cards, "ses_test", Some("om_live"), &prefix, &error, stage).await;
+
+        // The successor's body shows the terminal row and its write lands,
+        // recording the terminal revision.
+        let successor = {
+            let mut card = cards.card("ses_test").await.expect("the live card");
+            card.acc.push_compaction_at(Some(1_500), source, &terminal);
+            card.acc.build_card_with_info()
+        };
+        super::commit_delivered_slice(&cards, "ses_test", "om_live", &successor);
+        assert_eq!(
+            cards.chains.delivered_compactions("ses_test")[0].status,
+            CompactionStatus::Completed,
+            "the successor recorded the terminal revision"
+        );
+
+        // The parked prefix now drains; its older confirmation must not win.
+        platform.clear_fail_update();
+        cards.feishu.delivery().drain_pending_card_updates(true).await;
+        crate::bridge::turn::reconcile_staged_cursors(&cards).await;
+        let recorded = cards.chains.delivered_compactions("ses_test");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].status,
+            CompactionStatus::Completed,
+            "a late running confirmation never regresses the terminal revision"
+        );
+        assert_eq!(
+            recorded[0].digest,
+            crate::feishu::card::compaction::revision_digest(&terminal)
+        );
+    }
+
     /// Issue #671 / ticket #672 (CI gate): a delivered body's confirmation
     /// whose stage can no longer be taken — a fresh Turn replaced the chain
     /// while the write was in flight — still marks its keys durably AND tells
