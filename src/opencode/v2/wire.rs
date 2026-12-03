@@ -931,82 +931,13 @@ fn decode_wake(message: &Value) -> Option<Wake> {
     Some(Wake {
         id: message_id(message),
         created_ms: message.pointer("/time/created").and_then(Value::as_i64),
-        label: decode_wake_label(message, &source),
+        label: super::notice::wake_label(message, &source),
         source,
         shell_id: string_field(metadata, "shellID"),
         job_id: string_field(metadata, "jobID"),
         child_id: string_field(metadata, "childID"),
         state: string_field(metadata, "state"),
     })
-}
-
-/// The finished work's label the Wake's own text named, when it named one: the
-/// shell command or the subagent's task description. OpenCode 2.3 and earlier
-/// name it in a dedicated tag (`<shell … command="…">`, `<subagent …
-/// description="…">`); 2.4 folds every background result into one
-/// `<background-result kind="…">` block, where the same attribute rides beside
-/// its `kind`. The label is the backend's own tag attribute — never taken from
-/// the Wake's prose — and any other source has none.
-fn decode_wake_label(message: &Value, source: &WakeSource) -> Option<String> {
-    let text = message.get("text").and_then(Value::as_str)?;
-    let (kind, attribute) = match source {
-        WakeSource::Shell => ("shell", "command"),
-        WakeSource::Subagent => ("subagent", "description"),
-        _ => return None,
-    };
-    // Whichever shape the backend used opens the Wake's own text; a child
-    // result that quotes the other shape inside its body must not win. (The
-    // user-run shell notice prefixes prose, so the tags are compared by
-    // position rather than required at byte 0.)
-    let legacy_at = text.find(&format!("<{kind}"));
-    let unified_at = text.find("<background-result");
-    match (legacy_at, unified_at) {
-        (Some(legacy), Some(unified)) if legacy < unified => tag_attribute(text, kind, attribute),
-        (_, Some(_)) => background_result_attribute(text, kind, attribute),
-        (Some(_), None) => tag_attribute(text, kind, attribute),
-        (None, None) => None,
-    }
-}
-
-/// The value of `attribute` in 2.4's unified `<background-result …>` block,
-/// only when its `kind` names the same source — a shell block never labels a
-/// subagent Wake.
-fn background_result_attribute(text: &str, kind: &str, attribute: &str) -> Option<String> {
-    let tag = opening_tag(text, "background-result")?;
-    if tag_attribute(tag, "background-result", "kind").as_deref() == Some(kind) {
-        tag_attribute(tag, "background-result", attribute)
-    } else {
-        None
-    }
-}
-
-/// The opening `<tag …>` slice, ending at the first `>` OUTSIDE a quoted
-/// attribute value: a shell command may itself contain `>` (`cargo test >
-/// out.log`), and slicing at the first `>` would cut the tag mid-value and
-/// lose the label the old quote-aware read kept.
-fn opening_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
-    let rest = &text[text.find(&format!("<{tag}"))?..];
-    let mut quoted = false;
-    for (index, ch) in rest.char_indices() {
-        match ch {
-            '"' => quoted = !quoted,
-            '>' if !quoted => return Some(&rest[..=index]),
-            _ => {}
-        }
-    }
-    None
-}
-
-/// The value of one `name="…"` attribute in `text`'s opening `tag`, when the
-/// payload named it. A tiny quote-aware scan, not a parser: the Wake text is
-/// the backend's own fixed tag shape (`<shell … command="…">`), and the value
-/// is read up to its closing quote, so a command containing `>` or spaces
-/// survives.
-fn tag_attribute(text: &str, tag: &str, attribute: &str) -> Option<String> {
-    let rest = &text[text.find(&format!("<{tag}"))?..];
-    let needle = format!("{attribute}=\"");
-    let value = &rest[rest.find(&needle)? + needle.len()..];
-    Some(value[..value.find('"')?].to_string())
 }
 
 /// A Wake's source: the marker the backend wrote (`metadata.source`, or the
@@ -1975,7 +1906,7 @@ fn non_null(value: Option<&Value>) -> Option<&Value> {
 /// One string field of a JSON object, when the payload carries it as a string.
 /// The one read every metadata key (`shellID`, `sessionID`, a Wake's keys)
 /// goes through, so their tolerance cannot drift.
-fn string_field(value: Option<&Value>, field: &str) -> Option<String> {
+pub(super) fn string_field(value: Option<&Value>, field: &str) -> Option<String> {
     value
         .and_then(|value| value.get(field))
         .and_then(Value::as_str)
@@ -2957,6 +2888,115 @@ mod tests {
         assert_eq!(
             transcript.wakes[0].label, None,
             "a subagent block never labels a shell Wake"
+        );
+    }
+
+    /// A generation job's completion notice names its own saved path
+    /// (ADR-0118): the body carries the exact path each generator writes — the
+    /// only exact path an image has, because its structured `metadata.path` is
+    /// the requested stem before the real format's extension. A body this build
+    /// cannot read falls back to `metadata.path`, and a `codemode` notice
+    /// (arbitrary script output) names no label at all.
+    #[test]
+    fn a_generation_notice_names_its_saved_path() {
+        let label = |source: &str, metadata_path: Option<&str>, body: &str| {
+            let mut wake = synthetic_wake(
+                "msg_wake_gen",
+                5_000,
+                serde_json::json!({
+                    "source": source,
+                    "jobID": "job_gen",
+                    "state": "completed",
+                    "path": metadata_path,
+                }),
+            );
+            wake["text"] = Value::String(body.into());
+            decode_messages(&[wake]).wakes.remove(0).label
+        };
+
+        assert_eq!(
+            label(
+                "generate_image",
+                Some("/tmp/out/cat"),
+                "<background-result kind=\"image\" id=\"job_gen\" state=\"completed\">\n\
+                 Image request finished. Saved image: /tmp/out/cat.png (acme/image).\n\
+                 Use the read tool on this path to view the image.\n</background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/out/cat.png"),
+            "the body's exact path wins over the stem metadata.path"
+        );
+
+        assert_eq!(
+            label(
+                "generate_image",
+                None,
+                "<background-result kind=\"image\" id=\"job_gen\" state=\"completed\">\n\
+                 Image request finished. Saved image: /tmp/my cat.png (acme/image large).\n\
+                 Use the read tool on this path to view the image.\n</background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/my cat.png"),
+            "a path and a model may both carry spaces"
+        );
+
+        assert_eq!(
+            label(
+                "generate_video",
+                Some("/tmp/out/live.mp4"),
+                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
+                 Video request finished. Saved video: /tmp/out/live.mp4.\n</background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/out/live.mp4")
+        );
+
+        assert_eq!(
+            label(
+                "generate_video",
+                Some("/tmp/out/live.mp4"),
+                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
+                 Video request finished. Saved 3 videos: /tmp/out/live.mp4, /tmp/out/live-1.mp4, \
+                 /tmp/out/live-2.mp4.\n</background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/out/live.mp4"),
+            "the first saved video is the label"
+        );
+
+        assert_eq!(
+            label(
+                "generate_video",
+                Some("/tmp/out/live.mp4"),
+                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
+                 Saved image: /tmp/wrong.png (acme/image).\n</background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/out/live.mp4"),
+            "an image sentence never labels a video notice"
+        );
+
+        assert_eq!(
+            label(
+                "generate_image",
+                Some("/tmp/out/cat"),
+                "<background-result kind=\"image\" id=\"job_gen\" state=\"failed\">\n\
+                 Image request failed for /tmp/out/cat: boom\n</background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/out/cat"),
+            "a body without a Saved sentence falls back to the structured path"
+        );
+
+        assert_eq!(
+            label(
+                "codemode",
+                None,
+                "<background-result kind=\"codemode\" id=\"job_gen\" state=\"completed\">\n\
+                 Saved image: /tmp/not-a-job-path.png\n</background-result>",
+            ),
+            None,
+            "a codemode body is arbitrary output, never a label"
         );
     }
 

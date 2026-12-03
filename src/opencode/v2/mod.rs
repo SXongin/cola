@@ -27,6 +27,7 @@
 //! (`OpenCodeBackend::create_session`). Compaction is here — the path is
 //! shared, but V2's body/response contract is not.
 
+mod notice;
 mod progress;
 mod wire;
 
