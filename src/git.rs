@@ -731,12 +731,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #1219: the probe must not touch the index. A broken index makes a full
-    /// read yield no state (its `status` half fails), while the probe still
-    /// resolves HEAD — so a probe that ever ran `status` would fail here too.
+    /// #1219: the poll path must not open the index. A named pipe as the index
+    /// stalls `git status` on open — the full read's status half never
+    /// resolves — while `git rev-parse` never touches it, so a probe that ever
+    /// ran `status` would hang here too.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn probe_head_reads_no_index() {
-        let dir = temp_dir("git-probe-no-index");
+    async fn probe_head_never_opens_the_index() {
+        let dir = temp_dir("git-probe-fifo");
         run(&dir, &["init", "-b", "main"]);
         run(&dir, &["config", "user.email", "test@example.com"]);
         run(&dir, &["config", "user.name", "test"]);
@@ -744,15 +746,21 @@ mod tests {
         run(&dir, &["add", "a.txt"]);
         run(&dir, &["commit", "-m", "init"]);
 
-        crate::bridge::test_support::break_git_index(&dir);
+        let index = dir.join(".git/index");
+        std::fs::remove_file(&index).unwrap();
+        let fifo = std::process::Command::new("mkfifo").arg(&index).status().unwrap();
+        assert!(fifo.success(), "mkfifo the index file");
 
         let s = dir.to_string_lossy().to_string();
-        assert_eq!(
-            read_state(&s).await,
-            GitState::default(),
-            "the broken index breaks a full read's status half"
+        let bound = std::time::Duration::from_millis(200);
+        assert!(
+            tokio::time::timeout(bound, read_state(&s)).await.is_err(),
+            "the full read's status half must stall on the pipe"
         );
-        let probe = probe_head(&s).await.expect("the cheap probe still resolves HEAD");
+        let probe = tokio::time::timeout(bound, probe_head(&s))
+            .await
+            .expect("the cheap probe must not open the index")
+            .expect("HEAD resolves without the index");
         assert_eq!(probe.branch, "main");
 
         let _ = std::fs::remove_dir_all(&dir);
