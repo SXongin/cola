@@ -3,6 +3,7 @@ mod flush;
 mod follow;
 mod interaction;
 mod ownership;
+mod probe;
 mod render;
 mod settle;
 mod state;
@@ -83,6 +84,7 @@ use crate::backend::{
 use crate::bridge::chain::{ChainRecord, DeliveredCompaction, EndingKey, RenderedCursor};
 use crate::bridge::handles::{CardsHandle, NoticeRules, RequestsHandle, SessionsHandle, TurnHandles};
 use crate::bridge::span;
+use crate::bridge::turn::probe::WorkContextProbe;
 use crate::bridge::turn::state::{EndingWrite, StreamAccumulator};
 use crate::config::ThreadKey;
 
@@ -425,51 +427,11 @@ pub(crate) struct Turn {
     /// the post-prompt drain and its pre-finalization re-check observe the
     /// same sticky `/stop` marker, so the second observation must stay silent.
     stop_finalization_logged: bool,
-}
-
-/// The mid-turn work-context probe (#1219), on its own cadence. It must not
-/// share the drain loop: a drain read stalled at its bound would otherwise
-/// delay the next probe past the footer's refresh promise. Dropping the guard
-/// ends the loop; the abort also drops an in-flight git child
-/// (`kill_on_drop`).
-struct WorkContextProbe {
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl WorkContextProbe {
-    fn spawn(handles: &TurnHandles, session_id: &str, thread_key: &ThreadKey) -> Self {
-        use std::sync::atomic::Ordering;
-
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = std::sync::Arc::clone(&done);
-        let cards = handles.cards.clone();
-        let sid = session_id.to_string();
-        let every = std::time::Duration::from_millis(handles.config.work_context_probe_ms());
-        // A spawned task does not inherit the drain's span (ADR-0048), so it
-        // is instrumented explicitly with the turn's session fields.
-        let span = span::turn(session_id, thread_key, None);
-        let handle = tokio::spawn(
-            async move {
-                loop {
-                    tokio::time::sleep(every).await;
-                    if flag.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    Turn::probe_work_context(&cards, &sid).await;
-                }
-            }
-            .instrument(span),
-        );
-        Self { done, handle }
-    }
-}
-
-impl Drop for WorkContextProbe {
-    fn drop(&mut self) {
-        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.handle.abort();
-    }
+    /// The mid-turn work-context probe, live from the start capture to the
+    /// drain's end (#1219). It covers the whole live Turn — including a
+    /// `prompt` call that stays pending after the run started — and is stopped
+    /// before finalization's own end-of-turn read.
+    probe: WorkContextProbe,
 }
 
 impl Turn {
@@ -982,6 +944,10 @@ impl Turn {
         // Instant Reminder (ADR-0043): the generation is registered so every
         // pending Permission/Question of this turn pins with it.
         Ok(Some(Turn {
+            // #1219: live for the whole Turn from here — the prompt call can
+            // stay pending after the run started, so a probe that began with
+            // the drain would miss a branch switch in that window.
+            probe: WorkContextProbe::spawn(handles, &session_id, &thread_key),
             session_id,
             thread_key,
             text,
@@ -1288,6 +1254,10 @@ impl Turn {
             }
         }
         self.session_id = fresh_id;
+        // The probe polls the card under the session id it was spawned with;
+        // the card just moved, so restart it against the fresh session.
+        self.probe.stop();
+        self.probe = WorkContextProbe::spawn(handles, &self.session_id, &self.thread_key);
         Ok(())
     }
 
@@ -1355,6 +1325,11 @@ impl Turn {
                 }
             }
         };
+
+        // The Turn is no longer live: stop the footer probe before
+        // finalization's own end-of-turn read, so the two reads cannot
+        // interleave (#1219).
+        self.probe.stop();
 
         // A deliberate `/stop` owns this turn's ending (#394): the abort the
         // server recorded is NOT a failure, its text must never reach the
@@ -1721,10 +1696,6 @@ impl Turn {
     /// `None` when the drain settled or stopped. `finish` maps each into the
     /// card's own ending.
     async fn drain_after_prompt(&mut self, handles: &TurnHandles) -> Option<DrainState> {
-        // #1219: the footer probe has a loop of its own, so a drain read
-        // stalled at its bound cannot delay the refresh past the configured
-        // cadence. Dropping the guard ends it before finalization.
-        let _probe = WorkContextProbe::spawn(handles, &self.session_id, &self.thread_key);
         loop {
             let last = self.drain(handles).await;
             // A decided ending — the waiting yield, the Unreceived ending and

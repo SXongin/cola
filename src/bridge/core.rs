@@ -149,8 +149,10 @@ pub struct SharedCore {
     /// How often a live Turn makes the cheap HEAD probe that refreshes the
     /// footer's branch/dirty halves mid-turn (ms, #1219). Ten seconds by
     /// default: a `rev-parse` pair without a `status` scan, so it is cheap
-    /// enough not to take the index lock the AI's own git commands need.
-    /// Tests store a small value to observe the refresh without real seconds.
+    /// enough not to take the index lock the AI's own git commands need. The
+    /// refresh promise is one cadence plus one probe read, and ADR-0123 states
+    /// it as 30 s (one of the issue's two options). Tests store a small value
+    /// to observe the refresh without real seconds.
     pub turn_work_context_probe_ms: Arc<std::sync::atomic::AtomicU64>,
     /// The single grace on the post-prompt path (ms, #284/#386/#603): the
     /// merged unbounded Turn drain has NO total budget — a readable run may
