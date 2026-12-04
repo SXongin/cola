@@ -35,7 +35,9 @@ the latest report for a child says whether that child is still working.
 **1. The notice's own tag is the reported state.** `decode_wake` reads
 `state` from the notice's opening tag (`<subagent … state="…">` on 2.3,
 `<background-result kind="subagent" … state="…">` on 2.4) and falls back to
-`metadata.state` only when the tag names none. `Wake::reports_pending_work()` is
+`metadata.state` only when the tag names none. Only a **subagent** notice has
+this second state; a shell's notice keeps `metadata.state`, so a tag quoted in
+a shell body cannot flip it. `Wake::reports_pending_work()` is
 `state == "running"`.
 
 **2. A pending report retires nothing and owes no entry.** `Wake::retires`
@@ -73,7 +75,9 @@ cleanup button, so the wait keeps its exit.
   between its own background job and its resumed turn looks the same for a
   moment; the marker is the honest state, not an ending.
 - The runtime's job list is the second source: `busy_sessions` comes from
-  ADR-0118's running job rows, so the verdict costs no new request.
+  ADR-0118's running job rows, so the verdict costs no new request. A failed
+  job read keeps the last successful set with the rows it re-attaches, so a
+  transient failure does not flash the marker on a healthy child.
 - A payload that records only `metadata.state` keeps the old behavior: no tag,
   no pending verdict. That is the pre-2.3 shape, where a report only meant
   "finished".

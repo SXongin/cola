@@ -3039,6 +3039,15 @@ async fn a_failed_job_read_keeps_the_last_rows_and_still_returns_ok() {
         second.background_tasks, first.background_tasks,
         "the last successful rows come back unchanged and unmarked"
     );
+    assert_eq!(
+        second.busy_sessions, first.busy_sessions,
+        "the failed read keeps the busy sessions with the rows it re-attaches"
+    );
+    assert!(
+        second.busy_sessions.contains("ses_1"),
+        "a running job's session stays busy: {:?}",
+        second.busy_sessions
+    );
     let anchor = crate::backend::TurnAnchor {
         message_id: crate::backend::MessageId::new("msg_u1"),
         created_ms: 1_000,
@@ -3587,7 +3596,7 @@ async fn the_job_cache_is_per_session() {
 fn a_failed_read_renders_the_newest_verdict_and_never_a_stale_row() {
     let strategy = super::V2Strategy::new();
     // A newer job request already recorded "nothing running".
-    strategy.remember_job_rows("ses_1", 5, Vec::new());
+    strategy.remember_job_rows("ses_1", 5, Vec::new(), Default::default());
     // The older read is about to return a job row it cloned before the newer
     // verdict landed.
     let stale = crate::backend::BackgroundTask {
@@ -3626,7 +3635,7 @@ fn a_failed_read_renders_the_newest_verdict_and_never_a_stale_row() {
         started_at: Some(2_000),
         ..Default::default()
     };
-    strategy.remember_job_rows("ses_1", 7, vec![newer.clone()]);
+    strategy.remember_job_rows("ses_1", 7, vec![newer.clone()], Default::default());
     let mut transcript = crate::backend::SessionTranscript::new(vec![]).with_background_tasks(vec![stale]);
     strategy.sync_failed_job_rows(&mut transcript, "ses_1", 6);
     assert_eq!(
@@ -3653,7 +3662,7 @@ fn a_successful_read_sync_renders_the_current_cache_not_a_stale_row() {
         started_at: Some(2_000),
         ..Default::default()
     };
-    strategy.remember_job_rows("ses_1", 5, vec![newer.clone()]);
+    strategy.remember_job_rows("ses_1", 5, vec![newer.clone()], Default::default());
     let stale = crate::backend::BackgroundTask {
         tool: crate::backend::ToolIdentity {
             name: "codemode".into(),

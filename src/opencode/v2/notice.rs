@@ -57,17 +57,21 @@ pub(super) fn wake_label(message: &Value, source: &WakeSource) -> Option<String>
 }
 
 /// The state the Wake's own notice tag reports, when it reports one: OpenCode
-/// 2.3+ reports a subagent on EVERY idle, and a report whose tag says
+/// 2.3+ reports a **subagent** on EVERY idle, and a report whose tag says
 /// `state="running"` is not a completion — the child still has background work
 /// outstanding (its notice body lists it under `Background work still
 /// running:`). The `metadata.state` beside it is the JOB's status — the job
 /// did complete — so the tag, not the metadata, is what says whether the run
-/// ended. The attribute rides both shapes: 2.3's `<subagent … state="…">` and
-/// 2.4's unified `<background-result kind="subagent" … state="…">`.
+/// ended. Only a subagent notice has this second state; a shell's notice keeps
+/// `metadata.state`, so a prose-quoted tag in a shell body cannot flip it. The
+/// attribute rides both shapes: 2.3's `<subagent … state="…">` and 2.4's
+/// unified `<background-result kind="subagent" … state="…">`.
 pub(super) fn wake_state(message: &Value, source: &WakeSource) -> Option<String> {
+    if !matches!(source, WakeSource::Subagent) {
+        return None;
+    }
     let text = message.get("text").and_then(Value::as_str)?;
-    let kind = notice_kind(source)?;
-    notice_attribute(text, kind, "state")
+    notice_attribute(text, notice_kind(source)?, "state")
 }
 
 /// The tag name a shell/subagent notice uses (`<shell …>` / `<subagent …>`),

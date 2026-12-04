@@ -4883,10 +4883,13 @@ impl StreamAccumulator {
     /// cleanup exit) stays available.
     fn shows_unconfirmed(transcript: &SessionTranscript, task: &BackgroundTask) -> bool {
         transcript.unconfirmed_tasks.contains(task.tool.call_id.as_str())
-            && !task
-                .child_id
-                .as_deref()
-                .is_some_and(|child| transcript.busy_sessions.contains(child))
+            && !Self::child_busy(transcript, task.child_id.as_deref())
+    }
+
+    /// Whether the child owns a running background job in this read (issue
+    /// #599): the one predicate every row uses to hide `⚠️ 状态待确认`.
+    fn child_busy(transcript: &SessionTranscript, child_id: Option<&str>) -> bool {
+        child_id.is_some_and(|child| transcript.busy_sessions.contains(child))
     }
 
     /// The live Background Task ledger a transcript read owes the card
@@ -5117,10 +5120,7 @@ impl StreamAccumulator {
             // tool-part subagent row's liveness stays its child's fragment.
             render_elapsed,
             unconfirmed: run.ids().any(|id| transcript.unconfirmed_tasks.contains(id))
-                && !run
-                    .child_id
-                    .as_deref()
-                    .is_some_and(|child| transcript.busy_sessions.contains(child)),
+                && !Self::child_busy(transcript, run.child_id.as_deref()),
             // A run-sourced row is the session's own child, never a job a
             // descendant owns: no `↳` marker (ADR-0118).
             child_job: None,
@@ -6720,62 +6720,92 @@ mod tests {
         );
     }
 
+    /// Issue #599's fixture: one live subagent task whose child's latest
+    /// notice is pending, with the read's unconfirmed marker set. The caller
+    /// decides whether the child owns a running job.
+    fn pending_child_task_transcript() -> crate::backend::SessionTranscript {
+        let mut transcript =
+            crate::backend::SessionTranscript::new(vec![crate::backend::TranscriptMessage {
+                id: crate::backend::MessageId::new("msg_u1"),
+                role: crate::backend::MessageRole::User,
+                time: Some(crate::backend::MessageTime {
+                    created: 1_000,
+                    completed: None,
+                }),
+                model: None,
+                tokens: None,
+                error: None,
+                parts: vec![],
+            }])
+            .with_background_tasks(vec![BackgroundTask {
+                tool: ToolIdentity {
+                    name: "subagent".into(),
+                    call_id: "call_sub".into(),
+                },
+                shell_id: None,
+                child_id: Some("ses_child".into()),
+                started_at: Some(1_000),
+                ..Default::default()
+            }])
+            .with_wakes(vec![crate::backend::Wake {
+                id: crate::backend::MessageId::new("msg_notice"),
+                created_ms: Some(2_000),
+                source: crate::backend::WakeSource::Subagent,
+                shell_id: None,
+                job_id: None,
+                child_id: Some("ses_child".into()),
+                state: Some("running".into()),
+                label: None,
+            }]);
+        transcript.unconfirmed_tasks.insert("call_sub".into());
+        transcript
+    }
+
+    /// The accumulator's ledger for one read.
+    fn ledger_for(transcript: &crate::backend::SessionTranscript) -> StreamAccumulator {
+        let mut acc = StreamAccumulator::new("test");
+        acc.set_capabilities(crate::backend::AgentCapabilities::full());
+        acc.set_ledger_from_read(
+            transcript,
+            &HashMap::new(),
+            &HashSet::new(),
+            7_000,
+            LedgerCadence::Minute,
+        );
+        acc
+    }
+
     /// Issue #599: a child that owns a running background job is provably
     /// working, even though its session reads idle while it waits on that job.
     /// The row must not read `⚠️ 状态待确认` (the job list is the parent's
     /// evidence; the runtime cannot see into the child).
     #[test]
     fn a_child_with_running_background_work_hides_the_unconfirmed_marker() {
-        let transcript = crate::backend::SessionTranscript::new(vec![crate::backend::TranscriptMessage {
-            id: crate::backend::MessageId::new("msg_u1"),
-            role: crate::backend::MessageRole::User,
-            time: Some(crate::backend::MessageTime {
-                created: 1_000,
-                completed: None,
-            }),
-            model: None,
-            tokens: None,
-            error: None,
-            parts: vec![],
-        }])
-        .with_background_tasks(vec![BackgroundTask {
-            tool: ToolIdentity {
-                name: "subagent".into(),
-                call_id: "call_sub".into(),
-            },
-            shell_id: None,
-            child_id: Some("ses_child".into()),
-            started_at: Some(1_000),
-            ..Default::default()
-        }])
-        .with_wakes(vec![crate::backend::Wake {
-            id: crate::backend::MessageId::new("msg_notice"),
-            created_ms: Some(2_000),
-            source: crate::backend::WakeSource::Subagent,
-            shell_id: None,
-            job_id: None,
-            child_id: Some("ses_child".into()),
-            state: Some("running".into()),
-            label: None,
-        }]);
-        let mut transcript = transcript;
-        transcript.unconfirmed_tasks.insert("call_sub".into());
+        let mut transcript = pending_child_task_transcript();
         transcript.busy_sessions.insert("ses_child".into());
 
-        let mut acc = StreamAccumulator::new("test");
-        acc.set_capabilities(crate::backend::AgentCapabilities::full());
-        acc.set_ledger_from_read(
-            &transcript,
-            &HashMap::new(),
-            &HashSet::new(),
-            7_000,
-            LedgerCadence::Minute,
-        );
+        let acc = ledger_for(&transcript);
 
         assert_eq!(acc.ledger.len(), 1, "the live row stays: {:?}", acc.ledger);
         assert!(
             !acc.ledger[0].unconfirmed,
-            "the child said its work is still running"
+            "the child owns a running job: the row is not unconfirmed"
+        );
+    }
+
+    /// Issue #599: a pending notice is NOT proof on its own. With no running
+    /// job the row keeps `⚠️ 状态待确认`, so the cleanup button that ends a
+    /// stale wait stays available (a lost terminal report must not wedge it).
+    #[test]
+    fn a_pending_notice_without_running_work_keeps_the_cleanup_exit() {
+        let transcript = pending_child_task_transcript();
+
+        let acc = ledger_for(&transcript);
+
+        assert_eq!(acc.ledger.len(), 1, "the live row stays: {:?}", acc.ledger);
+        assert!(
+            acc.ledger[0].unconfirmed,
+            "no running job: the row keeps its cleanup exit"
         );
     }
 
@@ -6828,15 +6858,7 @@ mod tests {
         transcript.unconfirmed_tasks.insert("ses_child".into());
         transcript.busy_sessions.insert("ses_child".into());
 
-        let mut acc = StreamAccumulator::new("test");
-        acc.set_capabilities(crate::backend::AgentCapabilities::full());
-        acc.set_ledger_from_read(
-            &transcript,
-            &HashMap::new(),
-            &HashSet::new(),
-            7_000,
-            LedgerCadence::Minute,
-        );
+        let acc = ledger_for(&transcript);
 
         assert_eq!(
             acc.ledger.len(),
