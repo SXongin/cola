@@ -1140,6 +1140,15 @@ pub(super) fn merge_job_tasks(
     session_id: &str,
     jobs: &[BackgroundJob],
 ) -> Vec<BackgroundTask> {
+    // The sessions that own a running job: a child listed here is provably
+    // working even when its session reads idle (issue #599). The whole list
+    // (before any Wake filtering) is the liveness fact; the rows below are the
+    // ledger's.
+    transcript.busy_sessions = jobs
+        .iter()
+        .filter(|job| job.status == "running")
+        .filter_map(|job| job.session_id.clone())
+        .collect();
     let mut tasks = std::mem::take(&mut transcript.background_tasks);
     // The transcript-derived rows keep their order at the front; job rows
     // append after them. A Wake can remove an original row (the deduped tool
@@ -3637,7 +3646,7 @@ mod tests {
             "a pending notice keeps the run live: {:#?}",
             pending.background_tasks
         );
-        assert!(pending.child_notice_pending("ses_child"));
+        assert!(pending.child_notice_pending("ses_child", Some(1000)));
 
         let terminal = read_with(
             part,
@@ -3651,7 +3660,7 @@ mod tests {
             "the terminal report retires it: {:#?}",
             terminal.background_tasks
         );
-        assert!(!terminal.child_notice_pending("ses_child"));
+        assert!(!terminal.child_notice_pending("ses_child", Some(1000)));
     }
 
     /// The legacy 2.3 tag carries the same state attribute: the unified
@@ -4499,6 +4508,44 @@ mod tests {
             .map(|task| task.tool.call_id.as_str())
             .collect();
         assert_eq!(ids, ["job_img", "job_vid"], "the Wake retires job_cc");
+    }
+
+    /// The job list's session ids are the read's busy set (issue #599): a child
+    /// that owns a running job is provably working even when its session is
+    /// idle, and a finished job's session is not busy.
+    #[test]
+    fn the_running_job_list_names_the_busy_sessions() {
+        let mut transcript = SessionTranscript::new(vec![]);
+        let jobs = serde_json::json!({
+            "data": [
+                {
+                    "id": "job_child", "kind": "shell", "sessionID": "ses_child",
+                    "status": "running", "shellID": "sh_1", "command": "sleep 60",
+                    "time": {"started": 1000},
+                },
+                {
+                    "id": "job_done", "kind": "shell", "sessionID": "ses_done",
+                    "status": "completed", "shellID": "sh_2", "command": "true",
+                    "time": {"started": 2000, "completed": 3000},
+                },
+            ]
+        });
+
+        merge_job_tasks(
+            &mut transcript,
+            "ses_1",
+            &decode_job_list(&jobs).expect("the envelope"),
+        );
+
+        assert!(
+            transcript.busy_sessions.contains("ses_child"),
+            "a running job's session is busy: {:?}",
+            transcript.busy_sessions
+        );
+        assert!(
+            !transcript.busy_sessions.contains("ses_done"),
+            "a finished job's session is not busy"
+        );
     }
 
     /// A Child Job carries the subagent row label its owner session names, and

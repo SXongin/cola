@@ -48,11 +48,15 @@ completion.
 **3. The child's latest pending report outranks terminal child evidence.** A
 child that idles while its own work runs ends a Turn, so a terminal read of its
 newest assistant message is not its ending. `SessionTranscript::
-child_notice_pending` answers from the last notice naming the child; a
+child_notice_pending` answers from the last notice naming the child, bounded by
+the run's start (a pre-launch notice on a reused child is an earlier run's); a
 `Terminal` verdict is ignored for it (ADR-0073's matrix). `Gone` still retires:
 a deleted session cannot resume. The evidence read is still spent — that is how
-a deletion is discovered — but its marker is not rendered as
-`⚠️ 状态待确认`, because the child is making progress, not unconfirmable.
+a deletion is discovered — and its marker is hidden from the row only while
+the child owns a **running** background job (`busy_sessions`, the job list's
+session ids): that is proof the child is working, not an unconfirmable run. A
+stale pending notice with no running job falls back to `⚠️ 状态待确认` and the
+cleanup button, so the wait keeps its exit.
 
 ## Consequences
 
@@ -62,11 +66,14 @@ a deletion is discovered — but its marker is not rendered as
 - A pending child costs one bounded child-evidence read per reconcile cycle
   (the existing per-suspect budget), because the read is also the only `Gone`
   exit. A child deleted while pending still ends its run.
-- The remaining wait is a terminal report lost while the child session still
-  exists. Upstream records every report in a durable outbox and recovers it, so
-  this is the same lost-database class as a lost Wake; the ⚠️/cleanup exit can
-  gain a grace rule if it is ever observed, rather than trading a healthy long
-  run back into a false `⚠️ 状态待确认` (#1178).
+- A terminal report lost while the child session still exists does not wedge
+  the card: the moment the child owns no running job and the runtime reports
+  it inactive, the row falls back to `⚠️ 状态待确认` and the cleanup button ends
+  the wait. It does not retire on the terminal read alone, because a child
+  between its own background job and its resumed turn looks the same for a
+  moment; the marker is the honest state, not an ending.
+- The runtime's job list is the second source: `busy_sessions` comes from
+  ADR-0118's running job rows, so the verdict costs no new request.
 - A payload that records only `metadata.state` keeps the old behavior: no tag,
   no pending verdict. That is the pre-2.3 shape, where a report only meant
   "finished".
