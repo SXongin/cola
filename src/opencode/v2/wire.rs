@@ -2892,11 +2892,12 @@ mod tests {
     }
 
     /// A generation job's completion notice names its own saved path
-    /// (ADR-0118): the body carries the exact path each generator writes — the
-    /// only exact path an image has, because its structured `metadata.path` is
-    /// the requested stem before the real format's extension. A body this build
-    /// cannot read falls back to `metadata.path`, and a `codemode` notice
-    /// (arbitrary script output) names no label at all.
+    /// (ADR-0118): an image's body carries the exact path — the only source of
+    /// the real extension, where `metadata.path` is the requested stem — and a
+    /// video's structured `metadata.path` IS the exact first file, its body
+    /// never parsed. A body this build cannot read falls back to
+    /// `metadata.path`, and a `codemode` notice (arbitrary script output) names
+    /// no label at all.
     #[test]
     fn a_generation_notice_names_its_saved_path() {
         let label = |source: &str, metadata_path: Option<&str>, body: &str| {
@@ -2985,10 +2986,9 @@ mod tests {
                 None,
                 "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
                  Video request finished. Saved video: /tmp/out/a, b.mp4.\n</background-result>",
-            )
-            .as_deref(),
-            Some("/tmp/out/a, b.mp4"),
-            "a single path keeps its own comma"
+            ),
+            None,
+            "a video body without metadata.path names no label — never invented from prose"
         );
 
         assert_eq!(
@@ -3031,33 +3031,16 @@ mod tests {
             "a structured video path keeps its own sentence period"
         );
 
-        // The body fallback (no `metadata.path`) ends the path at its extension,
-        // so a `. ` inside the filename and prose after the sentence both stay
-        // out of the label.
         assert_eq!(
             label(
                 "generate_video",
-                None,
+                Some("/tmp/out/exact.mp4"),
                 "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
-                 Video request finished. Saved video: /tmp/cat. final.mp4. \
-                 Use the read tool on this path to view the video.\n</background-result>",
+                 Video request finished. Saved video: /tmp/out/other.mp4.\n</background-result>",
             )
             .as_deref(),
-            Some("/tmp/cat. final.mp4"),
-            "the body fallback keeps a `. ` inside the path"
-        );
-
-        assert_eq!(
-            label(
-                "generate_video",
-                None,
-                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
-                 Video request finished. Saved 2 videos: /tmp/a.mp4, /tmp/b.mp4. \
-                 Use these, then inspect.\n</background-result>",
-            )
-            .as_deref(),
-            Some("/tmp/a.mp4"),
-            "the body fallback excludes prose's own commas after a plural list"
+            Some("/tmp/out/exact.mp4"),
+            "the structured video path wins over a disagreeing body"
         );
 
         assert_eq!(
@@ -3071,22 +3054,6 @@ mod tests {
             .as_deref(),
             Some("/tmp/cat, final.mp4"),
             "a structured video path keeps its own comma in a plural list"
-        );
-
-        // Without a structured path, the list's own count tells the surplus
-        // separators apart: a 2-video list with 2 `", "` separators has one
-        // inside the first path.
-        assert_eq!(
-            label(
-                "generate_video",
-                None,
-                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
-                 Video request finished. Saved 2 videos: /tmp/cat, final.mp4, /tmp/cat-2.mp4.\n\
-                 </background-result>",
-            )
-            .as_deref(),
-            Some("/tmp/cat, final.mp4"),
-            "the fallback list count keeps a comma inside the first path"
         );
 
         assert_eq!(
