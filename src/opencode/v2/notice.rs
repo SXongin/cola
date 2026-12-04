@@ -24,9 +24,6 @@ use crate::backend::WakeSource;
 /// or video generation saved (ADR-0118).
 ///
 /// A shell/subagent label is the backend's own tag attribute — never the Wake's
-/// prose. A generation's notice records the saved path twice: the body names it
-/// (`Saved image: <path> (<model>)` / `Saved video: <path>`), and the synthetic
-/// A shell/subagent label is the backend's own tag attribute — never the Wake's
 /// prose. An image prefers its body — the only source of the exact extension,
 /// where `metadata.path` is the requested stem — and falls back to the stem. A
 /// video's structured `metadata.path` IS the exact first saved file; its body
