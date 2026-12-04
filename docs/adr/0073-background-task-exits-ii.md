@@ -1,5 +1,12 @@
 # Background-task exits II: one shared reconcile, subagent evidence, manual cleanup, output tails
 
+> **Amended by ADR-0126 (2026-12-04)**: a child whose own latest report says
+> `state="running"` is still working, so a `Terminal` read of its newest
+> assistant message is not the run's ending; the evidence read is still spent
+> (its `Gone` verdict is the exit if the child is deleted), but it does not
+> retire the run and the row does not render `⚠️ 状态待确认`. The matrix below
+> otherwise stands.
+
 > **Amended by ADR-0106**: the reconciliation's early return gates on
 > `reports_live_runs()`, not `background_tasks_supported()`, so a child-only
 > Agent Run is reconciled too.
