@@ -3031,6 +3031,35 @@ mod tests {
             "a structured video path keeps its own sentence period"
         );
 
+        // The body fallback (no `metadata.path`) ends the path at its extension,
+        // so a `. ` inside the filename and prose after the sentence both stay
+        // out of the label.
+        assert_eq!(
+            label(
+                "generate_video",
+                None,
+                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
+                 Video request finished. Saved video: /tmp/cat. final.mp4. \
+                 Use the read tool on this path to view the video.\n</background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/cat. final.mp4"),
+            "the body fallback keeps a `. ` inside the path"
+        );
+
+        assert_eq!(
+            label(
+                "generate_video",
+                None,
+                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
+                 Video request finished. Saved 2 videos: /tmp/a.mp4, /tmp/b.mp4. \
+                 Use these, then inspect.\n</background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/a.mp4"),
+            "the body fallback excludes prose's own commas after a plural list"
+        );
+
         assert_eq!(
             label(
                 "generate_video",

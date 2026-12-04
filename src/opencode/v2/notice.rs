@@ -127,12 +127,18 @@ fn image_path(value: &str) -> Option<String> {
 }
 
 /// The first path in a video sentence, when the payload records no structured
-/// path. A single sentence ends at the period before any following prose; a
-/// plural list names how many paths it holds, so surplus `", "` separators are
-/// inside paths and the first path ends at the LAST separator the list needs.
+/// path. A saved file's extension ends its path, so the sentence is cut at the
+/// last (single) or the declared count's (plural) extension — following prose's
+/// own `. ` and `, ` never join the label. Without a known extension, the
+/// fallback cuts at the period before prose and takes the first list item.
 fn video_path(value: &str, plural: Option<usize>) -> Option<String> {
-    let sentence = value.trim();
-    let sentence = sentence.strip_suffix('.').unwrap_or(sentence);
+    let sentence = match video_sentence(value, plural) {
+        Some(sentence) => sentence.trim(),
+        None => {
+            let sentence = value.trim();
+            sentence.strip_suffix('.').unwrap_or(sentence)
+        }
+    };
     let first_end = match plural {
         Some(count) => {
             let separators: Vec<usize> = sentence.match_indices(", ").map(|(at, _)| at).collect();
@@ -145,10 +151,32 @@ fn video_path(value: &str, plural: Option<usize>) -> Option<String> {
                 separators.first().copied().unwrap_or(sentence.len())
             }
         }
-        None => sentence.find(". ").unwrap_or(sentence.len()),
+        None => sentence.len(),
     };
     let path = sentence[..first_end].trim();
     (!path.is_empty()).then(|| path.to_string())
+}
+
+/// The slice of `value` that holds the saved file list: up to the last path's
+/// extension for a single file, or the declared number of paths for a plural
+/// list. `None` when the body names no known video extension, so the caller
+/// keeps the best-effort period cut.
+fn video_sentence(value: &str, plural: Option<usize>) -> Option<&str> {
+    const EXTENSIONS: [&str; 6] = [".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"];
+    let lower = value.to_ascii_lowercase();
+    let mut ends: Vec<usize> = Vec::new();
+    for extension in EXTENSIONS {
+        ends.extend(lower.match_indices(extension).map(|(at, _)| at + extension.len()));
+    }
+    ends.sort_unstable();
+    let end = match plural {
+        // A single saved file: the LAST extension is its own end (an earlier
+        // one may be a directory name).
+        None => *ends.last()?,
+        // A list names its paths in order: the count-th extension ends the list.
+        Some(count) => *ends.get(count.checked_sub(1)?)?,
+    };
+    Some(&value[..end])
 }
 
 /// The value of `attribute` in 2.4's unified `<background-result …>` block,

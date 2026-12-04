@@ -187,8 +187,9 @@ An image prefers its body (the only source of the exact extension) and falls
 back to the `metadata.path` stem; the body's model suffix (`(<model>)`) locates
 the path, so a path's own `. ` or `(…)` survives. A video prefers the structured
 `metadata.path` — the exact first file — and only parses the body when an older
-payload records none; that fallback reads the body's first non-envelope line and
-uses the plural list's declared count to tell its own `", "` separators from
+payload records none; that fallback ends the list at the last (single) or the
+declared count's (plural) file extension, so prose after the sentence never
+joins the label, and it uses the count to tell its own `", "` separators from
 commas inside a path. A body with no `Saved …` sentence names none, and a
 `codemode` notice's body is arbitrary script output, so it never labels one.
 
