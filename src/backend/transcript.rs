@@ -47,6 +47,10 @@ pub struct SessionTranscript {
     /// assistant tool parts that started them, with every matching Wake
     /// applied. Empty on a generation without them (V1).
     pub background_tasks: Vec<BackgroundTask>,
+    /// The sessions that own a **running** background job in this read
+    /// (ADR-0118's job list, descendant-inclusive): such a child is provably
+    /// working even while its session reads idle.
+    pub busy_sessions: std::collections::HashSet<String>,
     /// The Background Tasks the read retired while no Wake retired them: a
     /// **runtime reconciliation** read that reported a terminal end or no
     /// longer knows the task, a child-evidence read that concluded the
@@ -111,6 +115,7 @@ impl SessionTranscript {
             executions: Vec::new(),
             wakes: Vec::new(),
             background_tasks: Vec::new(),
+            busy_sessions: std::collections::HashSet::new(),
             task_retirements: Vec::new(),
             unconfirmed_tasks: std::collections::HashSet::new(),
             truncated: false,
@@ -157,21 +162,24 @@ impl SessionTranscript {
         self
     }
 
-    /// Whether the child's LATEST notice reports that its work is still
-    /// outstanding (`state="running"`, [`Wake::reports_pending_work`]).
-    ///
-    /// OpenCode 2.3+ reports a subagent on every idle, so one child can carry
-    /// several notices; the last one in the read (the transcript's server
-    /// order) is its newest word about itself. A pending notice outranks a
-    /// terminal read of the child's own last assistant message (issue #599):
-    /// the child is waiting on its own background work and will resume when
-    /// that work's completion notice arrives.
-    pub fn child_notice_pending(&self, child_id: &str) -> bool {
+    /// Whether the child's LATEST notice says its work is still outstanding
+    /// (`state="running"`) for the run that started at `started_at` — OpenCode
+    /// 2.3+ reports a subagent on every idle, so the last notice is the child's
+    /// newest word and a pre-launch notice belongs to an earlier run. Such a
+    /// report outranks terminal child evidence (issue #599): the child will
+    /// resume when its own background work finishes.
+    pub fn child_notice_pending(&self, child_id: &str, started_at: Option<i64>) -> bool {
         self.wakes
             .iter()
             .rev()
             .find(|wake| wake.child_id.as_deref() == Some(child_id))
-            .is_some_and(Wake::reports_pending_work)
+            .is_some_and(|wake| {
+                wake.reports_pending_work()
+                    && !matches!(
+                        (wake.created_ms, started_at),
+                        (Some(created), Some(started)) if created < started
+                    )
+            })
     }
 
     /// Attach the Background Tasks still live at the end of the read.
@@ -1331,11 +1339,10 @@ pub struct Wake {
 }
 
 impl Wake {
-    /// Whether the Wake's own notice says the run's work is still outstanding
-    /// (`state="running"`). OpenCode 2.3+ reports a subagent on EVERY idle; a
-    /// report written while the child still has background work says
-    /// `running` and lists that work in its body, so it is a progress notice,
-    /// not a completion: it retires nothing and owes no completion entry.
+    /// Whether the notice says the run's work is still outstanding
+    /// (`state="running"`): OpenCode 2.3+ reports a subagent on every idle, so
+    /// this is a progress notice, not a completion — it retires nothing and
+    /// owes no entry.
     pub fn reports_pending_work(&self) -> bool {
         self.state.as_deref() == Some("running")
     }

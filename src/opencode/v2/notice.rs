@@ -47,9 +47,10 @@ pub(super) fn wake_label(message: &Value, source: &WakeSource) -> Option<String>
         };
     }
     let text = message.get("text").and_then(Value::as_str)?;
-    let (kind, attribute) = match source {
-        WakeSource::Shell => ("shell", "command"),
-        WakeSource::Subagent => ("subagent", "description"),
+    let kind = notice_kind(source)?;
+    let attribute = match source {
+        WakeSource::Shell => "command",
+        WakeSource::Subagent => "description",
         _ => return None,
     };
     notice_attribute(text, kind, attribute)
@@ -65,12 +66,19 @@ pub(super) fn wake_label(message: &Value, source: &WakeSource) -> Option<String>
 /// 2.4's unified `<background-result kind="subagent" … state="…">`.
 pub(super) fn wake_state(message: &Value, source: &WakeSource) -> Option<String> {
     let text = message.get("text").and_then(Value::as_str)?;
-    let kind = match source {
-        WakeSource::Shell => "shell",
-        WakeSource::Subagent => "subagent",
-        _ => return None,
-    };
+    let kind = notice_kind(source)?;
     notice_attribute(text, kind, "state")
+}
+
+/// The tag name a shell/subagent notice uses (`<shell …>` / `<subagent …>`),
+/// or `None` for a source whose notice has no task tag. One mapping for the
+/// label and the state, so the two attributes can never read different tags.
+fn notice_kind(source: &WakeSource) -> Option<&'static str> {
+    match source {
+        WakeSource::Shell => Some("shell"),
+        WakeSource::Subagent => Some("subagent"),
+        _ => None,
+    }
 }
 
 /// One attribute from the notice's own opening tag, in whichever shape the
