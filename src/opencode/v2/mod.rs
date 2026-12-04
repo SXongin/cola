@@ -182,6 +182,10 @@ const MESSAGE_PAGE_LIMIT: &str = "200";
 struct CachedJobRows {
     seq: u64,
     rows: Vec<BackgroundTask>,
+    /// The sessions the read named as owning a running job (issue #599),
+    /// cached with the rows so a failed job read keeps the same suppression
+    /// instead of flashing `⚠️` on a healthy pending child.
+    sessions: std::collections::HashSet<String>,
 }
 
 /// The strategy that speaks the V2 generation.
@@ -700,7 +704,8 @@ impl GenerationStrategy for V2Strategy {
                 // marker never flips, so a later read can lose the launch part
                 // and must still find the run in the job cache.
                 let rows = wire::merge_job_tasks(&mut transcript, session_id, &jobs);
-                self.remember_job_rows(session_id, seq, rows);
+                let sessions = transcript.busy_sessions.clone();
+                self.remember_job_rows(session_id, seq, rows, sessions);
                 // A stale success must not render its own retired rows: the
                 // transcript returns the newest verdict the cache holds.
                 self.sync_job_rows(&mut transcript, session_id);
@@ -1343,19 +1348,26 @@ impl V2Strategy {
     /// issued before the one that produced the stored rows is stale, and its
     /// rows are dropped — so an older observation can never resurrect retired
     /// rows or overwrite a newer verdict.
-    fn remember_job_rows(&self, session_id: &str, seq: u64, rows: Vec<BackgroundTask>) {
+    fn remember_job_rows(
+        &self,
+        session_id: &str,
+        seq: u64,
+        rows: Vec<BackgroundTask>,
+        sessions: std::collections::HashSet<String>,
+    ) {
         let mut cache = self.jobs.lock().expect("job row cache lock");
         if cache.get(session_id).is_some_and(|cached| cached.seq > seq) {
             return;
         }
-        cache.insert(session_id.to_string(), CachedJobRows { seq, rows });
+        cache.insert(session_id.to_string(), CachedJobRows { seq, rows, sessions });
     }
 
-    /// Record a 404/405 "no job surface" verdict: no rows, and the sequence
+    /// Record a 404/405 "no job surface" verdict: no rows, no busy sessions, and
+    /// the sequence
     /// that saw it. A STALE 404/405 must not forget a newer cache, so this
     /// shares the success arm's seq guard.
     fn forget_job_rows(&self, session_id: &str, seq: u64) {
-        self.remember_job_rows(session_id, seq, Vec::new());
+        self.remember_job_rows(session_id, seq, Vec::new(), Default::default());
     }
 
     /// Make the read render the newest known job verdict (ADR-0118): under ONE
@@ -1367,11 +1379,12 @@ impl V2Strategy {
     /// overwritten by this read's stale one.
     fn sync_job_rows(&self, transcript: &mut SessionTranscript, session_id: &str) {
         let cache = self.jobs.lock().expect("job row cache lock");
-        let current = cache
+        let (current, sessions) = cache
             .get(session_id)
-            .map(|cached| cached.rows.clone())
+            .map(|cached| (cached.rows.clone(), cached.sessions.clone()))
             .unwrap_or_default();
         wire::render_job_rows(transcript, &current);
+        transcript.busy_sessions = sessions;
     }
 
     /// Apply a failed job read atomically with its cache update, and render the
@@ -1383,13 +1396,19 @@ impl V2Strategy {
     /// transcript (association with a freshly decoded tool task, removal of a
     /// matched task whose job this read's Wake retires, no duplicate job row).
     /// The render sees the unfiltered current rows so a Wake can still remove
-    /// its matched tool task; the cache itself keeps only the survivors. No
+    /// its matched tool task; the cache itself keeps only the survivors. The
+    /// busy sessions ride the same cache, so a transient failure does not flash
+    /// `⚠️` on a healthy pending child (issue #599). No
     /// await and no second acquisition inside: a newer read can neither slip
     /// between the clone and the transcript nor be overwritten by a stale one.
     fn sync_failed_job_rows(&self, transcript: &mut SessionTranscript, session_id: &str, seq: u64) {
         let mut cache = self.jobs.lock().expect("job row cache lock");
         let cached = cache.get(session_id).cloned();
         let stale = cached.as_ref().is_some_and(|cached| cached.seq > seq);
+        let sessions = cached
+            .as_ref()
+            .map(|cached| cached.sessions.clone())
+            .unwrap_or_default();
         let current = cached.map(|cached| cached.rows).unwrap_or_default();
         let survivors: Vec<BackgroundTask> = current
             .iter()
@@ -1397,9 +1416,17 @@ impl V2Strategy {
             .cloned()
             .collect();
         if !stale {
-            cache.insert(session_id.to_string(), CachedJobRows { seq, rows: survivors });
+            cache.insert(
+                session_id.to_string(),
+                CachedJobRows {
+                    seq,
+                    rows: survivors,
+                    sessions: sessions.clone(),
+                },
+            );
         }
         wire::render_job_rows(transcript, &current);
+        transcript.busy_sessions = sessions;
     }
 
     /// Durably admit one prompt (`POST /api/session/{id}/prompt`) with

@@ -48,8 +48,9 @@ pub struct SessionTranscript {
     /// applied. Empty on a generation without them (V1).
     pub background_tasks: Vec<BackgroundTask>,
     /// The sessions that own a **running** background job in this read
-    /// (ADR-0118's job list, descendant-inclusive): such a child is provably
-    /// working even while its session reads idle.
+    /// (ADR-0118's job list; its `descendants=true` query is what makes a
+    /// child's job visible here): such a child is provably working even while
+    /// its session reads idle.
     pub busy_sessions: std::collections::HashSet<String>,
     /// The Background Tasks the read retired while no Wake retired them: a
     /// **runtime reconciliation** read that reported a terminal end or no
@@ -173,13 +174,7 @@ impl SessionTranscript {
             .iter()
             .rev()
             .find(|wake| wake.child_id.as_deref() == Some(child_id))
-            .is_some_and(|wake| {
-                wake.reports_pending_work()
-                    && !matches!(
-                        (wake.created_ms, started_at),
-                        (Some(created), Some(started)) if created < started
-                    )
-            })
+            .is_some_and(|wake| wake.reports_pending_work() && !wake.predates(started_at))
     }
 
     /// Attach the Background Tasks still live at the end of the read.
@@ -1347,6 +1342,17 @@ impl Wake {
         self.state.as_deref() == Some("running")
     }
 
+    /// Whether this Wake was written before the run that started at
+    /// `started_at`: such a notice belongs to an earlier run on the same id
+    /// and cannot retire — or speak for — the new one. An untimed record is
+    /// never stale (the same tolerance [`Self::retires`] documents).
+    fn predates(&self, started_at: Option<i64>) -> bool {
+        matches!(
+            (self.created_ms, started_at),
+            (Some(created), Some(started)) if created < started
+        )
+    }
+
     /// This Wake as a Turn anchor: the message's identity together with its
     /// server time, one fact. `None` when the payload carried no usable time —
     /// the Wake cannot be ordered, so no scope can be built from it.
@@ -1369,13 +1375,7 @@ impl Wake {
     /// 2.3+ reporting a subagent on every idle) retires nothing: the child
     /// still has background work outstanding, so the run is not over.
     pub fn retires(&self, task: &BackgroundTask) -> bool {
-        if self.reports_pending_work() {
-            return false;
-        }
-        if matches!(
-            (self.created_ms, task.started_at),
-            (Some(created), Some(started)) if created < started
-        ) {
+        if self.reports_pending_work() || self.predates(task.started_at) {
             return false;
         }
         let names_shell_or_call = |id: &str| {

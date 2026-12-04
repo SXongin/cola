@@ -889,9 +889,6 @@ fn retire_runtime_verdict(
     Some(retirement)
 }
 
-/// The child evidence's transition for a **Background Task** named by its call
-/// id. ADR-0080's rejections stay: a previous turn's terminal item and an
-/// `Unfinished` read are no evidence.
 /// Whether `evidence` is a terminal read of a child whose latest notice says
 /// its own background work is still outstanding (issue #599): the child's
 /// paused turn is not the run's ending, because the work's completion notice
@@ -907,6 +904,9 @@ fn ends_pending_child(
         && child_id.is_some_and(|child| transcript.child_notice_pending(child, started_at))
 }
 
+/// The child evidence's transition for a **Background Task** named by its call
+/// id. ADR-0080's rejections stay: a previous turn's terminal item and an
+/// `Unfinished` read are no evidence.
 fn retire_task_child_evidence(
     transcript: &mut SessionTranscript,
     key: &str,
@@ -917,11 +917,6 @@ fn retire_task_child_evidence(
         .iter()
         .position(|task| task.tool.call_id == key)?;
     let started_at = transcript.background_tasks[index].started_at;
-    // Issue #599: the child's own latest notice says its background work is
-    // still running. Terminal evidence from the child's last assistant message
-    // is then not the run's ending — the child resumes when that work finishes.
-    // A child the runtime reports GONE is still retired: a deleted session will
-    // not resume.
     let child_id = transcript.background_tasks[index].child_id.clone();
     if ends_pending_child(transcript, child_id.as_deref(), started_at, &evidence) {
         return None;
@@ -986,9 +981,6 @@ fn retire_run_child_evidence(
         .runs
         .iter()
         .position(|run| run.run_id == run_id || run.ending_key() == run_id)?;
-    // Issue #599: the child's own latest notice says its background work is
-    // still running. Terminal evidence is then not the run's ending — the
-    // child resumes when that work finishes (a GONE child still retires).
     let started_at = transcript.runs[index].started_at;
     let child_id = transcript.runs[index].child_id.clone();
     if ends_pending_child(transcript, child_id.as_deref(), started_at, &evidence) {
@@ -1415,6 +1407,9 @@ mod tests {
     /// assistant message is not the ending. The evidence read is still spent
     /// (`Gone` is the only exit if the child session is deleted), but its
     /// TERMINAL verdict is ignored while the notice says work continues.
+    ///
+    /// This is an invariant guard, not a red-proof of the pending gate: `Gone`
+    /// never reached it, so the test passes on the reverted tree too.
     #[test]
     fn a_gone_child_still_retires_a_pending_task() {
         let (owner, _chains, _dir) = owner_with_store();
