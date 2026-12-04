@@ -53,6 +53,65 @@ use crate::bridge::turn::{CardOwnership, ContinuationFacts, Turn};
 use crate::feishu::card::CardState;
 use crate::feishu::card::element;
 
+/// A subagent report in its own state (OpenCode 2.3+): the child reports on
+/// every idle, and a report written while its own background work runs says
+/// `state="running"` (issue #599).
+fn subagent_notice(child: &str, created_ms: i64, state: &str) -> Wake {
+    Wake {
+        id: MessageId::new(format!("msg_sub_notice_{created_ms}")),
+        created_ms: Some(created_ms),
+        source: WakeSource::Subagent,
+        shell_id: None,
+        job_id: None,
+        child_id: Some(child.into()),
+        state: Some(state.into()),
+        label: Some("review the diff".into()),
+    }
+}
+
+/// A Turn that yielded on one backgrounded subagent.
+fn yielding_subagent_transcript() -> SessionTranscript {
+    SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "审阅一下 diff"),
+        assistant(2_000, "已经交给后台了。"),
+        background_subagent_launch(2_100, "call_sub", "ses_sub", "review the diff"),
+    ])
+    .with_executions(vec![execution(2_500)])
+    .with_background_tasks(vec![live_subagent(2_100)])
+}
+
+/// The same yielded read after the child's pending report: it resumed the
+/// parent for a moment, but its own background work is still running.
+fn pending_subagent_read() -> SessionTranscript {
+    SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "审阅一下 diff"),
+        assistant(2_000, "已经交给后台了。"),
+        background_subagent_launch(2_100, "call_sub", "ses_sub", "review the diff"),
+        assistant(3_100, "还在等它。"),
+    ])
+    .with_executions(vec![execution(2_500), execution(4_000)])
+    .with_wakes(vec![subagent_notice("ses_sub", 3_000, "running")])
+    .with_background_tasks(vec![live_subagent(2_100)])
+}
+
+/// The read after the child's terminal report: the task is gone and the
+/// resumed work carries the real answer.
+fn terminal_subagent_read() -> SessionTranscript {
+    SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "审阅一下 diff"),
+        assistant(2_000, "已经交给后台了。"),
+        background_subagent_launch(2_100, "call_sub", "ses_sub", "review the diff"),
+        assistant(3_100, "还在等它。"),
+        assistant(5_100, "子任务完成了。"),
+    ])
+    .with_executions(vec![execution(2_500), execution(4_000), execution(6_000)])
+    .with_wakes(vec![
+        subagent_notice("ses_sub", 3_000, "running"),
+        subagent_notice("ses_sub", 5_000, "completed"),
+    ])
+    .with_background_tasks(vec![])
+}
+
 /// A finished assistant turn whose newest message recorded a failure.
 fn failed_assistant(created: i64, text: &str, error: &str) -> TranscriptMessage {
     let mut message = assistant(created, text);
@@ -5617,4 +5676,64 @@ async fn a_wake_replaces_a_bare_actionable_terminal_card() {
             );
         }
     }
+}
+
+/// Issue #599: a subagent report is a completion only when its own notice no
+/// longer says its work is running. The pending report must leave the card
+/// waiting (no `🔔 subagent 完成`, the subagent row still live); the terminal
+/// report is the one that renders the entry and settles the card.
+#[tokio::test]
+async fn a_pending_subagent_report_keeps_the_card_waiting_until_the_terminal_one() {
+    let _wd = test_work_dir();
+    let (_dir, app, backend, platform) =
+        scripted_app(vec![yielding_subagent_transcript()], Some(SessionStatus::Idle)).await;
+
+    Turn::run(&app.turn_handles(), ctx("ses_test", "审阅一下 diff"))
+        .await
+        .unwrap();
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Waiting),
+        "the backgrounded subagent holds the yielded card"
+    );
+
+    // The child's first idle: it is still working on its own background job.
+    script_transcript(&backend, vec![pending_subagent_read()]).await;
+    spawn_sync(&app);
+    wait_for_card_text(&platform, "还在等它").await;
+
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Waiting),
+        "a pending report is progress, not an ending"
+    );
+    let pending_cards = platform.updated_cards().await;
+    assert!(
+        pending_cards
+            .iter()
+            .all(|card| !card_text(card).contains("subagent 完成")),
+        "no completion entry while the child's work is still running: {pending_cards:?}"
+    );
+    assert!(
+        pending_cards
+            .iter()
+            .any(|card| card_text(card).contains("subagent")),
+        "the live subagent row stays on the card: {pending_cards:?}"
+    );
+
+    // The child's terminal report.
+    script_transcript(&backend, vec![terminal_subagent_read()]).await;
+    wait_for_card_text(&platform, "子任务完成了").await;
+    wait_for_card_header(&platform, "✅").await;
+
+    assert_eq!(
+        Turn::card_state(&app.cards_handle(), "ses_test").await,
+        Some(CardState::Done)
+    );
+    let last = platform.updated_cards().await.last().cloned().unwrap();
+    assert_eq!(
+        card_text(&last).matches("subagent 完成").count(),
+        1,
+        "exactly one completion entry, at the terminal report: {last}"
+    );
 }
