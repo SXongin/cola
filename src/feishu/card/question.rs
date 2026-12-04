@@ -8,6 +8,13 @@ use super::sanitize::CardMarkdown;
 use super::shell::card_shell;
 use super::tool_render::json_escaped_len;
 
+/// The most options one question renders as buttons. Feishu rejects a card over
+/// 200 components, and every option costs a button plus its text object; the
+/// heading lists the same options, so a long model-chosen list must be capped
+/// rather than making the whole card unbuildable (#1280). A truncated list says
+/// so and points at the host client, which can render the full form.
+const MAX_RENDERED_OPTIONS: usize = 12;
+
 /// The most characters the free-text answer box accepts. The client enforces
 /// it; the bridge caps a stored draft at the same number, because
 /// `max_length` is a client-side rule.
@@ -1036,14 +1043,14 @@ fn question_elements_with(
                     // declares options (the question tool always does) plus the
                     // custom-answer input; a String with none is just the input.
                     FormFieldKind::String | FormFieldKind::Multiselect => {
-                        // Every option is its own button, whatever the count.
-                        // A folded `overflow` group was tried here and does not
-                        // render when nested in the block's root-level form
-                        // (#917 part 3), which left a long single-select with
-                        // no control at all. Buttons inside the form are the
-                        // proven shape (ADR-0038), and a question's option list
-                        // is short in practice.
-                        for opt in &q.options {
+                        // Every option is its own button, up to the card's
+                        // component budget. A folded `overflow` group was tried
+                        // here and does not render when nested in the block's
+                        // root-level form (#917 part 3), which left a long
+                        // single-select with no control at all. Buttons inside
+                        // the form are the proven shape (ADR-0038).
+                        let shown = q.options.len().min(MAX_RENDERED_OPTIONS);
+                        for opt in q.options.iter().take(shown) {
                             // Multi-select buttons show their selected state so
                             // the user can see what's already picked while
                             // still toggling. Selection matches the submitted
@@ -1066,6 +1073,15 @@ fn question_elements_with(
                                 },
                                 "type": if is_selected { "primary" } else { "default" },
                                 "value": value,
+                            }));
+                        }
+                        if q.options.len() > shown {
+                            form.push(json!({
+                                "tag": "markdown",
+                                "content": md.clean(&format!(
+                                    "⚠️ 选项过多，只显示前 {shown} 项；完整的 {} 项请在终端客户端作答。",
+                                    q.options.len()
+                                )),
                             }));
                         }
 
@@ -1230,12 +1246,16 @@ fn question_heading(
         if !q.header.is_empty() && q.header != q.question {
             heading.push_str(&format!("\n{}", q.question));
         }
-        for opt in &q.options {
+        let shown = q.options.len().min(MAX_RENDERED_OPTIONS);
+        for opt in q.options.iter().take(shown) {
             if opt.description.is_empty() {
                 heading.push_str(&format!("\n- {}", opt.label));
             } else {
                 heading.push_str(&format!("\n- {} ({})", opt.label, opt.description));
             }
+        }
+        if q.options.len() > shown {
+            heading.push_str(&format!("\n…（还有 {} 项未显示）", q.options.len() - shown));
         }
         if let Some(url) = &q.url {
             heading.push_str(&format!("\n🔗 {url}"));
@@ -2074,6 +2094,49 @@ mod tests {
             form.to_string().contains("\"tag\":\"input\""),
             "the many-option question still gets its answer box: {card}"
         );
+    }
+
+    /// A model-chosen list longer than the card budget is capped: the card
+    /// stays buildable, names the omission, and never renders the tail.
+    #[test]
+    fn question_card_huge_option_list_is_capped() {
+        let options = (0..200)
+            .map(|i| crate::backend::types::QuestionOption {
+                label: format!("/a{i}"),
+                description: String::new(),
+                ..Default::default()
+            })
+            .collect();
+        let card = build_question_card(
+            "",
+            "que_1",
+            "ses_1",
+            &[crate::backend::types::QuestionInfo {
+                question: "选一个目录".into(),
+                header: "目录".into(),
+                options,
+                kind: crate::backend::types::FormFieldKind::String,
+                custom: None,
+                ..Default::default()
+            }],
+            "/tmp/proj/lib",
+            &[None],
+            &[false],
+            0,
+            &[],
+        );
+        let elements = form_elements(&card);
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|e| e["tag"] == "button" && e["value"]["answer"].is_string())
+                .count(),
+            MAX_RENDERED_OPTIONS,
+            "the option buttons stop at the card budget: {card}"
+        );
+        let text = card.to_string();
+        assert!(text.contains("选项过多"), "the omission is named: {text}");
+        assert!(!text.contains("/a12"), "the tail is not rendered: {text}");
     }
 
     #[test]
