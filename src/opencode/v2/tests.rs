@@ -3039,13 +3039,10 @@ async fn a_failed_job_read_keeps_the_last_rows_and_still_returns_ok() {
         second.background_tasks, first.background_tasks,
         "the last successful rows come back unchanged and unmarked"
     );
-    assert_eq!(
-        second.busy_sessions, first.busy_sessions,
-        "the failed read keeps the busy sessions with the rows it re-attaches"
-    );
     assert!(
-        second.busy_sessions.contains("ses_1"),
-        "a running job's session stays busy: {:?}",
+        second.busy_sessions.is_empty(),
+        "a failed job read proves no liveness: the busy set is dropped, so \
+         the row's cleanup exit is available: {:?}",
         second.busy_sessions
     );
     let anchor = crate::backend::TurnAnchor {

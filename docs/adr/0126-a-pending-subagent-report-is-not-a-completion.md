@@ -76,8 +76,10 @@ cleanup button, so the wait keeps its exit.
   moment; the marker is the honest state, not an ending.
 - The runtime's job list is the second source: `busy_sessions` comes from
   ADR-0118's running job rows, so the verdict costs no new request. A failed
-  job read keeps the last successful set with the rows it re-attaches, so a
-  transient failure does not flash the marker on a healthy child.
+  job read keeps its rows but caches **no** busy set: it proves no liveness,
+  and a set kept across failures could outlive the job it names and hide the
+  cleanup exit. The marker may therefore show for a healthy child on a failed
+  read — the safe direction, bounded by the next successful read.
 - A payload that records only `metadata.state` keeps the old behavior: no tag,
   no pending verdict. That is the pre-2.3 shape, where a report only meant
   "finished".

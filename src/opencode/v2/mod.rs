@@ -183,8 +183,9 @@ struct CachedJobRows {
     seq: u64,
     rows: Vec<BackgroundTask>,
     /// The sessions the read named as owning a running job (issue #599),
-    /// cached with the rows so a failed job read keeps the same suppression
-    /// instead of flashing `⚠️` on a healthy pending child.
+    /// cached with a SUCCESSFUL read so `sync_job_rows` can re-apply the
+    /// newest verdict's liveness. A failed read caches none: it proves no
+    /// liveness, and a stale set could outlive the job it names.
     sessions: std::collections::HashSet<String>,
 }
 
@@ -1396,19 +1397,17 @@ impl V2Strategy {
     /// transcript (association with a freshly decoded tool task, removal of a
     /// matched task whose job this read's Wake retires, no duplicate job row).
     /// The render sees the unfiltered current rows so a Wake can still remove
-    /// its matched tool task; the cache itself keeps only the survivors. The
-    /// busy sessions ride the same cache, so a transient failure does not flash
-    /// `⚠️` on a healthy pending child (issue #599). No
+    /// its matched tool task; the cache itself keeps only the survivors. A
+    /// failed read proves nothing about **liveness**, so it caches no busy
+    /// sessions and leaves the transcript's set empty: a row whose job may have
+    /// ended keeps its `⚠️` marker and the cleanup button rather than holding
+    /// the wait on a cache that can outlive the job (issue #599). No
     /// await and no second acquisition inside: a newer read can neither slip
     /// between the clone and the transcript nor be overwritten by a stale one.
     fn sync_failed_job_rows(&self, transcript: &mut SessionTranscript, session_id: &str, seq: u64) {
         let mut cache = self.jobs.lock().expect("job row cache lock");
         let cached = cache.get(session_id).cloned();
         let stale = cached.as_ref().is_some_and(|cached| cached.seq > seq);
-        let sessions = cached
-            .as_ref()
-            .map(|cached| cached.sessions.clone())
-            .unwrap_or_default();
         let current = cached.map(|cached| cached.rows).unwrap_or_default();
         let survivors: Vec<BackgroundTask> = current
             .iter()
@@ -1421,12 +1420,11 @@ impl V2Strategy {
                 CachedJobRows {
                     seq,
                     rows: survivors,
-                    sessions: sessions.clone(),
+                    sessions: Default::default(),
                 },
             );
         }
         wire::render_job_rows(transcript, &current);
-        transcript.busy_sessions = sessions;
     }
 
     /// Durably admit one prompt (`POST /api/session/{id}/prompt`) with
