@@ -1,5 +1,13 @@
 # A Background Task's ending is one durable fact, shown once by the Rendered Cursor's confirmation
 
+> **Amended by ADR-0126 (2026-12-04)**: a **subagent report** is a completion
+> only when its own notice tag does not say `state="running"`. OpenCode 2.3+
+> reports a subagent on every idle; a report written while the child still has
+> background work outstanding retires nothing and owes no ending entry, so the
+> later terminal report is the run's first (and only) completion. The rest of
+> this ADR — one ending per class, recorded at derivation / at the Wake's
+> commit, shown on confirmation — is unchanged.
+
 > **Amended by ADR-0111 (2026-11-23)**: the ending facts below stay this ADR's;
 > the owner that applies them is now one `RunLifecycle` in the backend read
 > model (`src/backend/runs/lifecycle.rs`). The 2026-10-14 ratified split —
