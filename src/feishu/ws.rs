@@ -485,7 +485,8 @@ pub(crate) fn extract_card_action_value(payload: &[u8]) -> Option<serde_json::Va
         }
     };
     if let Some(opt) = a.get("option").and_then(|o| o.as_str()) {
-        // "qi|label" from an overflow/select option.
+        // "qi|label" from an overflow/select option. Question cards no longer
+        // emit an `overflow` (#1280); this stays for cards already sent.
         if let Some((qi, label)) = opt.split_once('|') {
             if let Ok(qi_num) = qi.parse::<u64>() {
                 val["question_index"] = serde_json::Value::from(qi_num);
