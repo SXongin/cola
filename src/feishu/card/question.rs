@@ -8,12 +8,20 @@ use super::sanitize::CardMarkdown;
 use super::shell::card_shell;
 use super::tool_render::json_escaped_len;
 
-/// The most options one question renders as buttons. Feishu rejects a card over
-/// 200 components, and every option costs a button plus its text object; the
-/// heading lists the same options, so a long model-chosen list must be capped
-/// rather than making the whole card unbuildable (#1280). A truncated list says
-/// so and points at the host client, which can render the full form.
-const MAX_RENDERED_OPTIONS: usize = 12;
+/// The most options one question renders as buttons when the card has room.
+const MAX_OPTIONS_PER_QUESTION: usize = 12;
+
+/// The most questions one card renders. The form, its headings and the folded
+/// panels share Feishu's 200-component limit with the option buttons, so a
+/// pathological multi-question form is truncated with a note (#1280).
+const MAX_RENDERED_QUESTIONS: usize = 8;
+
+/// The most option buttons one card renders across every question. Feishu
+/// rejects a card over 200 components, and every button costs a button plus its
+/// text object; the budget leaves room for headings, panels, inputs and the
+/// form itself. A request that would exceed it is truncated with a note and
+/// points at the host client, which can render the full form (#1280).
+const MAX_RENDERED_OPTION_BUTTONS: usize = 40;
 
 /// The most characters the free-text answer box accepts. The client enforces
 /// it; the bridge caps a stored draft at the same number, because
@@ -979,15 +987,21 @@ fn question_elements_with(
         // inside the folded panel's body.
         let current = open_index(questions.len(), done, open);
         let mut form: Vec<serde_json::Value> = Vec::new();
-        for (i, q) in questions.iter().enumerate() {
+        // One budget for the whole card: the headings and panels of every
+        // question share the 200-component limit with the option buttons, so a
+        // request cannot buy more buttons by asking more questions (#1280).
+        let mut option_budget = MAX_RENDERED_OPTION_BUTTONS;
+        let rendered_questions = questions.len().min(MAX_RENDERED_QUESTIONS);
+        for (i, q) in questions.iter().take(rendered_questions).enumerate() {
             let multi = q.is_multi();
             let finalized = is_done(i);
             let block_start = form.len();
+            let shown = q.options.len().min(MAX_OPTIONS_PER_QUESTION).min(option_budget);
 
             // Per-question heading: number + text + status, option bullets while
             // the question is still open (so the full option list reads together
             // with the controls right below), and the running selection.
-            form.push(question_heading(&mut *md, i, q, finalized, selected(i)));
+            form.push(question_heading(&mut *md, i, q, finalized, selected(i), shown));
 
             // Only the open question renders a typed box: it is the card's one
             // input (ADR-0093), and a single input keeps `form_value` — and so
@@ -1049,7 +1063,6 @@ fn question_elements_with(
                         // root-level form (#917 part 3), which left a long
                         // single-select with no control at all. Buttons inside
                         // the form are the proven shape (ADR-0038).
-                        let shown = q.options.len().min(MAX_RENDERED_OPTIONS);
                         for opt in q.options.iter().take(shown) {
                             // Multi-select buttons show their selected state so
                             // the user can see what's already picked while
@@ -1076,14 +1089,20 @@ fn question_elements_with(
                             }));
                         }
                         if q.options.len() > shown {
-                            form.push(json!({
-                                "tag": "markdown",
-                                "content": md.clean(&format!(
+                            let note = if shown == 0 {
+                                format!("⚠️ 选项过多（{} 项），请在终端客户端作答。", q.options.len())
+                            } else {
+                                format!(
                                     "⚠️ 选项过多，只显示前 {shown} 项；完整的 {} 项请在终端客户端作答。",
                                     q.options.len()
-                                )),
+                                )
+                            };
+                            form.push(json!({
+                                "tag": "markdown",
+                                "content": md.clean(&note),
                             }));
                         }
+                        option_budget -= shown;
 
                         // Custom Answers: user-typed entries in the selection,
                         // rendered as selected buttons exactly like a picked option
@@ -1171,6 +1190,16 @@ fn question_elements_with(
             }
         }
 
+        if questions.len() > rendered_questions {
+            form.push(json!({
+                "tag": "markdown",
+                "content": md.clean(&format!(
+                    "⚠️ 表单过长，只显示前 {rendered_questions} 题；完整的 {} 题请在终端客户端作答。",
+                    questions.len()
+                )),
+            }));
+        }
+
         // Submit appears only when something is picked while questions remain
         // open ("跳过剩余"). A multi-select question is finalized by its own
         // 确定该题 button, so there is no separate bottom submit for it.
@@ -1225,6 +1254,7 @@ fn question_heading(
     q: &crate::backend::types::QuestionInfo,
     finalized: bool,
     selected: Option<&Vec<String>>,
+    max_options: usize,
 ) -> serde_json::Value {
     let mut heading = String::new();
     if finalized {
@@ -1246,7 +1276,7 @@ fn question_heading(
         if !q.header.is_empty() && q.header != q.question {
             heading.push_str(&format!("\n{}", q.question));
         }
-        let shown = q.options.len().min(MAX_RENDERED_OPTIONS);
+        let shown = q.options.len().min(max_options);
         for opt in q.options.iter().take(shown) {
             if opt.description.is_empty() {
                 heading.push_str(&format!("\n- {}", opt.label));
@@ -1304,7 +1334,8 @@ pub(crate) fn question_prose_elements(
         }));
         return elements;
     }
-    for (i, q) in questions.iter().enumerate() {
+    let rendered = questions.len().min(MAX_RENDERED_QUESTIONS);
+    for (i, q) in questions.iter().take(rendered).enumerate() {
         let selected = answered.get(i).and_then(|slot| slot.as_ref());
         elements.push(question_heading(
             &mut md,
@@ -1312,7 +1343,17 @@ pub(crate) fn question_prose_elements(
             q,
             done.get(i).copied().unwrap_or(false),
             selected,
+            MAX_OPTIONS_PER_QUESTION,
         ));
+    }
+    if questions.len() > rendered {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": md.clean(&format!(
+                "…（还有 {} 题未显示，请在终端客户端查看）",
+                questions.len() - rendered
+            )),
+        }));
     }
     elements
 }
@@ -2131,12 +2172,64 @@ mod tests {
                 .iter()
                 .filter(|e| e["tag"] == "button" && e["value"]["answer"].is_string())
                 .count(),
-            MAX_RENDERED_OPTIONS,
+            MAX_OPTIONS_PER_QUESTION,
             "the option buttons stop at the card budget: {card}"
         );
         let text = card.to_string();
         assert!(text.contains("选项过多"), "the omission is named: {text}");
+        assert!(
+            text.contains("终端客户端"),
+            "the host-client pointer is named: {text}"
+        );
         assert!(!text.contains("/a12"), "the tail is not rendered: {text}");
+    }
+
+    /// The option budget is per CARD, not per question: 17 questions with 12
+    /// options each cannot buy 204 buttons past Feishu's 200-component limit.
+    #[test]
+    fn question_card_many_questions_share_one_option_budget() {
+        let question = |q: usize| crate::backend::types::QuestionInfo {
+            question: format!("问题 {q}"),
+            header: format!("Q{q}"),
+            options: (0..MAX_OPTIONS_PER_QUESTION)
+                .map(|i| crate::backend::types::QuestionOption {
+                    label: format!("/q{q}_{i}"),
+                    description: String::new(),
+                    ..Default::default()
+                })
+                .collect(),
+            kind: crate::backend::types::FormFieldKind::String,
+            custom: None,
+            ..Default::default()
+        };
+        let questions: Vec<_> = (0..17).map(question).collect();
+        let n = questions.len();
+        let card = build_question_card(
+            "",
+            "que_many",
+            "ses_1",
+            &questions,
+            "/tmp/proj/lib",
+            &vec![None; n],
+            &vec![false; n],
+            0,
+            &[],
+        );
+        let text = card.to_string();
+        // Folded questions put their buttons inside panels, so count the
+        // serialized answer payloads rather than the form's direct children.
+        let buttons = text.matches("\"answer\":").count();
+        assert_eq!(
+            buttons, MAX_RENDERED_OPTION_BUTTONS,
+            "the whole card shares one option budget: {card}"
+        );
+        assert!(text.contains("选项过多"), "the omission is named: {text}");
+        assert!(
+            text.contains("终端客户端"),
+            "the host-client pointer is named: {text}"
+        );
+        assert!(text.contains("表单过长"), "the question cap is named: {text}");
+        assert!(!text.contains("Q16"), "the question tail is not rendered: {text}");
     }
 
     #[test]
