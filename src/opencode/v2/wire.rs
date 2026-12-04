@@ -2932,12 +2932,12 @@ mod tests {
                 "generate_image",
                 None,
                 "<background-result kind=\"image\" id=\"job_gen\" state=\"completed\">\n\
-                 Image request finished. Saved image: /tmp/my cat.png (acme/image large).\n\
+                 Image request finished. Saved image: /tmp/my cat.png (acme/image).\n\
                  Use the read tool on this path to view the image.\n</background-result>",
             )
             .as_deref(),
             Some("/tmp/my cat.png"),
-            "a path and a model may both carry spaces"
+            "a path may carry spaces"
         );
 
         assert_eq!(
@@ -2982,7 +2982,7 @@ mod tests {
         assert_eq!(
             label(
                 "generate_video",
-                Some("/tmp/out/live.mp4"),
+                None,
                 "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
                  Video request finished. Saved video: /tmp/out/a, b.mp4.\n</background-result>",
             )
@@ -2993,14 +2993,14 @@ mod tests {
 
         assert_eq!(
             label(
-                "generate_video",
-                Some("/tmp/out/stem"),
-                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
-                 Schema note: Saved stale.mp4\n\
-                 Video request finished. Saved video: /tmp/out/live.mp4.\n</background-result>",
-            )
-            .as_deref(),
-            Some("/tmp/out/stem"),
+                "generate_image",
+                None,
+                "<background-result kind=\"image\" id=\"job_gen\" state=\"completed\">\n\
+                 Schema note: Saved stale.png\n\
+                 Image request finished. Saved image: /tmp/out/live.png (acme/image).\n\
+                 </background-result>",
+            ),
+            None,
             "only the body's first line is read; a later line never labels it"
         );
 
@@ -3017,15 +3017,57 @@ mod tests {
             "the first saved video is the label"
         );
 
+        // A path may itself contain `. ` or `, `. The structured video path is
+        // the exact first file, so it is authoritative over any body split.
         assert_eq!(
             label(
                 "generate_video",
-                Some("/tmp/out/live.mp4"),
+                Some("/tmp/out/cat. final.mp4"),
                 "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
-                 Saved image: /tmp/wrong.png (acme/image).\n</background-result>",
+                 Video request finished. Saved video: /tmp/out/cat. final.mp4.\n</background-result>",
             )
             .as_deref(),
-            Some("/tmp/out/live.mp4"),
+            Some("/tmp/out/cat. final.mp4"),
+            "a structured video path keeps its own sentence period"
+        );
+
+        assert_eq!(
+            label(
+                "generate_video",
+                Some("/tmp/cat, final.mp4"),
+                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
+                 Video request finished. Saved 2 videos: /tmp/cat, final.mp4, /tmp/cat-2.mp4.\n\
+                 </background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/cat, final.mp4"),
+            "a structured video path keeps its own comma in a plural list"
+        );
+
+        // Without a structured path, the list's own count tells the surplus
+        // separators apart: a 2-video list with 2 `", "` separators has one
+        // inside the first path.
+        assert_eq!(
+            label(
+                "generate_video",
+                None,
+                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
+                 Video request finished. Saved 2 videos: /tmp/cat, final.mp4, /tmp/cat-2.mp4.\n\
+                 </background-result>",
+            )
+            .as_deref(),
+            Some("/tmp/cat, final.mp4"),
+            "the fallback list count keeps a comma inside the first path"
+        );
+
+        assert_eq!(
+            label(
+                "generate_video",
+                None,
+                "<background-result kind=\"video\" id=\"job_gen\" state=\"completed\">\n\
+                 Saved image: /tmp/wrong.png (acme/image).\n</background-result>",
+            ),
+            None,
             "an image sentence never labels a video notice"
         );
 

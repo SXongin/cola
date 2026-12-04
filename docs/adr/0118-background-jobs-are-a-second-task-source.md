@@ -2,11 +2,12 @@
 
 > **Amended (2026-12-04, #1231)**: a job's completion entry no longer depends on
 > the launching part still being in the read. The job's own notice facts name
-> the entry first — an image/video's `Saved image/video: <path>` sentence, else
-> the notice's `metadata.path` (a launch's image path is only the requested
-> stem) — and a Code Mode notice names none, so its launch's script line stands
-> in. This supersedes the Consequences bullet below that says the notice has no
-> label parsing; the per-kind table is in the appended amendment.
+> the entry first — an image's `Saved image: <path> (<model>)` sentence, else its
+> `metadata.path` stem; a video's `metadata.path` (the exact first file), else its
+> `Saved video` / `Saved N videos` list — and a Code Mode notice names none, so
+> its launch's script line stands in. This supersedes the Consequences bullet
+> below that says the notice has no label parsing; the per-kind table is in the
+> appended amendment.
 
 > **Amends ADR-0060, ADR-0080 and ADR-0111**: the ledger's rows gain
 > job-sourced Background Tasks (the job's kind as the type word, the job's own
@@ -147,7 +148,7 @@ both name nothing.
 The notice itself already carries the fact. OpenCode 2.4.2 writes image and
 video notices with the exact saved path in the body (`Saved image: <path>
 (<model>).`, `Saved video: <path>.`, or `Saved N videos: <path>, …`), and the
-synthetic message's own `metadata.path` is the fallback. So the completion
+synthetic message's own `metadata.path` records it too. So the completion
 entry's facts are, per kind (`shown` names the surface, or `no`):
 
 | kind | field | source | shown |
@@ -170,22 +171,26 @@ entry's facts are, per kind (`shown` names the surface, or `no`):
 | `image` | start clock + duration | the launch / durable identity | yes, fold body when known (no launch → no clock) |
 | `image` | model / size / format | notice `(<model>)`; size and format off the payload | no |
 | `image` | output | — (the path is the output) | no |
-| `video` | label (saved path, first of several) | notice body `Saved video: <path>` / `Saved N videos: <path>, …`, else `metadata.path` | yes, title |
+| `video` | label (saved path, first of several) | notice `metadata.path` (the exact first file), else the body's `Saved video: <path>` / `Saved N videos: <path>, …` list (first path) | yes, title |
 | `video` | id (job id) | Wake `jobID` | yes, fold body |
 | `video` | start clock + duration | the launch / durable identity | yes, fold body when known (no launch → no clock) |
 | `video` | media duration / size | not on the payload | no |
 | `video` | output | — (the path is the output) | no |
 
-The entry resolves `notice → launch → durable identity`: the notice's saved path
-is exact (an image launch's `metadata.path` is only the requested stem), a Code
-Mode notice names none so its launch's script line stands in, and the durable
-identity covers a later card. `notice::wake_label` in
-`src/opencode/v2/notice.rs` is the one notice-fact reader; `identity_of_wake`
-captures its result, so a compaction after the entry was built changes nothing.
-It reads the body's first non-envelope line and ends the path at the sentence's
-period, so following prose on the same line never joins the label; a body with
-no `Saved …` sentence falls back to `metadata.path`. A `codemode` notice's body
-is arbitrary script output, so it never labels one.
+The entry resolves `notice → launch → durable identity`: a Code Mode notice
+names no label, so its launch's script line stands in, and the durable identity
+covers a later card. `notice::wake_label` in `src/opencode/v2/notice.rs` is the
+one notice-fact reader; `identity_of_wake` captures its result, so a compaction
+after the entry was built changes nothing.
+
+An image prefers its body (the only source of the exact extension) and falls
+back to the `metadata.path` stem; the body's model suffix (`(<model>)`) locates
+the path, so a path's own `. ` or `(…)` survives. A video prefers the structured
+`metadata.path` — the exact first file — and only parses the body when an older
+payload records none; that fallback reads the body's first non-envelope line and
+uses the plural list's declared count to tell its own `", "` separators from
+commas inside a path. A body with no `Saved …` sentence names none, and a
+`codemode` notice's body is arbitrary script output, so it never labels one.
 
 Deliberately out of scope: file delivery as a Feishu attachment, a parent-side
 entry for a Child Job (the notice lands in the descendant session), child-job
