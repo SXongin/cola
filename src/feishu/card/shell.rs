@@ -1019,6 +1019,63 @@ mod tests {
         assert_eq!(panel["elements"][0]["content"], "codemode job_cc · 14:02 · 3m");
     }
 
+    /// Issue #1231's card snapshot: all five kinds' completion entries ride one
+    /// built card as their own folded panels, and each title names the kind's
+    /// real fact (a job's saved path or script line), never only its id.
+    #[test]
+    fn every_kind_completion_entry_renders_on_a_card() {
+        use crate::feishu::card::ledger::{TaskCompletionEntry, TaskEnding, TaskKind};
+
+        let finished = crate::feishu::card::test_local_ms(2026, 9, 29, 14, 2);
+        let started = finished - 12 * 60_000;
+        let entry = |kind: TaskKind, label: &str, id: &str| TaskCompletionEntry {
+            kind,
+            label: Some(label.into()),
+            id: Some(id.into()),
+            started_at: Some(started),
+            finished_at: Some(finished),
+            ending: TaskEnding::Wake {
+                state: Some("completed".into()),
+            },
+            output: None,
+        };
+        let entries = [
+            entry(TaskKind::Shell, "npm run build", "sh_abc"),
+            entry(TaskKind::Subagent, "review the diff", "ses_child"),
+            entry(TaskKind::CodeMode, "const answer = 42", "cm_abc"),
+            entry(TaskKind::Image, "/tmp/out/cat.png", "image_abc"),
+            entry(TaskKind::Video, "/tmp/out/live.mp4", "video_abc"),
+        ];
+
+        let mut builder = CardBuilder::new().with_state(CardState::Streaming);
+        for (index, entry) in entries.iter().enumerate() {
+            builder = builder.with_task_entry(entry, Some(&format!("task_entry_{index}")));
+        }
+        let card = builder.build();
+        let elements = card["body"]["elements"].as_array().unwrap();
+        let titles: Vec<&str> = elements
+            .iter()
+            .map(|element| element["header"]["title"]["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "🔔 shell 完成：npm run build",
+                "🔔 subagent 完成：review the diff",
+                "🔔 codemode 完成：const answer = 42",
+                "🔔 image 完成：/tmp/out/cat.png",
+                "🔔 video 完成：/tmp/out/live.mp4",
+            ],
+            "{card}"
+        );
+        let bodies: Vec<&str> = elements
+            .iter()
+            .map(|element| element["elements"][0]["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(bodies[3], "image image_abc · 14:02 · 12m");
+        assert_eq!(bodies[4], "video video_abc · 14:02 · 12m");
+    }
+
     #[test]
     fn card_shell_builds_the_json_2_0_skeleton() {
         let card = card_shell(
