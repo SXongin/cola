@@ -8,12 +8,6 @@ use super::sanitize::CardMarkdown;
 use super::shell::card_shell;
 use super::tool_render::json_escaped_len;
 
-/// A single-select question with more options than this collapses them all
-/// into a folding `overflow` group instead of a tall stack of buttons (the
-/// heading still lists every option). Multi-selects always stay on buttons so
-/// clicks toggle the running selection.
-const MAX_VISIBLE_OPTIONS: usize = 3;
-
 /// The most characters the free-text answer box accepts. The client enforces
 /// it; the bridge caps a stored draft at the same number, because
 /// `max_length` is a client-side rule.
@@ -847,10 +841,9 @@ pub(crate) const UNCOLLECTABLE_HEADER: &str = "❓ 无法在卡片上作答";
 /// as its own block — a markdown heading (number, title, description, status)
 /// followed by the controls its kind demands, with a divider between blocks:
 ///
-/// - a `String` with options renders option buttons (or a folding `overflow`
-///   group when a single-select has many), displaying each option's label while
-///   submitting its value; a free-text input is added when `custom` allows (or
-///   when the field has no options at all);
+/// - a `String` with options renders one button per option, displaying each
+///   option's label while submitting its value; a free-text input is added when
+///   `custom` allows (or when the field has no options at all);
 /// - a `Multiselect` renders toggle buttons whose clicks add/remove values in
 ///   the running selection ("已选"), committed by a per-question "确定该题"
 ///   button; typed custom answers render as removable chips kept verbatim;
@@ -1043,50 +1036,37 @@ fn question_elements_with(
                     // declares options (the question tool always does) plus the
                     // custom-answer input; a String with none is just the input.
                     FormFieldKind::String | FormFieldKind::Multiselect => {
-                        if !multi && q.options.len() > MAX_VISIBLE_OPTIONS {
-                            let options: Vec<serde_json::Value> = q
-                                .options
-                                .iter()
-                                .map(|opt| {
-                                    json!({
-                                        "text": { "tag": "plain_text", "content": opt.label },
-                                        "value": format!("{}|{}", i, opt.answer_value()),
-                                    })
-                                })
-                                .collect();
+                        // Every option is its own button, whatever the count.
+                        // A folded `overflow` group was tried here and does not
+                        // render when nested in the block's root-level form
+                        // (#917 part 3), which left a long single-select with
+                        // no control at all. Buttons inside the form are the
+                        // proven shape (ADR-0038), and a question's option list
+                        // is short in practice.
+                        for opt in &q.options {
+                            // Multi-select buttons show their selected state so
+                            // the user can see what's already picked while
+                            // still toggling. Selection matches the submitted
+                            // VALUE; the label is display only.
+                            let is_selected = multi
+                                && selected(i).is_some_and(|values| {
+                                    values.iter().any(|value| value == opt.answer_value())
+                                });
+                            let mut value = question_value(request_id, session_id, directory, i, "answer");
+                            value["answer"] = json!(opt.answer_value());
                             form.push(json!({
-                                "tag": "overflow",
-                                "width": "fill",
-                                "options": options,
-                                "value": question_value(request_id, session_id, directory, i, "answer"),
-                            }));
-                        } else {
-                            for opt in &q.options {
-                                // Multi-select buttons show their selected state so
-                                // the user can see what's already picked while
-                                // still toggling. Selection matches the submitted
-                                // VALUE; the label is display only.
-                                let is_selected = multi
-                                    && selected(i).is_some_and(|values| {
-                                        values.iter().any(|value| value == opt.answer_value())
-                                    });
-                                let mut value =
-                                    question_value(request_id, session_id, directory, i, "answer");
-                                value["answer"] = json!(opt.answer_value());
-                                form.push(json!({
-                                    "tag": "button",
-                                    "text": {
-                                        "tag": "plain_text",
-                                        "content": if is_selected {
-                                            format!("✅ {}", opt.label)
-                                        } else {
-                                            opt.label.clone()
-                                        },
+                                "tag": "button",
+                                "text": {
+                                    "tag": "plain_text",
+                                    "content": if is_selected {
+                                        format!("✅ {}", opt.label)
+                                    } else {
+                                        opt.label.clone()
                                     },
-                                    "type": if is_selected { "primary" } else { "default" },
-                                    "value": value,
-                                }));
-                            }
+                                },
+                                "type": if is_selected { "primary" } else { "default" },
+                                "value": value,
+                            }));
                         }
 
                         // Custom Answers: user-typed entries in the selection,
@@ -2016,8 +1996,8 @@ mod tests {
         assert_eq!(reject["value"]["request_id"], "que_1");
     }
 
-    /// A single-select question with 5 options — past `MAX_VISIBLE_OPTIONS`,
-    /// so its controls take the `overflow` path rather than raw buttons.
+    /// A single-select question with five options — every option gets its own
+    /// button.
     fn many_option_question() -> crate::backend::types::QuestionInfo {
         let options = (0..5)
             .map(|i| crate::backend::types::QuestionOption {
@@ -2036,8 +2016,10 @@ mod tests {
         }
     }
 
+    /// One button per option, never a folding group: an `overflow` nested in
+    /// the block's root-level form does not render (#917 part 3 regression).
     #[test]
-    fn question_card_many_options_collapse_into_overflow() {
+    fn question_card_many_options_stay_buttons() {
         let card = build_question_card(
             "",
             "que_1",
@@ -2050,22 +2032,20 @@ mod tests {
             &[],
         );
         let elements = form_elements(&card);
-        let overflow = elements
+        assert!(
+            elements.iter().all(|e| e["tag"] != "overflow"),
+            "no folding group: {card}"
+        );
+        let option_buttons: Vec<_> = elements
             .iter()
-            .find(|e| e["tag"] == "overflow")
-            .expect("many options collapse into an overflow");
-        let options = overflow["options"].as_array().unwrap();
-        assert_eq!(options.len(), 5);
-        // Each option encodes "qi|label"; ws.rs decodes it back to an answer.
-        assert_eq!(options[0]["value"].as_str().unwrap(), "0|/a0");
-        assert_eq!(options[4]["value"].as_str().unwrap(), "0|/a4");
-        // The overflow carries the routing payload for the reply.
-        assert_eq!(overflow["value"]["request_id"], "que_1");
-        assert_eq!(overflow["value"]["reply"], "answer");
-        // No raw option buttons for the collapsed question: only its custom
-        // submit and the reject remain.
+            .filter(|e| e["tag"] == "button" && e["value"]["answer"].is_string())
+            .collect();
+        assert_eq!(option_buttons.len(), 5, "one button per option: {card}");
+        assert_eq!(option_buttons[0]["value"]["answer"], "/a0");
+        assert_eq!(option_buttons[4]["value"]["answer"], "/a4");
+        // Five options plus the custom submit and the reject control.
         let buttons: Vec<_> = elements.iter().filter(|e| e["tag"] == "button").collect();
-        assert_eq!(buttons.len(), 2, "custom submit + reject: {card}");
+        assert_eq!(buttons.len(), 7, "5 options + custom submit + reject: {card}");
         let reject = buttons
             .iter()
             .find(|b| b["value"]["reply"] == "reject")
@@ -2074,7 +2054,7 @@ mod tests {
     }
 
     #[test]
-    fn question_card_overflow_path_keeps_custom_answer_form() {
+    fn question_card_many_options_keep_custom_answer_form() {
         let card = build_question_card(
             "",
             "que_1",
@@ -2092,12 +2072,12 @@ mod tests {
         assert!(form.to_string().contains("form_action_type"));
         assert!(
             form.to_string().contains("\"tag\":\"input\""),
-            "the overflow question still gets its answer box: {card}"
+            "the many-option question still gets its answer box: {card}"
         );
     }
 
     #[test]
-    fn question_card_overflow_custom_disabled_has_no_form() {
+    fn question_card_many_options_custom_disabled_still_buttons() {
         let mut q = many_option_question();
         q.custom = Some(false);
         let card = build_question_card(
@@ -2113,12 +2093,20 @@ mod tests {
         );
         let elements = form_elements(&card);
         assert!(
-            elements.iter().any(|e| e["tag"] == "overflow"),
-            "overflow picker still rendered"
+            elements.iter().all(|e| e["tag"] != "overflow"),
+            "no folding group: {card}"
+        );
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|e| e["tag"] == "button" && e["value"]["answer"].is_string())
+                .count(),
+            5,
+            "every option keeps its button: {card}"
         );
         assert!(
             elements.iter().all(|e| e["tag"] != "input"),
-            "custom-disabled overflow question must not get an input: {}",
+            "custom-disabled question must not get an input: {}",
             card
         );
     }
@@ -2660,6 +2648,44 @@ mod tests {
             text.contains("\"reply\":\"reject\""),
             "the explicit decline remains: {text}"
         );
+    }
+
+    /// A Location Form with more than three options rides the same renderer:
+    /// every option is a button, never the `overflow` that Feishu drops inside
+    /// the block's root-level form (#1280).
+    #[test]
+    fn a_location_form_many_options_stay_buttons() {
+        let options = (0..4)
+            .map(|i| crate::backend::types::QuestionOption {
+                value: format!("/a{i}"),
+                label: format!("/a{i}"),
+                description: String::new(),
+            })
+            .collect();
+        let request = crate::backend::types::QuestionRequest::location(
+            "frm_many",
+            "选目录".into(),
+            vec![crate::backend::types::QuestionInfo {
+                key: "dir".into(),
+                question: "选一个目录".into(),
+                header: "目录".into(),
+                kind: crate::backend::types::FormFieldKind::String,
+                options,
+                ..Default::default()
+            }],
+            Some("proj".into()),
+            Some("Pick a directory".into()),
+            None,
+        );
+        let card = build_location_form_card(&request, "/work", &[], &[], 0, &[]);
+        let text = card.to_string();
+        assert!(!text.contains("\"tag\":\"overflow\""), "no folding group: {text}");
+        for i in 0..4 {
+            assert!(
+                text.contains(&format!("\"answer\":\"/a{i}\"")),
+                "option {i} keeps its button: {text}"
+            );
+        }
     }
 
     /// The context and the question body share ONE `CardMarkdown` budget: a

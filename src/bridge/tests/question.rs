@@ -2018,6 +2018,104 @@ async fn inline_question_answered_on_streaming_card() {
     );
 }
 
+/// A partial answer opens the next question with a control for every option —
+/// including a single-select with more than the old three-option limit. The
+/// old renderer folded those into an `overflow`, which Feishu does not paint
+/// when it sits inside the block's root-level form (#917 part 3), so the next
+/// question appeared as its heading and input with nothing to click.
+#[tokio::test]
+async fn a_partial_answer_opens_the_next_questions_option_buttons() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let option = |label: &str| crate::backend::types::QuestionOption {
+        label: label.into(),
+        description: String::new(),
+        ..Default::default()
+    };
+    let question = |header: &str, options: Vec<&str>| crate::backend::types::QuestionInfo {
+        question: format!("{header}？"),
+        header: header.into(),
+        options: options.into_iter().map(option).collect(),
+        kind: crate::backend::types::FormFieldKind::String,
+        custom: None,
+        ..Default::default()
+    };
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.ask_questions(vec![crate::backend::types::QuestionRequest {
+        id: "que_many".into(),
+        session_id: "ses_test".into(),
+        questions: vec![
+            question("第一题", vec!["/a", "/b", "/c"]),
+            question("第二题", vec!["/a", "/b", "/c", "/d"]),
+        ],
+        ..Default::default()
+    }]);
+    let app = Arc::new(App::new(cfg, Arc::new(mock), Arc::new(RecordingPlatform::new())).unwrap());
+    seed_live_card(&app, "ses_test", "om_live").await;
+
+    tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.question
+                .poll_interval_ms
+                .store(50, std::sync::atomic::Ordering::Relaxed);
+            let _ = app.question.poll_loop(&app.flow_handles()).await;
+        }
+    });
+    wait_for_first_poll_pass(&app.question.poll_passes, "the request sweep").await;
+
+    let r = app
+        .host_action(serde_json::json!({
+            "action": "question",
+            "reply": "answer",
+            "request_id": "que_many",
+            "session_id": "ses_test",
+            "question_index": 0,
+            "answer": "/a",
+        }))
+        .await
+        .expect("result");
+    assert_eq!(r.toast.as_deref(), Some("已记录答案，还有 1 题未答"));
+    let card = r.card.expect("the inline answer returns the rebuilt card");
+    let mut buttons = Vec::new();
+    collect_buttons(&card, &mut buttons);
+    let second: Vec<_> = buttons
+        .into_iter()
+        .filter(|b| b["value"]["question_index"] == 1 && b["value"]["answer"].is_string())
+        .collect();
+    assert_eq!(
+        second.len(),
+        4,
+        "the next question keeps one button per option: {card}"
+    );
+    assert_eq!(second[3]["value"]["answer"], "/d");
+    assert!(
+        !card.to_string().contains("\"tag\":\"overflow\""),
+        "no folding control Feishu drops inside the form: {card}"
+    );
+}
+
+/// Every `button` object anywhere in a card, in document order.
+fn collect_buttons<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("tag").and_then(|tag| tag.as_str()) == Some("button") {
+                out.push(value);
+            }
+            for child in map.values() {
+                collect_buttons(child, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_buttons(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// #130: a question resolved by another client leaves the pending list. The
 /// sweep must drop its remembered state, while a still-pending request's state
 /// survives so its card keeps resolving.
