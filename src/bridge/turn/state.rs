@@ -925,6 +925,21 @@ impl CardSession {
         self.chain_id
     }
 
+    /// Record one absorbed Supplement on this card's accumulator.
+    pub(crate) fn record_supplement(&mut self, message_id: &str) {
+        self.acc.record_supplement(message_id);
+    }
+
+    /// Forget a Supplement id the submit proved was never merged.
+    pub(crate) fn forget_supplement(&mut self, message_id: &str) {
+        self.acc.forget_supplement(message_id);
+    }
+
+    /// The absorbed Supplement ids recorded on this card.
+    pub(crate) fn supplements(&self) -> Vec<String> {
+        self.acc.supplements()
+    }
+
     /// The card's Turn anchor, for a caller outside this module that needs the
     /// run scope (the cleanup click's reconcile).
     pub(crate) fn card_turn_anchor(&self) -> Option<&crate::backend::TurnAnchor> {
@@ -1669,6 +1684,22 @@ pub(super) struct StreamAccumulator {
     /// this module: set by [`Self::set_turn_started_at`]; read through
     /// [`Self::turn_started_at`].
     turn_started_at: Option<std::time::Instant>,
+    /// The server time this card's Turn ended, recorded by the settle that
+    /// applied its ending. `None` on a live card, a non-terminal yield, or an
+    /// ending with no server-proven boundary. The Continue freshness check
+    /// compares a newer user message against it, so a Supplement absorbed
+    /// before the end stays part of the Turn and a later message is stale.
+    ended_at_ms: Option<i64>,
+    /// The identity of the message that ended the Turn, when the settle read
+    /// carried one. The freshness check prefers it over the clock, because two
+    /// messages can share a millisecond and a later Turn's user message may
+    /// carry a skewed earlier time.
+    ended_at_id: Option<crate::backend::MessageId>,
+    /// The cola-authored ids of user messages this Turn absorbed as
+    /// Supplements (ADR-0043). The freshness check accepts any of them as
+    /// inside the Turn even when the ending assistant's message was created
+    /// before the Supplement and completed after it.
+    supplements: std::collections::HashSet<String>,
     /// The Chat/Topic's turn generation at this turn's start (ADR-0043),
     /// assigned by [`crate::bridge::reminder::ReminderState::begin_turn`]. The Instant
     /// Reminder pin lifecycle reads it so every pin carries the turn it
@@ -2308,6 +2339,18 @@ impl StreamAccumulator {
         self.refresh_phase();
     }
 
+    /// Apply an ending and record the server time it settled at, from the read
+    /// that decided it — the one call a settle path uses when it has the
+    /// transcript; a caller without one keeps [`Self::apply_ending`].
+    pub(super) fn apply_ending_with_transcript(
+        &mut self,
+        disposition: &Disposition,
+        transcript: &crate::backend::SessionTranscript,
+    ) {
+        self.apply_ending(disposition);
+        self.record_turn_end(transcript);
+    }
+
     /// The card's current display state — the header phase, the flush's
     /// continuation decision, the ownership verdict and the recovery claim all
     /// read it. The field is private; this is the only read.
@@ -2599,6 +2642,58 @@ impl StreamAccumulator {
     /// Record when this chain's Turn started (set once, at `Turn::start`).
     pub(super) fn set_turn_started_at(&mut self, started_at: std::time::Instant) {
         self.turn_started_at = Some(started_at);
+    }
+
+    /// Record the Turn's ending from the read that settled it: the newest
+    /// assistant message's identity and completion time (the read-order bound),
+    /// else the last Execution boundary. Called with the final settlement's
+    /// transcript under in-process Turn ownership; a newer Turn completed by
+    /// another client before this read is deferred (#1284).
+    pub(super) fn record_turn_end(&mut self, transcript: &crate::backend::SessionTranscript) {
+        let latest_assistant = transcript
+            .messages
+            .iter()
+            .rfind(|message| message.role == crate::backend::MessageRole::Assistant);
+        self.ended_at_id = latest_assistant
+            .map(|message| message.id.clone())
+            .or_else(|| transcript.executions.last().map(|execution| execution.id.clone()));
+        self.ended_at_ms = latest_assistant
+            .and_then(|message| message.time)
+            .map(|time| time.completed.unwrap_or(time.created))
+            .or_else(|| {
+                transcript
+                    .executions
+                    .last()
+                    .and_then(|execution| execution.ended_ms)
+            });
+    }
+
+    /// The server time this card's Turn ended, when a settle recorded one.
+    pub(super) fn ended_at_ms(&self) -> Option<i64> {
+        self.ended_at_ms
+    }
+
+    /// The message identity that ended this card's Turn, when a settle recorded
+    /// one.
+    pub(super) fn ended_at_id(&self) -> Option<&crate::backend::MessageId> {
+        self.ended_at_id.as_ref()
+    }
+
+    /// Record one Supplement this Turn absorbed, by the cola id it submitted
+    /// under. The set survives a card split because it lives on the Turn's
+    /// accumulator.
+    pub(crate) fn record_supplement(&mut self, message_id: &str) {
+        self.supplements.insert(message_id.to_string());
+    }
+
+    /// Forget a Supplement id the submit proved was never merged.
+    pub(crate) fn forget_supplement(&mut self, message_id: &str) {
+        self.supplements.remove(message_id);
+    }
+
+    /// The absorbed Supplements' cola ids, for the Continue freshness check.
+    pub(super) fn supplements(&self) -> Vec<String> {
+        self.supplements.iter().cloned().collect()
     }
 
     /// The Chat/Topic's turn generation this turn registered (ADR-0043), if

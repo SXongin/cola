@@ -20,6 +20,7 @@
 #[allow(dead_code)]
 pub mod diff_html;
 pub mod file_content;
+pub(crate) mod freshness;
 pub mod lifecycle;
 pub mod parsing;
 pub mod runs;

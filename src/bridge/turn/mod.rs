@@ -559,15 +559,28 @@ impl Turn {
     /// race): the click decided on one read and submits later without a guard,
     /// so this one bounded read under the held guard catches a newer message's
     /// Turn that finished in between. Returns true when the submission must
-    /// abort — the anchor is no longer the Session's newest user message, or
-    /// the read could not prove it — releasing the guard and the recovery claim
-    /// so the ended card keeps a working Continue.
+    /// abort — the anchor's Turn has ended and a newer user message began
+    /// another, or the read could not prove it — releasing the guard and the
+    /// recovery claim so the ended card keeps a working Continue.
     async fn anchor_moved(
         handles: &TurnHandles,
         session_id: &str,
         expected: &TurnAnchor,
         is_recovery: bool,
     ) -> bool {
+        let (ended_at_ms, ended_at_id, supplements) = {
+            let card = handles.cards.card(session_id).await;
+            match card.as_ref() {
+                // Only the clicked card's own end may bound its anchor; a
+                // newer Turn's card must not lend its ending to the old card.
+                Some(card) if card.acc.turn_anchor() == Some(expected) => (
+                    card.acc.ended_at_ms(),
+                    card.acc.ended_at_id().map(|id| id.as_str().to_string()),
+                    card.acc.supplements(),
+                ),
+                _ => (None, None, Vec::new()),
+            }
+        };
         let current = match crate::bridge::bounded_call(
             "continue anchor re-check",
             handles.config.follow_read_timeout_ms(),
@@ -575,7 +588,13 @@ impl Turn {
         )
         .await
         {
-            Some(Ok(transcript)) => transcript.is_newest_user(expected),
+            Some(Ok(transcript)) => crate::backend::freshness::anchor_still_current(
+                &transcript,
+                expected,
+                ended_at_ms,
+                ended_at_id.as_deref(),
+                &supplements,
+            ),
             Some(Err(error)) => {
                 tracing::warn!(
                     "turn: session {session_id} anchor re-check read failed: {error}; aborting the recovery submit"
@@ -593,7 +612,7 @@ impl Turn {
             return false;
         }
         tracing::warn!(
-            "turn: session {session_id} anchor ({}@{}) is no longer the newest user message; aborting the recovery submit",
+            "turn: session {session_id} anchor ({}@{}) is no longer the current Turn; aborting the recovery submit",
             expected.message_id,
             expected.created_ms
         );
@@ -1529,7 +1548,11 @@ impl Turn {
                 // the disposition decided above — a stop discards a recorded
                 // failure, a failure records its own line, and the yield / true
                 // end leave it as it was.
-                acc.apply_ending(&disposition);
+                if let Some(transcript) = &final_transcript {
+                    acc.apply_ending_with_transcript(&disposition, transcript);
+                } else {
+                    acc.apply_ending(&disposition);
+                }
                 tracing::info!(
                     "final render: fetched_messages={} text={} reasoning={} tools={} rendered_parts={} error={}",
                     final_transcript
@@ -3823,7 +3846,7 @@ impl Turn {
                 backend.reports_live_runs(),
             );
             if let Some(disposition) = &settled {
-                card.acc.apply_ending(disposition);
+                card.acc.apply_ending_with_transcript(disposition, transcript);
             }
             // A settled Wake continuation owes no notice: its own card send was
             // the notification (ADR-0059). The Turn's own waiting card carries
@@ -4037,12 +4060,21 @@ pub(crate) struct TurnPinSource {
 /// The accumulator facts a claimed Continue click reads once and carries into
 /// the new Turn (ADR-0120). Copied under the card lock, so the spawned
 /// submission never holds it.
+#[derive(Default)]
 pub(crate) struct ContinueCardFacts {
     pub(crate) subtitle: String,
     pub(crate) reply_to: Option<String>,
     pub(crate) requester_open_id: Option<String>,
     pub(crate) is_group: bool,
     pub(crate) directory: Option<String>,
+    /// The server time this card's Turn ended, when its settle recorded one.
+    /// The freshness predicate compares a newer user message against it.
+    pub(crate) ended_at_ms: Option<i64>,
+    /// The message identity that ended the Turn, when its settle recorded one.
+    /// Preferred over the clock for read-order and equal-millisecond cases.
+    pub(crate) ended_at_id: Option<String>,
+    /// The cola ids of user messages this Turn absorbed as Supplements.
+    pub(crate) supplements: Vec<String>,
 }
 
 /// Why a Continue click could not claim its card (ADR-0120). Each is a typed
@@ -4745,6 +4777,9 @@ impl Turn {
             requester_open_id: card.acc.requester_open_id().map(str::to_string),
             is_group: card.acc.is_group(),
             directory: card.acc.directory().map(str::to_string),
+            ended_at_ms: card.acc.ended_at_ms(),
+            ended_at_id: card.acc.ended_at_id().map(|id| id.as_str().to_string()),
+            supplements: card.supplements(),
         }))
     }
 

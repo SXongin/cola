@@ -284,11 +284,11 @@ async fn claim(
         .and_then(|facts| facts.reply_to.clone())
         .or_else(|| clicked_card.clone());
     let mut card = card.unwrap_or(ContinueCardFacts {
-        subtitle: String::new(),
         reply_to: reply_to.clone(),
         requester_open_id: mapped_requester,
         is_group: mapped_is_group,
         directory: directory.clone(),
+        ..ContinueCardFacts::default()
     });
     if card.subtitle.is_empty() {
         // A fresh process has no accumulator to carry the card subtitle; the
@@ -506,10 +506,10 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
             return refuse_unknown(&handles, &session_id, claim, Refusal::TranscriptUnreadable).await;
         }
     };
-    if is_stale(&transcript, &anchor) {
+    if is_stale(&transcript, &anchor, card.as_ref()) {
         let repainted = Turn::mark_continue_stale(&handles.cards, &session_id, &anchor).await;
         tracing::warn!(
-            "continue: session {session_id} anchor ({}@{}) is older than the newest user message; repainted={repainted}",
+            "continue: session {session_id} anchor ({}@{}) is no longer the current Turn; repainted={repainted}",
             anchor.message_id,
             anchor.created_ms
         );
@@ -574,16 +574,27 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
     .await
 }
 
-/// Whether the clicked card's anchor is no longer the Session's newest user
-/// message — the click's freshness rule, shared with the submit-time re-check
-/// under the inflight guard ([`crate::backend::SessionTranscript::is_newest_user`]).
+/// Whether the clicked card's anchor is no longer the Session's current Turn —
+/// the click's freshness rule, shared with the submit-time re-check under the
+/// inflight guard ([`crate::backend::freshness::anchor_still_current`]). A
+/// Supplement newer than the anchor but at or before the recorded Turn end
+/// belongs to the same Turn and is not stale; a user message after that end is.
 /// A TRUNCATED read cannot prove freshness either: V2 pages to a cap and
-/// returns an oldest-first PREFIX, so a newer user message may lie beyond it and
-/// the prefix's newest user can still be the anchor. An unprovable read is read
-/// as stale — the click refuses rather than submitting into a conversation that
-/// may have moved on (AC6).
-fn is_stale(transcript: &SessionTranscript, anchor: &TurnAnchor) -> bool {
-    !transcript.is_newest_user(anchor)
+/// returns an oldest-first PREFIX, so a newer user message may lie beyond it
+/// and the prefix's newest user can still be the anchor. An unprovable read is
+/// read as stale — the click refuses rather than submitting into a conversation
+/// that may have moved on (AC6).
+fn is_stale(transcript: &SessionTranscript, anchor: &TurnAnchor, card: Option<&ContinueCardFacts>) -> bool {
+    let ended_at_ms = card.and_then(|facts| facts.ended_at_ms);
+    let ended_at_id = card.and_then(|facts| facts.ended_at_id.as_deref());
+    let supplements = card.map(|facts| facts.supplements.as_slice()).unwrap_or(&[]);
+    !crate::backend::freshness::anchor_still_current(
+        transcript,
+        anchor,
+        ended_at_ms,
+        ended_at_id,
+        supplements,
+    )
 }
 
 /// Refuse a click whose read could not decide. The card claim goes back BEFORE

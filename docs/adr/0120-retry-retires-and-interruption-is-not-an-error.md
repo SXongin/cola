@@ -9,6 +9,17 @@
 > step is over and the requests behind them are dead. **Amends ADR-0026** — no
 > submission reuses a previous `msg_cola_` id for a retry: Continue always mints
 > a fresh one.
+>
+> **Amended 2026-12-05 (issue #1282)** — §3's "older than the Session's newest
+> user message" is refined for **Supplements** (ADR-0043). A Supplement is a
+> user message the Turn absorbed while it was live; it does not begin a new
+> Turn, so it no longer makes the anchor stale. The click is refused only when a
+> user message **after the Turn's recorded ending** begins another Turn. The
+> ending is the clicked card's own settle fact (the ending message identity,
+> with its server time as the fallback); a card whose ending is not recorded
+> keeps the old refusal. LostContact, restarts, the follow/external ending
+> paths and a newer Turn completed by another client in the shared store are
+> tracked by #1284.
 
 ## Context
 

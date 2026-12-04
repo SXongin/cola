@@ -200,6 +200,45 @@ async fn continue_on_an_idle_session_submits_the_fixed_prompt_on_a_new_id() {
     gate.add_permits(1);
 }
 
+/// A user message the failed Turn absorbed as a Supplement is not a new Turn:
+/// the click submits the continuation instead of refusing as stale (#1282).
+#[tokio::test]
+async fn continue_after_an_absorbed_supplement_submits_the_continuation() {
+    let (_dir, app, backend, platform, gate) = error_card_app().await;
+    // The failed assistant message is read BEFORE the Supplement, but it
+    // completes after it — the gateway shape the recorded id must cover.
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_supplement", 1_500, "补充一句"),
+    ])];
+    if let Some(mut card) = app.cards_handle().card("ses_test").await {
+        card.record_supplement("msg_cola_supplement");
+    }
+    let prompt_calls = backend.prompt_calls.clone();
+    let value = continue_value(&platform).await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("正在继续..."));
+    wait_for("the Continue prompt", || async {
+        (prompt_calls.lock().await.len() >= 2).then_some(())
+    })
+    .await;
+    assert_eq!(
+        prompt_calls.lock().await.clone(),
+        vec!["hi".to_string(), CONTINUE_PROMPT.to_string()],
+        "the supplement does not make the card stale"
+    );
+    gate.add_permits(1);
+}
+
 /// The button payload is exactly the action, the session, the Turn anchor and
 /// the directory: no prompt, no skills, no reply target (#510 / AC10).
 #[tokio::test]

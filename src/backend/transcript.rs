@@ -412,19 +412,6 @@ impl SessionTranscript {
             .find(|message| message.role == MessageRole::User)
     }
 
-    /// Whether `anchor` is still the Session's newest user message — the one
-    /// freshness fact a Continue click (and its submit-time re-check) shares.
-    /// The comparison is identity, not time: two messages can share a
-    /// millisecond, and the anchor is by definition the Turn's own user message.
-    /// A TRUNCATED read cannot prove freshness (a paged oldest-first prefix may
-    /// have a newer message beyond it), so it answers `false`.
-    pub fn is_newest_user(&self, anchor: &crate::backend::TurnAnchor) -> bool {
-        !self.truncated
-            && self
-                .newest_user_including_untimed()
-                .is_some_and(|newest| newest.id == anchor.message_id)
-    }
-
     /// The input of the tool call `call_id`, joined over the WHOLE read: a
     /// Background Task can outlive the Turn that started it, so its part may
     /// sit anywhere in the transcript (ADR-0060's label join). `None` when no
@@ -2809,6 +2796,290 @@ mod tests {
             vec![],
         )]);
         assert!(only_assistant.newest_user().is_none());
+    }
+
+    fn timely(created: i64) -> MessageTime {
+        MessageTime {
+            created,
+            completed: Some(created),
+        }
+    }
+
+    fn assistant_at(id: &str, created: i64, parts: Vec<Part>) -> TranscriptMessage {
+        message(id, MessageRole::Assistant, Some(timely(created)), parts)
+    }
+
+    /// A supplement is a user message the Turn absorbed, not a new Turn: the
+    /// anchor stays current until a turn-ending assistant message.
+    #[test]
+    fn an_absorbed_supplement_keeps_the_anchor_current() {
+        let (anchor_message, anchor) = anchored("msg_u1", 1_000);
+        let transcript = SessionTranscript::new(vec![
+            anchor_message,
+            assistant_at("msg_a1", 1_100, vec![finish(FinishReason::ToolCalls)]),
+            message(
+                "msg_u2",
+                MessageRole::User,
+                Some(timely(1_200)),
+                vec![text_part("补充")],
+            ),
+            message(
+                "msg_u3",
+                MessageRole::User,
+                Some(timely(1_300)),
+                vec![text_part("再补充")],
+            ),
+            {
+                let mut failed = assistant_at("msg_a2", 1_400, vec![text_part("失败")]);
+                failed.error = Some(MessageError::new(
+                    MessageErrorKind::Other("provider.error".into()),
+                    "boom",
+                ));
+                failed
+            },
+        ]);
+        assert!(
+            crate::backend::freshness::anchor_still_current(
+                &transcript,
+                &anchor,
+                Some(1_400),
+                Some("msg_a2"),
+                &[]
+            ),
+            "supplements before the recorded end belong to the same Turn"
+        );
+    }
+
+    /// A recovered mid-turn error is not the Turn's end: a later Supplement is
+    /// still part of the Turn.
+    #[test]
+    fn a_recovered_error_does_not_end_the_turn() {
+        let (anchor_message, anchor) = anchored("msg_u1", 1_000);
+        let transcript = SessionTranscript::new(vec![
+            anchor_message,
+            {
+                let mut recovered = assistant_at("msg_a1", 1_100, vec![text_part("第一步")]);
+                recovered.error = Some(MessageError::new(
+                    MessageErrorKind::Other("provider.error".into()),
+                    "recovered",
+                ));
+                recovered
+            },
+            message(
+                "msg_u2",
+                MessageRole::User,
+                Some(timely(1_200)),
+                vec![text_part("补充")],
+            ),
+            assistant_at("msg_a2", 1_400, vec![finish(FinishReason::Stop)]),
+        ]);
+        assert!(
+            crate::backend::freshness::anchor_still_current(
+                &transcript,
+                &anchor,
+                Some(1_400),
+                Some("msg_a2"),
+                &[]
+            ),
+            "the final settle, not the recovered step, is the Turn end"
+        );
+    }
+
+    /// A user message after the Turn's ending starts a new Turn: the old card
+    /// is stale.
+    #[test]
+    fn a_user_message_after_the_turn_ending_is_stale() {
+        let (anchor_message, anchor) = anchored("msg_u1", 1_000);
+        let transcript = SessionTranscript::new(vec![
+            anchor_message,
+            assistant_at("msg_a1", 1_100, vec![finish(FinishReason::Stop)]),
+            message(
+                "msg_u2",
+                MessageRole::User,
+                Some(timely(1_200)),
+                vec![text_part("新问题")],
+            ),
+        ]);
+        assert!(
+            !crate::backend::freshness::anchor_still_current(
+                &transcript,
+                &anchor,
+                Some(1_100),
+                Some("msg_a1"),
+                &[]
+            ),
+            "a message after the recorded end is a new Turn"
+        );
+    }
+
+    /// A killed Turn leaves no transcript end marker. A newer user message then
+    /// cannot be proven a Supplement, so the click stays stale — never
+    /// accepting a later Turn's ending as the anchor's own.
+    #[test]
+    fn a_new_turn_with_no_recorded_end_is_stale() {
+        let (anchor_message, anchor) = anchored("msg_u1", 1_000);
+        let transcript = SessionTranscript::new(vec![
+            anchor_message,
+            assistant_at("msg_a1", 1_100, vec![text_part("步骤")]),
+            message(
+                "msg_u2",
+                MessageRole::User,
+                Some(timely(2_000)),
+                vec![text_part("新问题")],
+            ),
+            assistant_at("msg_a2", 2_100, vec![finish(FinishReason::Stop)]),
+        ]);
+        assert!(
+            !crate::backend::freshness::anchor_still_current(&transcript, &anchor, None, None, &[]),
+            "no proven Turn end cannot accept the later Turn's marker"
+        );
+    }
+
+    /// A truncated read cannot prove freshness, so the predicate keeps the safe
+    /// direction: stale.
+    #[test]
+    fn a_truncated_read_is_not_current() {
+        let (anchor_message, anchor) = anchored("msg_u1", 1_000);
+        let mut truncated = SessionTranscript::new(vec![anchor_message]);
+        truncated.truncated = true;
+        assert!(
+            !crate::backend::freshness::anchor_still_current(&truncated, &anchor, Some(1_000), None, &[]),
+            "a truncated read proves nothing"
+        );
+    }
+
+    /// An anchor absent from the read cannot prove freshness either.
+    #[test]
+    fn an_absent_anchor_is_not_current() {
+        let (_, anchor) = anchored("msg_u1", 1_000);
+        assert!(
+            !crate::backend::freshness::anchor_still_current(
+                &SessionTranscript::new(vec![]),
+                &anchor,
+                Some(1_000),
+                None,
+                &[]
+            ),
+            "an absent anchor proves nothing"
+        );
+    }
+
+    /// A Supplement can arrive while the ending assistant is still streaming:
+    /// the assistant message is read before the Supplement but completes after
+    /// it. The recorded Supplement id keeps the click fresh; read order alone
+    /// would refuse it.
+    #[test]
+    fn a_supplement_created_before_the_ending_assistant_completed_is_fresh() {
+        let (anchor_message, anchor) = anchored("msg_u1", 1_000);
+        let transcript = SessionTranscript::new(vec![
+            anchor_message,
+            message(
+                "msg_a1",
+                MessageRole::Assistant,
+                Some(MessageTime {
+                    created: 1_100,
+                    completed: Some(2_000),
+                }),
+                vec![finish(FinishReason::Stop)],
+            ),
+            message(
+                "msg_u2",
+                MessageRole::User,
+                Some(timely(1_500)),
+                vec![text_part("补充")],
+            ),
+        ]);
+        assert!(
+            crate::backend::freshness::anchor_still_current(
+                &transcript,
+                &anchor,
+                Some(2_000),
+                Some("msg_a1"),
+                &["msg_u2".to_string()],
+            ),
+            "the recorded Supplement is inside the Turn"
+        );
+    }
+
+    /// The timestamp fallback (the ending message was compacted out of the
+    /// read) keeps the same decision: a message before the end was absorbed, a
+    /// message after it is a new Turn.
+    #[test]
+    fn the_timestamp_fallback_uses_the_recorded_end() {
+        let (anchor_message, anchor) = anchored("msg_u1", 1_000);
+        let absorbed = SessionTranscript::new(vec![
+            anchor_message.clone(),
+            message(
+                "msg_u2",
+                MessageRole::User,
+                Some(timely(1_500)),
+                vec![text_part("补充")],
+            ),
+        ]);
+        assert!(
+            crate::backend::freshness::anchor_still_current(&absorbed, &anchor, Some(2_000), None, &[]),
+            "a message before the recorded end was absorbed"
+        );
+        let after = SessionTranscript::new(vec![
+            anchor_message,
+            message(
+                "msg_u3",
+                MessageRole::User,
+                Some(timely(3_000)),
+                vec![text_part("新 Turn")],
+            ),
+        ]);
+        assert!(
+            !crate::backend::freshness::anchor_still_current(&after, &anchor, Some(2_000), None, &[]),
+            "a message after the recorded end is a new Turn"
+        );
+    }
+
+    /// The timestamp fallback refuses an equal-millisecond message: a new Turn
+    /// can share the ending's millisecond when the ending id is absent.
+    #[test]
+    fn the_timestamp_fallback_refuses_an_equal_millisecond_message() {
+        let (anchor_message, anchor) = anchored("msg_u1", 1_000);
+        let transcript = SessionTranscript::new(vec![
+            anchor_message,
+            message(
+                "msg_u2",
+                MessageRole::User,
+                Some(timely(2_000)),
+                vec![text_part("新 Turn")],
+            ),
+        ]);
+        assert!(
+            !crate::backend::freshness::anchor_still_current(&transcript, &anchor, Some(2_000), None, &[]),
+            "an equal-millisecond message with no ending id is stale"
+        );
+    }
+
+    /// Read order wins over a skewed clock: a post-ending message that carries
+    /// an earlier millisecond is still a new Turn.
+    #[test]
+    fn a_skewed_post_ending_message_is_stale_by_read_order() {
+        let (anchor_message, anchor) = anchored("msg_u1", 1_000);
+        let transcript = SessionTranscript::new(vec![
+            anchor_message,
+            assistant_at("msg_a1", 2_000, vec![finish(FinishReason::Stop)]),
+            message(
+                "msg_u2",
+                MessageRole::User,
+                Some(timely(900)),
+                vec![text_part("新 Turn")],
+            ),
+        ]);
+        assert!(
+            !crate::backend::freshness::anchor_still_current(
+                &transcript,
+                &anchor,
+                Some(2_000),
+                Some("msg_a1"),
+                &[]
+            ),
+            "read order, not the skewed clock, decides"
+        );
     }
 
     /// #1210: a Turn Diff read accepts only a user message as `from`, so a

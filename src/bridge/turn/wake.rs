@@ -471,7 +471,7 @@ impl Turn {
                     backend.reports_live_runs(),
                 );
                 match ending {
-                    Some(ending) => acc.apply_ending(ending),
+                    Some(ending) => acc.apply_ending_with_transcript(ending, transcript),
                     None => {
                         // A live adoption follows a run already in flight: the
                         // successor is a working card from its first send, never an

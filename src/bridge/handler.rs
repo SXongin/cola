@@ -2713,6 +2713,11 @@ impl App {
         // logical message — and if an adapter ever broke the typed-refusal
         // contract, the server's id dedupe would still cover the re-send.
         let cola_msg_id = crate::backend::parsing::cola_message_id();
+        // Record BEFORE the steer: the backend may accept the merge while its
+        // response is still in flight, and the Turn can finalize in that
+        // window. A typed refusal below proves nothing was submitted and
+        // removes it again.
+        self.record_supplement(session_id, &cola_msg_id).await;
         let answer = classify_steer(
             session_id,
             self.steer_supplement(&message.context, &cola_msg_id).await,
@@ -2729,7 +2734,10 @@ impl App {
             // refused BEFORE submitting, so the message may be re-routed
             // (ADR-0113). Nothing was submitted, so the handshake's resolution
             // is still this message's first submission.
-            SteerAnswer::Refused => return self.settle_refused_supplement(message, &cola_msg_id).await,
+            SteerAnswer::Refused => {
+                self.forget_supplement(session_id, &cola_msg_id).await;
+                return self.settle_refused_supplement(message, &cola_msg_id).await;
+            }
             SteerAnswer::Unconfirmed => false,
         };
         // The supplement landed below the live card: split the Card Chain at
@@ -2813,6 +2821,9 @@ impl App {
                     "supplement: session {session_id} refused the merge; the guard cleared and the message starts a Turn"
                 );
                 let message = pending.take().expect("the refused message is still pending");
+                // It starts a Turn, not a supplement: the old card must not
+                // accept this id as an absorbed Supplement.
+                self.forget_supplement(&session_id, cola_msg_id).await;
                 let outcome = self
                     .run_prompt_admitted(message.into_context(false), admission)
                     .await?;
@@ -2840,6 +2851,9 @@ impl App {
                     .as_ref()
                     .expect("the refused message is still pending")
                     .context;
+                // Record before the steer: the backend may accept while its
+                // response is in flight. A refusal below removes it again.
+                self.record_supplement(&session_id, cola_msg_id).await;
                 match classify_steer(&session_id, self.steer_supplement(context, cola_msg_id).await) {
                     SteerAnswer::Merged => {
                         tracing::info!(
@@ -2847,7 +2861,9 @@ impl App {
                         );
                         return Ok(Some(self.finish_supplement(&session_id, &message_id, true).await));
                     }
-                    SteerAnswer::Refused => {}
+                    SteerAnswer::Refused => {
+                        self.forget_supplement(&session_id, cola_msg_id).await;
+                    }
                     SteerAnswer::Unconfirmed => {
                         return Ok(Some(
                             self.finish_supplement(&session_id, &message_id, false).await,
@@ -2867,6 +2883,21 @@ impl App {
                 SUPPLEMENT_HANDSHAKE_POLL
             };
             tokio::time::sleep(poll).await;
+        }
+    }
+
+    /// Record a merged Supplement's id on the live card for the Continue
+    /// freshness check.
+    async fn record_supplement(&self, session_id: &str, message_id: &str) {
+        if let Some(mut card) = self.cards_handle().card(session_id).await {
+            card.record_supplement(message_id);
+        }
+    }
+
+    /// Forget a Supplement id a typed refusal proved was never merged.
+    async fn forget_supplement(&self, session_id: &str, message_id: &str) {
+        if let Some(mut card) = self.cards_handle().card(session_id).await {
+            card.forget_supplement(message_id);
         }
     }
 

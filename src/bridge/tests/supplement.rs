@@ -2614,6 +2614,21 @@ async fn a_refusal_retries_the_merge_while_a_writer_holds_the_guard() {
     let (reply_to, card) = continuation(&platform).await;
     assert_eq!(reply_to, "msg_sup", "the retry splits the chain at the message");
     assert!(has(&card, "📨 已收到补充"), "the merge is claimed: {card}");
+    let recorded = cards
+        .card("ses_test")
+        .await
+        .expect("the continuation card carries the supplement")
+        .supplements();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "the retry recorded the merged Supplement: {recorded:?}"
+    );
+    assert!(
+        recorded[0].starts_with("msg_cola_"),
+        "the recorded id is the submitted Supplement id: {}",
+        recorded[0]
+    );
     assert!(
         !sent_texts(&platform)
             .await
