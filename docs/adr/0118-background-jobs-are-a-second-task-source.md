@@ -3,10 +3,10 @@
 > **Amended (2026-12-04, #1231)**: a job's completion entry no longer depends on
 > the launching part still being in the read. The job's own notice facts name
 > the entry first — an image's `Saved image: <path> (<model>)` sentence, else its
-> `metadata.path` stem; a video's `metadata.path` (the exact first file), else its
-> `Saved video` / `Saved N videos` list — and a Code Mode notice names none, so
-> its launch's script line stands in. This supersedes the Consequences bullet
-> below that says the notice has no label parsing; the per-kind table is in the
+> `metadata.path` stem; a video's `metadata.path` (the exact first file; its body
+> is free text and is never parsed) — and a Code Mode notice names none, so its
+> launch's script line stands in. This supersedes the Consequences bullet below
+> that says the notice has no label parsing; the per-kind table is in the
 > appended amendment.
 
 > **Amends ADR-0060, ADR-0080 and ADR-0111**: the ledger's rows gain
@@ -171,7 +171,7 @@ entry's facts are, per kind (`shown` names the surface, or `no`):
 | `image` | start clock + duration | the launch / durable identity | yes, fold body when known (no launch → no clock) |
 | `image` | model / size / format | notice `(<model>)`; size and format off the payload | no |
 | `image` | output | — (the path is the output) | no |
-| `video` | label (saved path, first of several) | notice `metadata.path` (the exact first file), else the body's `Saved video: <path>` / `Saved N videos: <path>, …` list (first path) | yes, title |
+| `video` | label (saved path, first of several) | notice `metadata.path` (the exact first file); the body is never parsed | yes, title |
 | `video` | id (job id) | Wake `jobID` | yes, fold body |
 | `video` | start clock + duration | the launch / durable identity | yes, fold body when known (no launch → no clock) |
 | `video` | media duration / size | not on the payload | no |
@@ -185,12 +185,10 @@ after the entry was built changes nothing.
 
 An image prefers its body (the only source of the exact extension) and falls
 back to the `metadata.path` stem; the body's model suffix (`(<model>)`) locates
-the path, so a path's own `. ` or `(…)` survives. A video prefers the structured
-`metadata.path` — the exact first file — and only parses the body when an older
-payload records none; that fallback ends the list at the last (single) or the
-declared count's (plural) file extension, so prose after the sentence never
-joins the label, and it uses the count to tell its own `", "` separators from
-commas inside a path. A body with no `Saved …` sentence names none, and a
+the path, so a path's own `. ` or `(…)` survives. A video's structured
+`metadata.path` is the exact first saved file, so the body is never parsed — a
+prose sentence cannot name a wrong path and a payload that records none leaves
+the label bare. A body with no `Saved image: …` sentence names none, and a
 `codemode` notice's body is arbitrary script output, so it never labels one.
 
 Deliberately out of scope: file delivery as a Feishu attachment, a parent-side

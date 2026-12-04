@@ -6,8 +6,9 @@
 //! its `kind`. An image or video generation names the path it saved in the
 //! notice body (`Saved image: <path> (<model>).`, `Saved video: <path>.`, or
 //! `Saved N videos: <path>, …`), and the notice's structured `metadata.path`
-//! carries it too: an image prefers the body (the exact extension) and falls
-//! back to the stem, a video prefers the structured path (the exact first file).
+//! carries the file too: an image prefers the body (the exact extension) and
+//! falls back to the stem, while a video's structured path IS the exact first
+//! file — its body is free text and is never parsed.
 //!
 //! Everything here reads the notice's own payloads; it never invents a label
 //! from a Wake's prose (`decode_wake` keeps a notice's `text` as ordinary
@@ -25,31 +26,27 @@ use crate::backend::WakeSource;
 /// A shell/subagent label is the backend's own tag attribute — never the Wake's
 /// prose. A generation's notice records the saved path twice: the body names it
 /// (`Saved image: <path> (<model>)` / `Saved video: <path>`), and the synthetic
-/// message's `metadata.path` is the structured fact. An image prefers the body —
-/// its structured path is the requested stem, before the real format's
-/// extension — and falls back to the stem; a video prefers the structured path,
-/// which IS the first saved file, and only parses the body when an older payload
-/// records none.
+/// A shell/subagent label is the backend's own tag attribute — never the Wake's
+/// prose. An image prefers its body — the only source of the exact extension,
+/// where `metadata.path` is the requested stem — and falls back to the stem. A
+/// video's structured `metadata.path` IS the exact first saved file; its body
+/// is free text, so it is never parsed (a payload that records no path leaves
+/// the label bare rather than inventing one from prose).
 pub(super) fn wake_label(message: &Value, source: &WakeSource) -> Option<String> {
     if let WakeSource::Other(marker) = source
         && matches!(marker.as_str(), "generate_image" | "generate_video")
     {
-        let kind = if marker == "generate_image" {
-            "image"
-        } else {
-            "video"
-        };
         let structured =
             super::wire::string_field(message.get("metadata"), "path").filter(|path| !path.trim().is_empty());
-        let body = message
-            .get("text")
-            .and_then(Value::as_str)
-            .and_then(|text| saved_path(text, kind));
-        return if kind == "image" {
-            body.or(structured)
+        return if marker == "generate_image" {
+            message
+                .get("text")
+                .and_then(Value::as_str)
+                .and_then(image_saved_path)
+                .or(structured)
         } else {
             // The structured video path is the exact first file.
-            structured.or(body)
+            structured
         };
     }
     let text = message.get("text").and_then(Value::as_str)?;
@@ -72,33 +69,16 @@ pub(super) fn wake_label(message: &Value, source: &WakeSource) -> Option<String>
     }
 }
 
-/// The saved path an image/video generation's notice body names, when it names
-/// one of `kind` (`image` or `video`). The body is the notice's first
-/// non-envelope line; a body that does not open with the server's own
-/// `Saved <kind> …` sentence names none.
-fn saved_path(text: &str, kind: &str) -> Option<String> {
+/// The exact path an image's notice body names: the body's first non-envelope
+/// line, opening with the server's `Saved image: ` sentence. `None` when the
+/// line names none, so the caller falls back to the `metadata.path` stem.
+fn image_saved_path(text: &str) -> Option<String> {
     let line = text
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with('<'))?;
-    let (_, tail) = line.split_once("Saved ")?;
-    let (noun, rest) = tail.split_once(": ")?;
-    let noun = noun.trim();
-    let plural = noun
-        .strip_suffix(" videos")
-        .and_then(|count| count.trim().parse::<usize>().ok());
-    let matches_kind = match kind {
-        "image" => noun == "image",
-        "video" => noun == "video" || plural.is_some(),
-        _ => return None,
-    };
-    if !matches_kind {
-        return None;
-    }
-    match kind {
-        "image" => image_path(rest),
-        _ => video_path(rest, plural),
-    }
+    let (_, rest) = line.split_once("Saved image: ")?;
+    image_path(rest)
 }
 
 /// The path in an image sentence: `<path> (<model>)[. <prose>]`. The model is
@@ -124,59 +104,6 @@ fn image_path(value: &str) -> Option<String> {
         at = open;
     }
     None
-}
-
-/// The first path in a video sentence, when the payload records no structured
-/// path. A saved file's extension ends its path, so the sentence is cut at the
-/// last (single) or the declared count's (plural) extension — following prose's
-/// own `. ` and `, ` never join the label. Without a known extension, the
-/// fallback cuts at the period before prose and takes the first list item.
-fn video_path(value: &str, plural: Option<usize>) -> Option<String> {
-    let sentence = match video_sentence(value, plural) {
-        Some(sentence) => sentence.trim(),
-        None => {
-            let sentence = value.trim();
-            sentence.strip_suffix('.').unwrap_or(sentence)
-        }
-    };
-    let first_end = match plural {
-        Some(count) => {
-            let separators: Vec<usize> = sentence.match_indices(", ").map(|(at, _)| at).collect();
-            let needed = count.saturating_sub(1);
-            if needed == 0 {
-                sentence.len()
-            } else if separators.len() > needed {
-                separators[separators.len() - needed]
-            } else {
-                separators.first().copied().unwrap_or(sentence.len())
-            }
-        }
-        None => sentence.len(),
-    };
-    let path = sentence[..first_end].trim();
-    (!path.is_empty()).then(|| path.to_string())
-}
-
-/// The slice of `value` that holds the saved file list: up to the last path's
-/// extension for a single file, or the declared number of paths for a plural
-/// list. `None` when the body names no known video extension, so the caller
-/// keeps the best-effort period cut.
-fn video_sentence(value: &str, plural: Option<usize>) -> Option<&str> {
-    const EXTENSIONS: [&str; 6] = [".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"];
-    let lower = value.to_ascii_lowercase();
-    let mut ends: Vec<usize> = Vec::new();
-    for extension in EXTENSIONS {
-        ends.extend(lower.match_indices(extension).map(|(at, _)| at + extension.len()));
-    }
-    ends.sort_unstable();
-    let end = match plural {
-        // A single saved file: the LAST extension is its own end (an earlier
-        // one may be a directory name).
-        None => *ends.last()?,
-        // A list names its paths in order: the count-th extension ends the list.
-        Some(count) => *ends.get(count.checked_sub(1)?)?,
-    };
-    Some(&value[..end])
 }
 
 /// The value of `attribute` in 2.4's unified `<background-result …>` block,
