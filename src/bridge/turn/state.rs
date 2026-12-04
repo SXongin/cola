@@ -4874,6 +4874,24 @@ impl StreamAccumulator {
         }
     }
 
+    /// Whether a live task's row renders the `⚠️ 状态待确认` marker: the read's
+    /// unconfirmed marker, unless the child's own latest notice says its
+    /// background work is still running (issue #599). That child is making
+    /// progress, not an unconfirmable run — the marker still drives the
+    /// evidence read, but the row must not warn while the child legitimately
+    /// waits on its own background work.
+    fn shows_unconfirmed(transcript: &SessionTranscript, task: &BackgroundTask) -> bool {
+        transcript.unconfirmed_tasks.contains(task.tool.call_id.as_str())
+            && !Self::child_pending(transcript, task.child_id.as_deref())
+    }
+
+    /// Whether the child's latest notice says its own work is still running
+    /// (issue #599): the predicate both a task row and a run row use, so the
+    /// `⚠️` marker cannot be hidden on one surface and shown on the other.
+    fn child_pending(transcript: &SessionTranscript, child_id: Option<&str>) -> bool {
+        child_id.is_some_and(|child| transcript.child_notice_pending(child))
+    }
+
     /// The live Background Task ledger a transcript read owes the card
     /// (ADR-0060): one row per live task, in the read's own (transcript) order,
     /// each labelled from the input of the tool part that started it — joined
@@ -4958,7 +4976,7 @@ impl StreamAccumulator {
                 // A task the runtime could not confirm (issue #454): the row
                 // renders its own facts plus the unconfirmed marker, and stays
                 // live until its Wake or a positive terminal verdict retires it.
-                unconfirmed: transcript.unconfirmed_tasks.contains(call_id),
+                unconfirmed: Self::shows_unconfirmed(transcript, task),
                 child_job: child_job_owner(task),
                 activity,
                 output,
@@ -5101,7 +5119,8 @@ impl StreamAccumulator {
             // A run the job list owns renders its total like any job row; a
             // tool-part subagent row's liveness stays its child's fragment.
             render_elapsed,
-            unconfirmed: run.ids().any(|id| transcript.unconfirmed_tasks.contains(id)),
+            unconfirmed: run.ids().any(|id| transcript.unconfirmed_tasks.contains(id))
+                && !Self::child_pending(transcript, run.child_id.as_deref()),
             // A run-sourced row is the session's own child, never a job a
             // descendant owns: no `↳` marker (ADR-0118).
             child_job: None,
@@ -6698,6 +6717,63 @@ mod tests {
                 .label
                 .as_deref()
                 .is_some_and(|label| label.contains("current work"))
+        );
+    }
+
+    /// Issue #599: a child that reported its own background work still running
+    /// is not `⚠️ 状态待确认` — the runtime cannot see that work, but the
+    /// notice already says the run continues.
+    #[test]
+    fn a_pending_childs_row_hides_the_unconfirmed_marker() {
+        let transcript = crate::backend::SessionTranscript::new(vec![crate::backend::TranscriptMessage {
+            id: crate::backend::MessageId::new("msg_u1"),
+            role: crate::backend::MessageRole::User,
+            time: Some(crate::backend::MessageTime {
+                created: 1_000,
+                completed: None,
+            }),
+            model: None,
+            tokens: None,
+            error: None,
+            parts: vec![],
+        }])
+        .with_background_tasks(vec![BackgroundTask {
+            tool: ToolIdentity {
+                name: "subagent".into(),
+                call_id: "call_sub".into(),
+            },
+            shell_id: None,
+            child_id: Some("ses_child".into()),
+            started_at: Some(1_000),
+            ..Default::default()
+        }])
+        .with_wakes(vec![crate::backend::Wake {
+            id: crate::backend::MessageId::new("msg_notice"),
+            created_ms: Some(2_000),
+            source: crate::backend::WakeSource::Subagent,
+            shell_id: None,
+            job_id: None,
+            child_id: Some("ses_child".into()),
+            state: Some("running".into()),
+            label: None,
+        }]);
+        let mut transcript = transcript;
+        transcript.unconfirmed_tasks.insert("call_sub".into());
+
+        let mut acc = StreamAccumulator::new("test");
+        acc.set_capabilities(crate::backend::AgentCapabilities::full());
+        acc.set_ledger_from_read(
+            &transcript,
+            &HashMap::new(),
+            &HashSet::new(),
+            7_000,
+            LedgerCadence::Minute,
+        );
+
+        assert_eq!(acc.ledger.len(), 1, "the live row stays: {:?}", acc.ledger);
+        assert!(
+            !acc.ledger[0].unconfirmed,
+            "the child said its work is still running"
         );
     }
 

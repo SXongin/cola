@@ -157,6 +157,23 @@ impl SessionTranscript {
         self
     }
 
+    /// Whether the child's LATEST notice reports that its work is still
+    /// outstanding (`state="running"`, [`Wake::reports_pending_work`]).
+    ///
+    /// OpenCode 2.3+ reports a subagent on every idle, so one child can carry
+    /// several notices; the last one in the read (the transcript's server
+    /// order) is its newest word about itself. A pending notice outranks a
+    /// terminal read of the child's own last assistant message (issue #599):
+    /// the child is waiting on its own background work and will resume when
+    /// that work's completion notice arrives.
+    pub fn child_notice_pending(&self, child_id: &str) -> bool {
+        self.wakes
+            .iter()
+            .rev()
+            .find(|wake| wake.child_id.as_deref() == Some(child_id))
+            .is_some_and(Wake::reports_pending_work)
+    }
+
     /// Attach the Background Tasks still live at the end of the read.
     pub fn with_background_tasks(mut self, background_tasks: Vec<BackgroundTask>) -> Self {
         self.background_tasks = background_tasks;
@@ -1296,7 +1313,11 @@ pub struct Wake {
     /// The child session a subagent Wake completed, when it named one.
     pub child_id: Option<String>,
     /// The finished task's state as the Wake reported it (`completed`,
-    /// `cancelled`, `error`), when it reported one.
+    /// `cancelled`, `error`), when it reported one. The notice's own tag wins
+    /// over `metadata.state` (the job's status): a subagent report written
+    /// while the child still has background work says `running` in the tag
+    /// even though the job that delivered it completed
+    /// ([`Self::reports_pending_work`]).
     pub state: Option<String>,
     /// The finished work's label as the Wake's OWN facts named it: the shell
     /// command from `<shell … command="…">`, the subagent's task description
@@ -1310,6 +1331,15 @@ pub struct Wake {
 }
 
 impl Wake {
+    /// Whether the Wake's own notice says the run's work is still outstanding
+    /// (`state="running"`). OpenCode 2.3+ reports a subagent on EVERY idle; a
+    /// report written while the child still has background work says
+    /// `running` and lists that work in its body, so it is a progress notice,
+    /// not a completion: it retires nothing and owes no completion entry.
+    pub fn reports_pending_work(&self) -> bool {
+        self.state.as_deref() == Some("running")
+    }
+
     /// This Wake as a Turn anchor: the message's identity together with its
     /// server time, one fact. `None` when the payload carried no usable time —
     /// the Wake cannot be ordered, so no scope can be built from it.
@@ -1327,7 +1357,14 @@ impl Wake {
     /// task started cannot have completed it — but only when both times are
     /// known: an untimed record is durable evidence, never a reason to keep a
     /// phantom task live.
+    ///
+    /// A notice that reports **pending work** (`state="running"`, OpenCode
+    /// 2.3+ reporting a subagent on every idle) retires nothing: the child
+    /// still has background work outstanding, so the run is not over.
     pub fn retires(&self, task: &BackgroundTask) -> bool {
+        if self.reports_pending_work() {
+            return false;
+        }
         if matches!(
             (self.created_ms, task.started_at),
             (Some(created), Some(started)) if created < started

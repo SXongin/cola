@@ -52,10 +52,33 @@ pub(super) fn wake_label(message: &Value, source: &WakeSource) -> Option<String>
         WakeSource::Subagent => ("subagent", "description"),
         _ => return None,
     };
-    // Whichever shape the backend used opens the Wake's own text; a child result
-    // that quotes the other shape inside its body must not win. (The user-run
-    // shell notice prefixes prose, so the tags are compared by position rather
-    // than required at byte 0.)
+    notice_attribute(text, kind, attribute)
+}
+
+/// The state the Wake's own notice tag reports, when it reports one: OpenCode
+/// 2.3+ reports a subagent on EVERY idle, and a report whose tag says
+/// `state="running"` is not a completion — the child still has background work
+/// outstanding (its notice body lists it under `Background work still
+/// running:`). The `metadata.state` beside it is the JOB's status — the job
+/// did complete — so the tag, not the metadata, is what says whether the run
+/// ended. The attribute rides both shapes: 2.3's `<subagent … state="…">` and
+/// 2.4's unified `<background-result kind="subagent" … state="…">`.
+pub(super) fn wake_state(message: &Value, source: &WakeSource) -> Option<String> {
+    let text = message.get("text").and_then(Value::as_str)?;
+    let kind = match source {
+        WakeSource::Shell => "shell",
+        WakeSource::Subagent => "subagent",
+        _ => return None,
+    };
+    notice_attribute(text, kind, "state")
+}
+
+/// One attribute from the notice's own opening tag, in whichever shape the
+/// backend used. A child result that quotes the other shape inside its body
+/// must not win, so the two tags are compared by position rather than by
+/// which one parses (the user-run shell notice prefixes prose, so neither is
+/// required at byte 0).
+fn notice_attribute(text: &str, kind: &str, attribute: &str) -> Option<String> {
     let legacy_at = text.find(&format!("<{kind}"));
     let unified_at = text.find("<background-result");
     match (legacy_at, unified_at) {
