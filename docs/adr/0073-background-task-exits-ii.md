@@ -4,8 +4,9 @@
 > `state="running"` is still working, so a `Terminal` read of its newest
 > assistant message is not the run's ending; the evidence read is still spent
 > (its `Gone` verdict is the exit if the child is deleted), but it does not
-> retire the run and the row does not render `⚠️ 状态待确认`. The matrix below
-> otherwise stands.
+> retire the run. The row hides `⚠️ 状态待确认` only while the child owns a
+> running background job, and keeps the marker (and the cleanup exit) when it
+> does not (ADR-0126 §3). The matrix below otherwise stands.
 
 > **Amended by ADR-0106**: the reconciliation's early return gates on
 > `reports_live_runs()`, not `background_tasks_supported()`, so a child-only
