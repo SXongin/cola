@@ -4,10 +4,10 @@
 //! `<subagent … description="…">`); 2.4 folds every background result into one
 //! `<background-result kind="…">` block, where the same attribute rides beside
 //! its `kind`. An image or video generation names the path it saved in the
-//! notice body instead (`Saved image: <path> (<model>).`,
-//! `Saved video: <path>.`, or `Saved N videos: <path>, …`), with the notice's
-//! structured `metadata.path` as the fallback — an image's is the requested
-//! stem, before the real format's extension.
+//! notice body (`Saved image: <path> (<model>).`, `Saved video: <path>.`, or
+//! `Saved N videos: <path>, …`), and the notice's structured `metadata.path`
+//! carries it too: an image prefers the body (the exact extension) and falls
+//! back to the stem, a video prefers the structured path (the exact first file).
 //!
 //! Everything here reads the notice's own payloads; it never invents a label
 //! from a Wake's prose (`decode_wake` keeps a notice's `text` as ordinary
@@ -23,10 +23,13 @@ use crate::backend::WakeSource;
 /// or video generation saved (ADR-0118).
 ///
 /// A shell/subagent label is the backend's own tag attribute — never the Wake's
-/// prose. An image/video generation names its saved path in the notice body;
-/// the body is the only EXACT path an image has, because its structured
-/// `metadata.path` is the requested stem before the real format's extension, so
-/// `metadata.path` is the fallback for a body this build cannot read.
+/// prose. A generation's notice records the saved path twice: the body names it
+/// (`Saved image: <path> (<model>)` / `Saved video: <path>`), and the synthetic
+/// message's `metadata.path` is the structured fact. An image prefers the body —
+/// its structured path is the requested stem, before the real format's
+/// extension — and falls back to the stem; a video prefers the structured path,
+/// which IS the first saved file, and only parses the body when an older payload
+/// records none.
 pub(super) fn wake_label(message: &Value, source: &WakeSource) -> Option<String> {
     if let WakeSource::Other(marker) = source
         && matches!(marker.as_str(), "generate_image" | "generate_video")
@@ -36,14 +39,18 @@ pub(super) fn wake_label(message: &Value, source: &WakeSource) -> Option<String>
         } else {
             "video"
         };
-        return message
+        let structured =
+            super::wire::string_field(message.get("metadata"), "path").filter(|path| !path.trim().is_empty());
+        let body = message
             .get("text")
             .and_then(Value::as_str)
-            .and_then(|text| saved_path(text, kind))
-            .or_else(|| {
-                super::wire::string_field(message.get("metadata"), "path")
-                    .filter(|path| !path.trim().is_empty())
-            });
+            .and_then(|text| saved_path(text, kind));
+        return if kind == "image" {
+            body.or(structured)
+        } else {
+            // The structured video path is the exact first file.
+            structured.or(body)
+        };
     }
     let text = message.get("text").and_then(Value::as_str)?;
     let (kind, attribute) = match source {
@@ -67,11 +74,8 @@ pub(super) fn wake_label(message: &Value, source: &WakeSource) -> Option<String>
 
 /// The saved path an image/video generation's notice body names, when it names
 /// one of `kind` (`image` or `video`). The body is the notice's first
-/// non-envelope line, and the path ends at the sentence's period — so following
-/// prose on the same line never becomes part of it. Only the first path is the
-/// label (several saved videos name the first). A body that does not open with
-/// the server's own `Saved <kind> …` sentence names none, so the caller falls
-/// back to `metadata.path`.
+/// non-envelope line; a body that does not open with the server's own
+/// `Saved <kind> …` sentence names none.
 fn saved_path(text: &str, kind: &str) -> Option<String> {
     let line = text
         .lines()
@@ -80,30 +84,70 @@ fn saved_path(text: &str, kind: &str) -> Option<String> {
     let (_, tail) = line.split_once("Saved ")?;
     let (noun, rest) = tail.split_once(": ")?;
     let noun = noun.trim();
-    let plural = noun.ends_with(" videos");
+    let plural = noun
+        .strip_suffix(" videos")
+        .and_then(|count| count.trim().parse::<usize>().ok());
     let matches_kind = match kind {
         "image" => noun == "image",
-        "video" => noun == "video" || plural,
-        _ => false,
+        "video" => noun == "video" || plural.is_some(),
+        _ => return None,
     };
     if !matches_kind {
         return None;
     }
-    // The sentence's period ends the path; a body may put prose after it.
-    let sentence = rest.split_once(". ").map_or(rest, |(sentence, _)| sentence);
-    let sentence = sentence.trim();
+    match kind {
+        "image" => image_path(rest),
+        _ => video_path(rest, plural),
+    }
+}
+
+/// The path in an image sentence: `<path> (<model>)[. <prose>]`. The model is
+/// the LAST parenthesised ref with no whitespace that closes the sentence, so a
+/// path's own `. ` or `(…)` survives. `None` when the body names no model.
+fn image_path(value: &str) -> Option<String> {
+    let mut at = value.len();
+    while let Some(open) = value[..at].rfind(" (") {
+        let after = &value[open + 2..];
+        if let Some(close) = after.find(')') {
+            let model = &after[..close];
+            let tail = &after[close + 1..];
+            if !model.is_empty()
+                && !model.contains(char::is_whitespace)
+                && (tail.is_empty() || tail.starts_with('.'))
+            {
+                let path = value[..open].trim();
+                if !path.is_empty() {
+                    return Some(path.to_string());
+                }
+            }
+        }
+        at = open;
+    }
+    None
+}
+
+/// The first path in a video sentence, when the payload records no structured
+/// path. A single sentence ends at the period before any following prose; a
+/// plural list names how many paths it holds, so surplus `", "` separators are
+/// inside paths and the first path ends at the LAST separator the list needs.
+fn video_path(value: &str, plural: Option<usize>) -> Option<String> {
+    let sentence = value.trim();
     let sentence = sentence.strip_suffix('.').unwrap_or(sentence);
-    let first = if plural {
-        sentence.split_once(", ").map_or(sentence, |(first, _)| first)
-    } else {
-        sentence
+    let first_end = match plural {
+        Some(count) => {
+            let separators: Vec<usize> = sentence.match_indices(", ").map(|(at, _)| at).collect();
+            let needed = count.saturating_sub(1);
+            if needed == 0 {
+                sentence.len()
+            } else if separators.len() > needed {
+                separators[separators.len() - needed]
+            } else {
+                separators.first().copied().unwrap_or(sentence.len())
+            }
+        }
+        None => sentence.find(". ").unwrap_or(sentence.len()),
     };
-    // An image sentence follows the path with ` (<model>)`; a video has none.
-    let path = match first.rfind(" (") {
-        Some(at) if kind == "image" && first.ends_with(')') => &first[..at],
-        _ => first,
-    };
-    let path = path.trim();
+    let path = sentence[..first_end].trim();
     (!path.is_empty()).then(|| path.to_string())
 }
 
