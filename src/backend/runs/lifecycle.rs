@@ -901,6 +901,19 @@ fn retire_task_child_evidence(
         .background_tasks
         .iter()
         .position(|task| task.tool.call_id == key)?;
+    // Issue #599: the child's own latest notice says its background work is
+    // still running. Terminal evidence from the child's last assistant message
+    // is then not the run's ending — the child resumes when that work finishes.
+    // A child the runtime reports GONE is still retired: a deleted session will
+    // not resume.
+    if matches!(&evidence, ChildEvidence::Terminal { .. })
+        && transcript.background_tasks[index]
+            .child_id
+            .as_deref()
+            .is_some_and(|child| transcript.child_notice_pending(child))
+    {
+        return None;
+    }
     let started_at = transcript.background_tasks[index].started_at;
     let (ending, finished_at) = match evidence {
         ChildEvidence::Terminal {
@@ -962,6 +975,17 @@ fn retire_run_child_evidence(
         .runs
         .iter()
         .position(|run| run.run_id == run_id || run.ending_key() == run_id)?;
+    // Issue #599: the child's own latest notice says its background work is
+    // still running. Terminal evidence is then not the run's ending — the
+    // child resumes when that work finishes (a GONE child still retires).
+    if matches!(&evidence, ChildEvidence::Terminal { .. })
+        && transcript.runs[index]
+            .child_id
+            .as_deref()
+            .is_some_and(|child| transcript.child_notice_pending(child))
+    {
+        return None;
+    }
     // A task path may already have retired this child this pass: never mint a
     // second ending for one run.
     if transcript.task_retirements.iter().any(|retirement| {
@@ -1261,6 +1285,20 @@ mod tests {
         }
     }
 
+    /// One completion notice for `child`, in its own reported state.
+    fn notice(child: &str, state: &str, created_ms: i64) -> Wake {
+        Wake {
+            id: MessageId::new(format!("msg_notice_{created_ms}")),
+            created_ms: Some(created_ms),
+            source: WakeSource::Subagent,
+            shell_id: None,
+            job_id: None,
+            child_id: Some(child.into()),
+            state: Some(state.into()),
+            label: None,
+        }
+    }
+
     fn shell_task(call_id: &str, shell_id: &str, started_at: i64) -> BackgroundTask {
         BackgroundTask {
             tool: ToolIdentity {
@@ -1333,6 +1371,69 @@ mod tests {
                 _ => None,
             })
             .expect("the launch call")
+    }
+
+    /// Issue #599: OpenCode 2.3+ reports a subagent on every idle. While the
+    /// child's own background work is outstanding, its latest notice says
+    /// `running`; that outranks a terminal read of the child's last assistant
+    /// message — the child will resume from its own completion notice.
+    #[test]
+    fn a_pending_child_notice_outranks_terminal_child_evidence() {
+        let (owner, _chains, _dir) = owner_with_store();
+        let mut read =
+            SessionTranscript::new(vec![message(vec![launch("call_spawn", &["ses_child"], 1_000)])])
+                .with_background_tasks(vec![task("call_spawn", "ses_child", 1_000)])
+                .with_wakes(vec![notice("ses_child", "running", 2_000)]);
+        read.unconfirmed_tasks.insert("call_spawn".into());
+
+        assert!(
+            owner
+                .retire(
+                    SESSION,
+                    RetireRead::Observed(&mut read),
+                    "call_spawn",
+                    RetireCause::ChildEvidence(ChildEvidence::Terminal {
+                        completed_at: 2_100,
+                        started_at: None,
+                    }),
+                )
+                .is_none(),
+            "the child reported that its work is still running: terminal evidence is not the ending"
+        );
+        assert_eq!(read.background_tasks.len(), 1, "the run stays live");
+    }
+
+    /// Issue #599: a pending child is still working, so its terminal last
+    /// assistant message is not the ending. The evidence read is still spent
+    /// (`Gone` is the only exit if the child session is deleted), but its
+    /// TERMINAL verdict is ignored while the notice says work continues.
+    #[test]
+    fn a_gone_child_still_retires_a_pending_task() {
+        let (owner, _chains, _dir) = owner_with_store();
+        let mut read =
+            SessionTranscript::new(vec![message(vec![launch("call_spawn", &["ses_child"], 1_000)])])
+                .with_background_tasks(vec![task("call_spawn", "ses_child", 1_000)])
+                .with_wakes(vec![notice("ses_child", "running", 2_000)]);
+        read.unconfirmed_tasks.insert("call_spawn".into());
+
+        assert!(
+            RunLifecycle::new()
+                .evidence_waits(&read, None)
+                .iter()
+                .any(|wait| wait.key == "call_spawn"),
+            "the pending child still owes a verdict, so its deletion can end it"
+        );
+
+        let retirement = owner
+            .retire(
+                SESSION,
+                RetireRead::Observed(&mut read),
+                "call_spawn",
+                RetireCause::ChildEvidence(ChildEvidence::Gone),
+            )
+            .expect("a deleted child can never resume");
+        assert_eq!(retirement.task.child_id.as_deref(), Some("ses_child"));
+        assert!(read.background_tasks.is_empty());
     }
 
     /// Invariant 1 (2cbdc717, ADR-0080/0111 §1): **one ending of each class per

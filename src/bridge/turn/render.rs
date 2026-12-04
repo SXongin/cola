@@ -654,9 +654,10 @@ fn wake_retired_task(wake: &Wake, transcript: &SessionTranscript) -> Option<Back
 /// The completion entry a shell/subagent/job Wake leaves on the card that
 /// hosted its task (ADR-0060, ADR-0118): the retired task's kind and label, its
 /// identity, and the run's own server-time span. `None` for a Wake that is not
-/// a task completion — a restart notice, an interruption continuation, or a
-/// source this build does not know — and the label is never invented: a Wake
-/// that named none renders the bare completion line.
+/// a task completion — a restart notice, an interruption continuation, a
+/// notice that reports the work is still running ([`Wake::reports_pending_work`],
+/// issue #599), or a source this build does not know — and the label is never
+/// invented: a Wake that named none renders the bare completion line.
 ///
 /// The retired task is joined back from the read through the backend's own
 /// correlation ([`wake_retired_task`]), so the entry can only name a run the
@@ -677,6 +678,11 @@ fn wake_completion_entry(
     finished_at: i64,
     durable: Option<&TaskRunIdentity>,
 ) -> Option<TaskCompletionEntry> {
+    // A progress notice is not a completion: the child's own background work
+    // is still running, so no entry and no run ending is owed yet (issue #599).
+    if wake.reports_pending_work() {
+        return None;
+    }
     let kind = crate::bridge::tasks::wake_task_kind(&wake.source)?;
     let job = matches!(kind, TaskKind::CodeMode | TaskKind::Image | TaskKind::Video);
     // The retired task's own identity is the read's fact; the durable ending's
@@ -4506,6 +4512,51 @@ mod tests {
             Some(1_000),
             "the duration comes from the ending's captured identity"
         );
+    }
+
+    /// The pending notice leaves its run's Wake ending unspoken, so the later
+    /// terminal notice is the one that plans — exactly one entry, at its own
+    /// clock (issue #599).
+    #[test]
+    fn the_terminal_notice_after_a_pending_one_plans_exactly_one_entry() {
+        let acc = StreamAccumulator::new("test");
+        let mut pending = subagent_wake("ses_child", 2_000);
+        pending.state = Some("running".into());
+        let done = subagent_wake("ses_child", 3_000);
+        let transcript = SessionTranscript::new(vec![message(
+            "msg_launch",
+            1_000,
+            vec![subagent_launch_part("call_sub", "ses_child", 1_000)],
+        )])
+        .with_wakes(vec![pending, done]);
+
+        let plans = plan_wake_entries(&acc, &transcript, &turn_anchor(0), &EndingFacts::default());
+        assert_eq!(plans.len(), 1, "one run, one completion entry");
+        assert_eq!(
+            plans[0].entry.finished_at,
+            Some(3_000),
+            "the entry is clocked by the terminal notice"
+        );
+    }
+
+    /// Issue #599: OpenCode 2.3+ reports a subagent on every idle, and a
+    /// pending report (`state="running"`) is progress, not completion: it
+    /// plans no entry and leaves the run's Wake ending unspoken, so the later
+    /// terminal report is the one that renders.
+    #[test]
+    fn a_pending_subagent_notice_plans_no_completion_entry() {
+        let acc = StreamAccumulator::new("test");
+        let mut pending = subagent_wake("ses_child", 2_000);
+        pending.state = Some("running".into());
+        let transcript = SessionTranscript::new(vec![message(
+            "msg_launch",
+            1_000,
+            vec![subagent_launch_part("call_sub", "ses_child", 1_000)],
+        )])
+        .with_wakes(vec![pending]);
+
+        let plans = plan_wake_entries(&acc, &transcript, &turn_anchor(0), &EndingFacts::default());
+        assert!(plans.is_empty(), "a pending notice owes no completion entry");
     }
 
     /// ADR-0080 (CI gate): the durable identity resolves PER FIELD, so a partial

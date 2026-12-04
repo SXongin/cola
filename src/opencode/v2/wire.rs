@@ -919,15 +919,19 @@ fn decode_execution_outcome(outcome: Option<&str>) -> ExecutionOutcome {
 /// Decode one `synthetic` message into a Wake. Its metadata carries the source
 /// marker and the correlation keys (`shellID`/`jobID`/`childID`/`state`); a
 /// continuation written without metadata is still a Wake, it just names no
-/// source and retires nothing. A Wake without a server time is still decoded —
-/// its keys retire their task, as durable evidence — it just cannot be ordered
-/// (`created_ms` stays `None`).
+/// source and retires nothing. The reported state prefers the notice's own tag
+/// over `metadata.state`: OpenCode 2.3+ reports a subagent on every idle, and
+/// the tag says `running` while the child still has background work, where the
+/// metadata keeps the JOB's status (`completed`). A Wake without a server time
+/// is still decoded — its keys retire their task, as durable evidence — it
+/// just cannot be ordered (`created_ms` stays `None`).
 fn decode_wake(message: &Value) -> Option<Wake> {
     if message.get("type").and_then(Value::as_str) != Some("synthetic") {
         return None;
     }
     let metadata = non_null(message.get("metadata"));
     let source = decode_wake_source(metadata);
+    let state = super::notice::wake_state(message, &source).or_else(|| string_field(metadata, "state"));
     Some(Wake {
         id: message_id(message),
         created_ms: message.pointer("/time/created").and_then(Value::as_i64),
@@ -936,7 +940,7 @@ fn decode_wake(message: &Value) -> Option<Wake> {
         shell_id: string_field(metadata, "shellID"),
         job_id: string_field(metadata, "jobID"),
         child_id: string_field(metadata, "childID"),
-        state: string_field(metadata, "state"),
+        state,
     })
 }
 
@@ -3568,6 +3572,115 @@ mod tests {
         assert_eq!(
             transcript.background_tasks[0].child_id.as_deref(),
             Some("ses_child")
+        );
+    }
+
+    /// Issue #599: OpenCode 2.3+ reports a subagent's idle to its parent even
+    /// while the child's own background work is still running. The notice's
+    /// tag says `state="running"`, while `metadata.state` stays the JOB's
+    /// status (`completed`), so the metadata is not the report: the notice is
+    /// not a completion, and the task stays live.
+    #[test]
+    fn a_pending_subagent_notice_does_not_retire_its_task() {
+        let part = background_subagent_part("call_sub", "ses_child");
+        let mut notice = synthetic_wake(
+            "msg_w",
+            2000,
+            serde_json::json!({"source": "subagent", "childID": "ses_child", "state": "completed"}),
+        );
+        notice["text"] = Value::String(
+            "<background-result kind=\"subagent\" sessionID=\"ses_child\" state=\"running\" \
+             description=\"review\">\nstarted.\n\nBackground work still running:\n\
+             - shell (sh_bg): sleep 120\n</background-result>"
+                .into(),
+        );
+
+        let transcript = read_with(part, vec![notice]);
+
+        assert_eq!(transcript.wakes.len(), 1, "{:#?}", transcript.wakes);
+        assert_eq!(
+            transcript.wakes[0].state.as_deref(),
+            Some("running"),
+            "the notice's own tag is the report, not the job's metadata"
+        );
+        assert_eq!(
+            transcript.background_tasks.len(),
+            1,
+            "a notice that says work continues does not retire the task: {:#?}",
+            transcript.background_tasks
+        );
+    }
+
+    /// A pending notice keeps the run live; the terminal notice that follows
+    /// retires it. This is the OpenCode 2.3+ shape: one child reports on every
+    /// idle, and only the report without outstanding work is its completion.
+    #[test]
+    fn a_terminal_subagent_notice_after_a_pending_one_retires_its_task() {
+        let part = background_subagent_part("call_sub", "ses_child");
+        let notice = |id: &str, created_ms: i64, state: &str| {
+            let mut value = synthetic_wake(
+                id,
+                created_ms,
+                serde_json::json!({"source": "subagent", "childID": "ses_child", "state": "completed"}),
+            );
+            value["text"] = Value::String(format!(
+                "<background-result kind=\"subagent\" sessionID=\"ses_child\" state=\"{state}\" \
+                 description=\"review\">\nbody\n</background-result>"
+            ));
+            value
+        };
+
+        let pending = read_with(part.clone(), vec![notice("msg_w1", 2000, "running")]);
+        assert_eq!(
+            pending.background_tasks.len(),
+            1,
+            "a pending notice keeps the run live: {:#?}",
+            pending.background_tasks
+        );
+        assert!(pending.child_notice_pending("ses_child"));
+
+        let terminal = read_with(
+            part,
+            vec![
+                notice("msg_w1", 2000, "running"),
+                notice("msg_w2", 3000, "completed"),
+            ],
+        );
+        assert!(
+            terminal.background_tasks.is_empty(),
+            "the terminal report retires it: {:#?}",
+            terminal.background_tasks
+        );
+        assert!(!terminal.child_notice_pending("ses_child"));
+    }
+
+    /// The legacy 2.3 tag carries the same state attribute: the unified
+    /// `<background-result>` shape is 2.4's, not the only one.
+    #[test]
+    fn a_legacy_subagent_notice_reports_its_pending_state() {
+        let part = background_subagent_part("call_sub", "ses_child");
+        let mut notice = synthetic_wake(
+            "msg_w",
+            2000,
+            serde_json::json!({"source": "subagent", "childID": "ses_child", "state": "completed"}),
+        );
+        notice["text"] = Value::String(
+            "<subagent sessionID=\"ses_child\" state=\"running\" description=\"review\">\n\
+             started.\n</subagent>"
+                .into(),
+        );
+
+        let transcript = read_with(part, vec![notice]);
+
+        assert_eq!(
+            transcript.wakes[0].state.as_deref(),
+            Some("running"),
+            "the legacy tag's own state is the report"
+        );
+        assert_eq!(
+            transcript.background_tasks.len(),
+            1,
+            "a pending legacy notice retires nothing"
         );
     }
 
