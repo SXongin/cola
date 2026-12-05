@@ -49,6 +49,10 @@ impl TurnRecord {
     /// one whose steer answer never reached cola), so it refuses. Anything
     /// unproven is stale: a missing anchor, a paged prefix, an unrecorded
     /// Supplement.
+    ///
+    /// The submitted id resolves through `submissions`; on a generation whose
+    /// messages carry cola's id the map is empty and the submitted id is the
+    /// message's, the same fallback [`SessionTranscript::anchor_of_user`] uses.
     pub(crate) fn admits_continue(&self, anchor: &TurnAnchor, transcript: &SessionTranscript) -> bool {
         if &self.anchor != anchor || transcript.truncated {
             return false;
@@ -58,8 +62,8 @@ impl TurnRecord {
             .iter()
             .position(|message| message.role == MessageRole::User && message.id == anchor.message_id)
         else {
-            // A truncated read or a read from another store cannot prove the
-            // anchor is still the Turn's own user message.
+            // A read from another store cannot prove the anchor is still the
+            // Turn's own user message.
             return false;
         };
         transcript.messages[anchor_index + 1..]
@@ -76,6 +80,21 @@ impl TurnRecord {
                 })
             })
     }
+}
+
+/// The one freshness decision a Continue click and its submit-time re-check
+/// share (ADR-0127 §4): the Session's durable **Turn Record** admits the
+/// clicked anchor and the read. No record — a card from before ADR-0127, or a
+/// Turn whose anchor no read ever captured — is stale.
+pub(crate) fn turn_admits_continue(
+    chains: &ChainRecords,
+    session_id: &str,
+    anchor: &TurnAnchor,
+    transcript: &SessionTranscript,
+) -> bool {
+    chains
+        .turn_record(session_id)
+        .is_some_and(|turn| turn.admits_continue(anchor, transcript))
 }
 
 impl ChainRecords {

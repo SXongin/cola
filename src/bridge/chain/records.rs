@@ -2289,7 +2289,7 @@ pub(crate) async fn release_spent(cards: &CardsHandle, session_id: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::turn::TurnRecord;
+    use super::super::turn::{TurnRecord, turn_admits_continue};
     use super::*;
     use crate::backend::runs::TaskEndingEvidence;
     use crate::backend::{CompactionStatus, Wake, WakeSource};
@@ -5475,6 +5475,22 @@ mod tests {
         );
     }
 
+    /// The predicate compares message identity, never time: a post-anchor
+    /// message sharing the anchor's millisecond (or carrying a skewed one) is
+    /// still a new Turn unless it is absorbed.
+    #[test]
+    fn a_post_anchor_message_with_the_same_millisecond_still_refuses() {
+        let transcript = SessionTranscript::new(vec![
+            user("msg_cola_anchor", 1_000),
+            user("msg_cola_new_turn", 1_000),
+        ]);
+        assert!(
+            !record(anchor("msg_cola_anchor", 1_000), &[])
+                .admits_continue(&anchor("msg_cola_anchor", 1_000), &transcript),
+            "same millisecond, different message: not the Turn"
+        );
+    }
+
     /// A Supplement whose id write was lost stays unrecorded: even with other
     /// Supplements recorded, the unaccounted message is a new Turn, and the
     /// documented safe direction is stale.
@@ -5614,6 +5630,20 @@ mod tests {
         let chains = ChainRecords::load(dir.path().join(FILE));
         chains.record_absorbed_supplement("ses_a", &MessageId::new("msg_cola_sup"));
         assert_eq!(chains.turn_record("ses_a"), None, "nothing is invented");
+    }
+
+    /// A Session with no Turn Record — a card from before ADR-0127, or a Turn
+    /// whose anchor no read captured — is stale, even when its anchor is the
+    /// read's only user message.
+    #[test]
+    fn a_session_with_no_turn_record_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let chains = ChainRecords::load(dir.path().join(FILE));
+        let transcript = SessionTranscript::new(vec![user("msg_cola_anchor", 1_000)]);
+        assert!(
+            !turn_admits_continue(&chains, "ses_a", &anchor("msg_cola_anchor", 1_000), &transcript),
+            "no record means no proven Turn"
+        );
     }
 
     /// The session rename carries the Turn Record (ADR-0127): the recreated id

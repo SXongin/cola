@@ -594,11 +594,12 @@ impl Turn {
         )
         .await
         {
-            Some(Ok(transcript)) => handles
-                .cards
-                .chains
-                .turn_record(session_id)
-                .is_some_and(|turn| turn.admits_continue(expected, &transcript)),
+            Some(Ok(transcript)) => crate::bridge::chain::turn_admits_continue(
+                &handles.cards.chains,
+                session_id,
+                expected,
+                &transcript,
+            ),
             Some(Err(error)) => {
                 tracing::warn!(
                     "turn: session {session_id} anchor re-check read failed: {error}; aborting the recovery submit"

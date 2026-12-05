@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tracing::Instrument;
 
 use crate::backend::types::{PromptFile, SessionStatus};
-use crate::backend::{PromptSkill, SkillInfo, TaskRetirementEnding};
+use crate::backend::{MessageId, PromptSkill, SkillInfo, TaskRetirementEnding};
 use crate::bridge::access::{Access, Decision, DenyReason};
 use crate::bridge::command;
 use crate::bridge::core::SharedCore;
@@ -2738,7 +2738,7 @@ impl App {
         // §3). A Refused steer returned above and records nothing.
         self.cards_handle()
             .chains
-            .record_absorbed_supplement(session_id, &crate::backend::MessageId::new(cola_msg_id.clone()));
+            .record_absorbed_supplement(session_id, &MessageId::new(cola_msg_id.clone()));
         // The supplement landed below the live card: split the Card Chain at
         // this message (ADR-0043). The previous card is finalized with the
         // standard split header and keeps everything before the split; the
@@ -2854,14 +2854,18 @@ impl App {
                         );
                         // The retry is this message's first submission: record
                         // its id on the Turn Record before the split (ADR-0127).
-                        self.cards_handle().chains.record_absorbed_supplement(
-                            &session_id,
-                            &crate::backend::MessageId::new(cola_msg_id),
-                        );
+                        self.cards_handle()
+                            .chains
+                            .record_absorbed_supplement(&session_id, &MessageId::new(cola_msg_id));
                         return Ok(Some(self.finish_supplement(&session_id, &message_id, true).await));
                     }
                     SteerAnswer::Refused => {}
                     SteerAnswer::Unconfirmed => {
+                        // The answer may still have landed (ADR-0092), so the id
+                        // joins the Turn Record exactly as on the primary path.
+                        self.cards_handle()
+                            .chains
+                            .record_absorbed_supplement(&session_id, &MessageId::new(cola_msg_id));
                         return Ok(Some(
                             self.finish_supplement(&session_id, &message_id, false).await,
                         ));

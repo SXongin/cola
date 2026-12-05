@@ -337,6 +337,119 @@ async fn a_lost_contact_card_accepts_continue_after_an_absorbed_supplement() {
     );
 }
 
+/// A Wake/adopt/abandon-style out-of-turn ending stamps the card without a Turn
+/// finalize and without writing any Turn fact; the absorbed set still decides
+/// the Continue click.
+#[tokio::test]
+async fn an_out_of_turn_ending_keeps_continue_current_after_an_absorbed_supplement() {
+    let (_dir, app, backend, platform, gate) = error_card_app().await;
+    let cards = app.cards_handle();
+    let anchor = crate::backend::TurnAnchor {
+        message_id: crate::backend::MessageId::new(ANCHOR),
+        created_ms: 1_000,
+    };
+    cards
+        .chains
+        .record_absorbed_supplement("ses_test", &crate::backend::MessageId::new("msg_cola_supplement"));
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_supplement", 1_500, "补充一句"),
+    ])];
+    assert!(
+        Turn::apply_disposition_if_anchor(
+            backend.as_ref(),
+            &cards,
+            "ses_test",
+            &anchor,
+            &crate::bridge::turn::Disposition::Interrupted,
+        )
+        .await,
+        "the out-of-turn ending applied to the anchored card"
+    );
+    let turn = cards.chains.turn_record("ses_test").expect("the Turn Record");
+    assert_eq!(
+        turn.absorbed,
+        vec![crate::backend::MessageId::new("msg_cola_supplement")],
+        "no ending path rewrites the Turn"
+    );
+
+    let prompt_calls = backend.prompt_calls.clone();
+    let value = continue_value(&platform).await;
+    gate.add_permits(1);
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("正在继续..."));
+    wait_for("the Continue prompt", || async {
+        (prompt_calls.lock().await.len() >= 2).then_some(())
+    })
+    .await;
+    assert_eq!(
+        prompt_calls.lock().await.get(1).cloned(),
+        Some(CONTINUE_PROMPT.to_string()),
+        "an out-of-turn ending needs no Turn write: {:?}",
+        prompt_calls.lock().await
+    );
+}
+
+/// AC6's in-process shape: a genuinely new Turn captures its own anchor
+/// through the real route, replacing the record; the old card then refuses as
+/// stale when it is clicked in a process that no longer holds it.
+#[tokio::test]
+async fn a_new_turn_started_in_this_process_replaces_the_record_and_stales_the_old_card() {
+    let (_dir, app, backend, platform, gate) = error_card_app().await;
+    let value = continue_value(&platform).await;
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_second", 3_000, "再问一句"),
+        assistant(4_000, "回答"),
+    ])];
+    gate.add_permits(1);
+    Turn::run(
+        &app.turn_handles(),
+        context("ses_test", "再问一句", Some("msg_cola_second")),
+    )
+    .await
+    .unwrap();
+    wait_for("the new Turn's record", || async {
+        app.cards_handle()
+            .chains
+            .turn_record("ses_test")
+            .is_some_and(|turn| turn.anchor.message_id.as_str() == "msg_cola_second")
+            .then_some(())
+    })
+    .await;
+    let prompts = backend.prompt_calls.lock().await.len();
+    app.cards_handle().remove("ses_test").await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("这张卡已经过期，会话已经继续过了"),
+        "the new Turn replaced the record"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        prompts,
+        "the stale click submits nothing"
+    );
+}
+
 /// AC6 on a genuinely new Turn: a record naming another anchor refuses the old
 /// card even when the read still carries the clicked anchor as the sole user
 /// message.
