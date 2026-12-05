@@ -336,12 +336,13 @@ pub(crate) struct PromptContext {
     /// baseline across so the fresh card renders only the new attempt (#387).
     /// False for a fresh message.
     pub(crate) is_recovery: bool,
-    /// The Continue click's freshness anchor (ADR-0120, AC6): a recovery that
-    /// may submit only while this message is still the Session's newest user
-    /// message. The click decides on one read and submits later without
-    /// holding a guard, so `Turn::start` re-checks the anchor once the guard is
-    /// held — a newer message's finished Turn can otherwise be continued into.
-    /// `None` for a fresh message and the Unreceived resubmit.
+    /// The Continue click's freshness anchor (ADR-0120, AC6, ADR-0127): a
+    /// recovery that may submit only while the Session's durable **Turn
+    /// Record** still admits this anchor and the read. The click decides on one
+    /// read and submits later without holding a guard, so `Turn::start`
+    /// re-checks the anchor once the guard is held — a newer message's finished
+    /// Turn can otherwise be continued into. `None` for a fresh message and the
+    /// Unreceived resubmit.
     pub(crate) expected_anchor: Option<TurnAnchor>,
     pub(crate) requester_open_id: Option<String>,
     pub(crate) is_group: bool,
