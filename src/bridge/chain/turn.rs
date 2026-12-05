@@ -113,6 +113,10 @@ impl ChainRecords {
     /// anchor keeps it, so a split, a continuation or a Wake that continues the
     /// Turn never loses the Supplements it already took. Idempotent, and a
     /// no-op while the anchor stays the same.
+    ///
+    /// Any Supplement the steer accepted before this first read is drained
+    /// from the in-memory pending queue into the entry it creates — the startup
+    /// window where the run is live but its user message is not observed yet.
     pub(crate) fn record_turn_anchor(&self, session_id: &str, anchor: &TurnAnchor) {
         let mut state = self.lock();
         let client = state.client_id.clone();
@@ -122,14 +126,38 @@ impl ChainRecords {
             .get(&client, &session_id)
             .is_some_and(|record| &record.anchor == anchor)
         {
+            // The entry already exists (a split, a continuation or a later
+            // capture): ids queued since it was written still belong to it.
+            let pending = state
+                .pending_absorbed
+                .remove(&client, &session_id)
+                .unwrap_or_default();
+            let record = state
+                .turn
+                .get_mut(&client, &session_id)
+                .expect("the record's anchor just matched");
+            let mut changed = false;
+            for submitted in pending {
+                if !record.absorbed.contains(&submitted) {
+                    record.absorbed.push(submitted);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.write(&state);
+            }
             return;
         }
+        let absorbed = state
+            .pending_absorbed
+            .remove(&client, &session_id)
+            .unwrap_or_default();
         state.turn.insert(
             &client,
             &session_id,
             TurnRecord {
                 anchor: anchor.clone(),
-                absorbed: Vec::new(),
+                absorbed,
             },
         );
         self.write(&state);
@@ -138,16 +166,42 @@ impl ChainRecords {
     /// Add one **Absorbed Supplement** by the id cola submitted (ADR-0127 §3),
     /// immediately after the steer answers `Merged` or `Unconfirmed` and before
     /// the chain split. A `Refused` steer never calls this: it proves nothing
-    /// was submitted. A Turn with no record yet (its anchor has not been
-    /// captured) leaves the Supplement unrecorded — the documented safe
-    /// direction, since a stale continuation is worse than a re-send.
-    pub(crate) fn record_absorbed_supplement(&self, session_id: &str, submitted: &MessageId) {
+    /// was submitted.
+    ///
+    /// The id joins the record only when `turn_anchor` is the record's own
+    /// anchor — the live Turn's captured anchor. A Turn whose first read has not
+    /// captured it yet (or a new Turn still carrying the previous record) has no
+    /// entry to write, so the id waits in an in-memory queue that
+    /// [`Self::record_turn_anchor`] drains. A process that dies before that read
+    /// loses the queue — the same documented safe direction as a crash between
+    /// the Backend's acceptance and the durable write: the Supplement stays
+    /// unrecorded and the click refuses.
+    pub(crate) fn record_absorbed_supplement(
+        &self,
+        session_id: &str,
+        submitted: &MessageId,
+        turn_anchor: Option<&TurnAnchor>,
+    ) {
         let mut state = self.lock();
         let client = state.client_id.clone();
         let session_id = super::records::resolved_session(&state, session_id);
-        let Some(record) = state.turn.get_mut(&client, &session_id) else {
+        let matches = turn_anchor.is_some_and(|anchor| {
+            state
+                .turn
+                .get(&client, &session_id)
+                .is_some_and(|record| &record.anchor == anchor)
+        });
+        if !matches {
+            let pending = state.pending_absorbed.entry_mut(&client, &session_id);
+            if !pending.contains(submitted) {
+                pending.push(submitted.clone());
+            }
             return;
-        };
+        }
+        let record = state
+            .turn
+            .get_mut(&client, &session_id)
+            .expect("the record's anchor just matched");
         if record.absorbed.contains(submitted) {
             return;
         }
@@ -190,5 +244,6 @@ pub(super) fn migrate_v2(raw: &str, client_id: &str) -> Option<State> {
         owed: std::collections::HashMap::new(),
         renamed: ClientScoped::default(),
         turn: ClientScoped::default(),
+        pending_absorbed: ClientScoped::default(),
     })
 }
