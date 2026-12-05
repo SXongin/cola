@@ -1,3 +1,4 @@
+mod admission;
 mod disposition;
 mod flush;
 mod follow;
@@ -14,6 +15,8 @@ mod wake;
 /// types (ADR-0059, ADR-0071): defined in [`wake`] and re-exported here so
 /// every external `turn::…` path — `bridge/external.rs`, `chain/reconcile.rs`,
 /// `turn/state.rs`'s card session — is unchanged by the module split.
+pub(crate) use admission::AdmitOutcome;
+
 pub(crate) use wake::{
     ArmedTakeover, ContinuationFacts, ContinuationLine, ExternalCardLead, PreparedExternalRender,
     ProjectedSlice, WakeContinuation,
@@ -490,24 +493,6 @@ impl Turn {
         Self::lifecycle(handles, ctx, Some(admission)).await
     }
 
-    /// Claim the Session's in-flight guard for a Turn about to start (#1086,
-    /// ADR-0113), unless another prompt holds it — `None` means busy, nothing
-    /// claimed, and the caller still owns the message. This is the router's
-    /// admission step: taking the guard HERE, before the context is consumed,
-    /// is what lets a busy answer re-route the same message as a Supplement
-    /// instead of losing it to [`Self::start`]'s refusal.
-    pub(crate) async fn try_admit(
-        waits: &crate::bridge::handles::WaitsHandle,
-        session_id: &str,
-    ) -> Option<Admission> {
-        let mut inflight = waits.inflight.lock().await;
-        if inflight.contains(session_id) {
-            return None;
-        }
-        inflight.insert(session_id.to_string());
-        Some(Admission(()))
-    }
-
     async fn lifecycle(
         handles: &TurnHandles,
         ctx: PromptContext,
@@ -571,7 +556,10 @@ impl Turn {
     ) -> bool {
         match admission {
             Some(_) => true,
-            None => Self::try_admit(&handles.waits, session_id).await.is_some(),
+            None => matches!(
+                Self::try_admit(&handles.waits, session_id).await,
+                AdmitOutcome::Admitted(_)
+            ),
         }
     }
 

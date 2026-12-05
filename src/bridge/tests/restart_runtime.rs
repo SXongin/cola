@@ -158,6 +158,85 @@ async fn no_runtime_points_at_the_start_policy_and_starts_nothing() {
 }
 
 #[tokio::test]
+async fn no_runtime_with_a_never_policy_says_cola_will_not_start_one() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_restart(
+        RestartPlan::NoServer { may_start: false },
+        RestartOutcome::NoServer,
+    );
+    let (app, platform) = build_app(cfg, backend).await;
+
+    send_command_in(
+        &app,
+        "/restart-runtime",
+        key(),
+        "msg_restart",
+        ConversationKind::P2p,
+    )
+    .await;
+
+    let texts = replied_texts(&platform).await;
+    assert!(
+        texts.iter().any(|t| t.contains("start_server = \"never\"")),
+        "{texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_replayed_confirm_does_not_start_a_second_restart() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, _platform) = build_app(cfg, restartable_backend(RestartOutcome::Restarted)).await;
+
+    let click = || {
+        serde_json::json!({
+            "action": "restart_runtime",
+            "op": "confirm",
+            "chat_id": "chat_1",
+            "thread_id": "chat_1",
+        })
+    };
+    let first = app
+        .host_action_on_message(click(), "om_confirm")
+        .await
+        .expect("the first confirm is answered");
+    assert!(!first.card.expect("ack card").to_string().contains("已经在重启"));
+
+    let second = app
+        .host_action_on_message(click(), "om_confirm")
+        .await
+        .expect("the replay is answered");
+    let card = second.card.expect("the replay acks");
+    assert!(
+        card.to_string().contains("已经在重启 runtime 了"),
+        "the claim refuses a second restart: {card}"
+    );
+
+    // A cancel racing the running restart must not claim to have stopped it.
+    let cancel = app
+        .host_action_on_message(
+            serde_json::json!({
+                "action": "restart_runtime",
+                "op": "cancel",
+                "chat_id": "chat_1",
+                "thread_id": "chat_1",
+            }),
+            "om_confirm",
+        )
+        .await
+        .expect("the cancel is answered");
+    let card = cancel.card.expect("the cancel acks");
+    assert!(
+        card.to_string().contains("已经在重启 runtime 了"),
+        "a late cancel loses the claim: {card}"
+    );
+}
+
+#[tokio::test]
 async fn the_confirmation_cancel_closes_the_card_without_restarting() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
@@ -186,7 +265,9 @@ async fn the_confirmation_confirm_acks_the_recount_and_patches_the_outcome() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
-    let (app, platform) = build_app(cfg, restartable_backend(RestartOutcome::Restarted)).await;
+    let backend = restartable_backend(RestartOutcome::Restarted);
+    let restart_calls = backend.restart_calls.clone();
+    let (app, platform) = build_app(cfg, backend).await;
 
     let result = app
         .host_action_on_message(
@@ -207,29 +288,278 @@ async fn the_confirmation_confirm_acks_the_recount_and_patches_the_outcome() {
         "the recount says it is idle now: {ack}"
     );
 
-    // The restart itself is spawned (the service wait can exceed the ack
-    // budget); drive the same body directly and prove the outcome lands on the
-    // clicked card.
-    crate::bridge::restart::perform(
-        &app.flow_handles(),
-        crate::config::ClientKind::Opencode,
-        "om_confirm",
-    )
-    .await;
-    let patched = platform
-        .calls
-        .lock()
-        .await
-        .iter()
-        .find_map(|call| match call {
+    // The click spawns the restart; wait for it to reach the backend. Without
+    // this the ack assertion alone would pass even if the spawn were dropped.
+    for _ in 0..100 {
+        if restart_calls.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        restart_calls.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the confirm click executes the restart"
+    );
+
+    // The click spawns the restart and, after the ack budget, PATCHes the very
+    // card that was clicked. Wait for the real PATCH: this fails if the spawn
+    // is dropped, if it targets another message, or if it skips the wait.
+    let mut patched = None;
+    for _ in 0..200 {
+        patched = platform.calls.lock().await.iter().find_map(|call| match call {
             PlatformCall::UpdateMessage { message_id, card } if message_id == "om_confirm" => {
                 Some(card.clone())
             }
             _ => None,
-        })
-        .expect("the outcome is patched onto the clicked card");
+        });
+        if patched.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let patched = patched.expect("the spawned restart patches the clicked card");
     assert!(
         patched.to_string().contains("已重启 OpenCode 服务器"),
         "{patched}"
+    );
+}
+
+/// ADR-0128's admission guarantee: while the claim is held nothing is
+/// submitted, and the user is told to re-send rather than losing the message to
+/// a restart.
+#[tokio::test]
+async fn a_prompt_during_the_restart_is_refused_without_submitting() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, platform) = build_app(cfg, restartable_backend(RestartOutcome::Restarted)).await;
+    let claim = crate::bridge::restart::RestartClaim::take(&app.flow_handles())
+        .await
+        .expect("nothing else holds the claim");
+
+    app.handle_message(incoming(
+        "msg_prompt".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "hello".into(),
+        None,
+    ))
+    .await;
+
+    let texts = replied_texts(&platform).await;
+    assert!(
+        texts.iter().any(|t| t.contains("正在重启 runtime，请稍后再发")),
+        "{texts:?}"
+    );
+    assert!(
+        app.inflight.lock().await.is_empty(),
+        "the refused prompt claimed no in-flight guard"
+    );
+    drop(claim);
+}
+
+/// ADR-0128: a cancelled confirmation is remembered by card id, so a replayed
+/// confirm callback from that card cannot start the restart the user declined.
+#[tokio::test]
+async fn a_confirm_after_a_cancel_does_not_restart() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = restartable_backend(RestartOutcome::Restarted);
+    let restart_calls = backend.restart_calls.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+
+    let click = |op: &str| {
+        serde_json::json!({
+            "action": "restart_runtime",
+            "op": op,
+            "chat_id": "chat_1",
+            "thread_id": "chat_1",
+        })
+    };
+    let cancel = app
+        .host_action_on_message(click("cancel"), "om_cancelled")
+        .await
+        .expect("the cancel is answered");
+    assert!(
+        cancel
+            .card
+            .expect("cancel replaces the card")
+            .to_string()
+            .contains("已取消重启。")
+    );
+
+    let replay = app
+        .host_action_on_message(click("confirm"), "om_cancelled")
+        .await
+        .expect("the replayed confirm is answered");
+    assert!(
+        replay
+            .card
+            .expect("the replay acks")
+            .to_string()
+            .contains("已取消重启。"),
+        "the cancelled card stays cancelled"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        restart_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a cancelled confirmation never starts a restart"
+    );
+}
+
+/// ADR-0128: a pending request that renders on its own standalone card is
+/// counted too — the restart kills it just the same, and it has no inline
+/// block on a live card.
+#[tokio::test]
+async fn the_confirmation_counts_a_standalone_request() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, platform) = build_app(cfg, restartable_backend(RestartOutcome::Restarted)).await;
+    app.flow_handles()
+        .requests
+        .permission
+        .sent_cards
+        .lock()
+        .await
+        .insert(
+            "req_perm".into(),
+            crate::bridge::request::flow::SentCard {
+                message_id: "om_perm".into(),
+                summary: "run `cargo test`".into(),
+                directory: "/tmp/aa".into(),
+                session_id: "ses_1".into(),
+                session_title: String::new(),
+            },
+        );
+
+    send_command_in(
+        &app,
+        "/restart-runtime",
+        key(),
+        "msg_restart",
+        ConversationKind::P2p,
+    )
+    .await;
+
+    let card = posted_card(&platform)
+        .await
+        .expect("the pending request asks first");
+    assert!(
+        card.to_string().contains("1 个待回答请求"),
+        "the standalone request is counted: {card}"
+    );
+}
+
+/// ADR-0128: the card's decision outlives the restart. A replayed confirm that
+/// arrives after the restart finished — but before its outcome replaced the
+/// buttons — must not start a second one.
+#[tokio::test]
+async fn a_replay_after_the_restart_finished_starts_nothing() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = restartable_backend(RestartOutcome::Restarted);
+    let restart_calls = backend.restart_calls.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+
+    let confirm = || {
+        serde_json::json!({
+            "action": "restart_runtime",
+            "op": "confirm",
+            "chat_id": "chat_1",
+            "thread_id": "chat_1",
+        })
+    };
+    app.host_action_on_message(confirm(), "om_card")
+        .await
+        .expect("the first confirm is answered");
+    for _ in 0..100 {
+        if restart_calls.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        restart_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the first click restarted once"
+    );
+
+    let replay = app
+        .host_action_on_message(confirm(), "om_card")
+        .await
+        .expect("the replay is answered");
+    assert!(
+        replay
+            .card
+            .expect("the replay acks")
+            .to_string()
+            .contains("已经在重启 runtime 了"),
+        "the finished card is still terminal"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        restart_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the replay starts nothing"
+    );
+}
+
+/// ADR-0128: a card whose confirm lost the global claim (another card's restart
+/// is running) is closed too, so its own redelivery cannot start a restart once
+/// that claim is free.
+#[tokio::test]
+async fn a_card_that_lost_the_claim_stays_closed() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = restartable_backend(RestartOutcome::Restarted);
+    let restart_calls = backend.restart_calls.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+    let claim = crate::bridge::restart::RestartClaim::take(&app.flow_handles())
+        .await
+        .expect("the test holds the claim");
+
+    let click = || {
+        serde_json::json!({
+            "action": "restart_runtime",
+            "op": "confirm",
+            "chat_id": "chat_1",
+            "thread_id": "chat_1",
+        })
+    };
+    let lost = app
+        .host_action_on_message(click(), "om_second")
+        .await
+        .expect("the losing confirm is answered");
+    assert!(
+        lost.card
+            .expect("the losing card acks")
+            .to_string()
+            .contains("已经在重启 runtime 了")
+    );
+    drop(claim);
+
+    let replay = app
+        .host_action_on_message(click(), "om_second")
+        .await
+        .expect("the replay is answered");
+    assert!(
+        replay
+            .card
+            .expect("the replay acks")
+            .to_string()
+            .contains("已经在重启 runtime 了"),
+        "the closed card stays closed after the claim is free"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        restart_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the lost card never starts a restart"
     );
 }

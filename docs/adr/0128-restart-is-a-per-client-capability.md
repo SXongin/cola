@@ -46,6 +46,12 @@ process, ADR-0090 decision 5), now stated honestly. `/restart-opencode` stays as
 a **hidden alias**: it parses, and `/help restart-opencode` still answers, but it
 is not listed in the help index — a new reader learns one name.
 
+"May touch" is not "owns": the V2 Shared Service is restartable without being an
+**Owned Server**, because `opencode service restart` is its own supported path
+(ADR-0085), and a service started outside cola is still restartable that way.
+The copy says so; what remains never-touched is a **Coexistent Server** and
+Codex's daemon.
+
 **2. The surface is a capability, not a promise.** Every Agent Client can answer
 the command; the answer may be that the runtime is not cola's to restart.
 `RestartOutcome` keeps its four neutral variants (`Restarted`,
@@ -55,10 +61,21 @@ no client needs one today, and neutral DTOs are earned from a real producer
 
 **3. Plan before act.** `ServerLifecycle::restart_plan` answers, with no side
 effects, whether the runtime is restartable (`Restartable`, `NotOwned`,
-`NoServer`); `restart_server` only executes a plan it is given and still
-re-verifies ownership against the live process at execution time (a pid recycled
-or a server replaced between the plan and the click is never killed). The bridge
+`NoServer`). It is a **pre-flight answer, not a held reservation**: when the act
+runs, `restart_server` re-derives the plan from a fresh scan and re-verifies
+ownership against the live process, so a runtime that started, exited or was
+replaced in between is treated as it is now, never as the stale plan — a pid
+recycled or a record that no longer matches is never signalled. The bridge
 therefore tells the user "not mine" before it asks for confirmation, never after.
+
+The gap is real and accepted: a confirmation card can sit for minutes, and the
+canonical server can change under it. Between two restartable classes (an Owned
+Server and the Shared Service) the command's scope is the client's runtime, not
+a pid, so the current canonical runtime is the one restarted; if what appeared is
+someone else's (a Coexistent server) the act answers `NotOwned`, and if nothing
+is left it answers `NoServer`. A plan token that pinned the pid was considered
+and rejected: it needs a fifth outcome for "the runtime changed", and turning a
+canonical hand-off into an error is worse than doing what the command means.
 
 **4. A restart never starts.** `NoServer` reports the absence and points at the
 existing start paths — Lazy Start (ADR-0013) and the client's `start_server`
@@ -70,16 +87,36 @@ work.** A restart ends every in-flight Turn, drops pending questions and
 permissions, and kills live background runs. When cola is idle it restarts
 immediately. When it is not, it posts one confirmation card carrying cola-wide
 counts — live Turns, pending requests, live runs — plus the blind spot: other
-clients on the same runtime may be interrupted in ways cola cannot see. The card
+clients on the same runtime may be interrupted in ways cola cannot see. A
+pending request counts whether it renders on a standalone card or inline on a
+live one (the same request has exactly one surface). The card
 is a snapshot ("发起时的状态") and the click recomputes: idle now means restart
 with 「已无进行中的回合」, anything else means proceed as clicked. There is no
 hard expiry — a click always has an outcome.
+
+The count is not a snapshot over admission: the restart **claim** sets a flag
+under the same lock `Turn::try_admit` reads it under, so a Turn that passes
+admission before the claim is visible to the recount, and one that arrives after
+is refused with 「正在重启 runtime，请稍后再发」. Without that, a message handled
+in the same instant could be killed by a restart that promised an idle runtime.
+One claim exists at a time, so a replayed click or a second command changes
+nothing.
+
+The card's outcome is PATCHed only after the callback's ack budget has passed:
+Feishu restores the pre-click card when the ack lands, so a result written
+inside the handler would be overwritten (pitfall `card-repaints`). The card's
+own message id records what it decided — `Cancelled`, or `Running` once it
+started a restart — for ten minutes, so a replayed callback can neither reverse
+nor repeat the click, including one that arrives after the restart finished but
+before its outcome replaced the buttons.
 
 **6. Copy belongs to the bridge, per client.** `RestartOutcome` carries no
 user-facing string. The bridge assembles the reply from the active `ClientKind`,
 naming the Runtime and, where one exists, the exact manual command
 (`codex app-server daemon restart`; a Coexistent OpenCode server names the tool
-that started it).
+that started it). A `NoServer` outcome is re-planned before the reply, because
+the runtime can vanish between the plan and the act and the reply must not claim
+`start_server = "never"` when it is `auto`.
 
 ## Consequences
 

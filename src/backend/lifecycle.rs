@@ -200,8 +200,9 @@ pub enum TurnProbe {
     NotAttempted { detail: String },
 }
 
-/// `/restart-runtime`'s neutral outcome (ADR-0085: only a runtime cola started
-/// may be restarted).
+/// `/restart-runtime`'s neutral outcome. A runtime is restartable when cola may
+/// touch it — one it started, or the V2 Shared Service through its own
+/// `opencode service restart` (ADR-0085), which cola does not own (ADR-0128).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestartOutcome {
     /// An Owned server was restarted.
@@ -295,8 +296,9 @@ pub trait ServerLifecycle: Send + Sync {
         Ok(RestartPlan::NoServer { may_start: false })
     }
 
-    /// Restart the runtime **only when this client owns it**. Default: no
-    /// server to restart (only an Owned Server may ever be touched).
+    /// Restart the runtime **only where cola may touch it** (an Owned Server,
+    /// or the V2 Shared Service through its own CLI — ADR-0085/0128). Default:
+    /// no server to restart.
     async fn restart_server(&self) -> Result<RestartOutcome> {
         Ok(RestartOutcome::NoServer)
     }

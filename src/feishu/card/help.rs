@@ -84,7 +84,7 @@ pub fn build_help_card() -> serde_json::Value {
             &[
                 ("/help [命令]", "全部命令，或单命令详情"),
                 ("/restart", "重启 cola"),
-                ("/restart-runtime", "重启当前 runtime（仅 cola 拥有的）"),
+                ("/restart-runtime", "重启当前 runtime（自有或 V2 托管服务）"),
                 ("/update", "检查并应用自更新"),
                 (
                     "/version",

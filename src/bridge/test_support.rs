@@ -2310,6 +2310,9 @@ pub struct MockBackend {
     pub restart_plan: std::sync::Arc<std::sync::Mutex<Option<crate::backend::RestartPlan>>>,
     /// What the scripted restart answers once a confirmed click executes it.
     pub restart_outcome: std::sync::Arc<std::sync::Mutex<Option<crate::backend::RestartOutcome>>>,
+    /// How many times `restart_server` was actually executed: a command test
+    /// proves the click spawned the restart, not just that it acked.
+    pub restart_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MockBackend {
@@ -2318,6 +2321,7 @@ impl MockBackend {
             parts,
             restart_plan: std::sync::Arc::new(std::sync::Mutex::new(None)),
             restart_outcome: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            restart_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             permissions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             hang_list_permissions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             hang_list_questions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -4837,6 +4841,8 @@ impl crate::backend::ServerLifecycle for MockBackend {
     }
 
     async fn restart_server(&self) -> crate::error::Result<crate::backend::RestartOutcome> {
+        self.restart_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self
             .restart_outcome
             .lock()

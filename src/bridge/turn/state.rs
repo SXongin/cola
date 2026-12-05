@@ -927,6 +927,13 @@ impl CardSession {
         self.acc.ledger.len()
     }
 
+    /// The unanswered Question/Permission request ids rendered INLINE on this
+    /// card (ADR-0128): those have no standalone card, so the restart's
+    /// confirmation must count them from here.
+    pub(crate) fn live_request_ids(&self) -> Vec<&str> {
+        self.acc.live_request_ids()
+    }
+
     /// This session's chain identity (see the field's docs).
     pub(super) fn chain_id(&self) -> u64 {
         self.chain_id
@@ -9502,6 +9509,46 @@ mod tests {
         // Resolving the request leaves its receipt behind — no controls.
         assert!(acc.dismiss_interaction("q"));
         assert!(!acc.awaits_typed_answer());
+    }
+
+    /// ADR-0128: the restart's confirmation counts a pending request whether it
+    /// renders on a live card (inline) or as a standalone card, so the card's
+    /// own unanswered blocks are a source of that count.
+    #[test]
+    fn live_request_ids_list_the_cards_unanswered_blocks() {
+        let mut acc = StreamAccumulator::new("test");
+        acc.add_interaction(pending_permission_block());
+        acc.add_interaction(pending_question_block());
+        let card = CardSession::new(acc, None);
+        assert_eq!(card.live_request_ids().len(), 2);
+    }
+
+    /// ADR-0128: a live ledger row is what a runtime restart kills, so the
+    /// confirmation's run count is the card's live rows — and an empty ledger
+    /// (a finished chain) counts nothing.
+    #[test]
+    fn live_run_count_is_the_cards_live_ledger_rows() {
+        let acc = StreamAccumulator::new("test");
+        let card = CardSession::new(acc, None);
+        assert_eq!(card.live_run_count(), 0);
+        // `acc` moved into the card; build another with a row instead.
+        let mut acc = StreamAccumulator::new("test");
+        acc.set_ledger(
+            vec![TaskLedgerRow {
+                kind: TaskKind::Shell,
+                render_elapsed: true,
+                child_job: None,
+                label: Some("npm run build".into()),
+                started_at: None,
+                unconfirmed: false,
+                activity: None,
+                output: None,
+            }],
+            0,
+            LedgerCadence::Minute,
+        );
+        let card = CardSession::new(acc, None);
+        assert_eq!(card.live_run_count(), 1);
     }
 
     /// ADR-0120 §4 (#1241): a question block on an ended card renders no input,

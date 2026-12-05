@@ -926,7 +926,7 @@ pub fn command_help(name: &str) -> Option<String> {
             "/restart\nRestart cola itself, keeping startup args and the log redirect. The new process takes over the singleton lock (passes --replace). Under a systemd unit cola exits and lets `Restart=on-failure` bring it back; elsewhere it re-execs. cola announces in this chat when it's back."
         }
         "restart-runtime" => {
-            "/restart-runtime\nRestart the active Agent Client's runtime. cola restarts only a runtime it started: an Owned OpenCode server, or the V2 managed service (`serve --service`) through `opencode service restart`. A Coexistent server is another tool's; a Codex app-server daemon is never restarted (run `codex app-server daemon restart` yourself).\nWhen cola is busy, it posts a confirmation card first: a restart ends in-flight turns, drops pending questions/permissions and kills live background tasks. No runtime is started by this command — an absent runtime is started by the next message under `start_server`.\n`/restart-opencode` is an old alias for the same command."
+            "/restart-runtime\nRestart the active Agent Client's runtime where cola may touch it: an OpenCode server cola started, or the V2 Shared Service (`serve --service`) through its own `opencode service restart` (cola does not own that service, but its CLI is the supported restart path). A Coexistent server is another tool's; a Codex app-server daemon is never restarted (run `codex app-server daemon restart` yourself).\nWhen cola is busy, it posts a confirmation card first: a restart ends in-flight turns, drops pending questions/permissions and kills live background tasks. No runtime is started by this command — an absent runtime is started by the next message under `start_server`.\n`/restart-opencode` is an old alias for the same command."
         }
         "restart-opencode" => {
             "/restart-opencode\nAlias for `/restart-runtime` (the neutral name, ADR-0128). Restart the active Agent Client's runtime, only when cola owns it."
@@ -1608,40 +1608,54 @@ async fn handle_restart_runtime(
     use crate::backend::RestartPlan;
     use crate::bridge::restart;
 
-    let kind = handles.flow.backend.client_kind();
-    match handles.flow.backend.restart_plan().await {
+    let flow = &handles.flow;
+    let kind = flow.backend.client_kind();
+    match flow.backend.restart_plan().await {
         Ok(RestartPlan::Restartable) => {
-            let interruption = restart::count(&handles.flow).await;
+            // The claim closes admission before the recount, so the restart
+            // cannot kill a Turn the count never saw (ADR-0128).
+            let Some(claim) = restart::RestartClaim::take(flow).await else {
+                flow.platform
+                    .reply_text(message_id, "♻️ 已经在重启 runtime 了，稍候…")
+                    .await?;
+                return Ok(());
+            };
+            let interruption = restart::count(flow).await;
             if interruption.is_empty() {
-                let text = match restart::execute(&handles.flow).await {
-                    Ok(outcome) => restart::outcome_text(kind, outcome),
+                let text = match restart::execute(flow).await {
+                    Ok(outcome) => restart::outcome_text(flow, kind, outcome).await,
                     Err(e) => {
                         tracing::error!("restart runtime failed: {e}");
                         format!("重启失败：{e}")
                     }
                 };
-                handles.flow.platform.reply_text(message_id, &text).await?;
+                drop(claim);
+                flow.platform.reply_text(message_id, &text).await?;
                 return Ok(());
             }
-            // Busy: the card is the confirmation (ADR-0128 decision 5).
+            // Busy: release the claim while the card waits for its click — the
+            // click takes its own claim and recounts then.
+            drop(claim);
             let card =
                 crate::feishu::card::restart::build_confirm_card(kind, &interruption.sentence(), thread_key);
-            handles.flow.platform.reply_card(message_id, &card).await?;
+            flow.platform.reply_card(message_id, &card).await?;
             Ok(())
         }
-        Ok(plan) => {
-            handles
-                .flow
-                .platform
-                .reply_text(message_id, &restart::plan_text(kind, plan))
+        Ok(RestartPlan::NotOwned) => {
+            flow.platform
+                .reply_text(message_id, &restart::not_owned_text(kind))
+                .await?;
+            Ok(())
+        }
+        Ok(RestartPlan::NoServer { may_start }) => {
+            flow.platform
+                .reply_text(message_id, &restart::no_runtime_text(kind, may_start))
                 .await?;
             Ok(())
         }
         Err(e) => {
             tracing::error!("restart plan failed: {e}");
-            handles
-                .flow
-                .platform
+            flow.platform
                 .reply_text(message_id, &format!("重启失败：{e}"))
                 .await?;
             Ok(())
