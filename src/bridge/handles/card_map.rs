@@ -53,6 +53,13 @@ pub(crate) struct CardMap {
 }
 
 impl CardMap {
+    /// The cola-wide live-run count (ADR-0128): one restart kills every live
+    /// ledger row on every chain, so the confirmation's number is this sum. The
+    /// map-wide door's other named caller.
+    pub(crate) async fn live_run_count(&self) -> usize {
+        self.with_map(|map| map.values().map(CardSession::live_run_count).sum())
+            .await
+    }
     /// An empty card map.
     pub(crate) fn new() -> Self {
         Self::default()
@@ -156,6 +163,11 @@ impl CardsHandle {
     /// [`CardMap::remove`] for the handle's own map.
     pub(crate) async fn remove(&self, session_id: &str) -> Option<CardSession> {
         self.cards.remove(session_id).await
+    }
+
+    /// [`CardMap::live_run_count`] for the handle's own map.
+    pub(crate) async fn live_run_count(&self) -> usize {
+        self.cards.live_run_count().await
     }
 
     /// [`CardMap::with_map`] for the handle's own map.

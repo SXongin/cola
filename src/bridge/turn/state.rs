@@ -920,6 +920,13 @@ impl CardSession {
         }
     }
 
+    /// The live Background Task rows this chain's card shows (ADR-0128): what a
+    /// runtime restart would kill. A terminal card's ledger is empty, so a
+    /// finished chain never inflates the count.
+    pub(crate) fn live_run_count(&self) -> usize {
+        self.acc.ledger.len()
+    }
+
     /// This session's chain identity (see the field's docs).
     pub(super) fn chain_id(&self) -> u64 {
         self.chain_id

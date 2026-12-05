@@ -599,7 +599,7 @@ pub fn service_start_command() -> SpawnCommand {
 /// Record the pid of the OpenCode server cola just spawned.
 ///
 /// The record lives at `layout.self_spawned_pid()`. It is written when cola
-/// starts its own server and read by `/restart-opencode` to decide whether cola
+/// starts its own server and read by `/restart-runtime` to decide whether cola
 /// owns the running server and may restart it. Persisted so cola still
 /// recognises its own server after a `/restart` of cola itself.
 pub fn record_self_spawned(layout: &StateLayout, pid: i32) {
@@ -668,7 +668,7 @@ fn is_live_opencode_serve(pid: i32) -> bool {
 
 /// Spawn an `opencode serve` on the default store (same semantics as main's
 /// self-start), record its pid, and return it. Used both at cola startup and by
-/// `/restart-opencode` to re-raise the server cola owns.
+/// `/restart-runtime` to re-raise the server cola owns.
 pub fn spawn_self_server(layout: &StateLayout, port: u16, password: &str) -> anyhow::Result<i32> {
     let cmd = self_start_command(port, password);
     let mut child = std::process::Command::new("opencode");
@@ -1450,7 +1450,7 @@ impl<H: ServiceHost> ServerStarter for OpencodeStarter<H> {
 /// generation by probing (the `opencode` binary may be the V1 or the V2 lineage,
 /// spec #364 §2).
 ///
-/// Used at boot (`eager`) and by Lazy Start (`auto`); `/restart-opencode`
+/// Used at boot (`eager`) and by Lazy Start (`auto`); `/restart-runtime`
 /// re-raises through [`spawn_self_server`] and the reconnect loop's own
 /// re-probe. The result is a [`ResolvedServer`] like any other — a Shared
 /// Service and an Owned Server are both just the endpoint cola attaches to
@@ -1574,7 +1574,7 @@ async fn resolve_spawned_server_over(
     }
 }
 
-/// Outcome of `/restart-opencode`.
+/// Outcome of `/restart-runtime`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestartOutcome {
     /// The running server was cola's own and has been restarted.
@@ -1587,11 +1587,11 @@ pub enum RestartOutcome {
     NotOwned,
 }
 
-/// What `/restart-opencode` may do, decided purely from a scan. Follows the
+/// What `/restart-runtime` may do, decided purely from a scan. Follows the
 /// canonical pick: cola restarts the server it is attached to (or would attach
 /// to), never a lower-priority one it is about to yield.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RestartPlan {
+pub(crate) enum RestartPlan {
     /// Restart the V2 Shared Service via the `opencode service` CLI. `pid` is
     /// the daemon the plan selected — its environment names the state home the
     /// CLI must operate in, and it is the process the wait must see replaced.
@@ -1611,7 +1611,7 @@ enum RestartPlan {
 /// `[opencode] url` tiebreaker [`pick_server`] applies, so the plan restarts
 /// the SAME canonical server cola is attached to (spec #809: "同类多个：配置的
 /// `[opencode] url` 端口优先，否则端口最小"; ADR-0085).
-fn restart_plan(
+pub(crate) fn restart_plan(
     candidates: &[ServerCandidate],
     preferred_port: Option<u16>,
     self_pid: Option<i32>,
@@ -1633,7 +1633,7 @@ fn restart_plan(
     }
 }
 
-/// How long `/restart-opencode` waits for the managed service to serve again.
+/// How long `/restart-runtime` waits for the managed service to serve again.
 const SERVICE_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long the `opencode service restart` CLI itself may take before it is
@@ -1777,7 +1777,7 @@ async fn restart_managed_service(
 /// Run `opencode service restart` and wait for it, bounded by `timeout`.
 ///
 /// The CLI is a child process like any other: if it stalls, an unbounded
-/// `.status()`/`wait()` would hold `/restart-opencode` before it ever reaches
+/// `.status()`/`wait()` would hold `/restart-runtime` before it ever reaches
 /// the bounded service wait (or replies). On timeout the child is killed AND
 /// reaped (`Child::kill` waits it out) and a clear error is returned; a
 /// non-zero exit is still reported as before. `kill_on_drop` covers the one
@@ -2154,7 +2154,7 @@ mod tests {
 
     /// The restart follows the SAME canonical pick as the attach, preferred
     /// port included: with two Shared Services and `[opencode] url` naming the
-    /// higher port, `/restart-opencode` must restart the one cola is attached
+    /// higher port, `/restart-runtime` must restart the one cola is attached
     /// to, not the lower-port sibling (spec #809: "同类多个：配置的
     /// `[opencode] url` 端口优先，否则端口最小"; ADR-0085).
     #[test]
@@ -2187,7 +2187,7 @@ mod tests {
     }
 
     /// A `service restart` CLI that stalls must be killed and reaped at its
-    /// bound, not waited on forever: `/restart-opencode` still owes the caller
+    /// bound, not waited on forever: `/restart-runtime` still owes the caller
     /// the bounded service wait and a reply.
     #[cfg(unix)]
     #[tokio::test]

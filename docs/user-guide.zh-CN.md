@@ -794,7 +794,7 @@ daemon（并非 cola 所有）上创建一个临时线程并发起最小回合�
 | `#<id> [#<id> …] [text]` | 把 OpenCode 技能加载进本条消息的提示词（如 `#implement-spec 644`）；整段消息原样提交，匹配不到技能的 `#<id>` 原样保留为正文（`#644`、`C#caveman`、`##foreman` 都不是技能记号）。裸 `/skill` 打开技能选择卡片——可按 id/名称/描述搜索、每页 20 个翻页——`/skill <id>` 是别名，用于 `#` 形式打不出的 id（`2fa-helper`、`web_scrape`） |
 | `/autoaccept [on\|off]` | 查看/切换本会话是否自动放行工具权限请求。所有请求都会在未查看的情况下批准，包括卡片无法完整显示的目标（例如过长的命令）；这类批准会连同请求 id 与目标长度记入日志 |
 | `/restart` | 重启 cola（保留启动参数与日志重定向） |
-| `/restart-opencode` | 重启 OpenCode 服务器（cola 自有的服务器或 V2 Shared Service） |
+| `/restart-runtime` | 重启当前 Agent Client 的 runtime（仅 cola 拥有的：OpenCode Owned Server 或 V2 Shared Service；`/restart-opencode` 是别名）。不归 cola 管的 runtime——其他工具的服务器、Codex 的 app-server daemon——永不重启。cola 忙时会先弹一张确认卡 |
 | `/update` | 按安装渠道更新 cola（GitHub Releases 自更新，或 `cargo install`/`cargo binstall` 安装的 cargo 命令） |
 | `/version` | 显示 cola 版本与构建来源（release / crates.io / dev 构建） |
 | `/status` | 显示当前模型/等级、下一条新消息的待应用选择，以及一段简短的会话摘要 |
@@ -903,8 +903,13 @@ daemon（并非 cola 所有）上创建一个临时线程并发起最小回合�
   消息实际将运行的模型（会话
   自身的选择，否则 `[opencode] model`，否则服务器记录的值）。`/compact` 与
   `/stop` 需要真实会话，对待建状态保持它们的「还没有会话」回复。
-- `/restart-opencode` 会重启 Owned Server 或 V2 Shared Service（`opencode service
-  restart`）；由其他工具启动的服务器不会被动（`NotOwned`）。
+- `/restart-runtime` 只在 cola 拥有该 runtime 时才重启：OpenCode 的 Owned
+  Server，或 V2 Shared Service（`opencode service restart`）。由其他工具启动的
+  服务器不会被动（`NotOwned`），Codex 的 app-server daemon 永不重启——请自己
+  运行 `codex app-server daemon restart`。没有 runtime 时命令只报告、不启动；
+  下一条消息会按 `start_server` 启动一个。cola 忙时会先弹一张确认卡：重启会中断
+  正在进行的回合、丢弃待回答的问题与授权，并杀掉后台任务（`/restart-opencode`
+  是同一条命令的旧别名）。
 - 话题规则：在已绑定会话的话题里，`/switch`、`/switch <关键词>`、`/switch
   <id> --force`、`/new`、`/dir` 与 `/sub attach` 会被拒绝——请回到主聊天操作。
   `/switch forget` 是唯一例外：它只解绑、不选会话，所以已绑定话题正是它该用、

@@ -84,7 +84,7 @@ pub fn build_help_card() -> serde_json::Value {
             &[
                 ("/help [命令]", "全部命令，或单命令详情"),
                 ("/restart", "重启 cola"),
-                ("/restart-opencode", "重启 OpenCode 服务器（仅 cola 启动的）"),
+                ("/restart-runtime", "重启当前 runtime（仅 cola 拥有的）"),
                 ("/update", "检查并应用自更新"),
                 (
                     "/version",
@@ -143,7 +143,7 @@ mod tests {
             "/mcp",
             "/help",
             "/restart",
-            "/restart-opencode",
+            "/restart-runtime",
             "/update",
             "/version",
         ] {

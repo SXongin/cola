@@ -2471,7 +2471,7 @@ impl App {
         // when none exists (unless `start_server = "never"`). Serverless means
         // the bot has no OpenCode to answer with — tell the user instead of
         // failing silently inside the prompt flow. Commands never trigger this
-        // (so `/restart-opencode` still reports NoServer/NotOwned properly),
+        // (so `/restart-runtime` still reports NoServer/NotOwned properly),
         // with `/skill` the one prompt-like exception (see
         // [`Self::handle_skill_command`]).
         if !self.ensure_server_for(&message_id).await {

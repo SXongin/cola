@@ -17,6 +17,7 @@ pub mod question;
 pub mod reminder;
 pub(crate) mod repo_diff;
 pub mod request;
+pub(crate) mod restart;
 pub(crate) mod runtime;
 pub mod session;
 pub(crate) mod session_gates;

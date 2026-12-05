@@ -2305,12 +2305,19 @@ pub struct MockBackend {
     /// time the Turn reads the turn (ADR-0056). An empty id falls back to the
     /// historical `msg_user`.
     prompts: std::sync::Mutex<Vec<(String, String)>>,
+    /// `/restart-runtime`'s pure plan, scripted by [`Self::with_restart`]; the
+    /// neutral default is "nothing to restart".
+    pub restart_plan: std::sync::Arc<std::sync::Mutex<Option<crate::backend::RestartPlan>>>,
+    /// What the scripted restart answers once a confirmed click executes it.
+    pub restart_outcome: std::sync::Arc<std::sync::Mutex<Option<crate::backend::RestartOutcome>>>,
 }
 
 impl MockBackend {
     pub fn new(parts: Vec<Part>) -> Self {
         Self {
             parts,
+            restart_plan: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            restart_outcome: std::sync::Arc::new(std::sync::Mutex::new(None)),
             permissions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             hang_list_permissions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             hang_list_questions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2677,6 +2684,18 @@ impl MockBackend {
     /// Scenario: `list_models` serves `models`.
     pub(crate) fn with_models(&mut self, models: Vec<crate::backend::types::ProviderModels>) -> &mut Self {
         self.provider_models = models;
+        self
+    }
+
+    /// Scenario: `/restart-runtime` reads `plan`, and a confirmed click's
+    /// execution answers `outcome` (ADR-0128).
+    pub(crate) fn with_restart(
+        &mut self,
+        plan: crate::backend::RestartPlan,
+        outcome: crate::backend::RestartOutcome,
+    ) -> &mut Self {
+        *self.restart_plan.lock().unwrap() = Some(plan);
+        *self.restart_outcome.lock().unwrap() = Some(outcome);
         self
     }
 
@@ -3513,6 +3532,12 @@ impl crate::backend::Backend for MockBackend {
     /// [`Self::with_child_only_runs`].
     fn capabilities(&self) -> crate::backend::AgentCapabilities {
         self.capabilities
+    }
+
+    /// OpenCode-shaped by default, like the rest of the mock's defaults; a test
+    /// that needs Codex copy sets it.
+    fn client_kind(&self) -> crate::config::ClientKind {
+        crate::config::ClientKind::Opencode
     }
 
     fn new_session_input(&self, directory: Option<&str>) -> crate::backend::types::CreateSessionInput {
@@ -4801,6 +4826,22 @@ impl crate::backend::ServerLifecycle for MockBackend {
 
     async fn client_report(&self) -> Option<crate::backend::lifecycle::ClientReport> {
         self.client_report.clone()
+    }
+
+    async fn restart_plan(&self) -> crate::error::Result<crate::backend::RestartPlan> {
+        Ok(self
+            .restart_plan
+            .lock()
+            .unwrap()
+            .unwrap_or(crate::backend::RestartPlan::NoServer { may_start: false }))
+    }
+
+    async fn restart_server(&self) -> crate::error::Result<crate::backend::RestartOutcome> {
+        Ok(self
+            .restart_outcome
+            .lock()
+            .unwrap()
+            .unwrap_or(crate::backend::RestartOutcome::NoServer))
     }
 
     async fn probe_turn(&self) -> crate::backend::lifecycle::TurnProbe {

@@ -28,7 +28,7 @@ pub mod turn_diff;
 pub mod types;
 
 pub(crate) use lifecycle::wait_for_server_ready;
-pub use lifecycle::{AttachOutcome, EnsureAttached, RestartOutcome, ServerLifecycle};
+pub use lifecycle::{AttachOutcome, EnsureAttached, RestartOutcome, RestartPlan, ServerLifecycle};
 pub use types::{
     AgentCapabilities, ChildAgentMode, PERMISSION_BODY_MAX_CHARS, PERMISSION_TARGET_MAX_CHARS, PlanMode,
     QuestionMode, UsageMode,
@@ -646,6 +646,12 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         "Agent Client"
     }
 
+    /// The adapter this Agent Client selects (ADR-0090 decision 1). The bridge
+    /// needs it for the few sentences and remedies that genuinely differ per
+    /// kind — `/restart-runtime`'s runtime noun and manual command (ADR-0128).
+    /// Every card surface still asks [`Self::capabilities`], never this.
+    fn client_kind(&self) -> crate::config::ClientKind;
+
     /// How to get this client's backend running by hand, for the
     /// `start_server = "never"` message. The adapter owns the remedy it can
     /// actually recommend.
@@ -1140,6 +1146,12 @@ mod core_only_client {
             // The neutral core owns no optional surface; a real client wraps it
             // and states its own axes.
             AgentCapabilities::none()
+        }
+
+        fn client_kind(&self) -> crate::config::ClientKind {
+            // The core is not a client kind of its own; the legacy default is
+            // the honest answer for a shell with no adapter behind it.
+            crate::config::ClientKind::Opencode
         }
 
         fn new_session_input(&self, directory: Option<&str>) -> CreateSessionInput {

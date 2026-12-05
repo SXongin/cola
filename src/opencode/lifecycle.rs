@@ -21,7 +21,7 @@ use async_trait::async_trait;
 
 use crate::backend::lifecycle::{
     AttachOutcome, AttachmentStatus, Capability, ClientReport, ClientState, EnsureAttached, OtherServer,
-    RestartOutcome, ServerLifecycle,
+    RestartOutcome, RestartPlan, ServerLifecycle,
 };
 use crate::backend::wait_for_server_ready;
 use crate::config::{ServerStartPolicy, port_from_url};
@@ -517,6 +517,28 @@ impl ServerLifecycle for OpenCodeBackend {
     /// [`Self::attachment_status`] rather than inventing a second probe.
     async fn client_report(&self) -> Option<ClientReport> {
         Some(report_from_attachment(self, self.attachment_status().await))
+    }
+
+    /// The pure half of `/restart-runtime` (ADR-0128): the same canonical-pick
+    /// scan [`Self::restart_server`] runs, without killing anything.
+    async fn restart_plan(&self) -> crate::error::Result<RestartPlan> {
+        let candidates = discovery::scan_processes()
+            .map_err(|e| BridgeError::OpenCode(format!("restart scan failed: {e}")))?;
+        Ok(
+            match discovery::restart_plan(
+                &candidates,
+                self.settings().preferred_port(),
+                discovery::self_spawned_pid(self.layout()),
+            ) {
+                discovery::RestartPlan::Service { .. } | discovery::RestartPlan::Owned { .. } => {
+                    RestartPlan::Restartable
+                }
+                discovery::RestartPlan::NotOwned => RestartPlan::NotOwned,
+                discovery::RestartPlan::NoServer => RestartPlan::NoServer {
+                    may_start: self.settings().start_server.spawns_when_needed(),
+                },
+            },
+        )
     }
 
     async fn restart_server(&self) -> crate::error::Result<RestartOutcome> {

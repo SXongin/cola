@@ -10,6 +10,7 @@ pub(crate) mod mcp;
 pub(crate) mod notify;
 pub(crate) mod picker;
 pub(crate) mod question;
+pub(crate) mod restart;
 pub(crate) mod sanitize;
 pub(crate) mod session;
 pub(crate) mod shell;
@@ -626,6 +627,54 @@ pub(crate) fn format_tokens(n: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod restart {
+        use super::super::restart::{
+            RESTART_ACTION, RESTART_CANCEL_OP, RESTART_CONFIRM_OP, build_cancelled_card, build_confirm_card,
+            build_progress_card, build_result_card, runtime_noun,
+        };
+        use crate::config::{ClientKind, ThreadKey};
+
+        fn key() -> ThreadKey {
+            ThreadKey::new("oc_1".into(), "omt_1".into())
+        }
+
+        #[test]
+        fn the_confirmation_carries_the_counts_the_blind_spot_and_two_buttons() {
+            let card = build_confirm_card(ClientKind::Opencode, "将中断 2 个正在进行的回合。", &key());
+            let text = card.to_string();
+            assert!(text.contains("将中断 2 个正在进行的回合。"), "{text}");
+            assert!(text.contains("cola 看不到它们"), "{text}");
+            assert!(text.contains("发起时的状态"), "{text}");
+            assert!(
+                text.contains(RESTART_CONFIRM_OP) && text.contains(RESTART_CANCEL_OP),
+                "{text}"
+            );
+            assert!(text.contains("重启") && text.contains("取消"), "{text}");
+            // A confirmation is not a form: no input, no form element.
+            assert!(!text.contains("\"form\""), "{text}");
+            assert!(!text.contains("\"input\""), "{text}");
+        }
+
+        #[test]
+        fn the_click_surfaces_are_buttonless() {
+            for card in [
+                build_progress_card(ClientKind::Codex, "已无进行中的回合，正在重启…"),
+                build_cancelled_card(ClientKind::Codex),
+                build_result_card(ClientKind::Codex, "Codex app-server daemon 由 Codex 自己管理"),
+            ] {
+                let text = card.to_string();
+                assert!(!text.contains("\"tag\":\"button\""), "{text}");
+                assert!(!text.contains(RESTART_ACTION), "{text}");
+            }
+        }
+
+        #[test]
+        fn the_runtime_noun_is_per_client() {
+            assert_eq!(runtime_noun(ClientKind::Opencode), "OpenCode 服务器");
+            assert_eq!(runtime_noun(ClientKind::Codex), "Codex app-server daemon");
+        }
+    }
 
     mod element_schema {
         use super::super::element::{CardElement, ElementTag, is, is_running_panel, tag};

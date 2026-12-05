@@ -216,8 +216,8 @@ To detach from the terminal instead:
   instead. The same cards and Feishu commands carry over, but what each agent
   surfaces differs: a Codex thread under `approval_policy = "never"` (or full
   access) raises no permission card, its questions need the daemon's
-  `default_mode_request_user_input` flag, and `/restart-opencode` only restarts
-  an OpenCode server.
+  `default_mode_request_user_input` flag, and `/restart-runtime` only restarts a
+  runtime cola owns — a Codex app-server daemon is never restarted.
 - **One card per turn, updated live.** Reasoning, tool calls and the answer
   stream onto a single card with collapsible panels, a phase timer and a live
   todo panel, so a slow turn never looks like a dead one; images in a message or

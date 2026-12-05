@@ -2794,6 +2794,10 @@ pub(crate) fn codex_capabilities() -> crate::backend::AgentCapabilities {
 
 #[async_trait]
 impl Backend for CodexClient {
+    fn client_kind(&self) -> crate::config::ClientKind {
+        crate::config::ClientKind::Codex
+    }
+
     fn new_session_input(&self, directory: Option<&str>) -> CreateSessionInput {
         neutral_session_input(directory)
     }
@@ -3667,6 +3671,10 @@ impl Backend for CodexClient {
 impl Backend for CodexLifecycle {
     fn client_name(&self) -> &'static str {
         "Codex"
+    }
+
+    fn client_kind(&self) -> crate::config::ClientKind {
+        crate::config::ClientKind::Codex
     }
 
     fn start_hint(&self) -> &'static str {
