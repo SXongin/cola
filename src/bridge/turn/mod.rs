@@ -88,6 +88,25 @@ use crate::bridge::turn::probe::WorkContextProbe;
 use crate::bridge::turn::state::{EndingWrite, StreamAccumulator};
 use crate::config::ThreadKey;
 
+/// Capture the Turn's anchor from `transcript` and, on the read that first
+/// establishes it, write the Session's **Turn Record** (ADR-0127 §3). The
+/// anchor-capture point is the one lifecycle moment a Turn's durable entry is
+/// created or replaced: a split, a continuation or a Wake that continues the
+/// Turn keeps the same anchor (and with it the absorbed set), while a fresh
+/// Turn's new anchor replaces it.
+pub(in crate::bridge::turn) fn capture_turn_anchor(
+    cards: &CardsHandle,
+    session_id: &str,
+    acc: &mut StreamAccumulator,
+    transcript: &SessionTranscript,
+) {
+    let already_captured = acc.has_turn_anchor();
+    acc.capture_turn_anchor(transcript);
+    if !already_captured && let Some(anchor) = acc.turn_anchor() {
+        cards.chains.record_turn_anchor(session_id, anchor);
+    }
+}
+
 /// How many consecutive drain reads must see no run before an unobserved
 /// submit is treated as never having registered. A prompt admit only
 /// *schedules* execution (ADR-0056), so a single non-busy read can precede the
@@ -559,9 +578,9 @@ impl Turn {
     /// race): the click decided on one read and submits later without a guard,
     /// so this one bounded read under the held guard catches a newer message's
     /// Turn that finished in between. Returns true when the submission must
-    /// abort — the anchor is no longer the Session's newest user message, or
-    /// the read could not prove it — releasing the guard and the recovery claim
-    /// so the ended card keeps a working Continue.
+    /// abort — the durable Turn Record no longer admits the anchor, or the read
+    /// could not prove it — releasing the guard and the recovery claim so the
+    /// ended card keeps a working Continue.
     async fn anchor_moved(
         handles: &TurnHandles,
         session_id: &str,
@@ -575,7 +594,11 @@ impl Turn {
         )
         .await
         {
-            Some(Ok(transcript)) => transcript.is_newest_user(expected),
+            Some(Ok(transcript)) => handles
+                .cards
+                .chains
+                .turn_record(session_id)
+                .is_some_and(|turn| turn.admits_continue(expected, &transcript)),
             Some(Err(error)) => {
                 tracing::warn!(
                     "turn: session {session_id} anchor re-check read failed: {error}; aborting the recovery submit"
@@ -593,7 +616,7 @@ impl Turn {
             return false;
         }
         tracing::warn!(
-            "turn: session {session_id} anchor ({}@{}) is no longer the newest user message; aborting the recovery submit",
+            "turn: session {session_id} anchor ({}@{}) is no longer the current Turn; aborting the recovery submit",
             expected.message_id,
             expected.created_ms
         );
@@ -1480,6 +1503,7 @@ impl Turn {
         if let Some(transcript) = &final_transcript
             && let Some(mut card) = handles.cards.card(&self.session_id).await
         {
+            capture_turn_anchor(&handles.cards, &self.session_id, &mut card.acc, transcript);
             plans = render::plan_finalization_entries(
                 &mut card.acc,
                 transcript,
@@ -2115,7 +2139,7 @@ impl Turn {
     async fn drain_owes_render(&self, handles: &TurnHandles, transcript: &SessionTranscript) -> bool {
         match handles.cards.card(&self.session_id).await {
             Some(mut card) => {
-                card.acc.capture_turn_anchor(transcript);
+                capture_turn_anchor(&handles.cards, &self.session_id, &mut card.acc, transcript);
                 // The durable delivered frontier (ADR-0082 §3): the compaction
                 // walk's bound on this card, so a row an earlier card surfaced is
                 // not counted as content this read owes.
@@ -2144,7 +2168,7 @@ impl Turn {
     ) -> Option<TurnAnchor> {
         match handles.cards.card(&self.session_id).await {
             Some(mut card) => {
-                card.acc.capture_turn_anchor(transcript);
+                capture_turn_anchor(&handles.cards, &self.session_id, &mut card.acc, transcript);
                 card.acc.turn_anchor().cloned()
             }
             None => None,
@@ -2189,7 +2213,7 @@ impl Turn {
         let anchor = {
             match handles.cards.card(&self.session_id).await {
                 Some(mut card) => {
-                    card.acc.capture_turn_anchor(transcript);
+                    capture_turn_anchor(&handles.cards, &self.session_id, &mut card.acc, transcript);
                     card.acc.turn_anchor().cloned()
                 }
                 None => None,

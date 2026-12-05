@@ -239,9 +239,9 @@ fn a_release_written_fixture_loads_every_section_and_upgrades_once() {
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join(name)).unwrap()).unwrap();
         let expected = if name == "chain_records.json" {
-            // The Chain Record's own format version (ADR-0122); its module
+            // The Chain Record's own format version (ADR-0127); its module
             // pins the constant.
-            2
+            3
         } else {
             STATE_FORMAT_VERSION
         };
@@ -356,8 +356,8 @@ fn a_future_version_refuses_to_load_instead_of_reading_version_zero() {
 
     let chain = format!(
         "{{\"version\": {}, \"records\": {{}}}}",
-        // The Chain Record's own format version (ADR-0122) plus one.
-        2 + 1
+        // The Chain Record's own format version (ADR-0127) plus one.
+        3 + 1
     );
     std::fs::write(dir.path().join("chain_records.json"), &chain).unwrap();
     assert!(
