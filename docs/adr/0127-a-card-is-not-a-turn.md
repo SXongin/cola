@@ -3,6 +3,11 @@
 > **Amends ADR-0120 §3** (the Continue freshness rule), **ADR-0069** (a new Chain
 > Record section) and **ADR-0043** (what a Supplement is to its Turn). Issues
 > #1282, #1284.
+>
+> **Amended 2026-12-05 (#1282 implementation)**: a Supplement the steer accepts
+> before the Turn's first read captures the anchor waits in an in-memory queue
+> and joins the entry that capture creates; a restart before the capture loses
+> the queue, the same safe direction as §3's crash window.
 
 ## Context
 
@@ -109,3 +114,15 @@ to re-send.
 - One slice lands the decision: the `turn` section (v3), the two writes, the claim
   read and the deletion of the accumulator's Turn facts. #1284 closes with it;
   there is no second slice.
+
+## Amendment (2026-12-05, #1282 implementation)
+
+The startup window — a run live before its submitted user message is observed —
+has no anchor to key the entry with, so an accepted Supplement's id waits in the
+process's in-memory queue and `record_turn_anchor` drains it into the entry its
+first capture creates. This is the §3 write point, merely ordered around the
+anchor's availability; a process that dies before that read loses the queue and
+the click refuses, exactly the unrecorded-Supplement direction §6 ratifies. Only
+the immediately preceding format (version 2) migrates; a version-1 file is
+refused by the ADR-0091 one-step rule, so the upgrade path passes through a
+version-2 build once.

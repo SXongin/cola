@@ -24,6 +24,7 @@ use tracing::Instrument;
 
 use crate::backend::{MessageId, SessionTranscript, TurnAnchor};
 use crate::bridge::card_action::VerbFuture;
+use crate::bridge::chain::turn_admits_continue;
 use crate::bridge::handler::{App, CardActionResult};
 use crate::bridge::span;
 use crate::bridge::turn::{ContinueCardFacts, ContinueClaimError, PromptContext, Turn};
@@ -42,8 +43,9 @@ const TOAST_CONTINUING: &str = "正在继续...";
 /// carries no anchor, so it can only tell the Host to send the message again.
 const TOAST_PRE_UPGRADE: &str = "这张卡来自旧版本，请重新发送消息";
 
-/// A click whose anchor is older than the Session's newest user message: the
-/// conversation moved on, so submitting now would inject a stray prompt.
+/// A click the Session's durable **Turn Record** no longer admits: the
+/// conversation moved on, so submitting now would inject a stray prompt. An
+/// Absorbed Supplement is inside the Turn and never triggers this.
 const TOAST_STALE: &str = "这张卡已经过期，会话已经继续过了";
 
 /// The card is no longer in a state that offers Continue (a new Turn replaced
@@ -485,8 +487,9 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         return refuse_unknown(&handles, &session_id, claim, Refusal::StatusUnknown).await;
     };
     // The read pair is ALWAYS both reads (ADR-0120), the transcript even when
-    // the status reads live: a live run whose Session has a newer user message
+    // the status reads live: a live run whose Session has moved to a new Turn
     // must get the stale refusal, never a re-attach of the older card (AC6).
+    // An Absorbed Supplement is not a move; the Turn Record admits it.
     // An unreadable transcript refuses on its own — a live status cannot prove
     // the card fresh.
     let transcript: SessionTranscript = match crate::bridge::bounded_call(
@@ -497,19 +500,18 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
     .await
     {
         Some(Ok(transcript)) => transcript,
-        Some(Err(e)) => {
-            tracing::warn!("continue transcript: {e}");
-            return refuse_unknown(&handles, &session_id, claim, Refusal::TranscriptUnreadable).await;
-        }
-        // `bounded_call` already logged the timeout.
-        None => {
+        outcome => {
+            if let Some(Err(e)) = outcome {
+                tracing::warn!("continue transcript: {e}");
+            }
+            // `bounded_call` already logged the timeout.
             return refuse_unknown(&handles, &session_id, claim, Refusal::TranscriptUnreadable).await;
         }
     };
-    if is_stale(&transcript, &anchor) {
+    if !turn_admits_continue(&handles.cards.chains, &session_id, &anchor, &transcript) {
         let repainted = Turn::mark_continue_stale(&handles.cards, &session_id, &anchor).await;
         tracing::warn!(
-            "continue: session {session_id} anchor ({}@{}) is older than the newest user message; repainted={repainted}",
+            "continue: session {session_id} anchor ({}@{}) is not admitted by the Turn Record; repainted={repainted}",
             anchor.message_id,
             anchor.created_ms
         );
@@ -572,18 +574,6 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         claim,
     )
     .await
-}
-
-/// Whether the clicked card's anchor is no longer the Session's newest user
-/// message — the click's freshness rule, shared with the submit-time re-check
-/// under the inflight guard ([`crate::backend::SessionTranscript::is_newest_user`]).
-/// A TRUNCATED read cannot prove freshness either: V2 pages to a cap and
-/// returns an oldest-first PREFIX, so a newer user message may lie beyond it and
-/// the prefix's newest user can still be the anchor. An unprovable read is read
-/// as stale — the click refuses rather than submitting into a conversation that
-/// may have moved on (AC6).
-fn is_stale(transcript: &SessionTranscript, anchor: &TurnAnchor) -> bool {
-    !transcript.is_newest_user(anchor)
 }
 
 /// Refuse a click whose read could not decide. The card claim goes back BEFORE

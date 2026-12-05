@@ -12,6 +12,7 @@ mod owed;
 mod reconcile;
 mod records;
 mod reply;
+mod turn;
 
 pub(crate) use decision::{FreshDisposition, FreshReads, fresh};
 pub(crate) use delivered::DeliveredCompaction;
@@ -23,3 +24,4 @@ pub(crate) use records::{
     ChainRecord, ChainRecords, CursorFrontier, CursorPartKind, EndingFacts, EndingKey, PendingGap,
     RenderedCursor, cursor_prefix_digest, release_spent,
 };
+pub(crate) use turn::turn_admits_continue;

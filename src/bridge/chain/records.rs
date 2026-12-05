@@ -510,14 +510,23 @@ struct ChainRecordFile {
     /// the positional bound (the pre-#1049 rule).
     #[serde(default)]
     delivered_compactions: ClientScoped<Vec<DeliveredCompaction>>,
+    /// session_id → the Session's current **Turn Record** (ADR-0127): its
+    /// anchor and the Supplements it absorbed, outliving the live card record's
+    /// release so a Continue click decides from the Turn. A version-2 file has
+    /// no such section and reads as empty; every Turn started afterwards writes
+    /// one.
+    #[serde(default)]
+    turn: ClientScoped<super::turn::TurnRecord>,
 }
 
-/// The Chain Record's own format version (ADR-0091, issue #1049): the file grew
-/// a `delivered_compactions` section, so only this sidecar bumps — a version-1
-/// file reads with the section empty and is rewritten once at load. A binary
-/// that predates the section sees version 2 and refuses the file rather than
-/// silently dropping the fact.
-pub(crate) const CHAIN_RECORD_FORMAT_VERSION: u32 = 2;
+/// The Chain Record's own format version (ADR-0091, issue #1049, ADR-0127): the
+/// file grew a `delivered_compactions` section (version 2), then a `turn` section
+/// (version 3), so only this sidecar bumps — a version-2 file reads with the
+/// Turn Record empty and is rewritten once at load. A binary that predates the
+/// section sees version 3 and refuses the file rather than silently dropping
+/// the fact. Only the immediately preceding version migrates: a version-1 file
+/// is refused, so every deployment passes through a version-2 build once.
+pub(crate) const CHAIN_RECORD_FORMAT_VERSION: u32 = 3;
 
 /// The pre-ADR-0091 shape (version 0): one flat map per section, keyed by bare
 /// Session id and read as the default client's. The `rendered` section is
@@ -582,6 +591,8 @@ fn migrate_legacy(raw: &str, client_id: &str) -> Option<State> {
         endings: ClientScoped::from_flat(crate::config::DEFAULT_CLIENT_ID, endings),
         owed: HashMap::new(),
         renamed: ClientScoped::default(),
+        turn: ClientScoped::default(),
+        pending_absorbed: ClientScoped::default(),
     })
 }
 
@@ -933,6 +944,20 @@ pub(super) struct State {
     /// owed ending first. Session-scoped like the announcements: `release`
     /// drops only the chain's record.
     pub(super) endings: ClientScoped<Vec<TaskRunRecord>>,
+    /// session_id → the Session's current **Turn Record** (ADR-0127): the
+    /// Turn's anchor and the Supplements it absorbed. Session-scoped like the
+    /// announcements and the run records — a fact about the Turn, not the card
+    /// that showed it — so [`ChainRecords::release`] keeps it. A different
+    /// anchor replaces the entry; the same anchor keeps the absorbed set.
+    pub(super) turn: ClientScoped<super::turn::TurnRecord>,
+    /// In-memory only: ids a Supplement steer accepted **before** the Turn's
+    /// first read captured its anchor. The Turn Record needs an anchor, so
+    /// there is nothing durable to write yet; [`ChainRecords::record_turn_anchor`]
+    /// drains this queue into the entry it creates. A restart before that read
+    /// loses the queue — the same safe direction as a crash between the Backend's
+    /// acceptance and the durable write (the Supplement is then unrecorded, and
+    /// Continue refuses).
+    pub(super) pending_absorbed: ClientScoped<Vec<MessageId>>,
 }
 
 /// The most run records one Session retains (ADR-0080) — the shared bound the
@@ -985,8 +1010,8 @@ impl ChainRecords {
     /// ADR-0091: the file's own format version scopes every section by Agent
     /// Client first. A version-0 file is read as the **default** client's and
     /// rewritten once in the current form (exactly like the fold's marker
-    /// write); a version-1 file reads with `delivered_compactions` defaulted and
-    /// is rewritten once as version 2 (ADR-0122); any other version is refused
+    /// write); a version-2 file reads with the Turn Record defaulted and is
+    /// rewritten once as version 3 (ADR-0127); any other version is refused
     /// rather than read as 0.
     pub(crate) fn load_for(path: PathBuf, client_id: &str) -> anyhow::Result<Self> {
         let mut rewrite = false;
@@ -1012,6 +1037,8 @@ impl ChainRecords {
                     owed: HashMap::new(),
                     renamed: ClientScoped::default(),
                     endings: ClientScoped::default(),
+                    turn: ClientScoped::default(),
+                    pending_absorbed: ClientScoped::default(),
                 }
             }
             sidecar::VersionedRead::Unreadable | sidecar::VersionedRead::Corrupt => {
@@ -1041,11 +1068,11 @@ impl ChainRecords {
                     Self::empty_state(client_id)
                 }
             },
-            sidecar::VersionedRead::Previous(raw) => match super::delivered::migrate_v1(&raw, client_id) {
+            sidecar::VersionedRead::Previous(raw) => match super::turn::migrate_v2(&raw, client_id) {
                 Some(state) => {
-                    // A version-1 file predates `delivered_compactions`: the
-                    // section defaults empty and the walk falls back to the
-                    // positional bound. Rewrite once, in the version-2 form.
+                    // A version-2 file predates the Turn Record (ADR-0127): the
+                    // section defaults empty and is rewritten once, in the
+                    // version-3 form.
                     rewrite = true;
                     state
                 }
@@ -1065,6 +1092,8 @@ impl ChainRecords {
                     delivered: file.delivered,
                     delivered_compactions: file.delivered_compactions,
                     endings: file.endings,
+                    turn: file.turn,
+                    pending_absorbed: ClientScoped::default(),
                     owed: HashMap::new(),
                     renamed: ClientScoped::default(),
                 },
@@ -1104,6 +1133,8 @@ impl ChainRecords {
             owed: HashMap::new(),
             renamed: ClientScoped::default(),
             endings: ClientScoped::default(),
+            turn: ClientScoped::default(),
+            pending_absorbed: ClientScoped::default(),
         }
     }
 
@@ -1508,7 +1539,11 @@ impl ChainRecords {
     pub(crate) fn release(&self, session_id: &str) {
         let mut state = self.lock();
         let client = state.client_id.clone();
-        let Some(record) = state.records.remove(&client, session_id) else {
+        let record = state.records.remove(&client, session_id);
+        // A Supplement still waiting for an anchor capture belongs to this
+        // Turn; once it is released unrecorded, it can never be proved.
+        state.pending_absorbed.remove(&client, session_id);
+        let Some(record) = record else {
             return;
         };
         note_delivered(&mut state, session_id, record.cursor.as_ref());
@@ -1532,6 +1567,7 @@ impl ChainRecords {
             return false;
         }
         let record = state.records.remove(&client, session_id);
+        state.pending_absorbed.remove(&client, session_id);
         note_delivered(
             &mut state,
             session_id,
@@ -1574,11 +1610,19 @@ impl ChainRecords {
         // (issue #1049): the recreated id names the same Session, so a revision
         // a card already showed must not be treated as undelivered under it.
         let delivered_compactions = state.delivered_compactions.remove(&client, from);
+        // The Turn Record moves with the logical Session too (ADR-0127): the
+        // recreated id names the same Turn, so its absorbed set and anchor must
+        // not be lost (a click after the recreate still decides from it).
+        let turn = state.turn.remove(&client, from);
+        // A Supplement waiting for the anchor capture moves too.
+        let pending_absorbed = state.pending_absorbed.remove(&client, from);
         if record.is_none()
             && announcement.is_none()
             && endings.is_none()
             && delivered.is_none()
             && delivered_compactions.is_none()
+            && turn.is_none()
+            && pending_absorbed.is_none()
         {
             return;
         }
@@ -1598,6 +1642,12 @@ impl ChainRecords {
             state
                 .delivered_compactions
                 .insert(&client, to, delivered_compactions);
+        }
+        if let Some(turn) = turn {
+            state.turn.insert(&client, to, turn);
+        }
+        if let Some(pending_absorbed) = pending_absorbed {
+            state.pending_absorbed.insert(&client, to, pending_absorbed);
         }
         self.write(&state);
     }
@@ -2132,6 +2182,7 @@ impl ChainRecords {
                 endings: state.endings.clone(),
                 delivered: state.delivered.clone(),
                 delivered_compactions: state.delivered_compactions.clone(),
+                turn: state.turn.clone(),
             },
             false,
         );
@@ -2262,9 +2313,11 @@ pub(crate) async fn release_spent(cards: &CardsHandle, session_id: &str) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::turn::{TurnRecord, turn_admits_continue};
     use super::*;
     use crate::backend::runs::TaskEndingEvidence;
     use crate::backend::{CompactionStatus, Wake, WakeSource};
+    use crate::backend::{MessageRole, MessageTime, SessionTranscript, TranscriptMessage};
     use crate::bridge::test_support::launch_task;
 
     const FILE: &str = "chain_records.json";
@@ -5223,25 +5276,34 @@ mod tests {
     fn delivered_compactions_are_versioned_client_scoped_and_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
-        // A version-1 record: the sections the section addition left alone.
+        // A version-2 record: before ADR-0127's `turn` section.
         std::fs::write(
             &path,
-            r#"{"version":1,"records":{"default":{"ses_a":{"card_message_id":"om_1","message_id":"msg_1"}}},
-                "announcements":{},"endings":{},"delivered":{}}"#,
+            r#"{"version":2,"records":{"default":{"ses_a":{"card_message_id":"om_1","message_id":"msg_1"}}},
+                "announcements":{},"endings":{},"delivered":{},"delivered_compactions":{}}"#,
         )
         .unwrap();
         let chains = ChainRecords::load(path.clone());
+        assert_eq!(
+            chains.get("ses_a").map(|record| record.card_message_id),
+            Some("om_1".to_string()),
+            "the version-2 record survives the migration"
+        );
         assert!(
             chains.delivered_compactions("ses_a").is_empty(),
-            "a version-1 file carries no delivered revisions"
+            "a version-2 file carries no delivered revisions here"
+        );
+        assert!(
+            chains.turn_record("ses_a").is_none(),
+            "a version-2 file carries no Turn Record — the section defaults empty"
         );
         let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
-            raw["version"], 2,
-            "the version-1 file is rewritten once as version 2"
+            raw["version"], 3,
+            "the version-2 file is rewritten once as version 3"
         );
         assert_eq!(
-            raw["delivered_compactions"],
+            raw["turn"],
             serde_json::json!({}),
             "the added section is materialized empty"
         );
@@ -5292,7 +5354,7 @@ mod tests {
             "the default client's revisions are untouched"
         );
         let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(raw["version"], 2);
+        assert_eq!(raw["version"], 3);
         assert_eq!(raw["delivered_compactions"]["default"]["ses_a"][0]["digest"], 22);
         assert_eq!(raw["delivered_compactions"]["codex"]["ses_a"][0]["digest"], 33);
 
@@ -5381,6 +5443,344 @@ mod tests {
             chains.delivered_compactions("ses_a"),
             vec![newer.clone()],
             "a lost-stage fallback never overwrites a newer terminal"
+        );
+    }
+
+    fn anchor(message_id: &str, created_ms: i64) -> TurnAnchor {
+        TurnAnchor {
+            message_id: MessageId::new(message_id),
+            created_ms,
+        }
+    }
+
+    fn user(message_id: &str, created_ms: i64) -> TranscriptMessage {
+        TranscriptMessage {
+            id: MessageId::new(message_id),
+            role: MessageRole::User,
+            time: Some(MessageTime {
+                created: created_ms,
+                completed: Some(created_ms),
+            }),
+            model: None,
+            tokens: None,
+            error: None,
+            parts: Vec::new(),
+        }
+    }
+
+    fn record(anchor: TurnAnchor, absorbed: &[&str]) -> TurnRecord {
+        TurnRecord {
+            anchor,
+            absorbed: absorbed.iter().map(|id| MessageId::new(*id)).collect(),
+        }
+    }
+
+    /// The reported #1282 shape: the Turn absorbed a Supplement after its
+    /// anchor, so the card is still current even though a newer user message
+    /// exists.
+    #[test]
+    fn an_absorbed_supplement_after_the_anchor_keeps_the_click_current() {
+        let transcript =
+            SessionTranscript::new(vec![user("msg_cola_anchor", 1_000), user("msg_cola_sup", 1_500)]);
+        assert!(
+            record(anchor("msg_cola_anchor", 1_000), &["msg_cola_sup"])
+                .admits_continue(&anchor("msg_cola_anchor", 1_000), &transcript),
+            "the absorbed Supplement is inside the Turn"
+        );
+    }
+
+    /// A post-anchor user message the record does not cover is a new Turn — the
+    /// click refuses rather than injecting a stale continuation.
+    #[test]
+    fn a_user_message_not_recorded_as_absorbed_refuses() {
+        let transcript = SessionTranscript::new(vec![
+            user("msg_cola_anchor", 1_000),
+            user("msg_cola_new_turn", 2_000),
+        ]);
+        assert!(
+            !record(anchor("msg_cola_anchor", 1_000), &[])
+                .admits_continue(&anchor("msg_cola_anchor", 1_000), &transcript),
+            "an unrecorded message after the anchor is a new Turn"
+        );
+    }
+
+    /// The predicate compares message identity, never time: a post-anchor
+    /// message sharing the anchor's millisecond (or carrying a skewed one) is
+    /// still a new Turn unless it is absorbed.
+    #[test]
+    fn a_post_anchor_message_with_the_same_millisecond_still_refuses() {
+        let transcript = SessionTranscript::new(vec![
+            user("msg_cola_anchor", 1_000),
+            user("msg_cola_new_turn", 1_000),
+        ]);
+        assert!(
+            !record(anchor("msg_cola_anchor", 1_000), &[])
+                .admits_continue(&anchor("msg_cola_anchor", 1_000), &transcript),
+            "same millisecond, different message: not the Turn"
+        );
+    }
+
+    /// A Supplement whose id write was lost stays unrecorded: even with other
+    /// Supplements recorded, the unaccounted message is a new Turn, and the
+    /// documented safe direction is stale.
+    #[test]
+    fn an_unrecorded_supplement_refuses() {
+        let transcript = SessionTranscript::new(vec![
+            user("msg_cola_anchor", 1_000),
+            user("msg_cola_sup_one", 1_500),
+            user("msg_cola_sup_lost", 1_700),
+        ]);
+        assert!(
+            !record(anchor("msg_cola_anchor", 1_000), &["msg_cola_sup_one"])
+                .admits_continue(&anchor("msg_cola_anchor", 1_000), &transcript),
+            "a merged Supplement that never reached the record refuses"
+        );
+    }
+
+    /// A paged prefix cannot prove that no newer Turn lies beyond it.
+    #[test]
+    fn a_truncated_read_refuses() {
+        let mut transcript = SessionTranscript::new(vec![user("msg_cola_anchor", 1_000)]);
+        transcript.truncated = true;
+        assert!(
+            !record(anchor("msg_cola_anchor", 1_000), &[])
+                .admits_continue(&anchor("msg_cola_anchor", 1_000), &transcript),
+            "a truncated read is unprovable and refuses"
+        );
+    }
+
+    /// A card from an earlier Turn refuses once the record names a newer
+    /// anchor — the split/continuation of the SAME anchor is the only case that
+    /// keeps the record.
+    #[test]
+    fn a_different_record_anchor_refuses() {
+        let transcript = SessionTranscript::new(vec![user("msg_cola_newer", 2_000)]);
+        assert!(
+            !record(anchor("msg_cola_newer", 2_000), &[])
+                .admits_continue(&anchor("msg_cola_anchor", 1_000), &transcript),
+            "the clicked card's anchor is not the record's Turn"
+        );
+    }
+
+    /// A read that no longer carries the anchor cannot prove the Turn is
+    /// current, even when it has no later user message.
+    #[test]
+    fn an_anchor_missing_from_the_read_refuses() {
+        let transcript = SessionTranscript::new(vec![user("msg_other", 1_000)]);
+        assert!(
+            !record(anchor("msg_cola_anchor", 1_000), &[])
+                .admits_continue(&anchor("msg_cola_anchor", 1_000), &transcript),
+            "an unreadable anchor refuses"
+        );
+    }
+
+    /// Codex assigns its own item ids: the recorded id is the SUBMITTED id, and
+    /// only the read's `submissions` pairing proves membership. A raw-id
+    /// comparison would fail here.
+    #[test]
+    fn the_codex_submission_pairing_resolves_the_absorbed_id() {
+        let transcript =
+            SessionTranscript::new(vec![user("item_anchor", 1_000), user("item_supplement", 1_500)])
+                .with_submissions(std::collections::HashMap::from([
+                    ("msg_cola_anchor".to_string(), MessageId::new("item_anchor")),
+                    (
+                        "msg_cola_supplement".to_string(),
+                        MessageId::new("item_supplement"),
+                    ),
+                ]));
+        let turn = TurnRecord {
+            // The anchor is captured from the read, so it is already the landed
+            // item id; only the absorbed ids are submitted ids.
+            anchor: anchor("item_anchor", 1_000),
+            absorbed: vec![MessageId::new("msg_cola_supplement")],
+        };
+        assert!(
+            turn.admits_continue(&anchor("item_anchor", 1_000), &transcript),
+            "the submitted Supplement id resolves through submissions"
+        );
+        assert_ne!(
+            turn.absorbed[0].as_str(),
+            "item_supplement",
+            "the raw ids differ, so the pairing is what proves membership"
+        );
+    }
+
+    /// The record is durable: a fresh `ChainRecords` reads the anchor and the
+    /// absorbed ids back, so a restart between the settle and the click keeps
+    /// the same decision.
+    #[test]
+    fn a_turn_record_and_its_absorbed_ids_survive_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        {
+            let chains = ChainRecords::load(path.clone());
+            chains.record_turn_anchor("ses_a", &anchor("msg_cola_anchor", 1_000));
+            chains.record_absorbed_supplement(
+                "ses_a",
+                &MessageId::new("msg_cola_sup"),
+                Some(&anchor("msg_cola_anchor", 1_000)),
+            );
+        }
+        let reloaded = ChainRecords::load(path);
+        assert_eq!(
+            reloaded.turn_record("ses_a"),
+            Some(record(anchor("msg_cola_anchor", 1_000), &["msg_cola_sup"])),
+            "the Turn Record outlives the process"
+        );
+    }
+
+    /// A different anchor replaces the entry with an empty absorbed set; the
+    /// same anchor keeps it (a split, a continuation or a Wake).
+    #[test]
+    fn a_different_anchor_replaces_the_absorbed_set_and_the_same_anchor_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let chains = ChainRecords::load(dir.path().join(FILE));
+        let first = anchor("msg_cola_first", 1_000);
+        chains.record_turn_anchor("ses_a", &first);
+        chains.record_absorbed_supplement("ses_a", &MessageId::new("msg_cola_sup"), Some(&first));
+
+        chains.record_turn_anchor("ses_a", &first);
+        assert_eq!(
+            chains.turn_record("ses_a").map(|turn| turn.absorbed),
+            Some(vec![MessageId::new("msg_cola_sup")]),
+            "the same anchor keeps the absorbed set"
+        );
+
+        let second = anchor("msg_cola_second", 2_000);
+        chains.record_turn_anchor("ses_a", &second);
+        assert_eq!(
+            chains.turn_record("ses_a"),
+            Some(record(second, &[])),
+            "a new Turn replaces the entry"
+        );
+    }
+
+    /// A Supplement with no Turn Record waits without inventing one: the entry
+    /// needs the landed anchor, so there is nothing durable to write yet.
+    #[test]
+    fn a_supplement_with_no_turn_record_waits_without_inventing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let chains = ChainRecords::load(dir.path().join(FILE));
+        chains.record_absorbed_supplement("ses_a", &MessageId::new("msg_cola_sup"), None);
+        assert_eq!(chains.turn_record("ses_a"), None, "nothing is invented");
+    }
+
+    /// A Supplement that reaches the steer answer before any read captured the
+    /// anchor waits in memory, then joins the record the first capture creates.
+    #[test]
+    fn a_supplement_before_the_anchor_capture_joins_the_created_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let chains = ChainRecords::load(dir.path().join(FILE));
+        let supplement = MessageId::new("msg_cola_sup");
+        chains.record_absorbed_supplement("ses_a", &supplement, None);
+        assert_eq!(
+            chains.turn_record("ses_a"),
+            None,
+            "the record needs the landed anchor"
+        );
+
+        let anchor = anchor("msg_cola_anchor", 1_000);
+        chains.record_turn_anchor("ses_a", &anchor);
+        assert_eq!(
+            chains.turn_record("ses_a"),
+            Some(record(anchor, &["msg_cola_sup"])),
+            "the pending Supplement joins the record its capture creates"
+        );
+    }
+
+    /// A Supplement that never gets an anchor is dropped when the Turn is
+    /// released, so it cannot attach to a later Turn.
+    #[test]
+    fn a_pending_supplement_is_dropped_when_the_turn_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let chains = ChainRecords::load(dir.path().join(FILE));
+        chains.record_absorbed_supplement("ses_a", &MessageId::new("msg_cola_sup"), None);
+        chains.release("ses_a");
+        let anchor = anchor("msg_cola_later", 2_000);
+        chains.record_turn_anchor("ses_a", &anchor);
+        assert_eq!(
+            chains.turn_record("ses_a"),
+            Some(record(anchor, &[])),
+            "a later Turn does not inherit the dropped queue"
+        );
+    }
+
+    /// A pending Supplement moves with a renamed Session.
+    #[test]
+    fn a_rename_moves_a_pending_supplement() {
+        let dir = tempfile::tempdir().unwrap();
+        let chains = ChainRecords::load(dir.path().join(FILE));
+        chains.record_absorbed_supplement("ses_old", &MessageId::new("msg_cola_sup"), None);
+        chains.rename("ses_old", "ses_new");
+        let anchor = anchor("msg_cola_anchor", 1_000);
+        chains.record_turn_anchor("ses_new", &anchor);
+        assert_eq!(
+            chains.turn_record("ses_new"),
+            Some(record(anchor, &["msg_cola_sup"])),
+            "the pending id follows the recreated Session"
+        );
+    }
+
+    /// A Supplement accepted for a NEW Turn before its anchor is captured must
+    /// not join the previous Turn's record; it waits and joins the replacement.
+    #[test]
+    fn a_supplement_for_a_new_turn_does_not_join_the_previous_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let chains = ChainRecords::load(dir.path().join(FILE));
+        let previous = anchor("msg_cola_previous", 1_000);
+        chains.record_turn_anchor("ses_a", &previous);
+        let supplement = MessageId::new("msg_cola_sup");
+        chains.record_absorbed_supplement("ses_a", &supplement, None);
+        assert_eq!(
+            chains.turn_record("ses_a"),
+            Some(record(previous, &[])),
+            "the previous Turn does not gain the new Turn's Supplement"
+        );
+
+        let fresh = anchor("msg_cola_fresh", 2_000);
+        chains.record_turn_anchor("ses_a", &fresh);
+        assert_eq!(
+            chains.turn_record("ses_a"),
+            Some(record(fresh, &["msg_cola_sup"])),
+            "the new record drains the pending Supplement"
+        );
+    }
+
+    /// A Session with no Turn Record — a card from before ADR-0127, or a Turn
+    /// whose anchor no read captured — is stale, even when its anchor is the
+    /// read's only user message.
+    #[test]
+    fn a_session_with_no_turn_record_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let chains = ChainRecords::load(dir.path().join(FILE));
+        let transcript = SessionTranscript::new(vec![user("msg_cola_anchor", 1_000)]);
+        assert!(
+            !turn_admits_continue(&chains, "ses_a", &anchor("msg_cola_anchor", 1_000), &transcript),
+            "no record means no proven Turn"
+        );
+    }
+
+    /// The session rename carries the Turn Record (ADR-0127): the recreated id
+    /// names the same Turn, so its anchor and absorbed set survive.
+    #[test]
+    fn a_rename_moves_the_turn_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let chains = ChainRecords::load(dir.path().join(FILE));
+        chains.record_turn_anchor("ses_old", &anchor("msg_cola_anchor", 1_000));
+        chains.record_absorbed_supplement(
+            "ses_old",
+            &MessageId::new("msg_cola_sup"),
+            Some(&anchor("msg_cola_anchor", 1_000)),
+        );
+        chains.rename("ses_old", "ses_new");
+        assert_eq!(
+            chains.turn_record("ses_old"),
+            Some(record(anchor("msg_cola_anchor", 1_000), &["msg_cola_sup"])),
+            "the old id forwards to the moved record"
+        );
+        assert_eq!(
+            chains.turn_record("ses_new"),
+            Some(record(anchor("msg_cola_anchor", 1_000), &["msg_cola_sup"]))
         );
     }
 }

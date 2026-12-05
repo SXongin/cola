@@ -737,6 +737,7 @@ async fn supplements_queued_in_the_startup_window_share_one_continuation() {
     let cfg = test_config(&dir.path().join("sessions.json"));
     let backend = MockBackend::new(realistic_parts());
     let async_calls = backend.prompt_calls.clone();
+    let async_ids = backend.prompt_message_ids.clone();
     let (app, platform) = build_app(cfg, backend).await;
 
     // Park the loading card's reply: the turn holds the inflight guard and its
@@ -782,6 +783,10 @@ async fn supplements_queued_in_the_startup_window_share_one_continuation() {
         assert!(
             Turn::card_message_id(&cards, "ses_test").await.is_none(),
             "the loading reply is still parked"
+        );
+        assert!(
+            cards.chains.turn_record("ses_test").is_none(),
+            "the anchor is not captured in this window"
         );
         let queued: Vec<String> = Turn::pending_splits(&cards, "ses_test")
             .await
@@ -872,6 +877,27 @@ async fn supplements_queued_in_the_startup_window_share_one_continuation() {
         assert_eq!(
             Turn::reply_target(&cards, "ses_test").await.as_deref(),
             Some("msg_sup_2")
+        );
+        // Both Supplements were steered before any read captured the anchor:
+        // the first capture drains the in-memory queue into the Turn Record.
+        let texts = async_calls.lock().await.clone();
+        let ids = async_ids.lock().await.clone();
+        let expected: Vec<crate::backend::MessageId> = texts
+            .iter()
+            .zip(ids.iter())
+            .filter(|(text, _)| text.contains("补充"))
+            .map(|(_, id)| {
+                crate::backend::MessageId::new(id.clone().expect("each Supplement steer carries cola's id"))
+            })
+            .collect();
+        assert_eq!(expected.len(), 2, "both Supplement ids are known");
+        let record = cards
+            .chains
+            .turn_record("ses_test")
+            .expect("the first anchor capture wrote the Turn Record");
+        assert_eq!(
+            record.absorbed, expected,
+            "the startup-window ids drain into the record, in arrival order"
         );
     }
 }
@@ -2594,6 +2620,12 @@ async fn a_refusal_retries_the_merge_while_a_writer_holds_the_guard() {
     Turn::seed_card(&cards, "ses_test", Some("om_live")).await;
     Turn::set_card_state(&cards, "ses_test", CardState::Streaming).await;
     Turn::set_reply_target(&cards, "ses_test", "msg_1").await;
+    let anchor = crate::backend::TurnAnchor {
+        message_id: crate::backend::MessageId::new("msg_cola_anchor"),
+        created_ms: 1_000,
+    };
+    cards.chains.record_turn_anchor("ses_test", &anchor);
+    Turn::set_turn_anchor(&cards, "ses_test", &anchor).await;
     app.inflight.lock().await.insert("ses_test".into());
 
     app.handle_message(incoming(
@@ -2611,6 +2643,23 @@ async fn a_refusal_retries_the_merge_while_a_writer_holds_the_guard() {
         vec!["补充一下".to_string()],
         "the message reaches the Backend exactly once"
     );
+    let submitted = backend
+        .prompt_message_ids
+        .lock()
+        .await
+        .last()
+        .cloned()
+        .flatten()
+        .expect("the merged Supplement carries cola's submitted id");
+    assert_eq!(
+        cards
+            .chains
+            .turn_record("ses_test")
+            .expect("the Turn Record")
+            .absorbed,
+        vec![crate::backend::MessageId::new(submitted)],
+        "the retry records the absorbed id on the Turn"
+    );
     let (reply_to, card) = continuation(&platform).await;
     assert_eq!(reply_to, "msg_sup", "the retry splits the chain at the message");
     assert!(has(&card, "📨 已收到补充"), "the merge is claimed: {card}");
@@ -2623,6 +2672,66 @@ async fn a_refusal_retries_the_merge_while_a_writer_holds_the_guard() {
         platform.calls.lock().await
     );
     assert_no_busy_notice(&platform).await;
+    app.inflight.lock().await.remove("ses_test");
+}
+
+/// ADR-0127 §3 on the ambiguous retry: a merge whose answer is
+/// `SteerOutcome::StartedTurn` is **Unconfirmed**, so the id is recorded too —
+/// it may have landed, and an unrecorded Supplement would refuse a later
+/// Continue even though the Turn took it.
+#[tokio::test]
+async fn a_retry_that_is_unconfirmed_still_records_the_absorbed_supplement() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    // The first steer is refused (nothing submitted); the retry breaks the
+    // merge-only contract, which is the adapter's ambiguous "may have landed".
+    backend.refuse_steer_no_live_run_once();
+    backend.report_started_turn_once();
+    let backend = Arc::new(backend);
+    let (app, _platform) = app_over(cfg, backend.clone());
+    seed_session(&app, "ses_test", "/work").await;
+
+    let cards = app.cards_handle();
+    Turn::seed_card(&cards, "ses_test", Some("om_live")).await;
+    Turn::set_card_state(&cards, "ses_test", CardState::Streaming).await;
+    Turn::set_reply_target(&cards, "ses_test", "msg_1").await;
+    let anchor = crate::backend::TurnAnchor {
+        message_id: crate::backend::MessageId::new("msg_cola_anchor"),
+        created_ms: 1_000,
+    };
+    cards.chains.record_turn_anchor("ses_test", &anchor);
+    Turn::set_turn_anchor(&cards, "ses_test", &anchor).await;
+    app.inflight.lock().await.insert("ses_test".into());
+
+    app.handle_message(incoming(
+        "msg_sup".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "补充一下".into(),
+        None,
+    ))
+    .await;
+
+    let submitted = backend
+        .prompt_message_ids
+        .lock()
+        .await
+        .last()
+        .cloned()
+        .flatten()
+        .expect("the unconfirmed steer carries cola's submitted id");
+    assert_eq!(
+        cards
+            .chains
+            .turn_record("ses_test")
+            .expect("the Turn Record")
+            .absorbed,
+        vec![crate::backend::MessageId::new(submitted)],
+        "an unconfirmed retry is recorded like the primary path"
+    );
     app.inflight.lock().await.remove("ses_test");
 }
 

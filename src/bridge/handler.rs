@@ -4,13 +4,13 @@ use std::sync::Arc;
 use tracing::Instrument;
 
 use crate::backend::types::{PromptFile, SessionStatus};
-use crate::backend::{PromptSkill, SkillInfo, TaskRetirementEnding};
+use crate::backend::{MessageId, PromptSkill, SkillInfo, TaskRetirementEnding};
 use crate::bridge::access::{Access, Decision, DenyReason};
 use crate::bridge::command;
 use crate::bridge::core::SharedCore;
 use crate::bridge::session::PendingEntry;
 use crate::bridge::span;
-use crate::bridge::turn::PromptContext;
+use crate::bridge::turn::{PromptContext, Turn};
 use crate::bridge::{OmitReason, OmittedAttachment};
 use crate::config::{Config, ConversationKind, ThreadKey};
 use crate::feishu;
@@ -2679,6 +2679,20 @@ impl App {
         }))
     }
 
+    /// Note a steer-accepted Supplement on the live Turn's **Turn Record**
+    /// (ADR-0127 §3). The live card's captured anchor tells the record which
+    /// Turn the id belongs to; before that capture the id waits in the Chain
+    /// Record's in-memory queue for `record_turn_anchor` to drain.
+    async fn note_absorbed_supplement(&self, session_id: &str, cola_msg_id: &str) {
+        let cards = self.cards_handle();
+        let turn_anchor = Turn::live_turn_anchor(&cards, session_id).await;
+        cards.chains.record_absorbed_supplement(
+            session_id,
+            &MessageId::new(cola_msg_id),
+            turn_anchor.as_ref(),
+        );
+    }
+
     /// Submit `message` as a Supplement (ADR-0043, owned routing per ADR-0062):
     /// cola holds the Session's live Execution, so the message does not start a
     /// competing Turn (it would overwrite the running turn's accumulator and
@@ -2732,6 +2746,11 @@ impl App {
             SteerAnswer::Refused => return self.settle_refused_supplement(message, &cola_msg_id).await,
             SteerAnswer::Unconfirmed => false,
         };
+        // The steer answer proves the Backend took the message (Merged, or
+        // Unconfirmed which may have landed), so its submitted id joins the
+        // Turn Record immediately — before the chain split and flush (ADR-0127
+        // §3). A Refused steer returned above and records nothing.
+        self.note_absorbed_supplement(session_id, &cola_msg_id).await;
         // The supplement landed below the live card: split the Card Chain at
         // this message (ADR-0043). The previous card is finalized with the
         // standard split header and keeps everything before the split; the
@@ -2845,10 +2864,16 @@ impl App {
                         tracing::info!(
                             "supplement: session {session_id} merged into the writer that held the guard"
                         );
+                        // The retry is this message's first submission: record
+                        // its id on the Turn Record before the split (ADR-0127).
+                        self.note_absorbed_supplement(&session_id, cola_msg_id).await;
                         return Ok(Some(self.finish_supplement(&session_id, &message_id, true).await));
                     }
                     SteerAnswer::Refused => {}
                     SteerAnswer::Unconfirmed => {
+                        // The answer may still have landed (ADR-0092), so the id
+                        // joins the Turn Record exactly as on the primary path.
+                        self.note_absorbed_supplement(&session_id, cola_msg_id).await;
                         return Ok(Some(
                             self.finish_supplement(&session_id, &message_id, false).await,
                         ));

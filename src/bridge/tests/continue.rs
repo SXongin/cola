@@ -200,6 +200,380 @@ async fn continue_on_an_idle_session_submits_the_fixed_prompt_on_a_new_id() {
     gate.add_permits(1);
 }
 
+/// #1282 through the real submission path: a Supplement the live Turn's steer
+/// actually merged is written onto the Turn Record by the handler, and the
+/// Continue click then accepts the card even though the read carries a newer
+/// user message (the Supplement).
+#[tokio::test]
+async fn a_supplement_submitted_through_the_route_keeps_continue_current() {
+    let (_dir, app, backend, _platform, gate) = error_card_app().await;
+    let cards = app.cards_handle();
+    // The ended Turn goes live again for one Supplement: the held guard routes
+    // the message as a Supplement, and the chain splits at it.
+    Turn::set_card_state(&cards, "ses_test", CardState::Streaming).await;
+    app.inflight.lock().await.insert("ses_test".to_string());
+    gate.add_permits(1);
+    app.handle_message(incoming(
+        "msg_sup".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "补充一下".into(),
+        None,
+    ))
+    .await;
+    app.inflight.lock().await.remove("ses_test");
+
+    let ids = prompt_ids_at(&backend.prompt_message_ids, 2).await;
+    let supplement_id = ids[1]
+        .clone()
+        .expect("the Supplement steer carries cola's submitted id");
+    assert!(
+        supplement_id.starts_with("msg_cola_"),
+        "the submitted Supplement id: {supplement_id}"
+    );
+    let turn = cards
+        .chains
+        .turn_record("ses_test")
+        .expect("the live Turn wrote its Turn Record");
+    assert_eq!(
+        turn.absorbed,
+        vec![crate::backend::MessageId::new(supplement_id.clone())],
+        "the real steer answer recorded the submitted id"
+    );
+
+    // The healed read carries the landed Supplement under that id; the failed
+    // assistant stays where it was, before the Supplement in read order.
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user(&supplement_id, 1_500, "补充一下"),
+    ])];
+    // The split's continuation keeps the Turn's prompt and anchor; its run then
+    // failed, so the card settles Error.
+    Turn::set_card_state(&cards, "ses_test", CardState::Error).await;
+
+    let value = serde_json::json!({
+        "action": "continue",
+        "session_id": "ses_test",
+        "anchor": { "message_id": ANCHOR, "created_ms": 1_000 },
+        "directory": "/work",
+    });
+    let prompt_calls = backend.prompt_calls.clone();
+    gate.add_permits(1);
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("正在继续..."),
+        "the absorbed Supplement does not make the card stale"
+    );
+    wait_for("the Continue prompt", || async {
+        (prompt_calls.lock().await.len() >= 3).then_some(())
+    })
+    .await;
+    assert_eq!(
+        prompt_calls.lock().await.last().cloned(),
+        Some(CONTINUE_PROMPT.to_string()),
+        "the continuation was submitted: {:?}",
+        prompt_calls.lock().await
+    );
+}
+
+/// The lost-contact shape is accepted from the same Turn Record: no ending path
+/// writes anything (its final read failed), yet the absorbed Supplement decides
+/// the click.
+#[tokio::test]
+async fn a_lost_contact_card_accepts_continue_after_an_absorbed_supplement() {
+    let (_dir, app, backend, platform, gate) = error_card_app().await;
+    let cards = app.cards_handle();
+    let turn = cards
+        .chains
+        .turn_record("ses_test")
+        .expect("the Turn Record from the failed Turn");
+    let supplement = crate::backend::MessageId::new("msg_cola_supplement");
+    cards
+        .chains
+        .record_absorbed_supplement("ses_test", &supplement, Some(&turn.anchor));
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_supplement", 1_500, "补充一句"),
+    ])];
+    assert_eq!(
+        cards.chains.turn_record("ses_test").map(|record| record.anchor),
+        Some(turn.anchor),
+        "the lost contact did not rewrite the Turn"
+    );
+    Turn::set_card_state(&cards, "ses_test", CardState::LostContact).await;
+
+    let prompt_calls = backend.prompt_calls.clone();
+    let value = continue_value(&platform).await;
+    gate.add_permits(1);
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("正在继续..."));
+    wait_for("the Continue prompt", || async {
+        (prompt_calls.lock().await.len() >= 2).then_some(())
+    })
+    .await;
+    assert_eq!(
+        prompt_calls.lock().await.get(1).cloned(),
+        Some(CONTINUE_PROMPT.to_string()),
+        "LostContact needs no ending fact: {:?}",
+        prompt_calls.lock().await
+    );
+}
+
+/// A Wake/adopt/abandon-style out-of-turn ending stamps the card without a Turn
+/// finalize and without writing any Turn fact; the absorbed set still decides
+/// the Continue click.
+#[tokio::test]
+async fn an_out_of_turn_ending_keeps_continue_current_after_an_absorbed_supplement() {
+    let (_dir, app, backend, platform, gate) = error_card_app().await;
+    let cards = app.cards_handle();
+    let anchor = crate::backend::TurnAnchor {
+        message_id: crate::backend::MessageId::new(ANCHOR),
+        created_ms: 1_000,
+    };
+    cards.chains.record_absorbed_supplement(
+        "ses_test",
+        &crate::backend::MessageId::new("msg_cola_supplement"),
+        Some(&anchor),
+    );
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_supplement", 1_500, "补充一句"),
+    ])];
+    assert!(
+        Turn::apply_disposition_if_anchor(
+            backend.as_ref(),
+            &cards,
+            "ses_test",
+            &anchor,
+            &crate::bridge::turn::Disposition::Interrupted,
+        )
+        .await,
+        "the out-of-turn ending applied to the anchored card"
+    );
+    let turn = cards.chains.turn_record("ses_test").expect("the Turn Record");
+    assert_eq!(
+        turn.absorbed,
+        vec![crate::backend::MessageId::new("msg_cola_supplement")],
+        "no ending path rewrites the Turn"
+    );
+
+    let prompt_calls = backend.prompt_calls.clone();
+    let value = continue_value(&platform).await;
+    gate.add_permits(1);
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(result.toast.as_deref(), Some("正在继续..."));
+    wait_for("the Continue prompt", || async {
+        (prompt_calls.lock().await.len() >= 2).then_some(())
+    })
+    .await;
+    assert_eq!(
+        prompt_calls.lock().await.get(1).cloned(),
+        Some(CONTINUE_PROMPT.to_string()),
+        "an out-of-turn ending needs no Turn write: {:?}",
+        prompt_calls.lock().await
+    );
+}
+
+/// AC6's in-process shape: a genuinely new Turn captures its own anchor
+/// through the real route, replacing the record; the old card then refuses as
+/// stale when it is clicked in a process that no longer holds it.
+#[tokio::test]
+async fn a_new_turn_started_in_this_process_replaces_the_record_and_stales_the_old_card() {
+    let (_dir, app, backend, platform, gate) = error_card_app().await;
+    let value = continue_value(&platform).await;
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_second", 3_000, "再问一句"),
+        assistant(4_000, "回答"),
+    ])];
+    gate.add_permits(1);
+    Turn::run(
+        &app.turn_handles(),
+        context("ses_test", "再问一句", Some("msg_cola_second")),
+    )
+    .await
+    .unwrap();
+    wait_for("the new Turn's record", || async {
+        app.cards_handle()
+            .chains
+            .turn_record("ses_test")
+            .is_some_and(|turn| turn.anchor.message_id.as_str() == "msg_cola_second")
+            .then_some(())
+    })
+    .await;
+    let prompts = backend.prompt_calls.lock().await.len();
+    app.cards_handle().remove("ses_test").await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("这张卡已经过期，会话已经继续过了"),
+        "the new Turn replaced the record"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        prompts,
+        "the stale click submits nothing"
+    );
+}
+
+/// AC6 on a genuinely new Turn: a record naming another anchor refuses the old
+/// card even when the read still carries the clicked anchor as the sole user
+/// message.
+#[tokio::test]
+async fn a_card_from_an_older_turn_refuses_once_the_record_moved() {
+    let (_dir, app, backend, platform, _gate) = error_card_app().await;
+    let cards = app.cards_handle();
+    cards.chains.record_turn_anchor(
+        "ses_test",
+        &crate::backend::TurnAnchor {
+            message_id: crate::backend::MessageId::new("msg_cola_newer"),
+            created_ms: 3_000,
+        },
+    );
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_newer", 3_000, "后面又问了一句"),
+    ])];
+    let value = continue_value(&platform).await;
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("这张卡已经过期，会话已经继续过了"),
+        "the record names a different Turn"
+    );
+    assert_eq!(
+        backend.prompt_calls.lock().await.len(),
+        1,
+        "a stale click submits nothing"
+    );
+}
+
+/// A restart between the settle and the click keeps the decision: the Turn
+/// Record is durable, so a fresh process with no card and no accumulator still
+/// accepts the absorbed Supplement.
+#[tokio::test]
+async fn an_absorbed_supplement_stays_current_across_a_restart() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.fail_prompts(1, "Simulated provider failure");
+    mock.given_transcript("ses_test", vec![failed_window(ANCHOR)]);
+    let gate = mock.hold_prompts();
+    let backend = Arc::new(mock);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(
+        App::new(test_config(&session_file), backend.clone(), platform.clone()).expect("the first process"),
+    );
+    seed_session(&app, "ses_test", "/work").await;
+    app.turn_render_poll_ms.store(5, Ordering::Relaxed);
+    app.turn_follow_read_timeout_ms.store(50, Ordering::Relaxed);
+    gate.add_permits(1);
+    Turn::run(&app.turn_handles(), context("ses_test", "hi", Some(ANCHOR)))
+        .await
+        .unwrap();
+    wait_for_card_update(&platform, "the Error card", CardUpdates::Latest, |card| {
+        card_header(card) == "❌ 出错"
+    })
+    .await;
+    let turn = app
+        .cards_handle()
+        .chains
+        .turn_record("ses_test")
+        .expect("the failed Turn's record");
+    app.cards_handle().chains.record_absorbed_supplement(
+        "ses_test",
+        &crate::backend::MessageId::new("msg_cola_supplement"),
+        Some(&turn.anchor),
+    );
+    *backend
+        .transcript_scripts
+        .lock()
+        .await
+        .get_mut("ses_test")
+        .unwrap() = vec![SessionTranscript::new(vec![
+        user(ANCHOR, 1_000, "hi"),
+        failed_message(),
+        user("msg_cola_supplement", 1_500, "补充一句"),
+    ])];
+    let value = continue_value(&platform).await;
+    drop(app);
+
+    // A fresh process: only the durable session mapping and the Chain Record
+    // survive.
+    let app = Arc::new(
+        App::new(test_config(&session_file), backend.clone(), platform.clone()).expect("the second process"),
+    );
+    let prompt_calls = backend.prompt_calls.clone();
+    gate.add_permits(1);
+    let result = app
+        .host_action_on_message(value, CARD_ID)
+        .await
+        .expect("the click acks");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("正在继续..."),
+        "the restart still reads the absorbed Supplement from the Turn Record"
+    );
+    wait_for("the Continue prompt", || async {
+        (prompt_calls.lock().await.len() >= 2).then_some(())
+    })
+    .await;
+    assert_eq!(
+        prompt_calls.lock().await.last().cloned(),
+        Some(CONTINUE_PROMPT.to_string()),
+        "the continuation was submitted after the restart: {:?}",
+        prompt_calls.lock().await
+    );
+}
+
 /// The button payload is exactly the action, the session, the Turn anchor and
 /// the directory: no prompt, no skills, no reply target (#510 / AC10).
 #[tokio::test]
