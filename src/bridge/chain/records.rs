@@ -5284,6 +5284,11 @@ mod tests {
         )
         .unwrap();
         let chains = ChainRecords::load(path.clone());
+        assert_eq!(
+            chains.get("ses_a").map(|record| record.card_message_id),
+            Some("om_1".to_string()),
+            "the version-2 record survives the migration"
+        );
         assert!(
             chains.delivered_compactions("ses_a").is_empty(),
             "a version-2 file carries no delivered revisions here"
