@@ -9,6 +9,13 @@
 > step is over and the requests behind them are dead. **Amends ADR-0026** — no
 > submission reuses a previous `msg_cola_` id for a retry: Continue always mints
 > a fresh one.
+>
+> **Amended by ADR-0127**: §3's "older than the Session's newest user message"
+> test is the Turn Record's current-Turn predicate. An **Absorbed Supplement**
+> does not make the click stale; a message that begins another Turn does. The rule
+> reads the durable Turn Record's anchor, absorbed set and boundary, never
+> per-card facts, so a split, a new owner, a restart and LostContact decide the
+> same way. Issues #1282, #1284.
 
 ## Context
 
