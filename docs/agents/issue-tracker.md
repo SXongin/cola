@@ -16,17 +16,20 @@ Infer the repo from `git remote -v`; `gh` does this automatically when run insid
 ## Handoff on an issue
 
 A session's state for a unit of work is a comment on that work's **own issue**,
-never a file. The marker `<!-- handoff -->` is the comment's first line, and the
-current handoff is the last comment that *starts* with it — filter on the start,
-not on `contains`, so a later comment that quotes the marker cannot shadow the
-real handoff. Append a new comment at each session end instead of rewriting the
-body: the body is the problem, and the comment history is what stops the next
-session re-walking a fix that already failed.
+never a file: the marker `<!-- handoff -->` is its first line, and a new comment
+is appended at each session end instead of rewriting the body. The body is the
+problem, and the comment history is what stops the next session re-walking a fix
+that already failed.
 
 ```bash
-gh issue view <n> --json comments \
-  --jq '[.comments[].body | select(startswith("<!-- handoff -->"))] | last'
+gh api --paginate --slurp "repos/{owner}/{repo}/issues/<n>/comments" \
+  | jq -r 'add | map(select(.body | startswith("<!-- handoff -->"))) | last | .body'
 ```
+
+`gh issue view --json comments` stops at the first 100 comments and these issues
+are append-only, so the read paginates. The filter matches the marker at the
+body's **start**, not `contains`, so a later comment that quotes the marker
+cannot shadow the real handoff.
 
 The comment carries the branch and HEAD, the PR, what was tried and why it
 failed, what is next, and the files and tests that matter. It is public and
