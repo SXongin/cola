@@ -4774,6 +4774,17 @@ impl Turn {
         }))
     }
 
+    /// The live card's captured Turn anchor, when a read has established it.
+    /// A Supplement's steer consults it to tell the Turn Record which Turn the
+    /// id belongs to (ADR-0127 §3): before the capture the id waits in the
+    /// in-memory queue.
+    pub(crate) async fn live_turn_anchor(cards: &CardsHandle, session_id: &str) -> Option<TurnAnchor> {
+        cards
+            .card(session_id)
+            .await
+            .and_then(|card| card.acc.turn_anchor().cloned())
+    }
+
     /// Release an unused recovery claim. A click that neither submits nor
     /// re-attaches (Continue refused as stale or unable to re-attach, a recovery
     /// that lost the inflight guard, a resume whose write failed, or a vanished

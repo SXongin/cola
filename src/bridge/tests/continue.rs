@@ -299,7 +299,9 @@ async fn a_lost_contact_card_accepts_continue_after_an_absorbed_supplement() {
         .turn_record("ses_test")
         .expect("the Turn Record from the failed Turn");
     let supplement = crate::backend::MessageId::new("msg_cola_supplement");
-    cards.chains.record_absorbed_supplement("ses_test", &supplement);
+    cards
+        .chains
+        .record_absorbed_supplement("ses_test", &supplement, Some(&turn.anchor));
     *backend
         .transcript_scripts
         .lock()
@@ -348,9 +350,11 @@ async fn an_out_of_turn_ending_keeps_continue_current_after_an_absorbed_suppleme
         message_id: crate::backend::MessageId::new(ANCHOR),
         created_ms: 1_000,
     };
-    cards
-        .chains
-        .record_absorbed_supplement("ses_test", &crate::backend::MessageId::new("msg_cola_supplement"));
+    cards.chains.record_absorbed_supplement(
+        "ses_test",
+        &crate::backend::MessageId::new("msg_cola_supplement"),
+        Some(&anchor),
+    );
     *backend
         .transcript_scripts
         .lock()
@@ -519,9 +523,16 @@ async fn an_absorbed_supplement_stays_current_across_a_restart() {
         card_header(card) == "❌ 出错"
     })
     .await;
-    app.cards_handle()
+    let turn = app
+        .cards_handle()
         .chains
-        .record_absorbed_supplement("ses_test", &crate::backend::MessageId::new("msg_cola_supplement"));
+        .turn_record("ses_test")
+        .expect("the failed Turn's record");
+    app.cards_handle().chains.record_absorbed_supplement(
+        "ses_test",
+        &crate::backend::MessageId::new("msg_cola_supplement"),
+        Some(&turn.anchor),
+    );
     *backend
         .transcript_scripts
         .lock()
