@@ -4,6 +4,11 @@
 Chain Record's format version). Issue #1049, found while designing the Timeline
 module (#1040, ADR-0104) and deliberately left out of its batch.
 
+> **Amended by ADR-0127**: the Chain Record is now version 3 (the `turn`
+> section). Only version 2→3 migrates; a version-3 build refuses a version-1
+> file under ADR-0091's one-step rule, so the v1→v2 reader described below is
+> historical.
+
 ## Context
 
 ADR-0082 §3 promised a Compaction row renders **exactly once** for the Session.
@@ -98,6 +103,8 @@ whose shared version is still 1 sees 2 and refuses the Chain Record rather than
 dropping the section; the rest of its state stays readable. This is the
 per-file reading of ADR-0091 decision 1: the header is *the file's* format
 version, and only the file whose shape changed moves.
+**(superseded by ADR-0127: the Chain Record is version 3; only version 2→3
+migrates, and a version-1 file is refused).**
 
 ## Considered options
 
@@ -132,7 +139,8 @@ version, and only the file whose shape changed moves.
   crash between the payload's delivery and the reconcile loses the in-memory
   mirror — the same bounded seam the endings already carry — and that row may
   then render once more; the next confirmed write records the revision again.
-- A version-1 Chain Record is rewritten as version 2 at load; no other durable
-  file changes version.
+- A version-1 Chain Record is rewritten as version 2 at load; **(superseded by
+  ADR-0127: version 3 refuses a version-1 file; only version 2→3 migrates)**; no
+  other durable file changes version.
 - The section is derived metadata, so a corrupt digest can at worst replay or
   suppress one row once; it never rewrites the transcript.
