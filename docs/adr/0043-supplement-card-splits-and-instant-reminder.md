@@ -11,6 +11,12 @@
 > **Amended by ADR-0100 (2026-11-06)**: `/card` always answers — with no renderer
 > owning the card it reads the session once and posts a read-only Session Card —
 > and a pending request's Message Pin loses its claimed-snapshot host arm.
+>
+> **Amended by ADR-0127**: a Supplement the Backend accepts is an **Absorbed
+> Supplement** of its Turn, recorded on the Turn Record by the id cola submitted.
+> It stays inside the Turn for every later freshness decision, even when the
+> transcript places the ending assistant before it (that message started earlier
+> but completed after the Supplement).
 
 ## Context
 

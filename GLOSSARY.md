@@ -155,12 +155,8 @@ A single user→assistant exchange inside a Session (one prompt plus its streame
 _Avoid_: 对话 as a user-facing term for this (overloads "conversation"); 消息 (a single message, not a full exchange).
 
 **Turn Record**:
-The Session's durable fact about its current **Turn**: the user message it answers, the **Absorbed Supplement**s it took, and the **Turn Boundary** at which it ended, if one is proven. It outlives the **Card** that showed the Turn, so a **Continue** click after a split, a new owner or a restart decides from the Turn, never from a card; a different anchor replaces it, and the same anchor (a split, a continuation, a Wake) keeps it.
+The Session's durable fact about its current **Turn**: the user message it answers and the **Absorbed Supplement**s it took. It outlives the **Card** that showed the Turn, so a **Continue** click after a split, a new owner or a restart decides from the Turn, never from a card; a different anchor replaces it, and the same anchor (a split, a continuation, a Wake) keeps it.
 _Avoid_: turn state, turn cache, card facts
-
-**Turn Boundary**:
-The server-proven end of a **Turn** — the ending message's identity together with its completion time — recorded only when the settling read leaves no user message after the anchor unaccounted for. It bounds an unrecorded **Supplement**; it is not a **Card**'s ending state, and a Turn whose end no read proved (Lost contact) has none.
-_Avoid_: turn end, ending (that is a card's terminal state or a **Task Ending**)
 
 **Execution** (执行):
 The Backend's own unit of running work: one busy period of a Session, opened by an admitted input after idle and closed by the Backend's next idle boundary (ADR-0059). cola reads Executions; it never owns them — a **Turn** may span several, and a **Wake** opens one with no user message.
@@ -298,8 +294,8 @@ becomes the Session's live card, and released only when its card reaches a
 terminal ending whose write is confirmed (delivered or permanently refused;
 ADR-0063, ADR-0067) or when a successor collect cannot carry the
 record (the successor settled, or has no armed anchor) — the **Turn Record**
-(session-scoped: the current **Turn**'s anchor, its **Absorbed Supplement**s and
-its **Turn Boundary**, outliving the live-card record; ADR-0127) — the **Wake
+(session-scoped: the current **Turn**'s anchor and its **Absorbed Supplement**s,
+outliving the live-card record; ADR-0127) — the **Wake
 Watermark** (monotonic, never removed; ADR-0061), and the **Task Ending**s
 (session-scoped, one record per **Task Run Id** with its shown facts, outliving
 the record it was written beside; ADR-0080). A missing or corrupt
