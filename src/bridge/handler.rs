@@ -717,6 +717,10 @@ pub(crate) fn thread_key_from_value(value: &serde_json::Value) -> crate::config:
 /// (the text forms carry the same rule with their own reply text).
 const NESTED_TOPIC_REJECTION: &str = "话题里不能开话题，请回主对话操作。";
 
+/// What a prompt is told while `/restart-runtime` is restarting the runtime
+/// (ADR-0128): the message was not submitted, so the user can simply re-send it.
+pub(crate) const RESTARTING_RUNTIME_TEXT: &str = "♻️ 正在重启 runtime，请稍后再发。";
+
 pub(crate) fn reject_nested_topic(thread_key: &ThreadKey) -> Option<CardActionResult> {
     (thread_key.thread_id != thread_key.chat_id).then(|| CardActionResult {
         card: None,
@@ -2398,6 +2402,14 @@ impl App {
     /// and [`Self::handle_skill_command`], so `/skill` reports the serverless
     /// state exactly like a prompt.
     async fn ensure_server_for(&self, message_id: &str) -> bool {
+        // A runtime restart is in flight (ADR-0128): the runtime is coming
+        // back, and a prompt admitted now would be killed by a restart the user
+        // was told was idle. Nothing was submitted, so re-sending after the
+        // restart is safe.
+        if self.restart_in_progress.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.feishu.reply_text(message_id, RESTARTING_RUNTIME_TEXT).await;
+            return false;
+        }
         match crate::bridge::pollers::ensure_server(&self.flow_handles()).await {
             Ok(true) => true,
             Ok(false) => {
@@ -2661,15 +2673,28 @@ impl App {
         message: PromptMessage,
         advisory_live: bool,
     ) -> crate::error::Result<Option<PromptSubmission>> {
-        let Some(admission) =
-            crate::bridge::turn::Turn::try_admit(&self.waits_handle(), &message.context.session_id).await
-        else {
-            tracing::info!(
-                "prompt routing: session={} ownership=guard route=supplement (admission handshake)",
-                message.context.session_id
-            );
-            return self.submit_supplement(message).await;
-        };
+        let admission =
+            match crate::bridge::turn::Turn::try_admit(&self.waits_handle(), &message.context.session_id)
+                .await
+            {
+                crate::bridge::turn::AdmitOutcome::Admitted(admission) => admission,
+                crate::bridge::turn::AdmitOutcome::Busy => {
+                    tracing::info!(
+                        "prompt routing: session={} ownership=guard route=supplement (admission handshake)",
+                        message.context.session_id
+                    );
+                    return self.submit_supplement(message).await;
+                }
+                // A restart is in flight (ADR-0128): the message was not admitted,
+                // so nothing of it was submitted; say so instead of losing it to a
+                // restart's truncation.
+                crate::bridge::turn::AdmitOutcome::Restarting => {
+                    self.feishu
+                        .reply_text(&message.context.message_id, RESTARTING_RUNTIME_TEXT)
+                        .await?;
+                    return Ok(None);
+                }
+            };
         let outcome = self
             .run_prompt_admitted(message.into_context(advisory_live), admission)
             .await?;
@@ -2721,6 +2746,14 @@ impl App {
             message_id,
             ..
         } = &message.context;
+        // A runtime restart is in flight (ADR-0128): nothing was submitted, and
+        // merging into a runtime that is coming back would only be interrupted.
+        if self.restart_in_progress.load(std::sync::atomic::Ordering::SeqCst) {
+            self.feishu
+                .reply_text(message_id, RESTARTING_RUNTIME_TEXT)
+                .await?;
+            return Ok(None);
+        }
         // Each supplement is its own logical user message: fresh cola-authored
         // id (ADR-0026), never reused. The id is minted ONCE and rides every
         // attempt of this handshake, so the last-chance retry is still the same
@@ -2827,18 +2860,28 @@ impl App {
         let mut warned = false;
         loop {
             // The guard is free: claim it for the Turn that renders the message.
-            if let Some(admission) = crate::bridge::turn::Turn::try_admit(&waits, &session_id).await {
-                tracing::info!(
-                    "supplement: session {session_id} refused the merge; the guard cleared and the message starts a Turn"
-                );
-                let message = pending.take().expect("the refused message is still pending");
-                let outcome = self
-                    .run_prompt_admitted(message.into_context(false), admission)
-                    .await?;
-                return Ok(Some(match outcome {
-                    crate::bridge::turn::PromptOutcome::Accepted => PromptSubmission::NewTurn,
-                    crate::bridge::turn::PromptOutcome::NotAccepted => PromptSubmission::NotAccepted,
-                }));
+            match crate::bridge::turn::Turn::try_admit(&waits, &session_id).await {
+                crate::bridge::turn::AdmitOutcome::Admitted(admission) => {
+                    tracing::info!(
+                        "supplement: session {session_id} refused the merge; the guard cleared and the message starts a Turn"
+                    );
+                    let message = pending.take().expect("the refused message is still pending");
+                    let outcome = self
+                        .run_prompt_admitted(message.into_context(false), admission)
+                        .await?;
+                    return Ok(Some(match outcome {
+                        crate::bridge::turn::PromptOutcome::Accepted => PromptSubmission::NewTurn,
+                        crate::bridge::turn::PromptOutcome::NotAccepted => PromptSubmission::NotAccepted,
+                    }));
+                }
+                crate::bridge::turn::AdmitOutcome::Busy => {}
+                // A runtime restart is in flight (ADR-0128): nothing can merge
+                // into a runtime that is coming back, so wait for the flag to
+                // clear instead of steering into it.
+                crate::bridge::turn::AdmitOutcome::Restarting => {
+                    tokio::time::sleep(SUPPLEMENT_MERGE_RETRY).await;
+                    continue;
+                }
             }
             // A held guard is a writer when no out-of-turn renderer OWNS a
             // lease (a lease alone is not proof of a run, ADR-0113 §3a): the

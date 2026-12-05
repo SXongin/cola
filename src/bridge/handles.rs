@@ -2459,6 +2459,10 @@ pub(crate) struct WaitsHandle {
     /// Session ids with a prompt currently in flight (serializes prompts per
     /// session so concurrent messages don't clobber each other's cards).
     pub(crate) inflight: Arc<Mutex<HashSet<String>>>,
+    /// Whether a `/restart-runtime` is in flight (ADR-0128), set under
+    /// `inflight` so admission and the restart cannot interleave: an admitted
+    /// Turn is exactly what a restart kills.
+    pub(crate) restart_in_progress: Arc<std::sync::atomic::AtomicBool>,
     /// Per-session out-of-turn renderer leases (ADR-0109): see
     /// [`Self::acquire_render_lease`].
     pub(crate) render_leases: Arc<Mutex<HashMap<String, RenderLease>>>,

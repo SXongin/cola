@@ -2,9 +2,10 @@
 //! would interrupt cola's own work, then execute.
 //!
 //! The command and the confirmation card's click share this module so the
-//! counting rule and the copy cannot drift: the command asks the plan, counts,
-//! and either restarts or posts [`crate::feishu::card::restart::build_confirm_card`];
-//! the click recounts (the card is a snapshot) and executes.
+//! counting rule, the admission claim and the copy cannot drift.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::backend::{RestartOutcome, RestartPlan};
 use crate::bridge::handles::FlowHandles;
@@ -18,7 +19,8 @@ use crate::feishu::card::restart::runtime_noun;
 pub(crate) struct Interruption {
     /// Prompts currently in flight (`WaitsHandle::inflight`).
     pub(crate) turns: usize,
-    /// Question/Permission cards surfaced and not yet answered.
+    /// Question/Permission requests not yet answered, whether they render on a
+    /// standalone card or inline on a live one.
     pub(crate) requests: usize,
     /// Live Background Tasks and child Agent Runs a restart kills with the
     /// runtime.
@@ -47,11 +49,44 @@ impl Interruption {
     }
 }
 
-/// The cola-wide count a restart would interrupt.
+/// The claim that makes "cola is idle" and "the restart starts" one instant
+/// (ADR-0128). Held from before the interruption recount to the end of the
+/// restart; [`crate::bridge::turn::Turn::try_admit`] reads the flag under the
+/// same `inflight` lock this sets it under, so no Turn can slip between the
+/// count that promised an idle runtime and the restart that would kill it.
+pub(crate) struct RestartClaim {
+    flag: Arc<AtomicBool>,
+}
+
+impl RestartClaim {
+    /// Take the claim, or `None` when a restart already holds it (a replayed
+    /// click, a second command).
+    pub(crate) async fn take(flow: &FlowHandles) -> Option<Self> {
+        let _inflight = flow.waits.inflight.lock().await;
+        let flag = Arc::clone(&flow.waits.restart_in_progress);
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()?;
+        Some(Self { flag })
+    }
+}
+
+impl Drop for RestartClaim {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The cola-wide count a restart would interrupt. Called **after** the claim
+/// is taken, so it is not a snapshot: admission is closed while it runs.
 pub(crate) async fn count(flow: &FlowHandles) -> Interruption {
     let turns = flow.waits.inflight.lock().await.len();
-    let requests = flow.requests.permission.sent_cards.lock().await.len()
-        + flow.requests.question.sent_cards.lock().await.len();
+    // A pending request renders on ONE surface: a standalone card (`sent_cards`)
+    // or an inline block on a live card. Counting only `sent_cards` missed an
+    // unanswered request the session card was showing, so union both by id.
+    let mut pending = flow.cards.live_request_ids().await;
+    pending.extend(flow.requests.permission.sent_cards.lock().await.keys().cloned());
+    pending.extend(flow.requests.question.sent_cards.lock().await.keys().cloned());
+    let requests = pending.len();
     let runs = flow.cards.live_run_count().await;
     Interruption {
         turns,
@@ -65,46 +100,60 @@ pub(crate) async fn execute(flow: &FlowHandles) -> Result<RestartOutcome> {
     flow.backend.restart_server().await
 }
 
-/// The reply for a plan that will not restart anything. The remedy is per
-/// client (ADR-0128 decision 6): OpenCode's Coexistent server has no single
-/// command, Codex's daemon does.
-pub(crate) fn plan_text(kind: ClientKind, plan: RestartPlan) -> String {
-    match (kind, plan) {
-        (ClientKind::Opencode, RestartPlan::NotOwned) => {
+/// A runtime another tool — or the user — owns. The remedy is per client
+/// (ADR-0128 decision 6): OpenCode's Coexistent server has no single command,
+/// Codex's daemon does.
+pub(crate) fn not_owned_text(kind: ClientKind) -> String {
+    match kind {
+        ClientKind::Opencode => {
             "这个 OpenCode 服务器由其他程序启动，cola 不会重启它；请在启动它的工具里重启。".to_string()
         }
-        (ClientKind::Codex, RestartPlan::NotOwned) => {
-            "Codex app-server daemon 由 Codex 自己管理，cola 不会重启它；在终端运行 \
+        ClientKind::Codex => "Codex app-server daemon 由 Codex 自己管理，cola 不会重启它；在终端运行 \
              `codex app-server daemon restart`。"
-                .to_string()
-        }
-        (ClientKind::Opencode, RestartPlan::NoServer { may_start: true }) => {
-            "当前没有正在运行的 OpenCode 服务器；下一条消息会在需要时启动一个。".to_string()
-        }
-        (ClientKind::Opencode, RestartPlan::NoServer { may_start: false }) => {
-            "当前没有正在运行的 OpenCode 服务器；start_server = \"never\"，cola 不会代为启动。".to_string()
-        }
-        (ClientKind::Codex, RestartPlan::NoServer { may_start: true }) => {
-            "没有发现 Codex app-server daemon；下一条消息会按 start_server 策略尝试启动。".to_string()
-        }
-        (ClientKind::Codex, RestartPlan::NoServer { may_start: false }) => {
-            "没有发现 Codex app-server daemon；start_server = \"never\"，cola 不会代为启动。".to_string()
-        }
-        // The plan already said restartable; a caller that reaches here is
-        // asking the wrong question, and the honest answer names no action.
-        (_, RestartPlan::Restartable) => format!("{}可以重启。", runtime_noun(kind)),
+            .to_string(),
     }
 }
 
-/// The reply for a completed restart.
-pub(crate) fn outcome_text(kind: ClientKind, outcome: RestartOutcome) -> String {
+/// No runtime is running. `may_start` is the client's `start_server` policy:
+/// the reply points at what the next message will actually do, and a `never`
+/// policy is stated rather than glossed over.
+pub(crate) fn no_runtime_text(kind: ClientKind, may_start: bool) -> String {
+    match (kind, may_start) {
+        (ClientKind::Opencode, true) => {
+            "当前没有正在运行的 OpenCode 服务器；下一条消息会在需要时启动一个。".to_string()
+        }
+        (ClientKind::Opencode, false) => {
+            "当前没有正在运行的 OpenCode 服务器；start_server = \"never\"，cola 不会代为启动。".to_string()
+        }
+        (ClientKind::Codex, true) => {
+            "没有发现 Codex app-server daemon；下一条消息会按 start_server 策略尝试启动。".to_string()
+        }
+        (ClientKind::Codex, false) => {
+            "没有发现 Codex app-server daemon；start_server = \"never\"，cola 不会代为启动。".to_string()
+        }
+    }
+}
+
+/// The reply for a completed (or refused-at-execution) restart. `NoServer` is
+/// re-planned: the runtime may have vanished between the plan and the act, and
+/// the reply must not claim `start_server = "never"` when it is `auto`.
+pub(crate) async fn outcome_text(flow: &FlowHandles, kind: ClientKind, outcome: RestartOutcome) -> String {
     match outcome {
         RestartOutcome::Restarted => format!("♻️ 已重启 {}。", runtime_noun(kind)),
         RestartOutcome::RestartedService => {
             "♻️ 已重启 OpenCode 托管服务（Shared Service）；cola 会在几秒内重新连接。".to_string()
         }
-        RestartOutcome::NotOwned => plan_text(kind, RestartPlan::NotOwned),
-        RestartOutcome::NoServer => plan_text(kind, RestartPlan::NoServer { may_start: false }),
+        RestartOutcome::NotOwned => not_owned_text(kind),
+        RestartOutcome::NoServer => match flow.backend.restart_plan().await {
+            Ok(RestartPlan::NoServer { may_start }) => no_runtime_text(kind, may_start),
+            Ok(RestartPlan::NotOwned) => not_owned_text(kind),
+            // The runtime appeared or the plan failed under us: say only what
+            // is certain, and let `start_server` own what happens next.
+            _ => format!(
+                "重启未发生：{}现在没有在运行；下一条消息会按 start_server 处理。",
+                runtime_noun(kind)
+            ),
+        },
     }
 }
 
@@ -121,17 +170,78 @@ pub(crate) fn progress_lead(interruption: Interruption) -> String {
 /// Run the restart a click confirmed and PATCH the clicked card with the
 /// outcome. Split out of the card-action verb so a test can drive it without a
 /// spawned task or a click budget.
-pub(crate) async fn perform(flow: &FlowHandles, kind: ClientKind, message_id: &str) {
+///
+/// `patch_after` is the instant the click's ack has certainly been sent
+/// (`callback_started + CARD_ACK_BUDGET`): Feishu restores the pre-click card
+/// when the ack lands, so the result waits for it. The restart itself runs
+/// first — the claim is held only while the runtime is actually restarting.
+pub(crate) async fn perform(
+    flow: &FlowHandles,
+    kind: ClientKind,
+    message_id: &str,
+    patch_after: Option<tokio::time::Instant>,
+    claim: Option<RestartClaim>,
+) {
     let text = match execute(flow).await {
-        Ok(outcome) => outcome_text(kind, outcome),
+        Ok(outcome) => outcome_text(flow, kind, outcome).await,
         Err(e) => format!("重启失败：{e}"),
     };
+    // Admission reopens as soon as the runtime work is done; only the card
+    // write waits for the ack.
+    drop(claim);
     let card = crate::feishu::card::restart::build_result_card(kind, &text);
     if message_id.is_empty() {
         tracing::warn!("restart finished with no card to patch: {text}");
         return;
     }
+    if let Some(at) = patch_after {
+        let now = tokio::time::Instant::now();
+        if at > now {
+            tokio::time::sleep_until(at).await;
+        }
+    }
     if let Err(e) = flow.platform.update_message(message_id, &card).await {
         tracing::warn!("restart result card update failed: {e}");
     }
+}
+
+/// How long a confirmation card's decision is remembered (ADR-0128): long
+/// enough for a replays, short enough that a stale id cannot wedge anything.
+const CARD_DECISION_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// What one `/restart-runtime` confirmation card already decided. Both are
+/// terminal: a replayed callback can neither reverse nor repeat the click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decided {
+    /// The user pressed 取消.
+    Cancelled,
+    /// The card started a restart (which may since have finished).
+    Running,
+}
+
+/// The map a [`Decided`] is recorded in, keyed by the card's message id.
+pub(crate) type CardDecisions =
+    std::sync::Mutex<std::collections::HashMap<String, (Decided, std::time::Instant)>>;
+
+/// Record `message_id`'s decision, pruning entries past [`CARD_DECISION_TTL`].
+pub(crate) fn mark_card(cancelled: &CardDecisions, message_id: &str, decided: Decided) {
+    if message_id.is_empty() {
+        return;
+    }
+    let mut map = cancelled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    map.retain(|_, (_, at)| now.duration_since(*at) < CARD_DECISION_TTL);
+    map.insert(message_id.to_string(), (decided, now));
+}
+
+/// What `message_id`'s card already decided, if anything recent.
+pub(crate) fn card_decision(cancelled: &CardDecisions, message_id: &str) -> Option<Decided> {
+    let mut map = cancelled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    map.retain(|_, (_, at)| now.duration_since(*at) < CARD_DECISION_TTL);
+    map.get(message_id).map(|(decided, _)| *decided)
 }

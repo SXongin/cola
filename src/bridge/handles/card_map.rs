@@ -60,6 +60,18 @@ impl CardMap {
         self.with_map(|map| map.values().map(CardSession::live_run_count).sum())
             .await
     }
+
+    /// Every unanswered request id rendered INLINE on any card (ADR-0128).
+    /// Deduped: one request renders on one card, but a restored chain can
+    /// carry the same id on a held prefix.
+    pub(crate) async fn live_request_ids(&self) -> std::collections::HashSet<String> {
+        self.with_map(|map| {
+            map.values()
+                .flat_map(|card| card.live_request_ids().into_iter().map(str::to_string))
+                .collect()
+        })
+        .await
+    }
     /// An empty card map.
     pub(crate) fn new() -> Self {
         Self::default()
@@ -168,6 +180,11 @@ impl CardsHandle {
     /// [`CardMap::live_run_count`] for the handle's own map.
     pub(crate) async fn live_run_count(&self) -> usize {
         self.cards.live_run_count().await
+    }
+
+    /// [`CardMap::live_request_ids`] for the handle's own map.
+    pub(crate) async fn live_request_ids(&self) -> std::collections::HashSet<String> {
+        self.cards.live_request_ids().await
     }
 
     /// [`CardMap::with_map`] for the handle's own map.

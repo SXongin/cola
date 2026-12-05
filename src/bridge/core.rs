@@ -121,6 +121,18 @@ pub struct SharedCore {
     /// per-session point ([`SessionGates`]), so a durable session switch never
     /// holds this set across an app-server call (issue #910).
     pub inflight: Arc<Mutex<HashSet<String>>>,
+    /// Whether a `/restart-runtime` is in flight (ADR-0128). Set under the
+    /// `inflight` lock, so no Turn can be admitted between the interruption
+    /// recount that promised an idle runtime and the restart that follows;
+    /// cleared when the restart finishes. An admitted Turn is what a restart
+    /// kills, so admission and the restart share one lock.
+    pub restart_in_progress: Arc<std::sync::atomic::AtomicBool>,
+    /// The decision each `/restart-runtime` confirmation card has already
+    /// taken (ADR-0128): a card that was cancelled or has started a restart is
+    /// terminal, so a replayed callback can neither reverse nor repeat the
+    /// click. Entries expire, so a stale id cannot wedge anything forever.
+    pub restart_cards:
+        Arc<std::sync::Mutex<HashMap<String, (crate::bridge::restart::Decided, std::time::Instant)>>>,
     /// Per-session out-of-turn renderer leases (ADR-0109): the external render
     /// loop and the Wake settle loop hold the inflight guard through this
     /// count, so a replacement renderer joining a retiring one keeps the lease
@@ -319,6 +331,26 @@ pub struct SharedCore {
     pub terminal_size_probe_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// The two request flows, built together: one surface registry and one
+/// `RequestFlow` shape, so the pair cannot drift.
+fn request_flows(
+    surfaces: &Arc<crate::bridge::surfaces::Surfaces>,
+) -> (
+    Arc<crate::bridge::request::flow::RequestFlow>,
+    Arc<crate::bridge::request::flow::RequestFlow>,
+) {
+    let flow = |kind: Box<dyn crate::bridge::request::kind::RequestKind>| {
+        Arc::new(crate::bridge::request::flow::RequestFlow::new(
+            kind,
+            Arc::clone(surfaces),
+        ))
+    };
+    (
+        flow(Box::new(crate::bridge::request::kind::PermissionKind)),
+        flow(Box::new(crate::bridge::request::kind::QuestionKind)),
+    )
+}
+
 impl SharedCore {
     pub fn new(
         cfg: &crate::config::Config,
@@ -378,6 +410,7 @@ impl SharedCore {
             Arc::clone(&long_task_notice_ms),
             Arc::clone(&completion_notice_delay_ms),
         );
+        let (permission, question) = request_flows(&surfaces);
         Ok(Self {
             sessions: Arc::new(Mutex::new(session_store)),
             cards: crate::bridge::handles::card_map::CardMap::new(),
@@ -386,18 +419,14 @@ impl SharedCore {
             )),
             chains: Arc::clone(&chains),
             tasks,
-            permission: Arc::new(crate::bridge::request::flow::RequestFlow::new(
-                Box::new(crate::bridge::request::kind::PermissionKind),
-                Arc::clone(&surfaces),
-            )),
-            question: Arc::new(crate::bridge::request::flow::RequestFlow::new(
-                Box::new(crate::bridge::request::kind::QuestionKind),
-                Arc::clone(&surfaces),
-            )),
+            permission,
+            question,
             external: Arc::new(crate::bridge::external::ExternalFlow::new(notice_rules)),
             answered_requests: Arc::new(Mutex::new(HashSet::new())),
             settling_requests: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),
+            restart_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            restart_cards: Arc::new(std::sync::Mutex::new(HashMap::new())),
             render_leases: Arc::new(Mutex::new(HashMap::new())),
             session_gates: crate::bridge::session_gates::SessionGates::default(),
             inbound: Arc::new(Mutex::new(HashMap::new())),
@@ -586,6 +615,7 @@ impl SharedCore {
     pub(crate) fn waits_handle(&self) -> crate::bridge::handles::WaitsHandle {
         crate::bridge::handles::WaitsHandle {
             inflight: Arc::clone(&self.inflight),
+            restart_in_progress: Arc::clone(&self.restart_in_progress),
             render_leases: Arc::clone(&self.render_leases),
             inbound: Arc::clone(&self.inbound),
             stopped_sessions: Arc::clone(&self.stopped_sessions),
