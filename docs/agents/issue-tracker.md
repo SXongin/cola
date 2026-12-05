@@ -13,6 +13,24 @@ Issues and specs for this repo live as GitHub issues on `SXongin/cola`. Use the 
 
 Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.
 
+## Handoff on an issue
+
+A session's state for a unit of work is a comment on that work's **own issue**,
+never a file. Start the comment with `<!-- handoff -->` so the last one is
+greppable, and append a new one at each session end instead of rewriting the
+body: the body is the problem, and the comment history is what stops the next
+session re-walking a fix that already failed.
+
+```bash
+gh issue view <n> --json comments \
+  --jq '[.comments[].body | select(contains("<!-- handoff -->"))] | last'
+```
+
+The comment carries the branch and HEAD, the PR, what was tried and why it
+failed, what is next, and the files and tests that matter. It is public and
+permanent: facts and pointers, not a diary. The order across work items is the
+pinned current-focus issue — a work issue never carries it.
+
 ## Pull requests as a triage surface
 
 **PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_

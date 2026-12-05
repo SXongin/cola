@@ -56,10 +56,21 @@ subset; scope the workspace runs while iterating, since each costs a minute-plus
 
 ## Handoff
 
-A handoff document for continuing this project lives at
-`/tmp/opencode/cola-handoff.md`. That path is host-local and outside the repo, so
-it does not travel with a clone — read it when it exists, and regenerate it with
-the handoff skill when it is missing or stale.
+The handoff is not a file; it lives on the issue tracker, in two places.
+
+- **The order of work** — what to do next, and in what order — is the pinned
+  current-focus issue, **#1286**: `gh issue view 1286 --comments`. It changes
+  only when the focus or the order does.
+- **One piece of work** — branch, HEAD, CI and gate status, what was tried, why
+  it failed, what is next — is a `<!-- handoff -->` comment on that work's own
+  issue, appended at each session end and never rewritten. Read the last one;
+  the command is `docs/agents/issue-tracker.md`, "Handoff on an issue".
+
+The test for whether a sentence belongs in a handoff: **does it stay true after
+the issue closes?** If yes, it belongs in an ADR or `CONTRIBUTING.md`; only
+"where this stands now" belongs on the issue. `/handoff` — the skill — is for
+leaving the repo's shape (a new harness, a new directory, a colleague, a side
+task forked mid-phase), never for the next session on the same work.
 
 ## Known pitfalls (learned the hard way)
 

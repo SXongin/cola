@@ -31,6 +31,18 @@ Keep steps 1–3 in one unbroken context window, so the grilling, spec, and tick
 
 All of it runs under `CONTRIBUTING.md`'s branch workflow and verification loop.
 
+## Handoff between sessions
+
+A session that stops mid-work leaves its state where the work already lives: a
+`<!-- handoff -->` comment on the work's own issue (`issue-tracker.md`, "Handoff
+on an issue"), plus the pinned current-focus issue when the focus or the order
+changed. A fresh session reads the issue, not a file, so `/clear` between
+sessions loses nothing.
+
+`/handoff` stays for the phase boundary it is named for: a **new harness**, a
+**new directory**, a **colleague**, or a side task forked **mid-phase** — the
+cases that need a file that travels outside the repo.
+
 ## PR body
 
 `/pr` is model-invoked whenever a PR body is written. It layers on the repo's own template (`.github/pull_request_template.md`), never replaces it: keep `## What` / `## Why` / `## How tested` and the `CONTRIBUTING.md` "Pull request rules", and take the skill's rendering:
