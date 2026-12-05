@@ -1,0 +1,175 @@
+//! The Chain Record's session-scoped **Turn Record** (ADR-0127, issue #1282):
+//! the Session's current Turn — its anchor and the **Absorbed Supplements** it
+//! took — kept past the live card record's release so a Continue click decides
+//! from the Turn, never from the card that showed it.
+//!
+//! The section lives beside the Chain Record's other session-scoped sections
+//! but keeps its own code here: the record file is close to the structure
+//! ratchet's size budget, and the rule (one entry per Session, a different
+//! anchor replaces it, the same anchor keeps the absorbed set) is cohesive
+//! enough to own a module.
+
+use serde::{Deserialize, Serialize};
+
+use crate::backend::runs::TaskRunRecord;
+use crate::backend::{MessageId, MessageRole, SessionTranscript, TurnAnchor};
+use crate::state::ClientScoped;
+
+use super::delivered::DeliveredCompaction;
+use super::records::{ChainRecord, ChainRecords, State, WakeMark};
+
+/// The Session's current Turn: the landed user message it answers together
+/// with its server time, and the submitted ids of the Supplements the Backend
+/// merged into it (ADR-0127).
+///
+/// One entry per Session. A different anchor replaces the entry — a new Turn
+/// began, and no carried Supplement belongs to it — while the same anchor (a
+/// size split, a continuation, a Wake that continues the Turn) keeps the
+/// absorbed set. Written at Turn start (once a read captures the anchor) and at
+/// each successful steer; never at an ending, which is why LostContact, a
+/// restart and every other ending path decide from the same record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TurnRecord {
+    pub(crate) anchor: TurnAnchor,
+    /// The ids cola submitted for the Turn's **Absorbed Supplements**, in
+    /// arrival order. `submissions` resolves each to the transcript item the
+    /// client landed, so a client that assigns its own ids (Codex) matches too.
+    #[serde(default)]
+    pub(crate) absorbed: Vec<MessageId>,
+}
+
+impl TurnRecord {
+    /// Whether a Continue click anchored at `anchor` names this Turn, decided
+    /// from the record and one transcript read alone (ADR-0127 §4).
+    ///
+    /// The click is current iff the record's anchor is the clicked anchor, the
+    /// read is not truncated and still carries the anchor, and every user
+    /// message after the anchor in read order is an Absorbed Supplement. A
+    /// message this record does not cover is a new Turn (another client's, or
+    /// one whose steer answer never reached cola), so it refuses. Anything
+    /// unproven is stale: a missing anchor, a paged prefix, an unrecorded
+    /// Supplement.
+    pub(crate) fn admits_continue(&self, anchor: &TurnAnchor, transcript: &SessionTranscript) -> bool {
+        if &self.anchor != anchor || transcript.truncated {
+            return false;
+        }
+        let Some(anchor_index) = transcript
+            .messages
+            .iter()
+            .position(|message| message.role == MessageRole::User && message.id == anchor.message_id)
+        else {
+            // A truncated read or a read from another store cannot prove the
+            // anchor is still the Turn's own user message.
+            return false;
+        };
+        transcript.messages[anchor_index + 1..]
+            .iter()
+            .filter(|message| message.role == MessageRole::User)
+            .all(|message| {
+                self.absorbed.iter().any(|submitted| {
+                    transcript
+                        .submissions
+                        .get(submitted.as_str())
+                        .unwrap_or(submitted)
+                        .as_str()
+                        == message.id.as_str()
+                })
+            })
+    }
+}
+
+impl ChainRecords {
+    /// The Session's current Turn Record, when one was written. A card from
+    /// before ADR-0127 — or a Turn whose anchor no read ever captured — has
+    /// none, and its Continue refuses.
+    pub(crate) fn turn_record(&self, session_id: &str) -> Option<TurnRecord> {
+        let state = self.lock();
+        let client = state.client_id.clone();
+        let session_id = super::records::resolved_session(&state, session_id);
+        state.turn.get(&client, &session_id).cloned()
+    }
+
+    /// Record the Turn's anchor once a read captures it (ADR-0127 §3). A
+    /// different anchor replaces the entry with an empty absorbed set; the same
+    /// anchor keeps it, so a split, a continuation or a Wake that continues the
+    /// Turn never loses the Supplements it already took. Idempotent, and a
+    /// no-op while the anchor stays the same.
+    pub(crate) fn record_turn_anchor(&self, session_id: &str, anchor: &TurnAnchor) {
+        let mut state = self.lock();
+        let client = state.client_id.clone();
+        let session_id = super::records::resolved_session(&state, session_id);
+        if state
+            .turn
+            .get(&client, &session_id)
+            .is_some_and(|record| &record.anchor == anchor)
+        {
+            return;
+        }
+        state.turn.insert(
+            &client,
+            &session_id,
+            TurnRecord {
+                anchor: anchor.clone(),
+                absorbed: Vec::new(),
+            },
+        );
+        self.write(&state);
+    }
+
+    /// Add one **Absorbed Supplement** by the id cola submitted (ADR-0127 §3),
+    /// immediately after the steer answers `Merged` or `Unconfirmed` and before
+    /// the chain split. A `Refused` steer never calls this: it proves nothing
+    /// was submitted. A Turn with no record yet (its anchor has not been
+    /// captured) leaves the Supplement unrecorded — the documented safe
+    /// direction, since a stale continuation is worse than a re-send.
+    pub(crate) fn record_absorbed_supplement(&self, session_id: &str, submitted: &MessageId) {
+        let mut state = self.lock();
+        let client = state.client_id.clone();
+        let session_id = super::records::resolved_session(&state, session_id);
+        let Some(record) = state.turn.get_mut(&client, &session_id) else {
+            return;
+        };
+        if record.absorbed.contains(submitted) {
+            return;
+        }
+        record.absorbed.push(submitted.clone());
+        self.write(&state);
+    }
+}
+
+/// The version-2 Chain Record (ADR-0091 / ADR-0122, before ADR-0127): the same
+/// sections as the current file without the `turn` section. Migration input
+/// only; a version-2 file reads with the Turn Record defaulted empty and is
+/// rewritten once in the version-3 form.
+#[derive(Debug, Deserialize)]
+struct ChainRecordFileV2 {
+    #[serde(default)]
+    records: ClientScoped<ChainRecord>,
+    #[serde(default)]
+    announcements: ClientScoped<WakeMark>,
+    #[serde(default)]
+    endings: ClientScoped<Vec<TaskRunRecord>>,
+    #[serde(default)]
+    delivered: ClientScoped<MessageId>,
+    #[serde(default)]
+    delivered_compactions: ClientScoped<Vec<DeliveredCompaction>>,
+}
+
+/// Read a version-2 Chain Record into the current [`State`]: every section is
+/// kept and the `turn` section defaults empty, so a card from before ADR-0127
+/// refuses Continue once and every Turn started after it writes one. `None`
+/// when the body does not parse; the caller fails open rather than rewriting.
+pub(super) fn migrate_v2(raw: &str, client_id: &str) -> Option<State> {
+    let file: ChainRecordFileV2 = serde_json::from_str(raw).ok()?;
+    Some(State {
+        client_id: client_id.to_string(),
+        records: file.records,
+        announcements: file.announcements,
+        delivered: file.delivered,
+        delivered_compactions: file.delivered_compactions,
+        endings: file.endings,
+        owed: std::collections::HashMap::new(),
+        renamed: ClientScoped::default(),
+        turn: ClientScoped::default(),
+    })
+}

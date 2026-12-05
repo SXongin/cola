@@ -3384,7 +3384,7 @@ async fn render_and_flush_inner(
         // BEFORE planning the entries, so their output reads can run outside
         // this lock below. `render_turn_parts` re-runs the same idempotent
         // capture.
-        card.acc.capture_turn_anchor(transcript);
+        super::capture_turn_anchor(cards, session_id, &mut card.acc, transcript);
         // A card rendering an unanswered free-text answer field is not
         // repainted for background progress (issue #917) — and the read must
         // not be CONSUMED either: an entry inserted (and a ledger clock

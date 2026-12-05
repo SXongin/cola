@@ -2732,6 +2732,13 @@ impl App {
             SteerAnswer::Refused => return self.settle_refused_supplement(message, &cola_msg_id).await,
             SteerAnswer::Unconfirmed => false,
         };
+        // The steer answer proves the Backend took the message (Merged, or
+        // Unconfirmed which may have landed), so its submitted id joins the
+        // Turn Record immediately — before the chain split and flush (ADR-0127
+        // §3). A Refused steer returned above and records nothing.
+        self.cards_handle()
+            .chains
+            .record_absorbed_supplement(session_id, &crate::backend::MessageId::new(cola_msg_id.clone()));
         // The supplement landed below the live card: split the Card Chain at
         // this message (ADR-0043). The previous card is finalized with the
         // standard split header and keeps everything before the split; the
@@ -2844,6 +2851,12 @@ impl App {
                     SteerAnswer::Merged => {
                         tracing::info!(
                             "supplement: session {session_id} merged into the writer that held the guard"
+                        );
+                        // The retry is this message's first submission: record
+                        // its id on the Turn Record before the split (ADR-0127).
+                        self.cards_handle().chains.record_absorbed_supplement(
+                            &session_id,
+                            &crate::backend::MessageId::new(cola_msg_id),
                         );
                         return Ok(Some(self.finish_supplement(&session_id, &message_id, true).await));
                     }

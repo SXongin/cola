@@ -497,19 +497,22 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
     .await
     {
         Some(Ok(transcript)) => transcript,
-        Some(Err(e)) => {
-            tracing::warn!("continue transcript: {e}");
-            return refuse_unknown(&handles, &session_id, claim, Refusal::TranscriptUnreadable).await;
-        }
-        // `bounded_call` already logged the timeout.
-        None => {
+        outcome => {
+            if let Some(Err(e)) = outcome {
+                tracing::warn!("continue transcript: {e}");
+            }
+            // `bounded_call` already logged the timeout.
             return refuse_unknown(&handles, &session_id, claim, Refusal::TranscriptUnreadable).await;
         }
     };
-    if is_stale(&transcript, &anchor) {
+    if is_stale(
+        &transcript,
+        &anchor,
+        handles.cards.chains.turn_record(&session_id).as_ref(),
+    ) {
         let repainted = Turn::mark_continue_stale(&handles.cards, &session_id, &anchor).await;
         tracing::warn!(
-            "continue: session {session_id} anchor ({}@{}) is older than the newest user message; repainted={repainted}",
+            "continue: session {session_id} anchor ({}@{}) is not admitted by the Turn Record; repainted={repainted}",
             anchor.message_id,
             anchor.created_ms
         );
@@ -574,16 +577,20 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
     .await
 }
 
-/// Whether the clicked card's anchor is no longer the Session's newest user
-/// message — the click's freshness rule, shared with the submit-time re-check
-/// under the inflight guard ([`crate::backend::SessionTranscript::is_newest_user`]).
-/// A TRUNCATED read cannot prove freshness either: V2 pages to a cap and
-/// returns an oldest-first PREFIX, so a newer user message may lie beyond it and
-/// the prefix's newest user can still be the anchor. An unprovable read is read
-/// as stale — the click refuses rather than submitting into a conversation that
+/// Whether the clicked card's anchor is no longer the Session's current Turn —
+/// the click's freshness rule, shared with the submit-time re-check under the
+/// inflight guard (ADR-0127 §4). The Session's durable **Turn Record** decides:
+/// the clicked anchor must be its anchor and every user message after the
+/// anchor in read order must be one of its **Absorbed Supplements**. A missing
+/// record, a truncated read, a moved anchor or an unrecorded message are all
+/// stale — the click refuses rather than submitting into a conversation that
 /// may have moved on (AC6).
-fn is_stale(transcript: &SessionTranscript, anchor: &TurnAnchor) -> bool {
-    !transcript.is_newest_user(anchor)
+fn is_stale(
+    transcript: &SessionTranscript,
+    anchor: &TurnAnchor,
+    turn: Option<&crate::bridge::chain::TurnRecord>,
+) -> bool {
+    !turn.is_some_and(|turn| turn.admits_continue(anchor, transcript))
 }
 
 /// Refuse a click whose read could not decide. The card claim goes back BEFORE

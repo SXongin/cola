@@ -405,8 +405,8 @@ async fn a_failed_card_write_stages_and_the_drain_advances_the_cursor_once() {
     );
     assert_eq!(
         chains.writes() - writes0,
-        1,
-        "only the chain record's own track write persisted; no failed write did"
+        2,
+        "only the chain record's own track and Turn Record writes persisted; no failed write did"
     );
 
     // Feishu returns: the drain delivers the owed payload, and the reconcile
@@ -417,7 +417,7 @@ async fn a_failed_card_write_stages_and_the_drain_advances_the_cursor_once() {
 
     assert_eq!(
         chains.writes() - writes0,
-        2,
+        3,
         "the drain-delivered payload persisted exactly one write"
     );
     let cursor = app
@@ -459,7 +459,7 @@ async fn a_failed_card_write_stages_and_the_drain_advances_the_cursor_once() {
     );
     assert_eq!(
         chains.writes() - writes0,
-        2,
+        3,
         "a second pass must not persist anything either"
     );
 }

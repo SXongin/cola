@@ -17,25 +17,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::runs::TaskRunRecord;
 use crate::backend::{CompactionStatus, MessageId};
-use crate::state::ClientScoped;
 
-use super::records::{ChainRecord, ChainRecords, State, WakeMark};
-
-/// The version-1 Chain Record (ADR-0091, before issue #1049): the same sections
-/// as the current file without `delivered_compactions`. Migration input only.
-#[derive(Debug, Deserialize)]
-struct ChainRecordFileV1 {
-    #[serde(default)]
-    records: ClientScoped<ChainRecord>,
-    #[serde(default)]
-    announcements: ClientScoped<WakeMark>,
-    #[serde(default)]
-    endings: ClientScoped<Vec<TaskRunRecord>>,
-    #[serde(default)]
-    delivered: ClientScoped<MessageId>,
-}
+use super::records::{ChainRecords, State};
 
 /// One Compaction revision a confirmed card write delivered (issue #1049). The
 /// position is the part's identity (message + ordinal); the revision is
@@ -151,22 +135,4 @@ pub(super) fn push_delivered_compactions(
         changed = true;
     }
     changed
-}
-
-/// Read a version-1 Chain Record (ADR-0091, before issue #1049) into the current
-/// [`State`]: the same sections without `delivered_compactions`, which defaults
-/// empty so the walk falls back to the positional bound. `None` when the body
-/// does not parse; the caller fails open rather than rewriting it.
-pub(super) fn migrate_v1(raw: &str, client_id: &str) -> Option<State> {
-    let file: ChainRecordFileV1 = serde_json::from_str(raw).ok()?;
-    Some(State {
-        client_id: client_id.to_string(),
-        records: file.records,
-        announcements: file.announcements,
-        delivered: file.delivered,
-        delivered_compactions: ClientScoped::default(),
-        endings: file.endings,
-        owed: std::collections::HashMap::new(),
-        renamed: ClientScoped::default(),
-    })
 }
