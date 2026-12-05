@@ -49,8 +49,8 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::backend::lifecycle::{
-    AttachOutcome, Capability, ClientReport, ClientState, EnsureAttached, RestartOutcome, ServerLifecycle,
-    TurnProbe, UserClient, UserClientState,
+    AttachOutcome, Capability, ClientReport, ClientState, EnsureAttached, RestartOutcome, RestartPlan,
+    ServerLifecycle, TurnProbe, UserClient, UserClientState,
 };
 use crate::bridge::tasks::TasksHandle;
 use crate::config::CodexConfig;
@@ -1195,6 +1195,21 @@ impl ServerLifecycle for CodexLifecycle {
                 Attempt::Unreachable | Attempt::Raced => AttachOutcome::Serverless,
             },
         )
+    }
+
+    /// The pure half of `/restart-runtime` (ADR-0128): whether cola would
+    /// restart the daemon it discovered. It never does — ADR-0090 decision 3 —
+    /// so a live daemon is `NotOwned`, named by the bridge's copy.
+    async fn restart_plan(&self) -> crate::error::Result<RestartPlan> {
+        let discovered = discovery::discover(&self.environment)
+            .await
+            .map_err(client_error)?;
+        Ok(match discovered.daemon {
+            DaemonState::Running(_) => RestartPlan::NotOwned,
+            DaemonState::Absent { .. } => RestartPlan::NoServer {
+                may_start: self.settings.start_server.spawns_when_needed(),
+            },
+        })
     }
 
     /// Restarting is never cola's call: the daemon is not owned or reaped
@@ -2793,6 +2808,12 @@ mod tests {
     async fn restart_is_never_owned() {
         let fixture = Fixture::new();
         let lifecycle = fixture.lifecycle(crate::config::ServerStartPolicy::Never);
+        // The plan is the same answer without the act (ADR-0128): nothing to
+        // restart, and `never` means the next message will not start one.
+        assert_eq!(
+            lifecycle.restart_plan().await.expect("no daemon"),
+            RestartPlan::NoServer { may_start: false }
+        );
         assert_eq!(
             lifecycle.restart_server().await.expect("no daemon"),
             RestartOutcome::NoServer
@@ -2802,6 +2823,10 @@ mod tests {
         let _server = FakeServer::unix(&fixture.daemon_socket, "codex-tui/0.166.0 (test)").await;
         std::fs::create_dir_all(fixture.environment.socket().parent().expect("dir")).expect("dir");
         std::os::unix::fs::symlink(&fixture.daemon_socket, fixture.environment.socket()).expect("symlink");
+        assert_eq!(
+            lifecycle.restart_plan().await.expect("a daemon"),
+            RestartPlan::NotOwned
+        );
         assert_eq!(
             lifecycle.restart_server().await.expect("a daemon"),
             RestartOutcome::NotOwned

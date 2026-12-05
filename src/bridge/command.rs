@@ -100,9 +100,10 @@ pub enum Command {
     AutoAccept(AutoAcceptAction),
     /// Restart cola itself, preserving startup args and the log redirect.
     Restart,
-    /// Restart the OpenCode server — but only when cola started it. A server
-    /// another tool launched is never touched.
-    RestartOpenCode,
+    /// Restart the active Agent Client's runtime (ADR-0128) — but only when
+    /// cola owns it. A runtime another tool launched is never touched.
+    /// `/restart-opencode` is a hidden alias.
+    RestartRuntime,
     /// Update cola (ADR-0015, ADR-0030): check the install channel. A GitHub
     /// Releases install downloads, verifies, replaces the running binary, and
     /// restarts; a cargo-tracked install is told which cargo command updates it.
@@ -560,7 +561,9 @@ pub fn parse_command(text: &str) -> Option<Command> {
             None => Some(Command::AutoAccept(AutoAcceptAction::Status)),
         },
         "/restart" => Some(Command::Restart),
-        "/restart-opencode" => Some(Command::RestartOpenCode),
+        // `/restart-runtime` is the neutral name (ADR-0128); the old
+        // provider-specific one parses too, but `/help` lists only the new one.
+        "/restart-runtime" | "/restart-opencode" => Some(Command::RestartRuntime),
         "/update" => Some(Command::Update),
         "/version" => Some(Command::Version),
         "/status" => Some(Command::Status),
@@ -844,7 +847,7 @@ pub fn help_text() -> String {
 `/skill` · Skill picker: list every registered skill (also `/skill <id>`)
 `/autoaccept` · Show auto-approve status; `/autoaccept on|off` switches
 `/restart` · Restart cola (keeps startup args + log redirect)
-`/restart-opencode` · Restart the OpenCode server (an owned server or the V2 managed service)
+`/restart-runtime` · Restart this Agent Client's runtime (only one cola owns; a runtime it does not own — another tool's server, Codex's daemon — is never restarted)
 `/update` · Update cola (GitHub Releases self-update; cargo installs get the cargo command)
 `/version` · Show cola version & build provenance (release / crates.io / dev build)
 `/status` · Show this conversation's current model/effort, next-turn pending, and session summary
@@ -922,8 +925,11 @@ pub fn command_help(name: &str) -> Option<String> {
         "restart" => {
             "/restart\nRestart cola itself, keeping startup args and the log redirect. The new process takes over the singleton lock (passes --replace). Under a systemd unit cola exits and lets `Restart=on-failure` bring it back; elsewhere it re-execs. cola announces in this chat when it's back."
         }
+        "restart-runtime" => {
+            "/restart-runtime\nRestart the active Agent Client's runtime. cola restarts only a runtime it started: an Owned OpenCode server, or the V2 managed service (`serve --service`) through `opencode service restart`. A Coexistent server is another tool's; a Codex app-server daemon is never restarted (run `codex app-server daemon restart` yourself).\nWhen cola is busy, it posts a confirmation card first: a restart ends in-flight turns, drops pending questions/permissions and kills live background tasks. No runtime is started by this command — an absent runtime is started by the next message under `start_server`.\n`/restart-opencode` is an old alias for the same command."
+        }
         "restart-opencode" => {
-            "/restart-opencode\nRestart the OpenCode server. cola restarts a server IT started, and the V2 managed service (`serve --service`) through `opencode service restart`; any other server is left alone and needs a manual restart."
+            "/restart-opencode\nAlias for `/restart-runtime` (the neutral name, ADR-0128). Restart the active Agent Client's runtime, only when cola owns it."
         }
         "update" => {
             "/update\nUpdate cola to the latest version (ADR-0030).\n- GitHub Releases install: check GitHub Releases; if newer, download, verify (SHA256SUMS), replace the running binary and restart. When running as a systemd unit, the restart hands back to `Restart=on-failure`; otherwise the new process re-execs with --replace.\n- cargo install (`cargo install colark` / `cargo binstall colark`, detected from cargo's install receipt): nothing is replaced; cola reports the crates.io version and the command to run (`cargo install colark`; binstall users `cargo binstall colark`; add `--force` if cargo says already installed).\nCLI equivalent: `cola update [--check]`."
@@ -1589,6 +1595,58 @@ async fn post_idle_card(
         );
     }
     Ok(())
+}
+
+/// `/restart-runtime` (ADR-0128): plan first, confirm only when the restart
+/// would interrupt cola's own work, then execute. Split out of the dispatcher
+/// so the one command with a pre-flight stays under the complexity ratchet.
+async fn handle_restart_runtime(
+    handles: &CommandHandles,
+    thread_key: &ThreadKey,
+    message_id: &str,
+) -> crate::error::Result<()> {
+    use crate::backend::RestartPlan;
+    use crate::bridge::restart;
+
+    let kind = handles.flow.backend.client_kind();
+    match handles.flow.backend.restart_plan().await {
+        Ok(RestartPlan::Restartable) => {
+            let interruption = restart::count(&handles.flow).await;
+            if interruption.is_empty() {
+                let text = match restart::execute(&handles.flow).await {
+                    Ok(outcome) => restart::outcome_text(kind, outcome),
+                    Err(e) => {
+                        tracing::error!("restart runtime failed: {e}");
+                        format!("重启失败：{e}")
+                    }
+                };
+                handles.flow.platform.reply_text(message_id, &text).await?;
+                return Ok(());
+            }
+            // Busy: the card is the confirmation (ADR-0128 decision 5).
+            let card =
+                crate::feishu::card::restart::build_confirm_card(kind, &interruption.sentence(), thread_key);
+            handles.flow.platform.reply_card(message_id, &card).await?;
+            Ok(())
+        }
+        Ok(plan) => {
+            handles
+                .flow
+                .platform
+                .reply_text(message_id, &restart::plan_text(kind, plan))
+                .await?;
+            Ok(())
+        }
+        Err(e) => {
+            tracing::error!("restart plan failed: {e}");
+            handles
+                .flow
+                .platform
+                .reply_text(message_id, &format!("重启失败：{e}"))
+                .await?;
+            Ok(())
+        }
+    }
 }
 
 /// Execute a parsed slash command against the shared handles. Unrecognized
@@ -2557,55 +2615,8 @@ pub(crate) async fn handle_command(
                 }
             }
         }
-        Command::RestartOpenCode => {
-            // Restart the OpenCode server, but ONLY when cola started it.
-            // A server launched by another tool is never touched: cola has
-            // no record of its configuration, and killing it could take
-            // down another application's runtime.
-            match handles.flow.backend.restart_server().await {
-                Ok(crate::backend::RestartOutcome::Restarted) => {
-                    handles
-                        .flow
-                        .platform
-                        .reply_text(message_id, "♻️ 已重启 OpenCode 服务器。")
-                        .await?;
-                }
-                Ok(crate::backend::RestartOutcome::RestartedService) => {
-                    handles
-                        .flow
-                        .platform
-                        .reply_text(
-                            message_id,
-                            "♻️ 已重启 OpenCode 托管服务（Shared Service）；cola 会在几秒内重新连接。",
-                        )
-                        .await?;
-                }
-                Ok(crate::backend::RestartOutcome::NotOwned) => {
-                    handles
-                        .flow
-                        .platform
-                        .reply_text(
-                            message_id,
-                            "这个 OpenCode 服务器不是 cola 启动的，需要你手动重启它。",
-                        )
-                        .await?;
-                }
-                Ok(crate::backend::RestartOutcome::NoServer) => {
-                    handles
-                        .flow
-                        .platform
-                        .reply_text(message_id, "当前没有正在运行的 OpenCode 服务器。")
-                        .await?;
-                }
-                Err(e) => {
-                    tracing::error!("restart opencode failed: {}", e);
-                    handles
-                        .flow
-                        .platform
-                        .reply_text(message_id, &format!("重启 OpenCode 失败：{}", e))
-                        .await?;
-                }
-            }
+        Command::RestartRuntime => {
+            handle_restart_runtime(handles, &thread_key, message_id).await?;
         }
         Command::Update => {
             // Self-update (ADR-0015): progress reports come back as text
@@ -3901,6 +3912,36 @@ mod tests {
         assert_eq!(parse_command("/update now"), Some(Command::Update));
         assert_eq!(parse_command("/version"), Some(Command::Version));
         assert_eq!(parse_command("/version x"), Some(Command::Version));
+    }
+
+    /// ADR-0128: the neutral name is the command, and the provider-specific
+    /// one parses as the same variant (the old name is a hidden alias).
+    #[test]
+    fn parse_restart_runtime_and_its_alias() {
+        assert_eq!(parse_command("/restart-runtime"), Some(Command::RestartRuntime));
+        assert_eq!(parse_command("/restart-opencode"), Some(Command::RestartRuntime));
+        // The argument-less forms ignore trailing words like `/restart` does.
+        assert_eq!(
+            parse_command("/restart-runtime now"),
+            Some(Command::RestartRuntime)
+        );
+    }
+
+    /// The help index lists only the neutral name; the old name still answers
+    /// its own detail page and says it is an alias.
+    #[test]
+    fn the_help_index_renames_restart_runtime_but_keeps_the_alias_help() {
+        let index = help_text();
+        assert!(index.contains("/restart-runtime"), "{index}");
+        assert!(
+            !index.contains("/restart-opencode"),
+            "the old name is a hidden alias, not an indexed command: {index}"
+        );
+        let alias = command_help("restart-opencode").expect("the alias keeps a help page");
+        assert!(alias.contains("Alias for `/restart-runtime`"), "{alias}");
+        let neutral = command_help("restart-runtime").expect("the new name has a help page");
+        assert!(neutral.contains("codex app-server daemon restart"), "{neutral}");
+        assert!(neutral.contains("start_server"), "{neutral}");
     }
 
     /// The restart announce payload carries the command message and thread so

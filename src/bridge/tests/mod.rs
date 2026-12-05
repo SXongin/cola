@@ -36,6 +36,8 @@ pub(crate) mod prompt_render;
 pub(crate) mod question;
 pub(crate) mod reap;
 pub(crate) mod reminder;
+pub(crate) mod restart_copy;
+pub(crate) mod restart_runtime;
 pub(crate) mod session_routing;
 pub(crate) mod skill;
 pub(crate) mod state;

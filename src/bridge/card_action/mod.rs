@@ -46,6 +46,7 @@ mod mcp;
 mod model;
 mod perm;
 mod question;
+mod restart_runtime;
 mod resume;
 mod skill;
 mod sub;
@@ -234,6 +235,14 @@ pub(crate) const VERBS: &[Entry] = &[
         op: None,
         gate: Gate::Always,
         run: mcp::run,
+    },
+    // `/restart-runtime`'s confirmation (ADR-0128): `confirm` restarts,
+    // `cancel` just closes the card. Both are the same body.
+    Entry {
+        action: crate::feishu::card::restart::RESTART_ACTION,
+        op: None,
+        gate: Gate::Always,
+        run: restart_runtime::run,
     },
     Entry {
         action: "model",

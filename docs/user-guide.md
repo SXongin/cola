@@ -975,7 +975,7 @@ detailed help for any of these.
 | `#<id> [#<id> …] [text]` | Load OpenCode skills into this message's prompt (e.g. `#implement-spec 644`); the whole message is submitted verbatim, and a `#<id>` that matches no skill stays plain text (`#644`, `C#caveman` and `##foreman` are never skill tokens). A bare `/skill` opens the skill picker — searchable by id/name/description and paged 20 rows at a time — and `/skill <id>` is an alias for ids the `#` form cannot type (`2fa-helper`, `web_scrape`) |
 | `/autoaccept [on\|off]` | Show/switch auto-allowing tool-permission requests for this session. Every request is approved unseen, including a target the card cannot show in full (an over-long command); each such approval is logged with its request id and target length |
 | `/restart` | Restart cola (keeps startup args + log redirect) |
-| `/restart-opencode` | Restart the OpenCode server (cola's Owned Server or the V2 Shared Service) |
+| `/restart-runtime` | Restart this Agent Client's runtime when cola owns it (an OpenCode Owned Server or the V2 Shared Service; `/restart-opencode` is an alias). A runtime cola does not own — another tool's server, Codex's app-server daemon — is never restarted. While cola is busy it asks once on a confirmation card |
 | `/update` | Update cola via its install channel (GitHub Releases self-update, or the cargo command for `cargo install`/`cargo binstall` installs) |
 | `/version` | Show cola version and build provenance (release / crates.io / dev build) |
 | `/status` | Show the current model/level, next-turn pending pick, and a short session summary |
@@ -1123,9 +1123,15 @@ Notes:
   actually run (the session's own selection, else `[opencode] model`, else what
   the server recorded). `/compact` and `/stop` need a real session and keep their
   "还没有会话" replies on a pending.
-- `/restart-opencode` restarts an Owned Server or the V2 Shared Service
-  (`opencode service restart`); a server launched by another tool is left alone
-  (`NotOwned`).
+- `/restart-runtime` restarts the active Agent Client's runtime only when cola
+  owns it: an OpenCode Owned Server, or the V2 Shared Service
+  (`opencode service restart`). A server launched by another tool is left alone
+  (`NotOwned`), and Codex's app-server daemon is never restarted — run
+  `codex app-server daemon restart` yourself. With no runtime running the
+  command reports it and starts nothing; the next message starts one under
+  `start_server`. If cola is busy, it posts a confirmation card first: a restart
+  ends in-flight turns, drops pending questions and permissions, and kills live
+  background tasks (`/restart-opencode` is an old alias for the same command).
 - Topic rule: inside a topic already bound to a session, `/switch`, `/switch
   <keyword>`, `/switch <id> --force`, `/new`, `/dir` and `/sub attach` are
   rejected — go back to the main conversation. The one exception is `/switch

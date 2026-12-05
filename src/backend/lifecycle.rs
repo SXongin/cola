@@ -20,7 +20,7 @@
 //! - [`AttachOutcome`] — attached / serverless / a server it could not
 //!   classify;
 //! - [`AttachmentStatus`] — the read `cola status` and `cola doctor` report;
-//! - [`RestartOutcome`] — `/restart-opencode`'s neutral result.
+//! - [`RestartOutcome`] — `/restart-runtime`'s neutral result.
 //!
 //! [`ServerLifecycle::ensure_attached`] is deliberately **required**: a new
 //! backend cannot silently inherit a healthy-looking "attached" answer while
@@ -200,7 +200,7 @@ pub enum TurnProbe {
     NotAttempted { detail: String },
 }
 
-/// `/restart-opencode`'s neutral outcome (ADR-0085: only a server cola started
+/// `/restart-runtime`'s neutral outcome (ADR-0085: only a runtime cola started
 /// may be restarted).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestartOutcome {
@@ -212,6 +212,22 @@ pub enum RestartOutcome {
     NotOwned,
     /// No server is running.
     NoServer,
+}
+
+/// What [`ServerLifecycle::restart_server`] **would** do, decided without side
+/// effects (ADR-0128). The bridge asks this first, so it can say "this runtime
+/// is not mine" before it offers a confirmation that would interrupt work for
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartPlan {
+    /// The runtime is cola's to restart.
+    Restartable,
+    /// A runtime exists, but another tool — or the user — owns it.
+    NotOwned,
+    /// No runtime is running. `may_start` reports the client's `start_server`
+    /// policy: whether the next message would start one, which the reply names
+    /// instead of promising a start this command will not perform.
+    NoServer { may_start: bool },
 }
 
 /// How long a process that is about to exit lets a client give back what it
@@ -268,6 +284,15 @@ pub trait ServerLifecycle: Send + Sync {
         TurnProbe::NotAttempted {
             detail: "this client has no turn probe".to_string(),
         }
+    }
+
+    /// What [`Self::restart_server`] would do, decided **without side effects**
+    /// (ADR-0128). The bridge asks this before a confirmation card, so "not
+    /// mine" is answered before the user agrees to interrupt anything.
+    ///
+    /// Default: nothing to restart.
+    async fn restart_plan(&self) -> Result<RestartPlan> {
+        Ok(RestartPlan::NoServer { may_start: false })
     }
 
     /// Restart the runtime **only when this client owns it**. Default: no

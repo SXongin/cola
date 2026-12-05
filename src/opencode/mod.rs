@@ -63,6 +63,10 @@ impl Backend for OpenCodeBackend {
         "OpenCode"
     }
 
+    fn client_kind(&self) -> crate::config::ClientKind {
+        crate::config::ClientKind::Opencode
+    }
+
     fn start_hint(&self) -> &'static str {
         "请启动 OpenChamber（或手动 `opencode serve`），或把配置改为 `start_server = \"auto\"`。"
     }
