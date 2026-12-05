@@ -122,4 +122,7 @@ has no anchor to key the entry with, so an accepted Supplement's id waits in the
 process's in-memory queue and `record_turn_anchor` drains it into the entry its
 first capture creates. This is the §3 write point, merely ordered around the
 anchor's availability; a process that dies before that read loses the queue and
-the click refuses, exactly the unrecorded-Supplement direction §6 ratifies.
+the click refuses, exactly the unrecorded-Supplement direction §6 ratifies. Only
+the immediately preceding format (version 2) migrates; a version-1 file is
+refused by the ADR-0091 one-step rule, so the upgrade path passes through a
+version-2 build once.
