@@ -43,8 +43,9 @@ const TOAST_CONTINUING: &str = "正在继续...";
 /// carries no anchor, so it can only tell the Host to send the message again.
 const TOAST_PRE_UPGRADE: &str = "这张卡来自旧版本，请重新发送消息";
 
-/// A click whose anchor is older than the Session's newest user message: the
-/// conversation moved on, so submitting now would inject a stray prompt.
+/// A click the Session's durable **Turn Record** no longer admits: the
+/// conversation moved on, so submitting now would inject a stray prompt. An
+/// Absorbed Supplement is inside the Turn and never triggers this.
 const TOAST_STALE: &str = "这张卡已经过期，会话已经继续过了";
 
 /// The card is no longer in a state that offers Continue (a new Turn replaced
@@ -486,8 +487,9 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         return refuse_unknown(&handles, &session_id, claim, Refusal::StatusUnknown).await;
     };
     // The read pair is ALWAYS both reads (ADR-0120), the transcript even when
-    // the status reads live: a live run whose Session has a newer user message
+    // the status reads live: a live run whose Session has moved to a new Turn
     // must get the stale refusal, never a re-attach of the older card (AC6).
+    // An Absorbed Supplement is not a move; the Turn Record admits it.
     // An unreadable transcript refuses on its own — a live status cannot prove
     // the card fresh.
     let transcript: SessionTranscript = match crate::bridge::bounded_call(
