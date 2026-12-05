@@ -1,5 +1,10 @@
 # Server ownership: yield + lazy start + autostart
 
+> **Amended by ADR-0128**: the restart command is now the neutral
+> `/restart-runtime` (with `/restart-opencode` a hidden alias) and it plans
+> before it acts. The ownership rule and Lazy Start below are unchanged, and a
+> restart still never starts a server.
+
 cola used to start its own `opencode serve` at boot whenever none was running,
 and blindly attach to the first default-store server. OpenChamber never reuses
 an existing server (it always spawns its own on a random port), so cola-first

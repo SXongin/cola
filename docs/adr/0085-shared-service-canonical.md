@@ -3,6 +3,11 @@
 > **Amended by ADR-0117**: the several-servers clause no longer WARNs on every
 > reconcile pass — the line WARNs once per distinct canonical + ignored set,
 > repeats at DEBUG and clears at INFO (issue #1209).
+>
+> **Amended by ADR-0128**: the restart outcome set gains a pure
+> `restart_plan` before the act, and the command is the neutral
+> `/restart-runtime`; the canonical-pick and `RestartedService` behaviour below
+> are unchanged.
 
 ADR-0013 fixed the two-server flap: cola yields its Owned Server to a
 Coexistent one. That model predates the V2 **Shared Service**. OpenCode V2's

@@ -3,6 +3,9 @@
 > **Amended by ADR-0105**: its second-adapter rule for neutral DTOs is refined —
 > `ToolDetail::Program` is admitted with one producer, with the exception argued
 > in that ADR.
+> **Amended by ADR-0128**: decision 3 is unchanged — cola never restarts the
+> user's app-server daemon — and is now what `/restart-runtime` reports as
+> `NotOwned` on a `codex` client.
 > The body below is the historical record and is not rewritten; this banner is
 > authoritative (convention: #1065).
 

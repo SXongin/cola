@@ -1,0 +1,99 @@
+# Restart is a per-client capability with honest outcomes
+
+> **Amends ADR-0085** (the restart outcome set gains a pure plan and a neutral
+> command), **ADR-0013** (a restart never starts a runtime), and **ADR-0090
+> decision 3** (Codex keeps `NotOwned`; the rule is unchanged, it is now stated
+> for the command surface). Issue #965.
+
+## Context
+
+`/restart-opencode` is the only restart command, and its implementation is
+already client-neutral: `Command::RestartOpenCode` calls
+`handles.flow.backend.restart_server()`, the **active Agent Client**'s lifecycle.
+The name is the only provider-specific part, and on a `kind = "codex"` client it
+lies — the command reports Codex's outcome while claiming to restart OpenCode.
+The other three names in the space already mean different things: `/restart`
+restarts the cola process, `/agent` selects an agent inside a session, and
+"restart the agent" therefore names none of them.
+
+Now that a second Agent Client exists (`ClientKind::{Opencode, Codex}`,
+ADR-0090), the restartable set is visibly different per client:
+
+| client | runtime | restart |
+| --- | --- | --- |
+| OpenCode | Owned Server (`opencode serve --port`) | cola may kill and re-raise it |
+| OpenCode | V2 Shared Service (`serve --service`) | `opencode service restart`, bounded wait |
+| OpenCode | Coexistent Server (OpenChamber, a manual launch) | never — another tool owns it |
+| Codex | app-server daemon | never — ADR-0090 decision 3: cola does not own, signal or reap the user's daemon |
+
+Two further problems surfaced while deciding:
+
+- `restart_server()` **decides and acts in one call**, so the bridge cannot tell
+  "this runtime is not mine" from "this runtime is not mine *and* I just asked
+  you to interrupt three turns for nothing". OpenCode already computes a pure
+  `discovery::restart_plan`; Codex's answer is three lines of discovery.
+- The reply copy is hardcoded in the bridge and names OpenCode ("这个 **OpenCode**
+  服务器不是 cola 启动的"), which is wrong on the Codex client even though the
+  outcome (`NotOwned`) is right.
+
+## Decision
+
+**1. Restart is a per-client capability, and the command is neutral.** The
+command is `/restart-runtime`, takes no target, and acts on the active Agent
+Client's **Runtime** — the one process that client attaches to or owns. That is
+the same scope `/restart-opencode` already had in fact (one active client per
+process, ADR-0090 decision 5), now stated honestly. `/restart-opencode` stays as
+a **hidden alias**: it parses, and `/help restart-opencode` still answers, but it
+is not listed in the help index — a new reader learns one name.
+
+**2. The surface is a capability, not a promise.** Every Agent Client can answer
+the command; the answer may be that the runtime is not cola's to restart.
+`RestartOutcome` keeps its four neutral variants (`Restarted`,
+`RestartedService`, `NotOwned`, `NoServer`). No `Unsupported` variant is added:
+no client needs one today, and neutral DTOs are earned from a real producer
+(ADR-0105), never reserved for an imagined client.
+
+**3. Plan before act.** `ServerLifecycle::restart_plan` answers, with no side
+effects, whether the runtime is restartable (`Restartable`, `NotOwned`,
+`NoServer`); `restart_server` only executes a plan it is given and still
+re-verifies ownership against the live process at execution time (a pid recycled
+or a server replaced between the plan and the click is never killed). The bridge
+therefore tells the user "not mine" before it asks for confirmation, never after.
+
+**4. A restart never starts.** `NoServer` reports the absence and points at the
+existing start paths — Lazy Start (ADR-0013) and the client's `start_server`
+policy — including the `never` case, which a restart command must not bypass.
+Starting is a different promise with its own consent.
+
+**5. Interruption is declared, and confirmed only when it would hit cola's own
+work.** A restart ends every in-flight Turn, drops pending questions and
+permissions, and kills live background runs. When cola is idle it restarts
+immediately. When it is not, it posts one confirmation card carrying cola-wide
+counts — live Turns, pending requests, live runs — plus the blind spot: other
+clients on the same runtime may be interrupted in ways cola cannot see. The card
+is a snapshot ("发起时的状态") and the click recomputes: idle now means restart
+with 「已无进行中的回合」, anything else means proceed as clicked. There is no
+hard expiry — a click always has an outcome.
+
+**6. Copy belongs to the bridge, per client.** `RestartOutcome` carries no
+user-facing string. The bridge assembles the reply from the active `ClientKind`,
+naming the Runtime and, where one exists, the exact manual command
+(`codex app-server daemon restart`; a Coexistent OpenCode server names the tool
+that started it).
+
+## Consequences
+
+- `restart_plan` is a new neutral seam: OpenCode lifts its existing
+  `discovery::restart_plan` (canonical-pick aware); Codex answers `NotOwned` for a
+  running daemon and `NoServer` otherwise. The ownership check stays in
+  `restart_server`, so the plan is advice, never authority.
+- The confirmation card is the first command-level confirmation in the bridge; it
+  is cola's own card (buttons, ack, no hard expiry) rather than a second text
+  prompt.
+- `/restart-opencode` remains parseable and must keep its detailed help text,
+  rewritten to say it is an alias for the active client's runtime.
+- Docs that name the command move together: `src/feishu/card/help.rs`,
+  `docs/user-guide.md`, `docs/user-guide.zh-CN.md`, `README.md` (the line that
+  promises "only restarts a server cola started"), and the `/help` index.
+- ADR-0013 and ADR-0085 keep their ownership rules verbatim; only the command
+  surface and the pre-flight plan are new, and each gains a pointer here.
