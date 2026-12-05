@@ -16,14 +16,16 @@ Infer the repo from `git remote -v`; `gh` does this automatically when run insid
 ## Handoff on an issue
 
 A session's state for a unit of work is a comment on that work's **own issue**,
-never a file. Start the comment with `<!-- handoff -->` so the last one is
-greppable, and append a new one at each session end instead of rewriting the
+never a file. The marker `<!-- handoff -->` is the comment's first line, and the
+current handoff is the last comment that *starts* with it — filter on the start,
+not on `contains`, so a later comment that quotes the marker cannot shadow the
+real handoff. Append a new comment at each session end instead of rewriting the
 body: the body is the problem, and the comment history is what stops the next
 session re-walking a fix that already failed.
 
 ```bash
 gh issue view <n> --json comments \
-  --jq '[.comments[].body | select(contains("<!-- handoff -->"))] | last'
+  --jq '[.comments[].body | select(startswith("<!-- handoff -->"))] | last'
 ```
 
 The comment carries the branch and HEAD, the PR, what was tried and why it
