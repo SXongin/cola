@@ -24,6 +24,7 @@ use tracing::Instrument;
 
 use crate::backend::{MessageId, SessionTranscript, TurnAnchor};
 use crate::bridge::card_action::VerbFuture;
+use crate::bridge::chain::turn_admits_continue;
 use crate::bridge::handler::{App, CardActionResult};
 use crate::bridge::span;
 use crate::bridge::turn::{ContinueCardFacts, ContinueClaimError, PromptContext, Turn};
@@ -505,11 +506,7 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
             return refuse_unknown(&handles, &session_id, claim, Refusal::TranscriptUnreadable).await;
         }
     };
-    if is_stale(
-        &transcript,
-        &anchor,
-        handles.cards.chains.turn_record(&session_id).as_ref(),
-    ) {
+    if !turn_admits_continue(&handles.cards.chains, &session_id, &anchor, &transcript) {
         let repainted = Turn::mark_continue_stale(&handles.cards, &session_id, &anchor).await;
         tracing::warn!(
             "continue: session {session_id} anchor ({}@{}) is not admitted by the Turn Record; repainted={repainted}",
@@ -575,22 +572,6 @@ async fn decide_and_submit(app: &Arc<App>, click: ContinueClick, deadline: Insta
         claim,
     )
     .await
-}
-
-/// Whether the clicked card's anchor is no longer the Session's current Turn —
-/// the click's freshness rule, shared with the submit-time re-check under the
-/// inflight guard (ADR-0127 §4). The Session's durable **Turn Record** decides:
-/// the clicked anchor must be its anchor and every user message after the
-/// anchor in read order must be one of its **Absorbed Supplements**. A missing
-/// record, a truncated read, a moved anchor or an unrecorded message are all
-/// stale — the click refuses rather than submitting into a conversation that
-/// may have moved on (AC6).
-fn is_stale(
-    transcript: &SessionTranscript,
-    anchor: &TurnAnchor,
-    turn: Option<&crate::bridge::chain::TurnRecord>,
-) -> bool {
-    !turn.is_some_and(|turn| turn.admits_continue(anchor, transcript))
 }
 
 /// Refuse a click whose read could not decide. The card claim goes back BEFORE
