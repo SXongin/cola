@@ -33,20 +33,28 @@ directly is therefore stale on Codex. And the Continue button is rendered only f
 a card with a non-empty prompt (`recovery_button`), so a Wake continuation and a
 promptless external ending never offer it.
 
+The first version of this design also carried a **Turn Boundary** — the ending
+assistant's identity and completion time — as a fallback for a Supplement whose
+id write was lost. Review rejected it as self-defeating: a settle read can prove
+a Boundary only when every post-anchor user message is already accounted for,
+which is exactly the case the fallback exists for; and its time form would accept
+a message another client queued while this Turn's assistant was still streaming.
+The absorbed set is the complete fact. An unrecorded Supplement refuses.
+
 ## Decision
 
 **1. The session's Turn Record is the durable fact.** The Chain Record gains a
 session-scoped `turn` section (`CHAIN_RECORD_FORMAT_VERSION` 3; a version-2 file
 reads with it defaulted empty and is rewritten once): the current Turn's anchor
-(the landed user-message identity and its server time, once a read carries it),
-its **Absorbed Supplements** (the ids cola submitted), and — later, #1284 — a
-**Turn Boundary**. It outlives the live-card record's release, like the Wake
-Watermark and Task Endings. One entry per Session: a different anchor replaces
-it; the same anchor — a size split, a continuation, a Wake that continues the
-Turn — keeps the absorbed set and boundary. `rename` moves it with the Session.
+(the landed user-message identity and its server time, once a read carries it)
+and its **Absorbed Supplements** (the ids cola submitted). It outlives the
+live-card record's release, like the Wake Watermark and Task Endings. One entry
+per Session: a different anchor replaces it; the same anchor — a size split, a
+continuation, a Wake that continues the Turn — keeps the absorbed set. `rename`
+moves it with the Session.
 
-**2. The card stops carrying Turn facts.** The accumulator drops the recorded
-supplements and the ending identity/time. The card keeps its anchor for rendering
+**2. The card stops carrying Turn facts.** The accumulator keeps no recorded
+supplements and no ending identity/time. The card keeps its anchor for rendering
 and ownership; every Continue decision reads the Turn Record. `ContinueCardFacts`
 carries display facts only.
 
@@ -61,25 +69,25 @@ direction: stale.
 **4. The predicate is anchor identity plus membership.** A click is current iff
 the Turn Record's anchor is the clicked anchor, the read is not truncated and
 still carries the anchor, and every user message after the anchor in read order
-is either an Absorbed Supplement — resolved through `submissions`, so the
-submitted id matches the item the client landed — or before a proven Turn
-Boundary. Anything unproven is stale. A Session with no Turn Record entry (a card
-from before this decision, or one cola never recorded) is stale; every Turn
-started after it writes one.
+is an Absorbed Supplement — resolved through `submissions`, so the submitted id
+matches the item the client landed. Anything unproven is stale. A Session with no
+Turn Record entry (a card from before this decision, or one cola never recorded)
+is stale; every Turn started after it writes one.
 
-**5. LostContact needs no invented boundary.** Its final read failed, so no
-Boundary is recorded; the absorbed set still decides. All post-anchor user
-messages absorbed means no new Turn began, because a new Turn always starts with a
-user message. The click is accepted; a post-anchor message not in the set refuses
-it. No client clock is compared with a server boundary.
+**5. LostContact needs no ending fact.** Its final read failed, but the absorbed
+set still decides. All post-anchor user messages absorbed means no new Turn
+began, because a new Turn always starts with a user message. The click is
+accepted; a post-anchor message not in the set refuses it. No client clock is
+compared with anything.
 
-**6. A Boundary is recorded only from a clean settle read, and only for #1284.**
-When the Turn settles with a transcript, the Boundary is the newest assistant
-message's identity and completion time, recorded only if every post-anchor user
-message in that read resolves to an absorbed Supplement. A read carrying an
-unaccounted user message may already include another client's Turn, so it records
-nothing rather than lending that Turn's assistant to this anchor. The Boundary is
-the fallback for a Supplement whose write was lost, never the primary fact.
+**6. There is no Turn Boundary and no unrecorded-Supplement fallback.** A
+boundary could only be recorded from a read whose post-anchor messages are all
+accounted for, and such a read has no unaccounted message left to rescue; a time
+comparison against the boundary would instead accept a message another client
+queued during the streaming window. So the absorbed set is the whole fact, and a
+Supplement whose id write was lost (a crash, a lost response) refuses. That is
+the safe direction: injecting a stale continuation is worse than asking the user
+to re-send.
 
 ## Consequences
 
@@ -93,10 +101,11 @@ the fallback for a Supplement whose write was lost, never the primary fact.
   injecting a stale continuation is worse than asking the user to re-send.
 - The Codex test surface must submit through the real path: the id in `absorbed`
   is the submission id, and only the read's `submissions` pair proves membership.
-- #1284 remains: the Boundary write on the other ending paths (a Wake settle, an
-  abandon, an external render) and the read that proves a Turn Boundary. Those
-  endings mostly offer no Continue (see Context); unifying them is model
-  consistency, not acceptance.
-- Two slices land the decision: #1282's fix is the absorbed-only model (the
-  section, the two writes, the claim read, v3); #1284 adds the Boundary and the
-  remaining ending paths.
+- #1284's three shapes follow from the same record without a per-ending write:
+  LostContact, a restart and a Wake/adopted/abandoned ending all decide from the
+  Turn Record's anchor and absorbed set, because the record is written at Turn
+  start and at the steer, not at the ending. A Wake continuation and a promptless
+  external ending offer no Continue at all (`recovery_button`).
+- One slice lands the decision: the `turn` section (v3), the two writes, the claim
+  read and the deletion of the accumulator's Turn facts. #1284 closes with it;
+  there is no second slice.

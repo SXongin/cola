@@ -16,6 +16,11 @@
 > re-post work a terminal card already showed once its record is spent.
 > ADR-0124 owns the decision and its rationale.
 
+> **Amended by ADR-0127**: the Chain Record gains a session-scoped **Turn
+> Record** section — the current Turn's anchor and the **Absorbed Supplement**s
+> it took — outliving the live-card record's release, like the Wake Watermark and
+> the Task Endings. See ADR-0127 for the Continue predicate it serves.
+
 ## Context
 
 A cola restart has, over ADR-0058–0068, grown one durable fact per symptom:
