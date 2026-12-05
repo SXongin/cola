@@ -524,7 +524,8 @@ struct ChainRecordFile {
 /// (version 3), so only this sidecar bumps — a version-2 file reads with the
 /// Turn Record empty and is rewritten once at load. A binary that predates the
 /// section sees version 3 and refuses the file rather than silently dropping
-/// the fact.
+/// the fact. Only the immediately preceding version migrates: a version-1 file
+/// is refused, so every deployment passes through a version-2 build once.
 pub(crate) const CHAIN_RECORD_FORMAT_VERSION: u32 = 3;
 
 /// The pre-ADR-0091 shape (version 0): one flat map per section, keyed by bare
