@@ -9621,22 +9621,37 @@ mod tests {
 
     /// Issue #1294: the inline Session-card path shares `question_elements`, so
     /// a Boolean block's 是/否 render as top-level card elements — never inside
-    /// a form Feishu would reject for having no submit (230099).
+    /// a form Feishu would reject for having no submit (230099). A second block
+    /// with a non-`None` marker pins the pass-through of `q.uncollectable`.
     #[test]
     fn an_inlined_boolean_question_block_renders_without_a_form() {
         let mut acc = StreamAccumulator::new("test");
         acc.set_capabilities(crate::backend::AgentCapabilities::full());
+        let boolean = |n: usize| crate::backend::types::QuestionInfo {
+            question: format!("允许操作吗 {n}"),
+            header: format!("确认 {n}"),
+            kind: crate::backend::types::FormFieldKind::Boolean,
+            ..Default::default()
+        };
         acc.add_interaction(InteractionBlock::Question(PendingQuestion {
             request_id: "que_bool".into(),
             session_id: "s".into(),
             title: "确认操作".into(),
-            questions: vec![crate::backend::types::QuestionInfo {
-                question: "允许操作吗".into(),
-                header: "确认".into(),
-                kind: crate::backend::types::FormFieldKind::Boolean,
-                ..Default::default()
-            }],
+            questions: vec![boolean(1)],
             uncollectable: None,
+            directory: "/w".into(),
+            answers: vec![None],
+            done: vec![false],
+            open: 0,
+            drafts: vec![String::new()],
+            asked_at: None,
+        }));
+        acc.add_interaction(InteractionBlock::Question(PendingQuestion {
+            request_id: "que_action".into(),
+            session_id: "s".into(),
+            title: "需要客户端".into(),
+            questions: vec![boolean(2)],
+            uncollectable: Some(crate::backend::types::UncollectableReason::ActionRequired),
             directory: "/w".into(),
             answers: vec![None],
             done: vec![false],
@@ -9649,13 +9664,24 @@ mod tests {
             !card.contains("\"tag\":\"form\""),
             "a boolean block has no submit, so the inline card keeps no form: {card}"
         );
-        assert!(
-            card.contains("\"reply\":\"answer\""),
-            "the boolean controls stay: {card}"
+        assert_eq!(
+            card.matches("\"reply\":\"answer\"").count(),
+            2,
+            "only the collectable block renders controls; the ActionRequired block \
+             must receive its marker unchanged: {card}"
         );
         assert!(
-            card.contains("\"reply\":\"reject\""),
-            "the reject control stays: {card}"
+            card.contains("请到原始客户端或 Desktop"),
+            "the request's ActionRequired reason reaches the inline card: {card}"
+        );
+        assert!(
+            !card.contains("允许操作吗 2"),
+            "an uncollectable block renders no question controls: {card}"
+        );
+        assert_eq!(
+            card.matches("\"reply\":\"reject\"").count(),
+            2,
+            "each block keeps its reject control: {card}"
         );
     }
 
