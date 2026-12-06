@@ -986,6 +986,13 @@ fn question_elements_with(
         // the panels (the legal direction) and the switch button—a submit—lives
         // inside the folded panel's body.
         let current = open_index(questions.len(), done, open);
+        // The only DIRECT form submit a question block can carry is the open
+        // question's typed box (or its numeric field). A folded question's
+        // switch is a submit only while that box exists, because its job is to
+        // carry the draft; otherwise it is an ordinary action button. Feishu
+        // counts only a form's direct children, so a switch nested in a folded
+        // panel never makes a form legal on its own (#1294, live 230099).
+        let open_typed = current.is_some_and(|index| questions.get(index).is_some_and(renders_typed_input));
         let mut form: Vec<serde_json::Value> = Vec::new();
         // One budget for the whole card: the headings and panels of every
         // question share the 200-component limit with the option buttons, so a
@@ -1174,7 +1181,13 @@ fn question_elements_with(
             if !finalized && !is_open {
                 // A fold only exists while some question is open, so the
                 // resolved open question is the box this switch rides.
-                block.push(switch_button(request_id, session_id, i, current.unwrap_or(open)));
+                block.push(switch_button(
+                    request_id,
+                    session_id,
+                    i,
+                    current.unwrap_or(open),
+                    open_typed,
+                ));
                 form.push(super::shell::collapsible_panel_elements(
                     &format!("{}. {}", i + 1, question_label(q, 40)),
                     std::mem::take(&mut block),
@@ -1224,15 +1237,19 @@ fn question_elements_with(
             session_id,
             directory,
         ));
-        // Feishu rejects a `form` that holds no submit button (230099, issue
-        // #1294): a Boolean / External / option-only block renders only plain
-        // action buttons, and a `form` around them is the one shape the platform
-        // refuses. A submit may sit inside a folded question's panel (the
-        // switch), so only a real `form_action_type: submit` at any depth proves
-        // the form is legal — the skip and reject controls are deliberately
-        // non-submit (ADR-0094/0100). Without one there is no input either, so
-        // the controls work as ordinary card actions unwrapped.
-        if form_has_submit(&form) {
+        // Feishu rejects a `form` that holds no DIRECT submit button (230099,
+        // issue #1294): a Boolean / External / option-only block renders only
+        // plain action buttons, and a `form` around them is the one shape the
+        // platform refuses. A folded question's switch does not count — it is
+        // nested in a `collapsible_panel`, and the platform reads only the
+        // form's own children (live 2026-12-06: a two-Boolean block still
+        // failed with the nested switch present). The switch is a submit only
+        // while the open question has a typed box (to carry its draft), and
+        // that box's own submit is the direct child that makes the form legal.
+        // The skip and reject controls are deliberately non-submit
+        // (ADR-0094/0100). Without a direct submit there is no input either,
+        // so the controls work as ordinary card actions unwrapped.
+        if form_has_direct_submit(&form) {
             elements.push(json!({
                 "tag": "form",
                 "name": format!("form_{request_id}"),
@@ -1255,19 +1272,17 @@ fn question_elements_with(
     elements
 }
 
-/// Whether a question block holds a real form submit at any depth: the typed
-/// answer's submit, the numeric field's submit, or a folded question's switch.
+/// Whether a question block holds a real form submit among the form's OWN
+/// children: the open question's typed answer submit, or its numeric submit.
 ///
 /// Feishu requires a `form` to contain at least one submit button (`230099`,
-/// issue #1294). The skip and reject controls are deliberately NOT submits
-/// (ADR-0094/0100: `form_value` must not overwrite an option answer), so they
-/// cannot satisfy the platform. The scan is recursive because a folded
-/// question's switch lives inside a `collapsible_panel` that the root form
-/// wraps (a form nested in the panel would be rejected with 200621).
-fn form_has_submit(elements: &[serde_json::Value]) -> bool {
-    elements.iter().any(|element| {
-        super::element::is_form_submit(element) || form_has_submit(super::element::children(element))
-    })
+/// issue #1294), and it reads only direct children. A folded question's switch
+/// is nested in a `collapsible_panel`, so it never satisfies the platform on
+/// its own — the live two-Boolean card proved that. The skip and reject
+/// controls are deliberately NOT submits (ADR-0094/0100: `form_value` must not
+/// overwrite an option answer), so they cannot satisfy it either.
+fn form_has_direct_submit(elements: &[serde_json::Value]) -> bool {
+    elements.iter().any(super::element::is_form_submit)
 }
 
 /// One question's markdown heading, shared by the live form and the retiring
@@ -1402,22 +1417,26 @@ fn draft_of(drafts: &[String], index: usize) -> &str {
     drafts.get(index).map(String::as_str).unwrap_or("")
 }
 
-/// The switch control a folded question carries: a form SUBMIT that names the
-/// question to open. It rides the button `name` ("open|req|ses|qi|from") because
-/// a form submit does not deliver the button `value`; `from` is the question
-/// whose box the switch rode, which the guard needs even when an empty box
-/// delivers no `form_value`. The directory stays out, exactly like
-/// `submit_name` (Feishu caps `name` at 100 chars).
-fn switch_button(request_id: &str, session_id: &str, index: usize, from: usize) -> serde_json::Value {
-    json!({
+/// The switch control a folded question carries. While the open question has a
+/// typed box, the switch is a form SUBMIT so the typed draft rides along; its
+/// routing then lives in the button `name` ("open|req|ses|qi|from") because a
+/// form submit does not deliver the button `value`. Without a typed box there
+/// is no draft to carry and no form to submit into, so the switch is an
+/// ordinary action button: the same `value` (including `from_index`, the box it
+/// rode) routes it, and the name fallback stays for a client that omits it.
+/// The directory stays out, exactly like `submit_name` (Feishu caps `name` at
+/// 100 chars).
+fn switch_button(
+    request_id: &str,
+    session_id: &str,
+    index: usize,
+    from: usize,
+    submit: bool,
+) -> serde_json::Value {
+    let mut button = json!({
         "tag": "button",
         "text": { "tag": "plain_text", "content": "▸ 作答这道题" },
         "type": "default",
-        "form_action_type": "submit",
-        // `from` rides the name: a submit may deliver no `form_value` at all
-        // (an empty box), and the guard that drops a superseded switch needs to
-        // know which box it rode. Still short of the 100-char `name` cap.
-        "name": format!("open|{request_id}|{session_id}|{index}|{from}"),
         "value": {
             "action": "question",
             "reply": "open",
@@ -1428,7 +1447,15 @@ fn switch_button(request_id: &str, session_id: &str, index: usize, from: usize) 
             // name must still say which box the switch rode.
             "from_index": from,
         },
-    })
+    });
+    if submit {
+        button["form_action_type"] = json!("submit");
+        // `from` rides the name: a submit may deliver no `form_value` at all
+        // (an empty box), and the guard that drops a superseded switch needs to
+        // know which box it rode. Still short of the 100-char `name` cap.
+        button["name"] = json!(format!("open|{request_id}|{session_id}|{index}|{from}"));
+    }
+    button
 }
 
 /// The reject control every question block carries. One builder, so the
@@ -3865,11 +3892,13 @@ mod tests {
         }
     }
 
-    /// A folded question's switch IS a form submit, so a multi-question card
-    /// whose open question is a Boolean keeps its root form: the scan must
-    /// recurse into the panel, not key off "the open field has no input".
+    /// A folded question's switch is nested in a `collapsible_panel`, so it
+    /// does NOT satisfy Feishu's form rule on its own: the platform reads only
+    /// the form's direct children (live 2026-12-06, a two-Boolean elicitation).
+    /// With a Boolean open question there is no typed box, so the block renders
+    /// unwrapped and the switch becomes an ordinary action carrying its value.
     #[test]
-    fn a_folded_switch_keeps_the_form_when_the_open_question_is_boolean() {
+    fn a_folded_switch_without_a_typed_open_question_renders_no_form() {
         use crate::backend::types::{FormFieldKind, QuestionInfo};
         let boolean = |n: usize| QuestionInfo {
             question: format!("确认 {n}"),
@@ -3890,20 +3919,22 @@ mod tests {
         );
         assert_eq!(
             count_tag(&card, "form"),
-            1,
-            "the folded switch is a submit: {card}"
+            0,
+            "the nested switch cannot legalize a form: {card}"
         );
-        let submits: Vec<serde_json::Value> = all_elements(&card)
+        let switches: Vec<serde_json::Value> = all_elements(&card)
             .into_iter()
-            .filter(|e| e["form_action_type"] == "submit")
+            .filter(|e| e["value"]["reply"] == "open")
             .collect();
-        assert_eq!(submits.len(), 1, "only the switch submits: {card}");
-        assert_eq!(submits[0]["value"]["reply"], "open");
+        assert_eq!(switches.len(), 1, "one folded switch: {card}");
         assert!(
-            submits[0]["text"]["content"]
-                .as_str()
-                .is_some_and(|label| label.contains("作答")),
-            "the submit is the folded question's switch: {card}"
+            switches[0].get("form_action_type").is_none(),
+            "without a form the switch is an ordinary action, not a submit: {card}"
+        );
+        assert_eq!(switches[0]["value"]["question_index"], 1);
+        assert_eq!(
+            switches[0]["value"]["from_index"], 0,
+            "the value still names the box the switch rode: {card}"
         );
     }
 

@@ -2935,6 +2935,63 @@ async fn switching_questions_carries_the_typed_draft() {
 /// The same switch, but on the STREAMING card: the clicked card's ack is the
 /// repaint, and the block in the accumulator must carry the new open question
 /// and the drafts — otherwise the next render tick reverts the card.
+/// The no-form shape: two Boolean questions, no typed box, so the folded
+/// switch is an ordinary action carrying its `value` (no `name`, no
+/// `form_value`). It must still open the target and repaint.
+#[tokio::test]
+async fn a_switch_without_a_form_opens_the_target_from_its_value() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = Arc::new(MockBackend::new(realistic_parts()));
+    let app = Arc::new(App::new(cfg, backend.clone(), Arc::new(RecordingPlatform::new())).unwrap());
+    let boolean = |n: usize| crate::backend::types::QuestionInfo {
+        question: format!("确认 {n}"),
+        header: format!("h{n}"),
+        kind: crate::backend::types::FormFieldKind::Boolean,
+        ..Default::default()
+    };
+    app.question
+        .remember_question(
+            &crate::backend::types::QuestionRequest {
+                id: "que_bool".into(),
+                session_id: "ses_1".into(),
+                questions: vec![boolean(1), boolean(2)],
+                ..Default::default()
+            },
+            "/work",
+        )
+        .await;
+
+    let payload = serde_json::json!({
+        "schema": "2.0",
+        "event": { "action": { "tag": "button", "value": {
+            "action": "question",
+            "reply": "open",
+            "request_id": "que_bool",
+            "session_id": "ses_1",
+            "question_index": 1,
+            "from_index": 0,
+        }}}
+    });
+    let switch = crate::feishu::ws::extract_card_action_value(payload.to_string().as_bytes())
+        .expect("the value-only switch decodes");
+    let result = app.host_action(switch).await.expect("a repainted card");
+    assert_eq!(result.toast.as_deref(), Some("已切到第 2 题"));
+    let card = result.card.expect("a repainted card");
+    let text = card_text(&card);
+    assert!(text.contains("**2. h2**"), "question 2 is open: {text}");
+    assert!(
+        !text.contains("\"tag\":\"form\""),
+        "the no-submit block stays unwrapped on repaint: {text}"
+    );
+    assert_eq!(
+        backend.reply_question_calls.lock().await.len(),
+        0,
+        "switching must never answer the request"
+    );
+}
+
 #[tokio::test]
 async fn an_inline_switch_repaints_the_clicked_card_and_moves_the_block() {
     use crate::bridge::test_support::*;

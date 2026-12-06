@@ -14,10 +14,11 @@
 > `LostContact` alone.
 >
 > **Amended (2026-12-06, issue #1294)**: the question block is one root-level
-> `form` only when it holds a real form submit. A Boolean / External /
-> option-only block has no submit control, and Feishu rejects a submit-less form
-> (`230099`), so that block renders unwrapped. The draft-on-switch rule is
-> unchanged.
+> `form` only when it holds a direct form submit. A folded question's switch is
+> nested in a panel and does not count for Feishu; a Boolean / External /
+> option-only block has no direct submit, and Feishu rejects a submit-less form
+> (`230099`), so that block renders unwrapped and its switches become ordinary
+> actions. The draft-on-switch rule is unchanged while a typed box is open.
 
 ## Context
 
@@ -376,14 +377,17 @@ the question's prose and no control to answer with.
 
 ## Amendment (issue #1294, 2026-12-06)
 
-**A question block with no form submit is not wrapped in a `form`.** "The block
-is one form" keeps its draft rule, but Feishu rejects a `form` container that
-holds no submit button (`230099`, "there is no submit button in the form
-container, at least one"). The only real submits are the typed answer's submit
-and a folded question's switch; a Boolean, External or option-only field renders
+**A question block with no direct form submit is not wrapped in a `form`.** "The
+block is one form" keeps its draft rule, but Feishu rejects a `form` container
+that holds no submit button among its **own children** (`230099`, "there is no
+submit button in the form container, at least one"). The only direct submit a
+question block can carry is the open question's typed answer (or numeric)
+submit; a folded question's switch is nested in a `collapsible_panel` and does
+not count for the platform. A Boolean, External or option-only field renders
 only plain action buttons (the skip and reject controls are deliberately
-non-submit). Such a block has no input either, so its controls work as ordinary
-card actions unwrapped. The scan for a submit recurses into the folded panels
-that the root form wraps. The shape that failed in the field is the one
-unanswered non-typed field — a single-question ask, or the rebuild after a
-partial answer leaves one Boolean/External field open.
+non-submit), so such a block is unwrapped; its folded switches become ordinary
+actions because there is no draft to carry. The switch is a submit only while
+the open question has a typed box, and that box's own submit is the direct child
+that makes the form legal. The live failure that exposed the difference was a
+two-Boolean elicitation whose only submit was a nested switch; the
+single-question shape was the first one.
