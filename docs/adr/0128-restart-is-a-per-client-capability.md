@@ -94,13 +94,16 @@ is a snapshot ("发起时的状态") and the click recomputes: idle now means re
 with 「已无进行中的回合」, anything else means proceed as clicked. There is no
 hard expiry — a click always has an outcome.
 
-The count is not a snapshot over admission: the restart **claim** sets a flag
-under the same lock `Turn::try_admit` reads it under, so a Turn that passes
-admission before the claim is visible to the recount, and one that arrives after
-is refused with 「正在重启 runtime，请稍后再发」. Without that, a message handled
-in the same instant could be killed by a restart that promised an idle runtime.
-One claim exists at a time, so a replayed click or a second command changes
-nothing.
+The count is not a snapshot over admission. The restart **claim** sets a flag
+under the same lock `Turn::try_admit` reads it under, and takes the submission
+gate's write guard while it does: every prompt **submission** — a Turn's
+admission and a Supplement's steer — holds that gate's read guard across its
+backend call. A submission therefore either finishes before the restart begins
+or is refused with 「正在重启 runtime，请稍后再发」; there is no check-then-await
+window in which a prompt can pass the flag and submit after the restart started.
+Without both, a message handled in the same instant could be killed by a restart
+that promised an idle runtime. One claim exists at a time, so a replayed click
+or a second command changes nothing.
 
 The card's outcome is PATCHed only after the callback's ack budget has passed:
 Feishu restores the pre-click card when the ack lands, so a result written

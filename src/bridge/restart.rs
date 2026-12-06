@@ -61,12 +61,22 @@ pub(crate) struct RestartClaim {
 impl RestartClaim {
     /// Take the claim, or `None` when a restart already holds it (a replayed
     /// click, a second command).
+    ///
+    /// The write guard is the whole point: it waits for every prompt already
+    /// submitting, sets the flag while no new submission can start, and drops
+    /// before the restart runs. A submission that arrives afterwards takes its
+    /// read guard and sees the flag — there is no check-then-await window.
     pub(crate) async fn take(flow: &FlowHandles) -> Option<Self> {
-        let _inflight = flow.waits.inflight.lock().await;
+        let gate = Arc::clone(&flow.waits.submission_gate);
+        let submitting = gate.write().await;
+        let inflight = flow.waits.inflight.lock().await;
         let flag = Arc::clone(&flow.waits.restart_in_progress);
-        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()?;
-        Some(Self { flag })
+        let taken = flag
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        drop(inflight);
+        drop(submitting);
+        taken.then_some(Self { flag })
     }
 }
 
