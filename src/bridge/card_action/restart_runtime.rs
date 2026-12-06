@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::bridge::card_action::VerbFuture;
 use crate::bridge::handler::{App, CardActionResult};
-use crate::bridge::restart::{Decided, RestartClaim, card_decision, mark_card};
+use crate::bridge::restart::{Decided, RestartClaim, card_decision, decide_card};
 use crate::feishu::card::restart::{RESTART_CANCEL_OP, build_cancelled_card, build_progress_card};
 
 /// What a card that already decided answers: the same surface its decision
@@ -57,26 +57,12 @@ pub(crate) fn run<'a>(
         }
 
         if value.get("op").and_then(|v| v.as_str()) == Some(RESTART_CANCEL_OP) {
-            // Cancel and confirm race on the same claim: whichever wins decides
-            // the card. A cancel that loses says so instead of claiming to have
-            // stopped a restart that is already running.
-            let Some(claim) = RestartClaim::take(&flow).await else {
-                // Another card's restart is running. This card closes too, so a
-                // redelivered callback cannot start a second one afterwards.
-                mark_card(decisions, &clicked, Decided::Running);
-                return Some(decided_ack(kind, Decided::Running));
-            };
-            // Re-read under the claim: a confirm may have taken it between the
-            // check above and here.
-            let answer = match card_decision(decisions, &clicked) {
-                Some(decided) => decided_ack(kind, decided),
-                None => {
-                    mark_card(decisions, &clicked, Decided::Cancelled);
-                    decided_ack(kind, Decided::Cancelled)
-                }
-            };
-            drop(claim);
-            return Some(answer);
+            // Cancel decides its OWN card and never takes the restart claim, so
+            // it cannot make another card's confirm look like a second restart.
+            // The compare-and-set makes cancel/confirm on one card a race with
+            // one winner: whoever records first is the decision.
+            let decided = decide_card(decisions, &clicked, Decided::Cancelled).unwrap_or(Decided::Cancelled);
+            return Some(decided_ack(kind, decided));
         }
 
         // One restart at a time: a replayed callback (Feishu does not dedupe
@@ -84,16 +70,17 @@ pub(crate) fn run<'a>(
         let Some(claim) = RestartClaim::take(&flow).await else {
             // Another card's restart holds the claim. Close this card as well,
             // so its own redelivery after that restart finishes starts nothing.
-            mark_card(decisions, &clicked, Decided::Running);
-            return Some(decided_ack(kind, Decided::Running));
+            let decided = decide_card(decisions, &clicked, Decided::Running).unwrap_or(Decided::Running);
+            return Some(decided_ack(kind, decided));
         };
-        // The claim is the ordering point: a cancel that won it first marked
-        // this card, and the restart must stand down.
-        if let Some(decided) = card_decision(decisions, &clicked) {
+        // The claim is the ordering point: a cancel may have decided this card
+        // while the claim was being taken. Record the decision here and stand
+        // down unless it is this click's.
+        let decided = decide_card(decisions, &clicked, Decided::Running).unwrap_or(Decided::Running);
+        if decided != Decided::Running {
             drop(claim);
             return Some(decided_ack(kind, decided));
         }
-        mark_card(decisions, &clicked, Decided::Running);
         // The confirmation's numbers were a snapshot; recount under the claim,
         // so the ack states what this restart actually takes.
         let interruption = crate::bridge::restart::count(&flow).await;

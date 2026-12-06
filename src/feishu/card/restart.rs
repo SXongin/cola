@@ -10,6 +10,7 @@
 use serde_json::json;
 
 use crate::config::{ClientKind, ThreadKey};
+use crate::feishu::card::element::CardElement;
 use crate::feishu::card::shell::card_shell;
 
 /// The action tag the click carries; the verb is registered in
@@ -36,15 +37,9 @@ pub(crate) fn build_confirm_card(
     thread_key: &ThreadKey,
 ) -> serde_json::Value {
     let elements = vec![
-        json!({ "tag": "markdown", "content": interruption }),
-        json!({
-            "tag": "markdown",
-            "content": "同一 runtime 上其他客户端的会话也可能受影响，cola 看不到它们。"
-        }),
-        json!({
-            "tag": "markdown",
-            "content": "以上是发起时的状态；点击时 cola 会重新核对。"
-        }),
+        CardElement::markdown(interruption).into_value(),
+        CardElement::markdown("同一 runtime 上其他客户端的会话也可能受影响，cola 看不到它们。").into_value(),
+        CardElement::markdown("以上是发起时的状态；点击时 cola 会重新核对。").into_value(),
         button("重启", "danger", thread_key, RESTART_CONFIRM_OP),
         button("取消", "default", thread_key, RESTART_CANCEL_OP),
     ];
@@ -58,7 +53,7 @@ pub(crate) fn build_progress_card(kind: ClientKind, lead: &str) -> serde_json::V
     card_shell(
         &format!("♻️ 重启 {}", runtime_noun(kind)),
         "orange",
-        vec![json!({ "tag": "markdown", "content": lead })],
+        vec![CardElement::markdown(lead).into_value()],
     )
 }
 
@@ -68,7 +63,7 @@ pub(crate) fn build_result_card(kind: ClientKind, text: &str) -> serde_json::Val
     card_shell(
         &format!("♻️ 重启 {}", runtime_noun(kind)),
         "orange",
-        vec![json!({ "tag": "markdown", "content": text })],
+        vec![CardElement::markdown(text).into_value()],
     )
 }
 
@@ -77,7 +72,7 @@ pub(crate) fn build_cancelled_card(kind: ClientKind) -> serde_json::Value {
     card_shell(
         &format!("♻️ 重启 {}", runtime_noun(kind)),
         "grey",
-        vec![json!({ "tag": "markdown", "content": "已取消重启。" })],
+        vec![CardElement::markdown("已取消重启。").into_value()],
     )
 }
 

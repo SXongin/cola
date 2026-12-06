@@ -40,6 +40,15 @@ pub(crate) fn run<'a>(
     _callback_started: Instant,
 ) -> VerbFuture<'a> {
     Box::pin(async move {
+        // A runtime restart is in flight (ADR-0128): the Unreceived click is a
+        // runtime write (interrupt + resume), so it is refused at the click and
+        // the user can press again once the runtime is back.
+        if app.restart_in_progress.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some(CardActionResult {
+                card: None,
+                toast: Some("正在重启 runtime，请稍后再试".to_string()),
+            });
+        }
         let claimed = app
             .claim_recovery_click(value, CardState::Unreceived, "resume")
             .await;
