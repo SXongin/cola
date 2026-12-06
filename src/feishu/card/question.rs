@@ -1266,14 +1266,7 @@ fn question_elements_with(
 /// wraps (a form nested in the panel would be rejected with 200621).
 fn form_has_submit(elements: &[serde_json::Value]) -> bool {
     elements.iter().any(|element| {
-        element
-            .get("form_action_type")
-            .and_then(serde_json::Value::as_str)
-            == Some("submit")
-            || element
-                .get("elements")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|inner| form_has_submit(inner))
+        super::element::is_form_submit(element) || form_has_submit(super::element::children(element))
     })
 }
 

@@ -154,6 +154,23 @@ pub(crate) fn is(value: &Value, tag: ElementTag) -> bool {
         == Some(tag)
 }
 
+/// The child elements of a container (`form`, `collapsible_panel`), or an empty
+/// slice for a leaf element.
+pub(crate) fn children(value: &Value) -> &[Value] {
+    value
+        .get("elements")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// Whether `value` is a button that submits its enclosing `form`. Feishu
+/// requires a form to carry at least one; the question card's skip and reject
+/// buttons deliberately are not submits (ADR-0094/0100).
+pub(crate) fn is_form_submit(value: &Value) -> bool {
+    is(value, ElementTag::Button) && value.get("form_action_type").and_then(Value::as_str) == Some("submit")
+}
+
 /// Whether `element` is a running tool panel as a whole-card read returns it
 /// (ADR-0068): a [`ElementTag::Panel`] whose plain-text title begins with the
 /// running glyph. The Background Task Ledger shares the glyph and is matched by
