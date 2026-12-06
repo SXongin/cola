@@ -689,11 +689,18 @@ fn hoist_list_blocks(text: &str) -> Cow<'_, str> {
         let indent = leading_spaces(line);
 
         if let Some(content) = list_content_indent(line) {
-            item = Some(content);
-            dedent_rest = false;
-            out.push(Cow::Borrowed(line));
-            i += 1;
-            continue;
+            // A marker indented four or more spaces is a top-level indented
+            // code block, not a list item — unless an enclosing item already
+            // owns that column (a nested list). Reading the code sample as a
+            // list would let the fence inside it be hoisted as live markdown.
+            let nested = item.is_some_and(|parent| indent >= parent);
+            if indent < 4 || nested {
+                item = Some(content);
+                dedent_rest = false;
+                out.push(Cow::Borrowed(line));
+                i += 1;
+                continue;
+            }
         }
 
         if line.trim().is_empty() {
@@ -2318,6 +2325,14 @@ mod tests {
             CardMarkdown::new().clean(text),
             "1. 外层\n   - 子项：\n```\ncmd\n```\n2. 下一步\n"
         );
+    }
+
+    /// A top-level indented code block may contain list-shaped lines; they
+    /// are code, so its fence must not be hoisted as live markdown.
+    #[test]
+    fn a_top_level_indented_code_block_is_not_read_as_a_list() {
+        let text = "    - example\n        ```\n        literal\n        ```\n";
+        assert_eq!(CardMarkdown::new().clean(text), text);
     }
 
     /// Prose after a hoisted quote keeps the item's dedent, so a paragraph
