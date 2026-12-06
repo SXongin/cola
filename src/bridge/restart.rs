@@ -256,22 +256,21 @@ pub(crate) async fn perform(
     // write waits for the ack.
     drop(claim);
     let card = crate::feishu::card::restart::build_result_card(kind, &text);
-    let patched = match patch_after {
+    match patch_after {
         Some(at) => patch_after_ack(flow, message_id, &card, at).await,
         None => {
             if message_id.is_empty() {
                 tracing::warn!("restart finished with no card to patch: {text}");
-                return;
-            }
-            if let Err(e) = flow.platform.update_message(message_id, &card).await {
+            } else if let Err(e) = flow.platform.update_message(message_id, &card).await {
                 tracing::warn!("restart result card update failed: {e}");
-                false
-            } else {
-                true
             }
         }
-    };
-    if patched && let Some(decisions) = decisions {
+    }
+    // Recorded even when the write failed: the production platform queues the
+    // card for retry (ADR-0067), and a replay's ack re-writes it — the one
+    // channel that cannot be lost. Leaving the card `Running` would make every
+    // replay answer "still running" and never surface the outcome.
+    if let Some(decisions) = decisions {
         mark_done(decisions, message_id, &text);
     }
 }
@@ -283,19 +282,17 @@ pub(crate) async fn patch_after_ack(
     message_id: &str,
     card: &serde_json::Value,
     patch_after: tokio::time::Instant,
-) -> bool {
+) {
     if message_id.is_empty() {
         tracing::warn!("restart card update skipped: the click carried no message id");
-        return false;
+        return;
     }
     if patch_after > tokio::time::Instant::now() {
         tokio::time::sleep_until(patch_after).await;
     }
     if let Err(e) = flow.platform.update_message(message_id, card).await {
         tracing::warn!("restart result card update failed: {e}");
-        return false;
     }
-    true
 }
 
 /// How long a confirmation card's decision is remembered (ADR-0128): long

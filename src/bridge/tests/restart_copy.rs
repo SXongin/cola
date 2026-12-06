@@ -1,7 +1,7 @@
 //! `/restart-runtime`'s copy (ADR-0128): the refusal sentences, per client,
 //! and the interruption count's rendering.
 
-use crate::backend::RestartOutcome;
+use crate::backend::{RestartOutcome, RestartPlan};
 use crate::bridge::restart::{Interruption, no_runtime_text, not_owned_text};
 use crate::config::ClientKind;
 
@@ -106,4 +106,51 @@ fn a_submission_the_claim_could_not_wait_for_is_counted() {
     };
     assert!(!busy.is_empty());
     assert!(busy.sentence().contains("1 个正在提交的请求"));
+}
+
+/// #965's reply table, every row: the outcome path must agree with the
+/// refusal/recovery copy it answers with.
+#[tokio::test]
+async fn every_outcome_row_matches_the_table() {
+    use crate::bridge::test_support::*;
+
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_restart(
+        RestartPlan::NoServer { may_start: true },
+        RestartOutcome::NoServer,
+    );
+    let plan = std::sync::Arc::clone(&backend.restart_plan);
+    let (app, _platform) = build_app(cfg, backend).await;
+    let flow = app.flow_handles();
+
+    // Restarted / RestartedService / NotOwned.
+    assert_eq!(
+        crate::bridge::restart::outcome_text(&flow, ClientKind::Opencode, RestartOutcome::Restarted).await,
+        "♻️ 已重启 OpenCode 服务器。"
+    );
+    assert_eq!(
+        crate::bridge::restart::outcome_text(&flow, ClientKind::Opencode, RestartOutcome::RestartedService)
+            .await,
+        "♻️ 已重启 OpenCode 托管服务（Shared Service）；cola 会在几秒内重新连接。"
+    );
+    for kind in [ClientKind::Opencode, ClientKind::Codex] {
+        assert_eq!(
+            crate::bridge::restart::outcome_text(&flow, kind, RestartOutcome::NotOwned).await,
+            crate::bridge::restart::not_owned_text(kind)
+        );
+    }
+
+    // NoServer, re-planned: first the spawning policy, then `never`.
+    for may_start in [true, false] {
+        *plan.lock().unwrap() = Some(RestartPlan::NoServer { may_start });
+        for kind in [ClientKind::Opencode, ClientKind::Codex] {
+            assert_eq!(
+                crate::bridge::restart::outcome_text(&flow, kind, RestartOutcome::NoServer).await,
+                crate::bridge::restart::no_runtime_text(kind, may_start)
+            );
+        }
+    }
 }
