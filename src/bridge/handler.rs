@@ -2766,6 +2766,10 @@ impl App {
                 .await?;
             return Ok(None);
         }
+        // Count the submission for as long as it is in flight, so a restart
+        // that could not wait for it (the bounded claim wait) still sees work
+        // it would cut.
+        let submitting_slot = crate::bridge::restart::SubmissionSlot::new(&self.waits_handle());
         // Each supplement is its own logical user message: fresh cola-authored
         // id (ADR-0026), never reused. The id is minted ONCE and rides every
         // attempt of this handshake, so the last-chance retry is still the same
@@ -2778,6 +2782,7 @@ impl App {
         );
         // The submission is done; releasing the gate lets a waiting restart
         // proceed. The refused path waits for a guard, which reads the flag.
+        drop(submitting_slot);
         drop(submitting);
         let submitted = match answer {
             SteerAnswer::Merged => {
@@ -5162,6 +5167,7 @@ impl App {
             crate::bridge::turn::Turn::release_recovery_claim(&handles.cards, &session_id).await;
             return;
         }
+        let submitting_slot = crate::bridge::restart::SubmissionSlot::new(&self.waits_handle());
         if !handles.backend.resume_supported() {
             // V1 degradation (#437, ADR-0062): no resume endpoint, so
             // resubmit the already-admitted message as a new Turn. The id is
@@ -5177,6 +5183,7 @@ impl App {
             tracing::info!("resume: session {session_id} has no resume endpoint; resubmitting as a new Turn");
             // The resubmit is a Turn, ordered by `try_admit`; release the gate
             // before running it so a restart is never parked behind a whole run.
+            drop(submitting_slot);
             drop(submitting);
             let cola_message_id = recovery.cola_message_id.clone();
             if let Err(e) = self
@@ -5200,6 +5207,7 @@ impl App {
             crate::bridge::turn::Turn::release_recovery_claim(&handles.cards, &session_id).await;
             return;
         }
+        drop(submitting_slot);
         drop(submitting);
         tracing::info!("resume: session {session_id} interrupted then resumed; watching the queued message");
         if !crate::bridge::turn::Turn::reattach_resumed(&handles, &session_id, &thread_key, directory).await {

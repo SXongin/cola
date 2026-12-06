@@ -25,6 +25,11 @@ pub(crate) struct Interruption {
     /// Live Background Tasks and child Agent Runs a restart kills with the
     /// runtime.
     pub(crate) runs: usize,
+    /// Prompt submissions (a Supplement's steer, the Unreceived resume) still
+    /// in flight. Normally zero under the claim — the claim waits for them —
+    /// but a stalled transport past [`SUBMISSION_SETTLE`] leaves one here, and
+    /// the restart must still ask before cutting it.
+    pub(crate) submitting: usize,
 }
 
 impl Interruption {
@@ -44,6 +49,9 @@ impl Interruption {
         }
         if self.runs > 0 {
             parts.push(format!("{} 个后台任务", self.runs));
+        }
+        if self.submitting > 0 {
+            parts.push(format!("{} 个正在提交的请求", self.submitting));
         }
         format!("将中断 {}。", parts.join("、"))
     }
@@ -105,6 +113,27 @@ impl Drop for RestartClaim {
     }
 }
 
+/// Counts one prompt submission for as long as it is in flight, so a restart
+/// that could not wait for it (the bounded claim wait) still sees it as work it
+/// would cut.
+pub(crate) struct SubmissionSlot {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SubmissionSlot {
+    pub(crate) fn new(waits: &crate::bridge::handles::WaitsHandle) -> Self {
+        let count = Arc::clone(&waits.inflight_submissions);
+        count.fetch_add(1, Ordering::SeqCst);
+        Self { count }
+    }
+}
+
+impl Drop for SubmissionSlot {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The cola-wide count a restart would interrupt. Called **after** the claim
 /// is taken, so it is not a snapshot: admission is closed while it runs.
 pub(crate) async fn count(flow: &FlowHandles) -> Interruption {
@@ -117,10 +146,12 @@ pub(crate) async fn count(flow: &FlowHandles) -> Interruption {
     pending.extend(flow.requests.question.sent_cards.lock().await.keys().cloned());
     let requests = pending.len();
     let runs = flow.cards.live_run_count().await;
+    let submitting = flow.waits.inflight_submissions.load(Ordering::SeqCst);
     Interruption {
         turns,
         requests,
         runs,
+        submitting,
     }
 }
 
@@ -176,23 +207,10 @@ pub(crate) async fn outcome_text(flow: &FlowHandles, kind: ClientKind, outcome: 
         RestartOutcome::NoServer => match flow.backend.restart_plan().await {
             Ok(RestartPlan::NoServer { may_start }) => no_runtime_text(kind, may_start),
             Ok(RestartPlan::NotOwned) => not_owned_text(kind),
-            // The runtime appeared or the plan failed under us: say only what
-            // is certain, and let `start_server` own what happens next.
-            _ => format!(
-                "重启未发生：{}现在没有在运行；下一条消息会按 start_server 处理。",
-                runtime_noun(kind)
-            ),
+            // The plan changed under us (a runtime is restartable again, or the
+            // scan failed): say only that the state moved and nothing was done.
+            _ => format!("重启未发生：{}的状态已变化，请重新发起。", runtime_noun(kind)),
         },
-    }
-}
-
-/// The click's ack lead: the card is the snapshot, and the click says which
-/// state it found.
-pub(crate) fn progress_lead(interruption: Interruption) -> String {
-    if interruption.is_empty() {
-        "已无进行中的回合，正在重启…".to_string()
-    } else {
-        format!("{}正在重启…", interruption.sentence())
     }
 }
 
@@ -219,17 +237,36 @@ pub(crate) async fn perform(
     // write waits for the ack.
     drop(claim);
     let card = crate::feishu::card::restart::build_result_card(kind, &text);
-    if message_id.is_empty() {
-        tracing::warn!("restart finished with no card to patch: {text}");
-        return;
-    }
-    if let Some(at) = patch_after {
-        let now = tokio::time::Instant::now();
-        if at > now {
-            tokio::time::sleep_until(at).await;
+    match patch_after {
+        Some(at) => patch_after_ack(flow, message_id, &card, at).await,
+        None => {
+            if message_id.is_empty() {
+                tracing::warn!("restart finished with no card to patch: {text}");
+                return;
+            }
+            if let Err(e) = flow.platform.update_message(message_id, &card).await {
+                tracing::warn!("restart result card update failed: {e}");
+            }
         }
     }
-    if let Err(e) = flow.platform.update_message(message_id, &card).await {
+}
+
+/// PATCH `message_id` with `card` once the click's ack has certainly landed: a
+/// write before that is restored over by the ack (pitfall `card-repaints`).
+pub(crate) async fn patch_after_ack(
+    flow: &FlowHandles,
+    message_id: &str,
+    card: &serde_json::Value,
+    patch_after: tokio::time::Instant,
+) {
+    if message_id.is_empty() {
+        tracing::warn!("restart card update skipped: the click carried no message id");
+        return;
+    }
+    if patch_after > tokio::time::Instant::now() {
+        tokio::time::sleep_until(patch_after).await;
+    }
+    if let Err(e) = flow.platform.update_message(message_id, card).await {
         tracing::warn!("restart result card update failed: {e}");
     }
 }

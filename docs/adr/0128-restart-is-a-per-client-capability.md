@@ -94,16 +94,27 @@ is a snapshot ("发起时的状态") and the click recomputes: idle now means re
 with 「已无进行中的回合」, anything else means proceed as clicked. There is no
 hard expiry — a click always has an outcome.
 
-The count is not a snapshot over admission. The restart **claim** sets a flag
-under the same lock `Turn::try_admit` reads it under, and takes the submission
-gate's write guard while it does: every prompt **submission** — a Turn's
-admission and a Supplement's steer — holds that gate's read guard across its
-backend call. A submission therefore either finishes before the restart begins
-or is refused with 「正在重启 runtime，请稍后再发」; there is no check-then-await
-window in which a prompt can pass the flag and submit after the restart started.
-Without both, a message handled in the same instant could be killed by a restart
-that promised an idle runtime. One claim exists at a time, so a replayed click
-or a second command changes nothing.
+The count is not a snapshot over admission, and the ordering is two-part
+because the two kinds of work are not visible to the same lock.
+
+A **Turn** is admitted under `waits.inflight`, and the claim sets its flag under
+that same lock: a Turn admitted before the claim is in the recount the
+confirmation shows, and one that arrives after is refused with
+「正在重启 runtime，请稍后再发」. A runtime write that **admits no Turn** — a
+Supplement's steer, the Unreceived card's interrupt+resume — instead holds the
+submission gate's read guard across its backend call, and the claim takes that
+gate's write guard while it sets the flag, so such a write finishes before the
+restart begins. Neither path has a check-then-await window.
+
+The gate wait is **bounded** (`SUBMISSION_SETTLE`, five seconds). A transport
+that deliberately has no total timeout must not park the command that fixes a
+wedged runtime, so past the bound the claim proceeds; a submission it could not
+wait for is then counted as its own interruption axis (「正在提交的请求」), so a
+restart that would cut one still asks first. The click never waits for the
+claim either: it acks with the progress card and the spawned task takes the
+claim, so a busy gate cannot push the callback past Feishu's budget and lose the
+card write. One claim exists at a time, so a replayed click or a second command
+changes nothing.
 
 The card's outcome is PATCHed only after the callback's ack budget has passed:
 Feishu restores the pre-click card when the ack lands, so a result written
