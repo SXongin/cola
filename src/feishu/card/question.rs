@@ -1224,11 +1224,23 @@ fn question_elements_with(
             session_id,
             directory,
         ));
-        elements.push(json!({
-            "tag": "form",
-            "name": format!("form_{request_id}"),
-            "elements": form,
-        }));
+        // Feishu rejects a `form` that holds no submit button (230099, issue
+        // #1294): a Boolean / External / option-only block renders only plain
+        // action buttons, and a `form` around them is the one shape the platform
+        // refuses. A submit may sit inside a folded question's panel (the
+        // switch), so only a real `form_action_type: submit` at any depth proves
+        // the form is legal — the skip and reject controls are deliberately
+        // non-submit (ADR-0094/0100). Without one there is no input either, so
+        // the controls work as ordinary card actions unwrapped.
+        if form_has_submit(&form) {
+            elements.push(json!({
+                "tag": "form",
+                "name": format!("form_{request_id}"),
+                "elements": form,
+            }));
+        } else {
+            elements.extend(form);
+        }
     } else {
         // Nothing to collect: the reason's copy above and the decline control.
         // No form — there is no field an answer could be typed into.
@@ -1241,6 +1253,28 @@ fn question_elements_with(
     }
 
     elements
+}
+
+/// Whether a question block holds a real form submit at any depth: the typed
+/// answer's submit, the numeric field's submit, or a folded question's switch.
+///
+/// Feishu requires a `form` to contain at least one submit button (`230099`,
+/// issue #1294). The skip and reject controls are deliberately NOT submits
+/// (ADR-0094/0100: `form_value` must not overwrite an option answer), so they
+/// cannot satisfy the platform. The scan is recursive because a folded
+/// question's switch lives inside a `collapsible_panel` that the root form
+/// wraps (a form nested in the panel would be rejected with 200621).
+fn form_has_submit(elements: &[serde_json::Value]) -> bool {
+    elements.iter().any(|element| {
+        element
+            .get("form_action_type")
+            .and_then(serde_json::Value::as_str)
+            == Some("submit")
+            || element
+                .get("elements")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|inner| form_has_submit(inner))
+    })
 }
 
 /// One question's markdown heading, shared by the live form and the retiring
@@ -2247,7 +2281,14 @@ mod tests {
             0,
             &[],
         );
-        let elements = form_elements(&card);
+        let elements = all_elements(&card);
+        // No typed input means no submit, and Feishu rejects a submit-less form
+        // (230099, issue #1294): the controls render unwrapped.
+        assert_eq!(
+            count_tag(&card, "form"),
+            0,
+            "a custom-disabled option block has no submit and needs no form: {card}"
+        );
         assert!(
             elements.iter().all(|e| e["tag"] != "overflow"),
             "no folding group: {card}"
@@ -2388,11 +2429,22 @@ mod tests {
             0,
             &[],
         );
-        let elements = form_elements(&card);
+        let elements = all_elements(&card);
         assert!(
             elements.iter().all(|e| e["tag"] != "input"),
             "custom-disabled question must not get an input: {}",
             card
+        );
+        assert_eq!(
+            count_tag(&card, "form"),
+            0,
+            "no input and no submit means no form (230099): {card}"
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|e| e["tag"] == "button" && e["value"]["reply"] == "reject"),
+            "the reject control stays: {card}"
         );
     }
 
@@ -3662,7 +3714,12 @@ mod tests {
         // The option button displays the LABEL and submits the VALUE.
         let card = one(string_field);
         assert_eq!(card["header"]["title"]["content"], "❓ Questions");
-        let elements = form_elements(&card);
+        let elements = all_elements(&card);
+        assert_eq!(
+            count_tag(&card, "form"),
+            0,
+            "an option-only field has no submit and needs no form (230099): {card}"
+        );
         let option = elements
             .iter()
             .find(|e| e["tag"] == "button" && e["text"]["content"] == "目录 A")
@@ -3671,7 +3728,12 @@ mod tests {
 
         // Boolean: 是 / 否 with boolean answer values.
         let card = one(boolean);
-        let elements = form_elements(&card);
+        let elements = all_elements(&card);
+        assert_eq!(
+            count_tag(&card, "form"),
+            0,
+            "a boolean has only plain answer buttons, so no form: {card}"
+        );
         let yes = elements
             .iter()
             .find(|e| e["tag"] == "button" && e["text"]["content"] == "✅ 是")
@@ -3714,12 +3776,168 @@ mod tests {
             text.contains("https://example.com/x"),
             "external link missing: {text}"
         );
-        let elements = form_elements(&card);
+        let elements = all_elements(&card);
+        assert_eq!(
+            count_tag(&card, "form"),
+            0,
+            "an external field is acknowledged, not typed, so no form: {card}"
+        );
         let ack = elements
             .iter()
             .find(|e| e["tag"] == "button" && e["text"]["content"] == "✅ 我已了解")
             .expect("external ack missing");
         assert_eq!(ack["value"]["answer"], "true");
+    }
+
+    /// Issue #1294: a Boolean field renders 是/否 plus the reject control, none
+    /// of which is a form submit, so a root-level form would fail Feishu's
+    /// "at least one submit" rule (230099). The block renders unwrapped.
+    #[test]
+    fn a_boolean_only_question_renders_without_a_form() {
+        use crate::backend::types::{FormFieldKind, QuestionInfo};
+        let card = build_question_card(
+            "",
+            "frm_bool",
+            "ses_1",
+            &[QuestionInfo {
+                question: "确定吗".into(),
+                header: "确认".into(),
+                kind: FormFieldKind::Boolean,
+                ..Default::default()
+            }],
+            "/tmp/proj",
+            &[None],
+            &[false],
+            0,
+            &[],
+        );
+        assert_eq!(count_tag(&card, "form"), 0, "no submit, no form: {card}");
+        let labels = |card: &serde_json::Value| -> Vec<String> {
+            all_elements(card)
+                .iter()
+                .filter_map(|e| e["text"]["content"].as_str().map(str::to_string))
+                .collect()
+        };
+        for label in ["✅ 是", "否", "🚫 无法回答"] {
+            assert!(
+                labels(&card).iter().any(|shown| shown == label),
+                "{label} missing: {card}"
+            );
+        }
+        assert!(
+            all_elements(&card)
+                .iter()
+                .any(|e| e["tag"] == "button" && e["value"]["reply"] == "reject"),
+            "the reject control stays: {card}"
+        );
+    }
+
+    /// The regression's other shape: `answered_count` only gates the (non
+    /// submit) skip button, so once the one unanswered question is a Boolean
+    /// the rebuilt card has no submit at all.
+    #[test]
+    fn a_partially_answered_boolean_card_renders_without_a_form() {
+        use crate::backend::types::{FormFieldKind, QuestionInfo};
+        let boolean = |n: usize| QuestionInfo {
+            question: format!("确认 {n}"),
+            header: format!("h{n}"),
+            kind: FormFieldKind::Boolean,
+            ..Default::default()
+        };
+        let card = build_question_card(
+            "",
+            "frm_bool",
+            "ses_1",
+            &[boolean(1), boolean(2)],
+            "/tmp/proj",
+            &[Some(vec!["true".into()]), None],
+            &[true, false],
+            0,
+            &[],
+        );
+        assert_eq!(
+            count_tag(&card, "form"),
+            0,
+            "the answered field leaves no submit behind: {card}"
+        );
+        let labels: Vec<String> = all_elements(&card)
+            .iter()
+            .filter_map(|e| e["text"]["content"].as_str().map(str::to_string))
+            .collect();
+        for label in ["✅ 是", "否", "✅ 提交（跳过剩余）", "🚫 无法回答"] {
+            assert!(
+                labels.iter().any(|shown| shown == label),
+                "{label} missing: {card}"
+            );
+        }
+    }
+
+    /// A folded question's switch IS a form submit, so a multi-question card
+    /// whose open question is a Boolean keeps its root form: the scan must
+    /// recurse into the panel, not key off "the open field has no input".
+    #[test]
+    fn a_folded_switch_keeps_the_form_when_the_open_question_is_boolean() {
+        use crate::backend::types::{FormFieldKind, QuestionInfo};
+        let boolean = |n: usize| QuestionInfo {
+            question: format!("确认 {n}"),
+            header: format!("h{n}"),
+            kind: FormFieldKind::Boolean,
+            ..Default::default()
+        };
+        let card = build_question_card(
+            "",
+            "frm_bool",
+            "ses_1",
+            &[boolean(1), boolean(2)],
+            "/tmp/proj",
+            &[None, None],
+            &[false, false],
+            0,
+            &[],
+        );
+        assert_eq!(
+            count_tag(&card, "form"),
+            1,
+            "the folded switch is a submit: {card}"
+        );
+        let submits: Vec<serde_json::Value> = all_elements(&card)
+            .into_iter()
+            .filter(|e| e["form_action_type"] == "submit")
+            .collect();
+        assert_eq!(submits.len(), 1, "only the switch submits: {card}");
+        assert_eq!(submits[0]["value"]["reply"], "open");
+        assert!(
+            submits[0]["text"]["content"]
+                .as_str()
+                .is_some_and(|label| label.contains("作答")),
+            "the submit is the folded question's switch: {card}"
+        );
+    }
+
+    /// The Location surface shares the renderer: a Boolean field renders
+    /// unwrapped there too, and 「稍后」+ decline stay.
+    #[test]
+    fn a_boolean_location_form_renders_without_a_form() {
+        let request = crate::backend::types::QuestionRequest::location(
+            "frm_bool",
+            "确认".into(),
+            vec![crate::backend::types::QuestionInfo {
+                key: "ok".into(),
+                question: "继续吗".into(),
+                header: "确认".into(),
+                kind: crate::backend::types::FormFieldKind::Boolean,
+                ..Default::default()
+            }],
+            Some("server".into()),
+            Some("Approve?".into()),
+            None,
+        );
+        let card = build_location_form_card(&request, "/work", &[], &[], 0, &[]);
+        assert_eq!(count_tag(&card, "form"), 0, "no submit, no form: {card}");
+        let text = card.to_string();
+        assert!(text.contains("\"reply\":\"defer\""), "稍后 stays: {text}");
+        assert!(text.contains("\"reply\":\"reject\""), "the decline stays: {text}");
+        assert!(text.contains("✅ 是"), "the boolean control stays: {text}");
     }
 
     /// A submitted answer VALUE renders as its option's display LABEL while

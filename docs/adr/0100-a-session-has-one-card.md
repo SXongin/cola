@@ -366,3 +366,17 @@ write it (bounded by a `BLOCK_ARRIVAL_WINDOW` of 45 s, closed around every write
 that can carry the block and re-opened only by a refusal that proves nothing was
 written). Without it a refused arrival left the card titled 「等待你的回答」 with
 the question's prose and no control to answer with.
+
+## Amendment (issue #1294, 2026-12-06)
+
+**A question block with no form submit is not wrapped in a `form`.** "The block
+is one form" keeps its draft rule, but Feishu rejects a `form` container that
+holds no submit button (`230099`, "there is no submit button in the form
+container, at least one"). The only real submits are the typed answer's submit
+and a folded question's switch; a Boolean, External or option-only field renders
+only plain action buttons (the skip and reject controls are deliberately
+non-submit). Such a block has no input either, so its controls work as ordinary
+card actions unwrapped. The scan for a submit recurses into the folded panels
+that the root form wraps. The shape that failed in the field is the one
+unanswered non-typed field — a single-question ask, or the rebuild after a
+partial answer leaves one Boolean/External field open.
