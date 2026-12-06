@@ -98,8 +98,13 @@ pub(crate) fn run<'a>(
             };
             // The confirmation's counts were a snapshot: the work may have
             // finished while the card waited. Recount under the claim and say
-            // so before the outcome (issue #965's acceptance).
-            let interruption = crate::bridge::restart::count(&flow).await;
+            // so before the outcome (issue #965's acceptance). A claim that
+            // timed out left a submission it could not see finish, so the world
+            // is never called idle then — the restart still runs.
+            let mut interruption = crate::bridge::restart::count(&flow).await;
+            if claim.unsettled() {
+                interruption.submitting = interruption.submitting.max(1);
+            }
             if interruption.is_empty() {
                 let card = build_progress_card(kind, "已无进行中的回合，正在重启…");
                 crate::bridge::restart::patch_after_ack(&flow, &clicked, &card, patch_after).await;

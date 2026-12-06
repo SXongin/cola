@@ -90,15 +90,19 @@ impl RestartClaim {
     /// [`Self::take`] with the gate wait spelled out, so a test can exercise the
     /// timeout path without spending the production bound.
     pub(crate) async fn take_within(flow: &FlowHandles, settle: std::time::Duration) -> Option<Self> {
-        // The flag is set FIRST, before the gate wait, and that order is what
-        // closes the timeout window: a submission increments its counter before
-        // it reads the flag, so either it sees the flag set and refuses, or its
-        // counter is already visible to the recount even when the gate wait gave
-        // up on it. Turn admission is ordered by the recount (which takes the
-        // inflight lock), not by this write.
+        // The flag is set FIRST, under the `inflight` lock `Turn::try_admit`
+        // reads it under, and only then does the claim wait for the gate. That
+        // order closes the timeout window: a submission increments its counter
+        // before it reads the flag, so either it sees the flag set and refuses,
+        // or its counter is already visible to the recount even when the gate
+        // wait gave up on it. A Turn admitted before the flag is in the recount;
+        // one that arrives after refuses.
         let flag = Arc::clone(&flow.waits.restart_in_progress);
-        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()?;
+        {
+            let _inflight = flow.waits.inflight.lock().await;
+            flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .ok()?;
+        }
         let gate = Arc::clone(&flow.waits.submission_gate);
         let unsettled = match tokio::time::timeout(settle, gate.write()).await {
             Ok(guard) => {
