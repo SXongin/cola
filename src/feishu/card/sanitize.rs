@@ -2320,6 +2320,17 @@ mod tests {
         );
     }
 
+    /// Prose after a hoisted quote keeps the item's dedent, so a paragraph
+    /// that follows a wrapped quote cannot stay indented.
+    #[test]
+    fn prose_after_a_hoisted_quote_is_dedented_with_the_item() {
+        let text = "- 引用：\n  > 第一行\n    续写\n- 下一条\n";
+        assert_eq!(
+            CardMarkdown::new().clean(text),
+            "- 引用：\n> 第一行\n  续写\n- 下一条\n"
+        );
+    }
+
     /// Code indentation is relative to the fence opener: only the list's own
     /// indent is removed.
     #[test]
