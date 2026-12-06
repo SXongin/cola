@@ -9619,6 +9619,46 @@ mod tests {
         })
     }
 
+    /// Issue #1294: the inline Session-card path shares `question_elements`, so
+    /// a Boolean block's 是/否 render as top-level card elements — never inside
+    /// a form Feishu would reject for having no submit (230099).
+    #[test]
+    fn an_inlined_boolean_question_block_renders_without_a_form() {
+        let mut acc = StreamAccumulator::new("test");
+        acc.set_capabilities(crate::backend::AgentCapabilities::full());
+        acc.add_interaction(InteractionBlock::Question(PendingQuestion {
+            request_id: "que_bool".into(),
+            session_id: "s".into(),
+            title: "确认操作".into(),
+            questions: vec![crate::backend::types::QuestionInfo {
+                question: "允许操作吗".into(),
+                header: "确认".into(),
+                kind: crate::backend::types::FormFieldKind::Boolean,
+                ..Default::default()
+            }],
+            uncollectable: None,
+            directory: "/w".into(),
+            answers: vec![None],
+            done: vec![false],
+            open: 0,
+            drafts: vec![String::new()],
+            asked_at: None,
+        }));
+        let card = acc.build_card_unsplit().card.to_string();
+        assert!(
+            !card.contains("\"tag\":\"form\""),
+            "a boolean block has no submit, so the inline card keeps no form: {card}"
+        );
+        assert!(
+            card.contains("\"reply\":\"answer\""),
+            "the boolean controls stay: {card}"
+        );
+        assert!(
+            card.contains("\"reply\":\"reject\""),
+            "the reject control stays: {card}"
+        );
+    }
+
     /// ADR-0120 §4 / #1241: a card whose step is over renders its live
     /// permission and question blocks as prose only — no permission button, no
     /// question form/input — each with the 「已随运行结束失效」 line, while the
