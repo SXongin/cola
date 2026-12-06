@@ -96,6 +96,14 @@ pub(crate) fn run<'a>(
                 crate::bridge::restart::patch_after_ack(&flow, &clicked, &card, patch_after).await;
                 return;
             };
+            // The confirmation's counts were a snapshot: the work may have
+            // finished while the card waited. Recount under the claim and say
+            // so before the outcome (issue #965's acceptance).
+            let interruption = crate::bridge::restart::count(&flow).await;
+            if interruption.is_empty() {
+                let card = build_progress_card(kind, "已无进行中的回合，正在重启…");
+                crate::bridge::restart::patch_after_ack(&flow, &clicked, &card, patch_after).await;
+            }
             crate::bridge::restart::perform(&flow, kind, &clicked, Some(patch_after), Some(claim)).await;
         });
         Some(CardActionResult {

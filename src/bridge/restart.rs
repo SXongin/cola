@@ -69,6 +69,10 @@ const SUBMISSION_SETTLE: std::time::Duration = std::time::Duration::from_secs(5)
 /// count that promised an idle runtime and the restart that would kill it.
 pub(crate) struct RestartClaim {
     flag: Arc<AtomicBool>,
+    /// The write-guard wait timed out: some submission was still in flight when
+    /// the claim proceeded, so the recount must treat it as work it cannot
+    /// prove gone.
+    unsettled: bool,
 }
 
 impl RestartClaim {
@@ -86,14 +90,14 @@ impl RestartClaim {
         // is bounded and the claim proceeds after it, naming the risk in the
         // log. A submission that was already in flight then has the transport's
         // own fate — which the restart did not decide.
-        let submitting = match tokio::time::timeout(SUBMISSION_SETTLE, gate.write()).await {
-            Ok(guard) => Some(guard),
+        let (submitting, unsettled) = match tokio::time::timeout(SUBMISSION_SETTLE, gate.write()).await {
+            Ok(guard) => (Some(guard), false),
             Err(_) => {
                 tracing::warn!(
                     "restart claim: a submission is still in flight after {:?}; proceeding",
                     SUBMISSION_SETTLE
                 );
-                None
+                (None, true)
             }
         };
         let inflight = flow.waits.inflight.lock().await;
@@ -103,7 +107,12 @@ impl RestartClaim {
             .is_ok();
         drop(inflight);
         drop(submitting);
-        taken.then_some(Self { flag })
+        taken.then_some(Self { flag, unsettled })
+    }
+
+    /// Whether the claim proceeded past a submission it could not wait for.
+    pub(crate) fn unsettled(&self) -> bool {
+        self.unsettled
     }
 }
 

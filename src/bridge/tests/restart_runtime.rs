@@ -304,23 +304,28 @@ async fn the_confirmation_confirm_acks_the_recount_and_patches_the_outcome() {
     // The click spawns the restart and, after the ack budget, PATCHes the very
     // card that was clicked. Wait for the real PATCH: this fails if the spawn
     // is dropped, if it targets another message, or if it skips the wait.
-    let mut patched = None;
+    let mut patches = Vec::new();
     for _ in 0..200 {
-        patched = platform.calls.lock().await.iter().find_map(|call| match call {
-            PlatformCall::UpdateMessage { message_id, card } if message_id == "om_confirm" => {
-                Some(card.clone())
-            }
-            _ => None,
-        });
-        if patched.is_some() {
+        patches = platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .filter_map(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card } if message_id == "om_confirm" => {
+                    Some(card.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        if patches.iter().any(|text| text.contains("已重启 OpenCode 服务器")) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    let patched = patched.expect("the spawned restart patches the clicked card");
     assert!(
-        patched.to_string().contains("已重启 OpenCode 服务器"),
-        "{patched}"
+        patches.iter().any(|text| text.contains("已重启 OpenCode 服务器")),
+        "the spawned restart patches the clicked card: {patches:?}"
     );
 }
 
@@ -622,4 +627,71 @@ async fn the_unreceived_resume_click_is_refused_during_a_restart() {
         "the click is refused with a toast"
     );
     drop(claim);
+}
+
+/// Issue #965's acceptance: the confirmation is a snapshot. If the work it
+/// counted finished while the card waited, the click recounts and says so
+/// before the restart's outcome.
+#[tokio::test]
+async fn the_click_recounts_a_world_that_went_idle() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, platform) = build_app(cfg, restartable_backend(RestartOutcome::Restarted)).await;
+    app.inflight.lock().await.insert("ses_busy".to_string());
+
+    send_command_in(
+        &app,
+        "/restart-runtime",
+        key(),
+        "msg_restart",
+        ConversationKind::P2p,
+    )
+    .await;
+    assert!(
+        posted_card(&platform).await.is_some(),
+        "a busy runtime asks first"
+    );
+    // The work finishes while the confirmation card is waiting.
+    app.inflight.lock().await.clear();
+
+    app.host_action_on_message(
+        serde_json::json!({
+            "action": "restart_runtime",
+            "op": "confirm",
+            "chat_id": "chat_1",
+            "thread_id": "chat_1",
+        }),
+        "om_confirm",
+    )
+    .await
+    .expect("the confirm is answered");
+
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        seen = platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .filter_map(|call| match call {
+                PlatformCall::UpdateMessage { message_id, card } if message_id == "om_confirm" => {
+                    Some(card.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        if seen.iter().any(|text| text.contains("已重启 OpenCode 服务器")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        seen.iter().any(|text| text.contains("已无进行中的回合")),
+        "the click recounts the snapshot: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|text| text.contains("已重启 OpenCode 服务器")),
+        "the restart still runs: {seen:?}"
+    );
 }
