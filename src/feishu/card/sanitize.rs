@@ -755,8 +755,15 @@ fn hoist_list_blocks(text: &str) -> Cow<'_, str> {
         }
 
         if indent > 0 && (indent <= 3 || in_item) && is_quote(line) {
-            while i < lines.len() && is_quote(lines[i]) {
+            // Consume the quote block only through the item's own block: a
+            // continuation four or more spaces past its content column is an
+            // indented code block, and must not be delivered as live `>`.
+            let quote_max = item.map_or(3, |content| content + 3);
+            while i < lines.len() {
                 let body = lines[i];
+                if !is_quote(body) || leading_spaces(body) > quote_max {
+                    break;
+                }
                 let cut = leading_spaces(body);
                 out.push(Cow::Owned(body[cut..].to_string()));
                 i += 1;
@@ -2354,6 +2361,17 @@ mod tests {
     fn an_indented_code_block_under_a_list_item_is_not_hoisted() {
         let text = "1. 外层\n       - example\n       ```\n       literal\n       ```\n";
         assert_eq!(CardMarkdown::new().clean(text), text);
+    }
+
+    /// A quote continuation four spaces past the item's content column is an
+    /// indented code block; the quote loop must stop before it.
+    #[test]
+    fn a_quote_continuation_past_the_item_block_is_not_hoisted() {
+        let text = "1. item\n   > quoted\n       > literal\n";
+        assert_eq!(
+            CardMarkdown::new().clean(text),
+            "1. item\n> quoted\n    > literal\n"
+        );
     }
 
     /// Prose after a hoisted quote keeps the item's dedent, so a paragraph
