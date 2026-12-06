@@ -695,3 +695,33 @@ async fn the_click_recounts_a_world_that_went_idle() {
         "the restart still runs: {seen:?}"
     );
 }
+
+/// ADR-0128: when the claim's gate wait gives up on a stalled transport, the
+/// submission it left behind is still counted — the flag is set before the
+/// wait, and a submission counts itself before it reads the flag.
+#[tokio::test]
+async fn a_claim_that_timed_out_counts_the_submission_it_left() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, _platform) = build_app(cfg, restartable_backend(RestartOutcome::Restarted)).await;
+    let flow = app.flow_handles();
+    let gate = std::sync::Arc::clone(&flow.waits.submission_gate);
+    let submitting = gate.read().await;
+    let slot = crate::bridge::restart::SubmissionSlot::new(&flow.waits);
+
+    let claim =
+        crate::bridge::restart::RestartClaim::take_within(&flow, std::time::Duration::from_millis(20))
+            .await
+            .expect("the claim still proceeds after the bound");
+    assert!(claim.unsettled(), "the claim knows it left a submission behind");
+    let interruption = crate::bridge::restart::count(&flow).await;
+    assert_eq!(
+        interruption.submitting, 1,
+        "the in-flight submission is counted, so the restart asks first"
+    );
+
+    drop(slot);
+    drop(submitting);
+    drop(claim);
+}

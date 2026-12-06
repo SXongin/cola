@@ -108,13 +108,19 @@ restart begins. Neither path has a check-then-await window.
 
 The gate wait is **bounded** (`SUBMISSION_SETTLE`, five seconds). A transport
 that deliberately has no total timeout must not park the command that fixes a
-wedged runtime, so past the bound the claim proceeds; a submission it could not
-wait for is then counted as its own interruption axis (「正在提交的请求」), so a
-restart that would cut one still asks first. The click never waits for the
-claim either: it acks with the progress card and the spawned task takes the
-claim, so a busy gate cannot push the callback past Feishu's budget and lose the
-card write. One claim exists at a time, so a replayed click or a second command
-changes nothing.
+wedged runtime, so past the bound the claim proceeds. The bound cannot lose a
+submission, because of the order the two sides take: the claim sets the flag
+**before** it waits for the gate, and a submission increments its counter
+**before** it reads the flag. A submission that finds the flag clear is
+therefore already counted when the recount runs — even if the wait gave up on
+it — and one that arrives after refuses. That counter is its own interruption
+axis (「正在提交的请求」), so a restart that would cut one still asks first. It
+is the recount, which takes the `inflight` lock, that orders Turn admission.
+
+The click never waits for the claim either: it acks with the progress card and
+the spawned task takes the claim, so a busy gate cannot push the callback past
+Feishu's budget and lose the card write. One claim exists at a time, so a
+replayed click or a second command changes nothing.
 
 The card's outcome is PATCHed only after the callback's ack budget has passed:
 Feishu restores the pre-click card when the ack lands, so a result written
