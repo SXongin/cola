@@ -45,6 +45,9 @@
 //!   invalid key),
 //! - markdown tables beyond the per-card budget or over the row cap are
 //!   wrapped in a code fence, where Feishu counts no tables and no rows,
+//! - a fence or blockquote indented under a list item is hoisted to column 0:
+//!   the platform only recognises either at the start of a line, and silently
+//!   drops the indented form from the delivered card (#1293),
 //! - the numeric entities that neutralize markdown emphasis inside a span that
 //!   must stay intact (the **Background Task Ledger**'s bold label): `&` becomes
 //!   [`AMPERSAND_ESCAPE`] FIRST, then `*`/`_` become [`ASTERISK_ESCAPE`] /
@@ -605,6 +608,173 @@ pub(crate) fn take_line_bounded(text: &str, max: usize) -> &str {
     }
 }
 
+/// The number of leading ASCII spaces in `line`.
+fn leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ').count()
+}
+
+/// The content column of a list item marker on `line`, if any: the column just
+/// after `1.`/`1)`/`-`/`*`/`+` and its following spaces (one or more). Any
+/// indentation is accepted because a nested item is indented past its parent.
+fn list_content_indent(line: &str) -> Option<usize> {
+    let indent = leading_spaces(line);
+    let rest = &line[indent..];
+    let marker = if rest.starts_with('-') || rest.starts_with('*') || rest.starts_with('+') {
+        1
+    } else {
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        match rest.as_bytes().get(digits) {
+            Some(b'.' | b')') => digits + 1,
+            _ => return None,
+        }
+    };
+    let after = &rest[marker..];
+    let spaces = leading_spaces(after);
+    if spaces == 0 {
+        return None;
+    }
+    Some(indent + marker + spaces)
+}
+
+/// A fenced-block opener: its leading-space count and backtick run. Mirrors
+/// [`opens_fence`] but accepts any indentation — a list item's content indent
+/// can be deeper than CommonMark's three-space fence rule.
+fn fence_opener(line: &str) -> Option<(usize, usize)> {
+    let indent = leading_spaces(line);
+    let rest = &line[indent..];
+    let run = rest.bytes().take_while(|b| *b == b'`').count();
+    if run < 3 || rest[run..].contains('`') {
+        return None;
+    }
+    Some((indent, run))
+}
+
+/// Whether `line` starts a blockquote once its indentation is ignored.
+fn is_quote(line: &str) -> bool {
+    line.trim_start_matches(' ').starts_with('>')
+}
+
+/// Hoist fenced blocks and blockquotes that a list item indents out of the
+/// list, to column 0 (#1293). Feishu's card markdown requires a fence and a
+/// `>` to start at the beginning of the line; nested under a list item they
+/// are silently dropped from the delivered card. The item's marker stays, so
+/// the step keeps its number (the platform honours the literal `2.`/`3.`
+/// after the interruption; measured 2026-12-07).
+///
+/// Code content keeps its indentation RELATIVE to the fence opener. A trailing
+/// line that belonged to the same item is dedented too, so prose cannot turn
+/// into an indented code block. A column-0 fence is copied verbatim, body
+/// included, so its lines are never read as list structure.
+fn hoist_list_blocks(text: &str) -> Cow<'_, str> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
+    // The current list item's content column; `None` outside a list.
+    let mut item: Option<usize> = None;
+    // Whether lines after a hoisted construct still belong to that item and
+    // must be dedented to column 0.
+    let mut dedent_rest = false;
+    let mut changed = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let indent = leading_spaces(line);
+
+        if let Some(content) = list_content_indent(line) {
+            item = Some(content);
+            dedent_rest = false;
+            out.push(Cow::Borrowed(line));
+            i += 1;
+            continue;
+        }
+
+        if line.trim().is_empty() {
+            out.push(Cow::Borrowed(line));
+            i += 1;
+            continue;
+        }
+
+        if let Some((base, run)) = fence_opener(line) {
+            if base == 0 {
+                // Already at column 0: copy it and its body verbatim so code
+                // lines cannot be read as list structure. A column-0 fence also
+                // ends whatever list the previous line belonged to.
+                item = None;
+                dedent_rest = false;
+                let start = i;
+                i += 1;
+                while i < lines.len() && !closes_fence(lines[i], run) {
+                    i += 1;
+                }
+                if i < lines.len() {
+                    i += 1; // the closer
+                }
+                out.extend(lines[start..i].iter().map(|l| Cow::Borrowed(*l)));
+                continue;
+            }
+            if base <= 3 || item.is_some_and(|content| indent >= content) {
+                out.push(Cow::Owned(line[base..].to_string()));
+                changed = true;
+                i += 1;
+                while i < lines.len() {
+                    let body = lines[i];
+                    let cut = leading_spaces(body).min(base);
+                    out.push(Cow::Owned(body[cut..].to_string()));
+                    i += 1;
+                    if closes_fence(body, run) {
+                        break;
+                    }
+                }
+                dedent_rest = item.is_some();
+                continue;
+            }
+        }
+
+        let in_item = item.is_some_and(|content| indent >= content);
+        if indent > 0 && (indent <= 3 || in_item) && is_quote(line) {
+            let base = indent;
+            while i < lines.len() && is_quote(lines[i]) {
+                let body = lines[i];
+                let cut = leading_spaces(body).min(base);
+                out.push(Cow::Owned(body[cut..].to_string()));
+                i += 1;
+            }
+            changed = true;
+            dedent_rest = item.is_some();
+            continue;
+        }
+
+        if dedent_rest {
+            if let Some(content) = item
+                && indent >= content
+            {
+                out.push(Cow::Owned(line[content..].to_string()));
+                changed = true;
+                i += 1;
+                continue;
+            }
+            dedent_rest = false;
+        }
+
+        if item.is_some_and(|content| indent < content) {
+            item = None;
+        }
+        out.push(Cow::Borrowed(line));
+        i += 1;
+    }
+    if !changed {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        out.iter()
+            .map(|line| line.as_ref())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 /// Per-card markdown hygiene state.
 pub(crate) struct CardMarkdown {
     /// Tables this card may still render natively; later ones become code.
@@ -650,6 +820,7 @@ impl CardMarkdown {
 
     /// Sanitize one markdown blob for the card, consuming table budget.
     pub(crate) fn clean(&mut self, text: &str) -> String {
+        let text = hoist_list_blocks(text);
         let lines: Vec<&str> = text.split('\n').collect();
         let mut out: Vec<String> = Vec::with_capacity(lines.len());
         let mut i = 0;
@@ -2080,5 +2251,93 @@ mod tests {
         let prefix = "| a |\n|---|\n| b";
         let suffix = " |\n|---|\n| c |\n";
         assert_eq!(neutralize_tail(prefix, suffix).as_deref(), Some("| a |\n|---|\n"));
+    }
+
+    /// #1293: Feishu requires a fence at column 0; a fence indented under a
+    /// list item is dropped from the delivered card. The cleaner hoists it out
+    /// of the list's indentation and keeps the item's marker, so the step keeps
+    /// its number and the code reaches the reader.
+    #[test]
+    fn a_fence_indented_under_a_list_step_is_hoisted_to_column_zero() {
+        let text = "2. 在飞书里找 cola，发：\n   ```\n   /switch 01a23c88\n   ```\n3. 再发：\n";
+        assert_eq!(
+            CardMarkdown::new().clean(text),
+            "2. 在飞书里找 cola，发：\n```\n/switch 01a23c88\n```\n3. 再发：\n"
+        );
+    }
+
+    /// The same rule for a blockquote: Feishu drops a `>` nested under a list
+    /// item, and renders it at column 0. The bullet stays, so the lead-in line
+    /// keeps its list shape.
+    #[test]
+    fn a_quote_indented_under_a_list_bullet_is_hoisted_to_column_zero() {
+        let text = "- 提权进程每 15 秒重试：\n  > `Error: start`\n- 下一条\n";
+        assert_eq!(
+            CardMarkdown::new().clean(text),
+            "- 提权进程每 15 秒重试：\n> `Error: start`\n- 下一条\n"
+        );
+    }
+
+    /// An indented quote outside a list is hoisted the same way: the platform
+    /// still wants the `>` at the start of the line.
+    #[test]
+    fn a_quote_indented_outside_a_list_is_hoisted() {
+        assert_eq!(CardMarkdown::new().clean("  > 引用\n正文\n"), "> 引用\n正文\n");
+    }
+
+    /// Code indentation is relative to the fence opener: only the list's own
+    /// indent is removed.
+    #[test]
+    fn hoisting_preserves_code_indentation_relative_to_the_fence() {
+        let text = "1. 步骤：\n   ```python\n   def f():\n       return 1\n   ```\n";
+        assert_eq!(
+            CardMarkdown::new().clean(text),
+            "1. 步骤：\n```python\ndef f():\n    return 1\n```\n"
+        );
+    }
+
+    /// Prose after the hoisted block is dedented too, so it cannot become an
+    /// indented code block; the next step's marker is untouched.
+    #[test]
+    fn text_after_a_hoisted_fence_is_dedented_with_the_item() {
+        let text = "1. 步骤：\n   ```\n   cmd\n   ```\n   然后看结果。\n2. 下一步\n";
+        assert_eq!(
+            CardMarkdown::new().clean(text),
+            "1. 步骤：\n```\ncmd\n```\n然后看结果。\n2. 下一步\n"
+        );
+    }
+
+    /// A fence body may contain list-shaped lines; they are code and must not
+    /// change the list state or be dedented as items.
+    #[test]
+    fn a_fence_body_is_never_read_as_list_structure() {
+        let text = "1. 步骤：\n   ```\n   2. 不是列表\n   - 不是列表\n   ```\n2. 下一步\n";
+        assert_eq!(
+            CardMarkdown::new().clean(text),
+            "1. 步骤：\n```\n2. 不是列表\n- 不是列表\n```\n2. 下一步\n"
+        );
+    }
+
+    /// An ordinary list without a nested block is byte-identical: the pass is
+    /// not a general markdown rewriter.
+    #[test]
+    fn an_ordinary_list_is_left_alone() {
+        let text = "1. 一\n2. 二\n   - 三\n3. 四\n";
+        assert_eq!(CardMarkdown::new().clean(text), text);
+    }
+
+    /// A fence already at column 0 is the control case and stays untouched.
+    #[test]
+    fn a_column_zero_fence_is_left_alone() {
+        let text = "2. 发：\n\n```\n/switch 01a23c88\n```\n\n3. 再发：\n";
+        assert_eq!(CardMarkdown::new().clean(text), text);
+    }
+
+    /// Running the cleaner twice must not move a hoisted fence again.
+    #[test]
+    fn hoisting_list_blocks_is_idempotent() {
+        let text = "2. 发：\n   ```\n   /switch 01a23c88\n   ```\n3. 再发：\n";
+        let once = CardMarkdown::new().clean(text);
+        assert_eq!(CardMarkdown::new().clean(&once), once);
     }
 }

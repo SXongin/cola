@@ -2239,6 +2239,40 @@ mod tests {
         );
     }
 
+    /// #1293: a fenced block indented inside a numbered step must reach the
+    /// card at column 0 — Feishu drops an indented fence, so the step reads
+    /// "发：" with nothing to send. The step marker stays (`2.` / `3.`).
+    #[test]
+    fn an_indented_fence_in_a_step_reaches_the_card_at_column_zero() {
+        let text = "2. 在飞书里找 **Windows 上的那个 cola**，发：\n   ```\n   /switch 01a23c88\n   ```\n3. 再发：\n   ```\n   只用当前会话的 ChatGPT in-app Browser。\n   ```\n";
+        let mut acc = StreamAccumulator::new("test");
+        acc.push_text(text);
+        let card = acc.build_card();
+        let content: String = card["body"]["elements"]
+            .as_array()
+            .expect("the card has a body")
+            .iter()
+            .filter_map(|element| element["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            content.contains("2. 在飞书里找"),
+            "the step marker survives: {content}"
+        );
+        assert!(
+            content.contains("\n```\n/switch 01a23c88\n```\n"),
+            "the first fence starts at column 0: {content}"
+        );
+        assert!(
+            content.contains("\n只用当前会话的 ChatGPT in-app Browser。\n"),
+            "the second block is intact: {content}"
+        );
+        assert!(
+            !content.contains("   ```"),
+            "no indented fence reaches the card: {content}"
+        );
+    }
+
     /// #243 / ADR-0045: a pending tool first sighted before the server
     /// stamped it has a synthetic fallback key; when the server start time
     /// arrives, the settle move must use THAT time, or the panel lands after
