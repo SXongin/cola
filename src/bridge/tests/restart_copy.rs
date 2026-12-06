@@ -2,7 +2,7 @@
 //! and the interruption count's rendering.
 
 use crate::backend::RestartOutcome;
-use crate::bridge::restart::{Interruption, no_runtime_text, not_owned_text, progress_lead};
+use crate::bridge::restart::{Interruption, no_runtime_text, not_owned_text};
 use crate::config::ClientKind;
 
 #[test]
@@ -11,16 +11,18 @@ fn the_sentence_lists_only_the_non_zero_counts() {
         Interruption {
             turns: 2,
             requests: 1,
-            runs: 3
+            runs: 3,
+            submitting: 1,
         }
         .sentence(),
-        "将中断 2 个正在进行的回合、1 个待回答请求、3 个后台任务。"
+        "将中断 2 个正在进行的回合、1 个待回答请求、3 个后台任务、1 个正在提交的请求。"
     );
     assert_eq!(
         Interruption {
             turns: 0,
             requests: 1,
-            runs: 0
+            runs: 0,
+            submitting: 0,
         }
         .sentence(),
         "将中断 1 个待回答请求。"
@@ -70,23 +72,6 @@ fn no_codex_reply_names_opencode() {
     assert!(!not_owned_text(ClientKind::Codex).contains("OpenCode"));
 }
 
-#[test]
-fn the_click_lead_names_whether_anything_was_running() {
-    assert_eq!(
-        progress_lead(Interruption::default()),
-        "已无进行中的回合，正在重启…"
-    );
-    let busy = progress_lead(Interruption {
-        turns: 1,
-        requests: 0,
-        runs: 0,
-    });
-    assert!(busy.starts_with("将中断 1 个正在进行的回合。"), "{busy}");
-    assert!(busy.ends_with("正在重启…"), "{busy}");
-}
-
-/// The outcome copy for the two acted cases, through a real `FlowHandles` (the
-/// `NoServer` arm re-plans, so the signature takes the flow).
 #[tokio::test]
 async fn the_completed_restart_says_what_happened() {
     use crate::bridge::test_support::*;
@@ -109,4 +94,16 @@ async fn the_completed_restart_says_what_happened() {
         crate::bridge::restart::outcome_text(&flow, ClientKind::Codex, RestartOutcome::NotOwned).await,
         not_owned_text(ClientKind::Codex)
     );
+}
+
+#[test]
+fn a_submission_the_claim_could_not_wait_for_is_counted() {
+    let busy = Interruption {
+        turns: 0,
+        requests: 0,
+        runs: 0,
+        submitting: 1,
+    };
+    assert!(!busy.is_empty());
+    assert!(busy.sentence().contains("1 个正在提交的请求"));
 }

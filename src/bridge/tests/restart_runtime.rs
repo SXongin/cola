@@ -284,8 +284,8 @@ async fn the_confirmation_confirm_acks_the_recount_and_patches_the_outcome() {
 
     let ack = result.card.expect("confirm acks with the progress card");
     assert!(
-        ack.to_string().contains("已无进行中的回合，正在重启…"),
-        "the recount says it is idle now: {ack}"
+        ack.to_string().contains("正在重启 runtime…"),
+        "the click acks without waiting for the claim: {ack}"
     );
 
     // The click spawns the restart; wait for it to reach the backend. Without
@@ -540,7 +540,8 @@ async fn a_card_that_lost_the_claim_stays_closed() {
         lost.card
             .expect("the losing card acks")
             .to_string()
-            .contains("已经在重启 runtime 了")
+            .contains("已经在重启 runtime 了"),
+        "a second card stands down instead of queuing behind the running restart"
     );
     drop(claim);
 

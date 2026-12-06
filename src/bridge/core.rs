@@ -133,6 +133,10 @@ pub struct SharedCore {
     /// construction: a submission either finishes before the restart begins or
     /// is refused after the flag is set — there is no check-then-await window.
     pub submission_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Prompt submissions currently holding the gate's read guard (ADR-0128).
+    /// The interruption count reads it so a submission the claim could not wait
+    /// for (the bounded wait) still makes the restart ask first.
+    pub inflight_submissions: Arc<std::sync::atomic::AtomicUsize>,
     /// The decision each `/restart-runtime` confirmation card has already
     /// taken (ADR-0128): a card that was cancelled or has started a restart is
     /// terminal, so a replayed callback can neither reverse nor repeat the
@@ -433,6 +437,7 @@ impl SharedCore {
             inflight: Arc::new(Mutex::new(HashSet::new())),
             restart_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             submission_gate: Arc::new(tokio::sync::RwLock::new(())),
+            inflight_submissions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             restart_cards: Arc::new(std::sync::Mutex::new(HashMap::new())),
             render_leases: Arc::new(Mutex::new(HashMap::new())),
             session_gates: crate::bridge::session_gates::SessionGates::default(),
@@ -624,6 +629,7 @@ impl SharedCore {
             inflight: Arc::clone(&self.inflight),
             restart_in_progress: Arc::clone(&self.restart_in_progress),
             submission_gate: Arc::clone(&self.submission_gate),
+            inflight_submissions: Arc::clone(&self.inflight_submissions),
             render_leases: Arc::clone(&self.render_leases),
             inbound: Arc::clone(&self.inbound),
             stopped_sessions: Arc::clone(&self.stopped_sessions),

@@ -2468,6 +2468,8 @@ pub(crate) struct WaitsHandle {
     /// sets `restart_in_progress`. See
     /// [`crate::bridge::restart::RestartClaim::take`].
     pub(crate) submission_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Prompt submissions currently holding the gate's read guard (ADR-0128).
+    pub(crate) inflight_submissions: Arc<std::sync::atomic::AtomicUsize>,
     /// Per-session out-of-turn renderer leases (ADR-0109): see
     /// [`Self::acquire_render_lease`].
     pub(crate) render_leases: Arc<Mutex<HashMap<String, RenderLease>>>,

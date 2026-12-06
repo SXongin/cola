@@ -21,6 +21,10 @@ use crate::bridge::handler::{App, CardActionResult};
 use crate::bridge::restart::{Decided, RestartClaim, card_decision, decide_card};
 use crate::feishu::card::restart::{RESTART_CANCEL_OP, build_cancelled_card, build_progress_card};
 
+/// The ack of a click whose restart has just been spawned. The confirmation
+/// card already carried the counts; the outcome replaces this card later.
+const PROGRESS_LEAD: &str = "正在重启 runtime…";
+
 /// What a card that already decided answers: the same surface its decision
 /// produced, with no second action.
 fn decided_ack(kind: crate::config::ClientKind, decided: Decided) -> CardActionResult {
@@ -65,36 +69,37 @@ pub(crate) fn run<'a>(
             return Some(decided_ack(kind, decided));
         }
 
-        // One restart at a time: a replayed callback (Feishu does not dedupe
-        // these) or a second card finds the claim taken and changes nothing.
-        let Some(claim) = RestartClaim::take(&flow).await else {
-            // Another card's restart holds the claim. Close this card as well,
-            // so its own redelivery after that restart finishes starts nothing.
-            let decided = decide_card(decisions, &clicked, Decided::Running).unwrap_or(Decided::Running);
-            return Some(decided_ack(kind, decided));
-        };
-        // The claim is the ordering point: a cancel may have decided this card
-        // while the claim was being taken. Record the decision here and stand
-        // down unless it is this click's.
+        // Reserve this card before anything that can wait. The claim and the
+        // restart run in the spawned task, so the callback always acks inside
+        // Feishu's budget even when an in-flight submission makes the claim
+        // queue (ADR-0128).
         let decided = decide_card(decisions, &clicked, Decided::Running).unwrap_or(Decided::Running);
         if decided != Decided::Running {
-            drop(claim);
             return Some(decided_ack(kind, decided));
         }
-        // The confirmation's numbers were a snapshot; recount under the claim,
-        // so the ack states what this restart actually takes.
-        let interruption = crate::bridge::restart::count(&flow).await;
-        let lead = crate::bridge::restart::progress_lead(interruption);
-        // The clicked card is PATCHed only once the click's ack has certainly
-        // landed: a write before that is restored over by the ack (pitfall
-        // `card-repaints`). The restart itself starts now — the claim is held
-        // only while the runtime is actually restarting.
+        // Another restart already holds the claim: answer now instead of queuing
+        // a second one behind it. (A claim that frees in the instant between this
+        // read and the spawn below is that restart finishing, not this click.)
+        if flow
+            .waits
+            .restart_in_progress
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Some(decided_ack(kind, Decided::Running));
+        }
         let patch_after = callback_started + crate::feishu::ws::CARD_ACK_BUDGET;
         tokio::spawn(async move {
+            let Some(claim) = RestartClaim::take(&flow).await else {
+                // Another card's restart holds the claim; this card closes with
+                // that answer, written after the ack like every other patch.
+                let card = build_progress_card(kind, "已经在重启 runtime 了，稍候…");
+                crate::bridge::restart::patch_after_ack(&flow, &clicked, &card, patch_after).await;
+                return;
+            };
             crate::bridge::restart::perform(&flow, kind, &clicked, Some(patch_after), Some(claim)).await;
         });
         Some(CardActionResult {
-            card: Some(build_progress_card(kind, &lead)),
+            card: Some(build_progress_card(kind, PROGRESS_LEAD)),
             toast: None,
         })
     })
