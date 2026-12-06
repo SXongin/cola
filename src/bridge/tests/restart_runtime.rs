@@ -563,3 +563,30 @@ async fn a_card_that_lost_the_claim_stays_closed() {
         "the lost card never starts a restart"
     );
 }
+
+/// ADR-0128's submission gate: the claim takes the write guard, so it cannot
+/// begin while a prompt is still submitting — that submission finishes first,
+/// and only then does the flag that refuses the next one get set.
+#[tokio::test]
+async fn the_claim_waits_for_an_in_flight_submission() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, _platform) = build_app(cfg, restartable_backend(RestartOutcome::Restarted)).await;
+    let flow = app.flow_handles();
+    let gate = std::sync::Arc::clone(&flow.waits.submission_gate);
+    let submitting = gate.read().await;
+
+    let claiming =
+        tokio::spawn(async move { crate::bridge::restart::RestartClaim::take(&flow).await.is_some() });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !claiming.is_finished(),
+        "the claim waits for the in-flight submission"
+    );
+    drop(submitting);
+    assert!(
+        claiming.await.expect("the claim task joins"),
+        "the claim is granted once the submission ends"
+    );
+}

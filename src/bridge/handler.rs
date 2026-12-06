@@ -2746,8 +2746,20 @@ impl App {
             message_id,
             ..
         } = &message.context;
-        // A runtime restart is in flight (ADR-0128): nothing was submitted, and
-        // merging into a runtime that is coming back would only be interrupted.
+        // Hold the submission gate across the merge (ADR-0128). The restart's
+        // claim takes its write guard, so this submission either finishes
+        // before the restart begins or is refused before it sends anything —
+        // no check-then-await window. `try_read` fails only while that claim is
+        // taking the write guard.
+        let submitting = match self.submission_gate.try_read() {
+            Ok(submitting) => submitting,
+            Err(_) => {
+                self.feishu
+                    .reply_text(message_id, RESTARTING_RUNTIME_TEXT)
+                    .await?;
+                return Ok(None);
+            }
+        };
         if self.restart_in_progress.load(std::sync::atomic::Ordering::SeqCst) {
             self.feishu
                 .reply_text(message_id, RESTARTING_RUNTIME_TEXT)
@@ -2764,6 +2776,9 @@ impl App {
             session_id,
             self.steer_supplement(&message.context, &cola_msg_id).await,
         );
+        // The submission is done; releasing the gate lets a waiting restart
+        // proceed. The refused path waits for a guard, which reads the flag.
+        drop(submitting);
         let submitted = match answer {
             SteerAnswer::Merged => {
                 tracing::info!(

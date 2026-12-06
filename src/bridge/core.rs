@@ -127,6 +127,12 @@ pub struct SharedCore {
     /// cleared when the restart finishes. An admitted Turn is what a restart
     /// kills, so admission and the restart share one lock.
     pub restart_in_progress: Arc<std::sync::atomic::AtomicBool>,
+    /// The submission gate (ADR-0128): a prompt that is **submitting** holds a
+    /// read guard across its backend call, and the restart's claim takes the
+    /// write guard while it sets `restart_in_progress`. Ordering is then by
+    /// construction: a submission either finishes before the restart begins or
+    /// is refused after the flag is set — there is no check-then-await window.
+    pub submission_gate: Arc<tokio::sync::RwLock<()>>,
     /// The decision each `/restart-runtime` confirmation card has already
     /// taken (ADR-0128): a card that was cancelled or has started a restart is
     /// terminal, so a replayed callback can neither reverse nor repeat the
@@ -426,6 +432,7 @@ impl SharedCore {
             settling_requests: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),
             restart_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            submission_gate: Arc::new(tokio::sync::RwLock::new(())),
             restart_cards: Arc::new(std::sync::Mutex::new(HashMap::new())),
             render_leases: Arc::new(Mutex::new(HashMap::new())),
             session_gates: crate::bridge::session_gates::SessionGates::default(),
@@ -616,6 +623,7 @@ impl SharedCore {
         crate::bridge::handles::WaitsHandle {
             inflight: Arc::clone(&self.inflight),
             restart_in_progress: Arc::clone(&self.restart_in_progress),
+            submission_gate: Arc::clone(&self.submission_gate),
             render_leases: Arc::clone(&self.render_leases),
             inbound: Arc::clone(&self.inbound),
             stopped_sessions: Arc::clone(&self.stopped_sessions),

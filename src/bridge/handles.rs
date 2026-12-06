@@ -2463,6 +2463,11 @@ pub(crate) struct WaitsHandle {
     /// `inflight` so admission and the restart cannot interleave: an admitted
     /// Turn is exactly what a restart kills.
     pub(crate) restart_in_progress: Arc<std::sync::atomic::AtomicBool>,
+    /// The submission gate (ADR-0128): a prompt holds a read guard across its
+    /// backend submission; the restart's claim takes the write guard while it
+    /// sets `restart_in_progress`. See
+    /// [`crate::bridge::restart::RestartClaim::take`].
+    pub(crate) submission_gate: Arc<tokio::sync::RwLock<()>>,
     /// Per-session out-of-turn renderer leases (ADR-0109): see
     /// [`Self::acquire_render_lease`].
     pub(crate) render_leases: Arc<Mutex<HashMap<String, RenderLease>>>,

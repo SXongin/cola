@@ -847,7 +847,7 @@ pub fn help_text() -> String {
 `/skill` · Skill picker: list every registered skill (also `/skill <id>`)
 `/autoaccept` · Show auto-approve status; `/autoaccept on|off` switches
 `/restart` · Restart cola (keeps startup args + log redirect)
-`/restart-runtime` · Restart this Agent Client's runtime (only one cola owns; a runtime it does not own — another tool's server, Codex's daemon — is never restarted)
+`/restart-runtime` · Restart this Agent Client's runtime where cola may touch it (an Owned server or the V2 Shared Service, which cola restarts through its own CLI); another tool's server and Codex's daemon are never restarted
 `/update` · Update cola (GitHub Releases self-update; cargo installs get the cargo command)
 `/version` · Show cola version & build provenance (release / crates.io / dev build)
 `/status` · Show this conversation's current model/effort, next-turn pending, and session summary
@@ -929,7 +929,7 @@ pub fn command_help(name: &str) -> Option<String> {
             "/restart-runtime\nRestart the active Agent Client's runtime where cola may touch it: an OpenCode server cola started, or the V2 Shared Service (`serve --service`) through its own `opencode service restart` (cola does not own that service, but its CLI is the supported restart path). A Coexistent server is another tool's; a Codex app-server daemon is never restarted (run `codex app-server daemon restart` yourself).\nWhen cola is busy, it posts a confirmation card first: a restart ends in-flight turns, drops pending questions/permissions and kills live background tasks. No runtime is started by this command — an absent runtime is started by the next message under `start_server`.\n`/restart-opencode` is an old alias for the same command."
         }
         "restart-opencode" => {
-            "/restart-opencode\nAlias for `/restart-runtime` (the neutral name, ADR-0128). Restart the active Agent Client's runtime, only when cola owns it."
+            "/restart-opencode\nAlias for `/restart-runtime` (the neutral name, ADR-0128). Restart the active Agent Client's runtime where cola may touch it."
         }
         "update" => {
             "/update\nUpdate cola to the latest version (ADR-0030).\n- GitHub Releases install: check GitHub Releases; if newer, download, verify (SHA256SUMS), replace the running binary and restart. When running as a systemd unit, the restart hands back to `Restart=on-failure`; otherwise the new process re-execs with --replace.\n- cargo install (`cargo install colark` / `cargo binstall colark`, detected from cargo's install receipt): nothing is replaced; cola reports the crates.io version and the command to run (`cargo install colark`; binstall users `cargo binstall colark`; add `--force` if cargo says already installed).\nCLI equivalent: `cola update [--check]`."
