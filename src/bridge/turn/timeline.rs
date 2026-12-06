@@ -2260,6 +2260,10 @@ mod tests {
             "the step marker survives: {content}"
         );
         assert!(
+            content.contains("3. 再发："),
+            "the following step keeps its marker: {content}"
+        );
+        assert!(
             content.contains("\n```\n/switch 01a23c88\n```\n"),
             "the first fence starts at column 0: {content}"
         );
@@ -2270,6 +2274,11 @@ mod tests {
         assert!(
             !content.contains("   ```"),
             "no indented fence reaches the card: {content}"
+        );
+        assert_eq!(
+            content.matches("/switch 01a23c88").count(),
+            1,
+            "the command is delivered once: {content}"
         );
     }
 

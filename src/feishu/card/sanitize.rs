@@ -668,6 +668,12 @@ fn is_quote(line: &str) -> bool {
 /// line that belonged to the same item is dedented too, so prose cannot turn
 /// into an indented code block. A column-0 fence is copied verbatim, body
 /// included, so its lines are never read as list structure.
+///
+/// A 1-3-space indented construct is hoisted even when the chunk carries no
+/// list marker: `clean` also runs per element, and a split can put the item's
+/// marker on the previous element while its fence lands here. The platform
+/// drops either indentation, so the visible marker is not the trigger — the
+/// platform rule is.
 fn hoist_list_blocks(text: &str) -> Cow<'_, str> {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
@@ -699,8 +705,9 @@ fn hoist_list_blocks(text: &str) -> Cow<'_, str> {
         if let Some((base, run)) = fence_opener(line) {
             if base == 0 {
                 // Already at column 0: copy it and its body verbatim so code
-                // lines cannot be read as list structure. A column-0 fence also
-                // ends whatever list the previous line belonged to.
+                // lines cannot be read as list structure. A column-0 fence ends
+                // the list; a following indented line is outside the item and
+                // stays as authored (the control case is byte-identical).
                 item = None;
                 dedent_rest = false;
                 let start = i;
@@ -720,12 +727,17 @@ fn hoist_list_blocks(text: &str) -> Cow<'_, str> {
                 i += 1;
                 while i < lines.len() {
                     let body = lines[i];
+                    if closes_fence(body, run) {
+                        // The platform wants the closer at the line's start
+                        // too; an indented one would leave the fence open.
+                        let cut = leading_spaces(body);
+                        out.push(Cow::Owned(body[cut..].to_string()));
+                        i += 1;
+                        break;
+                    }
                     let cut = leading_spaces(body).min(base);
                     out.push(Cow::Owned(body[cut..].to_string()));
                     i += 1;
-                    if closes_fence(body, run) {
-                        break;
-                    }
                 }
                 dedent_rest = item.is_some();
                 continue;
@@ -734,10 +746,9 @@ fn hoist_list_blocks(text: &str) -> Cow<'_, str> {
 
         let in_item = item.is_some_and(|content| indent >= content);
         if indent > 0 && (indent <= 3 || in_item) && is_quote(line) {
-            let base = indent;
             while i < lines.len() && is_quote(lines[i]) {
                 let body = lines[i];
-                let cut = leading_spaces(body).min(base);
+                let cut = leading_spaces(body);
                 out.push(Cow::Owned(body[cut..].to_string()));
                 i += 1;
             }
@@ -925,16 +936,8 @@ fn is_delimiter_row(line: &str) -> bool {
 /// of three or more backticks, and no backtick in the info string. Returns
 /// the run length (a closing fence must be at least as long).
 fn opens_fence(line: &str) -> Option<usize> {
-    let indent = line.chars().take_while(|c| *c == ' ').count();
-    if indent > 3 {
-        return None;
-    }
-    let rest = &line[indent..];
-    let run = rest.chars().take_while(|c| *c == '`').count();
-    if run < 3 || rest[run..].contains('`') {
-        return None;
-    }
-    Some(run)
+    let (indent, run) = fence_opener(line)?;
+    (indent <= 3).then_some(run)
 }
 
 /// A line that closes a fence opened with `open` backticks: only backticks
@@ -1274,8 +1277,7 @@ fn ends_definition_label(label_carry: usize, text: &str) -> bool {
     if label_carry > 0 {
         return true;
     }
-    let indent = text.len() - text.trim_start_matches(' ').len();
-    indent <= 3 && text.trim_start_matches(' ').starts_with('[')
+    leading_spaces(text) <= 3 && text.trim_start_matches(' ').starts_with('[')
 }
 
 /// Whether the `<` at `start` is already the destination of an authored link —
@@ -2285,6 +2287,39 @@ mod tests {
         assert_eq!(CardMarkdown::new().clean("  > 引用\n正文\n"), "> 引用\n正文\n");
     }
 
+    /// Every quote line loses its own indentation: a deeper-indented
+    /// continuation (a wrapped quote) still has to start with `>`.
+    #[test]
+    fn a_mixed_indent_quote_loses_each_lines_indentation() {
+        let text = "- 引用：\n  > 第一行\n    > 第二行\n- 下一条\n";
+        assert_eq!(
+            CardMarkdown::new().clean(text),
+            "- 引用：\n> 第一行\n> 第二行\n- 下一条\n"
+        );
+    }
+
+    /// The closing fence is hoisted to column 0 as well: an indented closer
+    /// would leave the block open on the platform.
+    #[test]
+    fn a_hoisted_fence_closes_at_column_zero() {
+        let text = "1. 步骤：\n   ```\n      ```\n2. 下一步\n";
+        assert_eq!(
+            CardMarkdown::new().clean(text),
+            "1. 步骤：\n```\n```\n2. 下一步\n"
+        );
+    }
+
+    /// A fence under a nested item (content column > 3) is hoisted when the
+    /// blob carries its marker.
+    #[test]
+    fn a_deeply_indented_fence_in_a_nested_item_is_hoisted() {
+        let text = "1. 外层\n   - 子项：\n     ```\n     cmd\n     ```\n2. 下一步\n";
+        assert_eq!(
+            CardMarkdown::new().clean(text),
+            "1. 外层\n   - 子项：\n```\ncmd\n```\n2. 下一步\n"
+        );
+    }
+
     /// Code indentation is relative to the fence opener: only the list's own
     /// indent is removed.
     #[test]
@@ -2331,6 +2366,18 @@ mod tests {
     fn a_column_zero_fence_is_left_alone() {
         let text = "2. 发：\n\n```\n/switch 01a23c88\n```\n\n3. 再发：\n";
         assert_eq!(CardMarkdown::new().clean(text), text);
+    }
+
+    /// An unclosed fence owns the remaining lines as code, exactly as
+    /// CommonMark reads it; the pass must not re-interpret a list-shaped line
+    /// inside it.
+    #[test]
+    fn an_unclosed_indented_fence_owns_the_rest_as_code() {
+        let text = "1. 步骤：\n   ```\n   cmd\n2. 看起来像列表\n";
+        assert_eq!(
+            CardMarkdown::new().clean(text),
+            "1. 步骤：\n```\ncmd\n2. 看起来像列表\n"
+        );
     }
 
     /// Running the cleaner twice must not move a hoisted fence again.
