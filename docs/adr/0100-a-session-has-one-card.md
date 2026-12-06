@@ -12,6 +12,12 @@
 > terminal (`Error`, `Interrupted`, `Stopped`, `Done`, `FollowedUp`,
 > `Unreceived`) retires them, so the not-supersedable exception below applies to
 > `LostContact` alone.
+>
+> **Amended (2026-12-06, issue #1294)**: the question block is one root-level
+> `form` only when it holds a real form submit. A Boolean / External /
+> option-only block has no submit control, and Feishu rejects a submit-less form
+> (`230099`), so that block renders unwrapped. The draft-on-switch rule is
+> unchanged.
 
 ## Context
 
@@ -92,7 +98,8 @@ follow that seeds a live question keeps that question's box at the card's end
 (pitfall `card-inputs`).
 
 **A question switch keeps the draft, and the block is one form.** The whole
-question block is one root-level `form` — Feishu rejects a `form` nested inside
+question block is one root-level `form` **(unless it holds no submit control —
+amended 2026-12-06, #1294)** — Feishu rejects a `form` nested inside
 a `collapsible_panel` (ErrCode 200621), while a form wrapping panels is legal —
 and switching the open question is a form **submit**, not a button: a submit
 carries every input's text (including one inside a panel) and no `value`, so
