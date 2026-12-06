@@ -100,8 +100,9 @@ pub enum Command {
     AutoAccept(AutoAcceptAction),
     /// Restart cola itself, preserving startup args and the log redirect.
     Restart,
-    /// Restart the active Agent Client's runtime (ADR-0128) — but only when
-    /// cola owns it. A runtime another tool launched is never touched.
+    /// Restart the active Agent Client's runtime (ADR-0128) — where cola may
+    /// touch it (a server it owns, or the V2 Shared Service through its own
+    /// CLI). A runtime another tool launched is never touched.
     /// `/restart-opencode` is a hidden alias.
     RestartRuntime,
     /// Update cola (ADR-0015, ADR-0030): check the install channel. A GitHub

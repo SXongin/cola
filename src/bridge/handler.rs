@@ -5144,6 +5144,24 @@ impl App {
         directory: Option<String>,
     ) {
         let session_id = recovery.session_id.clone();
+        // A runtime restart is in flight (ADR-0128): an interrupt+resume now
+        // would submit work the restart kills, and it is not a Turn admission
+        // so `try_admit` cannot see it. Order it with the same submission gate
+        // every other runtime write uses; a click that slipped past the card's
+        // own check releases its claim and stays retryable.
+        let submitting = match self.submission_gate.try_read() {
+            Ok(submitting) => submitting,
+            Err(_) => {
+                tracing::warn!("resume: a restart is taking the submission gate; refusing");
+                crate::bridge::turn::Turn::release_recovery_claim(&handles.cards, &session_id).await;
+                return;
+            }
+        };
+        if self.restart_in_progress.load(std::sync::atomic::Ordering::SeqCst) {
+            tracing::warn!("resume: a restart is running; refusing the Unreceived click");
+            crate::bridge::turn::Turn::release_recovery_claim(&handles.cards, &session_id).await;
+            return;
+        }
         if !handles.backend.resume_supported() {
             // V1 degradation (#437, ADR-0062): no resume endpoint, so
             // resubmit the already-admitted message as a new Turn. The id is
@@ -5157,6 +5175,9 @@ impl App {
             // creates and runs it; landed-unsettled → the upsert continues the
             // turn; landed-and-settled → it was already answered.
             tracing::info!("resume: session {session_id} has no resume endpoint; resubmitting as a new Turn");
+            // The resubmit is a Turn, ordered by `try_admit`; release the gate
+            // before running it so a restart is never parked behind a whole run.
+            drop(submitting);
             let cola_message_id = recovery.cola_message_id.clone();
             if let Err(e) = self
                 .run_prompt(recovery.into_context(thread_key, cola_message_id))
@@ -5179,6 +5200,7 @@ impl App {
             crate::bridge::turn::Turn::release_recovery_claim(&handles.cards, &session_id).await;
             return;
         }
+        drop(submitting);
         tracing::info!("resume: session {session_id} interrupted then resumed; watching the queued message");
         if !crate::bridge::turn::Turn::reattach_resumed(&handles, &session_id, &thread_key, directory).await {
             // The card was replaced between the claim and the writes (a new

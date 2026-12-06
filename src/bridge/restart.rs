@@ -49,6 +49,11 @@ impl Interruption {
     }
 }
 
+/// How long the claim waits for in-flight submissions before it proceeds
+/// (ADR-0128): a stalled transport must not block the command that fixes a
+/// wedged runtime.
+const SUBMISSION_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The claim that makes "cola is idle" and "the restart starts" one instant
 /// (ADR-0128). Held from before the interruption recount to the end of the
 /// restart; [`crate::bridge::turn::Turn::try_admit`] reads the flag under the
@@ -68,7 +73,21 @@ impl RestartClaim {
     /// read guard and sees the flag — there is no check-then-await window.
     pub(crate) async fn take(flow: &FlowHandles) -> Option<Self> {
         let gate = Arc::clone(&flow.waits.submission_gate);
-        let submitting = gate.write().await;
+        // A submission can stall in a transport that deliberately has no total
+        // timeout; the restart is the remedy for a wedged runtime, so the wait
+        // is bounded and the claim proceeds after it, naming the risk in the
+        // log. A submission that was already in flight then has the transport's
+        // own fate — which the restart did not decide.
+        let submitting = match tokio::time::timeout(SUBMISSION_SETTLE, gate.write()).await {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                tracing::warn!(
+                    "restart claim: a submission is still in flight after {:?}; proceeding",
+                    SUBMISSION_SETTLE
+                );
+                None
+            }
+        };
         let inflight = flow.waits.inflight.lock().await;
         let flag = Arc::clone(&flow.waits.restart_in_progress);
         let taken = flag
@@ -233,22 +252,28 @@ pub(crate) enum Decided {
 pub(crate) type CardDecisions =
     std::sync::Mutex<std::collections::HashMap<String, (Decided, std::time::Instant)>>;
 
-/// Record `message_id`'s decision, pruning entries past [`CARD_DECISION_TTL`].
-pub(crate) fn mark_card(cancelled: &CardDecisions, message_id: &str, decided: Decided) {
+/// Decide `message_id`'s card if it has not decided yet, pruning entries past
+/// [`CARD_DECISION_TTL`]. Returns the decision that stands — the existing one
+/// when the card already decided, so two racing clicks cannot both "win".
+pub(crate) fn decide_card(decisions: &CardDecisions, message_id: &str, wanted: Decided) -> Option<Decided> {
     if message_id.is_empty() {
-        return;
+        return None;
     }
-    let mut map = cancelled
+    let mut map = decisions
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();
     map.retain(|_, (_, at)| now.duration_since(*at) < CARD_DECISION_TTL);
-    map.insert(message_id.to_string(), (decided, now));
+    if let Some((decided, _)) = map.get(message_id) {
+        return Some(*decided);
+    }
+    map.insert(message_id.to_string(), (wanted, now));
+    Some(wanted)
 }
 
 /// What `message_id`'s card already decided, if anything recent.
-pub(crate) fn card_decision(cancelled: &CardDecisions, message_id: &str) -> Option<Decided> {
-    let mut map = cancelled
+pub(crate) fn card_decision(decisions: &CardDecisions, message_id: &str) -> Option<Decided> {
+    let mut map = decisions
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();

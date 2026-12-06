@@ -590,3 +590,35 @@ async fn the_claim_waits_for_an_in_flight_submission() {
         "the claim is granted once the submission ends"
     );
 }
+
+/// ADR-0128: the Unreceived card's 重新发起 is a runtime write (interrupt +
+/// resume), so it is refused while a restart holds the claim instead of running
+/// work the restart would kill.
+#[tokio::test]
+async fn the_unreceived_resume_click_is_refused_during_a_restart() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, _platform) = build_app(cfg, restartable_backend(RestartOutcome::Restarted)).await;
+    let claim = crate::bridge::restart::RestartClaim::take(&app.flow_handles())
+        .await
+        .expect("the test holds the claim");
+
+    let result = app
+        .host_action_on_message(
+            serde_json::json!({
+                "action": "resume",
+                "chat_id": "chat_1",
+                "thread_id": "chat_1",
+            }),
+            "om_resume",
+        )
+        .await
+        .expect("the resume click is answered");
+
+    assert!(
+        result.toast.unwrap_or_default().contains("正在重启 runtime"),
+        "the click is refused with a toast"
+    );
+    drop(claim);
+}
