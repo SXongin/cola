@@ -79,35 +79,40 @@ impl RestartClaim {
     /// Take the claim, or `None` when a restart already holds it (a replayed
     /// click, a second command).
     ///
-    /// The write guard is the whole point: it waits for every prompt already
-    /// submitting, sets the flag while no new submission can start, and drops
-    /// before the restart runs. A submission that arrives afterwards takes its
-    /// read guard and sees the flag — there is no check-then-await window.
+    /// It sets the flag first, then waits (bounded) for prompt submissions to
+    /// finish: a submission counts itself before it reads the flag, so one that
+    /// already started is visible to the recount and one that arrives after
+    /// refuses. There is no check-then-await window on either side.
     pub(crate) async fn take(flow: &FlowHandles) -> Option<Self> {
+        Self::take_within(flow, SUBMISSION_SETTLE).await
+    }
+
+    /// [`Self::take`] with the gate wait spelled out, so a test can exercise the
+    /// timeout path without spending the production bound.
+    pub(crate) async fn take_within(flow: &FlowHandles, settle: std::time::Duration) -> Option<Self> {
+        // The flag is set FIRST, before the gate wait, and that order is what
+        // closes the timeout window: a submission increments its counter before
+        // it reads the flag, so either it sees the flag set and refuses, or its
+        // counter is already visible to the recount even when the gate wait gave
+        // up on it. Turn admission is ordered by the recount (which takes the
+        // inflight lock), not by this write.
+        let flag = Arc::clone(&flow.waits.restart_in_progress);
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()?;
         let gate = Arc::clone(&flow.waits.submission_gate);
-        // A submission can stall in a transport that deliberately has no total
-        // timeout; the restart is the remedy for a wedged runtime, so the wait
-        // is bounded and the claim proceeds after it, naming the risk in the
-        // log. A submission that was already in flight then has the transport's
-        // own fate — which the restart did not decide.
-        let (submitting, unsettled) = match tokio::time::timeout(SUBMISSION_SETTLE, gate.write()).await {
-            Ok(guard) => (Some(guard), false),
+        let unsettled = match tokio::time::timeout(settle, gate.write()).await {
+            Ok(guard) => {
+                drop(guard);
+                false
+            }
             Err(_) => {
-                tracing::warn!(
-                    "restart claim: a submission is still in flight after {:?}; proceeding",
-                    SUBMISSION_SETTLE
-                );
-                (None, true)
+                // A transport that deliberately has no total timeout must not
+                // park the command that fixes a wedged runtime.
+                tracing::warn!("restart claim: a submission is still in flight after {settle:?}; proceeding");
+                true
             }
         };
-        let inflight = flow.waits.inflight.lock().await;
-        let flag = Arc::clone(&flow.waits.restart_in_progress);
-        let taken = flag
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok();
-        drop(inflight);
-        drop(submitting);
-        taken.then_some(Self { flag, unsettled })
+        Some(Self { flag, unsettled })
     }
 
     /// Whether the claim proceeded past a submission it could not wait for.

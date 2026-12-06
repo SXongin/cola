@@ -2760,16 +2760,16 @@ impl App {
                 return Ok(None);
             }
         };
+        // The counter is incremented BEFORE the flag is read (ADR-0128): a
+        // submission that finds the flag clear is already visible to the
+        // restart's recount, even when the claim's gate wait timed out.
+        let submitting_slot = crate::bridge::restart::SubmissionSlot::new(&self.waits_handle());
         if self.restart_in_progress.load(std::sync::atomic::Ordering::SeqCst) {
             self.feishu
                 .reply_text(message_id, RESTARTING_RUNTIME_TEXT)
                 .await?;
             return Ok(None);
         }
-        // Count the submission for as long as it is in flight, so a restart
-        // that could not wait for it (the bounded claim wait) still sees work
-        // it would cut.
-        let submitting_slot = crate::bridge::restart::SubmissionSlot::new(&self.waits_handle());
         // Each supplement is its own logical user message: fresh cola-authored
         // id (ADR-0026), never reused. The id is minted ONCE and rides every
         // attempt of this handshake, so the last-chance retry is still the same
@@ -5162,12 +5162,13 @@ impl App {
                 return;
             }
         };
+        // Counted before the flag is read, like every submission (ADR-0128).
+        let submitting_slot = crate::bridge::restart::SubmissionSlot::new(&self.waits_handle());
         if self.restart_in_progress.load(std::sync::atomic::Ordering::SeqCst) {
             tracing::warn!("resume: a restart is running; refusing the Unreceived click");
             crate::bridge::turn::Turn::release_recovery_claim(&handles.cards, &session_id).await;
             return;
         }
-        let submitting_slot = crate::bridge::restart::SubmissionSlot::new(&self.waits_handle());
         if !handles.backend.resume_supported() {
             // V1 degradation (#437, ADR-0062): no resume endpoint, so
             // resubmit the already-admitted message as a new Turn. The id is
