@@ -125,10 +125,12 @@ replayed click or a second command changes nothing.
 The card's outcome is PATCHed only after the callback's ack budget has passed:
 Feishu restores the pre-click card when the ack lands, so a result written
 inside the handler would be overwritten (pitfall `card-repaints`). The card's
-own message id records what it decided — `Cancelled`, or `Running` once it
-started a restart — for ten minutes, so a replayed callback can neither reverse
-nor repeat the click, including one that arrives after the restart finished but
-before its outcome replaced the buttons.
+own message id records what it decided — `Cancelled`, `Running` once it started
+a restart, then `Done` with the outcome text once that landed — for ten
+minutes, so a replayed callback can neither reverse nor repeat the click. A
+replay after the outcome acknowledges with the same result, never a progress
+card that would overwrite it; one that arrives between the restart and its
+write still answers as running.
 
 **6. Copy belongs to the bridge, per client.** `RestartOutcome` carries no
 user-facing string. The bridge assembles the reply from the active `ClientKind`,

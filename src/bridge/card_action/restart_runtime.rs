@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::bridge::card_action::VerbFuture;
 use crate::bridge::handler::{App, CardActionResult};
-use crate::bridge::restart::{Decided, RestartClaim, card_decision, decide_card};
+use crate::bridge::restart::{Decided, RestartClaim, card_decision, card_outcome, decide_card};
 use crate::feishu::card::restart::{RESTART_CANCEL_OP, build_cancelled_card, build_progress_card};
 
 /// The ack of a click whose restart has just been spawned. The confirmation
@@ -27,10 +27,15 @@ const PROGRESS_LEAD: &str = "正在重启 runtime…";
 
 /// What a card that already decided answers: the same surface its decision
 /// produced, with no second action.
-fn decided_ack(kind: crate::config::ClientKind, decided: Decided) -> CardActionResult {
+fn decided_ack(kind: crate::config::ClientKind, decided: Decided, outcome: Option<&str>) -> CardActionResult {
     let card = match decided {
         Decided::Cancelled => build_cancelled_card(kind),
         Decided::Running => build_progress_card(kind, "已经在重启 runtime 了，稍候…"),
+        // A replayed callback after the outcome landed acknowledges with the
+        // same result, never a progress card that would overwrite it.
+        Decided::Done => {
+            crate::feishu::card::restart::build_result_card(kind, outcome.unwrap_or("重启已完成。"))
+        }
     };
     CardActionResult {
         card: Some(card),
@@ -57,7 +62,8 @@ pub(crate) fn run<'a>(
 
         // A card that already decided is terminal, whatever arrives now.
         if let Some(decided) = card_decision(decisions, &clicked) {
-            return Some(decided_ack(kind, decided));
+            let outcome = card_outcome(decisions, &clicked);
+            return Some(decided_ack(kind, decided, outcome.as_deref()));
         }
 
         if value.get("op").and_then(|v| v.as_str()) == Some(RESTART_CANCEL_OP) {
@@ -66,7 +72,11 @@ pub(crate) fn run<'a>(
             // The compare-and-set makes cancel/confirm on one card a race with
             // one winner: whoever records first is the decision.
             let decided = decide_card(decisions, &clicked, Decided::Cancelled).unwrap_or(Decided::Cancelled);
-            return Some(decided_ack(kind, decided));
+            return Some(decided_ack(
+                kind,
+                decided,
+                card_outcome(decisions, &clicked).as_deref(),
+            ));
         }
 
         // Reserve this card before anything that can wait. The claim and the
@@ -75,7 +85,11 @@ pub(crate) fn run<'a>(
         // queue (ADR-0128).
         let decided = decide_card(decisions, &clicked, Decided::Running).unwrap_or(Decided::Running);
         if decided != Decided::Running {
-            return Some(decided_ack(kind, decided));
+            return Some(decided_ack(
+                kind,
+                decided,
+                card_outcome(decisions, &clicked).as_deref(),
+            ));
         }
         // Another restart already holds the claim: answer now instead of queuing
         // a second one behind it. (A claim that frees in the instant between this
@@ -85,9 +99,10 @@ pub(crate) fn run<'a>(
             .restart_in_progress
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            return Some(decided_ack(kind, Decided::Running));
+            return Some(decided_ack(kind, Decided::Running, None));
         }
         let patch_after = callback_started + crate::feishu::ws::CARD_ACK_BUDGET;
+        let decisions = std::sync::Arc::clone(&app.restart_cards);
         tokio::spawn(async move {
             let Some(claim) = RestartClaim::take(&flow).await else {
                 // Another card's restart holds the claim; this card closes with
@@ -109,7 +124,15 @@ pub(crate) fn run<'a>(
                 let card = build_progress_card(kind, "已无进行中的回合，正在重启…");
                 crate::bridge::restart::patch_after_ack(&flow, &clicked, &card, patch_after).await;
             }
-            crate::bridge::restart::perform(&flow, kind, &clicked, Some(patch_after), Some(claim)).await;
+            crate::bridge::restart::perform(
+                &flow,
+                kind,
+                &clicked,
+                Some(patch_after),
+                Some(claim),
+                Some(&decisions),
+            )
+            .await;
         });
         Some(CardActionResult {
             card: Some(build_progress_card(kind, PROGRESS_LEAD)),
