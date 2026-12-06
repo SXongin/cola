@@ -498,13 +498,13 @@ async fn a_replay_after_the_restart_finished_starts_nothing() {
         .host_action_on_message(confirm(), "om_card")
         .await
         .expect("the replay is answered");
+    // Either the restart is still running (progress) or its outcome already
+    // landed (the stored result) — both are terminal, and neither starts a
+    // second restart.
+    let replay_card = replay.card.expect("the replay acks").to_string();
     assert!(
-        replay
-            .card
-            .expect("the replay acks")
-            .to_string()
-            .contains("已经在重启 runtime 了"),
-        "the finished card is still terminal"
+        replay_card.contains("已经在重启 runtime 了") || replay_card.contains("已重启 OpenCode"),
+        "the decided card stays terminal: {replay_card}"
     );
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(
@@ -724,4 +724,58 @@ async fn a_claim_that_timed_out_counts_the_submission_it_left() {
     drop(slot);
     drop(submitting);
     drop(claim);
+}
+
+/// ADR-0128: a replayed confirm that arrives after the outcome PATCH landed is
+/// acknowledged with the SAME result, not a progress card that would overwrite
+/// it.
+#[tokio::test]
+async fn a_replay_after_the_outcome_landed_keeps_the_result() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = restartable_backend(RestartOutcome::Restarted);
+    let restart_calls = backend.restart_calls.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+
+    let confirm = || {
+        serde_json::json!({
+            "action": "restart_runtime",
+            "op": "confirm",
+            "chat_id": "chat_1",
+            "thread_id": "chat_1",
+        })
+    };
+    app.host_action_on_message(confirm(), "om_done")
+        .await
+        .expect("the first confirm is answered");
+    // Wait until the outcome has landed (the restart runs, then the card is
+    // written after the ack budget).
+    for _ in 0..250 {
+        if app
+            .restart_cards
+            .lock()
+            .unwrap()
+            .get("om_done")
+            .is_some_and(|(decided, _, _)| *decided == crate::bridge::restart::Decided::Done)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let replay = app
+        .host_action_on_message(confirm(), "om_done")
+        .await
+        .expect("the replay is answered");
+    let card = replay.card.expect("the replay acks").to_string();
+    assert!(
+        card.contains("已重启 OpenCode 服务器"),
+        "the replay acks with the landed result, not a progress card: {card}"
+    );
+    assert_eq!(
+        restart_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the replay starts nothing"
+    );
 }

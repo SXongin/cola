@@ -141,8 +141,7 @@ pub struct SharedCore {
     /// taken (ADR-0128): a card that was cancelled or has started a restart is
     /// terminal, so a replayed callback can neither reverse nor repeat the
     /// click. Entries expire, so a stale id cannot wedge anything forever.
-    pub restart_cards:
-        Arc<std::sync::Mutex<HashMap<String, (crate::bridge::restart::Decided, std::time::Instant)>>>,
+    pub restart_cards: Arc<crate::bridge::restart::CardDecisions>,
     /// Per-session out-of-turn renderer leases (ADR-0109): the external render
     /// loop and the Wake settle loop hold the inflight guard through this
     /// count, so a replacement renderer joining a retiring one keeps the lease

@@ -246,6 +246,7 @@ pub(crate) async fn perform(
     message_id: &str,
     patch_after: Option<tokio::time::Instant>,
     claim: Option<RestartClaim>,
+    decisions: Option<&CardDecisions>,
 ) {
     let text = match execute(flow).await {
         Ok(outcome) => outcome_text(flow, kind, outcome).await,
@@ -255,7 +256,7 @@ pub(crate) async fn perform(
     // write waits for the ack.
     drop(claim);
     let card = crate::feishu::card::restart::build_result_card(kind, &text);
-    match patch_after {
+    let patched = match patch_after {
         Some(at) => patch_after_ack(flow, message_id, &card, at).await,
         None => {
             if message_id.is_empty() {
@@ -264,8 +265,14 @@ pub(crate) async fn perform(
             }
             if let Err(e) = flow.platform.update_message(message_id, &card).await {
                 tracing::warn!("restart result card update failed: {e}");
+                false
+            } else {
+                true
             }
         }
+    };
+    if patched && let Some(decisions) = decisions {
+        mark_done(decisions, message_id, &text);
     }
 }
 
@@ -276,17 +283,19 @@ pub(crate) async fn patch_after_ack(
     message_id: &str,
     card: &serde_json::Value,
     patch_after: tokio::time::Instant,
-) {
+) -> bool {
     if message_id.is_empty() {
         tracing::warn!("restart card update skipped: the click carried no message id");
-        return;
+        return false;
     }
     if patch_after > tokio::time::Instant::now() {
         tokio::time::sleep_until(patch_after).await;
     }
     if let Err(e) = flow.platform.update_message(message_id, card).await {
         tracing::warn!("restart result card update failed: {e}");
+        return false;
     }
+    true
 }
 
 /// How long a confirmation card's decision is remembered (ADR-0128): long
@@ -301,11 +310,13 @@ pub(crate) enum Decided {
     Cancelled,
     /// The card started a restart (which may since have finished).
     Running,
+    /// The restart finished and its outcome was written to the card.
+    Done,
 }
 
 /// The map a [`Decided`] is recorded in, keyed by the card's message id.
 pub(crate) type CardDecisions =
-    std::sync::Mutex<std::collections::HashMap<String, (Decided, std::time::Instant)>>;
+    std::sync::Mutex<std::collections::HashMap<String, (Decided, std::time::Instant, Option<String>)>>;
 
 /// Decide `message_id`'s card if it has not decided yet, pruning entries past
 /// [`CARD_DECISION_TTL`]. Returns the decision that stands — the existing one
@@ -318,11 +329,11 @@ pub(crate) fn decide_card(decisions: &CardDecisions, message_id: &str, wanted: D
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();
-    map.retain(|_, (_, at)| now.duration_since(*at) < CARD_DECISION_TTL);
-    if let Some((decided, _)) = map.get(message_id) {
+    map.retain(|_, (_, at, _)| now.duration_since(*at) < CARD_DECISION_TTL);
+    if let Some((decided, _, _)) = map.get(message_id) {
         return Some(*decided);
     }
-    map.insert(message_id.to_string(), (wanted, now));
+    map.insert(message_id.to_string(), (wanted, now, None));
     Some(wanted)
 }
 
@@ -332,6 +343,34 @@ pub(crate) fn card_decision(decisions: &CardDecisions, message_id: &str) -> Opti
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();
-    map.retain(|_, (_, at)| now.duration_since(*at) < CARD_DECISION_TTL);
-    map.get(message_id).map(|(decided, _)| *decided)
+    map.retain(|_, (_, at, _)| now.duration_since(*at) < CARD_DECISION_TTL);
+    map.get(message_id).map(|(decided, _, _)| *decided)
+}
+
+/// The outcome text already written to `message_id`'s card, so a replayed
+/// callback can acknowledge with the SAME result instead of overwriting it with
+/// a progress card.
+pub(crate) fn card_outcome(decisions: &CardDecisions, message_id: &str) -> Option<String> {
+    let mut map = decisions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    map.retain(|_, (_, at, _)| now.duration_since(*at) < CARD_DECISION_TTL);
+    map.get(message_id).and_then(|(_, _, text)| text.clone())
+}
+
+/// Mark `message_id`'s card finished with the text that landed on it.
+pub(crate) fn mark_done(decisions: &CardDecisions, message_id: &str, text: &str) {
+    if message_id.is_empty() {
+        return;
+    }
+    let mut map = decisions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = map.get_mut(message_id)
+        && entry.0 == Decided::Running
+    {
+        entry.0 = Decided::Done;
+        entry.2 = Some(text.to_string());
+    }
 }
