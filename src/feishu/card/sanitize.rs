@@ -687,14 +687,17 @@ fn hoist_list_blocks(text: &str) -> Cow<'_, str> {
     while i < lines.len() {
         let line = lines[i];
         let indent = leading_spaces(line);
+        // The line sits in the current item's own block: at least at its
+        // content column, and no more than three spaces past it. Four or more
+        // spaces past it is an indented code block, and a marker there is code.
+        let in_item = item.is_some_and(|content| indent >= content && indent <= content + 3);
 
         if let Some(content) = list_content_indent(line) {
             // A marker indented four or more spaces is a top-level indented
-            // code block, not a list item — unless an enclosing item already
-            // owns that column (a nested list). Reading the code sample as a
-            // list would let the fence inside it be hoisted as live markdown.
-            let nested = item.is_some_and(|parent| indent >= parent);
-            if indent < 4 || nested {
+            // code block, not a list item — unless it sits in an enclosing
+            // item's block (a nested list). Reading the code sample as a list
+            // would let the fence inside it be hoisted as live markdown.
+            if indent < 4 || in_item {
                 item = Some(content);
                 dedent_rest = false;
                 out.push(Cow::Borrowed(line));
@@ -728,7 +731,7 @@ fn hoist_list_blocks(text: &str) -> Cow<'_, str> {
                 out.extend(lines[start..i].iter().map(|l| Cow::Borrowed(*l)));
                 continue;
             }
-            if base <= 3 || item.is_some_and(|content| indent >= content) {
+            if base <= 3 || in_item {
                 out.push(Cow::Owned(line[base..].to_string()));
                 changed = true;
                 i += 1;
@@ -751,7 +754,6 @@ fn hoist_list_blocks(text: &str) -> Cow<'_, str> {
             }
         }
 
-        let in_item = item.is_some_and(|content| indent >= content);
         if indent > 0 && (indent <= 3 || in_item) && is_quote(line) {
             while i < lines.len() && is_quote(lines[i]) {
                 let body = lines[i];
@@ -2332,6 +2334,25 @@ mod tests {
     #[test]
     fn a_top_level_indented_code_block_is_not_read_as_a_list() {
         let text = "    - example\n        ```\n        literal\n        ```\n";
+        assert_eq!(CardMarkdown::new().clean(text), text);
+    }
+
+    /// A nested marker at four spaces under an item is still a list item: the
+    /// guard must not reject it just because the column is >= 4.
+    #[test]
+    fn a_nested_marker_indented_four_spaces_is_still_a_list_item() {
+        let text = "1. 外层\n    - 子项：\n      ```\n      cmd\n      ```\n2. 下一步\n";
+        assert_eq!(
+            CardMarkdown::new().clean(text),
+            "1. 外层\n    - 子项：\n```\ncmd\n```\n2. 下一步\n"
+        );
+    }
+
+    /// An indented code block under a list item (four spaces past its
+    /// content column) is code too; its fence is not hoisted.
+    #[test]
+    fn an_indented_code_block_under_a_list_item_is_not_hoisted() {
+        let text = "1. 外层\n       - example\n       ```\n       literal\n       ```\n";
         assert_eq!(CardMarkdown::new().clean(text), text);
     }
 
