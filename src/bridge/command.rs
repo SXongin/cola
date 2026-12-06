@@ -1621,7 +1621,13 @@ async fn handle_restart_runtime(
                     .await?;
                 return Ok(());
             };
-            let interruption = restart::count(flow).await;
+            let mut interruption = restart::count(flow).await;
+            // The claim only reached the flag past a submission it could not
+            // wait for: that submission is work the recount cannot prove gone,
+            // so it counts as one and the restart asks first.
+            if claim.unsettled() {
+                interruption.submitting = interruption.submitting.max(1);
+            }
             if interruption.is_empty() {
                 let text = match restart::execute(flow).await {
                     Ok(outcome) => restart::outcome_text(flow, kind, outcome).await,
