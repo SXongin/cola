@@ -966,8 +966,16 @@ mod tests {
             let body = compaction_fold_body(&fact).expect("a folded body");
             // The first chunk carries no lead (only a continuation gets one), so
             // it still opens with the head of the summary; the split's markers
-            // are closers and later leads, never content.
+            // are closers and later leads, never content. A line-leading run is
+            // clamped before any parse (`sanitize::FENCE_RUN_CAP`, #1309), so a
+            // summary that opens with one keeps its first `cap` ticks, not its
+            // first 100 characters.
             let head: String = summary.trim().chars().take(100).collect();
+            let head = if summary.trim_start().starts_with('`') {
+                "`".repeat(crate::feishu::card::sanitize::FENCE_RUN_CAP)
+            } else {
+                head
+            };
             assert!(
                 body[0].starts_with(&head),
                 "{label}: the body keeps the head of the summary: {:?}",
