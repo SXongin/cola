@@ -481,6 +481,70 @@ fn fence_oversized_tables(text: &str, max: usize) -> Cow<'_, str> {
     }
 }
 
+/// The longest line-leading backtick run a card element can carry: the cap
+/// [`clamp_fence_runs`] enforces, and the reason the splitter never meets a
+/// fence it cannot re-establish.
+///
+/// The lead and the closer the splitter adds are the SAME run
+/// ([`neutralize_tail`]), so a fence needs its run twice in one element: a run
+/// over about `max / 2` admits no content between them and no take fits. Before
+/// this cap that unsatisfiable state had a degradation (cut the run as plain
+/// text), and the degradation was the bug: the sanitizer decides code-vs-prose
+/// in a pass over the WHOLE text, so taking the fence that decision relied on
+/// away afterwards put raw `<` on the card (#1307). Real fences are at most a
+/// handful of backticks; a longer run is syntax noise, not content, and is
+/// truncated before any pass parses the text, so the passes cannot disagree.
+///
+/// [`CardMarkdown::clean`] and the splitter both clamp, because both are entry
+/// points to a parse (the compaction fold body reaches the splitter with no
+/// cleaner in front). `a_fence_run_cap_fits_an_element_twice` pins the relation
+/// to [`budget::CARD_ELEMENT`].
+pub(crate) const FENCE_RUN_CAP: usize = 32;
+
+/// The relation the cap must keep to the element budget: the fence's lead and
+/// closer are the same run, so a run at the cap needs `2 * cap + 3` characters
+/// of an element (the run twice, plus the newlines and one content character)
+/// before it can carry content. A budget change that breaks this would make the
+/// state the cap exists to prevent reachable again.
+const _: () = assert!(
+    2 * FENCE_RUN_CAP + 3 <= budget::CARD_ELEMENT.max,
+    "a fence at the cap must re-open and close inside one element"
+);
+
+/// Truncate every line-leading backtick run to [`FENCE_RUN_CAP`] — the content
+/// transform that keeps a fence re-establishable on the next element, and with
+/// it the one parse owning code-vs-prose (#1305, #1309).
+///
+/// Idempotent: a line already inside the cap is borrowed, so a second pass over
+/// a clamped text allocates nothing. Indentation is kept as authored — an
+/// indented run never becomes a fence by itself, but [`hoist_list_blocks`] may
+/// dedent it to column 0 first, which is why the caller clamps after hoisting.
+fn clamp_fence_runs(text: &str) -> Cow<'_, str> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
+    let mut changed = false;
+    for line in lines {
+        let indent = leading_spaces(line);
+        let run = line[indent..].chars().take_while(|c| *c == '`').count();
+        if run <= FENCE_RUN_CAP {
+            out.push(Cow::Borrowed(line));
+            continue;
+        }
+        changed = true;
+        out.push(Cow::Owned(format!(
+            "{}{}{}",
+            " ".repeat(indent),
+            "`".repeat(FENCE_RUN_CAP),
+            &line[indent + run..]
+        )));
+    }
+    if changed {
+        Cow::Owned(out.join("\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// The construct-aware markdown split behind [`super::clip::Clip::split`]
 /// (reach it there, never directly): split `text` into chunks of at most `max`
 /// characters for separate card elements (issue #1096), each
@@ -499,11 +563,17 @@ fn fence_oversized_tables(text: &str, max: usize) -> Cow<'_, str> {
 ///
 /// Cuts prefer line boundaries (so an opener or closer is never split
 /// mid-token); a line longer than the budget falls back to a character cut.
-/// The added lines are markdown, not content: callers that account for the
-/// text's own characters must use the timeline's `lead` mechanism instead.
+///
+/// Every fence run is clamped to [`FENCE_RUN_CAP`] FIRST (see there), so a
+/// fence always fits one element twice: the shrink below only pays for the
+/// closer of an ordinary take, and never has to choose a degradation for a
+/// fence it cannot re-establish. The added lines are markdown, not content:
+/// callers that account for the text's own characters must use the timeline's
+/// `lead` mechanism instead.
 pub(super) fn split_construct_aware(text: &str, max: usize) -> Vec<String> {
     let max = max.max(1);
-    let text = fence_oversized_tables(text, max);
+    let clamped = clamp_fence_runs(text);
+    let text = fence_oversized_tables(&clamped, max);
     let mut chunks = Vec::new();
     // The ORIGINAL text delivered so far (never the added markers): the
     // prefix whose open construct the next chunk must re-establish.
@@ -529,21 +599,49 @@ pub(super) fn split_construct_aware(text: &str, max: usize) -> Vec<String> {
             raw = &raw[..offset];
         }
         // A fence still open at the cut costs a newline plus the opener's own
-        // run; shrink the take until the chunk plus its closer fits.
+        // run; shrink the take until the chunk plus its closer fits. Every run
+        // is clamped before this point, so the closer always fits an element;
+        // only the take has to shrink.
         let mut ticks = open_fence_ticks(&format!("{consumed}{raw}"));
         while let Some(open) = ticks {
-            let overhead = lead.chars().count() + open + 1;
-            if raw.chars().count() + overhead <= max {
+            debug_assert!(
+                open <= FENCE_RUN_CAP,
+                "the splitter met an unclamped fence run: {open} ticks"
+            );
+            let total = lead.chars().count() + raw.chars().count() + open + 1;
+            if total <= max {
                 break;
             }
-            let over = raw.chars().count() + overhead - max;
-            let next = budget.saturating_sub(over).max(1);
-            if next >= budget {
+            // Shrinking the take by `d` also shortens the run that sizes the
+            // closer by at most `d`, so at most half the deficit can survive
+            // the cut; stepping by the whole deficit assumed an `open` that
+            // never shrinks and jumped past the fit.
+            let shrink = (total - max).div_ceil(2).max(1);
+            // The take, not the budget, is what the deficit is measured
+            // against: a budget past the take's own length changes nothing, so
+            // subtracting from it spins until it drops below the take (a
+            // 1.5k-tick line spent 1.5k iterations here).
+            let taken = raw.chars().count();
+            let next = taken.saturating_sub(shrink).max(1);
+            if next >= taken {
                 break;
             }
             budget = next;
             raw = take_line_bounded(rest, budget);
             ticks = open_fence_ticks(&format!("{consumed}{raw}"));
+        }
+        // A chunk with no closer that ends inside a fence it opened — the tail
+        // of a tick run cut mid-line, whose partial line made `consumed` look
+        // closed — would render the rest of the element as code. Stop the take
+        // at that opener's own line: the element shows the run alone (the
+        // accepted degradation of an unrenderable run, #1305) and the text
+        // after it starts the next element, so no prose is swallowed.
+        if ticks.is_none()
+            && lead.is_empty()
+            && open_fence_ticks(raw).is_some()
+            && let Some(end) = first_opener_line_end(raw)
+        {
+            raw = &rest[..end];
         }
         let mut chunk = String::with_capacity(lead.len() + raw.len() + 8);
         chunk.push_str(&lead);
@@ -567,6 +665,31 @@ fn open_fence_ticks(prefix: &str) -> Option<usize> {
         OpenConstruct::Fence { ticks } => Some(ticks),
         OpenConstruct::Table { .. } => None,
     }
+}
+
+/// The byte offset just past the first COMPLETE line of `text` that opens a
+/// fence, when there is one inside the take. A chunk that carries no closer
+/// must stop at that line: the element parses the line as an opener, and
+/// everything after it would render as code — a take that continues into the
+/// next prose line swallows it. The line must end inside the take; an opener
+/// still running at the take's end is the chunk's whole content.
+fn first_opener_line_end(text: &str) -> Option<usize> {
+    let mut at = 0usize;
+    while at < text.len() {
+        let line_end = text[at..].find('\n').map(|i| at + i);
+        let line = match line_end {
+            Some(end) => &text[at..end],
+            None => &text[at..],
+        };
+        if opens_fence(line).is_some() {
+            return line_end.map(|end| end + 1);
+        }
+        at = match line_end {
+            Some(end) => end + 1,
+            None => text.len(),
+        };
+    }
+    None
 }
 
 /// The byte offset at which the table `prefix` ends inside starts (its header
@@ -847,7 +970,12 @@ impl CardMarkdown {
 
     /// Sanitize one markdown blob for the card, consuming table budget.
     pub(crate) fn clean(&mut self, text: &str) -> String {
-        let text = hoist_list_blocks(text);
+        // One parse owns code-vs-prose: the hoist can turn an indented run into
+        // a fence opener, so clamp AFTER it and before any line is classified.
+        // The split that runs later then never takes away a construct this pass
+        // relied on — the sanitizer gap of #1307 (`FENCE_RUN_CAP`).
+        let hoisted = hoist_list_blocks(text);
+        let text = clamp_fence_runs(&hoisted);
         let lines: Vec<&str> = text.split('\n').collect();
         let mut out: Vec<String> = Vec::with_capacity(lines.len());
         let mut i = 0;
@@ -1914,6 +2042,141 @@ mod tests {
         assert!(
             rendered.contains("&#60;文字>"),
             "prose swallowed into a code block: {rendered}"
+        );
+    }
+
+    /// The cap is what replaced the splitter's degradation for a run it cannot
+    /// re-establish (#1305, #1309): the lead and the closer are the same run,
+    /// so a fence needs `2 * cap + 3` characters of an element before it can
+    /// carry any content. Pin the relation, and pin that BOTH entry points to a
+    /// parse clamp — the compaction fold body reaches the splitter with no
+    /// cleaner in front of it.
+    #[test]
+    fn a_fence_run_cap_fits_an_element_twice() {
+        let run = "`".repeat(FENCE_RUN_CAP * 100);
+        let capped = "`".repeat(FENCE_RUN_CAP);
+        assert_eq!(clamp_fence_runs(&run).as_ref(), capped);
+        assert_eq!(
+            clamp_fence_runs(&format!("    {run}python")).as_ref(),
+            format!("    {capped}python"),
+            "indentation and the info string are kept"
+        );
+        let inline = format!("prose {run} more");
+        assert_eq!(
+            clamp_fence_runs(&inline).as_ref(),
+            inline,
+            "a run that does not start its line is not a fence"
+        );
+        assert_eq!(
+            CardMarkdown::new().clean(&run),
+            capped,
+            "the cleaner clamps before it classifies any line"
+        );
+        // A clamped run re-opens and closes on every element, so the split is
+        // bounded by the content rather than by the run's width.
+        let text = format!("{run}\n<foo>\n{run}\n\n后的 <文字>");
+        let chunks = split_construct_aware(&text, budget::CARD_ELEMENT.max);
+        assert!(chunks.len() <= 2, "the split exploded: {} chunks", chunks.len());
+        assert_eq!(
+            chunks.concat().matches('`').count(),
+            2 * FENCE_RUN_CAP,
+            "both runs are clamped: {chunks:?}"
+        );
+    }
+
+    /// The card's real order — clean the WHOLE blob, then split — is what
+    /// `CardBuilder::with_text` and both fold-body surfaces do, and it is the
+    /// order every per-chunk test missed (#1307): the sanitizer decides
+    /// code-vs-prose once, over the whole text, so no element the splitter
+    /// returns may contradict it. Cleaning an element a second time changes
+    /// nothing exactly when the split carried the constructs the cleaner
+    /// relied on — the property the raw `<` leak violated.
+    #[test]
+    fn a_cleaned_blob_split_afterwards_keeps_every_escape_the_cleaner_made() {
+        let long = "`".repeat(6_000);
+        let code: String = (0..200).map(|i| format!("print(<{i}>)  # 一行代码\n")).collect();
+        let fixtures = [
+            (
+                "a matched over-long fence",
+                format!("{long}\n<foo>\n{long}\n\n后的 <文字>"),
+                "<foo>",
+            ),
+            (
+                "a later fence after a long run",
+                format!("{long}\n一行\n{long}\n```python\n{code}```\n后的 <文字>"),
+                "print(<199>)",
+            ),
+            (
+                "a table after a long run",
+                format!("{long}\n\n{long}\n\n| 名称 | 值 |\n|---|---|\n| 一 | 1 |\n\n后的 <文字>"),
+                "| 一 | 1 |",
+            ),
+        ];
+        for (label, text, kept) in fixtures {
+            let cleaned = CardMarkdown::new().clean(&text);
+            let chunks = split_construct_aware(&cleaned, budget::CARD_ELEMENT.max);
+            assert!(
+                chunks.len() <= 6,
+                "{label}: the split exploded: {} chunks",
+                chunks.len()
+            );
+            for chunk in &chunks {
+                assert!(
+                    chunk.chars().count() <= budget::CARD_ELEMENT.max,
+                    "{label}: chunk over the element budget: {} chars",
+                    chunk.chars().count()
+                );
+                assert_eq!(
+                    CardMarkdown::new().clean(chunk),
+                    *chunk,
+                    "{label}: an element is not self-contained — cleaning it again changes it: {chunk:?}"
+                );
+            }
+            let rendered: String = chunks
+                .iter()
+                .map(|chunk| CardMarkdown::new().clean(chunk))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                rendered.contains(kept),
+                "{label}: code rendered as prose: {rendered}"
+            );
+            assert!(
+                rendered.contains("&#60;文字>"),
+                "{label}: prose swallowed into a code block: {rendered}"
+            );
+        }
+    }
+
+    /// A run that does not start its line can still be cut mid-run, and its
+    /// tail lands at column 0 of the next element, where the platform reads it
+    /// as an opener and turns the rest of that element into code. The take
+    /// stops at that opener's own line, so the run's tail starts and ends its
+    /// element and the prose after it starts the next one (#1305).
+    #[test]
+    fn a_tick_run_cut_mid_line_never_swallows_the_prose_after_it() {
+        let text = format!("{}{}\n后的 <文字>", "前".repeat(1_000), "`".repeat(4_000));
+        let chunks = split_construct_aware(&text, budget::CARD_ELEMENT.max);
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= budget::CARD_ELEMENT.max,
+                "chunk over the element budget: {} chars",
+                chunk.chars().count()
+            );
+        }
+        assert!(
+            !chunks[1].contains("后的"),
+            "the prose shares the run's element: {:?}",
+            chunks[1]
+        );
+        let rendered: String = chunks
+            .iter()
+            .map(|chunk| CardMarkdown::new().clean(chunk))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("&#60;文字>"),
+            "prose rendered as code: {rendered}"
         );
     }
 
