@@ -481,9 +481,9 @@ fn fence_oversized_tables(text: &str, max: usize) -> Cow<'_, str> {
     }
 }
 
-/// The longest line-leading backtick run a card element can carry: the cap
-/// [`clamp_fence_runs`] enforces, and the reason the splitter never meets a
-/// fence it cannot re-establish.
+/// The longest backtick run a fence may use: the cap [`clamp_fence_runs`]
+/// enforces on fence syntax, and the reason the splitter never meets a fence it
+/// cannot re-establish.
 ///
 /// The lead and the closer the splitter adds are the SAME run
 /// ([`neutralize_tail`]), so a fence needs its run twice in one element: a run
@@ -492,13 +492,12 @@ fn fence_oversized_tables(text: &str, max: usize) -> Cow<'_, str> {
 /// text), and the degradation was the bug: the sanitizer decides code-vs-prose
 /// in a pass over the WHOLE text, so taking the fence that decision relied on
 /// away afterwards put raw `<` on the card (#1307). Real fences are at most a
-/// handful of backticks; a longer run is syntax noise, not content, and is
-/// truncated before any pass parses the text, so the passes cannot disagree.
+/// handful of backticks, and the run of a fence is syntax; capping it before any
+/// pass parses the text is what keeps the two passes from disagreeing.
 ///
 /// [`CardMarkdown::clean`] and the splitter both clamp, because both are entry
 /// points to a parse (the compaction fold body reaches the splitter with no
-/// cleaner in front). `a_fence_run_cap_fits_an_element_twice` pins the relation
-/// to [`budget::CARD_ELEMENT`].
+/// cleaner in front).
 pub(crate) const FENCE_RUN_CAP: usize = 32;
 
 /// The relation the cap must keep to the element budget: the fence's lead and
@@ -511,22 +510,48 @@ const _: () = assert!(
     "a fence at the cap must re-open and close inside one element"
 );
 
-/// Truncate every line-leading backtick run to [`FENCE_RUN_CAP`] — the content
-/// transform that keeps a fence re-establishable on the next element, and with
-/// it the one parse owning code-vs-prose (#1305, #1309).
+/// Truncate the run of every FENCE — an opener, and the run that closes one —
+/// to [`FENCE_RUN_CAP`]: the content transform that keeps a fence
+/// re-establishable on the next element, and with it the one parse owning
+/// code-vs-prose (#1305, #1309).
 ///
-/// Idempotent: a line already inside the cap is borrowed, so a second pass over
-/// a clamped text allocates nothing. Indentation is kept as authored — an
-/// indented run never becomes a fence by itself, but [`hoist_list_blocks`] may
-/// dedent it to column 0 first, which is why the caller clamps after hoisting.
+/// Only syntax is touched, and the walk decides what is syntax exactly as
+/// [`CardMarkdown::clean`] does, so the clamp cannot turn code into prose: a
+/// wide run inside an open fence is code content unless it closes the block, a
+/// run that does not start its line is inline content, and four or more leading
+/// spaces is an indented code block — all keep every tick. Indentation on a
+/// clamped line is kept as authored; a list item's run reaches column 0 through
+/// [`hoist_list_blocks`] first, which is why the caller clamps after hoisting.
+///
+/// Idempotent: a line inside the cap is borrowed, so a second pass over a
+/// clamped text allocates nothing.
 fn clamp_fence_runs(text: &str) -> Cow<'_, str> {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
     let mut changed = false;
+    // The open fence's (clamped) run, tracked exactly as `clean` tracks it, so
+    // "syntax" here is what the cleaner will call syntax.
+    let mut fence: Option<usize> = None;
     for line in lines {
+        let syntax = match fence {
+            Some(open) => {
+                let closes = closes_fence(line, open);
+                if closes {
+                    fence = None;
+                }
+                closes
+            }
+            None => match opens_fence(line) {
+                Some(run) => {
+                    fence = Some(run.min(FENCE_RUN_CAP));
+                    true
+                }
+                None => false,
+            },
+        };
         let indent = leading_spaces(line);
         let run = line[indent..].chars().take_while(|c| *c == '`').count();
-        if run <= FENCE_RUN_CAP {
+        if !syntax || run <= FENCE_RUN_CAP {
             out.push(Cow::Borrowed(line));
             continue;
         }
@@ -2045,43 +2070,62 @@ mod tests {
         );
     }
 
-    /// The cap is what replaced the splitter's degradation for a run it cannot
-    /// re-establish (#1305, #1309): the lead and the closer are the same run,
-    /// so a fence needs `2 * cap + 3` characters of an element before it can
-    /// carry any content. Pin the relation, and pin that BOTH entry points to a
-    /// parse clamp — the compaction fold body reaches the splitter with no
-    /// cleaner in front of it.
+    /// A run wider than an element is truncated to the cap before the split, so
+    /// the fence fits one element twice and the text stays bounded (#1305,
+    /// #1309).
     #[test]
-    fn a_fence_run_cap_fits_an_element_twice() {
-        let run = "`".repeat(FENCE_RUN_CAP * 100);
-        let capped = "`".repeat(FENCE_RUN_CAP);
-        assert_eq!(clamp_fence_runs(&run).as_ref(), capped);
-        assert_eq!(
-            clamp_fence_runs(&format!("    {run}python")).as_ref(),
-            format!("    {capped}python"),
-            "indentation and the info string are kept"
-        );
-        let inline = format!("prose {run} more");
-        assert_eq!(
-            clamp_fence_runs(&inline).as_ref(),
-            inline,
-            "a run that does not start its line is not a fence"
-        );
-        assert_eq!(
-            CardMarkdown::new().clean(&run),
-            capped,
-            "the cleaner clamps before it classifies any line"
-        );
-        // A clamped run re-opens and closes on every element, so the split is
-        // bounded by the content rather than by the run's width.
+    fn an_over_long_fence_run_is_clamped_before_the_split() {
+        let run = "`".repeat(6_000);
         let text = format!("{run}\n<foo>\n{run}\n\n后的 <文字>");
         let chunks = split_construct_aware(&text, budget::CARD_ELEMENT.max);
-        assert!(chunks.len() <= 2, "the split exploded: {} chunks", chunks.len());
+        assert_eq!(chunks.len(), 1, "the clamped run is one element: {chunks:?}");
         assert_eq!(
-            chunks.concat().matches('`').count(),
+            chunks[0].matches('`').count(),
             2 * FENCE_RUN_CAP,
-            "both runs are clamped: {chunks:?}"
+            "both runs are clamped: {:?}",
+            chunks[0]
         );
+    }
+
+    /// The cleaner is the other entry point to a parse, and it clamps before it
+    /// classifies a line (the compaction fold body reaches only the splitter).
+    #[test]
+    fn the_cleaner_clamps_a_fence_run_before_classifying_it() {
+        assert_eq!(
+            CardMarkdown::new().clean(&"`".repeat(6_000)),
+            "`".repeat(FENCE_RUN_CAP)
+        );
+    }
+
+    /// Only the run itself is replaced: a fence's indentation and info string
+    /// are content, and neither moves.
+    #[test]
+    fn the_clamp_keeps_indentation_and_the_info_string() {
+        let run = "`".repeat(FENCE_RUN_CAP * 4);
+        assert_eq!(
+            clamp_fence_runs(&format!("  {run}python")).as_ref(),
+            format!("  {}python", "`".repeat(FENCE_RUN_CAP))
+        );
+    }
+
+    /// A run that is not fence syntax keeps every tick: four or more leading
+    /// spaces is an indented code block, a run that does not start its line is
+    /// inline content, and a run inside an open fence is code content unless it
+    /// closes the block (a sample that SHOWS a wide run must survive).
+    #[test]
+    fn a_run_that_is_not_fence_syntax_keeps_its_ticks() {
+        let wide = "`".repeat(FENCE_RUN_CAP * 10);
+        for line in [
+            format!("    {wide}"),
+            format!("prose {wide} more"),
+            format!("```\n{wide}x\n```"),
+        ] {
+            assert_eq!(
+                clamp_fence_runs(&line).as_ref(),
+                line,
+                "a content run was clamped: {line:?}"
+            );
+        }
     }
 
     /// The card's real order — clean the WHOLE blob, then split — is what
