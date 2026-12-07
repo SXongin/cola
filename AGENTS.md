@@ -168,6 +168,13 @@ and the map from the old numbers.
   it. A fence resumes from its own opener line; a table that fits is moved
   whole to the next element, and one that outgrows an element is fenced (a
   repeated header would count as another table against the per-card cap).
+  A line-leading backtick run is clamped to `sanitize::FENCE_RUN_CAP` **before
+  any pass parses the text** — `CardMarkdown::clean` and the splitter both, the
+  cleaner after its list hoist — because the lead and the closer are the same
+  run: a fence wider than an element can carry cannot be re-established, and
+  cutting it away afterwards contradicts the cleaner's code/prose decision and
+  leaks raw `<` (#1305, #1307, #1309). Never answer that with a per-chunk
+  forfeit or escape rule; bound the run instead.
 - **`card-repaints`** — every card PATCH rebuilds `body.elements`, and a form
   input's unsubmitted text lives only in the client, so **any** repaint wipes
   what the Host is typing (issue #917). Two rules follow.
