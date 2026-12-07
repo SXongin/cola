@@ -517,18 +517,25 @@ pub(super) fn split_construct_aware(text: &str, max: usize) -> Vec<String> {
     // prefix whose open construct the next chunk must re-establish.
     let mut consumed = String::new();
     let mut rest = text.as_ref();
-    // Whether the chunk may carry its lead and closer at all: false while an
-    // over-long fence is open in the original text (see the doc comment).
-    let mut reconnect = true;
+    // The run whose re-establishment was given up, while it stays open in the
+    // original text (see the doc comment).
+    let mut forfeit: Option<usize> = None;
     // Where the forfeit started: the re-check below must not undo it in the
     // same iteration the forfeit was decided in, before any text moved.
     let mut forfeited_at = 0usize;
     while !rest.is_empty() {
         // The over-long construct closed in the original text (its closer
-        // passed), so a following construct is re-established normally again.
-        if !reconnect && consumed.len() > forfeited_at && open_fence_ticks(&consumed).is_none() {
-            reconnect = true;
+        // passed), or what is open now is a shorter fence than the forfeited
+        // run — one take can carry the closer AND the next opener, so the
+        // closed state is never seen — and a later construct is re-established
+        // normally again.
+        if let Some(run) = forfeit
+            && consumed.len() > forfeited_at
+            && open_fence_ticks(&consumed).is_none_or(|open| open < run)
+        {
+            forfeit = None;
         }
+        let reconnect = forfeit.is_none();
         let lead = if reconnect {
             neutralize_tail(&consumed, rest).unwrap_or_default()
         } else {
@@ -540,9 +547,11 @@ pub(super) fn split_construct_aware(text: &str, max: usize) -> Vec<String> {
         // its header as a SECOND table, and the platform caps tables per card.
         // When the table started inside this take, end the chunk before it and
         // let the next take carry it whole (a table too long for one element
-        // was already fenced by [`fence_oversized_tables`]).
-        if reconnect
-            && !matches!(open_construct(&consumed), Some(OpenConstruct::Table { .. }))
+        // was already fenced by [`fence_oversized_tables`]). This runs while
+        // the fence is forfeited too: a take may carry the over-long fence's
+        // closer AND the start of a table, and a plain cut through that table
+        // repeats its header on the next element.
+        if !matches!(open_construct(&consumed), Some(OpenConstruct::Table { .. }))
             && matches!(
                 open_construct(&format!("{consumed}{raw}")),
                 Some(OpenConstruct::Table { .. })
@@ -565,8 +574,10 @@ pub(super) fn split_construct_aware(text: &str, max: usize) -> Vec<String> {
             // The lead and the closer are the same fence, so a run over about
             // `max / 2` admits no content between them: no take can fit, and
             // the shrink below would collapse to one character per chunk.
+            // `+ 2` is the closer's newline plus the one content character a
+            // chunk cannot omit.
             if lead.chars().count() + open + 2 > max {
-                reconnect = false;
+                forfeit = Some(open);
                 forfeited_at = consumed.len();
                 continue;
             }
@@ -594,6 +605,18 @@ pub(super) fn split_construct_aware(text: &str, max: usize) -> Vec<String> {
                 ticks = open_fence_ticks(&format!("{consumed}{raw}"));
             }
         }
+        // A chunk that carries no closer opens a fence the element cannot
+        // close, so everything after that opener's line would render as code.
+        // This is the take cut mid-line inside a long tick run: `consumed`'s
+        // partial line closes the fence `raw` appears to open, so the view
+        // skips re-establishing it. Stop the take at the opener's own line and
+        // let the text after it start the next element.
+        if ticks.is_none()
+            && open_fence_ticks(raw).is_some()
+            && let Some(end) = first_opener_line_end(raw)
+        {
+            raw = &rest[..end];
+        }
         let mut chunk = String::with_capacity(lead.len() + raw.len() + 8);
         chunk.push_str(&lead);
         chunk.push_str(raw);
@@ -616,6 +639,32 @@ fn open_fence_ticks(prefix: &str) -> Option<usize> {
         OpenConstruct::Fence { ticks } => Some(ticks),
         OpenConstruct::Table { .. } => None,
     }
+}
+
+/// The byte offset just past the first COMPLETE line of `text` that opens a
+/// fence, when there is one inside the take. A chunk that carries no closer
+/// must stop at that line: the element parses the line as an opener, and
+/// everything after it would render as code — a take that continues into the
+/// next prose line swallows it. The line must end inside the take; an opener
+/// still running at the take's end is the chunk's whole content and carries
+/// nothing to swallow.
+fn first_opener_line_end(text: &str) -> Option<usize> {
+    let mut at = 0usize;
+    while at < text.len() {
+        let line_end = text[at..].find('\n').map(|i| at + i);
+        let line = match line_end {
+            Some(end) => &text[at..end],
+            None => &text[at..],
+        };
+        if opens_fence(line).is_some() {
+            return line_end.map(|end| end + 1);
+        }
+        at = match line_end {
+            Some(end) => end + 1,
+            None => text.len(),
+        };
+    }
+    None
 }
 
 /// The byte offset at which the table `prefix` ends inside starts (its header
@@ -1985,16 +2034,52 @@ mod tests {
         assert_eq!(chunks.concat(), text, "the cut loses no content");
     }
 
+    /// A run that still fits a lead and its closer keeps its take near the
+    /// element budget: the deficit counts the closer twice, so moving the take
+    /// by the whole deficit cuts it to a third; half is the most the take can
+    /// lose before the closer shrinks with it.
+    #[test]
+    fn a_run_inside_the_budget_band_keeps_its_take_near_the_budget() {
+        let text = "`".repeat(budget::CARD_ELEMENT.max - 500);
+        let chunks = split_construct_aware(&text, budget::CARD_ELEMENT.max);
+        assert!(
+            chunks.len() <= 2,
+            "one chunk per shrink step: {} chunks",
+            chunks.len()
+        );
+        assert!(
+            chunks[0].chars().count() >= budget::CARD_ELEMENT.max - 200,
+            "the first take is fragmentary: {} chars",
+            chunks[0].chars().count()
+        );
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= budget::CARD_ELEMENT.max,
+                "chunk over the element budget: {} chars",
+                chunk.chars().count()
+            );
+        }
+    }
+
     /// The forfeit is scoped to the construct it was made for: once the
     /// over-long fence closes in the original text, a later fence is
     /// re-established normally, so the prose after it is still escaped as prose
-    /// instead of being swallowed by what had become an opener.
+    /// instead of being swallowed by what had become an opener. The run is in
+    /// the window where one chunk still re-establishes it and the next
+    /// forfeits, and the take that carries the closer can also carry the next
+    /// opener — the scope check must not mistake that opener for the forfeited
+    /// fence.
     #[test]
     fn a_normal_fence_after_an_over_long_run_is_re_established_again() {
-        let run = "`".repeat(budget::CARD_ELEMENT.max);
+        let run = "`".repeat(1_600);
         let code: String = (0..200).map(|i| format!("print(<{i}>)  # 一行代码\n")).collect();
         let text = format!("{run}\n一行代码\n{run}\n说明\n```python\n{code}```\n后的 <文字>");
         let chunks = split_construct_aware(&text, budget::CARD_ELEMENT.max);
+        assert!(
+            chunks.len() <= 6,
+            "the forfeited run must not explode into chunks: {}",
+            chunks.len()
+        );
         for chunk in &chunks {
             assert!(
                 chunk.chars().count() <= budget::CARD_ELEMENT.max,
@@ -2014,6 +2099,67 @@ mod tests {
         assert!(
             rendered.contains("&#60;文字>"),
             "prose swallowed into a code block: {rendered}"
+        );
+    }
+
+    /// A table that starts in the same take as the over-long fence's closer is
+    /// still moved whole to the next element: a plain cut through it would
+    /// repeat its header there as a SECOND table, against the platform's
+    /// per-card cap — the invariant the whole-table guard exists for.
+    #[test]
+    fn a_table_after_an_over_long_run_is_not_cut_into_two() {
+        let run = "`".repeat(1_600);
+        let row = format!("| {} | ok |\n", "长".repeat(40));
+        let table = format!("| 名称 | 值 |\n|---|---|\n{}", row.repeat(40));
+        assert!(
+            table.chars().count() <= budget::CARD_ELEMENT.max,
+            "the fixture table must fit one element"
+        );
+        let text = format!("{run}\n一行代码\n{run}\n{table}尾注");
+        let chunks = split_construct_aware(&text, budget::CARD_ELEMENT.max);
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= budget::CARD_ELEMENT.max,
+                "chunk over the element budget: {} chars",
+                chunk.chars().count()
+            );
+        }
+        assert_eq!(
+            chunks
+                .iter()
+                .filter(|chunk| chunk.contains("| 名称 | 值 |"))
+                .count(),
+            1,
+            "the header must not be repeated: {chunks:?}"
+        );
+    }
+
+    /// A closer longer than an element is cut mid-line, and the tail of that
+    /// line starts the next element. Parsed on its own those ticks open a
+    /// fence, so the prose after them must not share their element (it would
+    /// render as code and its `<` would never be escaped): the take stops at
+    /// the run's own line end.
+    #[test]
+    fn a_closer_longer_than_an_element_never_swallows_the_prose_after_it() {
+        let opener = "`".repeat(2_000);
+        let closer = "`".repeat(4_000);
+        let text = format!("{opener}\n{closer}\n后的 <文字>");
+        let chunks = split_construct_aware(&text, budget::CARD_ELEMENT.max);
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= budget::CARD_ELEMENT.max,
+                "chunk over the element budget: {} chars",
+                chunk.chars().count()
+            );
+        }
+        let rendered: String = chunks
+            .iter()
+            .map(|chunk| CardMarkdown::new().clean(chunk))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("&#60;文字>"),
+            "prose swallowed into a fence: {rendered}"
         );
     }
 
