@@ -605,20 +605,36 @@ pub(super) fn split_construct_aware(text: &str, max: usize) -> Vec<String> {
                 ticks = open_fence_ticks(&format!("{consumed}{raw}"));
             }
         }
-        // A chunk with no closer that ends inside a fence it opened — a long
-        // tick run cut mid-line, whose partial line made `consumed` look
-        // closed — would be parsed as a fence: the ticks after the opener
-        // become syntax instead of displayed text. The disagreement is the
-        // take's first line alone (it is the one the previous chunk's partial
-        // line completes), so escaping just that line shows the run while the
-        // lines after it keep their own decor. The escape costs one character;
-        // the take shrinks by that much so the element still fits.
+        // A chunk with no closer that would be parsed as a fence must have its
+        // openers neutralized, or the rest of the element renders as code
+        // instead of text. The two states disagree about which lines matter:
+        //
+        // - Forfeited: the element is plain text by decision, so EVERY opener
+        //   line in the region is escaped; leaving a later one live would make
+        //   the same region code in one element and prose in the next.
+        // - Reconnected: the element is parsed in place, and only the take's
+        //   first line disagrees with the combined view — it is the line the
+        //   previous chunk's partial line completes. A later fence is a real
+        //   one, so only that first line is escaped and its code stays code.
+        //
+        // An escape costs one character; the take shrinks by that much so the
+        // element still fits.
         let mut body = None;
-        if ticks.is_none() && lead.is_empty() && open_fence_ticks(raw).is_some() {
-            if raw.chars().count() + 1 > max {
-                raw = take_line_bounded(rest, max.saturating_sub(1).max(1));
+        if lead.is_empty() {
+            if !reconnect {
+                let escapes = fence_opener_lines(raw);
+                if escapes > 0 {
+                    if raw.chars().count() + escapes > max {
+                        raw = take_line_bounded(rest, max.saturating_sub(escapes).max(1));
+                    }
+                    body = Some(escape_fence_openers(raw));
+                }
+            } else if ticks.is_none() && open_fence_ticks(raw).is_some() {
+                if raw.chars().count() + 1 > max {
+                    raw = take_line_bounded(rest, max.saturating_sub(1).max(1));
+                }
+                body = escape_first_opener_line(raw);
             }
-            body = escape_first_opener_line(raw);
         }
         let mut chunk = String::with_capacity(lead.len() + raw.len() + 8);
         chunk.push_str(&lead);
@@ -642,6 +658,35 @@ fn open_fence_ticks(prefix: &str) -> Option<usize> {
         OpenConstruct::Fence { ticks } => Some(ticks),
         OpenConstruct::Table { .. } => None,
     }
+}
+
+/// How many lines of `text` would open a fence on their own — each one would
+/// be parsed as a fence inside the element that carries it.
+fn fence_opener_lines(text: &str) -> usize {
+    text.split('\n')
+        .filter(|line| opens_fence(line).is_some())
+        .count()
+}
+
+/// [`fence_opener_lines`] as text: each opener's first backtick is escaped, so
+/// the line displays its ticks instead of starting a fence that hides them and
+/// turns the rest of the element into code.
+fn escape_fence_openers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 1);
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if opens_fence(line).is_some() {
+            let indent = line.bytes().take_while(|b| *b == b' ').count();
+            out.push_str(&line[..indent]);
+            out.push('\\');
+            out.push_str(&line[indent..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// The take with its FIRST line's first backtick escaped, when that line would
@@ -2229,6 +2274,39 @@ mod tests {
         assert!(
             rendered.contains("&#60;文字>"),
             "prose swallowed into a fence: {rendered}"
+        );
+    }
+
+    /// A forfeited region is plain text from end to end: every opener it
+    /// carries is neutralized, so a fenced block inside the region does not
+    /// render as code in one element and as prose in the next, and its closer
+    /// never opens a phantom fence over what follows.
+    #[test]
+    fn a_forfeited_region_neutralizes_every_later_fence_it_carries() {
+        let filler = "x\n".repeat(1_000);
+        let code: String = (0..200).map(|i| format!("print(<{i}>)  # 一行代码\n")).collect();
+        let text = format!("{}\n{filler}```python\n{code}```\n文字", "`".repeat(1_600));
+        let chunks = split_construct_aware(&text, budget::CARD_ELEMENT.max);
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= budget::CARD_ELEMENT.max,
+                "chunk over the element budget: {} chars",
+                chunk.chars().count()
+            );
+            let cleaned = CardMarkdown::new().clean(chunk);
+            assert!(
+                open_fence_ticks(&cleaned).is_none(),
+                "an element ends inside a fence: {chunk:?}"
+            );
+        }
+        let rendered: String = chunks
+            .iter()
+            .map(|chunk| CardMarkdown::new().clean(chunk))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("print(&#60;199>)"),
+            "the region's text did not survive as text: {rendered}"
         );
     }
 
