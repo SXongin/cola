@@ -499,8 +499,16 @@ fn fence_oversized_tables(text: &str, max: usize) -> Cow<'_, str> {
 ///
 /// Cuts prefer line boundaries (so an opener or closer is never split
 /// mid-token); a line longer than the budget falls back to a character cut.
-/// The added lines are markdown, not content: callers that account for the
-/// text's own characters must use the timeline's `lead` mechanism instead.
+///
+/// A fence whose run outgrows one element is cut as text while it stays open
+/// (#1106): re-establishing it costs its own run twice — the lead and the
+/// closer are the same run — so a run over about `max / 2` leaves no room for
+/// content and no take can fit. Shrinking toward that fit emitted one character
+/// per element (a 6k-tick line became 6k elements); the rest of that construct
+/// is now cut plain instead, and a later construct is honoured again once this
+/// one closes. The added lines are markdown, not content: callers that account
+/// for the text's own characters must use the timeline's `lead` mechanism
+/// instead.
 pub(super) fn split_construct_aware(text: &str, max: usize) -> Vec<String> {
     let max = max.max(1);
     let text = fence_oversized_tables(text, max);
@@ -509,8 +517,23 @@ pub(super) fn split_construct_aware(text: &str, max: usize) -> Vec<String> {
     // prefix whose open construct the next chunk must re-establish.
     let mut consumed = String::new();
     let mut rest = text.as_ref();
+    // Whether the chunk may carry its lead and closer at all: false while an
+    // over-long fence is open in the original text (see the doc comment).
+    let mut reconnect = true;
+    // Where the forfeit started: the re-check below must not undo it in the
+    // same iteration the forfeit was decided in, before any text moved.
+    let mut forfeited_at = 0usize;
     while !rest.is_empty() {
-        let lead = neutralize_tail(&consumed, rest).unwrap_or_default();
+        // The over-long construct closed in the original text (its closer
+        // passed), so a following construct is re-established normally again.
+        if !reconnect && consumed.len() > forfeited_at && open_fence_ticks(&consumed).is_none() {
+            reconnect = true;
+        }
+        let lead = if reconnect {
+            neutralize_tail(&consumed, rest).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let mut budget = max.saturating_sub(lead.chars().count()).max(1);
         let mut raw = take_line_bounded(rest, budget);
         // Keep a native table whole on one element: a cut inside one repeats
@@ -518,7 +541,8 @@ pub(super) fn split_construct_aware(text: &str, max: usize) -> Vec<String> {
         // When the table started inside this take, end the chunk before it and
         // let the next take carry it whole (a table too long for one element
         // was already fenced by [`fence_oversized_tables`]).
-        if !matches!(open_construct(&consumed), Some(OpenConstruct::Table { .. }))
+        if reconnect
+            && !matches!(open_construct(&consumed), Some(OpenConstruct::Table { .. }))
             && matches!(
                 open_construct(&format!("{consumed}{raw}")),
                 Some(OpenConstruct::Table { .. })
@@ -529,21 +553,46 @@ pub(super) fn split_construct_aware(text: &str, max: usize) -> Vec<String> {
             raw = &raw[..offset];
         }
         // A fence still open at the cut costs a newline plus the opener's own
-        // run; shrink the take until the chunk plus its closer fits.
-        let mut ticks = open_fence_ticks(&format!("{consumed}{raw}"));
-        while let Some(open) = ticks {
-            let overhead = lead.chars().count() + open + 1;
-            if raw.chars().count() + overhead <= max {
-                break;
+        // run; shrink the take until the chunk plus its closer fits. While the
+        // construct is forfeited the chunk is text: it has no lead and no
+        // closer, so the scan is skipped with them.
+        let mut ticks = if reconnect {
+            open_fence_ticks(&format!("{consumed}{raw}"))
+        } else {
+            None
+        };
+        if reconnect && let Some(open) = ticks {
+            // The lead and the closer are the same fence, so a run over about
+            // `max / 2` admits no content between them: no take can fit, and
+            // the shrink below would collapse to one character per chunk.
+            if lead.chars().count() + open + 2 > max {
+                reconnect = false;
+                forfeited_at = consumed.len();
+                continue;
             }
-            let over = raw.chars().count() + overhead - max;
-            let next = budget.saturating_sub(over).max(1);
-            if next >= budget {
-                break;
+            while let Some(open) = ticks {
+                let total = lead.chars().count() + raw.chars().count() + open + 1;
+                if total <= max {
+                    break;
+                }
+                // Shrinking the take by `d` also shortens the run that sizes
+                // the closer by at most `d`, so at most half the deficit can
+                // survive the cut; stepping by the whole deficit assumed an
+                // `open` that never shrinks and jumped past the fit.
+                let shrink = (total - max).div_ceil(2).max(1);
+                // The take, not the budget, is what the deficit is measured
+                // against: a budget past the take's own length changes nothing,
+                // so subtracting from it spins until it drops below the take
+                // (a 1.5k-tick line spent 1.5k iterations here).
+                let taken = raw.chars().count();
+                let next = taken.saturating_sub(shrink).max(1);
+                if next >= taken {
+                    break;
+                }
+                budget = next;
+                raw = take_line_bounded(rest, budget);
+                ticks = open_fence_ticks(&format!("{consumed}{raw}"));
             }
-            budget = next;
-            raw = take_line_bounded(rest, budget);
-            ticks = open_fence_ticks(&format!("{consumed}{raw}"));
         }
         let mut chunk = String::with_capacity(lead.len() + raw.len() + 8);
         chunk.push_str(&lead);
@@ -1910,6 +1959,57 @@ mod tests {
         assert!(
             rendered.contains("print(<199>)"),
             "a code line rendered as prose (its `<` escaped): {rendered}"
+        );
+        assert!(
+            rendered.contains("&#60;文字>"),
+            "prose swallowed into a code block: {rendered}"
+        );
+    }
+
+    /// A fence run longer than an element can carry is cut as text, not one
+    /// character per element (#1106): re-establishing it needs its own run
+    /// twice, so no take fits and the shrink collapsed to a single tick per
+    /// chunk. The elements stay bounded instead, and the text is preserved.
+    #[test]
+    fn an_over_long_fence_run_is_cut_as_text_not_one_element_per_tick() {
+        let text = "`".repeat(budget::CARD_ELEMENT.max * 2);
+        let chunks = split_construct_aware(&text, budget::CARD_ELEMENT.max);
+        assert!(chunks.len() <= 2, "one element per tick: {} chunks", chunks.len());
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= budget::CARD_ELEMENT.max,
+                "chunk over the element budget: {} chars",
+                chunk.chars().count()
+            );
+        }
+        assert_eq!(chunks.concat(), text, "the cut loses no content");
+    }
+
+    /// The forfeit is scoped to the construct it was made for: once the
+    /// over-long fence closes in the original text, a later fence is
+    /// re-established normally, so the prose after it is still escaped as prose
+    /// instead of being swallowed by what had become an opener.
+    #[test]
+    fn a_normal_fence_after_an_over_long_run_is_re_established_again() {
+        let run = "`".repeat(budget::CARD_ELEMENT.max);
+        let code: String = (0..200).map(|i| format!("print(<{i}>)  # 一行代码\n")).collect();
+        let text = format!("{run}\n一行代码\n{run}\n说明\n```python\n{code}```\n后的 <文字>");
+        let chunks = split_construct_aware(&text, budget::CARD_ELEMENT.max);
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= budget::CARD_ELEMENT.max,
+                "chunk over the element budget: {} chars",
+                chunk.chars().count()
+            );
+        }
+        let rendered: String = chunks
+            .iter()
+            .map(|chunk| CardMarkdown::new().clean(chunk))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("print(<199>)"),
+            "a code line rendered as prose: {rendered}"
         );
         assert!(
             rendered.contains("&#60;文字>"),
