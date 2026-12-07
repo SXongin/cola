@@ -655,19 +655,6 @@ pub(super) fn split_construct_aware(text: &str, max: usize) -> Vec<String> {
             raw = take_line_bounded(rest, budget);
             ticks = open_fence_ticks(&format!("{consumed}{raw}"));
         }
-        // A chunk with no closer that ends inside a fence it opened — the tail
-        // of a tick run cut mid-line, whose partial line made `consumed` look
-        // closed — would render the rest of the element as code. Stop the take
-        // at that opener's own line: the element shows the run alone (the
-        // accepted degradation of an unrenderable run, #1305) and the text
-        // after it starts the next element, so no prose is swallowed.
-        if ticks.is_none()
-            && lead.is_empty()
-            && open_fence_ticks(raw).is_some()
-            && let Some(end) = first_opener_line_end(raw)
-        {
-            raw = &rest[..end];
-        }
         let mut chunk = String::with_capacity(lead.len() + raw.len() + 8);
         chunk.push_str(&lead);
         chunk.push_str(raw);
@@ -690,31 +677,6 @@ fn open_fence_ticks(prefix: &str) -> Option<usize> {
         OpenConstruct::Fence { ticks } => Some(ticks),
         OpenConstruct::Table { .. } => None,
     }
-}
-
-/// The byte offset just past the first COMPLETE line of `text` that opens a
-/// fence, when there is one inside the take. A chunk that carries no closer
-/// must stop at that line: the element parses the line as an opener, and
-/// everything after it would render as code — a take that continues into the
-/// next prose line swallows it. The line must end inside the take; an opener
-/// still running at the take's end is the chunk's whole content.
-fn first_opener_line_end(text: &str) -> Option<usize> {
-    let mut at = 0usize;
-    while at < text.len() {
-        let line_end = text[at..].find('\n').map(|i| at + i);
-        let line = match line_end {
-            Some(end) => &text[at..end],
-            None => &text[at..],
-        };
-        if opens_fence(line).is_some() {
-            return line_end.map(|end| end + 1);
-        }
-        at = match line_end {
-            Some(end) => end + 1,
-            None => text.len(),
-        };
-    }
-    None
 }
 
 /// The byte offset at which the table `prefix` ends inside starts (its header
@@ -2190,38 +2152,6 @@ mod tests {
                 "{label}: prose swallowed into a code block: {rendered}"
             );
         }
-    }
-
-    /// A run that does not start its line can still be cut mid-run, and its
-    /// tail lands at column 0 of the next element, where the platform reads it
-    /// as an opener and turns the rest of that element into code. The take
-    /// stops at that opener's own line, so the run's tail starts and ends its
-    /// element and the prose after it starts the next one (#1305).
-    #[test]
-    fn a_tick_run_cut_mid_line_never_swallows_the_prose_after_it() {
-        let text = format!("{}{}\n后的 <文字>", "前".repeat(1_000), "`".repeat(4_000));
-        let chunks = split_construct_aware(&text, budget::CARD_ELEMENT.max);
-        for chunk in &chunks {
-            assert!(
-                chunk.chars().count() <= budget::CARD_ELEMENT.max,
-                "chunk over the element budget: {} chars",
-                chunk.chars().count()
-            );
-        }
-        assert!(
-            !chunks[1].contains("后的"),
-            "the prose shares the run's element: {:?}",
-            chunks[1]
-        );
-        let rendered: String = chunks
-            .iter()
-            .map(|chunk| CardMarkdown::new().clean(chunk))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            rendered.contains("&#60;文字>"),
-            "prose rendered as code: {rendered}"
-        );
     }
 
     /// A chunk boundary is a line boundary whenever the budget allows one, so
