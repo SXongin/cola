@@ -461,7 +461,7 @@ fn fence_oversized_tables(text: &str, max: usize) -> Cow<'_, str> {
                 // raw length outgrows it cannot be kept whole even when the
                 // escaped measure fits (image rows shrink when escaped).
                 if native_table_len(&region) > max || region.chars().count() > max {
-                    out.push(Cow::Owned(fenced_code(&region, None)));
+                    out.push(Cow::Owned(fenced_table(&region)));
                     changed = true;
                 } else {
                     out.extend(lines[i..end].iter().map(|line| Cow::Borrowed(*line)));
@@ -476,6 +476,41 @@ fn fence_oversized_tables(text: &str, max: usize) -> Cow<'_, str> {
     }
     if changed {
         Cow::Owned(out.join("\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// A too-long table as one fenced block. The fence is sized from the content's
+/// longest backtick run, so the content's runs are capped first: a table row
+/// that happens to carry a long run would otherwise choose a fence the element
+/// splitter could no longer re-establish (#1309). The region renders as code
+/// either way, where a run past the cap is the same syntax noise the card's
+/// clamp removes.
+fn fenced_table(region: &str) -> String {
+    let capped = clamp_backtick_runs(region, FENCE_RUN_CAP - 1);
+    fenced_code(&capped, None)
+}
+
+/// Cap every backtick run in `text`, anywhere in a line, at `limit`.
+fn clamp_backtick_runs(text: &str, limit: usize) -> Cow<'_, str> {
+    let mut out = String::with_capacity(text.len());
+    let mut run = 0usize;
+    let mut changed = false;
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            if run > limit {
+                changed = true;
+                continue;
+            }
+        } else {
+            run = 0;
+        }
+        out.push(c);
+    }
+    if changed {
+        Cow::Owned(out)
     } else {
         Cow::Borrowed(text)
     }
@@ -523,16 +558,44 @@ const _: () = assert!(
 /// clamped line is kept as authored; a list item's run reaches column 0 through
 /// [`hoist_list_blocks`] first, which is why the caller clamps after hoisting.
 ///
+/// An over-long opener that never closes gets a closing run of its own: the
+/// clamp leaves a fence behind either way, and a fence with no closer would
+/// turn the rest of the text into code — the sanitizer would then leave its
+/// `<` unescaped, which is the gap this transform exists to close (#1309). The
+/// element shows an empty code block (the accepted degradation of a degenerate
+/// run, #1305) and everything after it is prose again.
+///
 /// Idempotent: a line inside the cap is borrowed, so a second pass over a
 /// clamped text allocates nothing.
 fn clamp_fence_runs(text: &str) -> Cow<'_, str> {
     let lines: Vec<&str> = text.split('\n').collect();
-    let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
+    // The line that opens the fence still open at the end, and its run — only
+    // an over-long one needs the synthetic closer below.
+    let mut open_at_end = None;
+    let mut fence: Option<usize> = None;
+    for (index, line) in lines.iter().enumerate() {
+        match fence {
+            Some(open) => {
+                if closes_fence(line, open) {
+                    fence = None;
+                    open_at_end = None;
+                }
+            }
+            None => {
+                if let Some(open) = opens_fence(line) {
+                    fence = Some(open);
+                    open_at_end = Some((index, open));
+                }
+            }
+        }
+    }
+    let unclosed = open_at_end.filter(|&(_, run)| run > FENCE_RUN_CAP);
+    let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len() + 1);
     let mut changed = false;
     // The open fence's (clamped) run, tracked exactly as `clean` tracks it, so
     // "syntax" here is what the cleaner will call syntax.
     let mut fence: Option<usize> = None;
-    for line in lines {
+    for (index, line) in lines.iter().enumerate() {
         let syntax = match fence {
             Some(open) => {
                 let closes = closes_fence(line, open);
@@ -552,16 +615,21 @@ fn clamp_fence_runs(text: &str) -> Cow<'_, str> {
         let indent = leading_spaces(line);
         let run = line[indent..].chars().take_while(|c| *c == '`').count();
         if !syntax || run <= FENCE_RUN_CAP {
-            out.push(Cow::Borrowed(line));
-            continue;
+            out.push(Cow::Borrowed(*line));
+        } else {
+            changed = true;
+            out.push(Cow::Owned(format!(
+                "{}{}{}",
+                " ".repeat(indent),
+                "`".repeat(FENCE_RUN_CAP),
+                &line[indent + run..]
+            )));
         }
-        changed = true;
-        out.push(Cow::Owned(format!(
-            "{}{}{}",
-            " ".repeat(indent),
-            "`".repeat(FENCE_RUN_CAP),
-            &line[indent + run..]
-        )));
+        if unclosed.is_some_and(|(unclosed_at, _)| unclosed_at == index) {
+            changed = true;
+            fence = None;
+            out.push(Cow::Owned("`".repeat(FENCE_RUN_CAP)));
+        }
     }
     if changed {
         Cow::Owned(out.join("\n"))
@@ -1008,7 +1076,7 @@ impl CardMarkdown {
                     // (#1098); this keeps the cleaner's own budget in step.
                     || native_table_len(&region) > budget::CARD_ELEMENT.max
                 {
-                    out.push(fenced_code(&region, None));
+                    out.push(fenced_table(&region));
                 } else {
                     self.tables_left -= 1;
                     out.extend(lines[i..end].iter().map(|l| escape_line(l)));
@@ -2053,9 +2121,11 @@ mod tests {
     /// classifies a line (the compaction fold body reaches only the splitter).
     #[test]
     fn the_cleaner_clamps_a_fence_run_before_classifying_it() {
+        let capped = "`".repeat(FENCE_RUN_CAP);
         assert_eq!(
             CardMarkdown::new().clean(&"`".repeat(6_000)),
-            "`".repeat(FENCE_RUN_CAP)
+            format!("{capped}\n{capped}"),
+            "the open run is truncated and closed"
         );
     }
 
@@ -2064,9 +2134,10 @@ mod tests {
     #[test]
     fn the_clamp_keeps_indentation_and_the_info_string() {
         let run = "`".repeat(FENCE_RUN_CAP * 4);
+        let capped = "`".repeat(FENCE_RUN_CAP);
         assert_eq!(
-            clamp_fence_runs(&format!("  {run}python")).as_ref(),
-            format!("  {}python", "`".repeat(FENCE_RUN_CAP))
+            clamp_fence_runs(&format!("  {run}python\ncode\n{run}")).as_ref(),
+            format!("  {capped}python\ncode\n{capped}")
         );
     }
 
@@ -2090,6 +2161,48 @@ mod tests {
         }
     }
 
+    /// An over-long opener that never closes would leave the rest of the text
+    /// as code — and then the sanitizer leaves its `<` unescaped, which is the
+    /// gap this whole transform exists to close. The clamp closes the fence it
+    /// truncated, so the text after the run is prose and is escaped (#1309).
+    #[test]
+    fn an_unclosed_over_long_run_leaves_the_text_after_it_as_prose() {
+        let text = format!("{}\n<foo>", "`".repeat(6_000));
+        let cleaned = CardMarkdown::new().clean(&text);
+        assert!(
+            cleaned.contains("&#60;foo>"),
+            "text behind an unclosed run stayed code: {cleaned}"
+        );
+    }
+
+    /// The fence a too-long table is wrapped in is sized from the table's
+    /// longest run. A row carrying a long run must not choose a fence the
+    /// splitter can no longer re-establish, so the region's runs are capped
+    /// before the fence is chosen (#1309).
+    #[test]
+    fn a_fenced_table_caps_the_run_that_chooses_its_fence() {
+        let row = format!("| {} | ok |\n", "`".repeat(3_000));
+        let table = format!("| 名称 | 值 |\n|---|---|\n{row}");
+        let chunks = split_construct_aware(&table, budget::CARD_ELEMENT.max);
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= budget::CARD_ELEMENT.max,
+                "chunk over the element budget: {} chars",
+                chunk.chars().count()
+            );
+            let longest = chunk.split(|c: char| c != '`').map(str::len).max().unwrap_or(0);
+            assert!(
+                longest <= FENCE_RUN_CAP,
+                "a synthesized fence outgrew the cap: {longest} ticks"
+            );
+        }
+        assert!(
+            chunks[0].starts_with(&"`".repeat(FENCE_RUN_CAP)),
+            "the table is fenced at the cap: {:?}",
+            chunks[0]
+        );
+    }
+
     /// The card's real order — clean the WHOLE blob, then split — is what
     /// `CardBuilder::with_text` and both fold-body surfaces do, and it is the
     /// order every per-chunk test missed (#1307): the sanitizer decides
@@ -2106,6 +2219,11 @@ mod tests {
                 "a matched over-long fence",
                 format!("{long}\n<foo>\n{long}\n\n后的 <文字>"),
                 "<foo>",
+            ),
+            (
+                "an unclosed over-long fence",
+                format!("{long}\n<foo>\n\n后的 <文字>"),
+                "&#60;foo>",
             ),
             (
                 "a later fence after a long run",

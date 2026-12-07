@@ -2953,54 +2953,31 @@ mod tests {
         assert_eq!(value["viewer_lane_delivery"], "undelivered");
     }
 
-    /// #781, the gate's counterexample: `clean` wraps an over-limit table in a
-    /// fence sized to that table's longest backtick run, so a file whose RAW
-    /// text fits the budget can still outgrow the card once cleaned. The fit is
-    /// measured on the sanitizer's OWN output, so this file falls back to source
-    /// and offers no toggle instead of shipping a card Feishu rejects.
+    /// #781's counterexample was a table the sanitizer fenced with a fence
+    /// sized to the table's own 19,000-backtick row, so `clean` could outgrow
+    /// the budget on a file whose raw text fit. Fence runs are clamped before
+    /// the fence is chosen (#1309), so the same file now renders: the fit is
+    /// still measured on the sanitizer's OWN output, it just no longer inflates.
     #[test]
-    fn a_table_the_sanitizer_fences_does_not_pass_the_render_fit() {
+    fn a_table_with_a_degenerate_run_still_passes_the_render_fit() {
         let ticks = "`".repeat(19_000);
         let mut body = format!("| h | v |\n| - | - |\n| {ticks} | x |\n");
         for i in 0..MAX_TABLE_ROWS + 1 {
             body.push_str(&format!("| r{i} | y |\n"));
         }
-        // The RAW text passes the measure the predicate used to take — so this
-        // fixture is exactly the file that would have shipped a rejected card.
-        assert!(
-            serialized_len(&body) + 128 <= PREVIEW_JSON_BUDGET,
-            "the fixture's raw text fits the raw-text measure"
-        );
-
         let card = build_viewer_card(
             &key(),
             view("/tmp/proj/wide.md", ViewerKind::Text, Some("md"), &body),
         );
         let text = card_text(&card);
         assert!(
-            card_buttons(&card).iter().all(|b| b["value"]["op"] != "view"),
-            "an over-large render offers no toggle: {text}"
+            card_buttons(&card).iter().any(|b| b["value"]["op"] == "view"),
+            "the clamped render offers its toggle: {text}"
         );
-        assert_eq!(
-            preview_blocks(&card).len(),
-            1,
-            "the file falls back to its paged source view"
-        );
-        assert!(has_pager(&card), "the source view pages: {text}");
         let json_len = serde_json::to_string(&card).unwrap().len();
         assert!(
             json_len < MAX_CARD_JSON_CHARS,
             "no page ships a rejected card: {json_len}"
-        );
-
-        // An explicit Rendered is not honoured either: the card still falls back.
-        let mut forced = view("/tmp/proj/wide.md", ViewerKind::Text, Some("md"), &body);
-        forced.view = Some(ViewerView::Rendered);
-        let forced_card = build_viewer_card(&key(), forced);
-        assert_eq!(
-            preview_blocks(&forced_card).len(),
-            1,
-            "the fallback holds whatever the payload asked for"
         );
     }
 
