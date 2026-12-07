@@ -481,39 +481,15 @@ fn fence_oversized_tables(text: &str, max: usize) -> Cow<'_, str> {
     }
 }
 
-/// A too-long table as one fenced block. The fence is sized from the content's
-/// longest backtick run, so the content's runs are capped first: a table row
-/// that happens to carry a long run would otherwise choose a fence the element
-/// splitter could no longer re-establish (#1309). The region renders as code
-/// either way, where a run past the cap is the same syntax noise the card's
-/// clamp removes.
+/// A too-long table as one fenced block. The fence is the cap, not the length
+/// of the table's longest backtick run: a run wider than the cap would choose a
+/// fence the element splitter could no longer re-establish (#1309), while the
+/// run itself is content. A table row never starts a line with backticks (it
+/// starts with a pipe), so no row can close the block early, and every byte of
+/// the table survives.
 fn fenced_table(region: &str) -> String {
-    let capped = clamp_backtick_runs(region, FENCE_RUN_CAP - 1);
-    fenced_code(&capped, None)
-}
-
-/// Cap every backtick run in `text`, anywhere in a line, at `limit`.
-fn clamp_backtick_runs(text: &str, limit: usize) -> Cow<'_, str> {
-    let mut out = String::with_capacity(text.len());
-    let mut run = 0usize;
-    let mut changed = false;
-    for c in text.chars() {
-        if c == '`' {
-            run += 1;
-            if run > limit {
-                changed = true;
-                continue;
-            }
-        } else {
-            run = 0;
-        }
-        out.push(c);
-    }
-    if changed {
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(text)
-    }
+    let fence = "`".repeat(super::fenced_run(region).clamp(3, FENCE_RUN_CAP));
+    format!("{fence}\n{region}\n{fence}")
 }
 
 /// The longest backtick run a fence may use: the cap [`clamp_fence_runs`]
@@ -558,77 +534,62 @@ const _: () = assert!(
 /// clamped line is kept as authored; a list item's run reaches column 0 through
 /// [`hoist_list_blocks`] first, which is why the caller clamps after hoisting.
 ///
-/// An over-long opener that never closes gets a closing run of its own: the
-/// clamp leaves a fence behind either way, and a fence with no closer would
-/// turn the rest of the text into code — the sanitizer would then leave its
-/// `<` unescaped, which is the gap this transform exists to close (#1309). The
-/// element shows an empty code block (the accepted degradation of a degenerate
-/// run, #1305) and everything after it is prose again.
+/// A clamped opener is rendered as a CLOSED empty code block: its own closer
+/// follows immediately. Leaving it open would turn the rest of the text into
+/// code — the sanitizer would then leave its `<` unescaped, the gap this
+/// transform exists to close — and a later wide run would simply become the
+/// next opener, so the swallow would move rather than end (#1309). The element
+/// shows an empty block (the accepted degradation of a degenerate run, #1305)
+/// and everything after it is prose again.
 ///
-/// Idempotent: a line inside the cap is borrowed, so a second pass over a
-/// clamped text allocates nothing.
+/// Idempotent: a clamped opener arrives already closed and every run is inside
+/// the cap, so a second pass allocates nothing.
 fn clamp_fence_runs(text: &str) -> Cow<'_, str> {
     let lines: Vec<&str> = text.split('\n').collect();
-    // The line that opens the fence still open at the end, and its run — only
-    // an over-long one needs the synthetic closer below.
-    let mut open_at_end = None;
-    let mut fence: Option<usize> = None;
-    for (index, line) in lines.iter().enumerate() {
-        match fence {
-            Some(open) => {
-                if closes_fence(line, open) {
-                    fence = None;
-                    open_at_end = None;
-                }
-            }
-            None => {
-                if let Some(open) = opens_fence(line) {
-                    fence = Some(open);
-                    open_at_end = Some((index, open));
-                }
-            }
-        }
-    }
-    let unclosed = open_at_end.filter(|&(_, run)| run > FENCE_RUN_CAP);
     let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len() + 1);
     let mut changed = false;
-    // The open fence's (clamped) run, tracked exactly as `clean` tracks it, so
-    // "syntax" here is what the cleaner will call syntax.
+    // The open fence's run, tracked exactly as `clean` tracks it, so "syntax"
+    // here is what the cleaner will call syntax.
     let mut fence: Option<usize> = None;
-    for (index, line) in lines.iter().enumerate() {
-        let syntax = match fence {
-            Some(open) => {
-                let closes = closes_fence(line, open);
-                if closes {
-                    fence = None;
-                }
-                closes
-            }
-            None => match opens_fence(line) {
-                Some(run) => {
-                    fence = Some(run.min(FENCE_RUN_CAP));
-                    true
-                }
-                None => false,
-            },
-        };
+    for line in lines {
         let indent = leading_spaces(line);
         let run = line[indent..].chars().take_while(|c| *c == '`').count();
-        if !syntax || run <= FENCE_RUN_CAP {
-            out.push(Cow::Borrowed(*line));
-        } else {
-            changed = true;
-            out.push(Cow::Owned(format!(
+        let clamped = || {
+            Cow::Owned(format!(
                 "{}{}{}",
                 " ".repeat(indent),
                 "`".repeat(FENCE_RUN_CAP),
                 &line[indent + run..]
-            )));
-        }
-        if unclosed.is_some_and(|(unclosed_at, _)| unclosed_at == index) {
-            changed = true;
-            fence = None;
-            out.push(Cow::Owned("`".repeat(FENCE_RUN_CAP)));
+            ))
+        };
+        match fence {
+            Some(open) => {
+                if closes_fence(line, open) {
+                    fence = None;
+                    if run > FENCE_RUN_CAP {
+                        changed = true;
+                        out.push(clamped());
+                    } else {
+                        out.push(Cow::Borrowed(line));
+                    }
+                } else {
+                    // Code content: every tick is data.
+                    out.push(Cow::Borrowed(line));
+                }
+            }
+            None => match opens_fence(line) {
+                Some(_) => {
+                    if run > FENCE_RUN_CAP {
+                        changed = true;
+                        out.push(clamped());
+                        out.push(Cow::Owned("`".repeat(FENCE_RUN_CAP)));
+                    } else {
+                        fence = Some(run);
+                        out.push(Cow::Borrowed(line));
+                    }
+                }
+                None => out.push(Cow::Borrowed(line)),
+            },
         }
     }
     if changed {
@@ -2111,9 +2072,14 @@ mod tests {
         assert_eq!(chunks.len(), 1, "the clamped run is one element: {chunks:?}");
         assert_eq!(
             chunks[0].matches('`').count(),
-            2 * FENCE_RUN_CAP,
-            "both runs are clamped: {:?}",
+            4 * FENCE_RUN_CAP,
+            "each run is clamped and closed: {:?}",
             chunks[0]
+        );
+        let rendered = CardMarkdown::new().clean(&chunks[0]);
+        assert!(
+            rendered.contains("&#60;文字>"),
+            "prose behind the clamped runs is escaped: {rendered}"
         );
     }
 
@@ -2136,8 +2102,9 @@ mod tests {
         let run = "`".repeat(FENCE_RUN_CAP * 4);
         let capped = "`".repeat(FENCE_RUN_CAP);
         assert_eq!(
-            clamp_fence_runs(&format!("  {run}python\ncode\n{run}")).as_ref(),
-            format!("  {capped}python\ncode\n{capped}")
+            clamp_fence_runs(&format!("  {run}python\nb")).as_ref(),
+            format!("  {capped}python\n{capped}\nb"),
+            "the indented opener keeps its indentation and info string"
         );
     }
 
@@ -2175,12 +2142,26 @@ mod tests {
         );
     }
 
+    /// A second wide run after a clamped one must not become the next opener
+    /// and re-swallow the text: each clamped opener arrives already closed, so
+    /// the swallow ends instead of moving down the document (#1309's fixture
+    /// with two degenerate lines).
+    #[test]
+    fn a_second_wide_run_after_a_clamped_one_cannot_reopen_the_swallow() {
+        let text = format!("{}\n{}\n<foo>", "`".repeat(6_000), "`".repeat(100));
+        let cleaned = CardMarkdown::new().clean(&text);
+        assert!(
+            cleaned.contains("&#60;foo>"),
+            "text behind two clamped runs stayed code: {cleaned}"
+        );
+    }
+
     /// The fence a too-long table is wrapped in is sized from the table's
     /// longest run. A row carrying a long run must not choose a fence the
     /// splitter can no longer re-establish, so the region's runs are capped
     /// before the fence is chosen (#1309).
     #[test]
-    fn a_fenced_table_caps_the_run_that_chooses_its_fence() {
+    fn a_fenced_table_uses_a_capped_fence_and_keeps_its_row() {
         let row = format!("| {} | ok |\n", "`".repeat(3_000));
         let table = format!("| 名称 | 值 |\n|---|---|\n{row}");
         let chunks = split_construct_aware(&table, budget::CARD_ELEMENT.max);
@@ -2192,8 +2173,8 @@ mod tests {
             );
             let longest = chunk.split(|c: char| c != '`').map(str::len).max().unwrap_or(0);
             assert!(
-                longest <= FENCE_RUN_CAP,
-                "a synthesized fence outgrew the cap: {longest} ticks"
+                longest <= 3_000,
+                "the row's own run must survive the split: {longest} ticks"
             );
         }
         assert!(
@@ -2201,6 +2182,9 @@ mod tests {
             "the table is fenced at the cap: {:?}",
             chunks[0]
         );
+        // Every authored tick is still in the output: the fence adds its own.
+        let ticks: usize = chunks.iter().map(|chunk| chunk.matches('`').count()).sum();
+        assert!(ticks >= 3_000, "the row's ticks were clamped away: {ticks} ticks");
     }
 
     /// The card's real order — clean the WHOLE blob, then split — is what
@@ -2218,7 +2202,7 @@ mod tests {
             (
                 "a matched over-long fence",
                 format!("{long}\n<foo>\n{long}\n\n后的 <文字>"),
-                "<foo>",
+                "&#60;foo>",
             ),
             (
                 "an unclosed over-long fence",
