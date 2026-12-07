@@ -966,13 +966,10 @@ mod tests {
             let body = compaction_fold_body(&fact).expect("a folded body");
             // The first chunk carries no lead (only a continuation gets one), so
             // it still opens with the head of the summary; the split's markers
-            // are closers and later leads, never content. A chunk that would
-            // start a fence the element cannot close carries one escape before
-            // its run — markdown, not content — so the ticks display instead
-            // of vanishing into an empty block.
+            // are closers and later leads, never content.
             let head: String = summary.trim().chars().take(100).collect();
             assert!(
-                body[0].trim_start_matches('\\').starts_with(&head),
+                body[0].starts_with(&head),
                 "{label}: the body keeps the head of the summary: {:?}",
                 body[0].chars().take(100).collect::<String>()
             );
