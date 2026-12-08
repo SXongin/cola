@@ -1430,6 +1430,10 @@ fn delimiter_opens_macro(masked: &[u8], open: usize) -> bool {
     if name == before {
         return false;
     }
+    // A raw identifier (`r#async`) carries its `r#` into the macro's name.
+    if name >= 2 && masked[name - 1] == b'#' && masked[name - 2] == b'r' {
+        name -= 2;
+    }
     let mut bang = name;
     while bang > 0 && masked[bang - 1].is_ascii_whitespace() {
         bang -= 1;
@@ -2787,6 +2791,28 @@ mod tests {}
         let (comments, lines) = comment_ratio_parts(content, &masked(content));
         assert_eq!(lines, 12, "the real test module, not the macro, is the cut");
         assert_eq!(comments, 1, "the production comment after the macro counts");
+    }
+
+    /// A raw-identifier `macro_rules!` name (`r#async`) still marks its token
+    /// tree as a macro, so its `#[cfg(test)] mod` is not the cut.
+    #[test]
+    fn a_raw_identifier_macro_name_is_still_a_macro() {
+        let content = "\
+macro_rules! r#async {
+    () => {
+        #[cfg(test)]
+        mod marker {}
+    };
+}
+
+fn production() {}
+
+#[cfg(test)]
+mod tests {}
+";
+        let (comments, lines) = comment_ratio_parts(content, &masked(content));
+        assert_eq!(lines, 9, "the trailing test module is the cut, not the macro");
+        assert_eq!(comments, 0);
     }
 
     /// `--bless` records a lower comment ratio and refuses a higher one.
