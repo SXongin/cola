@@ -175,10 +175,15 @@ login the repo already uses — and it writes nothing:
    verdict is not counted as a round. PRs over the cap, release cuts, and
    Dependabot PRs are reported as excluded, never silently dropped.
 2. **CI wall time** — the last N completed `CI` runs, per job (median and max
-   from each job's `started_at`/`completed_at`), with the `Test` matrix legs
-   called out against their 6-minute target. The overall wall is the latest
-   attempt's job span (first job start to last job end), so GitHub's queue time
-   and the gap between rerun attempts are excluded. Cancelled runs and runs
+   from each job's `started_at`/`completed_at`). The `Test` legs print with
+   their bound (≤ 11 min on a warm cache — ADR-0110's banner); a run whose
+   `Cargo.lock` changed compiles every dependency first, so its leg reads above
+   it, and the banner's separate 4-minute execution bound comes from the job
+   log's `test result:` line rather than from this report. The overall wall is
+   the latest attempt's job span (first job start to last job end), so the wait
+   before the first job starts and the gap between rerun attempts are excluded;
+   a job acquired late still widens the span by its own start, which is why
+   that number is reported but not bounded. Cancelled runs and runs
    without an executed `Test` leg (docs-only, draft, `release/*`) are excluded,
    so the wall reported is the one a code PR pays.
 3. **Commit mix and module growth** — the `fix` and `feat` shares of the commits

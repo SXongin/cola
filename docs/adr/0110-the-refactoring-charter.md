@@ -10,6 +10,24 @@
 > table below gains its row; the paragraph that said the guard "will fail"
 > is read through this banner.
 
+> **Amended (2026-12-07, #643)**: the `Test` job's 6-minute target (§2, and
+> "The measure" below) is replaced by a measured bound — **leg ≤ 11 min on a
+> warm cache, test execution ≤ 4 min**. The measurement (#1313: 12 code runs,
+> 2026-12-06/07) shows the macOS leg's compile alone is a 6m10 median (6m42
+> excluding two same-tree reruns) of a 9m50 step, and 8m08–8m17 on a cold
+> cache, so no test-side lever can reach 6. The pool is heterogeneous — the
+> fastest observed leg is 3m53 (1m42 compile) and the slowest 14m16 — so 6 is
+> reachable on the larger hosts but not as a median, and a target the median
+> cannot hold is not a target. The run wall stays reported but is
+> not bounded: it runs from the first job's start to the last job's end, so a
+> job acquired late widens it — ADR-0099 treats that as a capacity event, not
+> a regression. These are no-regression bounds, not aspirations;
+> #643 records why the three paths below 6 (a larger runner, a split crate,
+> dropped platform coverage) were not taken. "No `nextest`" stands and now
+> carries its reason: nextest does not compile — `cargo test --no-run` is its
+> list phase — so it cannot move a compile-bound job, and its `--partition`
+> sharding rebuilds the crate in every shard.
+
 The four contracts a refactor here is settled by — code (#1109), tests (#1111),
 docs (#1112), flow (#1110) — and the segment that applies them first (#1115),
 one decision, on evidence cited from #1105–#1108.
