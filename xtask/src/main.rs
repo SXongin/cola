@@ -48,12 +48,70 @@ fn main() {
     }
 }
 
+/// Environment override for [`repo_root`], naming a checkout to treat as the
+/// repository root. A value that is not one is a loud error, not a fallthrough.
+pub(crate) const REPO_ROOT_ENV: &str = "COLA_REPO_ROOT";
+
 /// The repository root: xtask lives directly under it.
+///
+/// Resolved at **runtime**, because `env!("CARGO_MANIFEST_DIR")` is baked in at
+/// compile time: one `target/` shared between checkouts, or a worktree removed
+/// after its build, leaves the binary naming a checkout that is gone (#850).
 pub(crate) fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask lives under the repository root")
-        .to_path_buf()
+    resolve_repo_root(
+        std::env::var_os(REPO_ROOT_ENV).map(PathBuf::from),
+        std::env::current_exe().ok(),
+        std::env::current_dir().ok(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
+}
+
+/// The precedence [`repo_root`] follows. Every candidate is injected so the
+/// order is testable without touching the process environment.
+fn resolve_repo_root(
+    override_root: Option<PathBuf>,
+    exe: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    manifest_dir: &Path,
+) -> PathBuf {
+    if let Some(root) = override_root {
+        assert!(
+            is_repo_root(&root),
+            "{REPO_ROOT_ENV}={} is not a repository root: it holds no Cargo.toml \
+             next to an xtask/Cargo.toml",
+            root.display()
+        );
+        return root;
+    }
+    exe.as_deref()
+        .and_then(artifact_owner)
+        .or_else(|| cwd.as_deref().and_then(ancestor_repo_root))
+        .or_else(|| ancestor_repo_root(manifest_dir))
+        .or_else(|| manifest_dir.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| manifest_dir.to_path_buf())
+}
+
+/// The checkout that owns `exe`'s build: the `target/` directory it sits under
+/// belongs to the checkout whose artifacts it is, whatever tree compiled it.
+fn artifact_owner(exe: &Path) -> Option<PathBuf> {
+    exe.ancestors()
+        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "target"))
+        .and_then(Path::parent)
+        .filter(|root| is_repo_root(root))
+        .map(Path::to_path_buf)
+}
+
+/// The nearest ancestor of `start` that is a repository root.
+fn ancestor_repo_root(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|candidate| is_repo_root(candidate))
+        .map(Path::to_path_buf)
+}
+
+/// A repository root holds the workspace manifest and xtask's own.
+fn is_repo_root(candidate: &Path) -> bool {
+    candidate.join("Cargo.toml").is_file() && candidate.join("xtask/Cargo.toml").is_file()
 }
 
 fn run_check_commit_msg() {
@@ -251,6 +309,118 @@ mod tests {
     fn merge_and_revert_subjects_are_tolerated() {
         assert!(validate_subject("Merge branch 'main'").is_ok());
         assert!(validate_subject("Revert \"feat: add thing\"").is_ok());
+    }
+
+    /// A scratch directory removed when the test returns.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("cola-repo-root-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        /// A directory shaped like a checkout: a root carrying xtask's manifest.
+        fn checkout(&self, name: &str) -> PathBuf {
+            let root = self.0.join(name);
+            std::fs::create_dir_all(root.join("xtask")).unwrap();
+            std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+            std::fs::write(root.join("xtask/Cargo.toml"), "[package]\nname = \"xtask\"\n").unwrap();
+            root
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_override_wins() {
+        let scratch = Scratch::new("override");
+        let chosen = scratch.checkout("chosen");
+        let elsewhere = scratch.checkout("elsewhere");
+        let exe = elsewhere.join("target/debug/deps/xtask-deadbeef");
+        assert_eq!(
+            resolve_repo_root(
+                Some(chosen.clone()),
+                Some(exe),
+                Some(elsewhere.clone()),
+                &elsewhere.join("xtask")
+            ),
+            chosen
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "COLA_REPO_ROOT")]
+    fn an_override_that_is_not_a_root_is_refused() {
+        let scratch = Scratch::new("bogus");
+        let real = scratch.checkout("real");
+        resolve_repo_root(
+            Some(scratch.0.join("no-such-checkout")),
+            None,
+            Some(real),
+            Path::new("/nowhere/xtask"),
+        );
+    }
+
+    #[test]
+    fn the_artifact_owner_beats_the_cwd() {
+        let scratch = Scratch::new("artifact");
+        let owner = scratch.checkout("owner");
+        let elsewhere = scratch.checkout("elsewhere");
+        // Built in `owner`'s shared target, run once that tree is gone: the
+        // artifact still names its owner (#850).
+        let exe = owner.join("target/debug/deps/xtask-deadbeef");
+        assert_eq!(
+            resolve_repo_root(
+                None,
+                Some(exe),
+                Some(elsewhere),
+                &scratch.0.join("deleted-worktree/xtask")
+            ),
+            owner
+        );
+    }
+
+    #[test]
+    fn the_cwd_is_walked_up_from_a_nested_directory() {
+        let scratch = Scratch::new("cwd");
+        let checkout = scratch.checkout("checkout");
+        let nested = checkout.join("xtask/src");
+        std::fs::create_dir_all(&nested).unwrap();
+        // The executable sits under a `target/` that belongs to no checkout.
+        let exe = scratch.0.join("stray/target/debug/xtask");
+        assert_eq!(
+            resolve_repo_root(
+                None,
+                Some(exe),
+                Some(nested),
+                &scratch.0.join("deleted-worktree/xtask")
+            ),
+            checkout
+        );
+    }
+
+    #[test]
+    fn the_compile_time_manifest_is_the_last_resort() {
+        let scratch = Scratch::new("fallback");
+        let gone = scratch.0.join("deleted-worktree");
+        assert_eq!(resolve_repo_root(None, None, None, &gone.join("xtask")), gone);
+    }
+
+    #[test]
+    fn the_live_repository_root_resolves() {
+        let root = repo_root();
+        assert!(
+            root.join("xtask/Cargo.toml").is_file(),
+            "{} is not the repository root",
+            root.display()
+        );
     }
 
     #[test]
