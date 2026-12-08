@@ -688,6 +688,27 @@ fn percent(part: usize, whole: usize) -> f64 {
     part as f64 * 100.0 / whole as f64
 }
 
+/// The passing run's one-line report: the measured comment counter and how many
+/// files sit over the budget at baseline.
+fn comment_report(scan: &Scan) -> String {
+    let comments: usize = scan.comment_ratios.iter().map(|ratio| ratio.comments).sum();
+    let lines: usize = scan.comment_ratios.iter().map(|ratio| ratio.lines).sum();
+    let over = scan
+        .comment_ratios
+        .iter()
+        .filter(|ratio| over_comment_budget(ratio))
+        .count();
+    format!(
+        "check-structure: ok — {} comment lines of {} production lines ({:.1}%), {} file(s) over \
+         the {}% budget, all at baseline",
+        comments,
+        lines,
+        percent(comments, lines),
+        over,
+        COMMENT_BUDGET_PERCENT
+    )
+}
+
 // ---------------------------------------------------------------------------
 // The command
 // ---------------------------------------------------------------------------
@@ -778,22 +799,7 @@ pub(crate) fn cli() {
     };
     let violations = check(&scan, &previous);
     if violations.is_empty() {
-        let comments: usize = scan.comment_ratios.iter().map(|ratio| ratio.comments).sum();
-        let lines: usize = scan.comment_ratios.iter().map(|ratio| ratio.lines).sum();
-        let over = scan
-            .comment_ratios
-            .iter()
-            .filter(|ratio| over_comment_budget(ratio))
-            .count();
-        eprintln!(
-            "check-structure: ok — {} comment lines of {} production lines ({:.1}%), {} file(s) \
-             over the {}% budget, all at baseline",
-            comments,
-            lines,
-            percent(comments, lines),
-            over,
-            COMMENT_BUDGET_PERCENT
-        );
+        eprintln!("{}", comment_report(&scan));
         return;
     }
     for violation in &violations {
@@ -1422,17 +1428,15 @@ fn delimiter_opens_macro(masked: &[u8], open: usize) -> bool {
         return true;
     }
     // `macro_rules! name { … }`: the delimiter follows the rule name, which
-    // follows the macro's `!`.
+    // follows the macro's `!`. The name is any identifier token — unicode or
+    // raw (`r#async`) — so stop at whitespace or `!`, never at the ASCII
+    // identifier alphabet.
     let mut name = before;
-    while name > 0 && is_identifier_byte(masked[name - 1]) {
+    while name > 0 && !masked[name - 1].is_ascii_whitespace() && masked[name - 1] != b'!' {
         name -= 1;
     }
     if name == before {
         return false;
-    }
-    // A raw identifier (`r#async`) carries its `r#` into the macro's name.
-    if name >= 2 && masked[name - 1] == b'#' && masked[name - 2] == b'r' {
-        name -= 2;
     }
     let mut bang = name;
     while bang > 0 && masked[bang - 1].is_ascii_whitespace() {
@@ -2698,6 +2702,35 @@ fn c(x: u8) {}
         );
     }
 
+    /// The budget is a ceiling: exactly 35% passes.
+    #[test]
+    fn a_new_file_at_exactly_the_comment_budget_passes() {
+        let mut scan = Scan::default();
+        scan.comment_ratios.push(CommentRatio {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 35,
+            lines: 100,
+        });
+        assert!(check(&scan, &baseline()).is_empty());
+    }
+
+    /// The passing report names the measured counter and the over-budget count.
+    #[test]
+    fn the_passing_report_names_the_comment_counter() {
+        let mut scan = Scan::default();
+        scan.comment_ratios.push(CommentRatio {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 40,
+            lines: 100,
+        });
+        let report = comment_report(&scan);
+        assert!(
+            report.contains("40 comment lines of 100 production lines (40.0%)"),
+            "{report}"
+        );
+        assert!(report.contains("1 file(s) over the 35% budget"), "{report}");
+    }
+
     /// A baselined file may not raise its share by one comment line, while
     /// production code may grow under it.
     #[test]
@@ -2814,6 +2847,28 @@ mod tests {}
     fn a_raw_identifier_macro_name_is_still_a_macro() {
         let content = "\
 macro_rules! r#async {
+    () => {
+        #[cfg(test)]
+        mod marker {}
+    };
+}
+
+fn production() {}
+
+#[cfg(test)]
+mod tests {}
+";
+        let (comments, lines) = comment_ratio_parts(content, &masked(content));
+        assert_eq!(lines, 9, "the trailing test module is the cut, not the macro");
+        assert_eq!(comments, 0);
+    }
+
+    /// A unicode macro name (`macro_rules! π`) still marks its token tree as a
+    /// macro, so its `#[cfg(test)] mod` is not the cut.
+    #[test]
+    fn a_unicode_macro_name_is_still_a_macro() {
+        let content = "\
+macro_rules! π {
     () => {
         #[cfg(test)]
         mod marker {}

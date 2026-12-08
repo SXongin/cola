@@ -20,8 +20,9 @@ git hooks (lefthook) run the cheap subset automatically (`pre-commit`: fmt +
 `cargo xtask check-structure` is the growth ratchet (the code contract, #1109):
 a function over cognitive complexity 25 or over 100 lines, a production file over
 2,000 lines, a new `#[allow(clippy::too_many_arguments)]` without a reason and a
-tracking issue, a new `#[cfg(test)]` production site, and a `["tag"]` probe
-outside `src/feishu/card` all fail the build unless they are already in
+tracking issue, a new `#[cfg(test)]` production site, a `["tag"]` probe
+outside `src/feishu/card`, and comment lines over 35% of a production file's
+production region all fail the build unless they are already in
 `xtask/structure-baseline.json`. It only ratchets down: fix the offender and
 re-bless to record a lower baseline, never edit a value up except in a reviewed
 diff. The charter's ratchet table (`docs/adr/0110-the-refactoring-charter.md`)
