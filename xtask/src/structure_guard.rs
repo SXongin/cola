@@ -216,8 +216,14 @@ impl Baseline {
         };
         if let Some(previous) = previous {
             for old in &previous.comment_ratio {
-                let Some(current) = scan.comment_ratios.iter().find(|ratio| ratio.path == old.path) else {
-                    // The file left the production surface; its entry goes.
+                let Some(current) = scan
+                    .comment_ratios
+                    .iter()
+                    .find(|ratio| ratio.path == old.path && ratio.lines > 0)
+                else {
+                    // The file left the production surface, or its production
+                    // region is empty: a ratio needs lines, and a 0/0 entry
+                    // would silently skip the comparison.
                     continue;
                 };
                 // A file that dropped under the budget is not in the seeded
@@ -400,11 +406,16 @@ fn over_comment_budget(ratio: &CommentRatio) -> bool {
 }
 
 /// Whether `candidate`'s comment share is larger than `ceiling`'s, as exact
-/// integer arithmetic. A zero-line region has no share and cannot exceed one.
+/// integer arithmetic. A zero-line region has no share: an empty candidate
+/// cannot exceed one, and an empty ceiling is 0%, so any comment exceeds it.
 fn exceeds_comment_ratio(candidate: &CommentRatio, ceiling: &CommentRatioEntry) -> bool {
-    candidate.lines > 0
-        && ceiling.lines > 0
-        && candidate.comments * ceiling.lines > ceiling.comments * candidate.lines
+    if candidate.lines == 0 {
+        return false;
+    }
+    if ceiling.lines == 0 {
+        return candidate.comments > 0;
+    }
+    candidate.comments * ceiling.lines > ceiling.comments * candidate.lines
 }
 
 // ---------------------------------------------------------------------------
@@ -1369,11 +1380,72 @@ fn test_module_start(masked: &[u8]) -> Option<usize> {
     while let Some(found) = find(&masked[search..], CFG_TEST.as_bytes()) {
         let at = search + found;
         search = at + CFG_TEST.len();
-        if decorates_module(masked, search) {
+        // A macro's token stream is not parsed as items: a `#[cfg(test)] mod`
+        // there is not the file's test module, while a real module nested in
+        // another module still is.
+        if decorates_module(masked, search) && !inside_macro(masked, at) {
             last = Some(line_index(&starts, at) - 1);
         }
     }
     last
+}
+
+/// Whether `at` sits inside a macro's tokens — an invocation's arguments or a
+/// `macro_rules!` definition body.
+///
+/// A delimiter opens macro tokens when the token before it is `!`, or when it
+/// follows `macro_rules! <name>`. Frames inherit: everything nested inside is
+/// tokens too.
+fn inside_macro(masked: &[u8], at: usize) -> bool {
+    let mut stack: Vec<bool> = Vec::new();
+    for index in 0..at {
+        match masked[index] {
+            b'{' | b'(' | b'[' => {
+                let parent = stack.last().copied().unwrap_or(false);
+                stack.push(parent || delimiter_opens_macro(masked, index));
+            }
+            b'}' | b')' | b']' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    stack.last().copied().unwrap_or(false)
+}
+
+fn delimiter_opens_macro(masked: &[u8], open: usize) -> bool {
+    let mut before = open;
+    while before > 0 && masked[before - 1].is_ascii_whitespace() {
+        before -= 1;
+    }
+    if before > 0 && masked[before - 1] == b'!' {
+        return true;
+    }
+    // `macro_rules! name { … }`: the delimiter follows the rule name, which
+    // follows the macro's `!`.
+    let mut name = before;
+    while name > 0 && is_identifier_byte(masked[name - 1]) {
+        name -= 1;
+    }
+    if name == before {
+        return false;
+    }
+    let mut bang = name;
+    while bang > 0 && masked[bang - 1].is_ascii_whitespace() {
+        bang -= 1;
+    }
+    if bang == 0 || masked[bang - 1] != b'!' {
+        return false;
+    }
+    let mut keyword = bang - 1;
+    while keyword > 0 && masked[keyword - 1].is_ascii_whitespace() {
+        keyword -= 1;
+    }
+    const RULES: &[u8] = b"macro_rules";
+    let start = keyword.saturating_sub(RULES.len());
+    keyword >= RULES.len()
+        && masked[..keyword].ends_with(RULES)
+        && (start == 0 || !is_identifier_byte(masked[start - 1]))
 }
 
 /// Whether the attributes after a `#[cfg(test)]` lead to a `mod` item, skipping
@@ -2661,6 +2733,60 @@ fn c(x: u8) {}
             "33% would pass as a new file, so only the kept entry can fail it"
         );
         assert!(violations[0].contains("comment_ratio"), "{violations:?}");
+    }
+
+    /// A baselined file whose production region becomes empty drops its entry:
+    /// a 0/0 ceiling cannot be compared, and keeping it would skip the ratio
+    /// check when production returns.
+    #[test]
+    fn a_baselined_file_with_no_production_lines_drops_its_entry() {
+        let mut base = baseline();
+        base.comment_ratio.push(CommentRatioEntry {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 40,
+            lines: 100,
+        });
+        let mut scan = Scan::default();
+        scan.comment_ratios.push(CommentRatio {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 0,
+            lines: 0,
+        });
+        let next = Baseline::next(&scan, Some(&base)).expect("the empty region blesses");
+        assert!(next.comment_ratio.is_empty(), "a 0/0 entry cannot constrain");
+
+        scan.comment_ratios[0].comments = 50;
+        scan.comment_ratios[0].lines = 100;
+        assert_eq!(
+            check(&scan, &next).len(),
+            1,
+            "the returned file is subject to the new-file budget"
+        );
+    }
+
+    /// A `#[cfg(test)] mod` inside a macro's tokens is not the file's test
+    /// module: the later production code and comments stay in the region.
+    #[test]
+    fn a_cfg_test_module_inside_a_macro_does_not_end_the_production_region() {
+        let content = "\
+fn production() {}
+
+macro_rules! keep_tokens {
+    () => {
+        #[cfg(test)]
+        mod marker {}
+    };
+}
+
+// production comment
+fn more() {}
+
+#[cfg(test)]
+mod tests {}
+";
+        let (comments, lines) = comment_ratio_parts(content, &masked(content));
+        assert_eq!(lines, 12, "the real test module, not the macro, is the cut");
+        assert_eq!(comments, 1, "the production comment after the macro counts");
     }
 
     /// `--bless` records a lower comment ratio and refuses a higher one.
