@@ -203,7 +203,6 @@ struct QueuedWrite {
     next_attempt: tokio::time::Instant,
 }
 
-#[allow(dead_code)]
 impl QueuedWrite {
     fn new(token: u64, submission: KeyedSubmission<'_>, now: tokio::time::Instant) -> Self {
         Self {
