@@ -74,7 +74,7 @@ task forked mid-phase), never for the next session on the same work.
 
 ## Known pitfalls (learned the hard way)
 
-Each pitfall has a **slug**, and the rest of the docs cite it as *pitfall* + that
+Each *pitfall* has a **slug**, and the rest of the docs cite it as *pitfall* + that
 slug (e.g. *pitfall attach*), never by position; ADR-0084 records the convention
 and the map from the old numbers.
 
