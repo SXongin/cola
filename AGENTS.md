@@ -279,3 +279,15 @@ and the map from the old numbers.
   info envelope = V2; 200 `text/html` or 404 = V1; anything else, including 401,
   503 and a transport error, = inconclusive — is `src/opencode/generation.rs`'s,
   evidence included; `[opencode] generation` overrides it.
+- **`shared-target`** — a `target/` shared between checkouts (a
+  `CARGO_TARGET_DIR` naming another checkout, or a worktree built with
+  `--target-dir` into one) bakes the **building** checkout into every artifact
+  that reads `env!(…)`. `target/debug/xtask` carried a worktree's
+  `CARGO_MANIFEST_DIR`, so `cargo xtask release` bumped that worktree and the
+  main checkout's commit failed with "nothing to commit" (cutting 0.12.3); the
+  same leak failed 18 repository-scanning tests after the worktree was removed
+  (#850). `repo_root()` (`xtask/src/main.rs`) now resolves at runtime — override
+  `COLA_REPO_ROOT`, else the checkout owning the running binary's `target/`,
+  else a walk up from cwd — so the compile-time path is only the last resort;
+  **a new `env!` path re-opens the hole**. Inspect a suspect binary with
+  `strings target/debug/<bin> | grep -o '/[^[:space:]]*<crate>'`.
