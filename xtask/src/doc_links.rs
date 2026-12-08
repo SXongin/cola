@@ -216,10 +216,11 @@ fn doc_path_targets(line: &str, out: &mut Vec<Target>) {
 fn doc_path_token(rest: &str) -> (String, Option<String>) {
     let run_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
     let raw = &rest[..run_len];
-    // A placeholder path — `docs/agents/upstream/<id>.md`, `…#<slug>` — names no
-    // file. Skipping it also keeps a link's text and its target from being read
-    // as one path: the run ends at the link syntax below.
-    if raw.contains(['<', '>']) {
+    // A placeholder path — `docs/agents/upstream/<id>.md`, `…#<slug>` — carries
+    // a `<…>` and names no file, so it is skipped. An angle-bracket destination
+    // is not a placeholder: only its trailing `>` survives into the run and is
+    // trimmed, so `[x](<docs/agents/gone.md>)` is still checked.
+    if raw.contains('<') {
         return (String::new(), None);
     }
     let end = raw.find([']', ')', '`', '|']).unwrap_or(raw.len());
@@ -954,6 +955,29 @@ mod tests {
     }
 
     #[test]
+    fn a_placeholder_path_is_not_a_citation() {
+        let targets: Vec<Target> =
+            extract("`docs/agents/upstream/<id>.md`, `docs/agents/pitfalls.md#<slug>`")
+                .into_iter()
+                .map(|(_, target)| target)
+                .collect();
+        assert!(targets.is_empty(), "{targets:?}");
+    }
+
+    #[test]
+    fn an_angle_bracket_destination_is_still_checked() {
+        let tree = Tree::new("angle-destination");
+        tree.file("docs/note.md", "see [detail](<docs/agents/gone.md#target>)\n");
+        let findings = tree.check().findings;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].to_string().contains("docs/agents/gone.md#target"),
+            "{}",
+            findings[0]
+        );
+    }
+
+    #[test]
     fn a_shorthand_adr_list_resolves_every_number() {
         let targets: Vec<Target> = extract("ADR-0105/0106/0107")
             .into_iter()
@@ -1090,21 +1114,28 @@ mod tests {
     }
 
     /// The detail file and the index are two views of one slug set: a moved,
-    /// renamed or added section must be matched in `AGENTS.md` and vice versa.
+    /// renamed or added section must be matched in `AGENTS.md` and vice versa,
+    /// and a duplicated heading must not collapse into the set.
     #[test]
     fn the_pitfalls_detail_file_has_one_section_per_slug() {
         let root = crate::repo_root();
         let slugs = pitfall_slugs(&root).expect("the repository index must parse");
         let content = std::fs::read_to_string(root.join(PITFALL_DETAIL_DOC))
             .expect("the pitfalls detail file must be readable");
-        let sections: BTreeSet<String> = content
+        let sections: Vec<String> = content
             .lines()
             .filter_map(|line| line.strip_prefix("## "))
             .map(|heading| heading.trim().to_string())
             .collect();
         assert_eq!(
-            sections, slugs,
-            "each slug needs exactly one `## <slug>` section, and no section may lack a slug"
+            sections.len(),
+            slugs.len(),
+            "each slug needs exactly one `## <slug>` section"
+        );
+        let unique: BTreeSet<String> = sections.into_iter().collect();
+        assert_eq!(
+            unique, slugs,
+            "every `##` heading names a slug, and every slug has one"
         );
     }
 
