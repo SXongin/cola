@@ -1424,7 +1424,7 @@ fn delimiter_opens_macro(masked: &[u8], open: usize) -> bool {
     while before > 0 && masked[before - 1].is_ascii_whitespace() {
         before -= 1;
     }
-    if before > 0 && masked[before - 1] == b'!' {
+    if before > 0 && masked[before - 1] == b'!' && ends_with_identifier(masked, before - 1) {
         return true;
     }
     // `macro_rules! name { … }`: the delimiter follows the rule name, which
@@ -1454,6 +1454,15 @@ fn delimiter_opens_macro(masked: &[u8], open: usize) -> bool {
     keyword >= RULES.len()
         && masked[..keyword].ends_with(RULES)
         && (start == 0 || !is_identifier_byte(masked[start - 1]))
+}
+
+/// Whether the char ending just before `end` can end an identifier or path —
+/// the token a macro invocation's `!` follows (`name!`, `path::name!`, `π!`).
+fn ends_with_identifier(masked: &[u8], end: usize) -> bool {
+    String::from_utf8_lossy(&masked[..end])
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch == '_' || ch.is_alphanumeric())
 }
 
 /// Whether the attributes after a `#[cfg(test)]` lead to a `mod` item, skipping
@@ -1508,7 +1517,7 @@ fn decorates_module(masked: &[u8], mut at: usize) -> bool {
             }
         }
     }
-    masked[at..].starts_with(b"mod") && masked.get(at + 3).is_none_or(|byte| !is_identifier_byte(*byte))
+    masked[at..].starts_with(b"mod") && masked.get(at + 3).is_some_and(|byte| byte.is_ascii_whitespace())
 }
 
 /// The `#[cfg(test)]` lines of one production file, 1-based.
@@ -2883,6 +2892,50 @@ mod tests {}
         let (comments, lines) = comment_ratio_parts(content, &masked(content));
         assert_eq!(lines, 9, "the trailing test module is the cut, not the macro");
         assert_eq!(comments, 0);
+    }
+
+    /// A unicode macro name that starts with `mod` (`modé!`) is not the `mod`
+    /// keyword, so it does not end the production region.
+    #[test]
+    fn a_unicode_macro_name_after_the_mod_prefix_is_not_a_module() {
+        let content = "\
+fn production() {}
+
+#[cfg(test)]
+modé!();
+
+// after the macro
+fn more() {}
+";
+        let (comments, lines) = comment_ratio_parts(content, &masked(content));
+        assert_eq!(lines, 7, "no test module here, so the whole file is production");
+        assert_eq!(comments, 1);
+    }
+
+    /// `!{ … }` is a unary block, not a macro: a `#[cfg(test)] mod` inside it
+    /// is a real module and ends the region.
+    #[test]
+    fn unary_not_before_a_block_still_exposes_its_test_module() {
+        let content = "\
+fn production() {}
+
+fn value() -> bool {
+    let _b = !{
+        #[cfg(test)]
+        mod tests {}
+        false
+    };
+    true
+}
+
+// tail
+fn more() {}
+";
+        assert_eq!(
+            test_module_start(&masked(content)),
+            Some(4),
+            "the module inside the block is the cut"
+        );
     }
 
     /// `--bless` records a lower comment ratio and refuses a higher one.
