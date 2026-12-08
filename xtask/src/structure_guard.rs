@@ -2665,7 +2665,7 @@ fn c(x: u8) {}
         assert_eq!(check(&scan, &base).len(), 1, "past the headroom fails");
     }
 
-    /// The comment budget: a new file over 35% fails and one under it passes.
+    /// A new file over the comment budget fails.
     #[test]
     fn a_new_file_over_the_comment_budget_fails() {
         let mut scan = Scan::default();
@@ -2678,9 +2678,24 @@ fn c(x: u8) {}
         assert_eq!(violations.len(), 1, "{violations:?}");
         assert!(violations[0].contains("comment_ratio"), "{violations:?}");
         assert!(violations[0].contains("36.0%"), "{violations:?}");
+    }
 
-        scan.comment_ratios[0].comments = 34;
+    /// A new file under the comment budget passes without an entry.
+    #[test]
+    fn a_new_file_under_the_comment_budget_passes() {
+        let mut scan = Scan::default();
+        scan.comment_ratios.push(CommentRatio {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 34,
+            lines: 100,
+        });
         assert!(check(&scan, &baseline()).is_empty());
+        assert!(
+            Baseline::next(&scan, None)
+                .expect("a fresh baseline seeds")
+                .comment_ratio
+                .is_empty()
+        );
     }
 
     /// A baselined file may not raise its share by one comment line, while
