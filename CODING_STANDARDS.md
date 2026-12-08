@@ -103,10 +103,16 @@ Follow Conventional Commits — see `CONTRIBUTING.md`. The format is enforced by
   field) stays its module's own constant and is wrapped at the call site as
   `SurfaceBudget::chars(…)` — never a bare number. Run lifecycle has one owner,
   not four homes.
-- **A comment carries an invariant, a wire/why trap, or an API contract the
-  signature cannot express.** A bare pointer (an issue, an ADR) is fine; a
+- **A production file budgets its comments.** Comment lines are ≤ 35% of the
+  file's production lines; a baselined file may only go down. A module `//!` is
+  ≤ 40 lines; a `///` states an invariant, a why, or a wire trap the signature
+  cannot express — a field or variant gets one only where its name does not
+  carry the contract. A batch-level review/spec pointer belongs in the module
+  header once, not on every item. A bare pointer (an issue, an ADR) is fine; a
   retelling of the code is not — the docs contract found ~38% pure restatement
-  in the largest modules (#1107).
+  in the largest modules (#1107). `check-structure` enforces the ratio, seeded
+  from the tree with `--bless` and ratcheted down (#1316); the 40-line cap and
+  the intent test stay review-only.
 - **Use the glossary's vocabulary** (`GLOSSARY.md`): say *Bridge*, *Platform*,
   *Backend*, *Shared Store*, *Owned Server*, *Coexistent Server*, *Session*,
   *Card* — not synonyms the glossary explicitly avoids.

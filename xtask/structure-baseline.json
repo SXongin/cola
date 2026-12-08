@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "functions": [
     {
       "path": "src/bridge/card_action/dir.rs",
@@ -1447,5 +1447,317 @@
       "count": 1
     }
   ],
-  "tag_probes": []
+  "tag_probes": [],
+  "comment_ratio": [
+    {
+      "path": "src/backend/file_content.rs",
+      "comments": 72,
+      "lines": 172
+    },
+    {
+      "path": "src/backend/lifecycle.rs",
+      "comments": 221,
+      "lines": 401
+    },
+    {
+      "path": "src/backend/mod.rs",
+      "comments": 643,
+      "lines": 1118
+    },
+    {
+      "path": "src/backend/runs/ending.rs",
+      "comments": 80,
+      "lines": 180
+    },
+    {
+      "path": "src/backend/runs/mod.rs",
+      "comments": 19,
+      "lines": 25
+    },
+    {
+      "path": "src/backend/runs/store.rs",
+      "comments": 41,
+      "lines": 60
+    },
+    {
+      "path": "src/backend/transcript.rs",
+      "comments": 1107,
+      "lines": 2695
+    },
+    {
+      "path": "src/backend/turn_diff.rs",
+      "comments": 25,
+      "lines": 59
+    },
+    {
+      "path": "src/backend/types.rs",
+      "comments": 466,
+      "lines": 1177
+    },
+    {
+      "path": "src/bridge/chain/decision.rs",
+      "comments": 327,
+      "lines": 553
+    },
+    {
+      "path": "src/bridge/chain/delivered.rs",
+      "comments": 56,
+      "lines": 138
+    },
+    {
+      "path": "src/bridge/chain/reconcile.rs",
+      "comments": 824,
+      "lines": 2210
+    },
+    {
+      "path": "src/bridge/chain/records.rs",
+      "comments": 837,
+      "lines": 2268
+    },
+    {
+      "path": "src/bridge/chain/reply.rs",
+      "comments": 17,
+      "lines": 39
+    },
+    {
+      "path": "src/bridge/core.rs",
+      "comments": 349,
+      "lines": 823
+    },
+    {
+      "path": "src/bridge/external.rs",
+      "comments": 777,
+      "lines": 2170
+    },
+    {
+      "path": "src/bridge/failure_latch.rs",
+      "comments": 32,
+      "lines": 75
+    },
+    {
+      "path": "src/bridge/handles/card_map.rs",
+      "comments": 104,
+      "lines": 180
+    },
+    {
+      "path": "src/bridge/poll.rs",
+      "comments": 49,
+      "lines": 98
+    },
+    {
+      "path": "src/bridge/request/mod.rs",
+      "comments": 19,
+      "lines": 24
+    },
+    {
+      "path": "src/bridge/runtime.rs",
+      "comments": 287,
+      "lines": 649
+    },
+    {
+      "path": "src/bridge/session_gates.rs",
+      "comments": 102,
+      "lines": 242
+    },
+    {
+      "path": "src/bridge/snapshot.rs",
+      "comments": 106,
+      "lines": 259
+    },
+    {
+      "path": "src/bridge/span.rs",
+      "comments": 54,
+      "lines": 154
+    },
+    {
+      "path": "src/bridge/tasks/handle.rs",
+      "comments": 150,
+      "lines": 262
+    },
+    {
+      "path": "src/bridge/tasks/mod.rs",
+      "comments": 60,
+      "lines": 70
+    },
+    {
+      "path": "src/bridge/tasks/model.rs",
+      "comments": 195,
+      "lines": 388
+    },
+    {
+      "path": "src/bridge/tasks/state.rs",
+      "comments": 124,
+      "lines": 261
+    },
+    {
+      "path": "src/bridge/turn/admission.rs",
+      "comments": 24,
+      "lines": 52
+    },
+    {
+      "path": "src/bridge/turn/disposition.rs",
+      "comments": 128,
+      "lines": 232
+    },
+    {
+      "path": "src/bridge/turn/flush.rs",
+      "comments": 662,
+      "lines": 1770
+    },
+    {
+      "path": "src/bridge/turn/follow.rs",
+      "comments": 105,
+      "lines": 206
+    },
+    {
+      "path": "src/bridge/turn/mod.rs",
+      "comments": 2328,
+      "lines": 5672
+    },
+    {
+      "path": "src/bridge/turn/ownership.rs",
+      "comments": 271,
+      "lines": 526
+    },
+    {
+      "path": "src/bridge/turn/render.rs",
+      "comments": 1455,
+      "lines": 4058
+    },
+    {
+      "path": "src/bridge/turn/settle.rs",
+      "comments": 161,
+      "lines": 397
+    },
+    {
+      "path": "src/bridge/turn/state.rs",
+      "comments": 2743,
+      "lines": 6650
+    },
+    {
+      "path": "src/bridge/turn/wake.rs",
+      "comments": 749,
+      "lines": 1588
+    },
+    {
+      "path": "src/bridge/turn_diff.rs",
+      "comments": 42,
+      "lines": 73
+    },
+    {
+      "path": "src/codex/error.rs",
+      "comments": 70,
+      "lines": 182
+    },
+    {
+      "path": "src/codex/mod.rs",
+      "comments": 22,
+      "lines": 45
+    },
+    {
+      "path": "src/error.rs",
+      "comments": 87,
+      "lines": 187
+    },
+    {
+      "path": "src/feishu/card/budget.rs",
+      "comments": 87,
+      "lines": 182
+    },
+    {
+      "path": "src/feishu/card/clip.rs",
+      "comments": 36,
+      "lines": 101
+    },
+    {
+      "path": "src/feishu/card/compaction.rs",
+      "comments": 184,
+      "lines": 373
+    },
+    {
+      "path": "src/feishu/card/ledger.rs",
+      "comments": 297,
+      "lines": 678
+    },
+    {
+      "path": "src/feishu/card/mod.rs",
+      "comments": 303,
+      "lines": 626
+    },
+    {
+      "path": "src/feishu/card/shell.rs",
+      "comments": 244,
+      "lines": 645
+    },
+    {
+      "path": "src/feishu/card/skill.rs",
+      "comments": 116,
+      "lines": 249
+    },
+    {
+      "path": "src/feishu/card/tool_view/liveness.rs",
+      "comments": 53,
+      "lines": 142
+    },
+    {
+      "path": "src/feishu/card/tool_view/mod.rs",
+      "comments": 23,
+      "lines": 27
+    },
+    {
+      "path": "src/feishu/card/turn_diff.rs",
+      "comments": 54,
+      "lines": 105
+    },
+    {
+      "path": "src/feishu/card/vocab.rs",
+      "comments": 84,
+      "lines": 210
+    },
+    {
+      "path": "src/feishu/delivery.rs",
+      "comments": 731,
+      "lines": 1786
+    },
+    {
+      "path": "src/feishu/delivery/observer.rs",
+      "comments": 257,
+      "lines": 634
+    },
+    {
+      "path": "src/opencode/discovery.rs",
+      "comments": 677,
+      "lines": 1894
+    },
+    {
+      "path": "src/opencode/mod.rs",
+      "comments": 15,
+      "lines": 36
+    },
+    {
+      "path": "src/opencode/strategy.rs",
+      "comments": 132,
+      "lines": 345
+    },
+    {
+      "path": "src/opencode/transport.rs",
+      "comments": 70,
+      "lines": 195
+    },
+    {
+      "path": "src/opencode/v1/mod.rs",
+      "comments": 19,
+      "lines": 46
+    },
+    {
+      "path": "src/opencode/v1/wire/mod.rs",
+      "comments": 78,
+      "lines": 214
+    },
+    {
+      "path": "src/opencode/v2/mod.rs",
+      "comments": 32,
+      "lines": 60
+    }
+  ]
 }

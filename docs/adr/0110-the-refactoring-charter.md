@@ -28,6 +28,15 @@
 > list phase — so it cannot move a compile-bound job, and its `--partition`
 > sharding rebuilds the crate in every shard.
 
+> **Amended (2026-12-08, #1316)**: the comment rule is no longer wholly
+> review-only. A production file's comment lines are budgeted at 35% of its
+> production region, baselined per file and ratcheted down by
+> `check-structure`; the 40-line module-doc cap and the intent test stay
+> review-only. #1071 measured 29.2% (47,430 comment lines) and #1107 found
+> ~38% of the docs to be restatement, which is the measurement ticket the
+> paragraph below asks for. The ratchet table and the review-only list read
+> through this banner.
+
 The four contracts a refactor here is settled by — code (#1109), tests (#1111),
 docs (#1112), flow (#1110) — and the segment that applies them first (#1115),
 one decision, on evidence cited from #1105–#1108.
@@ -54,8 +63,9 @@ comments are ~38% pure restatement (#1107).
 A production function over cognitive complexity 25 or 100 lines, a production
 file over 2,000 lines (or 10% over its baselined size), a new
 `#[allow(clippy::too_many_arguments)]` without a reason and a tracking issue, a
-new `#[cfg(test)]` production site, and a `["tag"]` card probe outside
-`src/feishu/card` all fail `check-structure` unless already in
+new `#[cfg(test)]` production site, a `["tag"]` card probe outside
+`src/feishu/card`, and a production file's comment lines over 35% of its
+production region all fail `check-structure` unless already in
 `xtask/structure-baseline.json`. It ratchets down only: `--bless` lowers and
 refuses an upward value, and an entry is identified by its function's body, so a
 rename or a move is not new growth and a same-score replacement still is.
@@ -114,7 +124,7 @@ What a guard decides, and what only a reviewer can:
 | Rule | Enforced by |
 |---|---|
 | formatting, lints (`-D warnings`) | `cargo fmt --all -- --check`, `cargo clippy` |
-| the growth ratchet's five counters (decision 1) | `check-structure` |
+| the growth ratchet's six counters (decision 1) | `check-structure` |
 | V1 route/field literals outside the V1 strategy | `check-generation` |
 | `crate::opencode` outside the adapter | `check-client-seam` |
 | fixture formatting | `check-fixture-format` |
@@ -128,7 +138,8 @@ banner count; the banner rule stays reviewable until something enforces it.
 
 Review-only, because a predicate cannot decide them: the one-behaviour test
 rule and its exceptions; a new `Option<&Gate>` or `*_for_test` production
-branch (the counter sees only `#[cfg(test)]`); the comment rule; the 150-line
+branch (the counter sees only `#[cfg(test)]`); the comment rule's 40-line
+module cap and intent test (its 35% ratio is a guard, §1); the 150-line
 ADR cap; the fold conditions; over-defense against guards for impossible inputs
 (a finding, never a block); the gate's round policy; the no-diff-cap rule;
 measure-don't-assert; a feature cut waiting on user evidence; boy-scout
