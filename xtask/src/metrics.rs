@@ -2,10 +2,11 @@
 //!
 //! ADR-0110 names the numbers that decide whether the refactoring worked: the
 //! median blocking gate rounds for a ≤300-line change, CI wall time (the
-//! `Test` job's 6-minute target), and the `fix` commit share with every module
-//! over 2,000 production lines. This command prints them from `gh` and the
-//! local tree only — no service and no token beyond the `gh` login the repo
-//! already uses — and it writes nothing.
+//! `Test` job's measured bound — leg ≤ 11 min, test execution ≤ 4 min; the
+//! charter's banner carries the evidence), and the `fix` commit share with
+//! every module over 2,000 production lines. This command prints them from
+//! `gh` and the local tree only — no service and no token beyond the `gh`
+//! login the repo already uses — and it writes nothing.
 //!
 //! Sources: a gate round is a comment the review workflow
 //! (`github-actions`) posted whose last non-blank line carries the gate's
@@ -469,7 +470,7 @@ fn ci_wall(limit: usize) -> Result<WallReport, String> {
 /// Fold one run's latest-attempt jobs into `report`, returning whether the run
 /// was a code run. A docs-only/draft/release run still dispatches the `Test`
 /// matrix with every step skipped; only an executed test step makes its wall
-/// part of the sample the charter's 6-minute target measures.
+/// part of the sample the charter's bound measures (ADR-0110's banner).
 fn accumulate_wall(report: &mut WallReport, jobs: &[JobRow]) -> bool {
     if !executed_test_leg(jobs) {
         return false;
@@ -546,19 +547,46 @@ fn job_span(jobs: &[JobRow]) -> Option<i64> {
     Some((end - start).max(0))
 }
 
-fn print_wall(report: &WallReport, requested: usize) {
-    println!("\nCI wall — last {requested} completed CI runs");
+/// The `Test` leg's bound on a warm cache, in whole minutes (ADR-0110's banner).
+const TEST_LEG_BOUND_MIN: i64 = 11;
+
+/// The run-wall line. Split out of [`print_wall`] so a test pins what the
+/// report promises: the span's definition, and that it carries no bound.
+fn overall_wall_line(median: f64, max: f64, runs: usize) -> String {
+    format!(
+        "  overall wall (latest attempt, first job start → last job end): median {} · max {} over \
+         {runs} code run(s) — not bounded: a late-acquired job widens it (ADR-0099)",
+        duration(median),
+        duration(max)
+    )
+}
+
+/// The `Test` legs' line: their medians only. `None` when no leg executed, so
+/// the caller prints nothing.
+fn test_legs_line(legs: &[String]) -> Option<String> {
+    (!legs.is_empty()).then(|| format!("  Test legs: {}", legs.join(" · ")))
+}
+
+/// The bound the legs are judged against, and the condition it holds under: the
+/// sample mixes warm and cold runs, and a cold one (a changed `Cargo.lock`)
+/// compiles every dependency before a test starts.
+fn test_leg_bound_line() -> String {
+    format!(
+        "  bound: ≤ {TEST_LEG_BOUND_MIN}m per leg on a warm cache; a run whose `Cargo.lock` changed \
+         compiles cold and reads above it"
+    )
+}
+
+/// Every line of the wall report, in print order. Split out of [`print_wall`]
+/// so a test exercises the whole report rather than a helper the printer might
+/// stop calling.
+fn wall_lines(report: &WallReport, requested: usize) -> Vec<String> {
+    let mut lines = vec![format!("\nCI wall — last {requested} completed CI runs")];
     if let Some(median) = median(&report.overall.iter().map(|s| *s as f64).collect::<Vec<_>>()) {
         let max = report.overall.iter().copied().max().unwrap_or_default();
-        println!(
-            "  overall wall (latest attempt, queue excluded): median {} · max {} over {} code \
-             run(s) — target ≤ 6m",
-            duration(median),
-            duration(max as f64),
-            report.runs
-        );
+        lines.push(overall_wall_line(median, max as f64, report.runs));
     } else {
-        println!("  no sampled run executed a code job");
+        lines.push("  no sampled run executed a code job".to_string());
     }
     let test_legs: Vec<String> = report
         .jobs
@@ -569,30 +597,41 @@ fn print_wall(report: &WallReport, requested: usize) {
                 .map(|median| format!("{name} {}", duration(median)))
         })
         .collect();
-    if !test_legs.is_empty() {
-        println!("  Test legs: {} — target ≤ 6m each", test_legs.join(" · "));
+    if let Some(line) = test_legs_line(&test_legs) {
+        lines.push(line);
+        lines.push(test_leg_bound_line());
     }
     if !report.jobs.is_empty() {
-        println!("  {:<30} {:>5} {:>10} {:>10}", "job", "runs", "median", "max");
+        lines.push(format!(
+            "  {:<30} {:>5} {:>10} {:>10}",
+            "job", "runs", "median", "max"
+        ));
         for (name, samples) in &report.jobs {
             let values: Vec<f64> = samples.iter().map(|s| *s as f64).collect();
             let Some(median) = median(&values) else {
                 continue;
             };
             let max = samples.iter().copied().max().unwrap_or_default();
-            println!(
+            lines.push(format!(
                 "  {:<30} {:>5} {:>10} {:>10}",
                 name,
                 samples.len(),
                 duration(median),
                 duration(max as f64)
-            );
+            ));
         }
     }
-    println!(
+    lines.push(format!(
         "  excluded: {} cancelled, {} without an executed Test leg",
         report.cancelled, report.no_code
-    );
+    ));
+    lines
+}
+
+fn print_wall(report: &WallReport, requested: usize) {
+    for line in wall_lines(report, requested) {
+        println!("{line}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1104,6 +1143,37 @@ mod tests {
             None,
             "a cancelled job adds no per-job sample"
         );
+    }
+
+    #[test]
+    fn the_wall_report_names_the_bound_and_the_span_it_carries() {
+        let jobs = parse_jobs(&project(RECORDED_JOBS)).expect("the projected jobs parse");
+        let latest = latest_attempt(jobs);
+        let mut report = WallReport::empty();
+        assert!(accumulate_wall(&mut report, &latest));
+
+        let lines = wall_lines(&report, 1).join("\n");
+        assert!(
+            lines.contains("Test legs: Test (ubuntu-latest)"),
+            "the legs report their median: {lines}"
+        );
+        assert!(
+            lines.contains("bound: ≤ 11m per leg on a warm cache"),
+            "the charter's bound and its qualifier must survive a revert: {lines}"
+        );
+        assert!(
+            lines.contains("a run whose `Cargo.lock` changed compiles cold"),
+            "the sample mixes cold runs, so the bound names its condition: {lines}"
+        );
+        assert!(
+            lines.contains("first job start → last job end"),
+            "the span's definition is what makes the number readable: {lines}"
+        );
+        assert!(
+            lines.contains("not bounded"),
+            "the run wall carries no target: {lines}"
+        );
+        assert_eq!(test_legs_line(&[]), None, "no executed leg prints nothing");
     }
 
     #[test]
