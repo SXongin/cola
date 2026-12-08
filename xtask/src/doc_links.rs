@@ -336,10 +336,11 @@ fn has_traversal(path: &str) -> bool {
 
 /// The GitHub-style anchors of a Markdown document's ATX headings, so a
 /// `path#anchor` citation can be resolved. Only the form the docs use is
-/// modelled: lowercase text, whitespace to hyphens, and everything but letters,
-/// digits, `-` and `_` dropped (inline backticks included). A fence opens only
-/// at up to three spaces, closes on the same marker character at least as long,
-/// and hides every heading between; four-space-indented code is not a fence.
+/// modelled: lowercase text, whitespace to hyphens, everything but letters,
+/// digits, `-` and `_` dropped (inline backticks included), and a repeated
+/// heading suffixed `-1`, `-2`, … as GitHub does. A fence opens only at up to
+/// three spaces, closes on the same marker character at least as long, and
+/// hides every heading between; four-space-indented code is not a fence.
 fn document_anchors(content: &str) -> BTreeSet<String> {
     let mut anchors = BTreeSet::new();
     let mut fence: Option<(char, usize)> = None;
@@ -359,11 +360,27 @@ fn document_anchors(content: &str) -> BTreeSet<String> {
         }
         if let Some(marker) = marker {
             fence = Some(marker);
-        } else {
-            anchors.extend(heading_anchor(line));
+        } else if let Some(base) = heading_anchor(line) {
+            insert_anchor(&base, &mut anchors);
         }
     }
     anchors
+}
+
+/// GitHub's duplicate-heading suffix: the first `setup` stays `setup`, the next
+/// becomes `setup-1`, and a candidate already taken (a literal `setup-1`) is
+/// skipped.
+fn insert_anchor(base: &str, anchors: &mut BTreeSet<String>) {
+    if anchors.insert(base.to_string()) {
+        return;
+    }
+    let mut suffix = 1;
+    loop {
+        if anchors.insert(format!("{base}-{suffix}")) {
+            return;
+        }
+        suffix += 1;
+    }
 }
 
 /// The marker run of a code fence: three or more of the same backtick or tilde.
@@ -1131,6 +1148,14 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_heading_anchor_resolves() {
+        let tree = Tree::new("duplicate-heading");
+        tree.file("docs/agents/note.md", "# Note\n\n## Setup\n\n## Setup\n");
+        tree.file("docs/note.md", "see `docs/agents/note.md#setup-1`\n");
+        assert!(tree.check().findings.is_empty(), "{:?}", tree.check().findings);
+    }
+
+    #[test]
     fn heading_anchors_drop_inline_markup_and_punctuation() {
         assert_eq!(
             heading_anchor("## card-repaints").as_deref(),
@@ -1171,6 +1196,15 @@ mod tests {
     fn an_indented_fence_does_not_hide_a_heading() {
         let anchors = document_anchors("    ```\n## real\n");
         assert!(anchors.contains("real"), "{anchors:?}");
+    }
+
+    #[test]
+    fn duplicate_headings_get_the_github_suffix() {
+        let anchors = document_anchors("## Setup\n\n## Setup\n\n## Setup\n");
+        assert_eq!(
+            anchors,
+            BTreeSet::from(["setup".to_string(), "setup-1".to_string(), "setup-2".to_string(),])
+        );
     }
 
     #[test]
