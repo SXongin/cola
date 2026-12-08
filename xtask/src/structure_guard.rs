@@ -216,25 +216,27 @@ impl Baseline {
         };
         if let Some(previous) = previous {
             for old in &previous.comment_ratio {
-                let Some(current) = scan
-                    .comment_ratios
-                    .iter()
-                    .find(|ratio| ratio.path == old.path && ratio.lines > 0)
-                else {
-                    // The file left the production surface, or its production
-                    // region is empty: a ratio needs lines, and a 0/0 entry
-                    // would silently skip the comparison.
+                let Some(current) = scan.comment_ratios.iter().find(|ratio| ratio.path == old.path) else {
+                    // The file left the production surface; its entry goes.
                     continue;
                 };
+                if next.comment_ratio.iter().any(|entry| entry.path == current.path) {
+                    continue;
+                }
                 // A file that dropped under the budget is not in the seeded
-                // list, but its entry stays as the stricter ceiling.
-                if !next.comment_ratio.iter().any(|entry| entry.path == current.path) {
-                    next.comment_ratio.push(CommentRatioEntry {
+                // list, but its entry stays as the stricter ceiling. An empty
+                // production region has no ratio of its own, so its last
+                // non-empty ceiling is carried unchanged — never 0/0, which
+                // could not be compared.
+                next.comment_ratio.push(if current.lines == 0 {
+                    old.clone()
+                } else {
+                    CommentRatioEntry {
                         path: current.path.clone(),
                         comments: current.comments,
                         lines: current.lines,
-                    });
-                }
+                    }
+                });
             }
             for file in &mut next.files {
                 if let Some(old) = previous.files.iter().find(|old| old.path == file.path) {
@@ -1362,11 +1364,6 @@ fn production_lines_masked(content: &str, masked: &[u8]) -> usize {
 
 /// A production file's comment budget numbers: its comment lines and the
 /// production lines they are measured against.
-///
-/// The production region ends at the last `#[cfg(test)]` that decorates a
-/// module. An item-level `#[cfg(test)]` helper is test code too, but it must
-/// not end the region: #1071's first measurement cut at the first attribute
-/// and undercounted production by ~66k lines.
 pub(crate) fn comment_ratio_parts(content: &str, masked: &[u8]) -> (usize, usize) {
     let cut = test_module_start(masked).unwrap_or(content.lines().count());
     let production: Vec<&str> = content.lines().take(cut).collect();
@@ -2796,15 +2793,14 @@ fn c(x: u8) {}
         assert!(violations[0].contains("comment_ratio"), "{violations:?}");
     }
 
-    /// A baselined file whose production region becomes empty drops its entry:
-    /// a 0/0 ceiling cannot be compared, and keeping it would skip the ratio
-    /// check when production returns.
+    /// A baselined file whose production region is empty keeps its last
+    /// non-empty ceiling; restoring at 34% must not pass as a new file.
     #[test]
-    fn a_baselined_file_with_no_production_lines_drops_its_entry() {
+    fn a_baselined_file_with_no_production_lines_keeps_its_ceiling() {
         let mut base = baseline();
         base.comment_ratio.push(CommentRatioEntry {
             path: "src/bridge/x.rs".to_string(),
-            comments: 40,
+            comments: 30,
             lines: 100,
         });
         let mut scan = Scan::default();
@@ -2814,14 +2810,19 @@ fn c(x: u8) {}
             lines: 0,
         });
         let next = Baseline::next(&scan, Some(&base)).expect("the empty region blesses");
-        assert!(next.comment_ratio.is_empty(), "a 0/0 entry cannot constrain");
+        assert_eq!(next.comment_ratio.len(), 1, "the last ceiling is carried");
+        assert_eq!(next.comment_ratio[0].comments, 30);
+        assert_eq!(next.comment_ratio[0].lines, 100);
 
-        scan.comment_ratios[0].comments = 50;
-        scan.comment_ratios[0].lines = 100;
+        scan.comment_ratios[0] = CommentRatio {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 34,
+            lines: 100,
+        };
         assert_eq!(
             check(&scan, &next).len(),
             1,
-            "the returned file is subject to the new-file budget"
+            "34% is under 35% but above the carried 30% ceiling"
         );
     }
 
@@ -3390,6 +3391,12 @@ unsafe impl Send for Thing {
     fn the_committed_baseline_matches_the_tree() {
         let root = crate::repo_root();
         let scan = scan_sources(&root).expect("the tree is readable");
+        assert!(
+            scan.comment_ratios
+                .iter()
+                .any(|ratio| ratio.path == "src/bridge/turn/state.rs" && ratio.comments > 0),
+            "the scan must measure comment ratios for production files"
+        );
         let text = std::fs::read_to_string(root.join(BASELINE_REL)).expect("the baseline exists");
         let baseline: Baseline = serde_json::from_str(&text).expect("the baseline parses");
         let violations = check(&scan, &baseline);
