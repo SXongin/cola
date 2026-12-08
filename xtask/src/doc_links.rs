@@ -127,6 +127,9 @@ pub(crate) struct Report {
     pub(crate) findings: Vec<Finding>,
     pub(crate) warnings: Vec<String>,
     pub(crate) checked: usize,
+    /// How many pitfall citations were resolved, so a test can prove the pitfall
+    /// pass ran: the doc targets alone clear [`Report::checked`]'s floor.
+    pub(crate) pitfall_refs: usize,
 }
 
 /// Extract every citation in `content`, one entry per line, deduplicated within
@@ -717,12 +720,12 @@ pub(crate) fn check_tree(root: &Path) -> Result<Report, String> {
             .extend(dangling(root, &adrs, &source.path, &targets));
         let (findings, checked) = pitfall_findings(&source.path, &source.content, &slugs);
         report.findings.extend(findings);
-        report.checked += checked;
+        report.pitfall_refs += checked;
     }
     for source in &code {
         let (findings, checked) = pitfall_findings(&source.path, &source.content, &slugs);
         report.findings.extend(findings);
-        report.checked += checked;
+        report.pitfall_refs += checked;
     }
     Ok(report)
 }
@@ -1482,6 +1485,11 @@ mod tests {
             report.checked > 1_000,
             "only {} citations were checked — the scan is not reading the docs",
             report.checked
+        );
+        assert!(
+            report.pitfall_refs > 40,
+            "only {} pitfall citations were resolved — the pitfall pass is not running",
+            report.pitfall_refs
         );
         assert!(
             report.findings.is_empty(),
