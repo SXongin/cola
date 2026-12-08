@@ -242,10 +242,11 @@ translated and never compared; a source edit that adds or removes structure
 fails CI until the translation follows.
 
 `cargo xtask check-doc-links` is the doc-link guard: it resolves every
-`ADR-NNNN`, `docs/research/…` / `docs/reference/…` path and `src/…:line` pin
-cited from `docs/`, `AGENTS.md`, `GLOSSARY.md`, `CONTRIBUTING.md` and
-`CODING_STANDARDS.md`, and fails with the citing file and line on a dead one. A
-pin is checked for existence and range, never for the statement at the line.
+`ADR-NNNN`, `docs/research/…` / `docs/reference/…` / `docs/agents/…` path
+(including an in-page `#anchor`) and `src/…:line` pin cited from `docs/`,
+`AGENTS.md`, `GLOSSARY.md`, `CONTRIBUTING.md` and `CODING_STANDARDS.md`, and
+fails with the citing file and line on a dead one. A pin is checked for
+existence and range, never for the statement at the line.
 `docs/research/` is dated evidence: its ADR and doc-path citations are checked,
 but its `src/…:line` pins are left as written, because the files they name have
 since moved by ordinary refactoring. It also warns (never fails) on an ADR
