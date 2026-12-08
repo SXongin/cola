@@ -10,6 +10,12 @@
 //! expected and is not a finding (ADR-0110); matching the statement at the line
 //! would turn every reformat into a doc edit.
 //!
+//! A fourth kind is the pitfall citation: `AGENTS.md`'s "Known pitfalls" list
+//! gives each trap a slug, and every other document cites *pitfall* + that slug
+//! (ADR-0084). A position (`pitfall #13`) or a slug the list does not carry is
+//! the same kind of dead reference, so it fails here — the slug set is read from
+//! the index itself, and the scanned surface includes `src/` doc comments.
+//!
 //! `docs/research/` is dated evidence about the tree at the commit it records.
 //! Its `ADR-NNNN` and doc-path citations are still checked — those name things
 //! that outlive the commit — but its `src/…:line` pins are not: the files they
@@ -40,6 +46,21 @@ pub(crate) const BANNER_THRESHOLD: usize = 3;
 
 /// The banner verbs whose `by ADR-NNNN` form ADR-0110 counts.
 const BANNER_VERBS: &[&str] = &["Amended", "Superseded", "Retired", "Reopened", "Ratified"];
+
+/// The document whose "Known pitfalls" bullets define the slug set (ADR-0084).
+pub(crate) const PITFALL_DOC: &str = "AGENTS.md";
+
+/// The heading carrying those bullets — `## Known pitfalls (…)` at the time of
+/// writing; the next `## ` heading closes it.
+const PITFALL_SECTION: &str = "## Known pitfalls";
+
+/// The markers a pitfall citation follows.
+const PITFALL_MARKERS: &[&str] = &["pitfall", "AGENTS.md", "已知坑"];
+
+/// The one scanned record that may spell the old positions out: ADR-0084 states
+/// the map, and the frozen `.scratch/` archive — also pre-slug by policy — is
+/// outside this guard's surface.
+const PITFALL_REF_EXEMPT: &[&str] = &["docs/adr/0084-pitfall-slugs.md"];
 
 /// One machine-resolvable citation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -501,10 +522,176 @@ fn banner_warnings(root: &Path, adrs: &BTreeMap<String, String>) -> Result<Vec<S
     Ok(warnings)
 }
 
+/// The pitfall slugs, read from `AGENTS.md`'s bullets so the index stays the one
+/// authority and no second list can drift out of step with it.
+fn pitfall_slugs(root: &Path) -> Result<BTreeSet<String>, String> {
+    let path = root.join(PITFALL_DOC);
+    let content = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "error: cannot read doc-links pitfall index {}: {e}",
+            path.display()
+        )
+    })?;
+    let slugs = parse_slugs(&content);
+    if slugs.is_empty() {
+        return Err(format!(
+            "error: no `{PITFALL_SECTION}` bullet in {} names a slug",
+            path.display()
+        ));
+    }
+    Ok(slugs)
+}
+
+/// The slugs of one "Known pitfalls" section, and nothing from the lists around
+/// it.
+fn parse_slugs(content: &str) -> BTreeSet<String> {
+    let mut slugs = BTreeSet::new();
+    let mut inside = false;
+    for line in content.lines() {
+        if line.starts_with("## ") {
+            inside = line.trim_end().starts_with(PITFALL_SECTION);
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("- **`") else {
+            continue;
+        };
+        if let Some((slug, _)) = rest.split_once("`**") {
+            slugs.insert(slug.to_string());
+        }
+    }
+    slugs
+}
+
+/// One candidate the scanner found after a citation marker.
+#[derive(Debug, PartialEq, Eq)]
+struct Citation {
+    /// The marker it followed, so a finding can quote the citation as written.
+    marker: &'static str,
+    token: String,
+    /// A position (`#13`, `15`), which is never a slug.
+    numeric: bool,
+    /// Backticked, which makes it a citation whatever its shape.
+    marked: bool,
+}
+
+impl Citation {
+    fn text(&self) -> String {
+        format!("{} {}", self.marker, self.token)
+    }
+
+    /// Whether the token is meant as a citation: a position, a marked-up word, a
+    /// hyphenated slug, or one the index carries. Prose — "the pitfall list",
+    /// "pitfalls in general" — is none of them.
+    fn is_citation(&self, slugs: &BTreeSet<String>) -> bool {
+        self.numeric || self.marked || self.token.contains('-') || slugs.contains(&self.token)
+    }
+}
+
+/// The citation candidates on one line.
+///
+/// A marker is a word of its own (`pitfalls` and `pitfall-slugs` are not), and
+/// its token follows after spaces and markup, so every form the tree writes —
+/// *pitfall attach*, `pitfall `card-repaints``, `AGENTS.md #13` — resolves here.
+fn citations(line: &str) -> Vec<Citation> {
+    let mut found = Vec::new();
+    for marker in PITFALL_MARKERS {
+        for (start, _) in line.match_indices(marker) {
+            if line[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+            {
+                continue;
+            }
+            let rest = &line[start + marker.len()..];
+            let mut chars = rest.char_indices();
+            match chars.next() {
+                Some((_, first)) if first.is_whitespace() => {}
+                _ => continue,
+            }
+            let mut marked = false;
+            let mut token_start = rest.len();
+            for (offset, ch) in chars {
+                match ch {
+                    ' ' | '\t' | '`' | '*' | '_' | '(' | '"' => marked |= ch == '`',
+                    c if c.is_ascii_alphanumeric() || c == '#' || c == '-' => {
+                        token_start = offset;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            let token: String = rest[token_start..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '#' || *c == '-')
+                .collect();
+            let digits = token.trim_start_matches('#');
+            let numeric = !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit());
+            // `AGENTS.md` is also prose ("edited AGENTS.md (1 replacement)"): only
+            // its `AGENTS.md #N` form is a citation.
+            if *marker != "pitfall" && !token.starts_with('#') {
+                continue;
+            }
+            if !token.is_empty() {
+                found.push(Citation {
+                    marker,
+                    token,
+                    numeric,
+                    marked,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// The pitfall citations in one document that do not resolve, and how many were
+/// checked. ADR-0084 is exempt: it must be able to spell the old positions out.
+fn pitfall_findings(path: &str, content: &str, slugs: &BTreeSet<String>) -> (Vec<Finding>, usize) {
+    if PITFALL_REF_EXEMPT.contains(&path) {
+        return (Vec::new(), 0);
+    }
+    let mut findings = Vec::new();
+    let mut checked = 0;
+    for (index, line) in content.lines().enumerate() {
+        let mut seen = BTreeSet::new();
+        for citation in citations(line) {
+            if !citation.is_citation(slugs) {
+                continue;
+            }
+            let target = citation.text();
+            if !seen.insert(target.clone()) {
+                continue;
+            }
+            checked += 1;
+            if !citation.numeric && slugs.contains(&citation.token) {
+                continue;
+            }
+            let reason = if citation.numeric {
+                "a pitfall is cited by its slug, not by position (ADR-0084)"
+            } else {
+                "no such slug in AGENTS.md's Known pitfalls"
+            };
+            findings.push(Finding {
+                path: path.to_string(),
+                line: index + 1,
+                target,
+                reason: reason.to_string(),
+            });
+        }
+    }
+    (findings, checked)
+}
+
 /// Run the whole guard: fail on any dangling citation, warn on the banner count.
 pub(crate) fn check_tree(root: &Path) -> Result<Report, String> {
     let adrs = read_adrs(root)?;
+    let slugs = pitfall_slugs(root)?;
     let sources = scan_sources(root)?;
+    let code = crate::source_scan::read_sources(&root.join("src"), "doc-links")?;
     let mut report = Report {
         warnings: banner_warnings(root, &adrs)?,
         ..Report::default()
@@ -519,6 +706,14 @@ pub(crate) fn check_tree(root: &Path) -> Result<Report, String> {
         report
             .findings
             .extend(dangling(root, &adrs, &source.path, &targets));
+        let (findings, checked) = pitfall_findings(&source.path, &source.content, &slugs);
+        report.findings.extend(findings);
+        report.checked += checked;
+    }
+    for source in &code {
+        let (findings, checked) = pitfall_findings(&source.path, &source.content, &slugs);
+        report.findings.extend(findings);
+        report.checked += checked;
     }
     Ok(report)
 }
@@ -555,8 +750,8 @@ fn run_with(root: &Path, out: &mut impl Write) -> i32 {
     }
     let _ = writeln!(
         out,
-        "{} dangling doc citation(s) — fix the reference or delete it; re-run \
-         `cargo xtask check-doc-links`",
+        "{} citation(s) failed — a dangling doc link or a pitfall not cited by \
+         slug; fix the reference or delete it; re-run `cargo xtask check-doc-links`",
         report.findings.len()
     );
     1
@@ -585,6 +780,13 @@ mod tests {
             for doc in ROOT_DOCS {
                 std::fs::write(root.join(doc), "# doc\n").expect("write a root document");
             }
+            std::fs::write(
+                root.join(PITFALL_DOC),
+                "# AGENTS\n\n## Known pitfalls\n\n- **`attach`** — one store, many clients.\n\n\
+                 ## Next\n\n- **`not-a-pitfall`** — outside the section.\n",
+            )
+            .expect("write the pitfall index");
+            std::fs::create_dir_all(root.join("src")).expect("create the source tree");
             std::fs::write(root.join("docs/adr/0001-baseline.md"), "# baseline\n")
                 .expect("write the baseline ADR");
             Self { root }
@@ -1149,6 +1351,90 @@ mod tests {
             text.contains("warning: docs/adr/0002-banners.md: 3 amendment banners"),
             "{text}"
         );
+    }
+
+    /// The scanner's shapes: a position is always a citation, a marked-up or
+    /// hyphenated word is a slug, and prose is neither.
+    #[test]
+    fn pitfall_citations_are_positions_slugs_or_marked_words() {
+        let known = BTreeSet::from(["attach".to_string()]);
+        let scan = |text: &str| {
+            citations(text)
+                .into_iter()
+                .filter(|citation| citation.is_citation(&known))
+                .map(|citation| citation.token)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(scan("// (AGENTS.md #13)"), ["#13"]);
+        assert_eq!(scan("see pitfall 11 for the rule"), ["11"]);
+        assert_eq!(scan("// (pitfall `typo-slug`)"), ["typo-slug"]);
+        assert_eq!(scan("see *pitfall attach*"), ["attach"]);
+        assert_eq!(scan("see pitfall `attach`"), ["attach"]);
+        assert_eq!(
+            scan("the pitfall list, and pitfalls in general"),
+            Vec::<String>::new()
+        );
+        assert_eq!(scan("docs/adr/0084-pitfall-slugs.md"), Vec::<String>::new());
+    }
+
+    /// The slug set is the index's own bullets, and only that section's.
+    #[test]
+    fn the_slug_set_comes_from_the_agents_index() {
+        let content = "# AGENTS\n\n## Known pitfalls\n\n- **`attach`** — a\n\
+                       - **`card-repaints`** — b\n\n## Next\n\n- **`not-a-pitfall`** — c\n";
+        assert_eq!(
+            parse_slugs(content).into_iter().collect::<Vec<_>>(),
+            ["attach", "card-repaints"]
+        );
+        let real = pitfall_slugs(&crate::repo_root()).expect("the repository index must parse");
+        assert!(real.contains("card-repaints") && real.len() >= 10, "{real:?}");
+    }
+
+    /// A position and an unknown slug are both findings, quoted with their line.
+    #[test]
+    fn a_pitfall_citation_that_does_not_resolve_is_a_finding() {
+        let slugs = BTreeSet::from(["attach".to_string()]);
+        let (findings, checked) = pitfall_findings(
+            "src/planted.rs",
+            "// (AGENTS.md #13)\nlet x = 1; // (pitfall `typo-slug`)\n",
+            &slugs,
+        );
+        assert_eq!(checked, 2);
+        let reported: Vec<String> = findings.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            reported,
+            [
+                "src/planted.rs:1: dangling AGENTS.md #13 — a pitfall is cited by its slug, not by position (ADR-0084)",
+                "src/planted.rs:2: dangling pitfall typo-slug — no such slug in AGENTS.md's Known pitfalls",
+            ]
+        );
+    }
+
+    /// A resolved slug, and the frozen map, are not findings.
+    #[test]
+    fn a_resolved_slug_and_the_slug_adr_are_accepted() {
+        let slugs = BTreeSet::from(["attach".to_string()]);
+        let (findings, checked) = pitfall_findings("src/clean.rs", "// see pitfall `attach`\n", &slugs);
+        assert_eq!((findings.len(), checked), (0, 1));
+        let (exempt, checked) = pitfall_findings(
+            "docs/adr/0084-pitfall-slugs.md",
+            "a pitfall 15 was added and then deleted\n",
+            &slugs,
+        );
+        assert_eq!((exempt.len(), checked), (0, 0));
+    }
+
+    /// The source tree is scanned: a citation planted in a doc comment fails the
+    /// command, naming the file and line.
+    #[test]
+    fn a_pitfall_citation_in_a_source_comment_fails_the_guard() {
+        let tree = Tree::new("pitfall-src");
+        tree.file("src/planted.rs", "// (AGENTS.md #13)\n");
+        let mut output = Vec::new();
+        assert_eq!(run_with(&tree.root, &mut output), 1);
+        let text = String::from_utf8(output).expect("the report is UTF-8");
+        assert!(text.contains("src/planted.rs:1"), "{text}");
+        assert!(text.contains("not by position"), "{text}");
     }
 
     /// The acceptance criterion's "passes on the tree", with a plausibility
