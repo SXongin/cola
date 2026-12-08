@@ -14,10 +14,6 @@
 //! OpenCode HTTP adapter and the test mock implement them. The DTOs the trait
 //! speaks live in [`types`], beside it (spec #860, #870).
 
-// #801 (the turn card's button) and #803 (repository review) are this
-// generator's consumers; until one lands, nothing in the binary names it and a
-// bin crate's dead-code lint would flag the whole module.
-#[allow(dead_code)]
 pub mod diff_html;
 pub mod file_content;
 pub mod lifecycle;
