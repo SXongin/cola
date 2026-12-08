@@ -5642,6 +5642,29 @@ pub(crate) async fn seed_session(app: &Arc<App>, session_id: &str, directory: &s
     .await;
 }
 
+/// The test harness's plain per-session card insert: seed one Session's card
+/// without repeating the whole-map closure at every fixture. Production takes
+/// `CardMap::with_map` only where the insert shares a critical section with a
+/// check (its doc names those callers); a test that just seeds a card uses this
+/// facade, which takes that door once here instead of at every call site.
+impl crate::bridge::handles::card_map::CardMap {
+    pub(crate) async fn insert(&self, session_id: impl Into<String>, card: crate::bridge::turn::CardSession) {
+        self.with_map(|live| {
+            live.insert(session_id.into(), card);
+        })
+        .await;
+    }
+}
+
+impl crate::bridge::handles::CardsHandle {
+    pub(crate) async fn insert(&self, session_id: impl Into<String>, card: crate::bridge::turn::CardSession) {
+        self.with_map(|live| {
+            live.insert(session_id.into(), card);
+        })
+        .await;
+    }
+}
+
 /// Seed a LIVE card host for poll/click fixtures: map the Session to `chat_1`
 /// at `/work`, install its card (with `message_id`), mark it `Streaming`, and
 /// give it a reply target. A finished card is no inline host (ADR-0100), and

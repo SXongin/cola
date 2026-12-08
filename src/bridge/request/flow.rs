@@ -2681,7 +2681,7 @@ impl RequestFlow {
     /// listing→delivery race; this exposes the real surface path so a test can
     /// prove "no send, no suppression" observably.
     #[cfg(test)]
-    pub(crate) async fn surface_location_form_for_test(
+    pub(crate) async fn surface_location_form_for_request(
         &self,
         handles: &FlowHandles,
         req: &PendingRequest,

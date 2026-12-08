@@ -1149,7 +1149,7 @@ pub(crate) fn clear_viewer_resolve_test_hook() {
 }
 
 #[cfg(test)]
-pub(crate) fn park_viewer_resolve_for_test(path: &std::path::Path) {
+pub(crate) fn park_viewer_resolve(path: &std::path::Path) {
     let hook = VIEWER_RESOLVE_TEST_HOOK
         .get_or_init(Default::default)
         .lock()

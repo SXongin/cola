@@ -11,8 +11,8 @@
 //! - [`CardMap::card`] — the **per-session door**: one acquisition of the map
 //!   mutex, mapped to that session's card, still locked. Almost every caller
 //!   uses this: it takes one step against one session and drops the guard.
-//! - [`CardMap::has`], [`CardMap::insert`], [`CardMap::remove`] — the
-//!   per-session facts that need no guard at all.
+//! - [`CardMap::has`], [`CardMap::remove`] — the per-session facts that need
+//!   no guard at all.
 //! - [`CardMap::with_map`] — the **privileged whole-map door**. It exists for
 //!   the few facts that are about the map itself, and its callers are named in
 //!   its documentation; a per-session caller cannot use it.
@@ -100,17 +100,6 @@ impl CardMap {
         self.live.lock().await.contains_key(session_id)
     }
 
-    /// Install `card` as `session_id`'s live card, replacing any predecessor.
-    ///
-    /// Production paths that must keep a check and the insert in one critical
-    /// section (the durable-announcement seed, the `/card` compare-and-swap)
-    /// use [`Self::with_map`]; this is the plain door the test harness uses
-    /// until its rewrite (#1137).
-    #[allow(dead_code)] // used by the test harness, not the binary target
-    pub(crate) async fn insert(&self, session_id: impl Into<String>, card: CardSession) {
-        self.live.lock().await.insert(session_id.into(), card);
-    }
-
     /// Take `session_id`'s card out of the map, returning it for a caller that
     /// must re-key or inspect it after the map no longer holds it.
     pub(crate) async fn remove(&self, session_id: &str) -> Option<CardSession> {
@@ -120,10 +109,10 @@ impl CardMap {
     /// The privileged **whole-map** door: run `f` over the entire map inside
     /// one critical section.
     ///
-    /// A per-session caller cannot use this — [`Self::card`] is its door — and
-    /// must not: the guard it hands `f` is the map-wide one, so taking it for
-    /// a single session would hold every session's writes behind one caller's
-    /// work. Its consumers are:
+    /// A per-session production caller cannot use this — [`Self::card`] is its
+    /// door — and must not: the guard it hands `f` is the map-wide one, so
+    /// taking it for a single session would hold every session's writes behind
+    /// one caller's work. Its consumers are:
     ///
     /// - `reconcile_staged_cursors` (`src/bridge/turn/flush.rs`) collects the
     ///   due staged cursors by walking every session;
@@ -145,7 +134,10 @@ impl CardMap {
     ///   re-keyed), `record_idle_card` is a compare-and-swap, and the installs
     ///   seed before inserting;
     /// - the integration tests' whole-map peeks (`src/bridge/tests/viewer.rs`,
-    ///   `src/bridge/tests/surfaces.rs`).
+    ///   `src/bridge/tests/surfaces.rs`);
+    /// - the test harness's per-session insert facade (`bridge::test_support`),
+    ///   a one-line wrapper so a fixture seeds one card without repeating this
+    ///   closure at every call site.
     ///
     /// `f` is synchronous by construction: nothing may await while the
     /// map-wide guard is held.
@@ -164,12 +156,6 @@ impl CardsHandle {
     /// [`CardMap::has`] for the handle's own map.
     pub(crate) async fn has(&self, session_id: &str) -> bool {
         self.cards.has(session_id).await
-    }
-
-    /// [`CardMap::insert`] for the handle's own map.
-    #[allow(dead_code)] // used by the test harness, not the binary target
-    pub(crate) async fn insert(&self, session_id: impl Into<String>, card: CardSession) {
-        self.cards.insert(session_id, card).await;
     }
 
     /// [`CardMap::remove`] for the handle's own map.

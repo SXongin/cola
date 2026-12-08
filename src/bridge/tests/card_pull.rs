@@ -1443,7 +1443,7 @@ async fn a_turn_install_after_the_follow_arm_keeps_the_seeded_request_answerable
     entered.notified().await;
     let app3 = app.clone();
     let install = tokio::spawn(async move {
-        Turn::install_fresh_session_for_test(&app3.cards_handle(), "ses_test").await;
+        Turn::install_fresh_session_locked(&app3.cards_handle(), "ses_test").await;
     });
     for _ in 0..20 {
         tokio::task::yield_now().await;
@@ -1506,7 +1506,7 @@ async fn a_turn_install_cannot_split_the_sweeps_insert_and_flush() {
     entered.notified().await;
     let app3 = app.clone();
     let install = tokio::spawn(async move {
-        Turn::install_fresh_session_for_test(&app3.cards_handle(), "ses_test").await;
+        Turn::install_fresh_session_locked(&app3.cards_handle(), "ses_test").await;
     });
     for _ in 0..20 {
         tokio::task::yield_now().await;

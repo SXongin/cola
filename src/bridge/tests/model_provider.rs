@@ -998,7 +998,7 @@ async fn a_pending_that_materialises_is_not_reported_saved() {
     let (app, _platform) = build_app(cfg, backend).await;
     let mut live = entry();
     live.model = Some("openai/gpt-5.1-codex".into());
-    seed_entry(&app, live).await;
+    seed_entry(&app, live.clone()).await;
     let mut pending = PendingEntry::new(key(), "/work/cola");
     pending.variant = Some("high".into());
     seed_pending(&app, pending).await;
@@ -1016,7 +1016,7 @@ async fn a_pending_that_materialises_is_not_reported_saved() {
     app.sessions
         .lock()
         .await
-        .clear_pending(&key())
+        .activate(live)
         .expect("the pending materialises");
     gate.add_permits(1);
 
