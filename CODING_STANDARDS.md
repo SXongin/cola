@@ -45,11 +45,13 @@ The test contract is ADR-0110's second decision; the cost evidence is #1106.
   twins, then duplicate helpers, then same-shape merges. A deletion keeps a
   surviving test that fails when the behaviour breaks; a deleted test with no
   such survivor is coverage removed, not redundancy.
-- **CI targets hotspots, not the count.** The Test job targets 6 minutes; the
-  module whose tests dominate the wall time is the one to fix. Nightly sampled
-  mutation is where the value signal goes (#1114 measures the baseline); until
-  it lands the Coverage job keeps its advisory statuses, and no coverage ratio
-  becomes a gate. No `nextest`.
+- **CI targets hotspots, not the count.** The `Test` job's bound is 11 minutes
+  warm-cache (test execution ≤ 4 min; the compile floor is 6m10 — ADR-0110's
+  banner, #1313); the module whose tests dominate the wall time is the one to
+  fix. Nightly sampled mutation is where the value signal goes (#1114 measures
+  the baseline); until it lands the Coverage job keeps its advisory statuses,
+  and no coverage ratio becomes a gate. No `nextest`: it does not compile (its
+  list phase is `cargo test --no-run`), so it cannot move a compile-bound job.
 
 ## Commits
 
