@@ -25,10 +25,11 @@
 //! 6. **Comment ratio** — comment lines may be at most 35% of a production
 //!    file's production region (`//`, `///` and `//!` alike). Every file over
 //!    the budget is baselined at its current ratio, and no baselined file may
-//!    raise it; the 40-line module-doc cap and the intent test stay
-//!    review-only. The production region ends at the last `#[cfg(test)]` that
-//!    decorates a `mod`, so an item-level test helper does not turn the rest
-//!    of the file into test code (#1071, #1316).
+//!    raise it; an entry survives a drop below the budget, so a file cannot be
+//!    unbaselined and climb back to just under 35%. The 40-line module-doc cap
+//!    and the intent test stay review-only. The production region ends at the
+//!    last `#[cfg(test)]` that decorates a `mod`, so an item-level test helper
+//!    does not turn the rest of the file into test code (#1071, #1316).
 //!
 //! `--bless` rewrites the baseline from the tree and refuses to raise a value:
 //! its first job is to record a removal (or a rename that keeps its body) as a
@@ -214,6 +215,21 @@ impl Baseline {
             comment_ratio: scan.comment_ratio_entries(),
         };
         if let Some(previous) = previous {
+            for old in &previous.comment_ratio {
+                let Some(current) = scan.comment_ratios.iter().find(|ratio| ratio.path == old.path) else {
+                    // The file left the production surface; its entry goes.
+                    continue;
+                };
+                // A file that dropped under the budget is not in the seeded
+                // list, but its entry stays as the stricter ceiling.
+                if !next.comment_ratio.iter().any(|entry| entry.path == current.path) {
+                    next.comment_ratio.push(CommentRatioEntry {
+                        path: current.path.clone(),
+                        comments: current.comments,
+                        lines: current.lines,
+                    });
+                }
+            }
             for file in &mut next.files {
                 if let Some(old) = previous.files.iter().find(|old| old.path == file.path) {
                     file.lines = file.lines.min(old.lines);
@@ -360,9 +376,12 @@ impl Scan {
             .collect()
     }
 
-    /// Every file over the budget, at its measured ratio. A file under it has
-    /// no entry: the ceiling is the budget, and an entry would freeze a number
-    /// the file never has to hold.
+    /// Every file over the budget, at its measured ratio — the seeding half.
+    ///
+    /// A file under the budget gets no entry, but a previously baselined one
+    /// keeps its entry: `Baseline::next` carries a lower ratio forward below
+    /// the budget, so dropping under it cannot unbaseline the file and let a
+    /// later rise back to just under 35% pass.
     fn comment_ratio_entries(&self) -> Vec<CommentRatioEntry> {
         self.comment_ratios
             .iter()
@@ -2612,6 +2631,36 @@ fn c(x: u8) {}
         scan.comment_ratios[0].comments = 40;
         scan.comment_ratios[0].lines = 120;
         assert!(check(&scan, &base).is_empty(), "production may grow under it");
+    }
+
+    /// A baselined file that drops under the budget keeps its entry: the bless
+    /// lowers the ceiling to the new ratio instead of unbaselining the file.
+    #[test]
+    fn a_baselined_file_that_drops_below_the_budget_keeps_its_ceiling() {
+        let mut base = baseline();
+        base.comment_ratio.push(CommentRatioEntry {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 40,
+            lines: 100,
+        });
+        let mut scan = Scan::default();
+        scan.comment_ratios.push(CommentRatio {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 30,
+            lines: 100,
+        });
+        let next = Baseline::next(&scan, Some(&base)).expect("the drop blesses");
+        assert_eq!(next.comment_ratio.len(), 1, "the entry survives the drop");
+        assert_eq!(next.comment_ratio[0].comments, 30);
+
+        scan.comment_ratios[0].comments = 33;
+        let violations = check(&scan, &next);
+        assert_eq!(
+            violations.len(),
+            1,
+            "33% would pass as a new file, so only the kept entry can fail it"
+        );
+        assert!(violations[0].contains("comment_ratio"), "{violations:?}");
     }
 
     /// `--bless` records a lower comment ratio and refuses a higher one.
