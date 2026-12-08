@@ -1,9 +1,10 @@
 //! The doc-link guard: `cargo xtask check-doc-links`.
 //!
 //! The live docs cite three kinds of machine-resolvable target — an `ADR-NNNN`,
-//! a `docs/research/…` or `docs/reference/…` path, and an `src/…:line` pin — and
-//! a dead one is invisible to review until a reader follows it. This guard
-//! resolves every citation and fails with the citing file and line.
+//! a `docs/research/…`, `docs/reference/…` or `docs/agents/…` path (optionally
+//! with an in-page `#anchor`), and an `src/…:line` pin — and a dead one is
+//! invisible to review until a reader follows it. This guard resolves every
+//! citation and fails with the citing file and line.
 //!
 //! A pin is checked for existence and range only: the file must exist and the
 //! cited lines must be within it. Drift by ±lines after an unrelated edit is
@@ -67,8 +68,9 @@ const PITFALL_REF_EXEMPT: &[&str] = &["docs/adr/0084-pitfall-slugs.md"];
 pub(crate) enum Target {
     /// A four-digit ADR number, resolved against `docs/adr/`.
     Adr(String),
-    /// A `docs/research/…` or `docs/reference/…` path.
-    DocPath(String),
+    /// A `docs/research/…`, `docs/reference/…` or `docs/agents/…` path, with an
+    /// optional in-page anchor.
+    DocPath { path: String, anchor: Option<String> },
     /// An `src/…:start-end` pin (`end` equals `start` for a single line).
     SourcePin { path: String, start: usize, end: usize },
     /// A pin that cannot name a source: an `usize` overflow or a path that
@@ -82,7 +84,11 @@ impl Target {
     fn text(&self) -> String {
         match self {
             Self::Adr(number) => format!("ADR-{number}"),
-            Self::DocPath(path) => path.clone(),
+            Self::DocPath {
+                path,
+                anchor: Some(anchor),
+            } => format!("{path}#{anchor}"),
+            Self::DocPath { path, anchor: None } => path.clone(),
             Self::SourcePin { path, start, end } if end == start => format!("{path}:{start}"),
             Self::SourcePin { path, start, end } => format!("{path}:{start}-{end}"),
             Self::InvalidPin { text, .. } | Self::InvalidPath { text } => text.clone(),
@@ -178,46 +184,60 @@ fn adr_targets(line: &str, out: &mut Vec<Target>) {
     }
 }
 
-/// `docs/research/…` and `docs/reference/…` paths.
+/// `docs/research/…`, `docs/reference/…` and `docs/agents/…` paths.
 fn doc_path_targets(line: &str, out: &mut Vec<Target>) {
-    for prefix in ["docs/research/", "docs/reference/"] {
+    for prefix in ["docs/research/", "docs/reference/", "docs/agents/"] {
         for (start, _) in line.match_indices(prefix) {
             if start > 0 && is_preceding_path_char(previous_char(line, start)) {
                 continue;
             }
-            let path = doc_path_token(&line[start..]);
+            let (path, anchor) = doc_path_token(&line[start..]);
             if path.len() <= prefix.len() {
                 continue;
             }
-            if has_traversal(path) {
-                out.push(Target::InvalidPath {
-                    text: path.to_string(),
-                });
+            if has_traversal(&path) {
+                out.push(Target::InvalidPath { text: path });
             } else {
-                out.push(Target::DocPath(path.to_string()));
+                out.push(Target::DocPath { path, anchor });
             }
         }
     }
 }
 
-/// The cited doc path: the whitespace-delimited token with an `#anchor` and the
-/// sentence punctuation a citation can butt against removed.
+/// The cited doc path and its optional `#anchor`: the whitespace-delimited token
+/// with the sentence punctuation a citation can butt against removed.
 ///
 /// Inside the token every character is allowed — `!`, `*` and a combining mark
 /// are legal name characters, and an allow-list that excludes them hid real
 /// files. Only the token's end is decided here; whether it exists is the
 /// caller's check, so a missing `api.md!.bak` is reported rather than resolved
-/// to an existing `api.md`.
-fn doc_path_token(rest: &str) -> &str {
+/// to an existing `api.md`. The anchor is trimmed the same way, so
+/// `api.md#section,` cites `section`.
+fn doc_path_token(rest: &str) -> (String, Option<String>) {
     let run_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    rest[..run_len]
-        .split('#')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches([
-            '.', ',', ';', ':', ')', ']', '>', '"', '\'', '`', '…', '。', '，', '、', '；', '：', '）', '」',
-            '』', '】', '》', '”', '’',
-        ])
+    let raw = &rest[..run_len];
+    // A placeholder path — `docs/agents/upstream/<id>.md`, `…#<slug>` — names no
+    // file. Skipping it also keeps a link's text and its target from being read
+    // as one path: the run ends at the link syntax below.
+    if raw.contains(['<', '>']) {
+        return (String::new(), None);
+    }
+    let end = raw.find([']', ')', '`', '|']).unwrap_or(raw.len());
+    let token = trim_token_end(&raw[..end]);
+    match token.split_once('#') {
+        Some((path, anchor)) => {
+            let anchor = trim_token_end(anchor);
+            (path.to_string(), (!anchor.is_empty()).then(|| anchor.to_string()))
+        }
+        None => (token.to_string(), None),
+    }
+}
+
+fn trim_token_end(token: &str) -> &str {
+    token.trim_end_matches([
+        '.', ',', ';', ':', ')', ']', '>', '"', '\'', '`', '…', '。', '，', '、', '；', '：', '）', '」',
+        '』', '】', '》', '”', '’',
+    ])
 }
 
 /// `src/…:line` and `src/…:start-end` pins. A bare `src/…` path is not a pin.
@@ -311,6 +331,46 @@ fn is_preceding_path_char(c: char) -> bool {
 fn has_traversal(path: &str) -> bool {
     path.split(['/', '\\'])
         .any(|component| component == "." || component == "..")
+}
+
+/// The GitHub-style anchors of a Markdown document's ATX headings, so a
+/// `path#anchor` citation can be resolved. Only the form the docs use is
+/// modelled: lowercase text, whitespace to hyphens, and everything but letters,
+/// digits, `-` and `_` dropped (inline backticks included).
+fn document_anchors(content: &str) -> BTreeSet<String> {
+    let mut anchors = BTreeSet::new();
+    let mut in_fence = false;
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        } else if !in_fence {
+            anchors.extend(heading_anchor(line));
+        }
+    }
+    anchors
+}
+
+fn heading_anchor(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let level = trimmed.chars().take_while(|c| *c == '#').count();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    let rest = &trimmed[level..];
+    let text = rest.strip_prefix(' ')?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let mut slug = String::new();
+    for c in text.trim().to_lowercase().chars() {
+        if c.is_alphanumeric() || c == '-' || c == '_' {
+            slug.push(c);
+        } else if c.is_whitespace() {
+            slug.push('-');
+        }
+    }
+    Some(slug)
 }
 
 /// Count the `Amended/Superseded/Retired/Reopened/Ratified by ADR-NNNN` banners
@@ -473,14 +533,32 @@ fn dangling(
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut line_counts: BTreeMap<String, Option<usize>> = BTreeMap::new();
+    let mut headings: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
     for (line, target) in targets {
         let reason = match target {
             Target::InvalidPin { reason, .. } => Some(reason.to_string()),
             Target::InvalidPath { .. } => Some("path escapes docs/".to_string()),
             Target::Adr(number) if !adrs.contains_key(number) => Some("no such ADR".to_string()),
             Target::Adr(_) => None,
-            Target::DocPath(doc) if !root.join(doc).is_file() => Some("no such file".to_string()),
-            Target::DocPath(_) => None,
+            Target::DocPath { path, anchor } => {
+                let file = root.join(path);
+                if !file.is_file() {
+                    Some("no such file".to_string())
+                } else if let Some(anchor) = anchor {
+                    let anchors = headings.entry(path.clone()).or_insert_with(|| {
+                        std::fs::read_to_string(&file)
+                            .ok()
+                            .map(|content| document_anchors(&content))
+                    });
+                    match anchors {
+                        Some(anchors) if anchors.contains(anchor) => None,
+                        Some(_) => Some(format!("no such heading anchor in {path}")),
+                        None => Some("no such file".to_string()),
+                    }
+                } else {
+                    None
+                }
+            }
             Target::SourcePin { path, start, end } => {
                 let lines = *line_counts.entry(path.clone()).or_insert_with(|| {
                     std::fs::read_to_string(root.join(path))
@@ -773,6 +851,10 @@ fn run_with(root: &Path, out: &mut impl Write) -> i32 {
 mod tests {
     use super::*;
 
+    /// The detail file the `AGENTS.md` one-liners link to. Its `## <slug>`
+    /// headings are the anchors, so its section set must equal the slug set.
+    const PITFALL_DETAIL_DOC: &str = "docs/agents/pitfalls.md";
+
     /// Extract one line; resolution against the tree is exercised through
     /// [`Tree`].
     fn extract(line: &str) -> Vec<(usize, Target)> {
@@ -834,7 +916,10 @@ mod tests {
             targets,
             vec![
                 Target::Adr("0042".to_string()),
-                Target::DocPath("docs/research/x/y.md".to_string()),
+                Target::DocPath {
+                    path: "docs/research/x/y.md".to_string(),
+                    anchor: None,
+                },
                 Target::SourcePin {
                     path: "src/bridge/core.rs".to_string(),
                     start: 47,
@@ -847,18 +932,18 @@ mod tests {
     #[test]
     fn markdown_punctuation_and_anchors_are_not_part_of_a_path() {
         let line = "see docs/reference/api.md#section, and docs/research/a/b.md).";
-        let paths: Vec<String> = extract(line)
-            .into_iter()
-            .filter_map(|(_, target)| match target {
-                Target::DocPath(path) => Some(path),
-                _ => None,
-            })
-            .collect();
+        let targets: Vec<Target> = extract(line).into_iter().map(|(_, target)| target).collect();
         assert_eq!(
-            paths,
+            targets,
             vec![
-                "docs/reference/api.md".to_string(),
-                "docs/research/a/b.md".to_string()
+                Target::DocPath {
+                    path: "docs/reference/api.md".to_string(),
+                    anchor: Some("section".to_string()),
+                },
+                Target::DocPath {
+                    path: "docs/research/a/b.md".to_string(),
+                    anchor: None,
+                },
             ]
         );
     }
@@ -957,6 +1042,69 @@ mod tests {
             findings[0].to_string().contains("docs/research/gone.md"),
             "{}",
             findings[0]
+        );
+    }
+
+    #[test]
+    fn an_existing_anchor_resolves() {
+        let tree = Tree::new("anchor-resolves");
+        tree.file("docs/agents/note.md", "# Note\n\n## attach\n\ntext\n");
+        tree.file("docs/note.md", "see `docs/agents/note.md#attach`\n");
+        assert!(tree.check().findings.is_empty(), "{:?}", tree.check().findings);
+    }
+
+    #[test]
+    fn a_missing_anchor_fails() {
+        let tree = Tree::new("anchor-missing");
+        tree.file("docs/agents/note.md", "# Note\n\n## attach\n\ntext\n");
+        tree.file("docs/note.md", "see `docs/agents/note.md#attachh`\n");
+        let findings = tree.check().findings;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let finding = findings[0].to_string();
+        assert!(finding.contains("docs/agents/note.md#attachh"), "{finding}");
+        assert!(finding.contains("no such heading anchor"), "{finding}");
+    }
+
+    #[test]
+    fn heading_anchors_drop_inline_markup_and_punctuation() {
+        assert_eq!(
+            heading_anchor("## card-repaints").as_deref(),
+            Some("card-repaints")
+        );
+        assert_eq!(
+            heading_anchor("### `wire-shapes`").as_deref(),
+            Some("wire-shapes")
+        );
+        assert_eq!(
+            heading_anchor("## Attach: one store").as_deref(),
+            Some("attach-one-store")
+        );
+        assert_eq!(heading_anchor("#no-space"), None);
+    }
+
+    #[test]
+    fn headings_inside_a_fence_are_not_anchors() {
+        let anchors = document_anchors("# Doc\n\n```\n## not-a-heading\n```\n\n## real\n");
+        assert!(anchors.contains("real"), "{anchors:?}");
+        assert!(!anchors.contains("not-a-heading"), "{anchors:?}");
+    }
+
+    /// The detail file and the index are two views of one slug set: a moved,
+    /// renamed or added section must be matched in `AGENTS.md` and vice versa.
+    #[test]
+    fn the_pitfalls_detail_file_has_one_section_per_slug() {
+        let root = crate::repo_root();
+        let slugs = pitfall_slugs(&root).expect("the repository index must parse");
+        let content = std::fs::read_to_string(root.join(PITFALL_DETAIL_DOC))
+            .expect("the pitfalls detail file must be readable");
+        let sections: BTreeSet<String> = content
+            .lines()
+            .filter_map(|line| line.strip_prefix("## "))
+            .map(|heading| heading.trim().to_string())
+            .collect();
+        assert_eq!(
+            sections, slugs,
+            "each slug needs exactly one `## <slug>` section, and no section may lack a slug"
         );
     }
 
