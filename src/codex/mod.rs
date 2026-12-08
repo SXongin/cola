@@ -49,7 +49,7 @@ mod live;
 #[allow(unused_imports)]
 pub(crate) use authorship::Authorship;
 #[allow(unused_imports)]
-pub(crate) use client::{CodexClient, CodexOptions, ServerInfo, ServerVersion, connect_for_active_client};
+pub(crate) use client::{CodexClient, CodexOptions, ServerInfo, ServerVersion};
 #[allow(unused_imports)]
 pub(crate) use error::{CodexError, Result};
 #[allow(unused_imports)]

@@ -20,7 +20,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::bridge::tasks::TasksHandle;
-use crate::config::{ActiveClient, ClientKind};
 
 use super::backend::{ConfiguredProviderFact, Projections, SkillCatalog};
 use super::error::{CodexError, Result};
@@ -503,26 +502,6 @@ fn platform(initialize: &Value) -> String {
     }
 }
 
-/// Construct the adapter the active client's `kind` selects.
-///
-/// The id is deliberately not consulted: a `[clients.<id>]` rename is a state
-/// migration, not a new adapter (ADR-0090 decision 5/6). `Ok(None)` means the
-/// active client is not a Codex client and the caller keeps its own adapter.
-// A pure selection helper kept beside the construction it documents (and its
-// own test): the composition root now matches on `kind` and builds the
-// lifecycle, so this pre-lifecycle entry point has no production caller.
-#[allow(dead_code)]
-pub(crate) async fn connect_for_active_client(
-    active: &ActiveClient,
-    options: &CodexOptions,
-    probe: &dyn SurfaceProbe,
-) -> Result<Option<CodexClient>> {
-    match active.kind {
-        ClientKind::Opencode => Ok(None),
-        ClientKind::Codex => CodexClient::connect(options, probe).await.map(Some),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
@@ -909,44 +888,6 @@ mod tests {
         CodexClient::connect(&CodexOptions::new(endpoint), &AutoProbe::new(&binary))
             .await
             .expect_err("a missing generated method fails construction")
-    }
-
-    /// The adapter is selected by `kind`, never by the configured id.
-    #[tokio::test]
-    async fn the_adapter_is_selected_by_kind_not_id() {
-        let opencode = active("grace", ClientKind::Opencode);
-        let (_server, endpoint) = server("codex-tui/0.166.0 (test)").await;
-        let options = CodexOptions::new(endpoint);
-        assert!(
-            connect_for_active_client(&opencode, &options, &PinnedProbe)
-                .await
-                .expect("an opencode client is simply not this adapter")
-                .is_none()
-        );
-
-        for id in ["ada", "grace"] {
-            let codex = active(id, ClientKind::Codex);
-            let client = connect_for_active_client(&codex, &options, &PinnedProbe)
-                .await
-                .expect("a codex client constructs")
-                .expect("this adapter is selected");
-            assert_eq!(client.server_info().version.to_string(), "0.166.0");
-        }
-    }
-
-    fn active(id: &str, kind: ClientKind) -> ActiveClient {
-        ActiveClient {
-            id: id.to_string(),
-            kind,
-            settings: match kind {
-                ClientKind::Opencode => {
-                    crate::config::ClientSettings::Opencode(crate::config::OpenCodeConfig::default())
-                }
-                ClientKind::Codex => {
-                    crate::config::ClientSettings::Codex(crate::config::CodexConfig::default())
-                }
-            },
-        }
     }
 
     /// Live: `initialize` + `initialized` against a real daemon, twice.
