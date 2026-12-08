@@ -36,6 +36,13 @@ The slugs:
 | `card-repaints` | any card PATCH rebuilds the body and wipes a live form's unsubmitted text; every write must advance the render gate's signature cache |
 | `card-inputs` | a typed input must sit at the card's end: the Android client scrolls the message's bottom to the keyboard's top on focus, and a folded panel is the only cheap content below it |
 | `info-probe` | V1's catch-all answers 200 `text/html`, so the status alone cannot classify a server |
+| `codex-request-ids` | Codex numbers its server-initiated requests per connection, so long-lived state keys on the adapter's neutral id (#896) |
+| `shared-target` | a `target/` shared across checkouts bakes the building checkout into any `env!(…)`; `repo_root()` resolves at runtime (#850) |
+
+These two rows were added after acceptance, as slugs the tree already carried:
+`codex-request-ids` landed with the Codex approvals work (#896) and
+`shared-target` was recovered after the slug rewrite dropped its predecessor
+(#850).
 
 Renaming a slug is the one breaking change, and it is deliberate: a rename means
 the rule was re-scoped, so its citations deserve a look.
