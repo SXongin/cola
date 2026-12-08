@@ -573,21 +573,35 @@ struct Citation {
     token: String,
     /// A position (`#13`, `15`), which is never a slug.
     numeric: bool,
+    /// Backticked, which marks the word as a citation whatever its shape.
+    marked: bool,
 }
 
 impl Citation {
     fn text(&self) -> String {
         format!("{} {}", self.marker, self.token)
     }
+
+    /// Whether the token is meant as a citation: a position, a marked-up word, a
+    /// hyphenated slug, or a slug the index carries.
+    fn is_citation(&self, slugs: &BTreeSet<String>) -> bool {
+        self.numeric || self.marked || self.token.contains('-') || slugs.contains(&self.token)
+    }
 }
 
 /// The citation candidates on one line.
 ///
 /// A marker is a word of its own (`pitfalls` and `pitfall-slugs` are not), and
-/// its token follows after spaces and markup, so every form the tree writes —
-/// *pitfall attach*, `pitfall `card-repaints``, `AGENTS.md #13`, `已知坑 #12` —
-/// resolves here. **Any** token after a marker is a citation: prose writes the
-/// term as *pitfall* (italic, as ADR-0084 spells it), never as `pitfall <word>`.
+/// its token follows after spaces and markup, so `*pitfall attach*`,
+/// `pitfall `card-repaints``, `AGENTS.md #13` and `已知坑 #12` all resolve here.
+///
+/// A bare word after `pitfall` is **prose**, not a citation: "This pitfall is
+/// easy to miss" must not fail, and an English word and a single-word slug have
+/// the same shape, so nothing but the index tells them apart. A citation
+/// therefore marks itself — backticked (the ADR-0084 form), hyphenated, or a
+/// slug the index carries. The blind spot that leaves is an unmarked,
+/// unindexed **single-word** slug; a renamed multi-word slug does not hide,
+/// because a hyphen is a strong enough signal to check it.
 fn citations(line: &str) -> Vec<Citation> {
     let mut found = Vec::new();
     for marker in PITFALL_MARKERS {
@@ -607,10 +621,11 @@ fn citations(line: &str) -> Vec<Citation> {
                 Some((_, first)) if first.is_whitespace() => {}
                 _ => continue,
             }
+            let mut marked = false;
             let mut token_start = rest.len();
             for (offset, ch) in chars {
                 match ch {
-                    ' ' | '\t' | '`' | '*' | '_' | '(' | '"' => {}
+                    ' ' | '\t' | '`' | '*' | '_' | '(' | '"' => marked |= ch == '`',
                     c if c.is_ascii_alphanumeric() || c == '#' || c == '-' => {
                         token_start = offset;
                         break;
@@ -634,6 +649,7 @@ fn citations(line: &str) -> Vec<Citation> {
                     marker,
                     token,
                     numeric,
+                    marked,
                 });
             }
         }
@@ -652,6 +668,9 @@ fn pitfall_findings(path: &str, content: &str, slugs: &BTreeSet<String>) -> (Vec
     for (index, line) in content.lines().enumerate() {
         let mut seen = BTreeSet::new();
         for citation in citations(line) {
+            if !citation.is_citation(slugs) {
+                continue;
+            }
             let target = citation.text();
             if !seen.insert(target.clone()) {
                 continue;
@@ -1343,27 +1362,33 @@ mod tests {
         );
     }
 
-    /// Any token after a marker is a citation, so a typo'd one-word slug cannot
-    /// slip through; prose writes the term italicised and is not a marker.
+    /// The citation forms: a position, a marked-up word, or a hyphenated slug.
+    /// A bare English word after `pitfall` is prose and must not fail — which is
+    /// also the one blind spot the doc comment on [`citations`] records.
     #[test]
-    fn a_token_after_a_pitfall_marker_is_a_citation() {
+    fn a_citation_is_a_position_a_marked_word_or_a_hyphenated_slug() {
+        let known = BTreeSet::from(["attach".to_string()]);
         let scan = |text: &str| {
             citations(text)
                 .into_iter()
+                .filter(|citation| citation.is_citation(&known))
                 .map(|citation| citation.token)
                 .collect::<Vec<_>>()
         };
         assert_eq!(scan("// (AGENTS.md #13)"), ["#13"]);
         assert_eq!(scan("see pitfall 11 for the rule"), ["11"]);
-        assert_eq!(scan("// (pitfall `typo-slug`)"), ["typo-slug"]);
-        assert_eq!(scan("// pitfall typo"), ["typo"]);
-        assert_eq!(scan("see *pitfall attach*"), ["attach"]);
         assert_eq!(scan("请参见已知坑 #12"), ["#12"]);
+        assert_eq!(scan("// (pitfall `typo-slug`)"), ["typo-slug"]);
+        assert_eq!(scan("// pitfall card-repaintz"), ["card-repaintz"]);
+        assert_eq!(scan("see *pitfall attach*"), ["attach"]);
+        assert_eq!(scan("see pitfall `attach`"), ["attach"]);
+        // Prose, including the sentence the review used: a bare word is not a
+        // citation, or every sentence naming the term would fail.
+        assert_eq!(scan("This pitfall is easy to miss."), Vec::<String>::new());
         assert_eq!(
-            scan("the pitfalls list, and pitfalls in general"),
+            scan("the pitfall list, and pitfalls in general"),
             Vec::<String>::new()
         );
-        assert_eq!(scan("*pitfall* list"), Vec::<String>::new());
         assert_eq!(scan("docs/adr/0084-pitfall-slugs.md"), Vec::<String>::new());
     }
 
