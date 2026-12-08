@@ -32,7 +32,7 @@ ignore:
   # cargo-llvm-cov's `tests/` default). In-file `#[cfg(test)]` modules still
   # count; excluding those needs nightly `#[coverage(off)]`.
   - "src/test_*.rs"
-  - "src/bridge/test_support.rs"
+  - "src/bridge/test_support/**"
   # The opted-in live harnesses (ADR-0057, ticket #953): every test is
   # `#[ignore]`-gated and needs a pinned binary, so the instrumented hermetic
   # `coverage` job can never execute these lines — the `Live OpenCode` and

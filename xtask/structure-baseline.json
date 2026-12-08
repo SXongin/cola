@@ -813,10 +813,6 @@
       "function": "settled_card"
     },
     {
-      "path": "src/bridge/test_support.rs",
-      "function": "impl crate::backend::Backend for MockBackend::steer"
-    },
-    {
       "path": "src/bridge/tests/reap.rs",
       "function": "seed_cursor_record_reply_to"
     },
