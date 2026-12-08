@@ -223,7 +223,7 @@ fn doc_path_token(rest: &str) -> (String, Option<String>) {
     if raw.contains('<') {
         return (String::new(), None);
     }
-    let end = raw.find([']', ')', '`', '|']).unwrap_or(raw.len());
+    let end = raw.find([']', '`', '|']).unwrap_or(raw.len());
     let token = trim_token_end(&raw[..end]);
     match token.split_once('#') {
         Some((path, anchor)) => {
@@ -337,23 +337,50 @@ fn has_traversal(path: &str) -> bool {
 /// The GitHub-style anchors of a Markdown document's ATX headings, so a
 /// `path#anchor` citation can be resolved. Only the form the docs use is
 /// modelled: lowercase text, whitespace to hyphens, and everything but letters,
-/// digits, `-` and `_` dropped (inline backticks included).
+/// digits, `-` and `_` dropped (inline backticks included). A fence opens only
+/// at up to three spaces, closes on the same marker character at least as long,
+/// and hides every heading between; four-space-indented code is not a fence.
 fn document_anchors(content: &str) -> BTreeSet<String> {
     let mut anchors = BTreeSet::new();
-    let mut in_fence = false;
+    let mut fence: Option<(char, usize)> = None;
     for line in content.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-        } else if !in_fence {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let trimmed = line.trim_start_matches(' ');
+        let marker = (indent <= 3).then(|| fence_run(trimmed)).flatten();
+        if let Some((open_char, open_len)) = fence {
+            if let Some((close_char, close_len)) = marker
+                && close_char == open_char
+                && close_len >= open_len
+                && trimmed[close_len..].trim().is_empty()
+            {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(marker) = marker {
+            fence = Some(marker);
+        } else {
             anchors.extend(heading_anchor(line));
         }
     }
     anchors
 }
 
+/// The marker run of a code fence: three or more of the same backtick or tilde.
+fn fence_run(line: &str) -> Option<(char, usize)> {
+    let marker = line.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let len = line.chars().take_while(|c| *c == marker).count();
+    (len >= 3).then_some((marker, len))
+}
+
 fn heading_anchor(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
     let level = trimmed.chars().take_while(|c| *c == '#').count();
     if level == 0 || level > 6 {
         return None;
@@ -1090,6 +1117,20 @@ mod tests {
     }
 
     #[test]
+    fn an_indented_code_heading_is_not_an_anchor() {
+        let tree = Tree::new("indented-heading");
+        tree.file("docs/agents/note.md", "# Note\n\n    ## removed\n");
+        tree.file("docs/note.md", "see `docs/agents/note.md#removed`\n");
+        let findings = tree.check().findings;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].to_string().contains("no such heading anchor"),
+            "{}",
+            findings[0]
+        );
+    }
+
+    #[test]
     fn heading_anchors_drop_inline_markup_and_punctuation() {
         assert_eq!(
             heading_anchor("## card-repaints").as_deref(),
@@ -1111,6 +1152,40 @@ mod tests {
         let anchors = document_anchors("# Doc\n\n```\n## not-a-heading\n```\n\n## real\n");
         assert!(anchors.contains("real"), "{anchors:?}");
         assert!(!anchors.contains("not-a-heading"), "{anchors:?}");
+    }
+
+    #[test]
+    fn a_tilde_fence_ignores_backticks_inside_it() {
+        let anchors = document_anchors("~~~\n```\n## fake\n```\n~~~\n## real\n");
+        assert!(anchors.contains("real"), "{anchors:?}");
+        assert!(!anchors.contains("fake"), "{anchors:?}");
+    }
+
+    #[test]
+    fn indented_code_is_not_a_heading() {
+        assert_eq!(heading_anchor("    ## removed"), None);
+        assert_eq!(heading_anchor("   ## kept").as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn an_indented_fence_does_not_hide_a_heading() {
+        let anchors = document_anchors("    ```\n## real\n");
+        assert!(anchors.contains("real"), "{anchors:?}");
+    }
+
+    #[test]
+    fn a_parenthesis_inside_a_filename_is_not_a_terminator() {
+        let targets: Vec<Target> = extract("`docs/agents/foo(bar).md`")
+            .into_iter()
+            .map(|(_, target)| target)
+            .collect();
+        assert_eq!(
+            targets,
+            vec![Target::DocPath {
+                path: "docs/agents/foo(bar).md".to_string(),
+                anchor: None,
+            }]
+        );
     }
 
     /// The detail file and the index are two views of one slug set: a moved,
