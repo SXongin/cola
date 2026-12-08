@@ -2104,28 +2104,6 @@ impl ChainRecords {
         Some((finished, started))
     }
 
-    /// Flip the entries `shown` names — a `(run, class)` pair each — to SHOWN
-    /// (ADR-0080), the confirmed card write's own half: a PATCH `Ok`, a create
-    /// `Ok`, or a queued payload the drain delivered. Monotonic and additive, so
-    /// an older confirmation can never clear a newer shown bit. Returns whether
-    /// the section changed. The confirmed-write paths flip bits through
-    /// [`Self::advance_cursor_and_gap`] / [`Self::record_shown`] and the
-    /// `track_*` re-points; this is the store's own seam beside them.
-    #[allow(dead_code)]
-    pub(crate) fn mark_endings_shown(&self, session_id: &str, shown: &[(RunKey, TaskEndingClass)]) -> bool {
-        let mut state = self.lock();
-        let client = state.client_id.clone();
-        let session_id = resolved_session(&state, session_id);
-        let Some(records) = state.endings.get_mut(&client, &session_id) else {
-            return false;
-        };
-        if !mark_shown(records, shown) {
-            return false;
-        }
-        self.write(&state);
-        true
-    }
-
     /// `session_id`'s run records, oldest first (ADR-0080) — the one read every
     /// ending consumer goes through. A session that recorded no ending answers
     /// empty.
@@ -2138,29 +2116,6 @@ impl ChainRecords {
             .get(&client, &session_id)
             .cloned()
             .unwrap_or_default()
-    }
-
-    /// Whether the run's ending of `class` was SHOWN by a confirmed card write
-    /// (ADR-0080) — the exactly-once read the retirement's dedup and the Wake
-    /// gate ask. The run resolves by the alias order, so a caller holding any
-    /// spelling of it asks the same question; an owed or surrendered entry, and
-    /// a run the section does not know, answer `false`. The render reads the
-    /// same fact through [`EndingFacts`]; this is the store's own seam.
-    #[allow(dead_code)]
-    pub(crate) fn ending_shown(&self, session_id: &str, run: &RunKey, class: TaskEndingClass) -> bool {
-        let state = self.lock();
-        let client = state.client_id.clone();
-        let session_id = resolved_session(&state, session_id);
-        let Some(records) = state.endings.get(&client, &session_id) else {
-            return false;
-        };
-        let Some(record) = resolve_run(records, run).map(|index| &records[index]) else {
-            return false;
-        };
-        record
-            .endings
-            .iter()
-            .any(|ending| ending.class == class && ending.state == TaskEndingState::Shown)
     }
 
     /// Persist the durable sections through the shared sidecar writer. The file
@@ -2321,6 +2276,22 @@ mod tests {
     use crate::bridge::test_support::launch_task;
 
     const FILE: &str = "chain_records.json";
+
+    /// The shown-bit read the test modules assert through — the production
+    /// [`EndingFacts`] read over the store's own records, so the seam adds no
+    /// second answer to "did a confirmed write show this ending?".
+    impl ChainRecords {
+        pub(crate) fn ending_shown(&self, session_id: &str, run: &RunKey, class: TaskEndingClass) -> bool {
+            EndingFacts::new(self.endings(session_id)).shown(run, class)
+        }
+    }
+
+    /// [`ChainRecords::record_shown`]'s plain form, for the tests that stage a
+    /// confirmed write directly rather than through a real card. `mark_shown`
+    /// is the store's private helper, hence a distinct name.
+    fn confirm_shown(chains: &ChainRecords, session_id: &str, shown: &[(RunKey, TaskEndingClass)]) -> bool {
+        chains.record_shown(session_id, shown, &[], None)
+    }
 
     /// The durable reply target (issue #580): a track sets it, a re-point
     /// without a new one carries it, and a new one wins — the fact the
@@ -3368,7 +3339,11 @@ mod tests {
         );
 
         // A confirmation naming a run the section does not know flips nothing.
-        assert!(!chains.mark_endings_shown("ses_a", &[staged("call_unknown", TaskEndingClass::Evidence)]));
+        assert!(!confirm_shown(
+            &chains,
+            "ses_a",
+            &[staged("call_unknown", TaskEndingClass::Evidence)]
+        ));
     }
 
     /// ADR-0069's migration: without `chain_records.json`, the legacy sidecars
@@ -4402,7 +4377,7 @@ mod tests {
             &call(0),
             TaskEnding::owed(TaskEndingClass::Evidence, identity("shown")),
         );
-        chains.mark_endings_shown("ses_a", &[(call(0), TaskEndingClass::Evidence)]);
+        confirm_shown(&chains, "ses_a", &[(call(0), TaskEndingClass::Evidence)]);
         for i in 1..MAX_RUN_RECORDS {
             chains.record_ending(
                 "ses_a",
@@ -4683,7 +4658,8 @@ mod tests {
             TaskEnding::owed(TaskEndingClass::Cleanup, identity("two")),
         );
 
-        assert!(chains.mark_endings_shown(
+        assert!(confirm_shown(
+            &chains,
             "ses_a",
             &[
                 (call(1), TaskEndingClass::Evidence),
@@ -4699,8 +4675,12 @@ mod tests {
 
         // An OLDER body's confirmation names a subset (here, one run): the newer
         // bit it does not name must survive, and a bit already set is a no-op.
-        assert!(!chains.mark_endings_shown("ses_a", &[(call(1), TaskEndingClass::Evidence)]));
-        assert!(!chains.mark_endings_shown("ses_a", &[]));
+        assert!(!confirm_shown(
+            &chains,
+            "ses_a",
+            &[(call(1), TaskEndingClass::Evidence)]
+        ));
+        assert!(!confirm_shown(&chains, "ses_a", &[]));
         assert!(
             chains.ending_shown("ses_a", &call(2), TaskEndingClass::Cleanup),
             "an older confirmation never clears the newer shown bit"
@@ -4741,7 +4721,7 @@ mod tests {
             &run,
             TaskEnding::owed(TaskEndingClass::Cleanup, identity("clean")),
         );
-        chains.mark_endings_shown("ses_a", &[(run.clone(), TaskEndingClass::Cleanup)]);
+        confirm_shown(&chains, "ses_a", &[(run.clone(), TaskEndingClass::Cleanup)]);
         // ... then a STALE reconciliation derives an Evidence ending for the run.
         chains.record_ending(
             "ses_a",
@@ -4777,7 +4757,7 @@ mod tests {
                 &run_i,
                 TaskEnding::owed(TaskEndingClass::Evidence, identity("shown")),
             );
-            chains.mark_endings_shown("ses_a", &[(run_i, TaskEndingClass::Evidence)]);
+            confirm_shown(&chains, "ses_a", &[(run_i, TaskEndingClass::Evidence)]);
         }
         let records = ChainRecords::load(path).endings("ses_a");
         assert_eq!(records.len(), MAX_RUN_RECORDS, "the section stays bounded");
@@ -4810,7 +4790,11 @@ mod tests {
             TaskEnding::owed(TaskEndingClass::Cleanup, identity("clean")),
         );
 
-        assert!(chains.mark_endings_shown("ses_a", &[(run.clone(), TaskEndingClass::Cleanup)]));
+        assert!(confirm_shown(
+            &chains,
+            "ses_a",
+            &[(run.clone(), TaskEndingClass::Cleanup)]
+        ));
 
         // The flip rode the SAME write as the shown bit: the persisted file
         // carries it.
@@ -4852,7 +4836,7 @@ mod tests {
                 &call(0),
                 TaskEnding::owed(TaskEndingClass::Cleanup, identity("clean")),
             );
-            chains.mark_endings_shown("ses_a", &[(call(0), TaskEndingClass::Cleanup)]);
+            confirm_shown(&chains, "ses_a", &[(call(0), TaskEndingClass::Cleanup)]);
             chains.record_ending(
                 "ses_a",
                 &call(0),
@@ -4928,7 +4912,11 @@ mod tests {
             TaskEnding::owed(TaskEndingClass::Cleanup, identity("clean")),
         );
 
-        assert!(chains.mark_endings_shown("ses_a", &[(run.clone(), TaskEndingClass::Cleanup)]));
+        assert!(confirm_shown(
+            &chains,
+            "ses_a",
+            &[(run.clone(), TaskEndingClass::Cleanup)]
+        ));
 
         let record = &ChainRecords::load(path.clone()).endings("ses_a")[0];
         let wake = record
@@ -4959,7 +4947,7 @@ mod tests {
                 &run_i,
                 TaskEnding::owed(TaskEndingClass::Evidence, identity("shown")),
             );
-            chains.mark_endings_shown("ses_a", &[(run_i, TaskEndingClass::Evidence)]);
+            confirm_shown(&chains, "ses_a", &[(run_i, TaskEndingClass::Evidence)]);
         }
         let records = ChainRecords::load(path).endings("ses_a");
         assert_eq!(records.len(), MAX_RUN_RECORDS, "the section stays bounded");
@@ -4986,7 +4974,7 @@ mod tests {
             &run,
             TaskEnding::owed(TaskEndingClass::Cleanup, identity("clean")),
         );
-        chains.mark_endings_shown("ses_a", &[(run.clone(), TaskEndingClass::Cleanup)]);
+        confirm_shown(&chains, "ses_a", &[(run.clone(), TaskEndingClass::Cleanup)]);
         chains.record_ending(
             "ses_a",
             &run,

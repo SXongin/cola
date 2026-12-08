@@ -70,7 +70,7 @@ pub(crate) fn resolve_cat_path(input: &str, session_dir: &str) -> PathBuf {
     let expanded = crate::bridge::command::expand_against(input, Path::new(session_dir));
     let lexical = crate::bridge::command::lexical_normalize(&expanded);
     #[cfg(test)]
-    crate::bridge::handler::park_viewer_resolve_for_test(&lexical);
+    crate::bridge::handler::park_viewer_resolve(&lexical);
     std::fs::canonicalize(&expanded).unwrap_or(lexical)
 }
 

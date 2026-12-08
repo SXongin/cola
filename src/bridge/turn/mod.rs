@@ -4347,7 +4347,7 @@ impl Turn {
     /// uses, so a test can prove an admitted Turn waits behind `/card` and the
     /// sweep instead of replacing their card mid-decision.
     #[cfg(test)]
-    pub(crate) async fn install_fresh_session_for_test(cards: &CardsHandle, session_id: &str) {
+    pub(crate) async fn install_fresh_session_locked(cards: &CardsHandle, session_id: &str) {
         Self::install_fresh_session(cards, session_id, state::StreamAccumulator::new("test")).await;
     }
 

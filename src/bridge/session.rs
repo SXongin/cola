@@ -537,16 +537,6 @@ impl SessionStore {
         Ok(Some(pending))
     }
 
-    /// Drop the conversation's Pending Session and persist.
-    #[allow(dead_code)] // ADR-0041 storage; the command tickets (#211-#214) clear pendings
-    pub fn clear_pending(&mut self, key: &ThreadKey) -> crate::error::Result<()> {
-        self.creating.remove(key);
-        self.bump_pending_epoch(key);
-        self.pending_mut().retain(|p| &p.thread_key != key);
-        self.prune_pending_epoch(key);
-        self.write_to_disk()
-    }
-
     /// The conversation's current directory: the Pending Session's when one
     /// exists, else the active session's. `None` when neither exists.
     pub fn current_directory(&self, key: &ThreadKey) -> Option<String> {
@@ -2253,28 +2243,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_pending_restores_active_and_persists() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        let key = ThreadKey::new("chat1".into(), "root1".into());
-        let mut store = SessionStore::new(path.clone()).unwrap();
-        store
-            .activate(make_entry("chat1", "root1", "ses_old", "/tmp/old"))
-            .unwrap();
-        store
-            .set_pending(make_pending("chat1", "root1", "/tmp/new"))
-            .unwrap();
-
-        store.clear_pending(&key).unwrap();
-        assert!(store.pending_for(&key).is_none());
-        assert_eq!(store.get_active(&key).unwrap().session_id, "ses_old");
-
-        let reloaded = SessionStore::new(path).unwrap();
-        assert!(reloaded.pending_for(&key).is_none());
-        assert_eq!(reloaded.get_active(&key).unwrap().session_id, "ses_old");
-    }
-
-    #[test]
     fn activation_resolves_the_pending_in_one_write() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("sessions.json");
@@ -2486,7 +2454,9 @@ mod tests {
         store.unclaim_pending_creation(&key, claim);
 
         // Materialised (pending cleared, live entry active): no fallthrough.
-        store.clear_pending(&key).unwrap();
+        store
+            .activate(make_entry("chat1", "root1", "ses_1", "/tmp/one"))
+            .unwrap();
         assert_eq!(
             store
                 .set_mirror_pending(
@@ -2569,7 +2539,9 @@ mod tests {
         };
         // The pending is cleared (removing the claim) and replaced, then claimed
         // again: a new generation.
-        store.clear_pending(&key).unwrap();
+        store
+            .activate(make_entry("chat1", "root1", "ses_first", "/tmp/first"))
+            .unwrap();
         store
             .set_pending(make_pending("chat1", "root1", "/tmp/second"))
             .unwrap();
@@ -2772,7 +2744,9 @@ mod tests {
             .set_pending(make_pending("chat1", "root1", "/tmp/second"))
             .unwrap();
         assert_eq!(store.pending_epochs(), 1);
-        store.clear_pending(&key).unwrap();
+        store
+            .activate(make_entry("chat1", "root1", "ses_created", "/tmp/first"))
+            .unwrap();
         assert_eq!(store.pending_epochs(), 0);
 
         // Removing the thread (`/switch forget`) prunes it too, and the next
@@ -2827,7 +2801,6 @@ mod tests {
         assert!(entry.auto_accept);
 
         // The pending target works the same way (it has no session id).
-        store.clear_pending(&key).unwrap();
         let mut pending = make_pending("chat1", "root1", "/tmp/pending");
         pending.model = Some("deepseek/pro".into());
         store.set_pending(pending).unwrap();

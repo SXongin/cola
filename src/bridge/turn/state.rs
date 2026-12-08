@@ -3032,7 +3032,7 @@ impl StreamAccumulator {
     /// no production path seats an arbitrary identity outside a settle move.
     #[cfg(test)]
     pub(super) fn test_seat_identity(&mut self, key: i64, seq: u64, kind: TimelineKind) -> usize {
-        self.timeline.seat_for_test(key, seq, kind)
+        self.timeline.seat_identity(key, seq, kind)
     }
 
     /// Move the live-slice boundary for the Timeline's merge test: no

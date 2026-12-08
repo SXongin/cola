@@ -1462,7 +1462,7 @@ impl Timeline {
     /// module's own clamp test: no production caller seats an arbitrary
     /// identity outside a settle move.
     #[cfg(test)]
-    pub(super) fn seat_for_test(&mut self, key: i64, seq: u64, kind: TimelineKind) -> usize {
+    pub(super) fn seat_identity(&mut self, key: i64, seq: u64, kind: TimelineKind) -> usize {
         let slot = self.slot_for_seq(key, seq, None);
         self.seat(Entry {
             slot,
@@ -1480,7 +1480,7 @@ impl Timeline {
     /// module's `settle` path is the only production caller that seats a
     /// pre-computed positioned slot without re-partitioning at the clamped key.
     #[cfg(test)]
-    pub(super) fn seat_positioned_for_test(
+    pub(super) fn seat_positioned_identity(
         &mut self,
         key: i64,
         seq: u64,
@@ -2447,7 +2447,7 @@ mod tests {
                 .collect()
         };
         // Part 5 sits after part 3 at the tied boundary key.
-        timeline.seat_positioned_for_test(1_000, 99, (0, 5), TimelineKind::Text("C".into()));
+        timeline.seat_positioned_identity(1_000, 99, (0, 5), TimelineKind::Text("C".into()));
         assert_eq!(
             texts(&timeline),
             vec!["A", "A2", "B", "C"],
@@ -2481,7 +2481,7 @@ mod tests {
             "B",
         );
         timeline.set_render_from(2);
-        timeline.seat_positioned_for_test(1_000, 99, (0, 1), TimelineKind::Text("C".into()));
+        timeline.seat_positioned_identity(1_000, 99, (0, 1), TimelineKind::Text("C".into()));
         assert_eq!(
             texts(&timeline),
             vec!["A", "A2", "C", "B"],

@@ -651,7 +651,7 @@ async fn a_directory_without_a_mapped_chat_sends_nothing_and_suppresses_nothing(
     fixture
         .app
         .question
-        .surface_location_form_for_test(&handles, &req, "/work", &mut seen)
+        .surface_location_form_for_request(&handles, &req, "/work", &mut seen)
         .await;
 
     assert!(
