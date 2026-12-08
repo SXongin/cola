@@ -208,13 +208,17 @@ exemptions are the adapter's own modules and, until #875, its attach/lifecycle
 plumbing (`generation`, `strategy`, `transport`), listed one item at a time.
 
 `cargo xtask check-structure` is the structure ratchet (decided in #1109,
-landed by #1117): five counters — clippy's `cognitive_complexity` (25) and
+landed by #1117): six counters — clippy's `cognitive_complexity` (25) and
 `too_many_lines` (100) on the production bin target, production-file size
 (2,000 lines for a new file, 10% headroom over a baselined one), new
 `#[allow(clippy::too_many_arguments)]` sites (a new one needs a reason and a
-tracking issue), new `#[cfg(test)]` production sites, and `["tag"]` card-JSON
-probes outside `src/feishu/card`. It fails only on a **new** offender or a
-**worse** score against the committed `xtask/structure-baseline.json`; a rename
+tracking issue), new `#[cfg(test)]` production sites, `["tag"]` card-JSON
+probes outside `src/feishu/card`, and the comment ratio (a production file's
+comment lines are at most 35% of its production region; every file over the
+budget is baselined and may only go down). A passing run prints the measured
+comment total and how many files are over the budget but at baseline. It fails
+only on a **new** offender or a **worse** score against the committed
+`xtask/structure-baseline.json`; a rename
 is a move, not a new entry — the entry records a fingerprint of the function's
 body, so a rename or a move is recognised by the body it keeps, and an unrelated
 same-score replacement is still new growth. `--bless` lowers the baseline (a

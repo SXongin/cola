@@ -2,7 +2,7 @@
 //! #1109).
 //!
 //! The code contract's rules are enforced against one committed baseline,
-//! `xtask/structure-baseline.json`, with five counters:
+//! `xtask/structure-baseline.json`, with six counters:
 //!
 //! 1. **Function complexity** — `clippy::cognitive_complexity` (threshold 25)
 //!    and `clippy::too_many_lines` (threshold 100) on the production bin
@@ -22,6 +22,13 @@
 //! 5. **`["tag"]` probes** — card JSON may be built and probed only inside
 //!    `src/feishu/card`. Outside it, every line is on the baseline's
 //!    allow-list; no new line may appear.
+//! 6. **Comment ratio** — comment lines may be at most 35% of a production
+//!    file's production region (`//`, `///` and `//!` alike). Every file over
+//!    the budget is baselined at its current ratio, and no baselined file may
+//!    raise it; the 40-line module-doc cap and the intent test stay
+//!    review-only. The production region ends at the last `#[cfg(test)]` that
+//!    decorates a `mod`, so an item-level test helper does not turn the rest
+//!    of the file into test code (#1071, #1316).
 //!
 //! `--bless` rewrites the baseline from the tree and refuses to raise a value:
 //! its first job is to record a removal (or a rename that keeps its body) as a
@@ -60,6 +67,15 @@ pub(crate) const TOO_MANY_LINES_THRESHOLD: usize = 100;
 /// superset of clippy's threshold, so the member clippy scores is always in
 /// the set even where the two line counts disagree by a few lines.
 const IMPL_MEMBER_FLOOR: usize = TOO_MANY_LINES_THRESHOLD / 2;
+
+/// A baselined file's comment share may not exceed this percentage of its
+/// production region. New files are held to the same ceiling.
+pub(crate) const COMMENT_BUDGET_PERCENT: usize = 35;
+
+/// The baseline schema version. Version 2 added the comment-ratio counter; a
+/// version-1 baseline is seeded from the tree on the next `--bless` instead of
+/// being checked against an empty list.
+pub(crate) const BASELINE_VERSION: u32 = 2;
 
 /// The literal counted by counter 4 and policed by counter 5.
 const CFG_TEST: &str = "#[cfg(test)]";
@@ -135,6 +151,18 @@ pub(crate) struct TagProbeEntry {
     pub(crate) lines: Vec<String>,
 }
 
+/// One production file's comment ratio at the baseline's seeding.
+///
+/// The ratio is kept as its two counts so a comparison is exact integer
+/// arithmetic — `comments / lines`, never a rounded percentage that hides a
+/// one-line increase.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct CommentRatioEntry {
+    pub(crate) path: String,
+    pub(crate) comments: usize,
+    pub(crate) lines: usize,
+}
+
 /// The committed baseline: every value is a ceiling, never a target.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Baseline {
@@ -149,6 +177,8 @@ pub(crate) struct Baseline {
     pub(crate) cfg_test: Vec<CfgTestEntry>,
     #[serde(default)]
     pub(crate) tag_probes: Vec<TagProbeEntry>,
+    #[serde(default)]
+    pub(crate) comment_ratio: Vec<CommentRatioEntry>,
 }
 
 impl Baseline {
@@ -167,7 +197,7 @@ impl Baseline {
         }
 
         let mut next = Self {
-            version: 1,
+            version: BASELINE_VERSION,
             functions: scan.function_entries(),
             files: scan
                 .files
@@ -181,6 +211,7 @@ impl Baseline {
             too_many_arguments: scan.allow_entries(),
             cfg_test: scan.cfg_test_entries(),
             tag_probes: scan.tag_probe_entries(),
+            comment_ratio: scan.comment_ratio_entries(),
         };
         if let Some(previous) = previous {
             for file in &mut next.files {
@@ -200,6 +231,7 @@ impl Baseline {
         self.too_many_arguments.sort();
         self.cfg_test.sort();
         self.tag_probes.sort();
+        self.comment_ratio.sort();
     }
 }
 
@@ -244,6 +276,14 @@ pub(crate) struct CfgTestSites {
     pub(crate) lines: Vec<usize>,
 }
 
+/// One production file's comment ratio, measured over its production region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommentRatio {
+    pub(crate) path: String,
+    pub(crate) comments: usize,
+    pub(crate) lines: usize,
+}
+
 /// One `["tag"]` probe outside the card module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TagProbe {
@@ -252,7 +292,7 @@ pub(crate) struct TagProbe {
     pub(crate) text: String,
 }
 
-/// Everything the five counters measure on one tree.
+/// Everything the six counters measure on one tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Scan {
     pub(crate) functions: Vec<FunctionScore>,
@@ -260,6 +300,7 @@ pub(crate) struct Scan {
     pub(crate) allows: Vec<AllowSite>,
     pub(crate) cfg_test: Vec<CfgTestSites>,
     pub(crate) tag_probes: Vec<TagProbe>,
+    pub(crate) comment_ratios: Vec<CommentRatio>,
 }
 
 impl Scan {
@@ -318,20 +359,48 @@ impl Scan {
             })
             .collect()
     }
+
+    /// Every file over the budget, at its measured ratio. A file under it has
+    /// no entry: the ceiling is the budget, and an entry would freeze a number
+    /// the file never has to hold.
+    fn comment_ratio_entries(&self) -> Vec<CommentRatioEntry> {
+        self.comment_ratios
+            .iter()
+            .filter(|ratio| over_comment_budget(ratio))
+            .map(|ratio| CommentRatioEntry {
+                path: ratio.path.clone(),
+                comments: ratio.comments,
+                lines: ratio.lines,
+            })
+            .collect()
+    }
+}
+
+fn over_comment_budget(ratio: &CommentRatio) -> bool {
+    ratio.comments * 100 > ratio.lines * COMMENT_BUDGET_PERCENT
+}
+
+/// Whether `candidate`'s comment share is larger than `ceiling`'s, as exact
+/// integer arithmetic. A zero-line region has no share and cannot exceed one.
+fn exceeds_comment_ratio(candidate: &CommentRatio, ceiling: &CommentRatioEntry) -> bool {
+    candidate.lines > 0
+        && ceiling.lines > 0
+        && candidate.comments * ceiling.lines > ceiling.comments * candidate.lines
 }
 
 // ---------------------------------------------------------------------------
 // The check
 // ---------------------------------------------------------------------------
 
-/// Every violation of the contract's five counters, one line each, in a stable
-/// order (functions, files, allows, `cfg(test)`, tag probes).
+/// Every violation of the contract's six counters, one line each, in a stable
+/// order (functions, files, allows, `cfg(test)`, tag probes, comment ratios).
 pub(crate) fn check(scan: &Scan, baseline: &Baseline) -> Vec<String> {
     let mut violations = function_violations(scan, baseline);
     violations.extend(file_violations(scan, baseline));
     violations.extend(allow_violations(scan, baseline));
     violations.extend(cfg_test_violations(scan, baseline));
     violations.extend(tag_probe_violations(scan, baseline));
+    violations.extend(comment_ratio_violations(scan, baseline));
     violations
 }
 
@@ -534,6 +603,61 @@ fn tag_probe_violations(scan: &Scan, baseline: &Baseline) -> Vec<String> {
     violations
 }
 
+/// A file over the comment budget must be on the baseline at no worse a ratio;
+/// a file under it needs no entry. The comparison is the ratio, not a count:
+/// production code may be added as long as the comment share does not rise.
+fn comment_ratio_violations(scan: &Scan, baseline: &Baseline) -> Vec<String> {
+    if baseline.version < BASELINE_VERSION {
+        // A version-1 baseline predates this counter. `--bless` seeds it from
+        // the tree; checking it against an empty list would refuse every file.
+        return Vec::new();
+    }
+    let mut violations = Vec::new();
+    for ratio in &scan.comment_ratios {
+        match baseline
+            .comment_ratio
+            .iter()
+            .find(|entry| entry.path == ratio.path)
+        {
+            Some(entry) => {
+                if exceeds_comment_ratio(ratio, entry) {
+                    violations.push(format!(
+                        "{}:1: comment_ratio — {} comment lines of {} ({:.1}%) is above the \
+                         baselined {} of {} ({:.1}%)",
+                        ratio.path,
+                        ratio.comments,
+                        ratio.lines,
+                        percent(ratio.comments, ratio.lines),
+                        entry.comments,
+                        entry.lines,
+                        percent(entry.comments, entry.lines)
+                    ));
+                }
+            }
+            None if over_comment_budget(ratio) => {
+                violations.push(format!(
+                    "{}:1: comment_ratio — {} comment lines of {} ({:.1}%) crosses the {}% budget \
+                     for a new file",
+                    ratio.path,
+                    ratio.comments,
+                    ratio.lines,
+                    percent(ratio.comments, ratio.lines),
+                    COMMENT_BUDGET_PERCENT
+                ));
+            }
+            None => {}
+        }
+    }
+    violations
+}
+
+fn percent(part: usize, whole: usize) -> f64 {
+    if whole == 0 {
+        return 0.0;
+    }
+    part as f64 * 100.0 / whole as f64
+}
+
 // ---------------------------------------------------------------------------
 // The command
 // ---------------------------------------------------------------------------
@@ -591,7 +715,7 @@ pub(crate) fn cli() {
                 }
                 eprintln!(
                     "check-structure: blessed {} function offender(s), {} file(s) over the cap, \
-                     {} allow(s), {} cfg(test) site(s), {} tag probe(s)",
+                     {} allow(s), {} cfg(test) site(s), {} tag probe(s), {} comment-ratio file(s)",
                     next.functions.len(),
                     next.files.len(),
                     next.too_many_arguments.len(),
@@ -600,6 +724,7 @@ pub(crate) fn cli() {
                         .iter()
                         .map(|entry| entry.lines.len())
                         .sum::<usize>(),
+                    next.comment_ratio.len(),
                 );
             }
             Err(violations) => {
@@ -623,6 +748,22 @@ pub(crate) fn cli() {
     };
     let violations = check(&scan, &previous);
     if violations.is_empty() {
+        let comments: usize = scan.comment_ratios.iter().map(|ratio| ratio.comments).sum();
+        let lines: usize = scan.comment_ratios.iter().map(|ratio| ratio.lines).sum();
+        let over = scan
+            .comment_ratios
+            .iter()
+            .filter(|ratio| over_comment_budget(ratio))
+            .count();
+        eprintln!(
+            "check-structure: ok — {} comment lines of {} production lines ({:.1}%), {} file(s) \
+             over the {}% budget, all at baseline",
+            comments,
+            lines,
+            percent(comments, lines),
+            over,
+            COMMENT_BUDGET_PERCENT
+        );
         return;
     }
     for violation in &violations {
@@ -1052,6 +1193,12 @@ fn scan_sources(root: &Path) -> Result<Scan, String> {
             path: file.path.clone(),
             lines: production_lines_masked(&file.content, &masked),
         });
+        let (comments, lines) = comment_ratio_parts(&file.content, &masked);
+        scan.comment_ratios.push(CommentRatio {
+            path: file.path.clone(),
+            comments,
+            lines,
+        });
         if let Some(sites) = cfg_test_sites(&file.path, &masked) {
             scan.cfg_test.push(sites);
         }
@@ -1059,6 +1206,8 @@ fn scan_sources(root: &Path) -> Result<Scan, String> {
     scan.allows
         .sort_by(|left, right| (&left.path, left.line).cmp(&(&right.path, right.line)));
     scan.files.sort_by(|left, right| left.path.cmp(&right.path));
+    scan.comment_ratios
+        .sort_by(|left, right| left.path.cmp(&right.path));
     Ok(scan)
 }
 
@@ -1173,6 +1322,94 @@ fn production_lines_masked(content: &str, masked: &[u8]) -> usize {
         search = end.max(at + CFG_TEST.len());
     }
     total.saturating_sub(excluded)
+}
+
+/// A production file's comment budget numbers: its comment lines and the
+/// production lines they are measured against.
+///
+/// The production region ends at the last `#[cfg(test)]` that decorates a
+/// module. An item-level `#[cfg(test)]` helper is test code too, but it must
+/// not end the region: #1071's first measurement cut at the first attribute
+/// and undercounted production by ~66k lines.
+pub(crate) fn comment_ratio_parts(content: &str, masked: &[u8]) -> (usize, usize) {
+    let cut = test_module_start(masked).unwrap_or(content.lines().count());
+    let production: Vec<&str> = content.lines().take(cut).collect();
+    let comments = production
+        .iter()
+        .filter(|line| line.trim_start().starts_with("//"))
+        .count();
+    (comments, production.len())
+}
+
+/// The 0-based line index of the last `#[cfg(test)]` that decorates a module,
+/// or `None` for a file with no test module.
+fn test_module_start(masked: &[u8]) -> Option<usize> {
+    let starts = line_starts(masked);
+    let mut last = None;
+    let mut search = 0usize;
+    while let Some(found) = find(&masked[search..], CFG_TEST.as_bytes()) {
+        let at = search + found;
+        search = at + CFG_TEST.len();
+        if decorates_module(masked, search) {
+            last = Some(line_index(&starts, at) - 1);
+        }
+    }
+    last
+}
+
+/// Whether the attributes after a `#[cfg(test)]` lead to a `mod` item, skipping
+/// further attributes and the visibility (`pub`, `pub(crate)`, `pub(in …)`).
+fn decorates_module(masked: &[u8], mut at: usize) -> bool {
+    loop {
+        while at < masked.len() && masked[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if !masked[at..].starts_with(b"#[") {
+            break;
+        }
+        let mut depth = 0usize;
+        while at < masked.len() {
+            match masked[at] {
+                b'[' => depth += 1,
+                b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        at += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+    }
+    if masked[at..].starts_with(b"pub") {
+        at += 3;
+        while at < masked.len() && masked[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if masked.get(at) == Some(&b'(') {
+            let mut depth = 0usize;
+            while at < masked.len() {
+                match masked[at] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            at += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+            while at < masked.len() && masked[at].is_ascii_whitespace() {
+                at += 1;
+            }
+        }
+    }
+    masked[at..].starts_with(b"mod") && masked.get(at + 3).is_none_or(|byte| !is_identifier_byte(*byte))
 }
 
 /// The `#[cfg(test)]` lines of one production file, 1-based.
@@ -1797,7 +2034,7 @@ mod tests {
 
     fn baseline() -> Baseline {
         Baseline {
-            version: 1,
+            version: BASELINE_VERSION,
             ..Baseline::default()
         }
     }
@@ -2331,6 +2568,116 @@ fn c(x: u8) {}
         assert!(check(&scan, &base).is_empty(), "10% is the headroom");
         scan.files[0].lines = 11_001;
         assert_eq!(check(&scan, &base).len(), 1, "past the headroom fails");
+    }
+
+    /// The comment budget: a new file over 35% fails and one under it passes.
+    #[test]
+    fn a_new_file_over_the_comment_budget_fails() {
+        let mut scan = Scan::default();
+        scan.comment_ratios.push(CommentRatio {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 36,
+            lines: 100,
+        });
+        let violations = check(&scan, &baseline());
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(violations[0].contains("comment_ratio"), "{violations:?}");
+        assert!(violations[0].contains("36.0%"), "{violations:?}");
+
+        scan.comment_ratios[0].comments = 34;
+        assert!(check(&scan, &baseline()).is_empty());
+    }
+
+    /// A baselined file may not raise its share by one comment line, while
+    /// production code may grow under it.
+    #[test]
+    fn a_baselined_comment_ratio_only_moves_down() {
+        let mut base = baseline();
+        base.comment_ratio.push(CommentRatioEntry {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 40,
+            lines: 100,
+        });
+        let mut scan = Scan::default();
+        scan.comment_ratios.push(CommentRatio {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 40,
+            lines: 100,
+        });
+        assert!(check(&scan, &base).is_empty(), "the seeded ratio is the ceiling");
+
+        scan.comment_ratios[0].comments = 41;
+        assert_eq!(check(&scan, &base).len(), 1, "one more comment line fails");
+
+        scan.comment_ratios[0].comments = 40;
+        scan.comment_ratios[0].lines = 120;
+        assert!(check(&scan, &base).is_empty(), "production may grow under it");
+    }
+
+    /// `--bless` records a lower comment ratio and refuses a higher one.
+    #[test]
+    fn blessing_lowers_a_comment_ratio_and_refuses_a_higher_one() {
+        let mut base = baseline();
+        base.comment_ratio.push(CommentRatioEntry {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 45,
+            lines: 100,
+        });
+        let mut scan = Scan::default();
+        scan.comment_ratios.push(CommentRatio {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 40,
+            lines: 100,
+        });
+        let next = Baseline::next(&scan, Some(&base)).expect("a lower ratio blesses");
+        assert_eq!(next.comment_ratio[0].comments, 40);
+        assert_eq!(next.comment_ratio[0].lines, 100);
+
+        scan.comment_ratios[0].comments = 46;
+        let refused = Baseline::next(&scan, Some(&base)).expect_err("a higher ratio is refused");
+        assert!(refused[0].contains("comment_ratio"), "{refused:?}");
+    }
+
+    /// A version-1 baseline predates the counter; a bless seeds it from the
+    /// tree instead of refusing every file over the budget.
+    #[test]
+    fn a_version_1_baseline_seeds_the_comment_ratio() {
+        let mut base = baseline();
+        base.version = 1;
+        let mut scan = Scan::default();
+        scan.comment_ratios.push(CommentRatio {
+            path: "src/bridge/x.rs".to_string(),
+            comments: 90,
+            lines: 100,
+        });
+        let next = Baseline::next(&scan, Some(&base)).expect("seeding is not a raise");
+        assert_eq!(next.version, BASELINE_VERSION);
+        assert_eq!(next.comment_ratio.len(), 1);
+    }
+
+    /// An early item-level `#[cfg(test)]` helper is test code, but it does not
+    /// end the production region; only a `#[cfg(test)] mod` does.
+    #[test]
+    fn an_item_level_cfg_test_helper_does_not_end_the_production_region() {
+        let content = "\
+//! module doc
+
+fn production() {}
+
+#[cfg(test)]
+fn helper() {}
+
+// after the helper
+fn more() {}
+
+#[cfg(test)]
+mod tests {
+    // test comment
+}
+";
+        let (comments, lines) = comment_ratio_parts(content, &masked(content));
+        assert_eq!(lines, 10, "everything before the test module is production");
+        assert_eq!(comments, 2, "the module doc and the outer inline comment");
     }
 
     /// `cfg(test)` is counted per file: one more than the baseline fails, and
