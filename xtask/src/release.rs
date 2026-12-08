@@ -12,7 +12,7 @@
 //! plain git/gh invocations.
 
 use semver::Version;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -315,10 +315,7 @@ fn confirm_smoke() -> Result<bool> {
 }
 
 fn manifest_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask lives in the workspace root")
-        .join("Cargo.toml")
+    crate::repo_root().join("Cargo.toml")
 }
 
 fn read_manifest() -> Result<String> {
