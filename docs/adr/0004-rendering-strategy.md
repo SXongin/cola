@@ -64,7 +64,7 @@ live client, so treat it as the assumption this deferral waits on, not as a
 measured fact. It is the one genuine structural gain on offer, and the reason
 this decision is a deferral rather than a permanent no.
 
-The rest of the cost is unchanged and is what #972's own pitfall list is mostly
+The rest of the cost is unchanged and is what #972's own *pitfall* list is mostly
 made of: `cardkit:card:write`; a card-entity lifecycle (14-day validity, single
 send, 10 ops/s per card, a `sequence` high-water mark no reader can query, `uuid`
 idempotency); a brief `card_id` invisibility window on the IM side (`230099`);
