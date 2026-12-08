@@ -171,8 +171,14 @@ pub(super) struct Elicitation {
     mode: String,
     #[serde(default)]
     requested_schema: Option<Value>,
+    /// The browser handoff a `url`-mode elicitation would open. cola declines
+    /// the mode outright (a browser interaction it cannot deliver), so the
+    /// field is decoded for the wire shape and read by no one; the mode check
+    /// is what declines. A future projector is its only reader.
     #[serde(default)]
     url: Option<String>,
+    /// The server's id for that handoff, captured beside `url` for the same
+    /// wire-shape reason. Unread until a mode can submit it.
     #[serde(default)]
     elicitation_id: Option<String>,
     /// `openai/userVerification`'s headline and explanation.
@@ -476,7 +482,6 @@ fn question_from_elicitation(
         return Some(action_required_question(elicitation));
     }
     if elicitation.mode == "url" {
-        let _ = (&elicitation.url, &elicitation.elicitation_id);
         return None;
     }
     // Device verification is host-only whatever schema it carries: never a

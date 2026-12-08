@@ -412,21 +412,6 @@ impl Threads {
         self.connection.inbound_seq()
     }
 
-    /// List threads whose session cwd is exactly `cwd`, newest-page first as
-    /// the server orders them. Pass the returned cursor back for the next
-    /// page; [`Self::list_all`] does that until the end.
-    // The directory-scoped reads are used by #881's discovery, not the neutral
-    // `list_sessions` (which lists every thread).
-    #[allow(dead_code)]
-    pub(crate) async fn list(
-        &self,
-        cwd: &str,
-        cursor: Option<&str>,
-        limit: Option<u32>,
-    ) -> Result<ThreadPage> {
-        self.list_page(Some(cwd), cursor, limit).await
-    }
-
     /// One page of the server's thread list. `cwd` is the discovery scopes'
     /// filter; `None` asks for every thread (the neutral `list_sessions` read,
     /// which has no directory axis).
@@ -470,14 +455,6 @@ impl Threads {
             sessions: response.data.iter().map(Thread::list_info).collect(),
             next_cursor: response.next_cursor,
         })
-    }
-
-    /// Every thread for `cwd`, following `nextCursor` until the end. A server
-    /// that repeats a cursor would otherwise loop forever, so that is a named
-    /// protocol failure instead.
-    #[allow(dead_code)]
-    pub(crate) async fn list_all(&self, cwd: &str) -> Result<Vec<SessionListInfo>> {
-        self.list_all_page(Some(cwd)).await
     }
 
     /// Every thread the server lists, with no cwd filter. The neutral
@@ -1174,7 +1151,7 @@ mod tests {
 
         let sessions = client
             .threads()
-            .list_all("/work/cola")
+            .list_all_page(Some("/work/cola"))
             .await
             .expect("the list pages to the end");
 
@@ -1333,7 +1310,11 @@ mod tests {
         server.seed_thread(thread);
         let client = connect(&url).await;
 
-        let listed = client.threads().list_all("/work/cola").await.expect("list");
+        let listed = client
+            .threads()
+            .list_all_page(Some("/work/cola"))
+            .await
+            .expect("list");
         assert_eq!(listed[0].title, "first message");
 
         client
@@ -1346,7 +1327,11 @@ mod tests {
             Some("renamed in Feishu")
         );
 
-        let listed = client.threads().list_all("/work/cola").await.expect("re-list");
+        let listed = client
+            .threads()
+            .list_all_page(Some("/work/cola"))
+            .await
+            .expect("re-list");
         assert_eq!(listed[0].title, "renamed in Feishu");
     }
 
@@ -1588,7 +1573,11 @@ mod tests {
         ));
         let client = connect(&url).await;
 
-        let listed = client.threads().list_all("/work/cola").await.expect("list");
+        let listed = client
+            .threads()
+            .list_all_page(Some("/work/cola"))
+            .await
+            .expect("list");
         assert_eq!(listed[0].id, "thread-1");
 
         let thread = client
