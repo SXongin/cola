@@ -38,60 +38,44 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// One part already rendered into this card, addressed by content: a part
-/// payload carries no stable id (AGENTS.md pitfall `wire-shapes`), so text and reasoning dedupe
-/// on the content itself — equal content never renders twice, whatever message
-/// carried it.
-///
-/// A Compaction row is deliberately NOT keyed here: its dedup is per transcript
-/// POSITION (two distinct compactions may render the same fields), so it is read
-/// off the row the card already carries at that position
-/// ([`StreamAccumulator::compaction_row`]).
+/// payload carries no stable id (AGENTS.md pitfall `wire-shapes`), so text and
+/// reasoning dedupe on the content itself. A Compaction row is deliberately NOT
+/// keyed here — its dedup is per transcript POSITION.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum RenderedPart {
     Text(String),
     Reasoning(String),
 }
 
-/// A click's reservation of its Interaction Receipt's timeline position
-/// (issue #1023): the ready-made [`ReservationKeys`] the Timeline minted, plus
-/// an identity token, so a failed click's late cleanup cannot delete a retry's
-/// fresh reservation for the same request. The map keyed by request id stays
-/// here — the accumulator owns the reservation's lifecycle, not the Timeline.
+/// A click's reservation of its Interaction Receipt's timeline position (issue
+/// #1023), plus an identity token so a failed click's late cleanup cannot
+/// delete a retry's fresh reservation.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ReservedReceipt {
     pub(super) keys: ReservationKeys,
-    /// Identity of this reservation, so a failed click's late cleanup cannot
-    /// delete a retry's fresh reservation for the same request.
     pub(super) token: u64,
 }
 
 /// The Rendered Cursor resolved against one transcript read (spec #561): the
-/// frontier's absolute position in THIS read, so a seeded render can treat
-/// everything at or before it as delivered. `None` from
-/// [`CursorSeed::resolve`] when the cursor names a part this read cannot
-/// place — the projection must then fall back rather than guess.
+/// frontier's absolute position in THIS read. `None` when the cursor names a
+/// part this read cannot place — the projection must then fall back rather than
+/// guess.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CursorSeed {
     pub(super) frontier: Option<SeedFrontier>,
     /// The tool call ids whose newest delivered state was `running` (spec
-    /// #561's live set): resolved by identity against the whole read — still
-    /// running renders display-only, settled joins the timeline once.
+    /// #561's live set), resolved by identity against the whole read.
     pub(super) live_calls: std::collections::BTreeSet<String>,
     /// The live-set ids the resolving read actually carried (spec #561, review
-    /// #569): a V2 read can be truncated at its page cap, so a call outside it
-    /// cannot render on the successor — only a call the read carries may drop
-    /// the old card's running panel.
+    /// #569): a V2 read can be truncated, and only a call the read carries may
+    /// drop the old card's running panel.
     pub(super) resolved_live_calls: std::collections::BTreeSet<String>,
-    /// The Turn window the seed renders beyond the accumulator's own (spec
-    /// #561, ticket #565): the orphaned Turn's anchor carried onto a card
-    /// whose own Turn is a different one (the message-first race). `None` when
-    /// the seed's Turn IS the accumulator's (the projection), so one seed
-    /// shape serves both and `render_turn_parts` walks the scope itself.
+    /// The orphaned Turn's window when the seed renders beyond the
+    /// accumulator's own (spec #561, ticket #565); `None` when the seed's Turn
+    /// IS the accumulator's.
     pub(super) scope: Option<TurnAnchor>,
 }
 
-/// The frontier's resolved place in one read: the message's index in the
-/// read's `messages` vec plus the part's ordinal in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SeedFrontier {
     pub(super) message_id: MessageId,
@@ -99,22 +83,15 @@ pub(super) struct SeedFrontier {
     pub(super) part_index: usize,
     pub(super) kind: CursorPartKind,
     pub(super) delivered_chars: usize,
-    /// The newest text/reasoning part at or before the frontier, when the
-    /// frontier itself is a settled tool (spec #561, review #569): the part
-    /// [`Self::delivered_chars`] belongs to, which still renders its growth.
-    /// `None` when the frontier IS the text/reasoning part, or a tool frontier
-    /// has no text before it.
+    /// The newest text/reasoning part at or before a tool frontier: the part
+    /// `delivered_chars` belongs to (spec #561, review #569).
     pub(super) extent_pos: Option<(usize, usize)>,
     /// Whether the part at the frontier is a REPLACEMENT this read carries in
-    /// the recorded slot — a tool whose start time no longer matches (spec
-    /// #561, review #569). The tool itself must render: nothing may be skipped
-    /// past a part this read replaced, so [`CursorSeed::cut`] leaves it
-    /// undelivered. Text/reasoning parts express the same rule with
-    /// `delivered_chars = 0`.
+    /// the recorded slot. The tool must render: nothing may be skipped past a
+    /// part this read replaced, so [`CursorSeed::cut`] leaves it undelivered.
     pub(super) replacement: bool,
 }
 
-/// A text/reasoning part's content, `""` for anything else.
 fn text_part_text(part: &crate::backend::Part) -> &str {
     match part {
         crate::backend::Part::Text(text) => text.text.as_str(),
@@ -123,7 +100,6 @@ fn text_part_text(part: &crate::backend::Part) -> &str {
     }
 }
 
-/// A text/reasoning part's cursor kind, `None` for anything else.
 fn text_part_kind(part: &crate::backend::Part) -> Option<CursorPartKind> {
     match part {
         crate::backend::Part::Text(_) => Some(CursorPartKind::Text),
@@ -134,11 +110,9 @@ fn text_part_kind(part: &crate::backend::Part) -> Option<CursorPartKind> {
 
 impl CursorSeed {
     /// Resolve `cursor` against `transcript` (spec #561): `None` when the
-    /// frontier names a message/part this read does not carry at all, or its
-    /// kind no longer matches — nothing may be skipped then. A text/reasoning
-    /// part that only changed identity (a start time or delivered prefix that
-    /// no longer matches) resolves as a CUT-AT-0 frontier instead: that part
-    /// renders in full while everything before it stays delivered, so a
+    /// frontier names a message or part this read does not carry, or its kind
+    /// no longer matches — nothing may be skipped then. A text/reasoning part
+    /// that only changed identity resolves as a CUT-AT-0 frontier instead, so a
     /// rewrite cannot lose the tail (review #569).
     pub(crate) fn resolve(transcript: &SessionTranscript, cursor: &RenderedCursor) -> Option<Self> {
         let frontier = match &cursor.frontier {
@@ -161,8 +135,7 @@ impl CursorSeed {
                     }
                     // A Compaction (ADR-0082, ticket #722) is a frontier
                     // POSITION, not a text extent: the kind matches and the
-                    // part carries no server clock of its own. The extent lands
-                    // on the empty prefix, so the frontier verifies and the
+                    // part carries no clock, so the frontier verifies and the
                     // chain is consumed rather than falling back for ever.
                     crate::backend::Part::Compaction(_) => {
                         (frontier.kind == CursorPartKind::Compaction, None)
@@ -171,20 +144,17 @@ impl CursorSeed {
                 };
                 // The frontier's identity is the message, the ordinal and the
                 // kind: a part that is not even the same kind in that slot
-                // cannot be placed at all, and the seed falls back. A
-                // text/reasoning part whose server start time or delivered
-                // prefix no longer matches, by contrast, is a rewrite or a
-                // replacement — not a reason to drop the seed: the frontier is
-                // CUT AT 0, so that part renders in full while everything
-                // before it stays delivered (review #569). A grown part keeps
-                // the matching prefix and still renders only its tail.
+                // cannot be placed at all. A start time or delivered prefix
+                // that no longer matches is a rewrite or a replacement — the
+                // frontier then cuts at 0, so that part renders in full while
+                // everything before it stays delivered (review #569).
                 if !matches_kind {
                     return None;
                 }
                 let start_matches = frontier.started_at == part_started_at;
                 // A tool-kind frontier carries the newest text/reasoning part's
-                // delivered extent: resolve that part in THIS read — the part
-                // the cut and the digest belong to.
+                // delivered extent, resolved in THIS read — the part the cut
+                // and the digest belong to.
                 let extent_target = if frontier.kind == CursorPartKind::Tool {
                     match transcript.newest_text_before(message_pos, frontier.part_index) {
                         Some((extent_pos, _chars)) => Some(extent_pos),
@@ -200,13 +170,12 @@ impl CursorSeed {
                     None => part,
                 };
                 let extent_chars = text_part_text(extent_part).chars().count();
-                // A cursor delivered past the read's content is not the read
-                // the cursor came from (a rewrite, compaction, a recreated
-                // part): the prefix cannot be verified, so the frontier cuts at
-                // 0 and that part renders in full rather than skipping it.
+                // A cursor delivered past the read's content is not the read it
+                // came from, so the frontier cuts at 0 and that part renders in
+                // full rather than skipping it.
                 let verified = frontier.delivered_chars <= extent_chars;
-                // A cursor carrying no digest — an older release — falls back
-                // rather than guess (the one-release migration seam).
+                // A cursor carrying no digest — an older release — falls back rather
+                // than guess (the one-release migration seam).
                 let expected_digest = frontier.prefix_digest?;
                 let delivered_prefix: String = text_part_text(extent_part)
                     .chars()
@@ -217,10 +186,10 @@ impl CursorSeed {
                 let keep_extent = start_matches && digest_matches;
                 let frontier = match frontier.kind {
                     CursorPartKind::Tool => match extent_target {
-                        // The tool itself changed (or its text target was
-                        // rewritten): degrade to the target as the frontier,
-                        // so the tool and everything after it render normally
-                        // and the target renders from its verified cut.
+                        // The tool itself changed: degrade to the text target
+                        // as the frontier, so the tool and everything after
+                        // render normally and the target renders from its
+                        // verified cut.
                         Some((target_pos, target_index)) if !keep_extent => {
                             let kind = text_part_kind(extent_part)?;
                             SeedFrontier {
@@ -246,12 +215,9 @@ impl CursorSeed {
                             extent_pos: Some((target_pos, target_index)),
                             replacement: false,
                         },
-                        // No text target: nothing is skipped past the tool. A
-                        // tool whose start time no longer matches is a
-                        // REPLACEMENT — like a rewritten text part, it is the
-                        // frontier itself and renders (cut 0), so everything
-                        // before it stays delivered and its result is never
-                        // omitted (spec #561, review #569).
+                        // No text target: a tool whose start time no longer
+                        // matches is a REPLACEMENT — the frontier itself
+                        // renders, so its result is never omitted (spec #561).
                         None => SeedFrontier {
                             message_id: frontier.message_id.clone(),
                             message_pos,
@@ -291,11 +257,8 @@ impl CursorSeed {
 
     /// The seed a fresh Turn's takeover resolves from the orphan record's
     /// Rendered Cursor (spec #561, ticket #565): the cursor against this read
-    /// plus the orphaned Turn's own window as the seed's scope, so the
-    /// successor's render continues the orphan's content past its own Turn.
-    /// `None` when the read cannot place the cursor, so the caller keeps the
-    /// gap pending and retries on a later read instead of consuming it (spec
-    /// #561, review #569).
+    /// plus the orphaned Turn's own window. `None` when the read cannot place
+    /// the cursor, so the caller keeps the gap pending and retries.
     pub(crate) fn for_orphan_resolving(
         transcript: &SessionTranscript,
         cursor: &RenderedCursor,
@@ -308,10 +271,8 @@ impl CursorSeed {
     }
 
     /// The cursorless record's fallback seed (spec #561, ticket #565): no
-    /// frontier — nothing replays — but the orphaned Turn's still-live calls
-    /// enter the live set exactly as ADR-0068's carry did. A plan carrier is
-    /// excluded: the successor's own reads rebuild the plan from its neutral
-    /// fact.
+    /// frontier, but the orphaned Turn's still-live calls enter the live set. A
+    /// plan carrier is excluded; the successor's own reads rebuild it.
     pub(crate) fn live_calls_only(transcript: &SessionTranscript, scope: &TurnAnchor) -> Self {
         let live_calls: std::collections::BTreeSet<String> = transcript
             .turn_running_tools(scope)
@@ -327,12 +288,11 @@ impl CursorSeed {
         }
     }
 
-    /// Where the part at `(message_pos, part_index)` sits relative to the
-    /// cut: delivered (skip), the frontier itself (render the suffix), or
-    /// undelivered (render normally). A tool-kind frontier covers everything
-    /// up to and including itself, while the delivered extent still belongs to
-    /// the newest text/reasoning part at or before it — that part renders its
-    /// growth (spec #561, review #569).
+    /// Where the part at `(message_pos, part_index)` sits relative to the cut:
+    /// delivered, the frontier itself (render the suffix), or undelivered. A
+    /// tool-kind frontier covers everything up to and including itself, while
+    /// the delivered extent still belongs to the newest text/reasoning part
+    /// before it (spec #561).
     pub(super) fn cut(&self, message_pos: usize, part_index: usize) -> SeedCut {
         let Some(frontier) = &self.frontier else {
             return SeedCut::Undelivered;
@@ -354,8 +314,7 @@ impl CursorSeed {
         }
         if frontier.kind == CursorPartKind::Tool {
             // A REPLACEMENT tool at the frontier renders (cut 0): nothing may
-            // be skipped past a part this read replaced, or its result would be
-            // omitted (spec #561, review #569).
+            // be skipped past a part this read replaced.
             return if pos < frontier_pos || (pos == frontier_pos && !frontier.replacement) {
                 SeedCut::Delivered
             } else {
@@ -370,14 +329,9 @@ impl CursorSeed {
     }
 
     /// Whether the cursor's live set named calls the resolving read ACTUALLY
-    /// carried (spec #561, ticket #564, review #569): the successor resolves
-    /// each one by identity — a still-running call renders display-only there,
-    /// a settled one joins its timeline exactly once — so the collected old
-    /// card must drop the running markers it left behind. A call outside the
-    /// read (a truncated V2 transcript) cannot render on the successor: its
-    /// panel stays on the old card as a frozen marker rather than vanishing
-    /// from both. The per-call set the collect strips by (review #569); empty
-    /// when no named call resolved.
+    /// carried (spec #561, ticket #564, review #569). The collected old card
+    /// must drop the running markers it left behind; a call outside the read
+    /// keeps its panel on the old card rather than vanishing from both.
     pub(crate) fn resolved_calls(&self) -> Vec<String> {
         self.resolved_live_calls.iter().cloned().collect()
     }
@@ -395,56 +349,41 @@ pub(super) enum SeedCut {
 }
 
 // The live (unsettled) tool tail is the Timeline's `TailPlacement` (spec
-// #1040): the key, display clock, merge identity, floor, owning message and
-// part, call id and pinned `seq` allocated when its call first appeared, so the
-// settle move into the timeline lands in the call's original order and keeps
-// the reader's fold state (ADR-0045).
+// #1040): a live panel renders in the card TAIL, so a split can never strand
+// it.
 
 /// A card as built for one message: the JSON, whether the timeline had to
-/// split (the caller then sends a continuation), and the element ranges of the
-/// live interaction blocks this card renders — empty on finalized slices, whose
-/// tail belongs to the newest card.
+/// split, and the element ranges of the live interaction blocks it renders.
 pub(super) struct BuiltCard {
     pub(super) card: serde_json::Value,
     pub(super) full: bool,
     /// The timeline index this body rendered up to (exclusive). A content
-    /// rejection skips exactly this slice before the chain continues on a new
-    /// card (issue #886), so the flush never re-renders content Feishu already
-    /// refused.
+    /// rejection skips exactly this slice before the chain continues (issue
+    /// #886).
     pub(super) end: usize,
-    /// The CONTENT identity of `render_from..end` at build time. A streaming
-    /// part merges into an existing entry without adding one, so `timeline_len`
-    /// alone cannot tell whether the refused payload is still what the timeline
-    /// holds; the flush skips only a slice whose fingerprint is unchanged.
+    /// The CONTENT identity of `render_from..end` at build time: a streaming
+    /// part can merge without adding an entry, so the count alone cannot prove
+    /// the refused payload is still what the timeline holds.
     pub(super) slice: SliceFingerprint,
     pub(super) spans: Vec<crate::bridge::card_handles::BlockSpan>,
-    /// The Rendered Cursor this body delivers (spec #561): the frontier of the
-    /// newest text/reasoning part it renders and the tool ids whose delivered
-    /// state it shows. The flush stages it before the write and drains it into
-    /// the Chain Record once that write is confirmed.
+    /// The Rendered Cursor this body delivers (spec #561): the flush stages it
+    /// before the write and drains it into the Chain Record once that write is
+    /// confirmed.
     pub(super) cursor: RenderedCursor,
-    /// How far this body carries the chain's pending orphan gap (spec #561,
-    /// review #569), when one is owed and the body rendered any of it.
+    /// How far this body carries the chain's pending orphan gap (spec #561).
     pub(super) gap: Option<GapCoverage>,
-    /// The Task Endings of the ledger entries THIS body rendered (ADR-0080):
-    /// exactly the entries whose shown bits this delivered body may flip — a
-    /// split's prefix carries only its own, and the continuation carries the
-    /// rest.
+    /// The Task Endings of the ledger entries THIS body rendered (ADR-0080): a
+    /// split's prefix carries only its own, the continuation the rest.
     pub(super) rendered_endings: Vec<EndingKey>,
     /// The Compaction revisions THIS body's timeline range showed (issue
-    /// #1049): the revisions whose confirmed delivery the Chain Record
-    /// remembers, so a split or a restart can tell a delivered `running` row
-    /// from one whose terminal revision never reached a card. A split's prefix
-    /// carries only its own rows, the continuation the rest.
+    /// #1049), so a split or a restart can tell a delivered `running` row from
+    /// one whose terminal revision never reached a card.
     pub(super) rendered_compactions: Vec<DeliveredCompaction>,
 }
 
-/// A cheap content identity of the timeline slice one card body rendered
-/// (issue #886). The entry COUNT alone is not enough: a streaming text or
-/// reasoning part merges into its existing entry, so the slice can grow while
-/// `timeline_len` stays the same. The flush compares this against the refused
-/// payload's before skipping a slice, so content that arrived while the write
-/// was in flight is never dropped unseen.
+/// A cheap content identity of the timeline slice one card body rendered (issue
+/// #886). The entry COUNT alone is not enough: a streaming part merges into its
+/// existing entry, so the slice can grow while `timeline_len` stays the same.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) struct SliceFingerprint {
     entries: usize,
@@ -468,11 +407,9 @@ impl SliceFingerprint {
 }
 
 /// Hash the content a timeline entry can change IN PLACE while a card write is
-/// in flight: streamed text/reasoning, an updated compaction row, a receipt's
-/// line. Values are hashed, not lengths, so a same-length rewrite (a compaction
-/// summary swapping one sentence for another) is still detected. A settled tool
-/// panel is immutable and lives in `tools`, so its entry only carries the call
-/// id.
+/// in flight. Values are hashed, not lengths, so a same-length rewrite is still
+/// detected. A settled tool panel lives in `tools`, so its entry carries only
+/// the call id.
 fn hash_slice_content(
     kind: &TimelineKind,
     tools: &IndexMap<String, ToolPanel>,
@@ -486,11 +423,10 @@ fn hash_slice_content(
         | TimelineKind::UserMessage(text) => text.hash(hasher),
         TimelineKind::Tool(call_id) => {
             call_id.hash(hasher);
-            // A settled panel is otherwise immutable, but its File Delivery is
-            // resolved ASYNCHRONOUSLY after it settles (ADR-0076): an
-            // Unresolved -> Embedded change while the refused write is in
-            // flight must be visible to the fingerprint, or the continuation
-            // would skip the new image.
+            // A settled panel is otherwise immutable, but its File Delivery
+            // resolves ASYNCHRONOUSLY (ADR-0076): an Unresolved -> Embedded
+            // change while the refused write is in flight must be visible, or
+            // the continuation would skip the image.
             if let Some(panel) = tools.get(call_id) {
                 hash_tool_panel(panel, hasher);
             }
@@ -533,10 +469,8 @@ fn hash_slice_content(
     }
 }
 
-/// Hash the parts of a settled tool panel a card renders and that can change
-/// after it settles (ADR-0076's asynchronous file delivery). The panel's
-/// input/output/metadata are final by the time the call joins the timeline; a
-/// running panel rides the tail, which every continuation re-renders.
+/// Hash the parts of a settled tool panel that can change after it settles
+/// (ADR-0076's asynchronous file delivery).
 fn hash_tool_panel(panel: &ToolPanel, hasher: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     panel.name().hash(hasher);
@@ -571,34 +505,24 @@ fn hash_tool_panel(panel: &ToolPanel, hasher: &mut impl std::hash::Hasher) {
 }
 
 /// How far ONE built card body carries the chain's pending orphan gap (spec
-/// #561, review #569): captured per body, so a gap split across cards is not
-/// mistaken for a delivered one.
+/// #561): captured per body, so a gap split across cards is not mistaken for
+/// delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GapCoverage {
     /// The gap's cursor advanced to the newest gap content the body covers.
-    /// A confirmed write persists it, so a restart — or the next slice's
-    /// build — resumes after the delivered part instead of re-rendering it.
     pub(super) frontier: CursorFrontier,
-    /// Whether the body reached the gap's END (its last rendered entry). Only
-    /// then may a confirmation clear the durable gap; a body that stops
-    /// mid-gap leaves the remaining tail owed.
+    /// Whether the body reached the gap's END. Only then may a confirmation
+    /// clear the durable gap.
     pub(super) complete: bool,
 }
 
 /// Estimated serialized size (bytes) of one collapsible tool panel, mirroring
-/// [`StreamAccumulator::estimate_split_index`]'s accounting (element overhead
-/// plus the capped input and output the renderer keeps — the output a `write`
-/// call's own `content` body, #788 — plus the File Content tracking block the
-/// panel body appends, one `img` element per embedded image, the compact file
-/// marker the folded header carries — ADR-0076 — the folded header's file
-/// detail, the 「📂 打开」 button a `write`/`edit`/file-`read` panel carries
-/// inside the fold, the trailing note a `write` call reports after its content,
-/// and the note a clipped `read` body appends beside it, ADR-0083 §8
-/// amendment, #766/#770/#788). Shared by the timeline's tool items and the todo
-/// tail reserve, so every place a panel's bytes are summed charges its images,
-/// its header marker, its file detail, its button and its notes too.
-/// `session_id` is the same routing the card build renders the button with —
-/// exactly what renders is charged, never more.
+/// [`StreamAccumulator::estimate_split_index`]'s accounting: element overhead
+/// plus the capped input and output, the File Content tracking block, one `img`
+/// per embedded image, the folded header's marker and file detail, the open
+/// button and the truncation notes (ADR-0076, ADR-0083 §8, #766/#770/#788).
+/// Shared with the timeline's tool items and the todo tail reserve, which
+/// charge the same bytes.
 fn panel_estimate(p: &ToolPanel, session_id: Option<&str>) -> usize {
     let input = p
         .input()
@@ -618,9 +542,7 @@ fn panel_estimate(p: &ToolPanel, session_id: Option<&str>) -> usize {
 }
 
 /// The content hash of one panel's File Content at `index` (ADR-0076), or
-/// `None` when the panel no longer holds that position. The render path
-/// re-validates a resolved upload against it before attaching the key, so an
-/// upload that outlived the panel's revision cannot mark a different file.
+/// `None` when the panel no longer holds that position.
 fn panel_file_hash(panel: &ToolPanel, index: usize) -> Option<u64> {
     panel.files().get(index).and_then(|file| {
         file.content
@@ -629,84 +551,63 @@ fn panel_file_hash(panel: &ToolPanel, index: usize) -> Option<u64> {
     })
 }
 
-/// A permission request surfaced inline on the streaming card (instead of a
-/// separate card), so the whole turn lives on ONE card.
+/// A permission request surfaced inline on the streaming card, so the whole
+/// turn lives on ONE card.
 #[derive(Debug, Clone)]
 pub(super) struct PendingPermission {
     pub(super) session_id: String,
     pub(super) request_id: String,
     /// The full markdown body the block renders (action, patterns/diff).
     pub(super) body: String,
-    /// Compact one-line form of the same request (action + first pattern /
-    /// edited file) for the Interaction Receipt — receipts name their target
-    /// even where the position cannot (ADR-0038).
+    /// Compact one-line form for the Interaction Receipt (ADR-0038).
     pub(super) target: String,
     pub(super) directory: String,
-    /// Whether the backend advertised a session-scoped Always reply for this
-    /// request; the block then offers the button and its scope copy.
+    /// Whether the backend advertised a session-scoped Always reply.
     pub(super) always_supported: bool,
     /// The request's decision surface (issue #1094): a privileged approval
-    /// renders without the auto-accept control, and a host-only one without
-    /// any approval control.
+    /// renders without the auto-accept control, a host-only one without any
+    /// approval control.
     pub(super) decision: crate::backend::types::PermissionDecision,
-    /// The patterns digest of a summary surface (a confirmed companion
-    /// delivered the full content). `None` for an ordinary in-budget block,
-    /// which does not need the surface proof.
+    /// The patterns digest of a summary surface; `None` for an ordinary
+    /// in-budget block.
     pub(super) summary_digest: Option<u64>,
-    /// The asking tool call's server time at surfacing, when the sweep drained
-    /// the session first (issue #1023). The Interaction Receipt records it as
-    /// its server-time cut, so content the server wrote after the click can
-    /// never sort above the receipt under clock skew. `None` for a block that
-    /// reached the card without a surfacing read (a busy-follow seed, a restart
-    /// re-adoption) — the receipt then keeps the old behaviour. A re-hosted
-    /// block keeps the anchor its first surfacing captured.
+    /// The asking tool call's server time at surfacing (issue #1023), used as
+    /// the Interaction Receipt's server-time cut so post-click content cannot
+    /// sort above it under clock skew. `None` when the block reached the card
+    /// without a read.
     pub(super) asked_at: Option<i64>,
 }
 
-/// A `question` tool request surfaced inline on the streaming card. `answers[i]`
-/// tracks which questions are already answered (None = open), kept in sync with
-/// the flow's [`crate::bridge::question::QuestionState`].
+/// A `question` tool request surfaced inline on the streaming card.
+/// `answers[i]` tracks which questions are answered (None = open).
 #[derive(Debug, Clone)]
 pub(super) struct PendingQuestion {
     pub(super) request_id: String,
     pub(super) session_id: String,
-    /// The request's title (an elicitation's message); inline blocks render it
-    /// themselves because the streaming card's header is the turn's.
     pub(super) title: String,
     pub(super) questions: Vec<crate::backend::types::QuestionInfo>,
-    /// Set when the request has no answerable fields; the block shows the
-    /// reason and only a decline.
+    /// Set when the request has no answerable fields.
     pub(super) uncollectable: Option<crate::backend::types::UncollectableReason>,
     pub(super) directory: String,
-    /// Display selection per question (locked answer, or live multi-select
-    /// toggles). Mirrors `question_elements`' `answered` slice.
     pub(super) answers: Vec<Option<Vec<String>>>,
-    /// Whether each question is finalized (single-select answered, multi-select
-    /// confirmed) — its controls collapse to a static 已选 line.
     pub(super) done: Vec<bool>,
-    /// The question the reader last switched to (issue #917 part 3): rendered
-    /// open while it is still unanswered, otherwise the first unanswered one
-    /// resolves it (`question::open_index`). Mirrors the flow's
-    /// [`crate::bridge::question::QuestionState::open`].
+    /// The question the reader last switched to (issue #917 part 3), mirrored
+    /// from the flow's [`crate::bridge::question::QuestionState::open`].
     pub(super) open: usize,
-    /// The unsubmitted text per question, seeded into the open question's box
-    /// as `default_value` so a switch does not lose what was typed.
+    /// The unsubmitted text per question, seeded into the open box as
+    /// `default_value`.
     pub(super) drafts: Vec<String>,
-    /// The asking tool call's server time at surfacing, when the sweep drained
-    /// the session first (issue #1023) — the Interaction Receipt's server-time
-    /// cut. See [`PendingPermission::asked_at`].
+    /// The asking call's server time at surfacing (issue #1023); see
+    /// [`PendingPermission::asked_at`].
     pub(super) asked_at: Option<i64>,
 }
 
 impl PendingQuestion {
-    /// Whether this block renders a free-text input the Host may be typing
-    /// into (issue #917): the OPEN question, while it is unanswered and has a
-    /// custom-answer box or a numeric form. A finalized field renders no
-    /// controls at all, so it never counts, and the card only ever renders ONE
-    /// open question at a time (the rest fold), so only that one can hold
-    /// unsubmitted text. The same predicate resolves the open question
-    /// (`question::open_index`) and renders the input (`renders_typed_input`),
-    /// so the card and the freeze cannot disagree.
+    /// Whether this block renders a free-text input the Host may be typing into
+    /// (issue #917): the OPEN question, while it is unanswered and has a
+    /// custom-answer box or a numeric form. The same predicate resolves the
+    /// open question and renders the input, so the card and the freeze cannot
+    /// disagree.
     pub(super) fn awaits_typed_answer(&self) -> bool {
         crate::feishu::card::question::open_index(self.questions.len(), &self.done, self.open)
             .and_then(|i| self.questions.get(i))
@@ -715,24 +616,20 @@ impl PendingQuestion {
 }
 
 /// One entry in a card's interaction section: a live permission or question
-/// block, or the tombstone of the receipt left once resolved. The section has/// ONE representation (this list), ONE mutation API (the `*_interaction`
-/// methods on [`StreamAccumulator`]) and one render point for live blocks
-/// (`build_card_inner`'s tail): every update — add, state change, resolve —
-/// goes through that seam, so what the card renders cannot drift from the
-/// accumulator's in-flight state (ADR-0038).
+/// block, or the tombstone of the receipt left once resolved. The section has
+/// ONE representation (this list), ONE mutation API (the `*_interaction`
+/// methods) and one render point for live blocks, so what the card renders
+/// cannot drift from the accumulator's in-flight state (ADR-0038).
 #[derive(Debug, Clone)]
 pub(super) enum InteractionBlock {
     Permission(PendingPermission),
     Question(PendingQuestion),
     /// Tombstone for a resolved request (its id): the section keeps it so a
-    /// racing poll cannot re-surface the block, while the rendered line lives
-    /// in the timeline ([`TimelineKind::Receipt`]) — the one render source
-    /// (ADR-0038, rule 4).
+    /// racing poll cannot re-surface the block (ADR-0038, rule 4).
     Receipt(String),
 }
 
 impl InteractionBlock {
-    /// The request this block belongs to (unique across kinds).
     pub(super) fn request_id(&self) -> &str {
         match self {
             InteractionBlock::Permission(p) => &p.request_id,
@@ -741,14 +638,11 @@ impl InteractionBlock {
         }
     }
 
-    /// Whether the block still awaits the Host (a receipt is settled).
     pub(super) fn is_live(&self) -> bool {
         !matches!(self, InteractionBlock::Receipt(_))
     }
 
-    /// The directory that owns the block's request — the scope a sweep judges
-    /// a vanished request in. Empty for a receipt tombstone, whose request is
-    /// already settled.
+    /// The directory that owns the block's request; empty for a receipt.
     pub(super) fn directory(&self) -> &str {
         match self {
             InteractionBlock::Permission(p) => &p.directory,
@@ -757,8 +651,7 @@ impl InteractionBlock {
         }
     }
 
-    /// The session that owns the block's request (a sub-task child carries its
-    /// own id). Empty for a receipt tombstone.
+    /// The session that owns the block's request; empty for a receipt.
     pub(super) fn session_id(&self) -> &str {
         match self {
             InteractionBlock::Permission(p) => &p.session_id,
@@ -767,8 +660,7 @@ impl InteractionBlock {
         }
     }
 
-    /// The asking tool call's server time, when the block was surfaced by a
-    /// read that saw it (issue #1023). Empty for a receipt tombstone.
+    /// The asking tool call's server time, when a read saw it (issue #1023).
     pub(super) fn asked_at(&self) -> Option<i64> {
         match self {
             InteractionBlock::Permission(p) => p.asked_at,
@@ -778,11 +670,9 @@ impl InteractionBlock {
     }
 
     /// The compact one-line target an Interaction Receipt names for this block
-    /// (ADR-0038, rule 4): permissions carry their action + first pattern /
-    /// edited file (computed at inline time), questions their own text (or a
-    /// clipped header when a field has none). Derived from the block itself,
-    /// never from a click payload, so a malformed callback cannot write
-    /// arbitrary markdown onto a card.
+    /// (ADR-0038, rule 4). Derived from the block itself, never from a click
+    /// payload, so a malformed callback cannot write arbitrary markdown onto a
+    /// card.
     pub(super) fn receipt_target(&self) -> String {
         match self {
             InteractionBlock::Permission(p) => p.target.clone(),
@@ -793,8 +683,7 @@ impl InteractionBlock {
 }
 
 /// The turn-start work context (ADR-0019): the session directory plus the git
-/// halves the Turn Footer shows. Captured before the prompt runs, applied to
-/// the live card separately (see [`StreamAccumulator::capture_work_context`]).
+/// halves the Turn Footer shows.
 #[derive(Debug, Clone, Default)]
 pub(super) struct WorkContext {
     pub(super) directory: String,
@@ -803,108 +692,74 @@ pub(super) struct WorkContext {
 }
 
 /// One queued Card Chain split (ADR-0043): the message its continuation must
-/// reply to, why it was requested, and whether its receipt line has already
-/// been written into the accumulator. The flag keeps the receipt
-/// exactly-once when a continuation send fails and the split is retried.
+/// reply to, why it was requested, and whether its receipt line has been
+/// written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PendingSplit {
     /// The message the continuation replies to (the newest queued split).
     pub(super) reply_to: String,
     pub(super) kind: super::SplitKind,
     pub(super) receipt_pushed: bool,
-    /// The timeline key the receipt takes, when it must sort at a SERVER time
-    /// instead of cola's "now": a Wake continuation's 承接 line precedes work
-    /// whose server times are already in the past at poll time (ADR-0059).
-    /// `None` — every Supplement and `/card` pull — keeps the
-    /// resolution-moment key, unchanged. The line also names the Wake it
-    /// covers, marked so the merged-path entry cannot double it.
+    /// The timeline key the receipt takes when it must sort at a SERVER time: a
+    /// Wake continuation's 承接 line precedes work whose server times are already
+    /// past (ADR-0059). `None` keeps the resolution-moment key.
     pub(super) line: Option<super::ContinuationLine>,
     /// Whether the outgoing card already received this split's ledger handover
-    /// (ADR-0060): the read's remaining list left it and/or a retiring Wake's
-    /// completion entry arrived. A terminal card that received one still owes
-    /// the handover PATCH — its ending kept intact — while an untouched
-    /// terminal card is left alone.
+    /// (ADR-0060); a terminal card that received one still owes the PATCH.
     pub(super) handover: bool,
 }
 
 /// One live card per session: the streaming accumulator plus the card identity
-/// chain — the current live card's message id, updated in place by
-/// `flush_card` (including continuation cards). Replaces the two per-session
-/// maps kept in lockstep; owned by the cards handle's per-session map.
+/// chain, updated in place by `flush_card` (including continuation cards).
 #[derive(Clone)]
 pub struct CardSession {
     pub(super) acc: StreamAccumulator,
     pub(super) card_message_id: Option<String>,
-    /// The header signature of the last flush, compared on each poll so the
-    /// card is re-flushed when the progress timer / state changes even with no
-    /// new content (ADR-0014).
+    /// The header signature of the last flush (ADR-0014).
     pub(super) last_header_sig: String,
-    /// The context segment's render inputs as of the last flush (ADR-0044),
-    /// compared each poll so a step's usage change flushes even when no part
-    /// and no header second changed.
+    /// The context segment's render inputs as of the last flush (ADR-0044), so a
+    /// step's usage change flushes even when no part and no header second changed.
     pub(super) last_context_sig: (i64, Option<i64>),
-    /// The Supplement split queue (ADR-0043), in arrival order — never
-    /// coalesced. The serving rule: the flush that finalizes the live card
-    /// writes one receipt per queued supplement (arrival order) and sends
-    /// exactly ONE continuation, replied to the NEWEST queued supplement,
+    /// The Supplement split queue (ADR-0043), in arrival order. The flush that
+    /// finalizes the live card writes one receipt per queued supplement and sends
+    /// exactly ONE continuation, replied to the NEWEST queued supplement and
     /// carrying only the delta after the finalized slice; a successful send
-    /// clears the queue. While the chain still owes that continuation (a failed
-    /// send, or a finalized slice carrying the remainder), the newest entry
-    /// stays the anchor and only supplements whose receipt was not written yet
-    /// get one — so a retry duplicates nothing and a later arrival is still
-    /// served.
+    /// clears the queue, and while it is owed only supplements without a receipt
+    /// get one, so a retry duplicates nothing.
     pub(super) pending_split: Vec<PendingSplit>,
-    /// Whether the tracked card is still the live (growing) card that flushes
-    /// update in place. True until a split finalizes it; a continuation that
-    /// fits becomes the new live card, while one that is itself over the size
-    /// budget stays FINALIZED (and is never overwritten). Persisted so a flush
-    /// that exhausted the chain bound — or died between a finalize and its
-    /// continuation — resumes the chain instead of losing the slice it sent.
+    /// Whether the tracked card is still the growing card that flushes in
+    /// place. A continuation that fits becomes the new live card; one that is
+    /// itself over the size budget stays FINALIZED.
     pub(super) card_is_live: bool,
-    /// The card messages whose proved-unsent prefix retries are **parked**
-    /// until this card no longer renders a typed answer (ADR-0116, #1208): the
-    /// flush claims each (so it converges) but the drain must not repaint the
-    /// box. The next flush that finds no open typed answer releases them.
+    /// The card messages whose proved-unsent prefix retries are parked until
+    /// this card no longer renders a typed answer (ADR-0116, #1208).
     pub(super) held_prefixes: Vec<String>,
     /// The chain's identity, handed out fresh by [`CardSession::new`]. A
-    /// replacing session (a new Turn, an external arm, a Wake continuation
-    /// armed from scratch) gets a new one, so a render loop can tell "my
-    /// chain still exists" from "something else took the session over" even
-    /// when the two share a Turn anchor — a Wake continuation continues the
-    /// SAME Turn, so the anchor alone cannot tell them apart (ADR-0059).
+    /// replacing session gets a new one, so a render loop can tell "my chain
+    /// still exists" from "something else took the session over" even when they
+    /// share a Turn anchor.
     chain_id: u64,
-    /// The Chat a continuation card goes to at the TOP LEVEL when the chain
-    /// has no reply target: a Wake continuation armed after a restart sends
-    /// its first card top-level (there is no user message to reply to), so a
-    /// later size split must follow it there instead of stopping the chain
-    /// mid-way. `None` — every reply-anchored chain — keeps the continuation
-    /// reply-only, exactly as before.
+    /// The Chat a continuation goes to at the TOP LEVEL when the chain has no
+    /// reply target: a Wake continuation armed after a restart sends its first
+    /// card top-level, so a later split must follow it there.
     pub(super) fallback_chat: Option<String>,
 }
 
-/// Hands out a fresh [`CardSession::chain_id`] per created session.
 fn next_chain_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Hands out the next **cursor stage stamp** (spec #561, review #569; issue
-/// #1186): the token minted when a card body is staged, in ONE process-global
-/// monotone space. The stamp — not a per-accumulator counter — is what orders
-/// the durable record's cursor writes, because every replacing accumulator (a
-/// new Turn, an external arm, a Wake continuation) restarts its own numbering,
-/// so a straggler stage from the replaced one would compare as NEWER than
-/// anything its replacement staged. A process life is the whole scope: the
-/// records keep the stamp in memory only, and a restart starts both afresh.
+/// #1186): a process-global monotone token. Every replacing accumulator
+/// restarts its own numbering, so only a process-global stamp can order a
+/// straggler stage against its replacement's write.
 pub(crate) fn next_cursor_stage() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl CardSession {
-    /// New session card: the header signature starts empty so the first poll
-    /// always flushes (stamping the progress timer). `card_message_id` is the
-    /// live card to update in place.
     pub(super) fn new(acc: StreamAccumulator, card_message_id: Option<String>) -> Self {
         let last_context_sig = acc.context_sig();
         Self {
@@ -920,91 +775,68 @@ impl CardSession {
         }
     }
 
-    /// The live Background Task rows this chain's card shows (ADR-0128): what a
-    /// runtime restart would kill. A terminal card's ledger is empty, so a
-    /// finished chain never inflates the count.
+    /// The live Background Task rows this chain's card shows (ADR-0128).
     pub(crate) fn live_run_count(&self) -> usize {
         self.acc.ledger.len()
     }
 
     /// The unanswered Question/Permission request ids rendered INLINE on this
-    /// card (ADR-0128): those have no standalone card, so the restart's
-    /// confirmation must count them from here.
+    /// card (ADR-0128).
     pub(crate) fn live_request_ids(&self) -> Vec<&str> {
         self.acc.live_request_ids()
     }
 
-    /// This session's chain identity (see the field's docs).
     pub(super) fn chain_id(&self) -> u64 {
         self.chain_id
     }
 
-    /// The card's Turn anchor, for a caller outside this module that needs the
-    /// run scope (the cleanup click's reconcile).
+    /// The card's Turn anchor, for the cleanup click's reconcile.
     pub(crate) fn card_turn_anchor(&self) -> Option<&crate::backend::TurnAnchor> {
         self.acc.turn_anchor()
     }
 
-    /// Whether the accumulator still owes an unrendered orphan gap (spec #561,
-    /// review #569): the durable fact on the Chain Record is the only record of
-    /// that tail until a read places it and a confirmed write carries it, so
-    /// the record must not be released while it waits.
+    /// Whether the accumulator still owes an unrendered orphan gap (spec #561):
+    /// the durable fact is the only record of that tail, so the record must not
+    /// be released while it waits.
     pub(crate) fn owes_pending_gap(&self) -> bool {
         self.acc.pending_gap.is_some() && !self.acc.gap_rendered
     }
 
-    /// True while this card belongs to a Turn that has not finished: the pull
-    /// condition for `/card` (ADR-0043, 2026-09-22 amendment). A terminal card
-    /// (Done/Error/FollowedUp/Stopped and the collected waiting states
-    /// `Superseded`/`SwitchedAway`) stays in the cards handle's map until the
-    /// next Turn replaces it, so the map's key alone does not mean a live card.
-    /// A `Waiting` card reads as running here (it is not terminal) — it is
-    /// still the chain's newest card; Session Sync's Wake step asks the
-    /// ownership verdict's routing rule ([`super::CardOwnership::routing_label`])
-    /// instead, which excludes the waiting yield because the next Wake
-    /// continues that chain (ADR-0059).
+    /// True while this card belongs to a Turn that has not finished — the pull
+    /// condition for `/card` (ADR-0043). A terminal card stays in the cards map
+    /// until the next Turn replaces it, so the map's key alone does not mean a
+    /// live card. A `Waiting` card reads as running here; Session Sync asks the
+    /// ownership verdict's routing rule instead (ADR-0059).
     pub(super) fn is_running(&self) -> bool {
         !self.is_terminal()
     }
 
-    /// Whether the chain still owes a queued continuation (ADR-0043): a split
-    /// was queued and its continuation card has not been sent (a failed create,
-    /// or a finalized slice whose remainder is still owed). The card is then
-    /// the chain's live anchor even when it is terminal — replacing it would
-    /// discard the queue, its reply target and the content it still owes — so
-    /// no `/card` read or follow may supersede it (ADR-0100).
+    /// Whether the chain still owes a queued continuation (ADR-0043). The card
+    /// is then the chain's live anchor even when terminal, so no `/card` read
+    /// or follow may supersede it (ADR-0100).
     pub(super) fn owes_continuation(&self) -> bool {
         !self.pending_split.is_empty()
     }
 
-    /// Whether this card joins the Session's **Card Chain** rather than being an
-    /// idle Session Card (ADR-0100): any state except `Idle`. This is the
-    /// Wake-side question, not a liveness predicate: a Wake continues a chain,
-    /// so a terminal chain card still names the message its chain answers; an
-    /// idle Session Card joins no chain and is never a Wake target. Live-card
-    /// readers ask [`Self::is_running`] instead.
+    /// Whether this card joins the Session's Card Chain rather than being an
+    /// idle Session Card (ADR-0100). Live-card readers ask [`Self::is_running`]
+    /// instead.
     pub(super) fn is_chain_card(&self) -> bool {
         self.acc.card_state != crate::feishu::card::CardState::Idle
     }
 
-    /// Whether this card has reached a terminal ending — the card-state rule
-    /// the Chain Record's release check reads off the locked card
-    /// ([`crate::bridge::chain::release_spent`]).
+    /// Whether this card has reached a terminal ending — the card-state rule the
+    /// Chain Record's release check reads ([`crate::bridge::chain::release_spent`]).
     pub(crate) fn is_terminal(&self) -> bool {
         self.acc.card_state.is_terminal()
     }
 
-    /// This session's tracked card message id, once a card was sent — the card
-    /// the Chain Record names and the release check consults the delivery
-    /// outbox for.
     pub(crate) fn card_message_id(&self) -> Option<&str> {
         self.card_message_id.as_deref()
     }
 
-    /// Re-point the live card identity at a new message. The accumulator
-    /// content is untouched. Test-only since the Session Snapshot readopt path
-    /// was retired (#1006); the render test still proves the in-flight upload
-    /// uses the card's CURRENT id.
+    /// Re-point the live card identity at a new message; the content is
+    /// untouched.
     #[cfg(test)]
     pub(super) fn repoint(&mut self, message_id: &str) {
         self.card_message_id = Some(message_id.to_string());
@@ -1013,19 +845,15 @@ impl CardSession {
         self.card_is_live = true;
     }
 
-    /// Give an unused recovery claim back (spec #391, #437): a click that
-    /// neither submitted nor re-attached leaves the terminal card's action
-    /// working for a later click.
+    /// Give an unused recovery claim back, leaving the card's action working
+    /// for a later click (spec #391, #437).
     pub(super) fn release_recovery_claim(&mut self) {
         self.acc.release_recovery_claim();
     }
 
     /// The shared tail of a recovery re-arm (spec #391, #437): the ending's
     /// recorded failure is cleared, a live header state is restored, the
-    /// recovery claim goes back (a real failure must keep a working retry; a
-    /// resumed card must be re-claimable if it ends unreceived again), and the
-    /// follow's directory resolves — the caller's session-mapped one, else the
-    /// accumulator's work context.
+    /// recovery claim goes back, and the follow's directory resolves.
     fn rearm_common(&mut self, directory: Option<String>) -> String {
         self.acc.error = None;
         self.release_recovery_claim();
@@ -1037,16 +865,10 @@ impl CardSession {
     }
 
     /// Re-attach this card to a run that is still alive (spec #391, ticket
-    /// #393): the coordinated ending → live transition, for every ending that
-    /// offers Continue — Error, Interrupted, and Lost contact (#1242: cola lost
-    /// sight of a run that may still be alive, so its click's read decides).
-    /// `None` — nothing changed — when the card is not one of those (a new Turn
-    /// may have replaced it since the Continue claim) or the accumulator
-    /// carries no anchor to follow (nothing the ending stored can be ordered
-    /// against a run). On success the ending is cleared with the content
-    /// untouched, the claim goes back, a live header state is restored, and the
-    /// follow's fixture is returned: the anchor it watches (always `Some` here —
-    /// the ended run had one) and the directory its status reads route under.
+    /// #393): the coordinated ending -> live transition for Error, Interrupted
+    /// and Lost contact (#1242). `None` when the card is not one of those or
+    /// carries no anchor. On success the ending is cleared, the claim goes
+    /// back, and the follow's anchor and directory are returned.
     pub(super) fn reattach(&mut self, directory: Option<String>) -> Option<(Option<TurnAnchor>, String)> {
         if !self.acc.card_state.offers_continue() {
             return None;
@@ -1056,17 +878,10 @@ impl CardSession {
         Some((Some(anchor), directory))
     }
 
-    /// Re-arm an Unreceived card for the resumed run (#437): the 重新发起
-    /// click interrupted and resumed the Session, so the queued message is
-    /// promoted at the new run's start and this SAME card renders it — through
-    /// the unreceived watch, respawned under the card's identity, which
-    /// captures the Turn anchor the moment the message lands (ADR-0062).
-    /// `None` — nothing changed — when the card is no longer `Unreceived` (a
-    /// new Turn may have replaced it since the claim). On success the ending is
-    /// cleared, a live header state is restored, the claim goes back, and the
-    /// follow's fixture is returned: the accumulator's anchor (`None` for a
-    /// never-landed message — the watch's own scope) and the directory its
-    /// status reads route under.
+    /// Re-arm an Unreceived card for the resumed run (#437): the 重新发起 click
+    /// interrupted and resumed the Session, so the queued message is promoted
+    /// at the new run's start and this SAME card renders it (ADR-0062). `None`
+    /// when the card is no longer `Unreceived`.
     pub(super) fn rearm_unreceived(
         &mut self,
         directory: Option<String>,
@@ -1081,9 +896,8 @@ impl CardSession {
 }
 
 /// The header phase driving the live progress timer. Distinct from
-/// [`CardState`]: it tracks whether the card is actively working (thinking /
-/// reasoning / a running tool / streaming text) so the timer resets exactly
-/// when the visible phase changes (ADR-0014).
+/// [`CardState`]: the timer resets exactly when the visible phase changes
+/// (ADR-0014).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum HeaderPhase {
     Loading,
@@ -1092,27 +906,22 @@ pub(super) enum HeaderPhase {
     Streaming,
 }
 
-/// How a turn's card handles a Feishu content rejection (`230099`).
-///
-/// A rejected PAYLOAD fails on every retry — the platform refuses the same JSON
-/// forever — so the flush escalates through these states instead of
-/// re-PATCHing the rejected content. The state covers ONE payload, not the
-/// whole Turn (issue #886): a delivered write resets it to [`Self::None`], so
-/// a later slice with different content starts from the plain renderer again.
+/// How a turn's card handles a Feishu content rejection (`230099`). A rejected
+/// PAYLOAD fails on every retry, so the flush escalates through these states
+/// instead of re-PATCHing the rejected content.
+/// The state covers ONE payload, not the whole Turn: a delivered write resets it
+/// (issue #886).
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum CardFallback {
     /// Normal rendering: model markdown is sanitized for the card parser.
     #[default]
     None,
-    /// Feishu rejected the card once: every model-markdown element renders as
-    /// a fenced code block — the one form the parser accepts unconditionally.
+    /// Feishu rejected the card once: every model-markdown element renders
+    /// fenced.
     Fenced,
     /// The fenced card was rejected too. The payload is abandoned rather than
-    /// the card: a live flush skips the refused slice (with a visible marker)
-    /// and continues on a new card, and the next flush starts from
-    /// [`Self::None`]. A yielded card's ledger-only refresh (`Forbid`, ADR-0060)
-    /// must never post a new card, so it keeps the latch and the projection
-    /// path keeps it to stop its own retry loop.
+    /// the card; the next flush starts from [`Self::None`]. A yielded card's
+    /// ledger-only refresh must never post a new card, so it keeps the latch.
     Suspended,
 }
 
@@ -1123,25 +932,19 @@ impl CardFallback {
     }
 }
 
-/// How many consecutive payloads one Turn may abandon after Feishu refused
-/// them twice (issue #886). A card whose SHELL is refused would otherwise post
-/// a fresh warning card on every flush; two gives a transient tail a second
-/// chance without turning a broken card into a card-spam loop. A delivered
-/// write clears the budget.
+/// How many consecutive payloads one Turn may abandon after Feishu refused them
+/// twice (issue #886): two gives a transient tail a second chance without
+/// turning a broken card into a card-spam loop.
 const MAX_CARD_ABANDONMENTS: u8 = 2;
 
-/// How long a live block's **arrival** may be retried (issue #1103). A wall-clock
-/// window rather than a tick count: the refusals it must outlast are Feishu's
-/// per-message update window, which the incident showed running for ~30 s, and a
-/// tick count makes the guarantee depend on the render cadence. Retries inside
-/// the window ride the existing ticks (no timer of their own); once it expires
-/// the card keeps its previous body and the WARN names the block.
+/// How long a live block's **arrival** may be retried (issue #1103). A
+/// wall-clock window rather than a tick count: the refusals it must outlast are
+/// Feishu's per-message update window (~30 s in the incident).
+/// Once it expires the card keeps its previous body and the WARN names the block.
 pub(super) const BLOCK_ARRIVAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// The one line a live permission/question block collapses to on a card whose
-/// step is over (ADR-0120 §4, #1241): the request behind it died with the
-/// step, so every control is gone and the card says why. Rendered once per
-/// block.
+/// step is over (ADR-0120 §4, #1241).
 const RETIRED_CONTROLS_LINE: &str = "已随运行结束失效";
 
 /// Whether the arrival window's deadline has passed (issue #1103).
@@ -1157,9 +960,8 @@ pub(super) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// The line logged when that budget runs out: it names the block still missing
-/// from the card, because with several Sessions refused in one window this is
-/// the only pointer to it (ADR-0114).
+/// The line logged when the arrival budget runs out; it names the block still
+/// missing from the card (ADR-0114).
 pub(super) fn block_arrival_expired_line(request: &str) -> String {
     format!(
         "a live block's arrival is still undelivered after {}s of refusals (request {request}); \
@@ -1168,92 +970,62 @@ pub(super) fn block_arrival_expired_line(request: &str) -> String {
     )
 }
 
-/// A retry's render baseline (#387, restated by spec #391 and the
-/// generation-aware correction). It keeps the failed attempt's messages out of
-/// the fresh card's turn window, and is load-bearing wherever those messages
-/// can still read as belonging to it: the reused-id branch (V1 only — V2's
-/// admission key takes a fresh id there) and the fresh-id branch's V2
-/// killed-run case, where an admitted, unfinished message with no completion
-/// stamp can still fall inside the fresh anchor's in-flight window. On the
-/// settled fresh-id case it rides along inert. It travels as one fact:
-/// `suppressed` is the carried frontier (written once at retry time),
-/// `observed` is what this attempt has examined (the next retry unions it in).
+/// A retry's render baseline (#387): it keeps the failed attempt's messages out
+/// of the fresh card's turn window. `suppressed` is the carried frontier,
+/// written once at retry time; `observed` is what this attempt has examined
+/// (the next retry unions it in).
 #[derive(Default, Clone)]
 pub(super) struct AttemptBaseline {
-    /// Assistant message ids from EARLIER attempts: never rendered, their
-    /// footer model/token capture included.
+    /// Assistant message ids from EARLIER attempts: never rendered.
     pub(super) suppressed: std::collections::HashSet<String>,
-    /// Assistant message ids THIS attempt has examined: rendered normally,
-    /// and unioned into a later retry's `suppressed`.
+    /// Assistant message ids THIS attempt has examined.
     pub(super) observed: std::collections::HashSet<String>,
 }
 
 // The ledger read-model types live in the Background Task State module
-// (ADR-0079); re-exported here so `state::LedgerCadence` & co. keep resolving
-// for the Turn's own callers.
+// (ADR-0079); re-exported so `state::LedgerCadence` & co. keep resolving.
 pub(super) use crate::bridge::tasks::model::{LedgerCadence, LedgerChange};
 
 /// The most staged Rendered Cursors one accumulator retains (spec #561,
 /// review #569): the newest stage plus the delivered-but-unconfirmed ones a
 /// delayed confirmation still needs. Real interleavings hold two; the cap only
-/// bounds a pathological pile-up (every stage resolves on its own write's
-/// outcome or the next drain). An evicted stage loses only its cursor and gap:
-/// an accepted write flips its endings' shown bits the moment it is accepted
-/// (ADR-0080) and a recoverably-failed body's are mirrored on the Chain Records,
-/// so the cap can never drop the fact.
+/// bounds a pathological pile-up. An evicted stage loses only its cursor and
+/// gap: an accepted write flips its endings' shown bits at once (ADR-0080), so
+/// the cap can never drop the fact.
 const MAX_STAGED_CURSORS: usize = 4;
 
-/// The most staged Wake Watermarks one accumulator retains (spec #561, review
-/// #569): the same retention as the cursors, for the same reason — a delivered
-/// mark keeps its drain. Wakes are rare; the cap is headroom, not a budget.
+/// The most staged Wake Watermarks one accumulator retains, for the same reason.
 const MAX_STAGED_MARKS: usize = 4;
 
-/// The Rendered Cursor staged for one built card body (spec #561): the flush
-/// stages it before the write, and a confirmed write drains its exact stage.
-/// In-memory only.
+/// The Rendered Cursor staged for one built card body (spec #561). In-memory
+/// only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StagedCursor {
     /// The stage stamp, minted by [`next_cursor_stage`] in one process-global
-    /// monotone space: a confirmation names the stage it confirms, so a body
-    /// staged later is never advanced by an earlier write's confirmation, and
-    /// the Chain Record compares the same stamp durably (issue #1186).
+    /// space.
     pub(super) id: u64,
-    /// The card the body is written to; `None` for a create (the id is only
-    /// known once the send lands, and creates are never outbox-retried).
+    /// The card the body is written to; `None` for a create.
     pub(super) card_message_id: Option<String>,
     pub(super) cursor: RenderedCursor,
-    /// The Pending Card Update sequence a recoverably failed write left owed:
-    /// the drain reconcile confirms the cursor only once THAT payload
-    /// delivers. `None` while no failure is owed.
+    /// The Pending Card Update sequence a recoverably failed write left owed.
     pub(super) awaiting_seq: Option<u64>,
-    /// How far the body carried the chain's pending orphan gap (spec #561,
-    /// review #569), captured per built body: the confirmation persists the
-    /// advance, and clears the durable gap only when the body reached its end.
+    /// How far the body carried the chain's pending orphan gap (spec #561).
     pub(super) gap: Option<GapCoverage>,
-    /// The Task Endings THIS body rendered (ADR-0080): the completion entries
-    /// of its own timeline range.
-    /// The confirmation flips their shown bits — so a retirement a delivered
-    /// card really showed never re-renders on a later card — and a stage that
-    /// is discarded or never delivers records nothing, leaving the entry to the
-    /// next card that can carry it. They ride the cursor stage on purpose: that
-    /// stage is the machinery that already distinguishes a DELIVERED write from
-    /// an owed or refused one (spec #561, review #569), including the later
-    /// delivery of a queued payload. They are not the fact's only copy, though:
-    /// an accepted write flips the bits the moment it is accepted and a
-    /// recoverably-failed body's are mirrored on the Chain Records, so eviction
-    /// or a cancelled confirmation can only lose the cursor, never the bit.
+    /// The Task Endings THIS body rendered (ADR-0080), riding the cursor stage
+    /// so only a DELIVERED write may flip their shown bits. A discarded stage
+    /// records nothing, leaving the entry to the next card that can carry it.
+    /// They are not the fact's only copy: an accepted write flips the bits at once,
+    /// and a recoverably-failed body's are mirrored on the Chain Records.
     pub(super) rendered_endings: Vec<EndingKey>,
     /// The Compaction revisions THIS body showed (issue #1049), riding the same
-    /// stage for the same reason: only a delivered write may record them, so a
-    /// refused or still-owed body leaves its terminal revision owed.
+    /// stage.
     pub(super) rendered_compactions: Vec<DeliveredCompaction>,
 }
 
 impl StagedCursor {
-    /// The exact write a confirmation may advance (spec #561, review #569):
-    /// its stage generation and, for a drain, the Pending Card Update sequence
-    /// whose delivery was verified. Whatever the accumulator staged since is
-    /// left untouched for its own confirmation.
+    /// The exact write a confirmation may advance: its stage generation and,
+    /// for a drain, the Pending Card Update sequence whose delivery was
+    /// verified.
     fn identity(&self) -> StagedCursorId {
         StagedCursorId {
             id: self.id,
@@ -1262,10 +1034,6 @@ impl StagedCursor {
     }
 }
 
-/// The exact staged write a confirmation may advance (spec #561, review #569):
-/// its stage generation and, for a drain, the Pending Card Update sequence
-/// whose delivery was verified. Whatever the accumulator staged since is left
-/// untouched for its own confirmation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StagedCursorId {
     pub(crate) id: u64,
@@ -1273,13 +1041,9 @@ pub(crate) struct StagedCursorId {
 }
 
 /// What a confirmed stage hands back for the durable record (spec #561; issue
-/// #671): the body's cursor, how far it carried the chain's orphan gap, and the
-/// Task Endings its timeline showed — the three facts that must land in ONE
-/// Chain Record write, so no crash can leave the card having shown content the
-/// durable record does not know about. A SUPERSEDED stage (a newer confirmation
-/// already won) hands back the base's own cursor — which the record refuses as
-/// stale when its own stamp is newer (issue #1186) — and no gap, so its
-/// delivered endings still flip their bits in that same single write.
+/// #671): the body's cursor, its gap coverage and the Task Endings it showed —
+/// in ONE Chain Record write, so no crash leaves the card showing content the
+/// record does not know about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ConfirmedBody {
     pub(super) cursor: RenderedCursor,
@@ -1288,10 +1052,7 @@ pub(super) struct ConfirmedBody {
     pub(super) rendered_compactions: Vec<DeliveredCompaction>,
 }
 
-/// The Wake Watermark staged for the card body about to be written (ADR-0061):
-/// the announce value the body carries, plus the stage generation a
-/// confirmation must match (spec #561, review #569) so a watermark staged
-/// after the write is never drained by it.
+/// The Wake Watermark staged for the card body about to be written (ADR-0061).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StagedWatermark {
     pub(super) wake_id: String,
@@ -1300,33 +1061,25 @@ pub(super) struct StagedWatermark {
 }
 
 /// The fate of the write carrying a flush's **terminal slice** (spec #602,
-/// ticket #607): whether delivery accepted it now, still owes it as a pending
-/// retry, or can never carry it. `Default` is [`Self::Delivered`] so a
-/// [`StreamAccumulator`] with no flush behind it does not suppress — before any
-/// terminal write there is nothing to doubt. A later flush overwrites it.
+/// ticket #607). `Default` is [`Self::Delivered`], so an accumulator with no
+/// flush behind it does not suppress.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum EndingWrite {
-    /// The terminal slice is on Feishu: a direct PATCH delivered, or a
-    /// size-split continuation create landed it on the new card.
+    /// The terminal slice is on Feishu: a direct PATCH or a size-split
+    /// continuation create landed it.
     #[default]
     Delivered,
     /// The terminal slice is still owed by the delivery layer's pending retry
-    /// as the keyless write at this exact sequence. The Completion Notice arms
-    /// against THIS sequence, never the card's current newest (spec #607).
+    /// at this exact sequence.
     Owed(u64),
-    /// The terminal slice is not on Feishu and nothing will carry it as this
-    /// flush's terminal write: a permanently refused or suspended ending PATCH,
-    /// a size-split continuation create that failed, a size split with no
-    /// reachable continuation target, or a continuation create that is itself
-    /// over the budget with further slices still owed (the next slice's send
-    /// overwrites this transient state; if the flush stops first, the notice is
-    /// suppressed). Never announced over (spec #607).
+    /// The terminal slice is not on Feishu and nothing will carry it: a
+    /// permanently refused ending PATCH, a failed continuation create, or a
+    /// split with no reachable target. Never announced over (spec #607).
     Failed,
 }
 
-/// One compaction fact a read owes a card (spec #1043): the transcript position
-/// that identifies its row, the message's server time (both the row's
-/// pre-floor seed and the receipt cut its message earns) and the fact itself.
+/// One compaction fact a read owes a card (spec #1043): its position, its
+/// message's server time and the fact itself.
 pub(super) struct CompactionRow {
     pub(super) source: PartSource,
     pub(super) at: Option<i64>,
@@ -1334,582 +1087,278 @@ pub(super) struct CompactionRow {
 }
 
 /// Which user message a Turn Diff read is scoped at (#1210, ADR-0087's
-/// amendment). OpenCode's `session.diff` accepts only a user message as `from`,
-/// and a Wake continuation card is anchored at the Wake — the Backend's
-/// synthetic notice, never a user message.
+/// amendment): OpenCode's `session.diff` accepts only a user message as `from`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum DiffScope {
-    /// The Turn's own anchor, a submitted user message on an ordinary Turn
-    /// (and on an external render's card). The anchor IS the read's `from`.
+    /// The Turn's own anchor, a submitted user message — the read's `from`.
     #[default]
     TurnAnchor,
-    /// A card armed from a known read (a Wake continuation, a projection
-    /// successor): the user message that read places at or before the card's
-    /// anchor. `None` when that read carried none — no user message before a
-    /// synthetic Wake anchor means no valid `from` at all, so the card shows no
-    /// index rather than spending a read it knows the server will reject.
+    /// The user message a known read places at or before the card's anchor;
+    /// `None` when that read carried none, so the card shows no index.
     User(Option<MessageId>),
 }
 
 /// Accumulates streaming state for one session.
 #[derive(Default, Clone)]
 pub(super) struct StreamAccumulator {
-    /// The card's display state. Private to this module: it moves only through
-    /// intent methods — [`Self::apply_ending`] (an ending), the live-render
-    /// marks ([`Self::mark_streaming`] / [`Self::mark_reasoning`] / the adoption
-    /// promotion [`Self::mark_adopted_live`]), the recovery mark
-    /// ([`Self::mark_followed_up`]), the resume/collect/reset transitions
-    /// ([`Self::restore_live_state`], [`Self::set_resuming`],
-    /// [`Self::continue_on_new_card`], [`Self::collect_waiting`]) and the
-    /// residual restore ([`Self::restore_ending`]); [`Self::set_card_state`] is
-    /// the `#[cfg(test)]` seam. Read through [`Self::card_state`].
+    /// The card's display state; it moves only through this module's intent
+    /// methods.
     card_state: CardState,
-    /// This turn's card-content fallback (see [`CardFallback`]): starts at
-    /// `None` and is advanced when Feishu rejects a card it built. A fresh turn
-    /// starts clean and re-tries the normal rendering. Private to this module:
-    /// advanced by [`Self::advance_card_fallback`] and reset to `None` by
-    /// [`Self::continue_on_new_card`]; read through [`Self::card_fallback`].
     card_fallback: CardFallback,
-    /// How many payloads this Turn has abandoned after Feishu refused them
-    /// twice (issue #886). Bounds the continuation cards one Turn can post when
-    /// the refusal is the card's own shell rather than its content: cleared by
-    /// any delivered write, never by an abandonment.
+    /// Payloads this Turn has abandoned after Feishu refused them twice (issue
+    /// #886); a delivered write clears the count, an abandonment never does.
     card_abandonments: u8,
-    /// The block whose arrival the retry budget was armed for (issue #1103):
-    /// the request that never reached the card, so the exhausted-budget WARN
-    /// names that block rather than whichever question happens to sort first.
+    /// The request whose block arrival the retry budget was armed for (issue
+    /// #1103).
     block_arrival_request: Option<String>,
-    /// Whether the arrival retry window is open (issue #1103), and when it
-    /// closes. Armed by [`Self::owe_block_arrival`] when a block is inserted;
-    /// the flush **closes it before every write that can carry the block** and
-    /// re-opens it only for a refusal that proves nothing was written — so a
-    /// write that lands, or whose outcome a cancellation swallows, leaves the
-    /// freeze engaged over a box the card may show. Both are shared across
-    /// clones: they name facts about the CARD, not about the accumulator.
+    /// Whether the arrival retry window is open (issue #1103). Shared across
+    /// clones: it names a fact about the CARD. The flush closes it before every
+    /// write that can carry the block and re-opens it only for a refusal that
+    /// proves nothing was written; the matching deadline is below.
     block_arrival_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
     block_arrival_deadline_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Set once the expiry has been reported, so the predicate warns exactly
-    /// once per window instead of on every tick that reads it.
+    /// Set once the expiry has been reported, so the predicate warns once per
+    /// window rather than on every tick that reads it.
     block_arrival_expiry_reported: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The fate of the write carrying this card's flush's **terminal slice**
-    /// (spec #602, ticket #607). The Completion Notice reads it: [`EndingWrite::Delivered`]
-    /// announces at once, [`EndingWrite::Owed`] arms against that exact
-    /// sequence, and [`EndingWrite::Failed`] suppresses a notice over a tail
-    /// that never reached Feishu. Private to this module: set by
-    /// [`Self::set_ending_write`]; read through [`Self::ending_write`].
+    /// The fate of the write carrying this flush's terminal slice (spec #602,
+    /// ticket #607): what the Completion Notice reads.
     ending_write: EndingWrite,
     /// The card's streamed assistant text, in arrival order — the reply body.
-    /// Private to this module: written by [`Self::push_text_scoped`],
-    /// [`Self::replace_text_scoped`] and the bot-authored [`Self::push_lead`];
-    /// read through [`Self::text`].
     text: String,
-    /// The card's streamed reasoning text, in arrival order. Private to this
-    /// module: written by [`Self::push_reasoning_scoped`] and
-    /// [`Self::replace_reasoning_scoped`]; read through [`Self::reasoning`].
+    /// The card's streamed reasoning text, in arrival order.
     reasoning: String,
-    /// Tool panels keyed by call ID (current state; `timeline` keeps order).
-    /// Private to this module: written by [`Self::push_tool_scoped`], the seeded
-    /// delivery [`Self::mark_delivered_part`] and the liveness attach
-    /// [`Self::set_tool_liveness`]; read through [`Self::tool_panel_current`],
-    /// [`Self::tool_settled`], [`Self::tool_count`],
-    /// [`Self::has_rendered_content`], [`Self::has_live_tool`],
-    /// [`Self::running_tool`], [`Self::live_task_children`] and the card build.
+    /// Tool panels keyed by call ID — current state; `timeline` keeps the
+    /// order.
     tools: IndexMap<String, ToolPanel>,
-    /// Live (unfinished) Tool Panels keyed by call ID: the timeline key,
-    /// server start time and element identity allocated when the call first
-    /// appeared. A live panel renders in the card TAIL, so a split can never
-    /// strand it on a closed card; it joins `timeline` — with the identity it
-    /// was born with — only when the tool settles (ADR-0045).
+    /// Live (unfinished) Tool Panels keyed by call ID, with the identity they
+    /// were born with. A live panel renders in the card TAIL, so a split can
+    /// never strand it on a closed card; it joins `timeline` only when the tool
+    /// settles (ADR-0045).
     live_tools: IndexMap<String, TailPlacement>,
-    /// The seed's live set (spec #561): the tool call ids a takeover's
-    /// projection seed handed this successor — the calls whose newest
-    /// DELIVERED state was `running`, or, for a cursorless record's fallback,
-    /// the orphaned Turn's still-live calls. The set is the reconciliation
-    /// scope — every render read resolves each id against the WHOLE transcript,
-    /// past the Turn window whose membership would drop a long-running call's
-    /// message — so the panel keeps the transcript's current status and output
-    /// and joins the timeline at its server start key once it settles (or once
-    /// the Turn's own window renders it, which retires the id). A seeded call
-    /// is display-only: it renders only while a live renderer owns the card (a
-    /// settled/end-of-turn card omits a still-running one, so no `⏳` outlives
-    /// the Turn) and never counts as the Turn's own unfinished tools for the
-    /// settle guard. In-memory only, never durable; empty for every card that
-    /// did not take over an orphan. Private to this module: seeded whole by
-    /// [`Self::seed_projection`] (a takeover's projection seed) and each id
-    /// retired by [`Self::retire_seeded_call`] (the renderer's own-window, gap
-    /// and scope walks and the reconciliation); read through
-    /// [`Self::seeded_call_ids`] and, inside this module, [`Self::has_live_tool`]
-    /// and [`Self::omitted_live_seeded`], with the `#[cfg(test)]`
-    /// [`Self::seeded_calls`] as the test read.
+    /// The seed's live set (spec #561): the call ids a takeover's projection
+    /// seed handed this successor, resolved against the WHOLE transcript past
+    /// the Turn window so a long-running call keeps its status. A seeded call is
+    /// display-only: it renders only while a live renderer owns the card and
+    /// never counts as the Turn's own unfinished work; in-memory only.
     seeded_calls: std::collections::HashSet<String>,
-    /// The latest `todowrite` panel of this turn, rendered as a card-TAIL
-    /// status section instead of a timeline row. A timeline row would freeze on
-    /// whichever card the call landed on: once that card finalizes (a long
-    /// turn splits into several), later updates land on an already-sent card
-    /// and stay invisible. The tail rides the live card, so every flush shows
-    /// the current list. Each later call replaces it in place. Private to this
-    /// module: set (with its clock) only by [`Self::set_todo_panel`] — the
-    /// renderer's and the seed's one write; read through
-    /// [`Self::tool_panel_current`], [`Self::has_live_tool`],
-    /// [`Self::has_rendered_content`] and the card tail render.
+    /// The latest `todowrite` panel, rendered as a card-TAIL section rather
+    /// than a timeline row. A row would freeze on whichever card the call
+    /// landed on: later updates would land on an already-sent card and stay
+    /// invisible. The tail rides the live card, so every flush shows the
+    /// current list.
     todo_panel: Option<TodoPanel>,
-    /// The server start time of the todowrite call that last refreshed
-    /// [`Self::todo_panel`] — its panel header shows when the list was last
-    /// written. Moves with the panel: private to this module, set only by
-    /// [`Self::set_todo_panel`]; read through [`Self::tool_panel_current`] and
-    /// the card tail render.
     todo_shown_at: Option<i64>,
-    /// The attachment's capability declaration (ADR-0106, spec #1057 P5),
-    /// installed by the render pass from the backend. `None` means no render
-    /// path has installed one yet — a bare `Default` fixture only; `new` seeds
-    /// the neutral full surface and every production path overrides it with the
-    /// backend's declaration. A `None` read logs the miss once rather than
-    /// silently rendering every surface (the opposite of "absent means
-    /// omitted"). Every gated surface consults it: plan, compaction, footer
-    /// usage, panel liveness, ledger and the change index.
+    /// The attachment's capability declaration (ADR-0106, spec #1057 P5). Every
+    /// production path installs the backend's value before its first card;
+    /// `new` seeds the neutral full surface for fixtures. A `None` read logs
+    /// the miss once rather than silently rendering every surface.
     capabilities: Option<AgentCapabilities>,
     /// The Background Task Ledger (ADR-0060): the Session's live Background
-    /// Tasks, rebuilt from each transcript read ([`Self::set_ledger_from_read`])
-    /// and rendered as a card-TAIL section, so the list rides the newest (live)
-    /// card. Empty renders nothing — V1 has no Background Task facts, so its
-    /// ledger is always empty. Private to this module: replaced by the one
-    /// read-writing site [`Self::set_ledger_change`] and cleared when the card
-    /// is collected ([`Self::collect_waiting`]); read through
-    /// [`Self::ledger_has_unconfirmed`] and the card tail render.
+    /// Tasks, rebuilt from each transcript read and rendered as a card-TAIL
+    /// section. Empty renders nothing — V1 has no Background Task facts.
     ledger: Vec<TaskLedgerRow>,
     /// Each live Background Task's last successfully gathered child liveness,
-    /// keyed by the task's call id (spec #501): a read whose child gather
-    /// failed (or never names the child) keeps rendering this fragment — the
-    /// timestamps inside are never refreshed, so its age grows truthfully
-    /// (ADR-0054) — and a fresh gather replaces its call's entry. Pruned to the
-    /// live subagents on every read, so a retired task's fragment leaves with
-    /// its row and the map cannot grow past the session's current tasks.
+    /// keyed by the task's call id (spec #501): a read whose gather failed
+    /// keeps rendering this fragment, whose timestamps are never refreshed, so
+    /// its age grows truthfully (ADR-0054). Pruned to the live subagents on
+    /// every read.
     ledger_activity: HashMap<String, TaskLiveness>,
     /// Each live shell's last established output window, keyed by shell id
-    /// (spec #588, #592): a read that spent no output read on a shell (the
-    /// shared cycle's throttle) keeps rendering this window, while a read that
-    /// spent one and found nothing clears it — a stale window never poses as
-    /// current, and a failure never renders a placeholder. Pruned to the live
-    /// shells on every read, like [`Self::ledger_activity`].
+    /// (spec #588, #592): a read that spent no output read keeps rendering this
+    /// window, while a read that found nothing clears it — a stale window never
+    /// poses as current. Pruned to the live shells on every read.
     ledger_outputs: HashMap<String, crate::backend::ShellOutputWindow>,
-    /// Whether the one diagnostic for a `background_runs` claim that this read
-    /// cannot substantiate has been logged (ADR-0106). The gate is `true`, but
-    /// the read names no task and no run, so the ledger has nothing to show;
-    /// the line is emitted once per card, never per render.
     ledger_claim_logged: bool,
-    /// The addressing calls already rendered as one-line receipts (ADR-0106 §4,
-    /// spec #1057's P4), keyed by call id. A receipt stands in for a Tool Panel,
-    /// so it needs a panel's dedupe: the same call seen again on a later poll
-    /// must not append a second line. Seeded deliveries insert here so a
-    /// takeover's re-render skips them. Private to this module: written by
-    /// [`Self::push_delegation_receipt`] and [`Self::mark_delivered_part`];
-    /// read through [`Self::receipt_rendered`].
+    /// The addressing calls already rendered as one-line receipts (ADR-0106
+    /// §4), keyed by call id: a receipt stands in for a Tool Panel and needs
+    /// its dedupe.
     receipt_calls: std::collections::HashSet<crate::feishu::card::tool_render::ReceiptKey>,
-    /// The ledger's render clock ([`Self::set_ledger`]): each row's rendered
-    /// numbers — a shell row's elapsed, and any row's activity fragment age, in
-    /// whole seconds as of the read that last moved the section (ADR-0060, spec
-    /// #501) — the very values the rows last rendered. A subagent row's total
-    /// runtime is never one of them. The rows alone cannot tell that a yielded
-    /// card's elapsed or activity age went stale, and the rendered seconds move
-    /// on every read — so each path compares this key at its own cadence
-    /// ([`LedgerCadence`]): the live render at whole minutes (no per-render
-    /// clock churn), the yielded refresh at whole seconds (its reads are the
-    /// card's only clock).
+    /// The ledger's render clock: each row's rendered numbers in whole seconds
+    /// as of the read that last moved the section (ADR-0060, spec #501). Each
+    /// path compares it at its own cadence ([`LedgerCadence`]): the live render
+    /// at whole minutes, the yielded refresh at whole seconds.
     ledger_clock: Vec<crate::feishu::card::ledger::LedgerRowClock>,
     /// The card body's ordered entries and the rule that places content into
-    /// them (spec #1040): the timeline, its floors, the Interaction Receipt
-    /// cuts, the live-slice boundary, the sealed set and key/identity minting
-    /// all live behind [`Timeline`]. Private to this module: the accumulator
-    /// delegates every timeline accessor to it.
+    /// them (spec #1040), all behind [`Timeline`].
     timeline: Timeline,
-    /// The test seam's scripted message time (spec #1040's test seam, #1043):
-    /// a source-less push made on its behalf takes the receipt cut a message
-    /// created at this time earns — the very floor a real walk's message scope
-    /// applies. `None` clears the script. Compiled away outside tests.
     #[cfg(test)]
     scripted_message: Option<i64>,
-    /// Next [`ReservedReceipt::token`] to hand out.
     reservation_seq: u64,
     /// request id → the timeline key reserved for its receipt at CLICK time
-    /// (issue #1023). The backend reply returns before the receipt is written,
-    /// so a render poll can deliver post-click content in that gap; reserving
-    /// the receipt's key first floors that content ABOVE the position the
-    /// receipt will take. Consumed by [`Self::resolve_interaction`].
+    /// (issue #1023): the backend reply returns before the receipt is written,
+    /// so a render poll can deliver post-click content in that gap and must be
+    /// floored above it.
     reserved_receipts: HashMap<String, ReservedReceipt>,
-    /// The card's interaction section: the live permission/question blocks
-    /// (rendered in the tail) and the tombstones of resolved ones (their
-    /// receipt is a timeline entry). Private to this module (no external
-    /// reader or writer): it moves only through [`Self::add_interaction`],
-    /// [`Self::resolve_interaction`], [`Self::dismiss_interaction`] and
-    /// [`Self::update_question_state`]; `resolve_vanished` sweeps through
-    /// [`Self::resolve_interaction`].
+    /// The card's interaction section: live permission/question blocks
+    /// (rendered in the tail) and tombstones of resolved ones (their receipt is
+    /// a timeline entry).
     interactions: Vec<InteractionBlock>,
-    /// Provider ID of the model answering this turn (e.g. "opencode-go").
-    /// Private to this module: set by [`Self::apply_footer_model`] (a transcript
-    /// read) and the `set_model` test seam; read only inside this module (the
-    /// footer render and the context-window memo key).
     provider_id: Option<String>,
-    /// Model ID of the model answering this turn (e.g. "deepseek-v4-flash").
-    /// Private to this module: set by [`Self::apply_footer_model`] (a transcript
-    /// read) and the `set_model` test seam; read inside this module and through
-    /// the `#[cfg(test)]` [`Self::model_id`].
     model_id: Option<String>,
-    /// The `/think` variant cola sent this turn (e.g. "high"), shown as
-    /// `model@variant` on the footer. Sourced from the session store — the
-    /// server reports the model but not the variant. Private to this module:
-    /// set by [`Self::apply_footer_model`] and [`Self::set_variant`]; read
-    /// inside this module and through the `#[cfg(test)]` [`Self::variant`].
+    /// The `/think` variant cola sent this turn. The server reports the model
+    /// but not the variant.
     variant: Option<String>,
-    /// Context tokens the model consumed this turn (includes cached prefix), for
-    /// the context-usage segment in the card footer. Private to this module:
-    /// set by [`Self::set_context_tokens`]; read inside this module and through
-    /// the `#[cfg(test)]` [`Self::context_tokens`].
+    /// Context tokens the model consumed this turn, including the cached
+    /// prefix.
     context_tokens: i64,
-    /// The answering model's context-window size (tokens), fetched from
-    /// `GET /provider` and memoized for the turn — `None` before the lookup or
-    /// when the server reports none (ADR-0044). Private to this module (no
-    /// external reader or writer): written by `refresh_context_window`, read
-    /// through [`Self::current_context_window`] / [`Self::context_sig`].
+    /// The answering model's context-window size in tokens, fetched from `GET
+    /// /provider` and memoized for the turn (ADR-0044).
     context_window: Option<i64>,
-    /// The (provider, model) pair [`Self::context_window`] was fetched for; a
-    /// mismatch triggers a re-fetch, since the answering model can change.
-    /// Private to this module (no external reader or writer): moves with
-    /// [`Self::context_window`] in `refresh_context_window`.
+    /// The (provider, model) pair [`Self::context_window`] was fetched for.
     context_window_key: Option<(String, String)>,
-    /// Working directory of the session, shown in the card footer. Private to
-    /// this module: set by [`Self::apply_work_context`] (and
-    /// [`Self::attach_work_context`]); read through [`Self::directory`].
     directory: Option<String>,
-    /// Project name (directory basename) for the Turn Footer's 📁 segment.
-    /// Private to this module (no external reader or writer): set by
-    /// [`Self::apply_work_context`].
     project_name: Option<String>,
-    /// Git branch: captured at turn start, refreshed at turn end (ADR-0019)
-    /// and on a mid-turn HEAD change (#1219); the short commit hash when
-    /// detached. Private to this module (no external reader or writer): set by
-    /// [`Self::apply_git_state`].
+    /// Git branch: captured at turn start, refreshed at turn end (ADR-0019) and
+    /// on a mid-turn HEAD change (#1219); the short commit hash when detached.
     branch: Option<String>,
-    /// The full commit hash at HEAD, moving with [`Self::branch`]: the cheap
-    /// mid-turn probe compares it so a commit refreshes the footer too
-    /// (#1219). Private to this module (no external reader or writer): set by
-    /// [`Self::apply_git_state`].
+    /// The full commit hash at HEAD, the mid-turn probe's baseline (#1219).
     head: Option<String>,
-    /// Working tree differs from HEAD, including untracked files: captured at
-    /// turn start, refreshed at turn end, and re-read with the branch on a
-    /// mid-turn HEAD change (#1219). Only set alongside `branch` (ADR-0019:
-    /// the halves are omitted together). Private to this module (no external
-    /// reader or writer): set by [`Self::apply_git_state`].
+    /// Working tree differs from HEAD, including untracked files. Only set
+    /// alongside `branch` (ADR-0019: the halves are omitted together).
     dirty: bool,
-    /// The session's directory is a linked git worktree (#433): the 📁
-    /// segment marks it with 🌲. Moves with the branch/dirty halves. Private to
-    /// this module (no external reader or writer): set by
-    /// [`Self::apply_git_state`].
+    /// The session's directory is a linked git worktree (#433): the 📁 segment
+    /// marks it with 🌲.
     worktree: bool,
-    /// The session/thread name; shown as the card subtitle so the header can
-    /// stay focused on state (the question is already in the reply context).
-    /// Private to this module: initialised by [`Self::new`] and re-stamped
-    /// mid-turn by [`Self::set_title`]; read through [`Self::title`].
+    /// The session/thread name, shown as the card subtitle.
     title: String,
-    /// The failure line recorded on the card, if any. Private to this module:
-    /// it moves only through [`Self::apply_ending`] (a failure ending records
-    /// its line, a stop/unreceived ending clears one),
-    /// [`Self::restore_ending`] (an in-place residual re-stamps the ending it
-    /// carried) and [`Self::continue_on_new_card`] (a Wake continuation starts
-    /// clean); a recovery re-arm clears it through `CardSession::rearm_common`.
-    /// Read through [`Self::error`]; [`Self::set_error`] is the `#[cfg(test)]`
-    /// seam.
+    /// The failure line recorded on the card, if any.
     error: Option<String>,
     /// The message this card replies to — where a recovery click's
-    /// re-submission posts and a split continuation's replies land. Private to
-    /// this module: set by [`Self::set_reply_target`]; read through
-    /// [`Self::reply_to_message_id`].
+    /// re-submission posts and a split continuation's replies land.
     reply_to_message_id: Option<String>,
-    /// This turn's session id, carried on the error-card retry button so the
-    /// card callback can find the accumulator + card to reuse. Private to this
-    /// module: set by [`Self::set_session`]; read through [`Self::session_id`].
+    /// This turn's session id, carried on the error-card retry button.
     session_id: Option<String>,
-    /// The full original prompt text of this turn, kept so the error-card
-    /// "retry" button can re-submit it without the user retyping. Private to
-    /// this module: set by [`Self::set_prompt`], cleared by
-    /// [`Self::continue_on_new_card`] (a Wake continuation carries no question
-    /// to re-ask); read through [`Self::prompt`].
+    /// The full original prompt of this turn, kept so the retry button can
+    /// re-submit it without the user retyping.
     prompt: Option<String>,
-    /// The skills this turn loaded into the prompt (spec #652, ticket #654),
-    /// kept alongside [`Self::prompt`] so the error-card "retry" re-submits the
-    /// prompt WITH its skills. Already-resolved small tokens (one id + name per
-    /// skill), so unlike the image bytes (#391 excludes those for re-upload
-    /// cost) carrying them costs nothing. Private to this module: set by
-    /// [`Self::set_skills`] (at `Turn::start`); read through [`Self::skills`].
+    /// The skills this turn loaded into the prompt (spec #652), so a retry
+    /// re-submits the prompt with them.
     skills: Vec<PromptSkill>,
-    /// Whether this card's terminal recovery action — spec #391's Error retry,
-    /// #437's Unreceived 重新发起 — or its waiting-card cleanup (spec #588,
-    /// #590) has been claimed. The click is acked immediately, so a second
-    /// click can arrive before the action's own marking lands; the claim is
-    /// checked and set under the cards lock, so exactly one click runs the
-    /// action — and the cleanup's pipeline releases it once done (a recovery
-    /// action keeps it, its card being terminal). Private to this module: taken
-    /// by [`Self::take_recovery_claim`] (`Turn::claim_recovery` and
-    /// `Turn::claim_cleanup`) and released by [`Self::release_recovery_claim`]
-    /// (`CardSession::release_recovery_claim`, the `Turn::release_recovery_claim`
-    /// / `Turn::release_cleanup_claim` path, and [`Self::continue_on_new_card`]);
-    /// read through [`Self::recovery_claimed`].
+    /// Whether this card's terminal recovery action or its waiting-card cleanup
+    /// has been claimed. The claim is checked and set under the cards lock, so
+    /// exactly one click runs the action; the cleanup's pipeline releases it
+    /// once done.
     recovery_claimed: bool,
-    /// Whether the card's Continue action was refused as STALE (ADR-0120): a
-    /// click whose anchor is older than the Session's newest user message
-    /// suppresses the button and records the refusal line, so the card cannot
-    /// inject a stray continue after the conversation has moved on. Private to
-    /// this module: set by [`Self::mark_continue_stale`]; read by the render.
+    /// Whether the card's Continue action was refused as STALE (ADR-0120): the
+    /// Session moved past this card's anchor, so the button is suppressed.
     continue_suppressed: bool,
     /// The id this turn's user message carries (`msg_cola_…`, ADR-0026), so a
-    /// later error-card retry reuses it and the server deduplicates by id.
-    /// Private to this module: set by [`Self::set_cola_message_id`]; read
-    /// through [`Self::cola_message_id`].
+    /// retry reuses it and the server deduplicates by id.
     cola_message_id: Option<String>,
-    /// Who sent the prompt (Feishu open_id), so the group completion notice can
-    /// be replied to them / @-mention them. Private to this module: set by
-    /// [`Self::set_requester`]; read through [`Self::requester_open_id`].
+    /// Who sent the prompt (Feishu open_id).
     requester_open_id: Option<String>,
-    /// Whether the prompt came from a group chat (completion notice is
-    /// group-only). Private to this module: set by [`Self::set_is_group`]; read
-    /// through [`Self::is_group`].
+    /// Whether the prompt came from a group chat (the completion notice is
+    /// group-only).
     is_group: bool,
-    /// When the Turn that owns this card chain started (the same instant the
-    /// Turn's own `started_at` records), for the Completion Notice's p2p
-    /// long-task threshold. The quiet true end (ADR-0060) is settled by Session
-    /// Sync, which has no Turn object: the card carries the notice's clock.
-    /// `None` for a card no Turn started (an external render's, or a Wake
-    /// continuation armed after a restart) — a Wake continuation never owes the
-    /// notice anyway, its own send was the notification (ADR-0059). Private to
-    /// this module: set by [`Self::set_turn_started_at`]; read through
-    /// [`Self::turn_started_at`].
+    /// When the Turn that owns this card chain started, for the Completion
+    /// Notice's long-task threshold. `None` for a card no Turn started — a Wake
+    /// continuation never owes the notice, its own send was the notification
+    /// (ADR-0059).
     turn_started_at: Option<std::time::Instant>,
-    /// The Chat/Topic's turn generation at this turn's start (ADR-0043),
-    /// assigned by [`crate::bridge::reminder::ReminderState::begin_turn`]. The Instant
-    /// Reminder pin lifecycle reads it so every pin carries the turn it
-    /// belongs to and a stale clear cannot unpin a newer turn's pin. Private to
-    /// this module: set by [`Self::set_turn_generation`]; read through
-    /// [`Self::turn_generation`].
+    /// The Chat/Topic's turn generation at this turn's start (ADR-0043).
     turn_generation: Option<u64>,
-    /// Text/reasoning parts already rendered into this card, keyed by their
-    /// typed content — dedupes incremental polling. Reasoning/text parts are
-    /// written empty first and updated with full text, so they are only tracked
-    /// once they have content. Tool panels are deduped separately: the current
-    /// panel in `tools` / `todo_panel` IS the tool's rendered revision, so a
-    /// re-render happens exactly when the typed call's visible content changed
-    /// (including a `todowrite` list rewritten with same-length items). Private
-    /// to this module: written only by [`Self::mark_rendered`] (the renderer's
-    /// `render_part`); read through [`Self::has_rendered_part`],
-    /// [`Self::rendered_part_count`] and [`Self::has_rendered_content`].
+    /// Text/reasoning parts already rendered into this card, keyed by typed
+    /// content — dedupes incremental polling. Parts are written empty first and
+    /// updated with full text, so only non-empty content is tracked. Tool panels
+    /// are deduped separately: the current panel in `tools` / `todo_panel` IS
+    /// the tool's rendered revision.
     rendered_parts: std::collections::HashSet<RenderedPart>,
     /// Text/reasoning content a SEEDED earlier card already delivered, keyed by
-    /// the message it appeared in (spec #561, review #569): the seed's
-    /// at/before-frontier parts and the frontier part itself, marked by
-    /// [`Self::mark_delivered_part`]. Message-scoped on purpose — the content
-    /// in `rendered_parts` would swallow a NEW Turn's own part that happens to
-    /// have identical text, and the race must render the new answer. Private to
-    /// this module: written only by [`Self::mark_delivered_part`]; read through
-    /// [`Self::part_seeded_delivered`] and [`Self::has_rendered_content`].
+    /// the message it appeared in (spec #561, review #569). Message-scoped on
+    /// purpose: the content in `rendered_parts` would swallow a NEW Turn's
+    /// identical text.
     seeded_delivered: std::collections::HashSet<(crate::backend::MessageId, RenderedPart)>,
-    /// Monotonic count of observable progress this accumulator has produced
-    /// (#457): bumped by every render stage that changes content, a tool
-    /// panel revision, a live fragment, ledger rows, or context tokens —
-    /// never by the header tick or a rendered clock number. The external
-    /// renderer renews its idle bound when this advances, so progress a pass
-    /// had already rendered before it was abandoned by its timeout still
-    /// counts (a cancelled pass cannot return its stats). Private to this
-    /// module: advanced only by [`Self::bump_progress_mark`]; read through
-    /// [`Self::progress_mark`].
+    /// Monotonic count of observable progress (#457): bumped by every render
+    /// stage that changes content, never by the header tick or a rendered clock
+    /// number.
     progress_mark: u64,
     /// Assistant message ids this accumulator must NOT render and the ones it
-    /// has observed — the retry render baseline (#387). Kept as one fact: the
-    /// two sets are seeded and consumed together, and only this type's docs
-    /// carry the invariant. Private to this module: `suppressed` is set by
-    /// [`Self::carry_attempt_baseline`] (a retry carries the prior attempt's
-    /// frontier) and `observed` is grown by [`Self::observe_message`] (each
-    /// render read records the message it examined); read through
-    /// [`Self::baseline_suppresses`].
+    /// has observed — the retry render baseline (#387), seeded and consumed as
+    /// one fact.
     baseline: AttemptBaseline,
-    /// Whether this card continues its Turn after a Wake (ADR-0059): the
-    /// chain moved on a new card after the previous one yielded or ended, so
-    /// this card carries no question to re-ask — an Error ending never offers
-    /// Retry, whatever the previous attempt's facts were. Private to this
-    /// module: set by [`Self::mark_wake_continuation`] — from
-    /// [`Self::continue_on_new_card`] and the fresh arms `arm_projected_card`
-    /// and `arm_wake_continuation`; read through [`Self::wake_continuation`].
+    /// Whether this card continues its Turn after a Wake (ADR-0059): it carries
+    /// no question to re-ask, so an Error ending never offers Retry.
     wake_continuation: bool,
-    /// The per-chain Background Task delivery sets (ADR-0079, ticket #681):
-    /// `announced_wakes`, `handed_over_wakes`, `wake_floor` and
-    /// `announced_endings`,
-    /// moved out of this struct into the Background Task State module and
-    /// reached through this shared cell ([`TaskCell`]). The cell's `Clone`
-    /// deep-copies, so the four sets' lifetime (born with this accumulator's
-    /// `CardSession`, kept across [`Self::continue_on_new_card`], reset by
-    /// `Turn::install_fresh_session`'s insert) and their deep-copy on this
-    /// struct's `Clone` (probes must not mutate the live card) are unchanged.
-    /// Private to this module; every read or write goes through the forwarding
-    /// methods below.
+    /// The per-chain Background Task delivery sets (ADR-0079, ticket #681),
+    /// reached through this shared cell ([`TaskCell`]); every read or write
+    /// goes through the forwarding methods below.
     tasks: TaskCell,
-    /// Whether this chain's ONE neutral residual continuation has already
-    /// fired (spec #602, ticket #606): a Wake-less part the Backend wrote after
-    /// the run reported idle renders on exactly one neutral card per request.
-    /// Set when the residual split's receipt is written (the same exactly-once
-    /// point the Wake handoff's marks are set), or — when the residual has no
-    /// reachable reply target to split onto — when the tail lands in place on
-    /// the existing card ([`Turn::render_residual_in_place`]), so the floor
-    /// still routes every later late tail to that same in-place path. Kept
-    /// across [`Self::continue_on_new_card`], so a later pass over further late
-    /// content can never post a second neutral card. Distinct from the
-    /// handed-over Wake set — the residual answers no Wake — and never
-    /// persisted: a restart has no in-process chain to re-decide on, and the
-    /// Fresh (recordless) path is Wake-scoped, so a Wake-less read there owes
-    /// nothing. Private to this module: set by
-    /// [`Self::mark_residual_card_posted`] (`flush_card_locked` and
-    /// `Turn::render_residual_in_place`); read through
-    /// [`Self::residual_card_posted`].
+    /// Whether this chain's ONE neutral residual continuation has already fired
+    /// (spec #602, ticket #606). Kept across [`Self::continue_on_new_card`], so
+    /// a later pass over further late content can never post a second neutral
+    /// card.
     residual_card_posted: bool,
-    /// The Wake Watermarks this chain has staged but not yet drained:
-    /// `(wake id, created_ms)` stages, advanced by [`Self::announce_wake`] and
-    /// persisted into the durable Wake Watermark once a card write actually
-    /// carries them (ADR-0061). In-memory [`TaskCell`]'s announce set is the
-    /// exactly-once gate. Newest last; a delivered body's mark stays drainable
-    /// even after a newer mark is staged (spec #561, review #569), so a
-    /// restart can never re-announce a Wake the card already showed. Bounded
-    /// by [`MAX_STAGED_MARKS`]. Private to this module (no external reader or
-    /// writer): staged by [`Self::announce_wake`], read by
-    /// [`Self::pending_watermark_id`], drained by
-    /// [`Self::take_staged_watermark`].
+    /// The Wake Watermarks this chain has staged but not yet drained, newest
+    /// last. A delivered body's mark stays drainable even after a newer mark is
+    /// staged (spec #561, review #569). Bounded by [`MAX_STAGED_MARKS`].
     pending_watermarks: Vec<StagedWatermark>,
-    /// The chain's last confirmed Rendered Cursor (spec #561): the in-memory
-    /// mirror of the record's fact. Every staged candidate derives from it,
-    /// and a fresh accumulator taking over a chain is seeded from the record
-    /// (`Turn::track_live_card`), so a successor's first write can never clear
-    /// the chain's frontier. Private to this module: its production writers are
-    /// the confirmed take ([`Self::take_staged_cursor`]), the re-point restore
-    /// ([`Self::seed_cursor_if_empty`]) and the projection's resolved seed
-    /// ([`Self::seed_projection`], spec #561); the `#[cfg(test)]` `set_cursor`
-    /// seam serves fixtures only.
+    /// The chain's last confirmed Rendered Cursor (spec #561), the in-memory
+    /// mirror of the record's fact. Every staged candidate derives from it, and
+    /// a fresh accumulator taking over a chain is seeded from the record.
+    /// So a successor's first write can never clear the chain's frontier.
     cursor: RenderedCursor,
-    /// The projection's render seed (spec #561, ticket #563): resolved against
-    /// the read being rendered, it makes everything at or before the cursor's
-    /// frontier count as delivered — the frontier part renders only its
-    /// undelivered suffix — while the live set resolves by identity against
-    /// the whole read. `None` on every ordinary accumulator. Private to this
-    /// module: seeded by [`Self::seed_projection`]; read through [`Self::seed`],
-    /// its frontier advanced through [`Self::record_seed_frontier_delivered`].
+    /// The projection's render seed (spec #561, ticket #563): everything at or
+    /// before its frontier counts as delivered, while the live set resolves by
+    /// identity against the whole read. `None` on every ordinary accumulator.
     seed: Option<CursorSeed>,
     /// The orphan gap this accumulator owes (spec #561, review #569): the
     /// durable gap, rendered once by the first render read that can place it.
-    /// The chain's Rendered Cursor keeps advancing past the delivered content
-    /// that follows the gap — one frontier cannot express both — so the gap's
-    /// recovery lives on the record instead. Private: read and seeded through
-    /// [`Self::pending_gap`] / [`Self::set_pending_gap`].
+    /// The chain cursor keeps advancing past the delivered content that follows — one
+    /// frontier cannot express both — so the gap's recovery lives on the record.
     pending_gap: Option<crate::bridge::chain::PendingGap>,
     /// The messages whose parts the pending gap's own walk rendered (spec #561,
     /// review #569). Their content sits EARLIER in the read than the chain's
-    /// confirmed frontier, so the chain cursor must never be built from their
-    /// entries — while they are exactly what the gap's progress reads. Private
-    /// to this module: grown by [`Self::mark_gap_message`]; read only inside
-    /// this module.
+    /// confirmed frontier —
+    /// the chain cursor must never be built from their entries — while they are
+    /// exactly what the gap's progress reads.
     gap_messages: std::collections::HashSet<MessageId>,
     /// Whether this accumulator's timeline holds the pending gap's content
-    /// (spec #561, review #569): the first confirmed write of a body that
-    /// includes it clears the durable fact, so a crash before that write keeps
-    /// the gap recoverable. Private to this module: set by
-    /// [`Self::mark_gap_rendered`]; read through [`Self::gap_rendered`].
+    /// (spec #561, review #569): the first confirmed write of a body including
+    /// it clears the durable fact.
+    /// A crash before that write keeps the gap recoverable.
     gap_rendered: bool,
-    /// Whether the gap's last render came from a TRUNCATED read (spec #561,
-    /// review #569): the read is a prefix, so the gap's end may be beyond the
-    /// page cap — its coverage can never be complete, and the gap stays owed
-    /// until a complete read shows its end. Private to this module: set by
-    /// [`Self::set_gap_truncated`]; read only inside this module.
+    /// Whether the gap's last render came from a TRUNCATED read (spec #561):
+    /// its coverage can never be complete, and the gap stays owed.
     gap_truncated: bool,
-    /// The Rendered Cursors of the card bodies built and not yet confirmed,
-    /// newest last (spec #561, review #569): the flush stages one before each
-    /// write and a confirmed write drains its exact stage — while a stage whose
-    /// payload a drain delivered but has not confirmed yet is RETAINED, so a
-    /// newer body replacing the pending slot can never lose its confirmation.
-    /// Bounded by [`MAX_STAGED_CURSORS`]. Private: staged and drained only by
-    /// [`Self::stage_cursor`] / [`Self::take_staged_cursor`].
+    /// The Rendered Cursors of card bodies built and not yet confirmed, newest
+    /// last. A stage whose payload a drain delivered but has not confirmed yet
+    /// is RETAINED, so a newer body can never lose its confirmation. Bounded by
+    /// [`MAX_STAGED_CURSORS`].
     staged_cursors: Vec<StagedCursor>,
     /// The stamp of the newest stage whose cursor the base reflects (spec
-    /// #561, review #569): a confirmation stamped before it is superseded and
-    /// may never move the cursor backwards. The Chain Record keeps the durable
-    /// half of the same guard — a stamp minted by [`next_cursor_stage`] is
-    /// comparable across accumulators, so an accepted direct write that never
-    /// confirmed here is not overtaken from below (issue #1186).
+    /// #561): a confirmation stamped before it is superseded and may never move
+    /// the cursor backwards.
     confirmed_cursor_stage: u64,
-    /// The stage generation handed to the next [`StagedWatermark`] — the same
-    /// identity rule for the Wake Watermark's drain.
     watermark_stage_seq: u64,
     /// The Turn's anchor, captured as one fact: the identity of the user
     /// message this turn answers together with that message's server time. It
-    /// is the turn's single anchor: the header date, the turn filter and the
+    /// is the turn's single anchor — the header date, the turn filter and the
     /// renderer replacement guard all read it, so cola's own clock is never
-    /// compared against the server's (#183, #190). Starts unset at
-    /// [`Self::new`]; private to this module. Its production writers are the
-    /// capture-from-a-read [`Self::capture_turn_anchor`] (a cola-sent turn's
-    /// first poll that sees its stored user message, matched by
-    /// `cola_message_id`, ADR-0026) and the adopt-external
-    /// [`Self::adopt_turn_anchor`] (`Turn::arm_projected_card`,
-    /// `Turn::arm_external_render` and `Turn::arm_wake_continuation`, which
-    /// already hold the external message's anchor); the `#[cfg(test)]`
-    /// [`Self::repoint_turn_anchor`] seam serves `Turn::set_turn_anchor` and
-    /// the rendering fixtures. Read through [`Self::turn_anchor`] /
-    /// [`Self::has_turn_anchor`].
+    /// compared against the server's (#183, #190).
     turn_anchor: Option<TurnAnchor>,
     /// What this card's Turn Diff read passes as `from` (#1210, ADR-0087's
-    /// amendment) — the one fact the settle read and the card's button share.
-    /// Resolved once by [`Self::arm_diff_scope`] and kept across
-    /// [`Self::continue_on_new_card`], so a split or an in-place resume names
-    /// the same message. Private to this module: read through
-    /// [`Self::diff_anchor`].
+    /// amendment).
     diff_scope: DiffScope,
-    /// The Turn's change-index counts (spec #797, ticket #477; ADR-0087): the
-    /// [`TurnDiffStats`] resolved ONCE at the Turn's settle by
-    /// [`crate::bridge::turn_diff::settle_turn_diff_stats`] from V2's
-    /// `session.diff` scoped to this Turn. Default (zero files) means no index
-    /// was captured, so the card renders neither the line nor the button.
-    /// Nothing writes this while the Turn runs: the card shows no estimate
-    /// (issue #830). Private to this module: written by
-    /// [`Self::set_turn_diff_stats`]; read by the card build and its split
-    /// estimate through [`Self::turn_diff_index`].
+    /// The Turn's change-index counts (spec #797, ticket #477; ADR-0087),
+    /// resolved ONCE at the Turn's settle. Default (zero files) means no index
+    /// was captured, so the card renders neither the line nor the button. Nothing
+    /// writes this while the Turn runs: the card shows no estimate (issue #830).
     turn_diff_stats: TurnDiffStats,
-    /// Whether this card has already shown the neutral waiting line
-    /// 「⏳ 等待当前运行接收…」 (ADR-0062): the unreceived watch pushes it
-    /// exactly once while the Session reads live but the submitted message
-    /// has not landed — a genuine long tool call and a dead run look
-    /// identical, so the line waits out the follow grace and never doubles.
-    /// Private to this module: set by [`Self::mark_receive_hint_shown`] (the
-    /// unreceived watch); read through [`Self::receive_hint_shown`].
+    /// Whether this card has already shown the neutral waiting line 「⏳
+    /// 等待当前运行接收…」 (ADR-0062): the unreceived watch pushes it exactly once.
     receive_hint_shown: bool,
-    /// ADR-0014: progress/liveness signals for the header.
-    /// The active header phase; None when the turn is not actively working
-    /// (Done/Error/Continued show no timer). Private to this module: starts at
-    /// [`Self::new`] (Loading), moved only by [`Self::refresh_phase`] (it sets
-    /// the phase on a change, clearing it to `None` when the active phase ends)
-    /// and cleared by [`Self::reset_phase`] (the Error-cleared restore and the
-    /// Wake continuation clear before refreshing, so the clock always restarts);
-    /// read inside this module by [`Self::refresh_phase`] and, as a
-    /// `#[cfg(test)]` read, through [`Self::current_phase`].
+    /// ADR-0014: the active header phase; `None` when the turn is not actively
+    /// working (Done/Error/Continued show no timer).
     current_phase: Option<HeaderPhase>,
-    /// When the current phase started (wall clock); the header timer counts up
-    /// from here. Private to this module: starts at [`Self::new`], set by
-    /// [`Self::refresh_phase`], cleared by [`Self::reset_phase`]; read only by
-    /// [`Self::header_progress`] (no external reader).
+    /// When the current phase started; the header timer counts up from here.
     phase_started_at: Option<std::time::Instant>,
 }
 
 /// One File Content whose card delivery the render path has not resolved yet
-/// (ADR-0076): the panel it belongs to (`call_id`), its position there
-/// (`index`), the content itself, and the content `hash` that keys the
-/// process-local upload cache. Named so the roles travel together instead of
-/// through a bare tuple, and so the resolver can re-validate the panel's file
-/// against the same identity it resolved ([`StreamAccumulator::set_file_image_key`]).
-/// `embeddable` is the content's intrinsic embeddability
-/// ([`crate::feishu::image::embeddable_image`]): a function of the content
-/// alone — its mime, size and dimensions — so it is identical for every
-/// occurrence of a `hash` and every panel the content appears in, and stable as
-/// later polls reveal more panels.
+/// (ADR-0076): its panel, position, the content and the `hash` that keys the
+/// upload cache. `embeddable` is the content's intrinsic embeddability
+/// (`embeddable_image`), a function of the content alone — identical for every
+/// occurrence of a `hash`, stable as later polls reveal more panels.
 #[derive(Debug, Clone)]
 pub(super) struct PendingFileDelivery {
     pub(super) call_id: String,
@@ -1919,16 +1368,10 @@ pub(super) struct PendingFileDelivery {
     pub(super) embeddable: bool,
 }
 
-/// The identity of one File Content for the process-local caches and the
-/// panel revalidation (ADR-0076): stable within the process, never persisted.
-/// It covers the bytes AND the mime and name (ADR-0076 review, N1): image
-/// embeddability depends on the mime and the file upload carries the name, so
-/// identical bytes first seen as `application/octet-stream` must not cache a
-/// verdict that blocks a later `image/png` embed, and a reused file key must
-/// not carry the first upload's name. It is also the identity a resolved upload
-/// attaches by, so a panel rebuilt while an upload was in flight cannot be
-/// marked with another file's key. `bytes` is the already-decoded payload (the
-/// callers hold it), so the identity never re-decodes a large file.
+/// The identity of one File Content for the process-local caches and the panel
+/// revalidation (ADR-0076): bytes AND mime and name, so identical bytes seen
+/// first as `application/octet-stream` must not block a later `image/png` embed.
+/// `bytes` is the already-decoded payload, so nothing re-decodes a large file.
 pub(super) fn file_content_hash(content: &FileContent, bytes: &[u8]) -> u64 {
     // The identity lives beside the caches it keys ([`crate::bridge::handles`]),
     // so the File Viewer's whole-bytes lane (ADR-0083 §5) hashes a content the
@@ -1958,15 +1401,10 @@ impl StreamAccumulator {
         }
     }
 
-    /// Carry a previous attempt's render baseline into this accumulator
-    /// (#387): every message the failed attempt SUPPRESSED or OBSERVED is
-    /// suppressed here. `Turn::start` calls this on an explicit recovery signal
-    /// (ADR-0120's Continue; the Unreceived resubmit shares the shape): the
-    /// reused-id branch renders the same `msg_cola_` user message (ADR-0026),
-    /// so without the baseline the fresh card would replay the whole failed
-    /// turn window — the new attempt's messages alone render, and the union
-    /// chains across repeated recoveries. The new-id branch carries it inertly:
-    /// a fresh anchor's window holds none of the old ids.
+    /// Carry a previous attempt's render baseline into this accumulator (#387): every
+    /// message the failed attempt suppressed or observed is suppressed here, so the
+    /// reused-id branch does not replay the whole failed turn window. The union chains
+    /// across repeated recoveries; the new-id branch carries it inertly.
     pub(super) fn carry_attempt_baseline(&mut self, previous: &Self) {
         self.baseline.suppressed = previous
             .baseline
@@ -2241,13 +1679,9 @@ impl StreamAccumulator {
     }
 
     /// Reset the phase timer to nothing — the reset half of the phase intent: a
-    /// caller about to start a fresh phase clears first so [`Self::refresh_phase`]
-    /// always restarts the clock (it resets only on a change). Private to this
-    /// module: production writers are [`Self::restore_live_state`] (an Error was
-    /// cleared while the run continued) and [`Self::continue_on_new_card`] (a
-    /// Wake continuation begins on a new card), both followed by
-    /// [`Self::refresh_phase`]; the `#[cfg(test)]` `Turn::clear_phase` fixture
-    /// (a frozen header) calls it alone.
+    /// caller about to start a fresh phase clears first so
+    /// [`Self::refresh_phase`] always restarts the clock (it resets only on a
+    /// change).
     pub(super) fn reset_phase(&mut self) {
         self.current_phase = None;
         self.phase_started_at = None;
@@ -2283,15 +1717,9 @@ impl StreamAccumulator {
         self.refresh_phase();
     }
 
-    /// The in-place resumption (ADR-0066): a shell/subagent completion Wake
-    /// resumed THIS yielded card, so it works on again — header
-    /// 「🔄 后台任务完成，继续处理中…」 with a fresh phase timer, because the
-    /// waiting yield stopped the old one. Render-owned (`Resuming` is not
-    /// `Waiting`), so the resumed run's own settle loop streams into the card
-    /// and Session Sync never double-renders; not terminal, so it can end
-    /// ✅/❌/⏹ or yield back to `Waiting` while Background Tasks remain live.
-    /// The content the Turn already produced, its prompt and its reply target
-    /// all stay: this is still the request's own card.
+    /// The in-place resumption (ADR-0066): a completion Wake resumed THIS
+    /// yielded card, so it works on again with a fresh phase timer while
+    /// keeping its content, prompt and reply target.
     pub(super) fn set_resuming(&mut self) {
         // The yield's index is stale the moment the card works again; the
         // resumed run's settle read writes the next one (ADR-0087).
@@ -2300,15 +1728,10 @@ impl StreamAccumulator {
         self.refresh_phase();
     }
 
-    /// Apply an ending disposition to this card — the one application every
-    /// ending path shares (spec #538, #539, #541): the card's state, its
-    /// failure field and its phase timer, all read from the table alone. A
-    /// deliberate stop discards a recorded error, an Unreceived ending never was
-    /// one, and a lost contact asserts nothing about the Turn so it drops any
-    /// line an earlier reading left (#1242); a failure ending records its
-    /// line; an Interrupted ending is not a failure and records none; `Done`
-    /// and `Waiting` leave the recorded line exactly as it was.
-    /// [`Disposition::Observe`] is no ending: nothing is stamped.
+    /// Apply an ending disposition to this card (spec #538, #539, #541): state,
+    /// failure field and phase timer all read from the table alone. A
+    /// deliberate stop discards a recorded error, and `Observe` is no ending:
+    /// nothing is stamped.
     pub(super) fn apply_ending(&mut self, disposition: &Disposition) {
         let Some(state) = disposition.card_state() else {
             return;
@@ -2324,13 +1747,13 @@ impl StreamAccumulator {
 
     /// The card's current display state — the header phase, the flush's
     /// continuation decision, the ownership verdict and the recovery claim all
-    /// read it. The field is private; this is the only read.
+    /// read it.
     pub(super) fn card_state(&self) -> &CardState {
         &self.card_state
     }
 
     /// The failure line this card records, if any — the footer render and the
-    /// residual restore read it. The field is private; this is the only read.
+    /// residual restore read it.
     pub(super) fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
@@ -2384,8 +1807,7 @@ impl StreamAccumulator {
     }
 
     /// Set the card's display state directly: a test seam standing in for the
-    /// production transition the fixture would otherwise drive. The field is
-    /// private; every production writer goes through an intent method.
+    /// production transition the fixture would otherwise drive.
     #[cfg(test)]
     pub(super) fn set_card_state(&mut self, state: CardState) {
         self.card_state = state;
@@ -2414,8 +1836,7 @@ impl StreamAccumulator {
     }
 
     /// The Session this card's Turn runs on, if recorded — the reply fixture
-    /// the recovery re-attach and the completion notice read. Private to this
-    /// module: set by [`Self::set_session`].
+    /// the recovery re-attach and the completion notice read.
     pub(super) fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
@@ -2429,8 +1850,7 @@ impl StreamAccumulator {
     }
 
     /// The message this card replies to, if recorded — where a recovery click's
-    /// re-submission posts. Private to this module: set by
-    /// [`Self::set_reply_target`].
+    /// re-submission posts.
     pub(super) fn reply_to_message_id(&self) -> Option<&str> {
         self.reply_to_message_id.as_deref()
     }
@@ -2446,8 +1866,7 @@ impl StreamAccumulator {
     }
 
     /// Who sent this turn's prompt (a Feishu open_id), if recorded — the group
-    /// completion notice replies to them / @-mentions them. Private to this
-    /// module: set by [`Self::set_requester`].
+    /// completion notice replies to them / @-mentions them.
     pub(super) fn requester_open_id(&self) -> Option<&str> {
         self.requester_open_id.as_deref()
     }
@@ -2458,7 +1877,7 @@ impl StreamAccumulator {
     }
 
     /// Whether this turn's prompt came from a group chat (the completion notice
-    /// is group-only). Private to this module: set by [`Self::set_is_group`].
+    /// is group-only).
     pub(super) fn is_group(&self) -> bool {
         self.is_group
     }
@@ -2469,8 +1888,7 @@ impl StreamAccumulator {
     }
 
     /// The full original prompt this turn submitted, if recorded — the
-    /// error-card "retry" re-submits it (spec #391). Private to this module:
-    /// set by [`Self::set_prompt`].
+    /// error-card "retry" re-submits it (spec #391).
     pub(super) fn prompt(&self) -> Option<&str> {
         self.prompt.as_deref()
     }
@@ -2482,7 +1900,7 @@ impl StreamAccumulator {
 
     /// The skills this turn loaded into the prompt, if recorded — the
     /// error-card "retry" re-submits the prompt WITH these (spec #652, ticket
-    /// #654). Private to this module: set by [`Self::set_skills`].
+    /// #654).
     pub(super) fn skills(&self) -> &[PromptSkill] {
         &self.skills
     }
@@ -2495,7 +1913,6 @@ impl StreamAccumulator {
 
     /// The `msg_cola_…` id this turn's user message carries (ADR-0026), if
     /// recorded — the Chain Record's message id and the retry's dedup key.
-    /// Private to this module: set by [`Self::set_cola_message_id`].
     pub(super) fn cola_message_id(&self) -> Option<&str> {
         self.cola_message_id.as_deref()
     }
@@ -2507,8 +1924,7 @@ impl StreamAccumulator {
     }
 
     /// This turn's anchor, if captured — the user message's identity together
-    /// with its server time, one fact (#183, #190). Private to this module:
-    /// filled by [`Self::capture_turn_anchor`] or [`Self::adopt_turn_anchor`].
+    /// with its server time, one fact (#183, #190).
     pub(super) fn turn_anchor(&self) -> Option<&TurnAnchor> {
         self.turn_anchor.as_ref()
     }
@@ -2522,15 +1938,11 @@ impl StreamAccumulator {
     }
 
     /// Capture the Turn's anchor from a read: the identity of the user message
-    /// the server stored together with its server time, one fact — matched by
-    /// the `msg_cola_` id cola chose (ADR-0026). External renders adopt the
-    /// anchor directly ([`Self::adopt_turn_anchor`]); this fills it in for
-    /// cola's own turns on the first poll that sees the message. Idempotent: an
-    /// already-captured anchor is kept. It must run before any filtering — the
-    /// anchor alone decides which messages are this turn's, and cola's clock
-    /// cannot. Shared with the post-prompt drain (ADR-0043), whose Backend
-    /// snapshot must capture the anchor before it can judge an unanswered
-    /// supplement.
+    /// the server stored together with its server time, matched by the
+    /// `msg_cola_` id (ADR-0026). Idempotent; it must run before any filtering —
+    /// the anchor alone decides which messages are this turn's, and cola's clock cannot.
+    /// Shared with the post-prompt drain (ADR-0043), whose snapshot must capture
+    /// the anchor before it can judge an unanswered supplement.
     pub(super) fn capture_turn_anchor(&mut self, transcript: &SessionTranscript) {
         if self.turn_anchor.is_some() {
             return;
@@ -2604,8 +2016,7 @@ impl StreamAccumulator {
     }
 
     /// When the Turn that owns this chain started, if recorded — the Completion
-    /// Notice's long-task clock. `None` for a card no Turn started. Private to
-    /// this module: set by [`Self::set_turn_started_at`].
+    /// Notice's long-task clock. `None` for a card no Turn started.
     pub(super) fn turn_started_at(&self) -> Option<std::time::Instant> {
         self.turn_started_at
     }
@@ -2616,8 +2027,7 @@ impl StreamAccumulator {
     }
 
     /// The Chat/Topic's turn generation this turn registered (ADR-0043), if
-    /// recorded — the Instant Reminder pin lifecycle reads it. Private to this
-    /// module: set by [`Self::set_turn_generation`].
+    /// recorded — the Instant Reminder pin lifecycle reads it.
     pub(super) fn turn_generation(&self) -> Option<u64> {
         self.turn_generation
     }
@@ -2630,14 +2040,12 @@ impl StreamAccumulator {
     }
 
     /// The session's working directory, if recorded — the Turn Footer's 📁
-    /// segment and every directory-routed read. Private to this module: set by
-    /// [`Self::apply_work_context`]; read through this.
+    /// segment and every directory-routed read.
     pub(super) fn directory(&self) -> Option<&str> {
         self.directory.as_deref()
     }
 
-    /// The session/thread name shown as the card subtitle. Private to this
-    /// module: initialised by [`Self::new`], re-stamped by [`Self::set_title`].
+    /// The session/thread name shown as the card subtitle.
     pub(super) fn title(&self) -> &str {
         &self.title
     }
@@ -2765,8 +2173,7 @@ impl StreamAccumulator {
         }
     }
 
-    /// The monotonic progress mark (#457). Private to this module: advanced by
-    /// [`Self::bump_progress_mark`].
+    /// The monotonic progress mark (#457).
     pub(super) fn progress_mark(&self) -> u64 {
         self.progress_mark
     }
@@ -2778,8 +2185,7 @@ impl StreamAccumulator {
     }
 
     /// Whether this card continues its Turn after a Wake (ADR-0059) — an Error
-    /// ending on it never offers Retry. Private to this module: set by
-    /// [`Self::mark_wake_continuation`].
+    /// ending on it never offers Retry.
     pub(super) fn wake_continuation(&self) -> bool {
         self.wake_continuation
     }
@@ -2792,15 +2198,13 @@ impl StreamAccumulator {
     }
 
     /// Whether this chain has already HANDED a Wake's resumed work over to a
-    /// card (ADR-0066). Private to this module: written by
-    /// [`Self::hand_over_wake`].
+    /// card (ADR-0066).
     pub(super) fn has_handed_over_wake(&self, wake_id: &str) -> bool {
         self.tasks.has_handed_over_wake(wake_id)
     }
 
     /// Whether this chain's one neutral residual continuation has already fired
-    /// (spec #602, ticket #606). Private to this module: set by
-    /// [`Self::mark_residual_card_posted`].
+    /// (spec #602, ticket #606).
     pub(super) fn residual_card_posted(&self) -> bool {
         self.residual_card_posted
     }
@@ -2811,8 +2215,7 @@ impl StreamAccumulator {
     }
 
     /// The chain's durable Wake Watermark floor, if any (spec #561): every Wake
-    /// at or below this `created_ms` was announced by an earlier card. Private
-    /// to this module: seeded by [`Self::set_wake_floor`].
+    /// at or below this `created_ms` was announced by an earlier card.
     pub(super) fn wake_floor(&self) -> Option<i64> {
         self.tasks.wake_floor()
     }
@@ -2844,8 +2247,7 @@ impl StreamAccumulator {
     }
 
     /// Whether the neutral waiting line 「⏳ 等待当前运行接收…」 was already shown
-    /// (ADR-0062). Private to this module: set by
-    /// [`Self::mark_receive_hint_shown`].
+    /// (ADR-0062).
     pub(super) fn receive_hint_shown(&self) -> bool {
         self.receive_hint_shown
     }
@@ -2856,33 +2258,28 @@ impl StreamAccumulator {
     }
 
     /// Whether this card's terminal recovery action — spec #391's Error retry,
-    /// #437's Unreceived 重新发起 — or its waiting-card cleanup (spec #588,
-    /// #590) has been claimed. Private to this module: taken by
-    /// [`Self::take_recovery_claim`], released by [`Self::release_recovery_claim`].
+    /// #437's Unreceived 重新发起 — or its waiting-card cleanup (spec #588, #590)
+    /// has been claimed.
     pub(super) fn recovery_claimed(&self) -> bool {
         self.recovery_claimed
     }
 
     /// Take the recovery claim: exactly one click runs the action (spec #391,
-    /// #437, #588). Production writers: `Turn::claim_recovery` and
-    /// `Turn::claim_cleanup`, each after checking [`Self::recovery_claimed`]
-    /// under the cards lock so a double-click cannot claim twice.
+    /// #437, #588). It is taken under the cards lock, so a double-click cannot
+    /// claim twice.
     pub(super) fn take_recovery_claim(&mut self) {
         self.recovery_claimed = true;
     }
 
     /// Give an unused recovery claim back: a click that neither submitted nor
     /// re-attached leaves the terminal card's action working for a later click
-    /// (spec #391, #437). Production writers:
-    /// `CardSession::release_recovery_claim` (the `Turn::release_recovery_claim`
-    /// / `Turn::release_cleanup_claim` path) and [`Self::continue_on_new_card`]
-    /// (a fresh card starts unclaimed).
+    /// (spec #391, #437).
     pub(super) fn release_recovery_claim(&mut self) {
         self.recovery_claimed = false;
     }
 
-    /// The projection's render seed, if this accumulator carries one (spec #561,
-    /// ticket #563). Private to this module: seeded by [`Self::seed_projection`].
+    /// The projection's render seed, if this accumulator carries one (spec
+    /// #561, ticket #563).
     pub(super) fn seed(&self) -> Option<&CursorSeed> {
         self.seed.as_ref()
     }
@@ -2906,8 +2303,7 @@ impl StreamAccumulator {
     }
 
     /// Whether this accumulator's timeline holds the pending gap's content
-    /// (spec #561, review #569). Private to this module: set by
-    /// [`Self::mark_gap_rendered`].
+    /// (spec #561, review #569).
     pub(super) fn gap_rendered(&self) -> bool {
         self.gap_rendered
     }
@@ -2923,34 +2319,26 @@ impl StreamAccumulator {
         self.gap_truncated = truncated;
     }
 
-    /// The card's streamed assistant text. Private to this module: written by
-    /// [`Self::push_text_scoped`], [`Self::replace_text_scoped`] and
-    /// [`Self::push_lead`].
+    /// The card's streamed assistant text.
     pub(super) fn text(&self) -> &str {
         &self.text
     }
 
-    /// The card's streamed reasoning text. Private to this module: written by
-    /// [`Self::push_reasoning_scoped`] and [`Self::replace_reasoning_scoped`].
+    /// The card's streamed reasoning text.
     pub(super) fn reasoning(&self) -> &str {
         &self.reasoning
     }
 
-    /// The card-content fallback state (spec #379). Private to this module:
-    /// advanced only by [`Self::advance_card_fallback`].
+    /// The card-content fallback state (spec #379).
     pub(super) fn card_fallback(&self) -> CardFallback {
         self.card_fallback
     }
 
-    /// Advance the fallback after Feishu refused a body, returning whether the
-    /// retry should be attempted: a card not yet fenced goes `None → Fenced`
-    /// (`true`, retry the same body fenced); an already-fenced or suspended card
-    /// goes to `Suspended` (`false`, stop retrying THIS body).
-    ///
-    /// `false` is not a verdict on the card: a live flush abandons the refused
-    /// slice and continues on a new card, and the next delivered write (or the
-    /// next live flush) resets the state to [`CardFallback::None`] (issue #886).
-    /// The `Forbid` refresh and the projection path keep it as their stop.
+    /// Advance the fallback after Feishu refused a body, returning whether to
+    /// retry: `None → Fenced` retries the same body fenced; an already-fenced
+    /// or suspended card goes to `Suspended` and stops retrying THIS body.
+    /// `false` is not a verdict on the card — the next delivered write returns
+    /// to `None` (issue #886).
     pub(super) fn advance_card_fallback(&mut self) -> bool {
         match self.card_fallback {
             CardFallback::None => {
@@ -2966,8 +2354,7 @@ impl StreamAccumulator {
 
     /// Return the fallback to the plain renderer: the payload that needed the
     /// fenced form is behind us (a delivered write), or the chain is starting
-    /// over on a new card after a refused one (issue #886). Private to this
-    /// module: the flush is the only writer.
+    /// over on a new card after a refused one (issue #886).
     pub(super) fn reset_card_fallback(&mut self) {
         self.card_fallback = CardFallback::None;
     }
@@ -3043,7 +2430,6 @@ impl StreamAccumulator {
     }
 
     /// The fate of the write carrying this flush's terminal slice (spec #602).
-    /// Private to this module: set by [`Self::set_ending_write`].
     pub(super) fn ending_write(&self) -> EndingWrite {
         self.ending_write
     }
@@ -3053,16 +2439,10 @@ impl StreamAccumulator {
         self.ending_write = ending;
     }
 
-    /// A waiting card's collect (ADR-0059, spec #405): the card yielded
-    /// 「⏳ 等待后台任务」 and then its wait was taken over — a new Turn in the
-    /// thread superseded it, or the Session stopped being the thread's Active
-    /// Session. Only a card still in `Waiting` is collected: a live card is
-    /// somebody else's to finish and an ended card keeps the ending it
-    /// recorded. The live list leaves with the collect (ADR-0060): the card
-    /// stops updating, so it cannot keep a list that claims to be live — a
-    /// superseding Turn's own card carries the remaining tasks, a switched-away
-    /// chain's next Wake handover owns the section. Returns whether this call
-    /// collected the card, so the caller flushes only a real transition.
+    /// A waiting card's collect (ADR-0059, spec #405): only a card still in
+    /// `Waiting` is collected. The live list leaves with it (ADR-0060), so it
+    /// cannot keep claiming to be live. Returns whether this call collected the
+    /// card.
     pub(super) fn collect_waiting(&mut self, collected: CardState) -> bool {
         if self.card_state != CardState::Waiting {
             return false;
@@ -3123,18 +2503,13 @@ impl StreamAccumulator {
             .position(|b| b.request_id() == request_id && b.is_live())
     }
 
-    /// Resolve the live block for `request_id` (ADR-0038, rule 4): the block's
-    /// entry becomes a tombstone for dedupe, and its Interaction Receipt is
-    /// inserted into the timeline, keyed at the RESOLUTION moment — not at the
-    /// moment the block surfaced. The request poll can put a block on the card
-    /// before the render poll has rendered the command and reasoning it belongs
-    /// to, so a surfacing-time position would sit above its own request;
-    /// resolution time is what the Host saw when they clicked, and the
-    /// keyed timeline puts anything the server ordered before that click above
-    /// the receipt no matter when it rendered. `line` derives the receipt text
-    /// from the block being resolved, so the residue always names the target it
-    /// actually resolved. Returns false when no live block matched (already
-    /// resolved, or never on this card).
+    /// Resolve the live block for `request_id` (ADR-0038, rule 4): the block
+    /// becomes a tombstone and its Interaction Receipt is inserted, keyed at
+    /// the RESOLUTION moment — a surfacing-time position would sit above its
+    /// own request, while the resolution key puts anything the server ordered
+    /// before the click above the receipt. `line` derives the text from the
+    /// block, so the residue names what it resolved. Returns false when no live
+    /// block matched.
     pub(super) fn resolve_interaction(
         &mut self,
         request_id: &str,
@@ -3407,15 +2782,12 @@ impl StreamAccumulator {
         let _ = self.timeline.synthetic(SyntheticEntry::Lead { text, at: at_ms });
     }
 
-    /// Place one Compaction row (ADR-0082) at `at_ms` — the catalogued fact's own
-    /// server time (its MESSAGE's `time.created`; a part carries none) — keyed by
-    /// the position it rendered from. A row this position already carries is
-    /// UPDATED IN PLACE, keeping its key, its timeline identity and the reader's
-    /// fold state: an in-flight compaction becomes its terminal row rather than
-    /// leaving a second one behind (the renderer only re-renders it when its
-    /// rendered revision changed). The position is what identifies the row, not
-    /// the key: a compaction whose message reports no server time is keyed by a
-    /// synthetic arrival order, so a fresh key would miss the row a revision
+    /// Place one Compaction row (ADR-0082) at `at_ms`, keyed by the position it
+    /// rendered from. A row this position already carries is UPDATED IN PLACE,
+    /// keeping its key, identity and fold state, so an in-flight compaction
+    /// becomes its terminal row rather than leaving a second one behind. The
+    /// position, not the key, identifies the row: an untimed message is keyed by
+    /// a synthetic arrival order, so a fresh key would miss the row a revision
     /// update must replace.
     #[cfg(test)]
     pub(super) fn push_compaction_at(
@@ -3502,15 +2874,11 @@ impl StreamAccumulator {
         self.tasks.wake_announced(wake_id)
     }
 
-    /// Mark `wake_id`'s completion as announced on this chain — by the opening
-    /// 承接 line or by the merged-path completion entry. Returns false when it
-    /// already was: the exactly-once gate both paths honour (ADR-0059). A new
-    /// WAKE mark also stages the durable Wake Watermark (ADR-0061), which only
-    /// a delivering card write drains; the stage's generation is what a drain
-    /// must match (spec #561, review #569). The set insert is
-    /// [`TaskCell::announce_entry`]'s; the watermark staging stays here (the
-    /// Background Task State owns the delivery sets, not the flush's staged
-    /// cursor — ADR-0079's staging-mechanics split, ticket #681 trap).
+    /// Mark `wake_id`'s completion as announced on this chain. Returns false
+    /// when it already was — the exactly-once gate both paths honour
+    /// (ADR-0059). A new WAKE mark also stages the durable Wake Watermark
+    /// (ADR-0061); the set insert is `TaskCell::announce_entry`'s and the
+    /// watermark staging stays here (ADR-0079).
     pub(super) fn announce_wake(&mut self, wake_id: &str, created_ms: i64) -> bool {
         if !self.tasks.announce_entry(wake_id) {
             return false;
@@ -3546,17 +2914,11 @@ impl StreamAccumulator {
         self.tasks.announce_ending(run, class)
     }
 
-    /// Stage the Rendered Cursor of the body about to be written (spec #561):
-    /// `card_message_id` is `None` for a create, whose id is only known once
-    /// the send lands. Every stage is retained until its own write's outcome
-    /// resolves it — a newer body staged since never loses an older stage's
-    /// delivered confirmation (review #569). Returns the stage stamp a
-    /// confirmation must name (spec #561, review #569).
-    ///
-    /// `rendered_endings` is the Task Endings the body actually rendered
-    /// (ADR-0080) — exactly the entries its delivered write may flip, taken from
-    /// [`Self::rendered_ledger_keys`] at build time — and `rendered_compactions`
-    /// the Compaction revisions it showed (issue #1049).
+    /// Stage the Rendered Cursor of the body about to be written (spec #561).
+    /// Every stage is retained until its own write's outcome resolves it, so a
+    /// newer body never loses an older stage's confirmation. `rendered_endings`
+    /// and `rendered_compactions` are exactly what the body rendered (ADR-0080,
+    /// issue #1049). Returns the stage stamp a confirmation must name.
     pub(super) fn stage_cursor(
         &mut self,
         card_message_id: Option<&str>,
@@ -3608,19 +2970,11 @@ impl StreamAccumulator {
     }
 
     /// Take the staged Rendered Cursor a just-confirmed write carried (spec
-    /// #561, review #569): mirror it into the confirmed base and hand it back
-    /// for the Chain Record. Only the EXACT stage matches — a body staged
-    /// since is left for its own confirmation — and the stage's card scope
-    /// must accept `card_message_id` (a create's stage carries none). A stage
-    /// OLDER than the one the base already reflects is dropped without
-    /// applying: the durable cursor only ever moves forward. The projection's
-    /// atomic takeover calls this inside its cards-map critical section, so the
-    /// record can carry the successor's frontier from the first moment it
-    /// names the successor card.
-    ///
-    /// The stage's Task Endings (ADR-0080) ride back with it: the caller flips
-    /// their shown bits in the same write, so only the entries a DELIVERED body
-    /// carried ever stop re-rendering.
+    /// #561): mirror it into the confirmed base and hand it back for the Chain
+    /// Record. Only the EXACT stage matches, and a stage older than the base is
+    /// dropped — the durable cursor only moves forward. The stage's Task
+    /// Endings (ADR-0080) ride back with it, so only entries a DELIVERED body
+    /// carried stop re-rendering.
     pub(super) fn take_staged_cursor(
         &mut self,
         card_message_id: &str,
@@ -3760,14 +3114,11 @@ impl StreamAccumulator {
         }
     }
 
-    /// Drop the EXACT staged cursor a failed write carried (spec #561, review
-    /// #569): the write it described can never land (a permanent refusal), so
-    /// nothing may advance it — and a stale discard names a stage already
-    /// resolved, which is a no-op. The next build re-stages from the confirmed
-    /// base.
-    ///
-    /// Nothing is owed back for its endings (ADR-0080): they come from the body
-    /// that staged it, so the next body derives its own.
+    /// Drop the EXACT staged cursor a failed write carried (spec #561): the
+    /// write can never land (a permanent refusal), so nothing may advance it, and
+    /// a stale discard is a no-op. The next build re-stages from the confirmed
+    /// base. Its endings come from the body that staged it, so the next body
+    /// derives its own (ADR-0080).
     pub(super) fn discard_staged_cursor(&mut self, expected: StagedCursorId) {
         self.staged_cursors.retain(|staged| staged.id != expected.id);
     }
@@ -3890,8 +3241,7 @@ impl StreamAccumulator {
             .collect()
     }
 
-    /// The live question blocks, in render order. Test-only like
-    /// [`Self::live_permissions`].
+    /// The live question blocks, in render order.
     #[cfg(test)]
     pub(super) fn live_questions(&self) -> Vec<PendingQuestion> {
         self.interactions
@@ -3924,20 +3274,13 @@ impl StreamAccumulator {
         }
     }
 
-    /// Whether this card renders a free-text answer field nobody has submitted
-    /// yet — the custom-answer box or a numeric form (issue #917). Such a card
-    /// must not be repainted for background progress: Feishu rebuilds the body
-    /// on every update and the unsubmitted text lives only in the client, so a
-    /// ledger read (ADR-0060) or a clock tick would eat the answer as the
-    /// Host types it. A permission block has no input, and a receipt is
-    /// already settled, so neither counts.
+    /// Whether this card renders an unsubmitted free-text answer field (issue #917):
+    /// such a card must not be repainted for background progress, because Feishu
+    /// rebuilds the body and the unsubmitted text lives only in the client.
     ///
-    /// A live block whose carrying write Feishu **rate limited** is not on the
-    /// card at all (issue #1103), so its box holds nothing and the freeze must
-    /// not guard it: the block's arrival write is its only writer, and standing
-    /// the later passes down would leave a card that says it waits for an
-    /// answer no one can give. [`Self::block_arrival_owed`] keeps that carve-out
-    /// bounded to the window armed by [`Self::owe_block_arrival`].
+    /// A live block whose carrying write was **rate limited** is not on the card at
+    /// all (issue #1103), so the freeze must not guard its box;
+    /// `block_arrival_owed` bounds that carve-out to the arrival window.
     pub(super) fn awaits_typed_answer(&self) -> bool {
         !self.block_arrival_owed() && self.has_open_typed_answer()
     }
@@ -4133,9 +3476,7 @@ impl StreamAccumulator {
     /// consecutive text chunks so the card doesn't produce one element each).
     /// Text is chunked so no single timeline item exceeds `MAX_CARD_TEXT_CHARS`
     /// — the card splitter can then break a long answer across cards at item
-    /// boundaries instead of truncating it. Production renders place through
-    /// [`Self::push_text_scoped`]; this is the test-only [`Self::push_text_at`]
-    /// convenience with its one parameter — the server time — defaulted.
+    /// boundaries instead of truncating it.
     #[cfg(test)]
     pub(super) fn push_text(&mut self, chunk: &str) {
         self.push_text_at(None, chunk);
@@ -4145,22 +3486,14 @@ impl StreamAccumulator {
     /// start (`at_ms`, the server's `time.start`) and no typed part or lead.
     /// `at_ms` lands in `shown_at` too (this form defaults two fields); `None`
     /// keys the item by a monotonic fallback (call order) and shows no clock.
-    /// Test-only.
     #[cfg(test)]
     pub(super) fn push_text_at(&mut self, at_ms: Option<i64>, chunk: &str) {
         self.push_text_at_key(at_ms, at_ms, None, chunk, None);
     }
 
-    /// The test-only scripted push body with every placement input spelled out
-    /// (spec #1040): the render fixtures and the ordering tests use it, and it
-    /// is the one text convenience path into the message scope (tests also
-    /// call the scoped pushes directly). The source-less scripted
-    /// message ([`Self::scripted_transcript`]) sits outside the read, so a test
-    /// push keeps its own ordering and the guards' floors stay the only ones
-    /// applied. `key_at` positions the entry; `shown_at` is what it displays
-    /// and what the cursor records (issue #1022 keeps the two apart); `lead` is
-    /// the markdown lead a test may carry, rendered but never counted.
-    /// Production renders place through [`Self::push_text_scoped`].
+    /// The test-only scripted push body with every placement input spelled out;
+    /// the render fixtures and ordering tests use it. Production renders place
+    /// through `push_text_scoped`.
     #[cfg(test)]
     pub(super) fn push_text_at_key(
         &mut self,
@@ -4190,11 +3523,8 @@ impl StreamAccumulator {
     }
 
     /// Append a reasoning chunk, keeping it in the chronological timeline
-    /// (chunks of the same part merge into one panel; a part keyed apart is
-    /// its own panel). Production renders place through
-    /// [`Self::push_reasoning_scoped`]; this is the test-only
-    /// [`Self::push_reasoning_at`] convenience with its one parameter — the
-    /// server time — defaulted.
+    /// (chunks of the same part merge into one panel; a part keyed apart is its
+    /// own panel).
     #[cfg(test)]
     pub(super) fn push_reasoning(&mut self, chunk: &str) {
         self.push_reasoning_at(None, chunk);
@@ -4202,9 +3532,7 @@ impl StreamAccumulator {
 
     /// [`Self::push_reasoning_at_key`] with the order key set to the part's
     /// server start (`at_ms`, the server's `time.start`) and no typed part or
-    /// lead; `None` keys it by fallback and shows no clock. Test-only like
-    /// [`Self::push_reasoning`]: production renders go through
-    /// [`Self::push_reasoning_scoped`].
+    /// lead; `None` keys it by fallback and shows no clock.
     #[cfg(test)]
     pub(super) fn push_reasoning_at(&mut self, at_ms: Option<i64>, chunk: &str) {
         self.push_reasoning_at_key(at_ms, at_ms, None, chunk, None);
@@ -4215,8 +3543,7 @@ impl StreamAccumulator {
     /// may show (V2's reasoning time is optional, so an untimed part sorts by
     /// the transcript's own order while the entry and its cursor frontier keep
     /// the absent server clock — issue #1022), a typed transcript part, or a
-    /// markdown lead. Production renders place through
-    /// [`Self::push_reasoning_scoped`].
+    /// markdown lead.
     #[cfg(test)]
     pub(super) fn push_reasoning_at_key(
         &mut self,
@@ -4266,23 +3593,15 @@ impl StreamAccumulator {
     }
 
     /// Insert/update a tool panel; the timeline gets a marker only on the FIRST
-    /// appearance (state updates re-render in place). Production renders place
-    /// through [`Self::push_tool_scoped`]; this is the test-only
-    /// [`Self::push_tool_at`] convenience with its one parameter — the server
-    /// start time — defaulted.
+    /// appearance (state updates re-render in place).
     #[cfg(test)]
     pub(super) fn push_tool(&mut self, call_id: &str, panel: ToolPanel) {
         self.push_tool_at(None, call_id, panel);
     }
 
-    /// [`Self::push_tool_at_key`] with the order key set to the call's server
-    /// start (`at_ms`, the typed
-    /// [`ToolCall::started_at`](crate::backend::ToolCall)) and no typed part.
-    /// A tool first seen before the server stamped it (a pending call, no
-    /// time) gains its start time on the later update: a live panel adopts it
-    /// as its timeline key — nothing is placed yet — while a panel already in
-    /// the timeline keeps its key and only gains the clock. A call with no
-    /// server time keeps showing no clock.
+    /// `push_tool_at_key` with the order key set to the call's server start. A
+    /// live panel adopts a start time that arrives later; a panel already
+    /// placed keeps its key.
     #[cfg(test)]
     pub(super) fn push_tool_at(&mut self, at_ms: Option<i64>, call_id: &str, panel: ToolPanel) {
         self.push_tool_at_key(at_ms, at_ms, call_id, panel, None);
@@ -4292,8 +3611,7 @@ impl StreamAccumulator {
     /// out: a call whose timeline ORDER key is not the server time it may show
     /// (an untimed part borrows the previous part's key while the panel keeps
     /// showing no clock — issue #1022), or whose entry carries the typed
-    /// transcript part it rendered from (spec #561, review #569). Production
-    /// renders place through [`Self::push_tool_scoped`].
+    /// transcript part it rendered from (spec #561, review #569).
     #[cfg(test)]
     pub(super) fn push_tool_at_key(
         &mut self,
@@ -4575,22 +3893,12 @@ impl StreamAccumulator {
     }
 
     /// The unresolved File Content deliveries across every tool panel
-    /// (ADR-0076): one [`PendingFileDelivery`] per File Content whose delivery
-    /// the render path has not resolved yet — its owning call, position,
-    /// content, content hash, and the content's embed verdict. The render loop
-    /// pre-resolves these before the card JSON is built, so the panel can name
-    /// the file and embed the image. A content whose inline bytes cannot be
-    /// decoded is skipped, exactly as the render path's own hash step did.
-    ///
-    /// The embed verdict is the content's INTRINSIC embeddability
-    /// ([`crate::feishu::image::embeddable_image`]) — its mime, size and
-    /// dimensions alone. It is a function of the content, identical for every
-    /// occurrence of a hash and every panel the content appears in, and stable
-    /// as later polls reveal more panels: it needs no ranking and can never
-    /// flip, so content-hash dedup can neither embed in one occurrence while
-    /// sending a File Message for another (the B1 split) nor mark an occurrence
-    /// `已内嵌` whose `img` the card omits, and a supported image is embedded in
-    /// every panel that shows it.
+    /// (ADR-0076): one `PendingFileDelivery` per content, pre-resolved before
+    /// the card JSON is built. The embed verdict is the content's INTRINSIC
+    /// embeddability (`embeddable_image`), a function of the content alone: it
+    /// can never flip, so content-hash dedup can neither embed in one
+    /// occurrence while sending a File Message for another nor mark an
+    /// occurrence `已内嵌` whose `img` is omitted.
     pub(super) fn pending_file_deliveries(&self) -> Vec<PendingFileDelivery> {
         let mut pending = Vec::new();
         for (call_id, panel) in &self.tools {
@@ -4647,14 +3955,10 @@ impl StreamAccumulator {
             .is_some_and(|panel| panel_file_hash(panel, index) == Some(expected_hash))
     }
 
-    /// Seed a render from the chain's Rendered Cursor (spec #561, tickets
-    /// #563/#564/#565): the resolved seed makes everything at or before its
-    /// frontier count as delivered, its live set enters the identity
-    /// reconciliation — which renders a settled call once into the timeline and
-    /// keeps a still-running one display-only — and its scope (when the seed's
-    /// Turn is not this accumulator's: the message-first race) marks the window
-    /// the render walks past its own. The base cursor is the confirmed fact
-    /// every later candidate derives from.
+    /// Seed a render from the chain's Rendered Cursor (spec #561): everything
+    /// at or before the frontier counts as delivered, the live set enters the
+    /// identity reconciliation, and the seed's scope marks the window the
+    /// render walks past its own.
     pub(super) fn seed_projection(&mut self, cursor: &RenderedCursor, seed: CursorSeed) {
         self.cursor = cursor.clone();
         self.seed = Some(seed.clone());
@@ -4662,13 +3966,8 @@ impl StreamAccumulator {
     }
 
     /// Mark one transcript part as delivered without rendering it (spec #561's
-    /// projection seed): the seed's own walk and the Wake step's content-diff
-    /// probe then see it exactly as delivered — nothing at or before the
-    /// frontier renders again, and no Wake continuation replays it. The
-    /// text/reasoning mark is scoped to the part's OWN message (review #569):
-    /// the same text in the NEW Turn's window is the new turn's content and
-    /// must still render. Tool panels are keyed by their call, which is unique
-    /// per call, so their current-panel dedup cannot cross turns.
+    /// projection seed). The text/reasoning mark is message-scoped (review
+    /// #569): the same text in the NEW Turn's window must still render.
     pub(super) fn mark_delivered_part(&mut self, message_id: &crate::backend::MessageId, part: &Part) {
         match part {
             Part::Text(text) => {
@@ -4765,14 +4064,9 @@ impl StreamAccumulator {
 
     /// Replace the live Background Task ledger from a transcript read
     /// (ADR-0060) — the ONE site a read's rows and clock enter the accumulator,
-    /// shared by the live render and Session Sync's Wake handover / yielded
-    /// refresh, so those paths cannot drift. `activities` is this read's
-    /// gathered child liveness, keyed by call id (spec #501): the ledger's
-    /// `subagent` rows carry it, and a call the gather could not establish
-    /// keeps its previous fragment ([`Self::ledger_rows`]). `cadence` is the
-    /// path's own comparison granularity ([`LedgerCadence`]). Returns what the
-    /// read moved, split so the caller can tell a flush from progress
-    /// ([`LedgerChange`]).
+    /// shared by the live render and Session Sync. `activities` is this read's
+    /// gathered child liveness (spec #501). `cadence` is the path's comparison
+    /// granularity; returns what the read moved.
     pub(super) fn set_ledger_from_read(
         &mut self,
         transcript: &SessionTranscript,
@@ -4807,25 +4101,12 @@ impl StreamAccumulator {
     }
 
     /// Replace the live Background Task ledger from an already-derived read
-    /// (ADR-0060), stamped with the read's clock. The read is the authority: a
-    /// task it no longer lists has retired and leaves the section, a new one
-    /// joins in transcript order. Returns whether the card owes a flush: a
-    /// RENDERED change — membership, a row's visible facts, or a rendered
-    /// number (a shell row's elapsed, or a fragment's age, spec #501) moving at
-    /// `cadence`. The comparison reads what the row renders, never the
-    /// gathered liveness's hidden timestamps: a child part landing inside the
-    /// second the card already shows owes nothing. The clock stores the
-    /// rendered seconds — what the card last rendered at the path's cadence —
-    /// so the live path compares whole minutes of it (the seconds inside a
-    /// rendered minute never owe one and the card gains no per-render clock
-    /// churn) while the yielded path compares whole seconds (its 8 s reads keep
-    /// the visible numbers true). The read's rows and clock
-    /// are stored whatever the decision, so the next age is measured from the
-    /// freshest gathered timestamps rather than from a stale accepted read.
-    /// Test-only convenience over [`Self::set_ledger_change`]: the flush
-    /// decision alone, for the many cases that only pin what owes a PATCH. The
-    /// live render reads the split (`rows` vs `clock`) so its idle bound can
-    /// ignore clock churn (#457).
+    /// (ADR-0060). Returns whether the card owes a flush: a RENDERED change —
+    /// membership, a row's visible facts, or a rendered number moving at
+    /// `cadence`. The comparison reads what the row renders, never the gathered
+    /// liveness's hidden timestamps. The clock stores the rendered seconds, so
+    /// the live path compares whole minutes and the yielded path whole seconds;
+    /// the split lets the idle bound ignore clock churn (#457).
     #[cfg(test)]
     fn set_ledger(&mut self, rows: Vec<TaskLedgerRow>, now_ms: i64, cadence: LedgerCadence) -> bool {
         self.set_ledger_change(rows, now_ms, cadence).owes()
@@ -4907,23 +4188,12 @@ impl StreamAccumulator {
     }
 
     /// The live Background Task ledger a transcript read owes the card
-    /// (ADR-0060): one row per live task, in the read's own (transcript) order,
-    /// each labelled from the input of the tool part that started it — joined
-    /// by the task's `call_id` over the WHOLE read, because a task can outlive
-    /// the Turn that started it. The read is the authority: a task a Wake
-    /// retired is no longer in `background_tasks`, so its row leaves the
-    /// section.
-    ///
-    /// A `subagent` row carries the child liveness this read gathered
-    /// (`activities`, keyed by call id, spec #501); a call the gather could not
-    /// establish — a failed child read, or a path that gathers nothing — keeps
-    /// the last fragment that DID establish one ([`Self::ledger_activity`]),
-    /// whose stored timestamps are never refreshed, so its rendered age keeps
-    /// growing truthfully (ADR-0054). A shell row never carries one. The cache
-    /// is pruned to the live subagents on every read, so a retired task's
-    /// fragment leaves with its row. The one derivation
-    /// [`Self::set_ledger_from_read`] feeds, so the live render and Session
-    /// Sync's ledger paths cannot disagree.
+    /// (ADR-0060): one row per live task in transcript order, joined by
+    /// `call_id` over the WHOLE read because a task can outlive its Turn. A
+    /// `subagent` row carries this read's gathered child liveness (spec #501);
+    /// a gather that failed keeps the last fragment, whose timestamps are never
+    /// refreshed (ADR-0054). The one derivation `set_ledger_from_read` feeds,
+    /// so the live and Sync paths cannot disagree.
     fn ledger_rows(
         &mut self,
         transcript: &SessionTranscript,
@@ -4997,20 +4267,12 @@ impl StreamAccumulator {
             });
         }
         // A child-only run has no Background Task to name it (Codex): its own
-        // row follows the Background Tasks, in run order. A client-terminal run
-        // that still names a child owes an ending (its evidence read or a
-        // Cleanup), so it keeps its row — marked ⚠️ while unconfirmed — until
-        // that ending is derived. A childless run has no evidence read at all,
-        // so its ⚠️ row is its only exit: it stays visible until a Cleanup
-        // retires it, on whichever Turn's card is waiting on it. The "already
-        // represented" test is the SAME one rule the row join above uses, so
-        // the two cannot disagree about which runs still owe a row.
-        // The Turn this card renders: a run launched before it is history, not
-        // a live row. A live run always shows (a background child may outlive
-        // its launching Turn); a terminal one only when it belongs to the
-        // current Turn, and a terminal run with no start cannot be placed, so
-        // it is not history either. Without an anchor, the newest user message
-        // is the same bound for a Session Card.
+        // row follows the Background Tasks in run order. A client-terminal run
+        // that still names a child owes an ending, so it keeps its row until
+        // that ending is derived; a childless run's ⚠️ row is its only exit.
+        // The "already represented" test is the SAME rule the row join above
+        // uses. The Turn bound: a run launched before this card's Turn is
+        // history, and without an anchor the newest user message bounds it.
         let cutoff = self.turn_anchor().map(|anchor| anchor.created_ms).or_else(|| {
             transcript
                 .messages
@@ -5181,13 +4443,10 @@ impl StreamAccumulator {
     }
 
     /// Build the card from `render_from` onward, splitting when the estimated
-    /// component count would exceed Feishu's card limit. When `full`, the card
-    /// is finalized with the "部分完成，继续中…" header state and `render_from`
-    /// has advanced past the split point — the caller then sends a fresh
-    /// continuation card. When not full, the card includes the tail sections
-    /// and is the turn's final visible card. The spans name each live
-    /// interaction block's element range, for the card handle (ADR-0038,
-    /// rule 2).
+    /// component count would exceed Feishu's limit. When `full`, the card
+    /// finalizes (「部分完成，继续中…」) and `render_from` advances, so a
+    /// continuation is owed; otherwise it carries the tail as the final card.
+    /// `spans` names each live block's element range (ADR-0038).
     pub(super) fn build_card_with_info(&mut self) -> BuiltCard {
         let start = self.render_from();
         // The slice that fits on its own. When items remain, it must hold at
@@ -5242,14 +4501,8 @@ impl StreamAccumulator {
     }
 
     /// Build the whole live slice for a card that must NOT split — the yielded
-    /// ledger refresh (ADR-0060, ticket #419): the remaining timeline PLUS the
-    /// tail, rendered as the tracked card, with `render_from` untouched so the
-    /// next flush still renders from the same place and no continuation is
-    /// ever owed. Used only where a ledger-only change must not post a new
-    /// card; the delta such a change adds (one entry, one row less, a second's
-    /// elapsed) sits inside the splitter's own reserve margin, so the card
-    /// stays under Feishu's hard cap even when its estimate crosses the split
-    /// budget.
+    /// ledger refresh (ADR-0060, ticket #419) — with `render_from` untouched,
+    /// so no continuation is ever owed.
     pub(super) fn build_card_unsplit(&self) -> BuiltCard {
         let start = self.render_from();
         let end = self.timeline.len();
@@ -5267,16 +4520,11 @@ impl StreamAccumulator {
         }
     }
 
-    /// Build the card's LIVE slice (`render_from` to the end) as a finalized
-    /// card — no tail — and ADVANCE `render_from` past it. A Supplement forces
-    /// this split even though the slice fits (ADR-0043): the finalized card
-    /// keeps everything before the split, and the continuation renders only
-    /// the delta appended afterwards — the same handoff a size split performs.
-    /// Receipts queued after this build land past the new boundary, so they
-    /// ride the continuation. `state` overrides the header for the finalized
-    /// card (`None` takes the standard 「部分完成，继续中…」); a terminal card
-    /// keeps its own recorded ending when the ledger handover still owes it a
-    /// PATCH (ADR-0060).
+    /// Build the card's LIVE slice (`render_from`..end) as a finalized card —
+    /// no tail — and ADVANCE `render_from` past it. A Supplement forces this
+    /// split even though the slice fits (ADR-0043): the continuation renders
+    /// only the delta appended afterwards, and receipts queued after this build
+    /// ride it.
     pub(super) fn build_finalized_handoff(&mut self, state: Option<CardState>) -> BuiltCard {
         let start = self.render_from();
         let end = self.timeline.len();
@@ -5326,41 +4574,31 @@ impl StreamAccumulator {
     /// re-rendering it from `from` is what keeps it from being silently
     /// skipped. The equality check keeps a boundary moved elsewhere (defensive;
     /// the card-write lock serializes flushes) from being rewound. Returns
-    /// whether the boundary moved. Production writers: the flush's finalized
-    /// fenced retry and its failed continuation create.
+    /// whether the boundary moved.
     pub(super) fn restore_render_boundary(&mut self, from: usize, to: usize) -> bool {
         self.timeline.restore_render_boundary(from, to)
     }
 
     /// Rewind the render boundary to `to` unconditionally: the projection arm's
     /// fenced retry re-renders its first body from scratch, so the boundary
-    /// goes back to it (spec #561, review #569). Production writer:
-    /// `fenced_projected_slice`.
+    /// goes back to it (spec #561, review #569).
     pub(super) fn rewind_render_boundary(&mut self, to: usize) {
         self.timeline.rewind_render_boundary(to);
     }
 
     /// Whether any timeline entry is an Interaction Receipt whose line starts
     /// with `prefix` (ADR-0038, rule 4) — a test read for the sweep rig's
-    /// receipt probe. Test-gated because its only caller is the test seam
-    /// [`Turn::has_receipt_prefix`], which itself lives in the
-    /// `#[cfg(test)] impl Turn` block in `mod.rs`.
+    /// receipt probe.
     #[cfg(test)]
     pub(super) fn has_receipt_prefix(&self, prefix: &str) -> bool {
         self.timeline.has_receipt_prefix(prefix)
     }
 
-    /// Whether a still-running seeded call (spec #561's live set) is omitted
-    /// from the card being built under `state`: it rides the tail only while a
-    /// live renderer owns the card — once the card is settled (or yielded), no
-    /// renderer will ever update the panel again, so it must not keep showing
-    /// a `⏳` that can never move; it never outlives the Turn. `state` is the
-    /// caller's EFFECTIVE state (the builder's `state_override` included), so
-    /// the split estimator's tail reserve and the card builder's tail decide
-    /// on the same state their card is built with and cannot drift; the
-    /// estimator passes `self.card_state`. The reserve therefore never charges
-    /// for what the build will not render. A seeded call that settled before
-    /// the end is a timeline entry and is not covered by this rule.
+    /// Whether a still-running seeded call is omitted from the card being built
+    /// under `state`: it rides the tail only while a live renderer owns the
+    /// card, so it never outlives the Turn. `state` is the caller's EFFECTIVE
+    /// state, so the split estimator's reserve and the builder's tail decide on
+    /// the same state.
     fn omitted_live_seeded(&self, state: &CardState, call_id: &str) -> bool {
         !state.is_render_owned() && self.seeded_calls.contains(call_id)
     }
@@ -5416,37 +4654,22 @@ impl StreamAccumulator {
     }
 
     /// First timeline index whose items would push the estimated component
-    /// count over `MAX_CARD_COMPONENTS`, the estimated JSON size over
-    /// `MAX_CARD_JSON_CHARS`, or the accumulated text over
-    /// `MAX_CARD_TEXT_CHARS` (Feishu caps total card size too, not just the
-    /// element count). Returns `timeline.len()` when everything fits.
+    /// count over the card caps (`MAX_CARD_COMPONENTS`, `MAX_CARD_JSON_CHARS`,
+    /// `MAX_CARD_TEXT_CHARS`); `timeline.len()` when everything fits.
     ///
-    /// The size estimate is in **UTF-8 bytes** — Feishu rejects on bytes, not
-    /// characters, so CJK content (3 bytes/char) counts 3x what a char-count
-    /// estimate would. It adds each element's serialized JSON overhead
-    /// (measured ~260-340 bytes for a collapsible panel, ~35 for a markdown
-    /// element) so the estimate trails the real card size by only a few
-    /// hundred bytes — the `MAX_CARD_JSON_CHARS` margin absorbs the rest.
-    ///
-    /// `reserve_tail` charges the panels the built card will ALSO carry in its
-    /// tail — the todo list, the Background Task Ledger (ADR-0060), every
-    /// running tool's panel (ADR-0045) and the live permission blocks — to the
-    /// same budget, keeping the card and its tail together under the cap.
-    /// Callers pass it only when the slice is the final, tail-carrying one —
-    /// see [`Self::build_card_with_info`].
+    /// The estimate is in **UTF-8 bytes** — Feishu rejects on bytes, not
+    /// characters — and adds each element's serialized JSON overhead.
+    /// `reserve_tail` charges the tail the built card will also carry; pass it
+    /// only on the final slice.
     fn estimate_split_index(&self, start: usize, reserve_tail: bool) -> usize {
         let mut comps = 0usize;
         let mut size = 0usize;
         let mut card_text = 0usize;
         if reserve_tail {
             // The tail rides only the live card, but it counts against that
-            // card's budget: the todo list, the Background Task Ledger, then
-            // every running tool's panel (ADR-0045). When they don't fit, the
-            // card finalizes without the tail and the continuation carries it.
-            // A still-running seeded panel is excluded on a card no live
-            // renderer owns, exactly as `build_card_inner` omits it
-            // ([`Self::omitted_live_seeded`]): the reserve must not charge for
-            // what the build will not render.
+            // card's budget: the todo list, the ledger and every running tool's
+            // panel. When they don't fit, the card finalizes without the tail
+            // and the continuation carries it.
             if !self.capabilities().plan.is_absent()
                 && let Some(todo) = &self.todo_panel
             {
@@ -5500,13 +4723,10 @@ impl StreamAccumulator {
                 TimelineKind::Reasoning(r) => (4, 300 + first_n_chars_bytes(r, 800), 0),
                 TimelineKind::Tool(call_id) => {
                     // The panel's own elements plus one `img` per embedded File
-                    // Content (`with_tool_at` pushes them after the panel,
-                    // ADR-0076) plus one 「📂 打开」 button inside a `write`/`edit`
-                    // panel (ADR-0083 §8 amendment, #766) — missing any of them
-                    // would let a near-budget card be rejected by Feishu instead
-                    // of splitting. The size side comes from `panel_estimate`,
-                    // which charges each image's, the folded header's file
-                    // detail and the button's serialized bytes too.
+                    // Content (ADR-0076) plus one 「📂 打开」 button inside a
+                    // `write`/`edit` panel (ADR-0083 §8, #766) — missing any
+                    // would let a near-budget card be rejected instead of
+                    // splitting.
                     let panel = self.tools.get(call_id);
                     let session = self.session_id.as_deref();
                     let images = panel.map(ToolPanel::embedded_file_count).unwrap_or(0);
@@ -5569,15 +4789,10 @@ impl StreamAccumulator {
         self.timeline.len()
     }
 
-    /// The one recovery action a terminal card may offer (ADR-0120,
-    /// ADR-0062): the Error/Interrupted/Lost contact card's Continue or the
-    /// Unreceived card's 重新发起.
-    /// The Continue payload carries the session, the Turn anchor and the
-    /// directory — no prompt, no skills, no reply target — so a restart cannot
-    /// kill the click (#510). `None` for every state without an action, a Wake
-    /// continuation (ADR-0059), a promptless external ending (#568), an
-    /// anchorless ending (freshness cannot be decided), and a card whose
-    /// Continue was refused as stale.
+    /// The one recovery action a terminal card may offer (ADR-0120, ADR-0062).
+    /// The Continue payload carries the session, Turn anchor and directory — no
+    /// prompt, no skills, no reply target — so a restart cannot kill the click
+    /// (#510).
     fn recovery_button(&self) -> Option<crate::feishu::card::CardActionButton> {
         let sid = self.session_id.as_deref()?;
         match self.card_state {
@@ -5895,16 +5110,11 @@ impl StreamAccumulator {
                 builder = builder.with_element(crate::feishu::card::ledger::cleanup_button(sid));
             }
             // Running tools are live content, so their panels ride the tail —
-            // after the todo list and before the interaction blocks, keeping a
-            // running tool's Permission/Question below its own panel. A split
-            // finalizes the card without them; they continue on the newest
-            // card and join the timeline once they settle (ADR-0045).
-            //
-            // A still-running seeded panel (spec #561's live set) is omitted
-            // when no live renderer owns the card ([`Self::omitted_live_seeded`],
-            // under this build's effective `state`); a seeded call that
-            // settled before the end is a timeline entry and still renders
-            // below/above like any other.
+            // after the todo list and before the interaction blocks. A split
+            // finalizes the card without them; they continue on the newest card
+            // and join the timeline once they settle (ADR-0045). A
+            // still-running seeded panel is omitted when no live renderer owns
+            // the card (`omitted_live_seeded`).
             for (call_id, live) in &self.live_tools {
                 if self.omitted_live_seeded(&state, call_id) {
                     continue;
@@ -5974,14 +5184,9 @@ impl StreamAccumulator {
             }
         }
 
-        // Card footer — work context (ADR-0019). The 📁 segment (project ·
-        // branch · dirty) is captured at turn start — so a wrong-branch run is
-        // visible before it completes — and refreshed at turn end, so the final
-        // card shows where the turn landed (a branch the AI created or switched
-        // to, and whether it left uncommitted work). The 🤖 model and the 📊
-        // context usage are captured while the turn streams, so both render on
-        // EVERY card — including a split "部分完成" one — from the moment their
-        // data exists (ADR-0020, ADR-0044).
+        // Card footer — work context (ADR-0019): the 📁 segment is captured at
+        // turn start and refreshed at turn end; the 🤖 model and 📊 usage render
+        // on every card once known.
         let mut footer_parts: Vec<String> = Vec::new();
         if let Some(dir) = &self.directory {
             let name = self.project_name.as_deref().unwrap_or(dir);
@@ -6085,13 +5290,9 @@ impl StreamAccumulator {
     }
 
     /// Whether the read's part text still carries what this accumulator (and
-    /// the chain's cursor) delivered for `source` (spec #561, review #569): the
-    /// newest same-part entry's digest — recorded over the part's whole
-    /// delivered extent at its push — must hash the read's prefix of that
-    /// extent. `false` when the part has no entry here, that entry carries no
-    /// digest, the read is shorter than the extent, or the prefix no longer
-    /// hashes to it: the caller must then cut at zero, because appending the
-    /// read's `extent..` suffix would skip content the card never showed.
+    /// the chain's cursor) delivered for `source` (spec #561): the newest
+    /// same-part entry's digest must hash the read's prefix. `false` means cut
+    /// at zero.
     pub(super) fn source_prefix_holds(&self, source: &PartSource, text: &str, extent: usize) -> bool {
         let prefix: String = text.chars().take(extent).collect();
         if prefix.chars().count() < extent {
@@ -6220,22 +5421,14 @@ impl StreamAccumulator {
         )
     }
 
-    /// The Rendered Cursor of the card body [`Self::build_card_inner`] is
-    /// about to render for `timeline[..end]` (spec #561): the chain's
-    /// confirmed cursor plus what this body adds. The frontier names the
-    /// newest delivered-final item included — text/reasoning with its
-    /// cumulative delivered character extent, or a settled tool by position,
-    /// the extent then carried from the newest text/reasoning part before it
-    /// (review #569) — a body with none of its own keeps the base frontier
-    /// (it must never regress). The live set adds the running calls this
-    /// body's tail delivers and removes the calls it delivers settled into the
-    /// timeline; a call the body omits (a finalized slice has no tail, a
-    /// settled card omits a carried `⏳`) keeps its last delivered state.
-    /// The newest entry before `end` whose source `wanted` accepts, as a
-    /// [`CursorFrontier`] (spec #561): the chain cursor's own frontier on an
-    /// ordinary body, and the gap's progress on a body that carries gap
-    /// content (the `wanted` predicate tells the two sets apart). `None` when
-    /// the body carries no such entry — the cursor keeps its base.
+    /// The Rendered Cursor of the card body `build_card_inner` is about to
+    /// render for `timeline[..end]` (spec #561): the confirmed cursor plus what
+    /// this body adds. The frontier names the newest delivered-final item
+    /// included; a body with none of its own keeps the base frontier (it must
+    /// never regress). The live set adds this tail's running calls and removes
+    /// the settled ones. The newest entry before `end`
+    /// whose source `wanted` accepts, as a `CursorFrontier`; `None` when the
+    /// body carries no such entry.
     fn frontier_for(&self, end: usize, wanted: impl Fn(&PartSource) -> bool) -> Option<CursorFrontier> {
         let end = end.min(self.timeline.len());
         let (idx, source, kind, started_at) =
@@ -6399,15 +5592,9 @@ pub(super) fn vanished_block_sessions(
 }
 
 /// The shared sweep shape for both kinds (#175): resolve every LIVE block the
-/// kind owns (`own`) whose request vanished, writing `line`'s Interaction
-/// Receipt — the sweep classifies the owning session's run state and passes
-/// the neutral or the interrupted line. A block owned by a directory whose
-/// list call failed stays: that directory said nothing, so its request may
-/// still be pending (#130, #144). A block cola itself is answering (or
-/// answered) also stays: its disappearance from the pending list is cola's own
-/// doing, and the sweep's line would be a lie — the settlement leaves the true
-/// receipt. Returns how many were resolved — the caller repaints each affected
-/// card so the receipt lands within one poll.
+/// kind owns whose request vanished. A block owned by a directory whose list
+/// call failed stays, as does one cola itself is answering — the settlement
+/// leaves the true receipt.
 pub(super) fn resolve_vanished_blocks(
     acc: &mut StreamAccumulator,
     pending: &std::collections::HashSet<String>,
@@ -6423,11 +5610,10 @@ pub(super) fn resolve_vanished_blocks(
 }
 
 /// Refresh the live card's work context at turn end (ADR-0019): re-read the
-/// session directory's git state so the final card shows where the turn landed
-/// — a branch the AI created or switched to, and whether it left uncommitted
-/// work. The read shells out to git, so it runs OUTSIDE the cards lock; the
-/// lock only wraps the field swap. Best effort: a missing card or directory is
-/// a no-op, and a failed read keeps the start capture (`apply_git_state`).
+/// session directory's git state so the final card shows where the turn landed.
+/// The read shells out to git, so it runs OUTSIDE the cards lock, which only
+/// wraps the field swap. Best effort: a missing card or directory is a no-op,
+/// and a failed read keeps the start capture.
 pub(super) async fn refresh_work_context(cards: &CardsHandle, session_id: &str) {
     let dir = { cards.card(session_id).await.and_then(|c| c.acc.directory.clone()) };
     let Some(dir) = dir else { return };
@@ -6435,11 +5621,11 @@ pub(super) async fn refresh_work_context(cards: &CardsHandle, session_id: &str) 
     apply_read_at(cards, session_id, &dir, state).await;
 }
 
-/// Land a full git read on the card, but only while the card is still captured
-/// at `dir`. The move-follow may have re-pointed it while the read was in
-/// flight (#450): applying the state then would restore the pre-move branch.
-/// Returns whether the read landed — a vanished or re-pointed card keeps its
-/// state (and a failed read is a no-op inside `apply_git_state`).
+/// Land a full git read on the card, but only while it is still captured at
+/// `dir`: the move-follow may have re-pointed it while the read was in flight
+/// (#450), and applying the state then would restore the pre-move branch.
+/// Returns whether the read landed; a vanished, re-pointed or failed read
+/// changes nothing.
 async fn apply_read_at(
     cards: &CardsHandle,
     session_id: &str,
@@ -6457,20 +5643,14 @@ async fn apply_read_at(
     landed
 }
 
-/// Refresh a live card's git halves mid-turn when HEAD moved (#1219). The
-/// cheap [`crate::git::probe_head`] compares the branch display and commit
-/// hash against the card's last full snapshot; only a difference pays for a
-/// full [`crate::git::read_state`], and the halves land in ONE
-/// [`StreamAccumulator::apply_git_state`] swap. Returns whether the card took
-/// a full read — a failed read keeps the previous snapshot and returns false,
-/// so the next probe retries.
-///
-/// The read runs OUTSIDE the cards lock; the lock only wraps the field swap,
-/// and the swap is gated on the card still being captured at the directory
-/// this probe started for — a move-follow is the one other writer that can
-/// re-point the halves mid-drain (#450), and it changes the directory. No
-/// other writer touches the git halves while a Turn drains, so re-checking the
-/// directory is enough to keep this read from landing on another checkout.
+/// Refresh a live card's git halves mid-turn when HEAD moved (#1219): the cheap
+/// `probe_head` compares against the card's last snapshot, and only a
+/// difference pays for a full read in ONE `apply_git_state` swap. The read runs
+/// OUTSIDE the cards lock; the swap is gated on the card still being captured
+/// at the probe's directory, since a move-follow is the one other writer that
+/// can re-point the halves (#450). A failed read keeps the previous snapshot and
+/// returns false, so the next probe retries. No other writer touches the halves
+/// while a Turn drains, so re-checking the directory is enough.
 pub(super) async fn probe_work_context(cards: &CardsHandle, session_id: &str) -> bool {
     let Some((dir, branch, head)) = cards.card(session_id).await.and_then(|card| {
         card.acc
@@ -6509,17 +5689,11 @@ pub(super) async fn probe_work_context(cards: &CardsHandle, session_id: &str) ->
 /// last snapshot and the next cadence retries.
 const WORK_CONTEXT_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Re-point a live card whose turn started at `from` to `to` after the Session
-/// Sync followed a location move (#450, #433): the card's captured directory is
-/// the turn-start path, so without this the card that settles later still shows
-/// the pre-move branch in its footer. Only a card still captured at `from` is
-/// re-pointed — a card that started after the move, or was already re-pointed
-/// by an earlier pass, is left alone. The capture (directory, project name, git
-/// state) is read outside the cards lock; the second check under the lock keeps
-/// a concurrent update from being overwritten. A target that is already gone
-/// again (a worktree removed between the list read and here) is still the
-/// Session's location: the card moves there with no git facts rather than
-/// keeping the previous checkout's branch and 🌲.
+/// Re-point a live card whose turn started at `from` to `to` after Session Sync
+/// followed a location move (#450, #433). Only a card still captured at `from`
+/// is re-pointed; the second check under the lock keeps a concurrent update
+/// from being overwritten. A target already gone again still wins, with no git
+/// facts, so the card cannot keep the previous checkout's branch and 🌲.
 pub(super) async fn follow_work_context(cards: &CardsHandle, session_id: &str, from: &str, to: &str) {
     let captured = { cards.card(session_id).await.and_then(|c| c.acc.directory.clone()) };
     if captured.as_deref() != Some(from) {
@@ -6584,13 +5758,10 @@ pub(super) async fn card_work_context(
 }
 
 /// Fetch and memoize the answering model's context-window size for the live
-/// turn (ADR-0044) — the denominator of the footer's 📊 segment. The lookup is
-/// the only cost of the live refresh and is paid at most once per
-/// (provider, model) per turn: the accumulator remembers what it was fetched
-/// for, so later polls are a no-op. The request runs OUTSIDE the cards lock
-/// (network); the lock only wraps the memo swap. Best effort: a missing card,
-/// no usage yet, or a failed request leaves the memo unset so a later poll
-/// retries.
+/// turn (ADR-0044), the footer's 📊 denominator. It is paid at most once per
+/// (provider, model) per turn. The network request runs OUTSIDE the cards lock,
+/// which only wraps the memo swap; a missing card, no usage, or a failed
+/// request leaves the memo unset so a later poll retries.
 pub(super) async fn refresh_context_window(
     cards: &CardsHandle,
     backend: &Arc<dyn crate::backend::Backend>,

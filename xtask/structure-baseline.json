@@ -411,22 +411,22 @@
       "path": "src/bridge/turn/state.rs",
       "function": "build_card_inner",
       "metric": "cognitive_complexity",
-      "value": 45,
-      "body": "6ebb733032478bc3"
+      "value": 38,
+      "body": "ba8548e710af9780"
     },
     {
       "path": "src/bridge/turn/state.rs",
       "function": "build_card_inner",
       "metric": "too_many_lines",
-      "value": 247,
-      "body": "6ebb733032478bc3"
+      "value": 189,
+      "body": "ba8548e710af9780"
     },
     {
       "path": "src/bridge/turn/state.rs",
       "function": "ledger_rows",
       "metric": "too_many_lines",
       "value": 101,
-      "body": "de82c4d6ab9aa293"
+      "body": "3ea0659d6c072f3e"
     },
     {
       "path": "src/bridge/turn/state.rs",
@@ -648,7 +648,7 @@
     },
     {
       "path": "src/bridge/turn/state.rs",
-      "lines": 5837
+      "lines": 5482
     },
     {
       "path": "src/codex/backend.rs",
@@ -1631,8 +1631,8 @@
     },
     {
       "path": "src/bridge/turn/state.rs",
-      "comments": 2743,
-      "lines": 6650
+      "comments": 1914,
+      "lines": 5821
     },
     {
       "path": "src/bridge/turn/wake.rs",
