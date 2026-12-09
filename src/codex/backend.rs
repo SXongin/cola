@@ -2542,6 +2542,68 @@ fn models_from_entries(entries: Vec<ModelEntry>) -> Vec<ProviderModels> {
 }
 
 impl CodexClient {
+    /// Learn the thread's directory before a skill prompt when this client has
+    /// not seen it yet. A failed read leaves the directory unknown, and a skill
+    /// is then refused rather than taken from another project.
+    async fn ensure_skill_cwd(&self, session_id: &str) -> Result<()> {
+        if self.projections.cwd(session_id).is_some() {
+            return Ok(());
+        }
+        let observed_stamp = self.projections.next_model_stamp();
+        match tokio::time::timeout(SKILL_CWD_READ_TIMEOUT, self.threads().read(session_id, false)).await {
+            Ok(Ok(thread)) => {
+                self.projections.remember_thread_metadata(&thread, observed_stamp);
+                Ok(())
+            }
+            Ok(Err(error)) => Err(BridgeError::Client {
+                client: "codex",
+                detail: format!("could not read the thread's directory before a skill prompt: {error}"),
+            }),
+            Err(_) => Err(BridgeError::Client {
+                client: "codex",
+                detail: format!(
+                    "the codex thread metadata read did not answer within \
+                     {SKILL_CWD_READ_TIMEOUT:?}; refusing to submit a skill prompt \
+                     without the session's directory"
+                ),
+            }),
+        }
+    }
+
+    /// The accepted submission's next-turn selection: consume it when the
+    /// response named a genuinely new turn, and record what that turn applied.
+    /// A fold leaves the selection for the next new turn.
+    fn consume_sent_selection(
+        &self,
+        session_id: &str,
+        sent: Option<&PendingSelection>,
+        accepted_new_turn: bool,
+    ) {
+        let Some(sent) = sent.filter(|_| accepted_new_turn) else {
+            return;
+        };
+        // Compare-and-set on the **generation actually sent**: even an
+        // identical `/model` re-picked while this request was in flight is
+        // a newer pending and survives for the next new turn.
+        self.projections.consume_pending_if(session_id, sent);
+        // Record what this accepted turn actually sent for the bridge's
+        // mirror commit. A model-only pick leaves the effort unchanged.
+        if sent.effort.is_some() || sent.clear_effort {
+            self.projections
+                .pending
+                .record_applied_effort(session_id, sent.effort.clone());
+        }
+        // The override is "for this turn and subsequent turns", so the
+        // thread now runs it (issue #904). Record it before the read so
+        // a read that omits the model does not erase what was sent; a
+        // read that reports a different pair then wins (and is only
+        // reported, never undone — spec #922).
+        if let Some(model) = sent.model.clone() {
+            let sent = self.projections.next_model_stamp();
+            self.projections.record_sent_model(session_id, model, sent);
+        }
+    }
+
     /// `model/list` paged to exhaustion, or until `deadline` (a card
     /// callback's slice) leaves no time for the next page.
     ///
@@ -3003,29 +3065,8 @@ impl Backend for CodexClient {
         // when this client has not seen it yet (a fresh restart can prompt
         // before its first read). A failed read leaves the directory unknown,
         // and a skill is then refused rather than taken from another project.
-        if !skills.is_empty() && self.projections.cwd(session_id).is_none() {
-            let observed_stamp = self.projections.next_model_stamp();
-            match tokio::time::timeout(SKILL_CWD_READ_TIMEOUT, self.threads().read(session_id, false)).await {
-                Ok(Ok(thread)) => self.projections.remember_thread_metadata(&thread, observed_stamp),
-                Ok(Err(error)) => {
-                    return Err(BridgeError::Client {
-                        client: "codex",
-                        detail: format!(
-                            "could not read the thread's directory before a skill prompt: {error}"
-                        ),
-                    });
-                }
-                Err(_) => {
-                    return Err(BridgeError::Client {
-                        client: "codex",
-                        detail: format!(
-                            "the codex thread metadata read did not answer within \
-                             {SKILL_CWD_READ_TIMEOUT:?}; refusing to submit a skill prompt \
-                             without the session's directory"
-                        ),
-                    });
-                }
-            }
+        if !skills.is_empty() {
+            self.ensure_skill_cwd(session_id).await?;
         }
         // The one-shot next-turn selection (spec #922) is read **before** the
         // send and before the params: a `/model` that lands while this submit
@@ -3143,30 +3184,7 @@ impl Backend for CodexClient {
         // uncommon residual can leave a pick consumed early, never replayed.
         let accepted_new_turn = live_before.as_deref() != Some(turn.id.as_str())
             && turn.started_at.map(|started| started >= sent_at).unwrap_or(false);
-        if let Some(sent) = pending.as_ref()
-            && accepted_new_turn
-        {
-            // Compare-and-set on the **generation actually sent**: even an
-            // identical `/model` re-picked while this request was in flight is
-            // a newer pending and survives for the next new turn.
-            self.projections.consume_pending_if(session_id, sent);
-            // Record what this accepted turn actually sent for the bridge's
-            // mirror commit. A model-only pick leaves the effort unchanged.
-            if sent.effort.is_some() || sent.clear_effort {
-                self.projections
-                    .pending
-                    .record_applied_effort(session_id, sent.effort.clone());
-            }
-            // The override is "for this turn and subsequent turns", so the
-            // thread now runs it (issue #904). Record it before the read so
-            // a read that omits the model does not erase what was sent; a
-            // read that reports a different pair then wins (and is only
-            // reported, never undone — spec #922).
-            if let Some(model) = sent.model.clone() {
-                let sent = self.projections.next_model_stamp();
-                self.projections.record_sent_model(session_id, model, sent);
-            }
-        }
+        self.consume_sent_selection(session_id, pending.as_ref(), accepted_new_turn);
         // Every normal exit has now decided the sent selection's fate: a new
         // turn consumed it, a fold leaves it for the next new turn.
         if let Some(guard) = pending_guard.take() {
