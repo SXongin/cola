@@ -19,10 +19,11 @@
 //! bridge's ADR-0020 clear rule) and the retry-id contract
 //! (`live_v2_scripted_retry_id_chain`: the `msg_cola_` id as the server's
 //! admission key — a re-post is a no-op, a new id runs, an aborted message's
-//! shape, and an unfinished run the server died in). Each test spawns the
-//! binary of its own generation into its own temp store, so neither can touch
-//! the machine's default store, credentials or config; each refuses a binary of
-//! the other generation.
+//! shape, and a run the server died in: unfinished at rest, settled as an
+//! interrupted step by the first same-id re-post from 2.4.5 on). Each test
+//! spawns the binary of its own generation into its own temp store, so neither
+//! can touch the machine's default store, credentials or config; each refuses
+//! a binary of the other generation.
 //!
 //! These tests are `#[ignore]`-gated, so `cargo test --workspace --locked`
 //! stays hermetic and credential-free. Run one generation with the pinned
@@ -1413,12 +1414,17 @@ async fn live_v2_scripted_form_chain() {
 /// - an ABORTED assistant message carries `finish="error"` plus an `aborted`
 ///   error — exactly the shape the retry matrix reads (a terminal finish, so
 ///   the settled arm picks a new id);
-/// - the matrix's "unfinished + idle + reuse continues the turn" cell is
-///   pinned the way the server actually behaves: a run the server died in
-///   leaves the turn unfinished and the session idle, and re-posting the SAME
-///   id still runs nothing (the id's admission already exists, so there is
-///   nothing to drain). The reuse arm is therefore idempotent — it never
-///   duplicates — but it does not revive a run that already started.
+/// - a run the server died in is still left unfinished at rest (no `finish`,
+///   tool `running`) and the session reads idle, but from 2.4.5 the next
+///   same-id re-post FINALIZES it as an aborted step
+///   (`finish="error"`, `error.type="aborted"`, "Step interrupted") without
+///   reviving the run or calling the model — so the ending table reads it as
+///   Interrupted, never Error (ADR-0129). The id is still the admission key:
+///   the re-post settles or no-ops, it never submits the message again.
+///
+/// Before 2.4.5 the orphan stayed unfinished forever; the suite pins the
+/// 2.4.5+ contract, and running it against an older V2 binary fails by design
+/// (the pin is the artifact CI proves).
 ///
 /// Every turn is scripted: the provider answers with a tool call and a closing
 /// text, so a "run" is observable as assistant rows and model calls, not as a
@@ -1572,15 +1578,20 @@ async fn live_v2_scripted_retry_id_chain() {
     .await;
     wait_for_idle(&backend, &aborted.id, &work_dir, &server).await;
 
-    // The "unfinished + idle + reuse" cell. A run the server is killed in
-    // never finalizes: the assistant message keeps no finish and its tool
-    // stays running, while a fresh process reports the session idle. Re-posting
-    // the same id is STILL the admission no-op — the id was already admitted,
-    // so there is nothing to drain and the turn is not revived. This is the
-    // live evidence for the generation capability the retry matrix reads
-    // (`Backend::reuse_continues_an_admitted_turn`): false on V2, and the reuse
-    // arm never duplicates a submission but does not continue a run that
-    // already started.
+    // The "orphaned by a restart" cell (ADR-0129). A run the server is killed
+    // in is still left unfinished at rest — no finish, tool running — while a
+    // fresh process reports the session idle. From 2.4.5 the next same-id
+    // re-post is the finalizing touch: the server writes `finish="error"` plus
+    // `error={type:"aborted"}` ("Step interrupted") onto the assistant row and
+    // appends the idle event, without reviving the step and without calling the
+    // model. The tool itself stays `running`, so the neutral projection is a
+    // complete, aborted Turn with an unsettled panel — the ending table reads
+    // `Interrupted` (ADR-0120's aborted-kind rule), never `Error`.
+    //
+    // This is also the live evidence for
+    // `Backend::reuse_continues_an_admitted_turn`: false on V2. The id is the
+    // admission key, so a re-post settles or no-ops — it never submits the
+    // message again.
     let orphaned = scratch_session(&backend, &work_dir, &server).await;
     let orphaned_id = start_turn(&backend, &server, &orphaned.id).await;
     wait_for_live_tool(&backend, &orphaned.id, &server).await;
@@ -1588,6 +1599,8 @@ async fn live_v2_scripted_retry_id_chain() {
     let backend = v2_live_backend(&server);
     wait_for_ready(&backend, &server).await;
 
+    // At rest the dead run is still unfinished: the restart alone finalizes
+    // nothing.
     assert_eq!(
         backend
             .session_status(&orphaned.id, Some(&work_dir))
@@ -1601,7 +1614,7 @@ async fn live_v2_scripted_retry_id_chain() {
         .unwrap_or_else(|| panic!("the orphaned message survives the restart: {orphaned_read:#?}"));
     assert!(
         message["finish"].is_null(),
-        "a run the server died in leaves no finish: {message:#?}"
+        "the restarted process leaves the dead run's row unfinalized: {message:#?}"
     );
     let tool = raw_tool_part(&orphaned_read)
         .unwrap_or_else(|| panic!("the orphaned turn keeps its tool call: {orphaned_read:#?}"));
@@ -1622,15 +1635,53 @@ async fn live_v2_scripted_retry_id_chain() {
         turn.error.is_none(),
         "the dead run records no error on the message: {transcript:#?}"
     );
-    assert_retry_id_no_op(
-        &backend,
-        &provider,
+
+    // The first same-id re-post settles the orphan without running it.
+    let finalized_read =
+        assert_orphan_repost_settles(&provider, &server, &orphaned.id, &orphaned_id, &orphaned_read).await;
+    // From here the row is byte-stable: the production submit is the plain
+    // admission no-op the settled cell asserts.
+    let completions_before = provider_turn_completions(&provider);
+    submit_prompt(&backend, &server, &orphaned.id, &orphaned_id).await;
+    let after_adapter = wait_for_one_idle_event(
         &server,
         &orphaned.id,
-        &orphaned_id,
-        "an unfinished (orphaned) turn",
+        &raw_rows(&finalized_read),
+        "a finalized orphan",
+        "the adapter re-post",
     )
     .await;
+    assert_eq!(
+        raw_assistant_count(&after_adapter),
+        raw_assistant_count(&finalized_read),
+        "a same-id re-post of a finalized orphan runs no new step:\n{}",
+        server.stderr()
+    );
+    assert_eq!(
+        provider_turn_completions(&provider),
+        completions_before,
+        "a same-id re-post of a finalized orphan must not call the model"
+    );
+
+    // The neutral projection the ending table reads (ADR-0129): settled, and
+    // an `Aborted` kind — Interrupted, never Error.
+    let transcript = backend.transcript(&orphaned.id).await.unwrap();
+    let anchor = transcript
+        .anchor_of_user(&orphaned_id)
+        .expect("the finalized orphan keeps its user anchor");
+    let turn = transcript.turn_for_user(&anchor);
+    assert!(
+        turn.complete,
+        "the finalized orphan reads settled: {transcript:#?}"
+    );
+    let error = turn
+        .error
+        .as_ref()
+        .unwrap_or_else(|| panic!("the finalized orphan carries the abort text: {transcript:#?}"));
+    assert!(
+        error.kind.is_aborted(),
+        "a restart-finalized orphan is an interrupted step: {transcript:#?}"
+    );
 
     for session in [settled.id, aborted.id, orphaned.id] {
         backend
@@ -1779,6 +1830,125 @@ async fn wait_for_one_idle_event(
             "{what}: {step} must leave the {id} row unchanged"
         );
     }
+    read
+}
+
+/// Re-post `message_id` once on an orphaned read (ADR-0129) and assert the
+/// 2.4.5+ finalizing touch: the raw answer is exactly `200 OK` echoing the
+/// admitted id, the assistant row gains `finish="error"`, `error.type =
+/// "aborted"` and the server's "Step interrupted" text with a completion time,
+/// its tool stays `running`, every other row is byte-identical, exactly one
+/// idle event is appended, and no model call or new assistant row is made.
+/// Returns the grown read, whose orphan row is now stable.
+async fn assert_orphan_repost_settles(
+    provider: &crate::test_http::TestHttpServer,
+    server: &LiveServer,
+    session_id: &str,
+    message_id: &str,
+    baseline: &Value,
+) -> Value {
+    let rows_before = raw_rows(baseline);
+    let assistant_id = raw_assistant(baseline)
+        .and_then(|row| row["id"].as_str())
+        .unwrap_or_else(|| panic!("the orphaned read carries its assistant row: {baseline:#?}"))
+        .to_string();
+    let completions_before = provider_turn_completions(provider);
+    let assistants_before = raw_assistant_count(baseline);
+
+    let (status, body) = raw_prompt(server, session_id, message_id, PROMPT_TEXT).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "a finalized orphan: the re-post must answer 200, got {status}: {body:#?}\n{}",
+        server.stderr()
+    );
+    assert_eq!(
+        body["data"]["id"].as_str(),
+        Some(message_id),
+        "a finalized orphan: the re-post must reconcile onto the admitted id: {body:#?}"
+    );
+
+    let read = poll_until(
+        "a finalized orphan: the finalizing re-post's idle event",
+        POLL_TIMEOUT,
+        || async {
+            let read = raw_read(server, session_id).await;
+            // The finalize and the idle event are one touch; wait for both so
+            // the assertions below cannot race a row that is still open.
+            let rows = raw_rows(&read);
+            let finalized = rows
+                .get(&assistant_id)
+                .is_some_and(|row| !row["finish"].is_null());
+            Ok((finalized && rows.len() > rows_before.len()).then_some(read))
+        },
+        || server.stderr(),
+    )
+    .await;
+    let rows_after = raw_rows(&read);
+    let appended: Vec<&Value> = rows_after
+        .iter()
+        .filter(|(id, _)| !rows_before.contains_key(*id))
+        .map(|(_, row)| row)
+        .collect();
+    assert_eq!(
+        appended.len(),
+        1,
+        "a finalized orphan: the finalizing re-post appends only its idle event: {appended:#?}"
+    );
+    assert_eq!(
+        appended[0]["type"], "idle",
+        "a finalized orphan: the finalizing re-post's only new row is an idle event: {appended:#?}"
+    );
+    for (id, row) in &rows_before {
+        // The assistant row is the one row the touch rewrites; the tool inside
+        // it stays `running`, so the rewrite is the message's finish and error.
+        if *id == assistant_id {
+            continue;
+        }
+        assert_eq!(
+            rows_after.get(id),
+            Some(row),
+            "an orphaned turn: the re-post must leave the {id} row unchanged"
+        );
+    }
+
+    let finalized = rows_after
+        .get(&assistant_id)
+        .unwrap_or_else(|| panic!("the finalized orphan keeps its assistant row: {read:#?}"));
+    assert_eq!(
+        finalized["finish"], "error",
+        "the finalizing re-post settles the orphan as an error finish: {finalized:#?}"
+    );
+    assert_eq!(
+        finalized["error"]["type"], "aborted",
+        "the finalizing re-post records the interrupted kind: {finalized:#?}"
+    );
+    assert_eq!(
+        finalized["error"]["message"], "Step interrupted",
+        "the finalizing re-post carries the server's abort text: {finalized:#?}"
+    );
+    assert!(
+        !finalized["time"]["completed"].is_null(),
+        "the finalized orphan carries a completion time: {finalized:#?}"
+    );
+    let tool =
+        raw_tool_part(&read).unwrap_or_else(|| panic!("the finalized orphan keeps its tool call: {read:#?}"));
+    assert_eq!(
+        tool["state"]["status"], "running",
+        "the finalizing touch does not settle the tool: {tool:#?}"
+    );
+
+    assert_eq!(
+        raw_assistant_count(&read),
+        assistants_before,
+        "the finalizing re-post runs no new step:\n{}",
+        server.stderr()
+    );
+    assert_eq!(
+        provider_turn_completions(provider),
+        completions_before,
+        "the finalizing re-post must not call the model"
+    );
     read
 }
 

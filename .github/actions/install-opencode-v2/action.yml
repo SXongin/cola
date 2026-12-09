@@ -20,7 +20,7 @@ inputs:
   version:
     description: The pinned OpenCode version. Bumps move this and the SHA256 below together.
     required: false
-    default: 2.4.4
+    default: 2.4.6
 
 runs:
   using: composite
@@ -49,7 +49,7 @@ runs:
     - name: Verify and expose
       shell: bash
       env:
-        SHA256: fcd03c183ab007679b84b4d0ade27cc8d71c009db5a1f5f306c87b2380c0bb40
+        SHA256: 0ca5e1a52f4854d8c75b60bd10de1bcde087defbde90f1344e6d65dd0c242971
       run: |
         set -euo pipefail
         binary="$HOME/.cache/opencode-v2/node_modules/@opencode/cli/bin/opencode.exe"
