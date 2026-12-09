@@ -4,13 +4,25 @@ For any work touching the OpenCode server API, Feishu card/WS integration, or
 the bridge protocol, consult these first. They are the primary sources; the code
 in `src/` follows them. `AGENTS.md` points here.
 
-## Local source trees (sibling repos, read-only references)
+## Source trees (upstream repos; a local checkout is a snapshot)
 
-- **OpenCode source** (HTTP Server API, SSE, permissions, SDK): `/root/workspace/dev/opencode`
-  - HTTP API groups/handlers: `packages/opencode/src/server/routes/instance/httpapi/groups/`, `.../handlers/`
-  - Session prompt/processor: `packages/opencode/src/session/prompt.ts`, `processor.ts`, `message-v2.ts`
-  - Core event projector (message/part/session_message tables): `packages/core/src/session/projector.ts`, `message-updater.ts`
-  - Schema (event types, camelCase field names): `packages/schema/src/session-event.ts`, `packages/client/src/generated/types.ts`
+The authoritative source is upstream. A sibling checkout on this host is a
+snapshot that may lag; where this repo pins a version (OpenCode), read that
+version rather than the checkout.
+
+- **OpenCode source** (HTTP Server API, SSE, permissions, SDK): <https://github.com/anomalyco/opencode>
+  - The pin is the live suite's, not a checkout: read the `version` default in
+    `.github/actions/install-opencode-v1/action.yml` and `install-opencode-v2/action.yml`
+    (V1 and V2 are separate pins), then fetch that tag in a scratch clone.
+  - The two generations have different trees. V1 (`1.18.x`) keeps the server and
+    session code in `packages/opencode/src/` (`server/`, `session/`); V2 (`2.0.x`)
+    drops that package and splits the same code into `protocol` (route groups, API
+    schema), `server` (handlers, route assembly) and `core` (session prompt, runner,
+    message state, projections), with wire types in `schema` and generated types
+    in `client`. `ls packages/` at the pinned tag is the check; this file keeps no
+    per-file list.
+  - An existing checkout is fine for browsing; check `git describe --tags` against
+    the pin before trusting a version-dependent claim.
 - **cc-connect source** (Go, Feishu bot integration reference): `/root/workspace/dev/cc-connect`
   - Feishu platform + card building: `platform/feishu/`, `core/card.go`, `core/engine.go`
 - **OpenChamber source** (web client that works end-to-end): `/root/workspace/dev/openchamber`
