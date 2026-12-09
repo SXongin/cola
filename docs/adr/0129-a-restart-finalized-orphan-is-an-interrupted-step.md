@@ -5,11 +5,12 @@
 > live artifact moves from 2.4.4 to 2.4.6). Issue #1331.
 >
 > **Amended 2026-12-09 (trigger probe)**: the finalizing touch is that
-> session's next prompt — a fresh id works — or a same-id re-post, never the
-> restart and never idle time; an interrupt alone does not. cola's read-only
-> recovery (reap/follow) issues neither, so a normally recovered orphan still
-> ends `Done` (✅); the ⏸ in §Consequences needs the finalization to land before
-> cola settles the card. The `Unreceived` resume path is outside this claim.
+> session's next prompt — a fresh id works — or a same-id re-post; not the
+> restart, and not within the 17 s of idle measured. An interrupt alone does
+> not. cola's read-only recovery (reap/follow) issues neither, so a normally
+> recovered orphan still ends `Done` (✅); the ⏸ in §Consequences needs the
+> finalization to land before cola settles the card. The `Unreceived` resume
+> path is outside this claim.
 
 ## Context
 
@@ -69,8 +70,8 @@ second re-post is a pure no-op. The live chain pins this on 2.4.6
 above reaches it through the same-id re-post; a probe against the pinned binary
 measured what issues it, and it narrows the first consequence:
 
-- after the restart the row stays unfinished through 17 s of idle — the server
-  does not scan open steps at boot;
+- after the restart the row stays unfinished through the 17 s of idle measured
+  — the probe saw no boot-time scan in that window;
 - the next **prompt in that session** finalizes it, and a **fresh** id works as
   well as the same-id re-post (this is what the next user message does);
 - an **interrupt alone does not** finalize it (same probe);
