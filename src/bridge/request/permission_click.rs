@@ -1,0 +1,1075 @@
+//! The permission card's click handlers: the callback parse, the first-step and
+//! confirmation controls, the approval proof, the reply, and the result card.
+//! `kind.rs` keeps the trait surface (list, prepare, card building); the
+//! decision path lives here so both stay within the function and file budgets.
+
+use crate::bridge::handler::CardActionResult;
+use crate::bridge::handles::FlowHandles;
+use crate::bridge::pollers::result_card;
+use crate::bridge::surfaces::CompanionDelivery;
+use crate::bridge::turn::Turn;
+use crate::feishu::card::budget::SurfaceBudget;
+use crate::feishu::card::clip;
+use crate::feishu::card::question::FallbackLoss;
+
+use super::companion::{
+    companion_target_digest, describe_permission_for, describe_permission_target_summary,
+    patterns_target_digest,
+};
+use super::delivery::{
+    DENIED_PREFIX, Origin, RECEIPT_MAX_CHARS, Residue, already_handled_result, failed_result_card,
+    handled_elsewhere_receipt, receipt_line, resolve_blocks, settle_ack,
+};
+use super::flow::RequestFlow;
+use super::kind::{
+    AUTOACCEPT_RECEIPT, InteractionKind, PendingRequest, name_surface, permission_overflow, set_auto_accept,
+};
+
+/// What the click's verification read proved about the request it was
+/// approving. One value drives the forced decision, the residue and the result
+/// card, so the four states cannot drift.
+pub(super) enum ClickProof {
+    /// No verification read (a denial, no directory, or a request already gone).
+    None,
+    /// The server holds the request; `delivery` is its confirmed companion (or
+    /// `None` for an in-budget request).
+    Confirmed {
+        request: crate::backend::types::PermissionRequest,
+        delivery: Option<CompanionDelivery>,
+    },
+    /// The user explicitly risk-confirmed an over-budget approval from the
+    /// fallback card: no companion exists, but the button's digest matches the
+    /// request the server still holds. This is the ONE deliberate exception to
+    /// the delivery proof (ADR-0102 / #1013), and it is narrow: only the
+    /// fallback confirmation button carries `risk_confirmed`.
+    RiskConfirmed {
+        request: crate::backend::types::PermissionRequest,
+    },
+    /// An over-budget request whose only record is an uncertain marker.
+    Uncertain,
+    /// An over-budget request with no matching companion record.
+    Missing,
+}
+
+impl ClickProof {
+    pub(super) fn is_blocked(&self) -> bool {
+        matches!(self, Self::Uncertain | Self::Missing)
+    }
+}
+
+/// One permission-card callback, parsed once so the click's phase handlers take
+/// a single context instead of the trait's eleven parameters.
+pub(super) struct PermissionClick<'a> {
+    pub(super) session_id: &'a str,
+    pub(super) req_id: &'a str,
+    pub(super) value: &'a serde_json::Value,
+    /// The raw decision the button carried.
+    pub(super) reply: &'a str,
+    /// The text the clicked button showed, or the raw decision when a
+    /// malformed/stale callback omitted it.
+    pub(super) label: &'a str,
+    pub(super) color: &'a str,
+    pub(super) directory: Option<&'a str>,
+    /// A fallback click always acks its own standalone card, never a live
+    /// streaming card (ADR-0102 / #1013).
+    pub(super) inline: bool,
+    pub(super) host: &'a Option<String>,
+    pub(super) clicked: Option<&'a str>,
+    pub(super) always_supported: bool,
+    pub(super) loss: FallbackLoss,
+    /// Whether the clicked card was a budget summary rather than a fallback.
+    pub(super) summary: bool,
+    /// The risk path is the fallback confirmation only: `risk_confirmed`
+    /// without the fallback marker is a forged/malformed callback and takes the
+    /// ordinary proof.
+    pub(super) risk_surface: bool,
+    /// The target digest as lowercase hex on the callback. `value` is only
+    /// guaranteed to be a JSON object, and a u64 above 2^53 does not survive a
+    /// double/string round-trip; a missing or malformed digest is a mismatch,
+    /// never a panic.
+    pub(super) digest: Option<u64>,
+    /// Only approvals need the surface proof: deny and Auto-Accept never approve
+    /// unseen text, so a changed target must not divert them into a rebuilt
+    /// fallback card.
+    pub(super) approval: bool,
+}
+
+/// The toast for an ordinary permission decision.
+pub(super) fn toast_for(reply: &str) -> String {
+    match reply {
+        "once" => "已允许本次执行".to_string(),
+        "always" => "已允许，后续将自动放行".to_string(),
+        _ => "已拒绝".to_string(),
+    }
+}
+
+/// The companion delivery proof for a request whose card showed a summary.
+/// ANY overflow — the summed target budget or the rendered-body ceiling — needs
+/// the one companion proof; neither is exempt. A stale record is `Missing`, an
+/// uncertain marker is `Uncertain`; the caller turns either into a forced
+/// refusal.
+pub(super) fn companion_proof(
+    flow: &RequestFlow,
+    req_id: &str,
+    p: &crate::backend::types::PermissionRequest,
+) -> ClickProof {
+    let digest = companion_target_digest(p);
+    match flow.surfaces.delivered_companion(req_id, digest) {
+        Some(delivery) => ClickProof::Confirmed {
+            request: p.clone(),
+            delivery: Some(delivery),
+        },
+        None => {
+            if flow.surfaces.matching_companion(req_id, digest).is_some() {
+                ClickProof::Uncertain
+            } else {
+                ClickProof::Missing
+            }
+        }
+    }
+}
+
+/// The fallback card's allow buttons are FIRST-STEP only: they show a
+/// confirmation card and must not reply, claim, or touch any block.
+pub(super) async fn confirm_permission_click(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+) -> CardActionResult {
+    let (decision, surface) = confirm_decision(click.value);
+    // A card from an older build carries a numeric digest (or none): re-read
+    // the request and rebuild an actionable fallback card instead of ending on
+    // a buttonless ack.
+    if click.digest.is_none() {
+        return rebuild_fallback_from_server(
+            flow,
+            handles,
+            click.req_id,
+            click.directory,
+            click.session_id,
+            click.host,
+            click.loss,
+            click.inline,
+        )
+        .await;
+    }
+    let confirmation = async {
+        let dir = click.directory?;
+        fallback_confirmation_card(
+            flow,
+            click.req_id,
+            click.session_id,
+            dir,
+            decision,
+            surface,
+            click.always_supported,
+            click.digest,
+            click.loss,
+        )
+        .await
+    }
+    .await;
+    let Some(card) = confirmation else {
+        return rebuild_fallback_from_server(
+            flow,
+            handles,
+            click.req_id,
+            click.directory,
+            click.session_id,
+            click.host,
+            click.loss,
+            click.inline,
+        )
+        .await;
+    };
+    CardActionResult {
+        card: Some(card),
+        toast: Some("请再次确认".to_string()),
+    }
+}
+
+/// 取消 on the confirmation card returns to the fallback card. Like the first
+/// step it replies nothing and claims nothing.
+pub(super) async fn cancel_permission_click(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+) -> CardActionResult {
+    if click.digest.is_none() {
+        return rebuild_fallback_from_server(
+            flow,
+            handles,
+            click.req_id,
+            click.directory,
+            click.session_id,
+            click.host,
+            click.loss,
+            click.inline,
+        )
+        .await;
+    }
+    let summary = flow
+        .sent_cards
+        .lock()
+        .await
+        .get(click.req_id)
+        .map(|c| c.summary.clone());
+    let Some(summary) = summary.filter(|s| !s.is_empty()) else {
+        return rebuild_fallback_from_server(
+            flow,
+            handles,
+            click.req_id,
+            click.directory,
+            click.session_id,
+            click.host,
+            click.loss,
+            click.inline,
+        )
+        .await;
+    };
+    let mut card = fallback_card_from_callback(
+        click.value,
+        click.session_id,
+        click.req_id,
+        click.directory,
+        &summary,
+        click.always_supported,
+        click.digest.unwrap_or_default(),
+        click.loss,
+    );
+    name_surface(
+        flow,
+        &mut card,
+        click.req_id,
+        click.session_id,
+        click.directory.unwrap_or(""),
+    );
+    CardActionResult {
+        card: Some(card),
+        toast: Some("已取消".to_string()),
+    }
+}
+
+/// "开启自动授权": turn on the session's Auto-Accept and approve the current
+/// (plus any other) pending permission in one interaction — no new message,
+/// unlike typing `/autoaccept on`. The backend never sees "autoaccept" as a
+/// reply; `set_auto_accept` approves the pending ones with "once" and flips the
+/// cola-side flag.
+pub(super) async fn enable_auto_accept_click(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+) -> CardActionResult {
+    let dir = action_directory(click.directory, handles, click.session_id).await;
+    let mut cached = None;
+    if flow.try_mark_answered(&handles.requests, click.req_id).await {
+        // The reply below unblocks the turn; reserve the mode receipt's
+        // position first so a message rendered while it is in flight follows
+        // the receipt (issue #1023).
+        let reservation = Turn::reserve_interaction_cut_for_session(
+            &handles.cards,
+            click.host.as_deref().unwrap_or(click.session_id),
+            click.req_id,
+        )
+        .await;
+        let Some(mut approved) = set_auto_accept(
+            &handles.sessions,
+            &handles.requests,
+            &handles.backend,
+            click.session_id,
+            &dir,
+            true,
+        )
+        .await
+        else {
+            // The flag did not persist, so nothing was approved and the mode
+            // did not change. Release the click's claim and leave the CARD
+            // ALONE: replacing a standalone permission card with a buttonless
+            // result would strand a still-pending request (the sweep's `seen`
+            // set will not re-surface it), and the user must be able to retry
+            // either decision.
+            flow.unmark_answered(&handles.requests, click.req_id).await;
+            if let Some(token) = reservation {
+                Turn::forget_interaction_reservation(
+                    &handles.cards,
+                    click.host.as_deref().unwrap_or(click.session_id),
+                    click.req_id,
+                    token,
+                )
+                .await;
+            }
+            return CardActionResult {
+                card: None,
+                toast: Some("自动授权状态保存失败，请重试。".to_string()),
+            };
+        };
+        // The clicked request is always resolved by the toggle, even if the
+        // backend list raced past it.
+        if !approved.iter().any(|id| id == click.req_id) {
+            approved.push(click.req_id.to_string());
+        }
+        // Every block the toggle resolves (not just the clicked one) becomes
+        // its Interaction Receipt so the streaming card re-renders without them
+        // synchronously — the poller would otherwise leave them lingering until
+        // the next poll notices the requests vanished (ADR-0038, rule 4). Their
+        // own per-click reservations are dropped first, so the shared receipt
+        // takes the CLICKED block's reserved key (issue #1023).
+        let others: Vec<String> = approved
+            .iter()
+            .filter(|id| *id != click.req_id)
+            .cloned()
+            .collect();
+        Turn::drop_interaction_reservations(
+            &handles.cards,
+            click.host.as_deref().unwrap_or(click.session_id),
+            &others,
+        )
+        .await;
+        cached = resolve_blocks(
+            flow,
+            &handles.cards,
+            &handles.requests,
+            click.host,
+            click.session_id,
+            Origin::Click {
+                clicked: click.clicked,
+            },
+            &approved,
+            Residue::Single(AUTOACCEPT_RECEIPT),
+        )
+        .await;
+        tracing::info!(
+            "Auto-Accept enabled via permission card on session {} (approved {})",
+            click.session_id,
+            approved.len()
+        );
+    }
+    let mut r = result_card(
+        "✅ 已开启自动授权",
+        "blue",
+        "该会话后续权限请求将自动批准；卡片无法完整显示的目标也会批准（见日志）。",
+    );
+    r.toast = Some("已开启自动授权".to_string());
+    settle_ack(
+        &handles.cards,
+        click.host,
+        click.session_id,
+        click.inline,
+        cached,
+        &mut r,
+    )
+    .await;
+    // Re-served verbatim to a losing double-click.
+    flow.remember_answered_result(click.req_id, &r).await;
+    r
+}
+
+/// Verify an approval against the server's pending list: the list is the
+/// authority on what the request still is, and the payload only describes what
+/// the card displayed. A failed read is not a decision — the request stays
+/// `seen`, so the click is refused and left retryable rather than turned into a
+/// buttonless result nothing would resurface.
+pub(super) async fn permission_click_proof(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+) -> Result<ClickProof, CardActionResult> {
+    if !click.approval {
+        return Ok(ClickProof::None);
+    }
+    let Some(dir) = click.directory else {
+        return Ok(ClickProof::None);
+    };
+    let listed = crate::bridge::bounded_call(
+        "permission click: list pending",
+        flow.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed),
+        handles.backend.clone().for_directory(dir).list_permissions(),
+    )
+    .await;
+    match listed {
+        Some(Ok(perms)) => match perms.iter().find(|p| p.request_id == click.req_id) {
+            Some(p) => proof_for_pending(flow, handles, click, dir, p).await,
+            None => Ok(ClickProof::None),
+        },
+        // The target is unknown, so the approval is not verifiable: refuse to
+        // decide this time and let the click be retried.
+        Some(Err(e)) => {
+            tracing::warn!("permission {}: could not verify its target: {e}", click.req_id);
+            Err(failed_result_card(
+                true,
+                "无法校验该权限请求的目标，未批准；请重试。",
+                "无法校验目标，未批准",
+            ))
+        }
+        None => {
+            tracing::warn!(
+                "permission {}: verifying its target timed out; not approved",
+                click.req_id
+            );
+            Err(failed_result_card(
+                true,
+                "无法校验该权限请求的目标，未批准；请重试。",
+                "无法校验目标，未批准",
+            ))
+        }
+    }
+}
+
+/// The proof for the request the server still lists: a surface that carried a
+/// digest must match it; a summary card's companion must prove delivery; and a
+/// stale one offers the fallback card rather than approving unseen text.
+pub(super) async fn proof_for_pending(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+    dir: &str,
+    p: &crate::backend::types::PermissionRequest,
+) -> Result<ClickProof, CardActionResult> {
+    let expected = patterns_target_digest(p);
+    if click.risk_surface || click.summary {
+        // A surface that carried a digest must still match the re-read request
+        // — regardless of whether the request is over budget NOW. Otherwise a
+        // shrunk target would borrow the surface's approval.
+        if click.digest != Some(expected) {
+            let loss = if click.risk_surface {
+                click.loss
+            } else {
+                // A summary card's companion was confirmed for the previous
+                // target; do not claim its send was unknown.
+                FallbackLoss::PreviousDelivered
+            };
+            return Err(recover_from_risk_mismatch(
+                flow,
+                handles,
+                p,
+                dir,
+                click.session_id,
+                click.host,
+                click.req_id,
+                loss,
+                click.digest.is_some(),
+                click.inline,
+            )
+            .await);
+        }
+        return Ok(if click.risk_surface {
+            ClickProof::RiskConfirmed { request: p.clone() }
+        } else {
+            // A summary card's plain allow still needs the companion delivery
+            // proof for this text.
+            companion_proof(flow, click.req_id, p)
+        });
+    }
+    if permission_overflow(p).is_none() {
+        // A legacy summary card (no button digest) whose request now fits: a
+        // companion record still proves the card was a summary, so its delivery
+        // must match. A stale one offers the fallback card rather than
+        // approving unseen text.
+        if flow.surfaces.companion(click.req_id).is_some() {
+            return match flow
+                .surfaces
+                .delivered_companion(click.req_id, companion_target_digest(p))
+            {
+                Some(delivery) => Ok(ClickProof::Confirmed {
+                    request: p.clone(),
+                    delivery: Some(delivery),
+                }),
+                None => Err(recover_from_risk_mismatch(
+                    flow,
+                    handles,
+                    p,
+                    dir,
+                    click.session_id,
+                    click.host,
+                    click.req_id,
+                    FallbackLoss::PreviousDelivered,
+                    true,
+                    click.inline,
+                )
+                .await),
+            };
+        }
+        return Ok(ClickProof::Confirmed {
+            request: p.clone(),
+            delivery: None,
+        });
+    }
+    Ok(companion_proof(flow, click.req_id, p))
+}
+
+/// The result body of a click with no verified request: the standalone card's
+/// own summary when the click landed on it, else the inline block's one-line
+/// target. Read before `resolve_blocks` forgets either, and only for a click
+/// that has no verified request to describe — an allow never needs them.
+pub(super) async fn clicked_permission_body(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+    proof: &ClickProof,
+) -> Option<String> {
+    if !matches!(proof, ClickProof::None) {
+        return None;
+    }
+    let block_target = handles
+        .cards
+        .card_handles
+        .lock()
+        .await
+        .target_of(click.req_id)
+        .map(str::to_string);
+    let standalone = flow.sent_cards.lock().await.get(click.req_id).cloned();
+    let standalone_clicked = match (click.clicked, standalone.as_ref()) {
+        (Some(message_id), Some(sent)) => sent.message_id == message_id,
+        // No clicked-card id: a session with no live card means the click
+        // landed on the standalone surface.
+        (None, Some(_)) => !click.inline,
+        _ => false,
+    };
+    Some(unverified_result_body(
+        click.label,
+        standalone_clicked,
+        standalone.as_ref().map(|sent| sent.summary.as_str()),
+        block_target.as_deref(),
+    ))
+}
+
+/// Send the reply to the instance owning the session and settle the blocks.
+/// The card carries the owning directory (ADR-0010); without it the reply
+/// cannot be routed, so that failure is surfaced instead of guessed at. A
+/// resolving click reserves its receipt's position BEFORE the reply (issue
+/// #1023): content a render delivers while the reply is in flight must sort
+/// after the receipt, not above it.
+pub(super) async fn settle_permission_reply(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+    kind: &str,
+    reply: &str,
+    proof: &ClickProof,
+) -> Result<Option<serde_json::Value>, CardActionResult> {
+    let reservation = Turn::reserve_interaction_cut(
+        &handles.cards,
+        click.host.as_deref().unwrap_or(click.session_id),
+        click.req_id,
+    )
+    .await;
+    let reply_result = match click.directory {
+        Some(dir) => {
+            handles
+                .backend
+                .clone()
+                .for_directory(dir)
+                .reply_permission(click.session_id, click.req_id, reply)
+                .await
+        }
+        None => Err(crate::error::BridgeError::OpenCode(
+            "permission card carries no directory".into(),
+        )),
+    };
+    match reply_result {
+        Ok(()) => {
+            // The span already carries the session; the id here is the
+            // request's, so it is named as one.
+            tracing::info!("Permission reply sent: {} request={}", reply, click.req_id);
+            if let ClickProof::RiskConfirmed { request } = proof {
+                // The one auditable record of an approval the card could not
+                // fully show (ADR-0102 / #1013): WARN, with the request id, the
+                // exact target length and the fact that the user confirmed
+                // unseen text.
+                tracing::warn!(
+                    "risk-confirmed permission approval: request={} session={} decision={} \
+                     target_len={} — the user confirmed unseen text; the card did not show the \
+                     complete target",
+                    request.request_id,
+                    click.session_id,
+                    reply,
+                    request.total_target_len()
+                );
+            }
+            // ADR-0038 rules 3+4: the clicked block becomes its Interaction
+            // Receipt (rendered from the accumulator, so it survives later
+            // flushes) and the ack carries the clicked card's updated JSON — no
+            // PATCH race, no dependence on which card is current.
+            let missing_receipt =
+                |_target: &str| crate::feishu::card::question::MISSING_PERMISSION_RECEIPT.to_string();
+            let uncertain_receipt =
+                |_target: &str| crate::feishu::card::question::UNCERTAIN_PERMISSION_RECEIPT.to_string();
+            let normal_receipt = |target: &str| permission_receipt(target, reply);
+            let residue = match proof {
+                ClickProof::Uncertain => Residue::PerBlock(&uncertain_receipt),
+                ClickProof::Missing => Residue::PerBlock(&missing_receipt),
+                // A fallback decision has no inline block (the surface is
+                // withdrawn before the standalone card is posted), so its
+                // result card is the decision record (ADR-0102).
+                ClickProof::RiskConfirmed { .. } | ClickProof::Confirmed { .. } | ClickProof::None => {
+                    Residue::PerBlock(&normal_receipt)
+                }
+            };
+            Ok(resolve_blocks(
+                flow,
+                &handles.cards,
+                &handles.requests,
+                click.host,
+                click.session_id,
+                Origin::Click {
+                    clicked: click.clicked,
+                },
+                &[click.req_id.to_string()],
+                residue,
+            )
+            .await)
+        }
+        // 404: the permission is already resolved — by another client, or by a
+        // click replayed after a restart cleared the in-memory guard. Benign:
+        // keep the claim, leave the neutral receipt, and show the neutral
+        // handled card.
+        Err(e) if e.is_not_found() => {
+            tracing::info!("Permission already resolved: {}", e);
+            Err(permission_already_resolved(flow, handles, click, kind).await)
+        }
+        // Genuine failure (network, routing): roll the claim back so a retry can
+        // reply again.
+        Err(e) => {
+            tracing::error!("perm reply failed: {}", e);
+            flow.unmark_answered(&handles.requests, click.req_id).await;
+            if let Some(token) = reservation {
+                Turn::forget_interaction_reservation(
+                    &handles.cards,
+                    click.host.as_deref().unwrap_or(click.session_id),
+                    click.req_id,
+                    token,
+                )
+                .await;
+            }
+            Err(failed_result_card(
+                click.inline,
+                "该权限请求处理失败，请重试。",
+                "处理失败，请重试",
+            ))
+        }
+    }
+}
+
+/// The result for a reply the server no longer holds: leave the neutral
+/// "handled elsewhere" receipt on the clicked card and settle the ack.
+pub(super) async fn permission_already_resolved(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+    kind: &str,
+) -> CardActionResult {
+    let cached = resolve_blocks(
+        flow,
+        &handles.cards,
+        &handles.requests,
+        click.host,
+        click.session_id,
+        Origin::Click {
+            clicked: click.clicked,
+        },
+        &[click.req_id.to_string()],
+        Residue::PerBlock(&handled_elsewhere_receipt),
+    )
+    .await;
+    let mut r = already_handled_result(kind, click.inline, "该权限已处理");
+    settle_ack(
+        &handles.cards,
+        click.host,
+        click.session_id,
+        click.inline,
+        cached,
+        &mut r,
+    )
+    .await;
+    flow.remember_answered_result(click.req_id, &r).await;
+    r
+}
+
+/// The result card: the decision, no buttons. A forced refusal says why — it is
+/// not the decision the button label claimed.
+pub(super) async fn finish_permission_click(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+    reply: &str,
+    proof: &ClickProof,
+    clicked_body: Option<String>,
+    cached: Option<serde_json::Value>,
+) -> CardActionResult {
+    let (label, toast, body, color) = match proof {
+        ClickProof::Confirmed { request, delivery } => (
+            click.label,
+            toast_for(reply),
+            // The approval re-read the request from the server; the result card
+            // describes exactly that request, never the callback's stale copy.
+            describe_permission_for(request, delivery.as_ref()),
+            click.color,
+        ),
+        ClickProof::Uncertain => (
+            crate::feishu::card::question::UNCERTAIN_PERMISSION_CLICK_LABEL,
+            "已拒绝：完整内容送达结果未知".to_string(),
+            crate::feishu::card::question::uncertain_permission_note().to_string(),
+            "red",
+        ),
+        ClickProof::Missing => (
+            crate::feishu::card::question::MISSING_PERMISSION_CLICK_LABEL,
+            "已拒绝：没有匹配的完整内容".to_string(),
+            crate::feishu::card::question::missing_permission_click_note(),
+            "red",
+        ),
+        ClickProof::RiskConfirmed { request } => (
+            click.label,
+            toast_for(reply),
+            // The whole fallback summary — target summary, content claim and
+            // risk paragraph — so the result names what was not fully shown
+            // and why.
+            crate::feishu::card::question::fallback_permission_summary(
+                &describe_permission_target_summary(request),
+                click.loss,
+                false,
+            ),
+            click.color,
+        ),
+        ClickProof::None => (
+            click.label,
+            toast_for(reply),
+            clicked_body.unwrap_or_else(|| click.label.to_string()),
+            click.color,
+        ),
+    };
+    let mut r = result_card(label, color, &body);
+    r.toast = Some(toast);
+    settle_ack(
+        &handles.cards,
+        click.host,
+        click.session_id,
+        click.inline,
+        cached,
+        &mut r,
+    )
+    .await;
+    flow.remember_answered_result(click.req_id, &r).await;
+    r
+}
+
+/// The Interaction Receipt for a permission decision (ADR-0038, rule 4):
+/// `✅ 已允许一次：⚡ 执行 Shell 命令 \`ls -la\``. The target comes from the
+/// block being resolved, so the residue always names what it resolved. It
+/// carries no clock: the decision happens in cola's world, and a cola time in
+/// the same `· HH:MM` costume as the server-stamped panels would mix two
+/// clocks on one card (#183 follow-up). Its timeline position already places
+/// it between what the Host could see and what followed.
+pub(super) fn permission_receipt(target: &str, reply: &str) -> String {
+    let line = match reply {
+        once @ ("once" | "always") => {
+            let prefix = if once == "once" {
+                "✅ 已允许一次"
+            } else {
+                "✅ 已始终允许"
+            };
+            if target.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{prefix}：{target}")
+            }
+        }
+        _ => return receipt_line(DENIED_PREFIX, target),
+    };
+    clip::clip(&line).cut(SurfaceBudget::chars(RECEIPT_MAX_CHARS))
+}
+
+/// Build the second step's confirmation card from the summary the fallback
+/// card already showed. The summary is the standalone record's, so the two
+/// steps cannot disagree about the target. Returns `None` when no record backs
+/// the click (a stale card from before the request was surfaced).
+#[allow(clippy::too_many_arguments)] // the routing triple, decision and copy context
+pub(super) async fn fallback_confirmation_card(
+    flow: &RequestFlow,
+    req_id: &str,
+    session_id: &str,
+    directory: &str,
+    decision: &str,
+    surface: crate::backend::types::PermissionDecision,
+    always_supported: bool,
+    target_digest: Option<u64>,
+    loss: FallbackLoss,
+) -> Option<serde_json::Value> {
+    let summary = flow.sent_cards.lock().await.get(req_id)?.summary.clone();
+    if summary.is_empty() {
+        return None;
+    }
+    let mut card = crate::feishu::card::question::build_fallback_permission_confirm_card(
+        session_id,
+        req_id,
+        directory,
+        &summary,
+        target_digest?,
+        decision,
+        surface,
+        always_supported,
+        loss,
+    );
+    name_surface(flow, &mut card, req_id, session_id, directory);
+    Some(card)
+}
+
+/// The confirmation card's two facts from the first-step click: the decision
+/// being confirmed and the surface it belongs to (issue #1094 — the Cancel
+/// callback must keep an Explicit request Explicit).
+pub(super) fn confirm_decision(
+    value: &serde_json::Value,
+) -> (&'static str, crate::backend::types::PermissionDecision) {
+    let decision = match value.get("decision").and_then(|v| v.as_str()) {
+        Some("always") => "always",
+        _ => "once",
+    };
+    let surface = crate::backend::types::PermissionDecision::from_callback_key(
+        value.get("permission_decision").and_then(|v| v.as_str()),
+    );
+    (decision, surface)
+}
+
+/// Re-read a request whose surface digest did not parse (a card from an older
+/// build, or a malformed callback) and rebuild an actionable fallback card with
+/// a fresh digest. This keeps a legacy card from ending on a buttonless ack.
+#[allow(clippy::too_many_arguments)] // the routing triple and the request
+pub(super) async fn rebuild_fallback_from_server(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    req_id: &str,
+    directory: Option<&str>,
+    session_id: &str,
+    host: &Option<String>,
+    loss: FallbackLoss,
+    inline: bool,
+) -> CardActionResult {
+    // A failed read must not replace the only surface with a buttonless
+    // result: keep the controls and let the toast ask for a retry.
+    let Some(dir) = directory else {
+        return failed_result_card(
+            true,
+            "无法校验该权限请求的目标，未批准；请重试。",
+            "无法校验目标，未批准",
+        );
+    };
+    let listed = crate::bridge::bounded_call(
+        "permission fallback: list pending",
+        flow.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed),
+        handles.backend.clone().for_directory(dir).list_permissions(),
+    )
+    .await;
+    match listed {
+        Some(Ok(perms)) => match perms.iter().find(|p| p.request_id == req_id) {
+            Some(p) => {
+                recover_from_risk_mismatch(
+                    flow, handles, p, dir, session_id, host, req_id, loss, false, inline,
+                )
+                .await
+            }
+            None => already_handled_result("权限", inline, "该权限已处理"),
+        },
+        Some(Err(e)) => {
+            tracing::warn!("permission {req_id}: could not verify its target: {e}");
+            failed_result_card(
+                true,
+                "无法校验该权限请求的目标，未批准；请重试。",
+                "无法校验目标，未批准",
+            )
+        }
+        None => {
+            tracing::warn!("permission {req_id}: verifying its target timed out; not approved");
+            failed_result_card(
+                true,
+                "无法校验该权限请求的目标，未批准；请重试。",
+                "无法校验目标，未批准",
+            )
+        }
+    }
+}
+
+/// Answer a risk confirmation (or a summary allow) whose surface proof no
+/// longer matches the re-read request. The ack replaces the clicked card with a
+/// FRESH fallback card — all four controls, the new target's summary and digest,
+/// and (when the target changed) a note saying so. Nothing is replied or
+/// claimed, so the request stays actionable and the user can confirm again
+/// (ADR-0102 / #1013).
+#[allow(clippy::too_many_arguments)] // the click context is the helper's whole point
+pub(super) async fn recover_from_risk_mismatch(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    p: &crate::backend::types::PermissionRequest,
+    dir: &str,
+    session_id: &str,
+    host: &Option<String>,
+    req_id: &str,
+    loss: FallbackLoss,
+    changed: bool,
+    inline: bool,
+) -> CardActionResult {
+    let target_summary = describe_permission_target_summary(p);
+    // The changed-target note is ephemeral to the card that says it: the
+    // stored summary (which seeds the next confirmation) stays clean.
+    let stored_summary =
+        crate::feishu::card::question::fallback_permission_summary(&target_summary, loss, false);
+    let card_summary =
+        crate::feishu::card::question::fallback_permission_summary(&target_summary, loss, changed);
+    let digest = patterns_target_digest(p);
+    // Refresh the standalone record once. `set_standalone` stamps the owning
+    // client scope, so the empty placeholder here is not persisted as-is.
+    let sent = {
+        let mut cards = flow.sent_cards.lock().await;
+        cards.get_mut(req_id).map(|entry| {
+            entry.summary = stored_summary.clone();
+            entry.clone()
+        })
+    };
+    let had_sent = sent.is_some();
+    if let Some(sent) = sent {
+        flow.surfaces.set_standalone(
+            req_id,
+            crate::bridge::surfaces::StandaloneSurface {
+                client_id: String::new(),
+                kind: InteractionKind::Permission,
+                message_id: sent.message_id,
+                summary: stored_summary,
+                directory: sent.directory,
+                session_id: sent.session_id,
+                session_title: sent.session_title,
+            },
+        );
+    }
+    tracing::warn!(
+        "permission {req_id}: the surface's target proof no longer matches the pending request; \
+         rebuilding the fallback card without approving or rejecting"
+    );
+    let toast = if changed {
+        "目标已变化，请查看新的确认卡片".to_string()
+    } else {
+        "请查看新的确认卡片".to_string()
+    };
+    if inline {
+        // The old controls live on a streaming card: post a NEW standalone card
+        // first (the ack must not replace the streaming card), then withdraw the
+        // old block. A failed post leaves the old block live and retryable.
+        if !flow.post_fallback_card(handles, p, dir, loss, changed).await {
+            return failed_result_card(true, "无法发送新的权限卡片，请重试。", "无法发送新的权限卡片");
+        }
+        let req = PendingRequest::Permission(p.clone());
+        if !flow
+            .withdraw_block_for_fallback(handles, &req, host.as_deref())
+            .await
+        {
+            // The new card is the actionable surface; the old block may still
+            // be clickable, which the next sweep/click will recover again.
+            tracing::warn!(
+                "permission {req_id}: the replacement fallback card landed but its old block \
+                 could not be withdrawn"
+            );
+        }
+        return CardActionResult {
+            // The ack leaves the streaming card in place (its block now carries
+            // the move receipt when the withdrawal landed); the new fallback
+            // card is its own message.
+            card: None,
+            toast: Some(toast),
+        };
+    }
+    if !had_sent {
+        // A rebuilt fallback with no standalone record would otherwise loop:
+        // its next allow has no summary to seed the confirmation. Post a fresh
+        // card (and its record) instead of acking an unusable one.
+        if flow.post_fallback_card(handles, p, dir, loss, changed).await {
+            return CardActionResult {
+                card: None,
+                toast: Some(toast),
+            };
+        }
+        return failed_result_card(true, "无法发送新的权限卡片，请重试。", "无法发送新的权限卡片");
+    }
+    let mut card = crate::feishu::card::question::build_fallback_permission_card(
+        session_id,
+        req_id,
+        dir,
+        &card_summary,
+        p.always_supported,
+        p.decision,
+        digest,
+        loss,
+    );
+    name_surface(flow, &mut card, req_id, session_id, dir);
+    CardActionResult {
+        card: Some(card),
+        toast: Some(toast),
+    }
+}
+
+/// Rebuild a fallback card from the click's own callback. The callback carries
+/// the decision it was rendered with, so a rebuild cannot re-introduce a
+/// control the surface withheld (issue #1094).
+#[allow(clippy::too_many_arguments)] // the callback's routing triple and its paint — #1094
+pub(super) fn fallback_card_from_callback(
+    value: &serde_json::Value,
+    session_id: &str,
+    req_id: &str,
+    directory: Option<&str>,
+    summary: &str,
+    always_supported: bool,
+    digest: u64,
+    loss: FallbackLoss,
+) -> serde_json::Value {
+    let decision = crate::backend::types::PermissionDecision::from_callback_key(
+        value.get("permission_decision").and_then(|v| v.as_str()),
+    );
+    crate::feishu::card::question::build_fallback_permission_card(
+        session_id,
+        req_id,
+        directory.unwrap_or(""),
+        summary,
+        always_supported,
+        decision,
+        digest,
+        loss,
+    )
+}
+
+/// The directory a permission click answers in: the callback's when it has
+/// one, else the session's own (a card from before the directory rode it).
+pub(super) async fn action_directory(
+    directory: Option<&str>,
+    handles: &FlowHandles,
+    session_id: &str,
+) -> String {
+    match directory {
+        Some(directory) => directory.to_string(),
+        None => handles
+            .sessions
+            .store
+            .lock()
+            .await
+            .directory_for_session(session_id)
+            .unwrap_or_default(),
+    }
+}
+
+/// The result body for a click that ran no verification read (a rejection).
+///
+/// The surface the click landed on decides what it showed: a standalone card
+/// contributes its own summary, an inline block its one-line receipt target
+/// under the callback's display label, and a click with neither falls back to
+/// the label. The source is chosen by surface, never by the text's shape (a
+/// heredoc target contains newlines but is still a one-line summary).
+pub(super) fn unverified_result_body(
+    display_label: &str,
+    on_standalone: bool,
+    standalone_summary: Option<&str>,
+    block_target: Option<&str>,
+) -> String {
+    let summary = standalone_summary.filter(|summary| !summary.is_empty());
+    if on_standalone && let Some(summary) = summary {
+        return summary.to_string();
+    }
+    if let Some(target) = block_target.filter(|target| !target.is_empty()) {
+        return format!("{display_label}：{target}");
+    }
+    summary.map_or_else(|| display_label.to_string(), str::to_string)
+}

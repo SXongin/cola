@@ -289,20 +289,6 @@
       "body": "3d23285fcc021265"
     },
     {
-      "path": "src/bridge/request/kind.rs",
-      "function": "impl RequestKind for PermissionKind",
-      "metric": "too_many_lines",
-      "value": 461,
-      "body": "137bb0d000bfeb02"
-    },
-    {
-      "path": "src/bridge/request/kind.rs",
-      "function": "impl RequestKind for QuestionKind",
-      "metric": "too_many_lines",
-      "value": 513,
-      "body": "1bd302088d5128de"
-    },
-    {
       "path": "src/bridge/terminal.rs",
       "function": "run_claimed",
       "metric": "cognitive_complexity",
@@ -437,24 +423,10 @@
     },
     {
       "path": "src/codex/backend.rs",
-      "function": "impl Backend for CodexClient",
-      "metric": "too_many_lines",
-      "value": 114,
-      "body": "a7e193047fd929a4"
-    },
-    {
-      "path": "src/codex/backend.rs",
       "function": "run_thread",
       "metric": "too_many_lines",
       "value": 104,
       "body": "dd8e4bfbc83ee0f9"
-    },
-    {
-      "path": "src/codex/lifecycle.rs",
-      "function": "impl ServerLifecycle for CodexLifecycle",
-      "metric": "too_many_lines",
-      "value": 131,
-      "body": "624f7e9ffa918bd2"
     },
     {
       "path": "src/codex/read_model.rs",
@@ -631,10 +603,6 @@
       "lines": 3919
     },
     {
-      "path": "src/bridge/request/kind.rs",
-      "lines": 3180
-    },
-    {
       "path": "src/bridge/terminal.rs",
       "lines": 2993
     },
@@ -761,7 +729,7 @@
       "function": "impl RequestFlow::surface"
     },
     {
-      "path": "src/bridge/request/kind.rs",
+      "path": "src/bridge/request/permission_click.rs",
       "function": "fallback_confirmation_card"
     },
     {
@@ -769,15 +737,15 @@
       "function": "label"
     },
     {
-      "path": "src/bridge/request/kind.rs",
+      "path": "src/bridge/request/permission_click.rs",
       "function": "rebuild_fallback_from_server"
     },
     {
-      "path": "src/bridge/request/kind.rs",
+      "path": "src/bridge/request/permission_click.rs",
       "function": "recover_from_risk_mismatch"
     },
     {
-      "path": "src/bridge/request/kind.rs",
+      "path": "src/bridge/request/question_click.rs",
       "function": "settle_question_reply"
     },
     {
