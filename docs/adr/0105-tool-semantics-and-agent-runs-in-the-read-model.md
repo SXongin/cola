@@ -39,7 +39,7 @@ inverts the economics:
   78 mentions of six ids in `tool_render.rs` alone (68 of them quoted match
   positions).
 - **Three consumers interpret the same call, and they disagree.** The Tool Panel,
-  the Permission card (`describe_permission`, `src/bridge/request/kind.rs:2999`)
+  the Permission card (`describe_permission`, `src/bridge/request/kind.rs:1334`)
   and the Background Task Ledger (`task_kind`/`task_label`,
   `src/bridge/tasks/model.rs:358`) each keep their own name→meaning table. The
   same Codex command is 「命令」 on its panel and 「执行 Shell 命令」 on a

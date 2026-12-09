@@ -6,6 +6,9 @@
 //!   (`PermissionKind`, `QuestionKind`): the endpoint, card content, state and
 //!   click semantics a request kind owns. A third wait costs one adapter
 //!   there, not a tour of the module.
+//! - `permission_click` / `question_click` — the two kinds' click handlers: the
+//!   decision path behind `RequestKind::handle_action`, split from its trait
+//!   surface so each file stays within the size and function budgets.
 //! - `flow` — `RequestFlow`: the poll sweep (poll → prepare → render →
 //!   resolve), the in-flight state, and the double-click and claim guards. The
 //!   kind seam is its only per-kind dependency.
@@ -22,3 +25,5 @@ pub(crate) mod companion;
 pub(crate) mod delivery;
 pub(crate) mod flow;
 pub(crate) mod kind;
+pub(crate) mod permission_click;
+pub(crate) mod question_click;

@@ -12,8 +12,6 @@ use tracing::Instrument;
 use crate::backend::{PERMISSION_BODY_MAX_CHARS, PERMISSION_TARGET_MAX_CHARS};
 use crate::bridge::handler::CardActionResult;
 use crate::bridge::handles::{CardsHandle, FlowHandles, RequestsHandle, SessionsHandle};
-use crate::bridge::pollers::result_card;
-use crate::bridge::question::{MultiOutcome, action_toast, qa_completion_body, question_replay_card};
 use crate::bridge::surfaces::CompanionDelivery;
 use crate::bridge::turn::Turn;
 use crate::feishu::card::budget::{self, SurfaceBudget};
@@ -23,22 +21,24 @@ use crate::feishu::card::question::FallbackLoss;
 use crate::feishu::card::tool_render::{DIFF_TRUNCATION_NOTE, diff_from_metadata, parse_edit_diff};
 use crate::feishu::card::tool_view::{PermissionView, permission_view};
 
-use super::companion::{
-    companion_target_digest, describe_permission_for, describe_permission_target_summary,
-    patterns_target_digest,
-};
-use super::delivery::{
-    DENIED_PREFIX, Origin, RECEIPT_MAX_CHARS, Residue, ack_inline_card, already_handled_result,
-    denied_receipt, failed_result_card, handled_elsewhere_receipt, receipt_line, refresh_question_block,
-    resolve_blocks, settle_ack,
-};
+use super::companion::{describe_permission_for, patterns_target_digest};
+use super::delivery::RECEIPT_MAX_CHARS;
+
 use super::flow::{RequestFlow, session_belongs_to};
+use super::permission_click::{
+    PermissionClick, cancel_permission_click, clicked_permission_body, confirm_permission_click,
+    enable_auto_accept_click, finish_permission_click, permission_click_proof, settle_permission_reply,
+};
+use super::question_click::{
+    QuestionClick, answer_question_click, defer_question_click, open_question_click, reject_question_click,
+    submit_question_click,
+};
 
 /// How long the 「稍后」 handler waits for its best-effort Message Pin release.
 /// The explicit card PATCH is the withdrawal; a timed-out unpin is retried by
 /// the next sweep (the sent-card record is already gone), so this must never
 /// spend the card callback's ack budget.
-const DEFER_PIN_RELEASE_TIMEOUT_MS: u64 = 300;
+pub(super) const DEFER_PIN_RELEASE_TIMEOUT_MS: u64 = 300;
 
 /// Which interaction-block kind a live card section belongs to (ADR-0038). One
 /// registry holds both kinds' blocks, and each flow's poll sweep only touches
@@ -298,73 +298,6 @@ pub(crate) enum Refusal {
     Failed,
 }
 
-/// What the click's verification read proved about the request it was
-/// approving. One value drives the forced decision, the residue and the result
-/// card, so the four states cannot drift.
-enum ClickProof {
-    /// No verification read (a denial, no directory, or a request already gone).
-    None,
-    /// The server holds the request; `delivery` is its confirmed companion (or
-    /// `None` for an in-budget request).
-    Confirmed {
-        request: crate::backend::types::PermissionRequest,
-        delivery: Option<CompanionDelivery>,
-    },
-    /// The user explicitly risk-confirmed an over-budget approval from the
-    /// fallback card: no companion exists, but the button's digest matches the
-    /// request the server still holds. This is the ONE deliberate exception to
-    /// the delivery proof (ADR-0102 / #1013), and it is narrow: only the
-    /// fallback confirmation button carries `risk_confirmed`.
-    RiskConfirmed {
-        request: crate::backend::types::PermissionRequest,
-    },
-    /// An over-budget request whose only record is an uncertain marker.
-    Uncertain,
-    /// An over-budget request with no matching companion record.
-    Missing,
-}
-
-impl ClickProof {
-    fn is_blocked(&self) -> bool {
-        matches!(self, Self::Uncertain | Self::Missing)
-    }
-}
-
-/// The toast for an ordinary permission decision.
-fn toast_for(reply: &str) -> String {
-    match reply {
-        "once" => "已允许本次执行".to_string(),
-        "always" => "已允许，后续将自动放行".to_string(),
-        _ => "已拒绝".to_string(),
-    }
-}
-
-/// The companion delivery proof for a request whose card showed a summary.
-/// ANY overflow — the summed target budget or the rendered-body ceiling — needs
-/// the one companion proof; neither is exempt. A stale record is `Missing`, an
-/// uncertain marker is `Uncertain`; the caller turns either into a forced
-/// refusal.
-fn companion_proof(
-    flow: &RequestFlow,
-    req_id: &str,
-    p: &crate::backend::types::PermissionRequest,
-) -> ClickProof {
-    let digest = companion_target_digest(p);
-    match flow.surfaces.delivered_companion(req_id, digest) {
-        Some(delivery) => ClickProof::Confirmed {
-            request: p.clone(),
-            delivery: Some(delivery),
-        },
-        None => {
-            if flow.surfaces.matching_companion(req_id, digest).is_some() {
-                ClickProof::Uncertain
-            } else {
-                ClickProof::Missing
-            }
-        }
-    }
-}
-
 /// What [`RequestKind::prepare`] did for one listed request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Prepared {
@@ -521,261 +454,47 @@ impl RequestKind for PermissionKind {
         clicked: Option<&str>,
         _scope: crate::backend::types::RequestScope,
     ) -> Option<CardActionResult> {
-        let perm_label = value.get("perm_label").and_then(|v| v.as_str()).unwrap_or("");
-        let perm_color = value
-            .get("perm_color")
-            .and_then(|v| v.as_str())
-            .unwrap_or("green");
-        // The label the clicked button carried, or the raw decision when a
-        // malformed/stale callback omitted it.
-        let display_label = if perm_label.is_empty() { reply } else { perm_label };
-
-        // A fallback card is STANDALONE by construction (ADR-0102 / #1013): its
-        // click ack must replace that card, never a streaming card that happens
-        // to be live for the same session. The first-step allow buttons and the
-        // confirmation carry `fallback`; the confirmation also carries
-        // `risk_confirmed`.
-        let fallback_click = value.get("fallback").and_then(|v| v.as_bool()).unwrap_or(false);
+        let display_label = match value.get("perm_label").and_then(|v| v.as_str()) {
+            Some(label) if !label.is_empty() => label,
+            _ => reply,
+        };
+        let fallback = value.get("fallback").and_then(|v| v.as_bool()).unwrap_or(false);
         let risk_confirmed = value
             .get("risk_confirmed")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let always_supported = value
-            .get("always_supported")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let fallback_loss = FallbackLoss::from_key(value.get("loss").and_then(|v| v.as_str()));
-        let summary_click = value.get("summary").and_then(|v| v.as_bool()).unwrap_or(false);
-        // The risk path is the fallback confirmation only: `risk_confirmed`
-        // without the fallback marker is a forged / malformed callback and
-        // must take the ordinary proof.
-        let risk_surface = risk_confirmed && fallback_click;
-        // The digest rides the callback as lowercase hex: `value` is only
-        // guaranteed to be a JSON object, and a u64 above 2^53 does not survive
-        // a double/string round-trip. A missing or malformed digest is a
-        // mismatch, never a panic.
-        let risk_digest = value
-            .get("target_digest")
-            .and_then(|v| v.as_str())
-            .and_then(|hex| u64::from_str_radix(hex, 16).ok());
-        // Only approvals need the surface proof. Deny and Auto-Accept never
-        // approve unseen text, so they must never be diverted into a rebuilt
-        // fallback card by a changed target.
-        let approval = matches!(reply, "once" | "always");
-        // A fallback click always acks its own standalone card, never a live
-        // streaming card (all fallback controls carry `fallback`).
-        let inline = inline && !fallback_click;
-
-        // The fallback card's allow buttons are FIRST-STEP only: they show a
-        // confirmation card and must not reply, claim, or touch any block.
-        if reply == "confirm" {
-            let (decision, surface) = confirm_decision(value);
-            // A card from an older build carries a numeric digest (or none):
-            // re-read the request and rebuild an actionable fallback card
-            // instead of ending on a buttonless ack.
-            if risk_digest.is_none() {
-                return Some(
-                    rebuild_fallback_from_server(
-                        flow,
-                        handles,
-                        req_id,
-                        directory,
-                        session_id,
-                        host,
-                        fallback_loss,
-                        inline,
-                    )
-                    .await,
-                );
-            }
-            let confirmation = async {
-                let dir = directory?;
-                fallback_confirmation_card(
-                    flow,
-                    req_id,
-                    session_id,
-                    dir,
-                    decision,
-                    surface,
-                    always_supported,
-                    risk_digest,
-                    fallback_loss,
-                )
-                .await
-            }
-            .await;
-            let Some(card) = confirmation else {
-                return Some(
-                    rebuild_fallback_from_server(
-                        flow,
-                        handles,
-                        req_id,
-                        directory,
-                        session_id,
-                        host,
-                        fallback_loss,
-                        inline,
-                    )
-                    .await,
-                );
-            };
-            return Some(CardActionResult {
-                card: Some(card),
-                toast: Some("请再次确认".to_string()),
-            });
-        }
-
-        // 取消 on the confirmation card returns to the fallback card. Like the
-        // first step it replies nothing and claims nothing.
-        if reply == "cancel_confirm" {
-            if risk_digest.is_none() {
-                return Some(
-                    rebuild_fallback_from_server(
-                        flow,
-                        handles,
-                        req_id,
-                        directory,
-                        session_id,
-                        host,
-                        fallback_loss,
-                        inline,
-                    )
-                    .await,
-                );
-            }
-            let summary = flow
-                .sent_cards
-                .lock()
-                .await
-                .get(req_id)
-                .map(|c| c.summary.clone());
-            let Some(summary) = summary.filter(|s| !s.is_empty()) else {
-                return Some(
-                    rebuild_fallback_from_server(
-                        flow,
-                        handles,
-                        req_id,
-                        directory,
-                        session_id,
-                        host,
-                        fallback_loss,
-                        inline,
-                    )
-                    .await,
-                );
-            };
-            let mut card = fallback_card_from_callback(
-                value,
-                session_id,
-                req_id,
-                directory,
-                &summary,
-                always_supported,
-                risk_digest.unwrap_or_default(),
-                fallback_loss,
-            );
-            name_surface(flow, &mut card, req_id, session_id, directory.unwrap_or(""));
-            return Some(CardActionResult {
-                card: Some(card),
-                toast: Some("已取消".to_string()),
-            });
-        }
-
-        // "开启自动授权": turn on the session's Auto-Accept and approve the
-        // current (plus any other) pending permission in one interaction — no
-        // new message, unlike typing `/autoaccept on`. The backend never sees
-        // "autoaccept" as a reply; `set_auto_accept` approves the pending ones
-        // with "once" and flips the cola-side flag.
-        if reply == "autoaccept" {
-            let dir = action_directory(directory, handles, session_id).await;
-            let mut cached = None;
-            if flow.try_mark_answered(&handles.requests, req_id).await {
-                // The reply below unblocks the turn; reserve the mode receipt's
-                // position first so a message rendered while it is in flight
-                // follows the receipt (issue #1023).
-                let reservation = Turn::reserve_interaction_cut_for_session(
-                    &handles.cards,
-                    host.as_deref().unwrap_or(session_id),
-                    req_id,
-                )
-                .await;
-                let Some(mut approved) = set_auto_accept(
-                    &handles.sessions,
-                    &handles.requests,
-                    &handles.backend,
-                    session_id,
-                    &dir,
-                    true,
-                )
-                .await
-                else {
-                    // The flag did not persist, so nothing was approved and
-                    // the mode did not change. Release the click's claim and
-                    // leave the CARD ALONE: replacing a standalone permission
-                    // card with a buttonless result would strand a still-pending
-                    // request (the sweep's `seen` set will not re-surface it),
-                    // and the user must be able to retry either decision.
-                    flow.unmark_answered(&handles.requests, req_id).await;
-                    if let Some(token) = reservation {
-                        Turn::forget_interaction_reservation(
-                            &handles.cards,
-                            host.as_deref().unwrap_or(session_id),
-                            req_id,
-                            token,
-                        )
-                        .await;
-                    }
-                    return Some(CardActionResult {
-                        card: None,
-                        toast: Some("自动授权状态保存失败，请重试。".to_string()),
-                    });
-                };
-                // The clicked request is always resolved by the toggle, even
-                // if the backend list raced past it.
-                if !approved.iter().any(|id| id == req_id) {
-                    approved.push(req_id.to_string());
-                }
-                // Every block the toggle resolves (not just the clicked one)
-                // becomes its Interaction Receipt so the streaming card
-                // re-renders without them synchronously — the poller would
-                // otherwise leave them lingering until the next poll notices
-                // the requests vanished (ADR-0038, rule 4). Their own per-click
-                // reservations are dropped first, so the shared receipt takes
-                // the CLICKED block's reserved key (issue #1023).
-                let others: Vec<String> = approved.iter().filter(|id| *id != req_id).cloned().collect();
-                Turn::drop_interaction_reservations(
-                    &handles.cards,
-                    host.as_deref().unwrap_or(session_id),
-                    &others,
-                )
-                .await;
-                cached = resolve_blocks(
-                    flow,
-                    &handles.cards,
-                    &handles.requests,
-                    host,
-                    session_id,
-                    Origin::Click { clicked },
-                    &approved,
-                    Residue::Single(AUTOACCEPT_RECEIPT),
-                )
-                .await;
-                tracing::info!(
-                    "Auto-Accept enabled via permission card on session {} (approved {})",
-                    session_id,
-                    approved.len()
-                );
-            }
-            let mut r = result_card(
-                "✅ 已开启自动授权",
-                "blue",
-                "该会话后续权限请求将自动批准；卡片无法完整显示的目标也会批准（见日志）。",
-            );
-            r.toast = Some("已开启自动授权".to_string());
-            settle_ack(&handles.cards, host, session_id, inline, cached, &mut r).await;
-            // Re-served verbatim to a losing double-click.
-            flow.remember_answered_result(req_id, &r).await;
-            return Some(r);
+        let click = PermissionClick {
+            session_id,
+            req_id,
+            value,
+            reply,
+            label: display_label,
+            color: value
+                .get("perm_color")
+                .and_then(|v| v.as_str())
+                .unwrap_or("green"),
+            directory,
+            inline: inline && !fallback,
+            host,
+            clicked,
+            always_supported: value
+                .get("always_supported")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            loss: FallbackLoss::from_key(value.get("loss").and_then(|v| v.as_str())),
+            summary: value.get("summary").and_then(|v| v.as_bool()).unwrap_or(false),
+            risk_surface: risk_confirmed && fallback,
+            digest: value
+                .get("target_digest")
+                .and_then(|v| v.as_str())
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok()),
+            approval: matches!(reply, "once" | "always"),
+        };
+        match click.reply {
+            "confirm" => return Some(confirm_permission_click(flow, handles, &click).await),
+            "cancel_confirm" => return Some(cancel_permission_click(flow, handles, &click).await),
+            "autoaccept" => return Some(enable_auto_accept_click(flow, handles, &click).await),
+            _ => {}
         }
 
         // The completeness guard again, at the decision point (whole-branch
@@ -788,129 +507,13 @@ impl RequestKind for PermissionKind {
         // the click reads the request and refuses when the companion is missing
         // or stale. That same read rebuilds the result body: the callback no
         // longer carries it.
-        let mut proof = ClickProof::None;
-        if approval && let Some(dir) = directory {
-            // A failed verification read must not replace ANY surface with a
-            // buttonless result — inline block or standalone card alike: the
-            // request stays `seen`, so nothing would resurface it. Ack with no
-            // card and a retry toast, leaving the controls in place.
-            let keep_surface_on_unverified = true;
-            let listed = crate::bridge::bounded_call(
-                "permission click: list pending",
-                flow.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed),
-                handles.backend.clone().for_directory(dir).list_permissions(),
-            )
-            .await;
-            match listed {
-                Some(Ok(perms)) => {
-                    if let Some(p) = perms.iter().find(|p| p.request_id == req_id) {
-                        let expected = patterns_target_digest(p);
-                        if risk_surface || summary_click {
-                            // A surface that carried a digest must still match
-                            // the re-read request — regardless of whether the
-                            // request is over budget NOW. Otherwise a shrunk
-                            // target would borrow the surface's approval.
-                            if risk_digest != Some(expected) {
-                                let loss = if risk_surface {
-                                    fallback_loss
-                                } else {
-                                    // A summary card's companion was confirmed
-                                    // for the previous target; do not claim its
-                                    // send was unknown.
-                                    FallbackLoss::PreviousDelivered
-                                };
-                                return Some(
-                                    recover_from_risk_mismatch(
-                                        flow,
-                                        handles,
-                                        p,
-                                        dir,
-                                        session_id,
-                                        host,
-                                        req_id,
-                                        loss,
-                                        risk_digest.is_some(),
-                                        inline,
-                                    )
-                                    .await,
-                                );
-                            }
-                            proof = if risk_surface {
-                                ClickProof::RiskConfirmed { request: p.clone() }
-                            } else {
-                                // A summary card's plain allow still needs the
-                                // companion delivery proof for this text.
-                                companion_proof(flow, req_id, p)
-                            };
-                        } else if permission_overflow(p).is_none() {
-                            // A legacy summary card (no button digest) whose
-                            // request now fits: a companion record still proves
-                            // the card was a summary, so its delivery must
-                            // match. A stale one offers the fallback card
-                            // rather than approving unseen text.
-                            if flow.surfaces.companion(req_id).is_some() {
-                                match flow
-                                    .surfaces
-                                    .delivered_companion(req_id, companion_target_digest(p))
-                                {
-                                    Some(delivery) => {
-                                        proof = ClickProof::Confirmed {
-                                            request: p.clone(),
-                                            delivery: Some(delivery),
-                                        }
-                                    }
-                                    None => {
-                                        return Some(
-                                            recover_from_risk_mismatch(
-                                                flow,
-                                                handles,
-                                                p,
-                                                dir,
-                                                session_id,
-                                                host,
-                                                req_id,
-                                                FallbackLoss::PreviousDelivered,
-                                                true,
-                                                inline,
-                                            )
-                                            .await,
-                                        );
-                                    }
-                                }
-                            } else {
-                                proof = ClickProof::Confirmed {
-                                    request: p.clone(),
-                                    delivery: None,
-                                };
-                            }
-                        } else {
-                            proof = companion_proof(flow, req_id, p);
-                        }
-                    }
-                }
-                // The target is unknown, so the approval is not verifiable:
-                // refuse to decide this time and let the click be retried.
-                Some(Err(e)) => {
-                    tracing::warn!("permission {req_id}: could not verify its target: {e}");
-                    return Some(failed_result_card(
-                        keep_surface_on_unverified,
-                        "无法校验该权限请求的目标，未批准；请重试。",
-                        "无法校验目标，未批准",
-                    ));
-                }
-                None => {
-                    tracing::warn!("permission {req_id}: verifying its target timed out; not approved");
-                    return Some(failed_result_card(
-                        keep_surface_on_unverified,
-                        "无法校验该权限请求的目标，未批准；请重试。",
-                        "无法校验目标，未批准",
-                    ));
-                }
-            }
-        }
+        let proof = match permission_click_proof(flow, handles, &click).await {
+            Ok(proof) => proof,
+            Err(result) => return Some(result),
+        };
         // A blocked proof is always declined, whatever the button asked for:
         // the click sought an approval the user could not have reviewed.
-        let reply = if proof.is_blocked() { "reject" } else { reply };
+        let reply = if proof.is_blocked() { "reject" } else { click.reply };
 
         // Double-click guard: the atomic claim decides who replies. A click
         // that loses the race re-serves the winning click's result; only the
@@ -924,198 +527,12 @@ impl RequestKind for PermissionKind {
         // it, else the inline block's one-line target. Read before
         // `resolve_blocks` forgets either, and only when this click has no
         // verified request to describe — an allow never needs them.
-        let clicked_body = if matches!(proof, ClickProof::None) {
-            let block_target = handles
-                .cards
-                .card_handles
-                .lock()
-                .await
-                .target_of(req_id)
-                .map(str::to_string);
-            let standalone = flow.sent_cards.lock().await.get(req_id).cloned();
-            let standalone_clicked = match (clicked, standalone.as_ref()) {
-                (Some(message_id), Some(sent)) => sent.message_id == message_id,
-                // No clicked-card id: a session with no live card means the
-                // click landed on the standalone surface.
-                (None, Some(_)) => !inline,
-                _ => false,
-            };
-            Some(unverified_result_body(
-                display_label,
-                standalone_clicked,
-                standalone.as_ref().map(|sent| sent.summary.as_str()),
-                block_target.as_deref(),
-            ))
-        } else {
-            None
+        let clicked_body = clicked_permission_body(flow, handles, &click, &proof).await;
+        let cached = match settle_permission_reply(flow, handles, &click, self.label(), reply, &proof).await {
+            Ok(cached) => cached,
+            Err(result) => return Some(result),
         };
-        // Route the reply to the instance owning the session. The card
-        // carries the owning directory (ADR-0010); without it the reply
-        // can't be routed, so surface the failure instead of guessing at
-        // the server cwd instance.
-        // A resolving click reserves its receipt's position BEFORE the
-        // backend reply (issue #1023): content a render delivers while the
-        // reply is in flight must sort after the receipt, not above it.
-        let reservation =
-            Turn::reserve_interaction_cut(&handles.cards, host.as_deref().unwrap_or(session_id), req_id)
-                .await;
-        let reply_result = match directory {
-            Some(dir) => {
-                handles
-                    .backend
-                    .clone()
-                    .for_directory(dir)
-                    .reply_permission(session_id, req_id, reply)
-                    .await
-            }
-            None => Err(crate::error::BridgeError::OpenCode(
-                "permission card carries no directory".into(),
-            )),
-        };
-        let cached = match reply_result {
-            Ok(()) => {
-                // The span already carries the session; the id here is the
-                // request's, so it is named as one.
-                tracing::info!("Permission reply sent: {} request={}", reply, req_id);
-                if let ClickProof::RiskConfirmed { request } = &proof {
-                    // The one auditable record of an approval the card could
-                    // not fully show (ADR-0102 / #1013): WARN, with the request
-                    // id, the exact target length and the fact that the user
-                    // confirmed unseen text.
-                    tracing::warn!(
-                        "risk-confirmed permission approval: request={} session={} decision={} \
-                         target_len={} — the user confirmed unseen text; the card did not show the \
-                         complete target",
-                        request.request_id,
-                        session_id,
-                        reply,
-                        request.total_target_len()
-                    );
-                }
-                // ADR-0038 rules 3+4: the clicked block becomes its
-                // Interaction Receipt (rendered from the accumulator, so it
-                // survives later flushes) and the ack below carries the
-                // clicked card's updated JSON — no PATCH race, no dependence
-                // on which card is current.
-                let missing_receipt =
-                    |_target: &str| crate::feishu::card::question::MISSING_PERMISSION_RECEIPT.to_string();
-                let uncertain_receipt =
-                    |_target: &str| crate::feishu::card::question::UNCERTAIN_PERMISSION_RECEIPT.to_string();
-                let normal_receipt = |target: &str| permission_receipt(target, reply);
-                let residue = match proof {
-                    ClickProof::Uncertain => Residue::PerBlock(&uncertain_receipt),
-                    ClickProof::Missing => Residue::PerBlock(&missing_receipt),
-                    // A fallback decision has no inline block (the surface is
-                    // withdrawn before the standalone card is posted), so its
-                    // result card is the decision record (ADR-0102).
-                    ClickProof::RiskConfirmed { .. } | ClickProof::Confirmed { .. } | ClickProof::None => {
-                        Residue::PerBlock(&normal_receipt)
-                    }
-                };
-                resolve_blocks(
-                    flow,
-                    &handles.cards,
-                    &handles.requests,
-                    host,
-                    session_id,
-                    Origin::Click { clicked },
-                    &[req_id.to_string()],
-                    residue,
-                )
-                .await
-            }
-            // 404: the permission is already resolved — by another client,
-            // or by a click replayed after a restart cleared the in-memory
-            // guard. Benign: keep the claim, leave the neutral receipt, and
-            // show the neutral handled card.
-            Err(e) if e.is_not_found() => {
-                tracing::info!("Permission already resolved: {}", e);
-                let cached = resolve_blocks(
-                    flow,
-                    &handles.cards,
-                    &handles.requests,
-                    host,
-                    session_id,
-                    Origin::Click { clicked },
-                    &[req_id.to_string()],
-                    Residue::PerBlock(&handled_elsewhere_receipt),
-                )
-                .await;
-                let mut r = already_handled_result(self.label(), inline, "该权限已处理");
-                settle_ack(&handles.cards, host, session_id, inline, cached, &mut r).await;
-                flow.remember_answered_result(req_id, &r).await;
-                return Some(r);
-            }
-            // Genuine failure (network, routing): roll the claim back so a
-            // retry can reply again.
-            Err(e) => {
-                tracing::error!("perm reply failed: {}", e);
-                flow.unmark_answered(&handles.requests, req_id).await;
-                if let Some(token) = reservation {
-                    Turn::forget_interaction_reservation(
-                        &handles.cards,
-                        host.as_deref().unwrap_or(session_id),
-                        req_id,
-                        token,
-                    )
-                    .await;
-                }
-                return Some(failed_result_card(
-                    inline,
-                    "该权限请求处理失败，请重试。",
-                    "处理失败，请重试",
-                ));
-            }
-        };
-        // Result card: shows the decision, no buttons. A forced refusal says
-        // why — it is not the decision the button label claimed.
-        let (label, toast, body, color) = match &proof {
-            ClickProof::Confirmed { request, delivery } => (
-                display_label,
-                toast_for(reply),
-                // The approval re-read the request from the server; the
-                // result card describes exactly that request, never the
-                // callback's stale copy.
-                describe_permission_for(request, delivery.as_ref()),
-                perm_color,
-            ),
-            ClickProof::Uncertain => (
-                crate::feishu::card::question::UNCERTAIN_PERMISSION_CLICK_LABEL,
-                "已拒绝：完整内容送达结果未知".to_string(),
-                crate::feishu::card::question::uncertain_permission_note().to_string(),
-                "red",
-            ),
-            ClickProof::Missing => (
-                crate::feishu::card::question::MISSING_PERMISSION_CLICK_LABEL,
-                "已拒绝：没有匹配的完整内容".to_string(),
-                crate::feishu::card::question::missing_permission_click_note(),
-                "red",
-            ),
-            ClickProof::RiskConfirmed { request } => (
-                display_label,
-                toast_for(reply),
-                // The whole fallback summary — target summary, content claim
-                // and risk paragraph — so the result names what was not fully
-                // shown and why.
-                crate::feishu::card::question::fallback_permission_summary(
-                    &describe_permission_target_summary(request),
-                    fallback_loss,
-                    false,
-                ),
-                perm_color,
-            ),
-            ClickProof::None => (
-                display_label,
-                toast_for(reply),
-                clicked_body.unwrap_or_else(|| display_label.to_string()),
-                perm_color,
-            ),
-        };
-        let mut r = result_card(label, color, &body);
-        r.toast = Some(toast);
-        settle_ack(&handles.cards, host, session_id, inline, cached, &mut r).await;
-        flow.remember_answered_result(req_id, &r).await;
-        Some(r)
+        Some(finish_permission_click(flow, handles, &click, reply, &proof, clicked_body, cached).await)
     }
 }
 
@@ -1488,310 +905,6 @@ fn log_unshowable_auto_accept(p: &crate::backend::types::PermissionRequest) {
 pub(crate) const AUTOACCEPT_RECEIPT: &str =
     "🔄 已开启自动授权：后续权限请求将自动批准（卡片无法完整显示的也会批准）";
 
-/// The Interaction Receipt for a permission decision (ADR-0038, rule 4):
-/// `✅ 已允许一次：⚡ 执行 Shell 命令 \`ls -la\``. The target comes from the
-/// block being resolved, so the residue always names what it resolved. It
-/// carries no clock: the decision happens in cola's world, and a cola time in
-/// the same `· HH:MM` costume as the server-stamped panels would mix two
-/// clocks on one card (#183 follow-up). Its timeline position already places
-/// it between what the Host could see and what followed.
-fn permission_receipt(target: &str, reply: &str) -> String {
-    let line = match reply {
-        once @ ("once" | "always") => {
-            let prefix = if once == "once" {
-                "✅ 已允许一次"
-            } else {
-                "✅ 已始终允许"
-            };
-            if target.is_empty() {
-                prefix.to_string()
-            } else {
-                format!("{prefix}：{target}")
-            }
-        }
-        _ => return receipt_line(DENIED_PREFIX, target),
-    };
-    clip::clip(&line).cut(SurfaceBudget::chars(RECEIPT_MAX_CHARS))
-}
-
-/// Name the Session on a rebuilt standalone card (issue #815). The title was
-/// captured when the card was first sent and persisted with its surface record,
-/// so a repaint reproduces the same identity line without a `session_info` read
-/// — and without depending on which builder this rebuild used.
-fn name_surface(
-    flow: &RequestFlow,
-    card: &mut serde_json::Value,
-    req_id: &str,
-    session_id: &str,
-    directory: &str,
-) {
-    let title = flow.standalone_session_title(req_id);
-    crate::feishu::card::question::name_session(
-        card,
-        session_id,
-        directory,
-        Some(title.as_str()).filter(|title| !title.is_empty()),
-    );
-}
-
-/// Build the second step's confirmation card from the summary the fallback
-/// card already showed. The summary is the standalone record's, so the two
-/// steps cannot disagree about the target. Returns `None` when no record backs
-/// the click (a stale card from before the request was surfaced).
-#[allow(clippy::too_many_arguments)] // the routing triple, decision and copy context
-async fn fallback_confirmation_card(
-    flow: &RequestFlow,
-    req_id: &str,
-    session_id: &str,
-    directory: &str,
-    decision: &str,
-    surface: crate::backend::types::PermissionDecision,
-    always_supported: bool,
-    target_digest: Option<u64>,
-    loss: FallbackLoss,
-) -> Option<serde_json::Value> {
-    let summary = flow.sent_cards.lock().await.get(req_id)?.summary.clone();
-    if summary.is_empty() {
-        return None;
-    }
-    let mut card = crate::feishu::card::question::build_fallback_permission_confirm_card(
-        session_id,
-        req_id,
-        directory,
-        &summary,
-        target_digest?,
-        decision,
-        surface,
-        always_supported,
-        loss,
-    );
-    name_surface(flow, &mut card, req_id, session_id, directory);
-    Some(card)
-}
-
-/// The confirmation card's two facts from the first-step click: the decision
-/// being confirmed and the surface it belongs to (issue #1094 — the Cancel
-/// callback must keep an Explicit request Explicit).
-fn confirm_decision(value: &serde_json::Value) -> (&'static str, crate::backend::types::PermissionDecision) {
-    let decision = match value.get("decision").and_then(|v| v.as_str()) {
-        Some("always") => "always",
-        _ => "once",
-    };
-    let surface = crate::backend::types::PermissionDecision::from_callback_key(
-        value.get("permission_decision").and_then(|v| v.as_str()),
-    );
-    (decision, surface)
-}
-
-/// Re-read a request whose surface digest did not parse (a card from an older
-/// build, or a malformed callback) and rebuild an actionable fallback card with
-/// a fresh digest. This keeps a legacy card from ending on a buttonless ack.
-#[allow(clippy::too_many_arguments)]
-async fn rebuild_fallback_from_server(
-    flow: &RequestFlow,
-    handles: &FlowHandles,
-    req_id: &str,
-    directory: Option<&str>,
-    session_id: &str,
-    host: &Option<String>,
-    loss: FallbackLoss,
-    inline: bool,
-) -> CardActionResult {
-    // A failed read must not replace the only surface with a buttonless
-    // result: keep the controls and let the toast ask for a retry.
-    let Some(dir) = directory else {
-        return failed_result_card(
-            true,
-            "无法校验该权限请求的目标，未批准；请重试。",
-            "无法校验目标，未批准",
-        );
-    };
-    let listed = crate::bridge::bounded_call(
-        "permission fallback: list pending",
-        flow.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed),
-        handles.backend.clone().for_directory(dir).list_permissions(),
-    )
-    .await;
-    match listed {
-        Some(Ok(perms)) => match perms.iter().find(|p| p.request_id == req_id) {
-            Some(p) => {
-                recover_from_risk_mismatch(
-                    flow, handles, p, dir, session_id, host, req_id, loss, false, inline,
-                )
-                .await
-            }
-            None => already_handled_result("权限", inline, "该权限已处理"),
-        },
-        Some(Err(e)) => {
-            tracing::warn!("permission {req_id}: could not verify its target: {e}");
-            failed_result_card(
-                true,
-                "无法校验该权限请求的目标，未批准；请重试。",
-                "无法校验目标，未批准",
-            )
-        }
-        None => {
-            tracing::warn!("permission {req_id}: verifying its target timed out; not approved");
-            failed_result_card(
-                true,
-                "无法校验该权限请求的目标，未批准；请重试。",
-                "无法校验目标，未批准",
-            )
-        }
-    }
-}
-
-/// Answer a risk confirmation (or a summary allow) whose surface proof no
-/// longer matches the re-read request. The ack replaces the clicked card with a
-/// FRESH fallback card — all four controls, the new target's summary and digest,
-/// and (when the target changed) a note saying so. Nothing is replied or
-/// claimed, so the request stays actionable and the user can confirm again
-/// (ADR-0102 / #1013).
-#[allow(clippy::too_many_arguments)] // the click context is the helper's whole point
-async fn recover_from_risk_mismatch(
-    flow: &RequestFlow,
-    handles: &FlowHandles,
-    p: &crate::backend::types::PermissionRequest,
-    dir: &str,
-    session_id: &str,
-    host: &Option<String>,
-    req_id: &str,
-    loss: FallbackLoss,
-    changed: bool,
-    inline: bool,
-) -> CardActionResult {
-    let target_summary = describe_permission_target_summary(p);
-    // The changed-target note is ephemeral to the card that says it: the
-    // stored summary (which seeds the next confirmation) stays clean.
-    let stored_summary =
-        crate::feishu::card::question::fallback_permission_summary(&target_summary, loss, false);
-    let card_summary =
-        crate::feishu::card::question::fallback_permission_summary(&target_summary, loss, changed);
-    let digest = patterns_target_digest(p);
-    // Refresh the standalone record once. `set_standalone` stamps the owning
-    // client scope, so the empty placeholder here is not persisted as-is.
-    let sent = {
-        let mut cards = flow.sent_cards.lock().await;
-        cards.get_mut(req_id).map(|entry| {
-            entry.summary = stored_summary.clone();
-            entry.clone()
-        })
-    };
-    let had_sent = sent.is_some();
-    if let Some(sent) = sent {
-        flow.surfaces.set_standalone(
-            req_id,
-            crate::bridge::surfaces::StandaloneSurface {
-                client_id: String::new(),
-                kind: InteractionKind::Permission,
-                message_id: sent.message_id,
-                summary: stored_summary,
-                directory: sent.directory,
-                session_id: sent.session_id,
-                session_title: sent.session_title,
-            },
-        );
-    }
-    tracing::warn!(
-        "permission {req_id}: the surface's target proof no longer matches the pending request; \
-         rebuilding the fallback card without approving or rejecting"
-    );
-    let toast = if changed {
-        "目标已变化，请查看新的确认卡片".to_string()
-    } else {
-        "请查看新的确认卡片".to_string()
-    };
-    if inline {
-        // The old controls live on a streaming card: post a NEW standalone card
-        // first (the ack must not replace the streaming card), then withdraw the
-        // old block. A failed post leaves the old block live and retryable.
-        if !flow.post_fallback_card(handles, p, dir, loss, changed).await {
-            return failed_result_card(true, "无法发送新的权限卡片，请重试。", "无法发送新的权限卡片");
-        }
-        let req = PendingRequest::Permission(p.clone());
-        if !flow
-            .withdraw_block_for_fallback(handles, &req, host.as_deref())
-            .await
-        {
-            // The new card is the actionable surface; the old block may still
-            // be clickable, which the next sweep/click will recover again.
-            tracing::warn!(
-                "permission {req_id}: the replacement fallback card landed but its old block \
-                 could not be withdrawn"
-            );
-        }
-        return CardActionResult {
-            // The ack leaves the streaming card in place (its block now carries
-            // the move receipt when the withdrawal landed); the new fallback
-            // card is its own message.
-            card: None,
-            toast: Some(toast),
-        };
-    }
-    if !had_sent {
-        // A rebuilt fallback with no standalone record would otherwise loop:
-        // its next allow has no summary to seed the confirmation. Post a fresh
-        // card (and its record) instead of acking an unusable one.
-        if flow.post_fallback_card(handles, p, dir, loss, changed).await {
-            return CardActionResult {
-                card: None,
-                toast: Some(toast),
-            };
-        }
-        return failed_result_card(true, "无法发送新的权限卡片，请重试。", "无法发送新的权限卡片");
-    }
-    let mut card = crate::feishu::card::question::build_fallback_permission_card(
-        session_id,
-        req_id,
-        dir,
-        &card_summary,
-        p.always_supported,
-        p.decision,
-        digest,
-        loss,
-    );
-    name_surface(flow, &mut card, req_id, session_id, dir);
-    CardActionResult {
-        card: Some(card),
-        toast: Some(toast),
-    }
-}
-
-/// The Interaction Receipt for a resolved question:
-/// `✅ 已回答：Which color should I use? Red；Which size? L` — each question's
-/// own text (not its short header) with the answers chosen for it; a skipped
-/// slot reads 未作答. `answers[i]` is the finalized selection for field `i`
-/// (`None` = never answered); option values render as their display labels.
-///
-/// The text is clipped per question so several fit the one-line residue, but it
-/// still says what was asked: a Codex question's header is a 12-character label
-/// (`Color`), which alone would leave the reader unable to tell what the card
-/// had just answered.
-fn question_receipt(
-    questions: &[crate::backend::types::QuestionInfo],
-    answers: &[Option<Vec<String>>],
-) -> String {
-    let parts: Vec<String> = questions
-        .iter()
-        .enumerate()
-        .map(|(i, qi)| {
-            let label = crate::feishu::card::question::question_label(qi, 40);
-            match answers
-                .get(i)
-                .and_then(|slot| slot.as_ref())
-                .filter(|a| !a.is_empty())
-            {
-                Some(values) => format!("{label} {}", qi.display_values(values).join("、")),
-                None => format!("{label} （未作答）"),
-            }
-        })
-        .collect();
-    if parts.is_empty() {
-        return "✅ 已回答".to_string();
-    }
-    clip::clip(&format!("✅ 已回答：{}", parts.join("；"))).cut(SurfaceBudget::chars(RECEIPT_MAX_CHARS))
-}
-
 /// Compact one-line target for a permission's receipt: the action plus the
 /// first pattern (or the edited file for edit/patch) — what the decision was
 /// about, for when the position alone cannot say (a sub-task child's block has
@@ -1847,46 +960,6 @@ pub(crate) fn permission_receipt_target(
     }
 }
 
-/// Build the right standalone question surface for a request: the ordinary
-/// Question card, or the directory-owned Location Form card (ADR-0103). One
-/// chooser, so every rebuild (first surface, partial answer, a resumed
-/// question) cannot pick a different shape.
-fn question_surface(
-    flow: &RequestFlow,
-    req: &crate::backend::types::QuestionRequest,
-    directory: &str,
-    paint: &crate::bridge::question::QuestionPaint,
-) -> serde_json::Value {
-    let mut card = if req.is_location() {
-        crate::feishu::card::question::build_location_form_card(
-            req,
-            directory,
-            &paint.display,
-            &paint.done,
-            paint.open,
-            &paint.drafts,
-        )
-    } else {
-        crate::feishu::card::question::build_question_card(
-            &req.title,
-            &req.id,
-            &req.session_id,
-            &req.questions,
-            directory,
-            &paint.display,
-            &paint.done,
-            paint.open,
-            &paint.drafts,
-        )
-    };
-    // A standalone question card names its Session (issue #815): a first
-    // surface has no record yet, so this writes the hash+directory line and the
-    // send path renames it with the title it read; every later rebuild finds
-    // the persisted title here.
-    name_surface(flow, &mut card, &req.id, &req.session_id, directory);
-    card
-}
-
 /// Answer one auto-accepted permission with the ordinary "once" reply and
 /// record the outcome. Extracted from `PermissionKind::prepare` so the
 /// auto-accept decision and the reply keep one home each.
@@ -1926,33 +999,24 @@ async fn auto_accept_permission(
     }
 }
 
-/// Rebuild a fallback card from the click's own callback. The callback carries
-/// the decision it was rendered with, so a rebuild cannot re-introduce a
-/// control the surface withheld (issue #1094).
-#[allow(clippy::too_many_arguments)] // the callback's routing triple and its paint — #1094
-fn fallback_card_from_callback(
-    value: &serde_json::Value,
-    session_id: &str,
+/// Name the Session on a rebuilt standalone card (issue #815). The title was
+/// captured when the card was first sent and persisted with its surface record,
+/// so a repaint reproduces the same identity line without a `session_info` read
+/// — and without depending on which builder this rebuild used.
+pub(super) fn name_surface(
+    flow: &RequestFlow,
+    card: &mut serde_json::Value,
     req_id: &str,
-    directory: Option<&str>,
-    summary: &str,
-    always_supported: bool,
-    digest: u64,
-    loss: FallbackLoss,
-) -> serde_json::Value {
-    let decision = crate::backend::types::PermissionDecision::from_callback_key(
-        value.get("permission_decision").and_then(|v| v.as_str()),
-    );
-    crate::feishu::card::question::build_fallback_permission_card(
+    session_id: &str,
+    directory: &str,
+) {
+    let title = flow.standalone_session_title(req_id);
+    crate::feishu::card::question::name_session(
+        card,
         session_id,
-        req_id,
-        directory.unwrap_or(""),
-        summary,
-        always_supported,
-        decision,
-        digest,
-        loss,
-    )
+        directory,
+        Some(title.as_str()).filter(|title| !title.is_empty()),
+    );
 }
 
 /// The standalone permission card for one request: its body (with the
@@ -1974,21 +1038,6 @@ fn permission_card(
         p.decision,
         summary_digest,
     )
-}
-
-/// The directory a permission click answers in: the callback's when it has
-/// one, else the session's own (a card from before the directory rode it).
-async fn action_directory(directory: Option<&str>, handles: &FlowHandles, session_id: &str) -> String {
-    match directory {
-        Some(directory) => directory.to_string(),
-        None => handles
-            .sessions
-            .store
-            .lock()
-            .await
-            .directory_for_session(session_id)
-            .unwrap_or_default(),
-    }
 }
 
 /// The question kind: remembers the full request (via the flow, to rebuild
@@ -2206,871 +1255,68 @@ impl RequestKind for QuestionKind {
         clicked: Option<&str>,
         scope: crate::backend::types::RequestScope,
     ) -> Option<CardActionResult> {
-        let location_form = scope == crate::backend::types::RequestScope::Location;
-        match reply {
-            // "answer" = an option click (single-select replaces, multi-select
-            // toggles). "custom" = a typed custom answer from the form — a
-            // multi-select ADDS it to the toggled set (single-select custom
-            // answers flow through "answer" as before). "confirm" = the
-            // per-question 确定该题 button of a multi-select: locks the toggled
-            // set (empty allowed — "不选") into the final answer.
-            "answer" | "custom" | "confirm" => {
-                let index = value.get("question_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let answer = value
-                    .get("answer")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                // "confirm" carries no typed answer (the selection is already
-                // recorded); every other reply needs one. A blank custom
-                // submission is a common accident and gets an explicit hint; a
-                // blank option click (malformed/stale payload) stays silent.
-                if answer.is_empty() && reply != "confirm" {
-                    if reply == "custom" {
-                        return Some(CardActionResult {
-                            card: None,
-                            toast: Some("请输入自定义答案".to_string()),
-                        });
-                    }
-                    return None;
-                }
-                // A request is submitted ONLY when every question has an answer
-                // (`reply_question` expects all of them).
-                if flow.is_answered(&handles.requests, req_id).await {
-                    // Finalized before (double-click): re-serve the winning
-                    // click's result, falling back to the generic ack while it
-                    // is still in flight.
-                    return Some(
-                        flow.answered_result(req_id)
-                            .await
-                            .unwrap_or_else(|| question_replay_card(inline)),
-                    );
-                }
-                // #130: no state entry means the request is no longer ours —
-                // never reply against a request cola can no longer see.
-                if let Some(result) = flow.question_gate(req_id, directory, inline).await {
-                    return Some(result);
-                }
-                // The state must still be live: a gone entry means the card is
-                // stale (raced a sweep or a settle). Never a silent no-op.
-                let fetched = flow
-                    .with_question_state(req_id, |state| (state.len(), state.is_multi(index)))
-                    .await;
-                let Some((n, multi)) = fetched else {
-                    return Some(flow.missing_question_result(directory, inline).await);
-                };
-                // "custom"/"confirm" only exist on multi-select questions.
-                if (reply == "custom" || reply == "confirm") && !multi {
-                    return None;
-                }
-                // Multi-select answers compose in the SEPARATE toggles slot;
-                // the answers slot holds only FINAL answers (single-select
-                // clicks, confirmed multi-selects). The separation is what lets
-                // a multi-select stay open while the user keeps toggling, without
-                // ever auto-submitting mid-composition.
-                let mutated = flow
-                    .with_question_state(req_id, |state| {
-                        let revision = state.revision();
-                        let mut outcome = None;
-                        if multi {
-                            // Read the selection BEFORE mutating so the toast can
-                            // tell add from remove, and a deduped custom from a
-                            // fresh one.
-                            let selected = state.toggle_selected(index, &answer);
-                            match reply {
-                                "custom" => {
-                                    outcome = Some(if selected {
-                                        MultiOutcome::Duplicate
-                                    } else {
-                                        MultiOutcome::Added
-                                    });
-                                    state.record_append(index, &answer);
-                                }
-                                // A stale card may re-confirm an already-done
-                                // question (re-render hasn't removed the button
-                                // yet, and other questions remain open); `confirm`
-                                // is a no-op then, never overwriting the locked
-                                // answer with the (now-empty) toggles slot.
-                                "confirm" => state.confirm(index),
-                                _ => {
-                                    outcome = Some(if selected {
-                                        MultiOutcome::Removed
-                                    } else {
-                                        MultiOutcome::Added
-                                    });
-                                    state.record_toggle(index, &answer);
-                                }
-                            }
-                        } else {
-                            state.record_answer(index, &answer);
-                        }
-                        let count = state.merge().0;
-                        let mutated = state.revision() != revision;
-                        (count, state.paint(), outcome, mutated)
-                    })
-                    .await;
-                let Some((answered_count, paint, outcome, mutated)) = mutated else {
-                    return Some(flow.missing_question_result(directory, inline).await);
-                };
-                // A Location Form's live card is not repainted by a restart
-                // (that would wipe typed text), so persist what its controls
-                // now show: the restored state must submit exactly the visible
-                // selection (ADR-0103).
-                if location_form && mutated {
-                    flow.persist_location_form_partial(req_id).await;
-                }
-                if answered_count == n {
-                    // All questions answered → claim the request and submit.
-                    // The claim is atomic: a click that loses the race re-serves
-                    // the winning result instead of replying again.
-                    if !flow.try_mark_answered(&handles.requests, req_id).await {
-                        return Some(
-                            flow.answered_result(req_id)
-                                .await
-                                .unwrap_or_else(|| question_replay_card(inline)),
-                        );
-                    }
-                    // The claim does not pin the state: re-validate so a sweep
-                    // racing the claim cannot submit an empty snapshot.
-                    let Some(snapshot) = flow.question_snapshot(req_id).await else {
-                        return Some(
-                            flow.missing_after_claim(&handles.requests, req_id, directory, inline)
-                                .await,
-                        );
-                    };
-                    let answers =
-                        crate::backend::types::build_form_answers(&snapshot.fields, &snapshot.answers);
-                    // A resolving click reserves its receipt's position BEFORE the
-                    // backend reply (issue #1023): content a render delivers while the
-                    // reply is in flight must sort after the receipt, not above it.
-                    let reservation = Turn::reserve_interaction_cut(
-                        &handles.cards,
-                        host.as_deref().unwrap_or(session_id),
-                        req_id,
-                    )
-                    .await;
-                    if let Some(r) = settle_question_reply(
-                        flow,
-                        &handles.cards,
-                        &handles.requests,
-                        req_id,
-                        self.label(),
-                        reply_question_scoped(
-                            &handles.backend,
-                            session_id,
-                            req_id,
-                            Some(&answers),
-                            directory,
-                            scope,
-                        )
-                        .await,
-                        reservation,
-                        inline,
-                        host,
-                        session_id,
-                        clicked,
-                        false,
-                        scope,
-                    )
-                    .await
-                    {
-                        return Some(r);
-                    }
-                    tracing::info!(
-                        "Question answered: {} session={} -> {:?}",
-                        req_id,
-                        value.get("session_id").and_then(|v| v.as_str()).unwrap_or(""),
-                        answers
-                    );
-                    let cached = resolve_blocks(
-                        flow,
-                        &handles.cards,
-                        &handles.requests,
-                        host,
-                        session_id,
-                        Origin::Click { clicked },
-                        &[req_id.to_string()],
-                        Residue::PerBlock(&|_| question_receipt(&snapshot.fields, &snapshot.answers)),
-                    )
-                    .await;
-                    let mut r = result_card(
-                        "✅ 已回答",
-                        "green",
-                        &qa_completion_body(&snapshot.fields, &snapshot.answers),
-                    );
-                    // This click answered the last question: a claimed snapshot
-                    // must repaint (or, when its liveness check is unknown, must
-                    // not keep dead buttons).
-                    r.toast = Some("已回答".to_string());
-                    settle_ack(&handles.cards, host, session_id, inline, cached, &mut r).await;
-                    // Re-served verbatim to a losing double-click.
-                    flow.remember_answered_result(req_id, &r).await;
-                    Some(r)
-                } else if !mutated {
-                    // A duplicate or stale click changed nothing, and a rebuild
-                    // would recreate the open box from the server's draft. It
-                    // must still answer — but only the settlement above needs
-                    // to run for a click that DID change the state.
-                    return Some(CardActionResult {
-                        card: None,
-                        toast: Some(action_toast(reply, n - answered_count, outcome)),
-                    });
-                } else if inline {
-                    // Inline: the ack carries the clicked card with the updated
-                    // display state (已选/✅ markers) — the mechanism that
-                    // reliably refreshes the clicked card after a callback; a
-                    // PATCH around the callback leaves it on its pre-answer
-                    // state. The clicked card is refreshed through its handle
-                    // when one is known, so the update lands even on a card
-                    // that is no longer the accumulator's current card.
-                    let req = flow.question_request(req_id).await;
-                    let card = match req {
-                        Some(req) => {
-                            refresh_question_block(
-                                &handles.cards,
-                                host,
-                                session_id,
-                                clicked,
-                                req_id,
-                                &req,
-                                directory.unwrap_or(""),
-                                flow,
-                            )
-                            .await
-                        }
-                        None => None,
-                    };
-                    let r = CardActionResult {
-                        card: match card {
-                            Some(card) => Some(card),
-                            None => ack_inline_card(&handles.cards, host, session_id).await,
-                        },
-                        toast: Some(action_toast(reply, n - answered_count, outcome)),
-                    };
-                    Some(r)
-                } else {
-                    // Still questions left: return an updated card that shows the
-                    // answered ones as done and the rest open.
-                    let remaining = n - answered_count;
-                    let req = flow.question_request(req_id).await;
-                    let Some(req) = req else {
-                        return Some(flow.missing_question_result(directory, inline).await);
-                    };
-                    let card = question_surface(flow, &req, directory.unwrap_or(""), &paint);
-                    let mut r = CardActionResult {
-                        card: Some(card),
-                        toast: None,
-                    };
-                    r.toast = Some(action_toast(reply, remaining, outcome));
-                    Some(r)
-                }
-            }
-            // A switch between questions (issue #917 part 3): the folded
-            // question's 作答这道题 button is a form SUBMIT, so the text in the
-            // open question's box arrives with it. Record every input the
-            // submit carried as its question's draft, open the target, and
-            // repaint — the new open question's box is seeded from that draft,
-            // so switching never loses what the Host typed.
-            "open" => {
-                let target = value.get("question_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                if flow.is_answered(&handles.requests, req_id).await {
-                    return Some(
-                        flow.answered_result(req_id)
-                            .await
-                            .unwrap_or_else(|| question_replay_card(inline)),
-                    );
-                }
-                // #130: same gate as "answer" — a state-less click must not
-                // repaint against a request cola can no longer see.
-                if let Some(result) = flow.question_gate(req_id, directory, inline).await {
-                    return Some(result);
-                }
-                let switched = flow
-                    .with_question_state(req_id, |state| {
-                        let drafts = draft_inputs(value);
-                        // A switch rides the box it was submitted with, so it is
-                        // honoured only while that box is still the open one: two
-                        // taps racing on the pre-switch card (both carrying Q0's
-                        // text) must not let the older one overwrite the newer
-                        // choice once it lands last.
-                        // Which box the switch rode: the button name carries it
-                        // (a submit may deliver no `form_value` at all), and the
-                        // payload's input name is the fallback for a card
-                        // rendered before that segment existed.
-                        let from = value
-                            .get("from_index")
-                            .and_then(|v| v.as_u64())
-                            .map(|i| i as usize)
-                            .or_else(|| drafts.first().map(|(index, _)| *index));
-                        let stale = match from {
-                            // The box it rides is no longer the open question.
-                            Some(from) => state.open() != Some(from),
-                            // No box at all: a boolean question's switch carries
-                            // none. Fine unless the question open NOW renders a
-                            // typed box — repainting would recreate it and erase
-                            // what the Host is typing.
-                            None => state.open().is_some_and(|open| {
-                                state
-                                    .request()
-                                    .questions
-                                    .get(open)
-                                    .is_some_and(crate::feishu::card::question::renders_typed_input)
-                            }),
-                        };
-                        if stale {
-                            return SwitchApplied::Stale;
-                        }
-                        // A submit that carries a form payload WITHOUT the box
-                        // it rode had that box emptied: record the clear, or the
-                        // old draft would be seeded back. A callback with no
-                        // `form_value` at all is a value-only client (ADR-0094),
-                        // which never carried the text — clearing would erase a
-                        // draft that client did not touch.
-                        let carries_form = value.get("form_value").is_some();
-                        if let Some(from) = from
-                            && carries_form
-                            && !drafts.iter().any(|(index, _)| *index == from)
-                        {
-                            state.record_draft(from, "");
-                        }
-                        for (index, text) in drafts {
-                            state.record_draft(index, text);
-                        }
-                        if state.switch_open(target) {
-                            SwitchApplied::Opened
-                        } else {
-                            SwitchApplied::Refused
-                        }
-                    })
-                    .await;
-                let Some(switched) = switched else {
-                    return Some(flow.missing_question_result(directory, inline).await);
-                };
-                // The open question (and any draft the submit carried) is part
-                // of the card's visible state; persist it for the restart
-                // re-adoption, which must not repaint the card (ADR-0103).
-                if location_form {
-                    flow.persist_location_form_partial(req_id).await;
-                }
-                let Some(req) = flow.question_request(req_id).await else {
-                    return Some(flow.missing_question_result(directory, inline).await);
-                };
-                // The paint is read AFTER the mutation, never carried across the
-                // awaits: a concurrent answer that landed in between must not be
-                // overwritten by this click's older view (ADR-0094).
-                let paint = flow
-                    .with_question_state(req_id, |state| state.paint())
-                    .await
-                    .unwrap_or_else(|| crate::bridge::question::QuestionPaint::blank(req.questions.len()));
-                let toast = switch_toast(target, switched, &paint.done);
-                // A dropped switch (stale, already answered, already open)
-                // repaints only when nothing can be lost: with no typed box open
-                // the repaint is what lets a card whose ack Feishu discarded
-                // catch up. While a box IS open it must not — the rebuild would
-                // seed it from the server's draft and erase what the client
-                // alone holds.
-                let typed_box_open =
-                    crate::feishu::card::question::open_index(req.questions.len(), &paint.done, paint.open)
-                        .and_then(|open| req.questions.get(open))
-                        .is_some_and(crate::feishu::card::question::renders_typed_input);
-                if matches!(switched, SwitchApplied::Refused | SwitchApplied::Stale) && typed_box_open {
-                    return Some(CardActionResult {
-                        // A refused switch may still have recorded its draft.
-                        card: None,
-                        toast: Some(toast),
-                    });
-                }
-                if inline {
-                    let card = refresh_question_block(
-                        &handles.cards,
-                        host,
-                        session_id,
-                        clicked,
-                        req_id,
-                        &req,
-                        directory.unwrap_or(""),
-                        flow,
-                    )
-                    .await;
-                    return Some(CardActionResult {
-                        card: match card {
-                            Some(card) => Some(card),
-                            None => ack_inline_card(&handles.cards, host, session_id).await,
-                        },
-                        toast: Some(toast),
-                    });
-                }
-                let card = question_surface(flow, &req, directory.unwrap_or(""), &paint);
-                Some(CardActionResult {
-                    card: Some(card),
-                    toast: Some(toast),
-                })
-            }
-            "submit" => {
-                // Finalize with whatever was answered (empty for the rest).
-                if flow.is_answered(&handles.requests, req_id).await {
-                    return Some(
-                        flow.answered_result(req_id)
-                            .await
-                            .unwrap_or_else(|| question_replay_card(inline)),
-                    );
-                }
-                // #130: same gate as "answer" — a state-less click must not
-                // blind-reply. Placed before the claim so a gated click leaves
-                // no answered mark behind.
-                if let Some(result) = flow.question_gate(req_id, directory, inline).await {
-                    return Some(result);
-                }
-                // Atomic claim: a click that loses the race re-serves the
-                // winning result.
-                if !flow.try_mark_answered(&handles.requests, req_id).await {
-                    return Some(
-                        flow.answered_result(req_id)
-                            .await
-                            .unwrap_or_else(|| question_replay_card(inline)),
-                    );
-                }
-                // The claim does not pin the state: re-validate so a sweep
-                // racing the claim cannot turn this into a blind reply.
-                let Some(snapshot) = flow.question_snapshot(req_id).await else {
-                    return Some(
-                        flow.missing_after_claim(&handles.requests, req_id, directory, inline)
-                            .await,
-                    );
-                };
-                let answers = crate::backend::types::build_form_answers(&snapshot.fields, &snapshot.answers);
-                // A resolving click reserves its receipt's position BEFORE the
-                // backend reply (issue #1023): content a render delivers while the
-                // reply is in flight must sort after the receipt, not above it.
-                let reservation = Turn::reserve_interaction_cut(
-                    &handles.cards,
-                    host.as_deref().unwrap_or(session_id),
-                    req_id,
-                )
-                .await;
-                if let Some(r) = settle_question_reply(
-                    flow,
-                    &handles.cards,
-                    &handles.requests,
-                    req_id,
-                    self.label(),
-                    reply_question_scoped(
-                        &handles.backend,
-                        session_id,
-                        req_id,
-                        Some(&answers),
-                        directory,
-                        scope,
-                    )
-                    .await,
-                    reservation,
-                    inline,
-                    host,
-                    session_id,
-                    clicked,
-                    false,
-                    scope,
-                )
-                .await
-                {
-                    return Some(r);
-                }
-                tracing::info!(
-                    "Question submitted: {} session={} -> {:?}",
-                    req_id,
-                    value.get("session_id").and_then(|v| v.as_str()).unwrap_or(""),
-                    answers
-                );
-                let cached = resolve_blocks(
-                    flow,
-                    &handles.cards,
-                    &handles.requests,
-                    host,
-                    session_id,
-                    Origin::Click { clicked },
-                    &[req_id.to_string()],
-                    Residue::PerBlock(&|_| question_receipt(&snapshot.fields, &snapshot.answers)),
-                )
-                .await;
-                let mut r = result_card(
-                    "✅ 已回答",
-                    "green",
-                    &qa_completion_body(&snapshot.fields, &snapshot.answers),
-                );
-                r.toast = Some("已提交".to_string());
-                settle_ack(&handles.cards, host, session_id, inline, cached, &mut r).await;
-                // Re-served verbatim to a losing double-click.
-                flow.remember_answered_result(req_id, &r).await;
-                Some(r)
-            }
-            // 「稍后」: withdraw the card WITHOUT declining (ADR-0103). The form
-            // stays pending; only the explicit 「取消」 reject settles it. No
-            // timer ever auto-declines. The dismissal is persisted, so a later
-            // sweep or a restart does not push the card again until a reopen
-            // clears it.
-            "defer" => {
-                if !location_form {
-                    return None;
-                }
-                if flow.is_answered(&handles.requests, req_id).await {
-                    return Some(
-                        flow.answered_result(req_id)
-                            .await
-                            .unwrap_or_else(|| question_replay_card(inline)),
-                    );
-                }
-                if let Some(result) = flow.question_gate(req_id, directory, inline).await {
-                    return Some(result);
-                }
-                // Take the SAME atomic claim an answer/cancel takes, so a
-                // defer racing a reply cannot withdraw a card that is being
-                // settled (and leave it claiming "still pending" forever).
-                if !flow.try_mark_answered(&handles.requests, req_id).await {
-                    // The winner may still be in flight. Do NOT claim it was
-                    // answered: a defer can abort and leave the form pending,
-                    // so the truthful answer is "processing, retry".
-                    return Some(
-                        flow.answered_result(req_id)
-                            .await
-                            .unwrap_or_else(|| CardActionResult {
-                                card: None,
-                                toast: Some("正在处理，请稍后重试".to_string()),
-                            }),
-                    );
-                }
-                // The claim does not pin the state: re-validate so a sweep
-                // racing the click cannot withdraw a vanished request.
-                let Some(req) = flow.question_request(req_id).await else {
-                    return Some(
-                        flow.missing_after_claim(&handles.requests, req_id, directory, inline)
-                            .await,
-                    );
-                };
-                let card = crate::feishu::card::question::build_location_form_deferred_card(
-                    req.server.as_deref(),
-                    req.message.as_deref(),
-                );
-                // The durable dismissal is written BEFORE the replacement card
-                // is PATCHed, so a terminal card can never sit over a record
-                // that still says pushed: the record is what a restart and
-                // `/mcp` trust (ADR-0103). A failed record write keeps the
-                // live card answerable; a failed card write leaves the form
-                // reopenable. The dismissal makes 「稍后」 survive a restart.
-                // The owning directory is required for the record's prune
-                // predicate: fall back to the remembered one rather than
-                // persisting an empty directory (which cannot be mapped).
-                let owner_dir = match directory {
-                    Some(dir) if !dir.is_empty() => dir.to_string(),
-                    _ => flow.question_dir(req_id).await.unwrap_or_default(),
-                };
-                let committed = flow
-                    .defer_standalone_surface(handles, req_id, &owner_dir, &card, clicked)
-                    .await;
-                // A defer is not an answer: release the claim so a reopened
-                // (or still-clickable) card can answer later.
-                flow.unmark_answered(&handles.requests, req_id).await;
-                if committed {
-                    // The dismissal is committed, so the form is no longer a
-                    // waiting push even when the card PATCH failed or timed
-                    // out: release the pin now, bounded so it cannot spend the
-                    // callback's ack budget; a timed-out release is retried by
-                    // the next sweep, which no longer sees the sent-card
-                    // record.
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(DEFER_PIN_RELEASE_TIMEOUT_MS),
-                        handles.waits.message_pins.release(&handles.platform, req_id),
-                    )
-                    .await;
-                }
-                // The ack card is the clicked card's write: a card PATCH issued
-                // inside a card-action handler is overwritten when the
-                // callback's own ack lands without a card (Feishu restores the
-                // pre-click card), which is why every 稍后 PATCH before this
-                // change flashed the grey card for ~300 ms and then put the form
-                // straight back. `defer_standalone_surface` therefore PATCHes
-                // only a tracked card that is not the clicked one. Only a
-                // COMMITTED dismissal may be painted: a failed record write
-                // leaves the live card fully answerable.
-                return Some(CardActionResult {
-                    card: committed.then(|| card.clone()),
-                    toast: Some(if committed {
-                        "已稍后处理".to_string()
-                    } else {
-                        "稍后处理未完成，请重试".to_string()
-                    }),
-                });
-            }
-            "reject" => {
-                if flow.is_answered(&handles.requests, req_id).await {
-                    return Some(flow.answered_result(req_id).await.unwrap_or_else(|| {
-                        let mut r = result_card("🚫 已拒绝回答", "red", "已拒绝回答 AI 的问题。");
-                        if inline {
-                            r.card = None;
-                        }
-                        r
-                    }));
-                }
-                // #130: same gate as "answer" — a state-less click must not
-                // blind-reply. Placed before the claim so a gated click leaves
-                // no answered mark behind.
-                if let Some(result) = flow.question_gate(req_id, directory, inline).await {
-                    return Some(result);
-                }
-                // Atomic claim: a click that loses the race re-serves the
-                // winning result.
-                if !flow.try_mark_answered(&handles.requests, req_id).await {
-                    return Some(flow.answered_result(req_id).await.unwrap_or_else(|| {
-                        let mut r = result_card("🚫 已拒绝回答", "red", "已拒绝回答 AI 的问题。");
-                        if inline {
-                            r.card = None;
-                        }
-                        r
-                    }));
-                }
-                // The claim does not pin the state: re-validate so a sweep
-                // racing the claim cannot reject against a vanished request.
-                if !flow.question_state_live(req_id).await {
-                    return Some(
-                        flow.missing_after_claim(&handles.requests, req_id, directory, inline)
-                            .await,
-                    );
-                }
-                // A resolving click reserves its receipt's position BEFORE the
-                // backend reply (issue #1023): content a render delivers while the
-                // reply is in flight must sort after the receipt, not above it.
-                let reservation = Turn::reserve_interaction_cut(
-                    &handles.cards,
-                    host.as_deref().unwrap_or(session_id),
-                    req_id,
-                )
-                .await;
-                if let Some(r) = settle_question_reply(
-                    flow,
-                    &handles.cards,
-                    &handles.requests,
-                    req_id,
-                    self.label(),
-                    reply_question_scoped(&handles.backend, session_id, req_id, None, directory, scope).await,
-                    reservation,
-                    inline,
-                    host,
-                    session_id,
-                    clicked,
-                    true,
-                    scope,
-                )
-                .await
-                {
-                    return Some(r);
-                }
-                tracing::info!("Question rejected: {}", req_id);
-                let cached = resolve_blocks(
-                    flow,
-                    &handles.cards,
-                    &handles.requests,
-                    host,
-                    session_id,
-                    Origin::Click { clicked },
-                    &[req_id.to_string()],
-                    Residue::PerBlock(&denied_receipt),
-                )
-                .await;
-                let mut r = result_card("🚫 已拒绝回答", "red", "已拒绝回答 AI 的问题。");
-                r.toast = Some("已拒绝回答".to_string());
-                settle_ack(&handles.cards, host, session_id, inline, cached, &mut r).await;
-                // Re-served verbatim to a losing double-click.
-                flow.remember_answered_result(req_id, &r).await;
-                Some(r)
-            }
+        let click = QuestionClick {
+            session_id,
+            req_id,
+            reply,
+            value,
+            directory,
+            inline,
+            host,
+            clicked,
+            scope,
+            kind: self.label(),
+            location_form: scope == crate::backend::types::RequestScope::Location,
+        };
+        match click.reply {
+            "answer" | "custom" | "confirm" => answer_question_click(flow, handles, &click).await,
+            "open" => open_question_click(flow, handles, &click).await,
+            "submit" => submit_question_click(flow, handles, &click).await,
+            "defer" => defer_question_click(flow, handles, &click).await,
+            "reject" => reject_question_click(flow, handles, &click).await,
             _ => None,
         }
     }
 }
 
-/// The typed drafts a switch submit carried. The card's one input is named
-/// `custom_<question index>`, so the name itself says which question the text
-/// belongs to — a stale card that was showing a different question open cannot
-/// misfile the draft into the wrong slot.
-fn draft_inputs(value: &serde_json::Value) -> Vec<(usize, &str)> {
-    let Some(form) = value.get("form_value").and_then(|v| v.as_object()) else {
-        return Vec::new();
-    };
-    form.iter()
-        .filter_map(|(name, text)| {
-            let index = name.strip_prefix("custom_")?.parse::<usize>().ok()?;
-            Some((index, text.as_str()?))
-        })
-        .collect()
-}
-
-/// What a switch submit did to the request's state.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SwitchApplied {
-    /// The target is now the open question.
-    Opened,
-    /// The target is finalized, out of range, or was already open — only a stale
-    /// card or a double tap can ask for those.
-    Refused,
-    /// The submit came from a box that is no longer the open question: an older
-    /// tap landed after a newer one, so it is dropped and the newer choice
-    /// stands.
-    Stale,
-}
-
-/// Toast for a switch click: names the question now open, or says why nothing
-/// moved.
-fn switch_toast(target: usize, applied: SwitchApplied, done: &[bool]) -> String {
-    match applied {
-        SwitchApplied::Opened => format!("已切到第 {} 题", target + 1),
-        SwitchApplied::Stale => "已按最新的选择更新".to_string(),
-        // An index past the end can only come from a stale card: it names no
-        // question, so it cannot be called answered.
-        SwitchApplied::Refused if target >= done.len() => "这张卡片已过期".to_string(),
-        SwitchApplied::Refused if done.get(target).copied().unwrap_or(false) => "这道题已经答完".to_string(),
-        SwitchApplied::Refused => format!("已经停在第 {} 题", target + 1),
-    }
-}
-
-/// Apply a question reply's outcome to the guard and the in-flight state:
-/// - `Ok`: the reply landed — drop the request's remembered state and return
-///   `None` (the caller renders its completion card).
-/// - 404: resolved elsewhere — drop the state, remember the neutral card (so a
-///   losing click re-serves it) and return it.
-/// - other: genuine failure — keep the state, roll the claim back for a retry,
-///   and return the failure card.
-#[allow(clippy::too_many_arguments)] // the click context is what the helper settles
-async fn settle_question_reply(
+/// Build the right standalone question surface for a request: the ordinary
+/// Question card, or the directory-owned Location Form card (ADR-0103). One
+/// chooser, so every rebuild (first surface, partial answer, a resumed
+/// question) cannot pick a different shape.
+pub(super) fn question_surface(
     flow: &RequestFlow,
-    cards: &CardsHandle,
-    requests: &RequestsHandle,
-    req_id: &str,
-    kind: &str,
-    result: crate::error::Result<()>,
-    reservation: Option<u64>,
-    inline: bool,
-    host: &Option<String>,
-    session_id: &str,
-    clicked: Option<&str>,
-    cancel: bool,
-    scope: crate::backend::types::RequestScope,
-) -> Option<CardActionResult> {
-    let location_form = scope == crate::backend::types::RequestScope::Location;
-    match result {
-        Ok(()) => {
-            flow.remove_question(req_id).await;
-            flow.sent_cards.lock().await.remove(req_id);
-            flow.surfaces.remove_standalone(req_id);
-            // A settled Location Form must not leave a record behind: while a
-            // listing lags, that record would suppress a fresh card (or show
-            // 已推送 with no card). No-op for a session-backed request.
-            flow.surfaces.remove_location_form(req_id);
-            None
-        }
-        Err(e) if e.is_not_found() => {
-            tracing::info!("Question already resolved: {}", e);
-            flow.remove_question(req_id).await;
-            flow.sent_cards.lock().await.remove(req_id);
-            flow.surfaces.remove_standalone(req_id);
-            flow.surfaces.remove_location_form(req_id);
-            // The click found the request gone: leave the neutral "handled
-            // elsewhere" receipt on the clicked card, carried in the ack like
-            // any other resolution (ADR-0038, rules 3+4).
-            let cached = resolve_blocks(
-                flow,
-                cards,
-                requests,
-                host,
-                session_id,
-                Origin::Click { clicked },
-                &[req_id.to_string()],
-                Residue::PerBlock(&handled_elsewhere_receipt),
-            )
-            .await;
-            let mut r = already_handled_result(kind, inline, "该问题已处理");
-            settle_ack(cards, host, session_id, inline, cached, &mut r).await;
-            flow.remember_answered_result(req_id, &r).await;
-            Some(r)
-        }
-        Err(e) if location_form => {
-            // A Location Form's 404 is ALWAYS retryable (the wire cannot tell
-            // a wrong location from a cancelled pooled loser), and every other
-            // failure is retryable too: the card, its surface and the
-            // pushed/dismissed record survive, and only a complete sweep that
-            // no longer lists the form withdraws it. Keep the clicked card
-            // (no replacement) and say the answer did not land.
-            tracing::warn!("location form reply did not land ({}): {}", req_id, e);
-            flow.unmark_answered(requests, req_id).await;
-            if let Some(token) = reservation {
-                Turn::forget_interaction_reservation(
-                    cards,
-                    host.as_deref().unwrap_or(session_id),
-                    req_id,
-                    token,
-                )
-                .await;
-            }
-            Some(CardActionResult {
-                card: None,
-                toast: Some(if cancel {
-                    "取消未送达，请稍后重试".to_string()
-                } else {
-                    "答复未送达，请稍后重试".to_string()
-                }),
-            })
-        }
-        Err(e) => {
-            tracing::error!("question reply failed: {}", e);
-            flow.unmark_answered(requests, req_id).await;
-            if let Some(token) = reservation {
-                Turn::forget_interaction_reservation(
-                    cards,
-                    host.as_deref().unwrap_or(session_id),
-                    req_id,
-                    token,
-                )
-                .await;
-            }
-            Some(failed_result_card(
-                inline,
-                "该问题处理失败，请重试。",
-                "处理失败，请重试",
-            ))
-        }
-    }
-}
-
-/// Route a question reply/cancel to the instance owning the session. The card
-/// carries the owning directory (ADR-0010) and the form's session id (V2's
-/// session-scoped reply routes); without the directory the reply can't be
-/// routed, so surface the failure instead of guessing at the server cwd
-/// instance.
-async fn reply_question_scoped(
-    backend: &Arc<dyn crate::backend::Backend>,
-    session_id: &str,
-    req_id: &str,
-    answers: Option<&[crate::backend::types::FormAnswer]>,
-    directory: Option<&str>,
-    scope: crate::backend::types::RequestScope,
-) -> crate::error::Result<()> {
-    let Some(dir) = directory else {
-        return Err(crate::error::BridgeError::OpenCode(
-            "question card carries no directory".into(),
-        ));
+    req: &crate::backend::types::QuestionRequest,
+    directory: &str,
+    paint: &crate::bridge::question::QuestionPaint,
+) -> serde_json::Value {
+    let mut card = if req.is_location() {
+        crate::feishu::card::question::build_location_form_card(
+            req,
+            directory,
+            &paint.display,
+            &paint.done,
+            paint.open,
+            &paint.drafts,
+        )
+    } else {
+        crate::feishu::card::question::build_question_card(
+            &req.title,
+            &req.id,
+            &req.session_id,
+            &req.questions,
+            directory,
+            &paint.display,
+            &paint.done,
+            paint.open,
+            &paint.drafts,
+        )
     };
-    let backend = backend.clone().for_directory(dir);
-    // A Location Form has no Session: its route carries the owning directory
-    // and the generation's own location placeholder, so the adapter owns both
-    // (ADR-0103). The bridge never reads the wire sentinel.
-    if scope == crate::backend::types::RequestScope::Location {
-        return match answers {
-            Some(answers) => backend.reply_location_form(req_id, answers).await,
-            None => backend.reject_location_form(req_id).await,
-        };
-    }
-    match answers {
-        Some(answers) => backend.reply_question(session_id, req_id, answers).await,
-        None => backend.reject_question(session_id, req_id).await,
-    }
+    // A standalone question card names its Session (issue #815): a first
+    // surface has no record yet, so this writes the hash+directory line and the
+    // send path renames it with the title it read; every later rebuild finds
+    // the persisted title here.
+    name_surface(flow, &mut card, &req.id, &req.session_id, directory);
+    card
 }
 
 /// How much of a permission's explanatory `reason` the card shows. The reason
@@ -3281,32 +1527,11 @@ pub(crate) fn permission_overflow(
     (rendered_permission_chars(p) > PERMISSION_BODY_MAX_CHARS).then_some(PermissionOverflow::Body)
 }
 
-/// The result body for a click that ran no verification read (a rejection).
-///
-/// The surface the click landed on decides what it showed: a standalone card
-/// contributes its own summary, an inline block its one-line receipt target
-/// under the callback's display label, and a click with neither falls back to
-/// the label. The source is chosen by surface, never by the text's shape (a
-/// heredoc target contains newlines but is still a one-line summary).
-fn unverified_result_body(
-    display_label: &str,
-    on_standalone: bool,
-    standalone_summary: Option<&str>,
-    block_target: Option<&str>,
-) -> String {
-    let summary = standalone_summary.filter(|summary| !summary.is_empty());
-    if on_standalone && let Some(summary) = summary {
-        return summary.to_string();
-    }
-    if let Some(target) = block_target.filter(|target| !target.is_empty()) {
-        return format!("{display_label}：{target}");
-    }
-    summary.map_or_else(|| display_label.to_string(), str::to_string)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::request::permission_click::{fallback_card_from_callback, unverified_result_body};
+    use crate::bridge::request::question_click::{SwitchApplied, question_receipt, switch_toast};
 
     fn perm(action: &str, metadata: serde_json::Value) -> crate::backend::types::PermissionRequest {
         crate::backend::types::PermissionRequest {
