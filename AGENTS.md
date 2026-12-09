@@ -95,8 +95,9 @@ one-liners below keep only what the code cannot teach.
   [`codex-request-ids`](docs/agents/pitfalls.md#codex-request-ids).
 - **`attach`** — one store, many clients: attach to whatever `opencode serve` is
   on the default store, never a private data dir, and Basic auth needs both
-  username and password; a foreground V2 server with `OPENCODE_SERVER_PASSWORD`
-  set can probe inconclusive (#763). Detail: [`attach`](docs/agents/pitfalls.md#attach).
+  username and password; a foreground V2 server ignores
+  `OPENCODE_SERVER_USERNAME`, so the probe retries once as `opencode`.
+  Detail: [`attach`](docs/agents/pitfalls.md#attach).
 - **`ws-lifecycle`** — frames are binary protobuf (pbbp2), so answer ping with
   pong and keep a read timeout, **ack every event** (an unacked callback shows
   「目标回调服务超时」 and re-delivery never stops), and dedupe at-least-once
