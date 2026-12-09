@@ -1,5 +1,13 @@
 # Dual-generation OpenCode support: one generation-blind seam, generation strategies behind it
 
+> **Amended 2026-12-10 (#763)**: a *reachable* but unclassified probe is
+> repeated once as `opencode` before it is called inconclusive — V2 ignores
+> `OPENCODE_SERVER_USERNAME`, so the environment-derived username discovery has
+> to use would 401 against a foreground V2 server. The rule below that "an
+> inconclusive probe is never guessed at" still holds: this is one more
+> observation, not a guess, and the first probe's evidence wins when the retry
+> does not classify.
+
 ## Context
 
 V2 is the current OpenCode protocol (`/api`-only); V1 (the unprefixed routes) is
@@ -80,3 +88,15 @@ before HTTP answers, and V2 answers 503 while it migrates — within a bounded
 budget; a child that exited fails the spawn immediately. An inconclusive spawn
 leaves the live child recorded and cola serverless, exactly like an
 inconclusive attach: the reconnect loop attaches once the probe classifies.
+
+## Amendment (2026-12-10): a reachable 401 gets one second observation
+
+"Never guessed at" still stands, but one inconclusive answer is not one
+conclusion. A V2 server started in the foreground inherits its environment's
+`OPENCODE_SERVER_USERNAME`, which discovery must use because the generation is
+unknown until the probe — and V2 ignores that variable, answering 401 to any
+username but `opencode` (#763). `resolve_candidate_over` therefore repeats a
+*reachable*, unclassified probe once with the default username, over the same
+client, and keeps the retry only when it classifies; otherwise the first
+probe's evidence is the one reported. A V1 server with a custom username
+classifies on the first probe, so the common path still costs one request.

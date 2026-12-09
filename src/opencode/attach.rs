@@ -9,7 +9,11 @@
 //! An inconclusive probe returns its evidence as an error: the caller stays
 //! serverless and Lazy Start / the reconnect scan retries later. A generation
 //! is never guessed (spec #364 §2).
-
+//!
+//! One retry precedes that conclusion: when an inconclusive probe was
+//! authenticated with an environment-derived username, it is repeated once as
+//! `opencode` (#763), because V2 ignores `OPENCODE_SERVER_USERNAME` entirely and
+//! answers 401 to anything else.
 use crate::config::GenerationOverride;
 use crate::opencode::generation::{self, ProbeOutcome};
 use crate::opencode::strategy::Generation;
@@ -45,8 +49,37 @@ pub(crate) async fn resolve_candidate_over(
     candidate: &ServerCandidate,
     generation_override: GenerationOverride,
 ) -> Result<ResolvedServer, String> {
-    let probe = generation::probe_transport(transport).await;
+    let probe = probe_candidate(transport, candidate).await;
     resolve_probe(candidate, generation_override, probe)
+}
+
+/// Probe the candidate, retrying once as the default username when the
+/// environment-derived one may be the reason the answer was inconclusive
+/// (#763). Only a *reachable* but unclassified server is retried: an unreachable
+/// one would just cost a second timeout, and a classified one already named its
+/// generation.
+async fn probe_candidate(transport: &Transport, candidate: &ServerCandidate) -> ProbeOutcome {
+    let probe = generation::probe_transport(transport).await;
+    if !needs_default_username_retry(candidate, &probe) {
+        return probe;
+    }
+    tracing::debug!(
+        "probing {} again as `{DEFAULT_SERVER_USERNAME}`: the discovered username `{}` may be V1-only ({})",
+        candidate.url(),
+        candidate.username,
+        probe.evidence
+    );
+    let retry = generation::probe_transport_as(transport, DEFAULT_SERVER_USERNAME, &candidate.password).await;
+    // The retry is evidence only when it classifies. Otherwise the first probe's
+    // line is what the attach actually saw, and it stays the one reported.
+    if retry.generation.is_some() { retry } else { probe }
+}
+
+/// Whether the probe is worth repeating as [`DEFAULT_SERVER_USERNAME`]: an
+/// inconclusive answer from a server that did answer, over a username discovery
+/// took from the environment.
+fn needs_default_username_retry(candidate: &ServerCandidate, probe: &ProbeOutcome) -> bool {
+    probe.generation.is_none() && probe.reachable && candidate.username != DEFAULT_SERVER_USERNAME
 }
 
 /// The decision half of [`resolve_candidate_over`], split out so the override
@@ -84,7 +117,7 @@ mod tests {
     use crate::bridge::test_support::{assert_line_level, capture_logs, level_count};
     use crate::opencode::discovery::ServerClass;
     use crate::opencode::strategy::Generation;
-    use crate::test_http::TestHttpServer;
+    use crate::test_http::{DynamicResponse, TestHttpServer};
 
     fn candidate(port: u16, username: &str, password: &str) -> ServerCandidate {
         ServerCandidate {
@@ -270,9 +303,164 @@ mod tests {
         assert!(!error.contains("attach-secret"), "the credential leaked: {error}");
     }
 
+    /// #763: discovery takes a foreground V2 server's `OPENCODE_SERVER_USERNAME`
+    /// from the process environment, but V2 ignores it and answers 401 to any
+    /// username but `opencode`. The probe retries once as the default username,
+    /// so the server attaches instead of being reported as unreachable.
+    #[tokio::test]
+    async fn a_poisoned_username_still_attaches_to_a_v2_foreground_server() {
+        let server = TestHttpServer::start().await;
+        server.route_dynamic("GET", "/api/info", |request| {
+            if basic_auth_username(request.header("authorization")).as_deref()
+                == Some(DEFAULT_SERVER_USERNAME)
+            {
+                DynamicResponse::new(200, "application/json", v2_info_body())
+            } else {
+                DynamicResponse::new(401, "application/json", r#"{"error":"Unauthorized"}"#)
+            }
+        });
+        let candidate = candidate(server_port(&server), "admin", "attach-secret");
+        let transport = no_proxy_transport(&server, "admin", "attach-secret");
+
+        let (resolved, logs) = capture_logs(async {
+            resolve_candidate_over(&transport, &candidate, GenerationOverride::Auto).await
+        })
+        .await;
+        let resolved = resolved.expect("a poisoned environment must not defeat the attach");
+
+        assert_eq!(resolved.generation, Generation::V2);
+        assert_eq!(resolved.username, DEFAULT_SERVER_USERNAME);
+        assert_eq!(
+            server.request_count(),
+            2,
+            "one probe as the env username, one as opencode"
+        );
+        assert_eq!(
+            basic_auth_username(server.requests()[1].header("authorization")).as_deref(),
+            Some(DEFAULT_SERVER_USERNAME),
+            "the retry must authenticate as the username V2 actually accepts"
+        );
+        assert!(
+            assert_line_level(&logs, "Attached to OpenCode server", "INFO").contains("generation=v2"),
+            "the retry's classification is the attach evidence"
+        );
+        assert!(
+            !logs.contains("attach-secret"),
+            "the credential must never reach the log: {logs}"
+        );
+    }
+
+    /// A V1 server honours `OPENCODE_SERVER_USERNAME`, so its first probe
+    /// classifies and there is no second one: the retry costs nothing on the
+    /// path that never needed it.
+    #[tokio::test]
+    async fn a_v1_custom_username_classifies_on_the_first_probe_with_no_retry() {
+        let server = TestHttpServer::start().await;
+        server.route_dynamic("GET", "/api/info", |request| {
+            if basic_auth_username(request.header("authorization")).as_deref() == Some("admin") {
+                DynamicResponse::new(200, "text/html", "<!doctype html><title>OpenCode</title>")
+            } else {
+                DynamicResponse::new(401, "application/json", r#"{"error":"Unauthorized"}"#)
+            }
+        });
+        let candidate = candidate(server_port(&server), "admin", "attach-secret");
+        let transport = no_proxy_transport(&server, "admin", "attach-secret");
+
+        let resolved = resolve_candidate_over(&transport, &candidate, GenerationOverride::Auto)
+            .await
+            .expect("a classified V1 probe attaches");
+
+        assert_eq!(resolved.generation, Generation::V1);
+        assert_eq!(resolved.username, "admin", "V1 keeps the server's own username");
+        assert_eq!(server.request_count(), 1, "a classified probe is not repeated");
+    }
+
+    /// The retry is evidence only when it classifies: when both probes stay
+    /// inconclusive, the attach reports the FIRST one — what the discovered
+    /// credentials actually saw.
+    #[tokio::test]
+    async fn an_inconclusive_retry_keeps_the_first_probes_evidence() {
+        let server = TestHttpServer::start().await;
+        server.route_dynamic("GET", "/api/info", |request| {
+            if basic_auth_username(request.header("authorization")).as_deref()
+                == Some(DEFAULT_SERVER_USERNAME)
+            {
+                DynamicResponse::new(200, "application/json", r#"{"ok":true}"#)
+            } else {
+                DynamicResponse::new(503, "text/plain", "migrating")
+            }
+        });
+        let candidate = candidate(server_port(&server), "admin", "attach-secret");
+        let transport = no_proxy_transport(&server, "admin", "attach-secret");
+
+        let error = resolve_candidate_over(&transport, &candidate, GenerationOverride::Auto)
+            .await
+            .expect_err("neither probe classifies");
+
+        assert!(
+            error.contains("503"),
+            "the first probe's evidence must survive: {error}"
+        );
+        assert!(
+            !error.contains("not a V2 info envelope"),
+            "the retry's inconclusive line is not evidence: {error}"
+        );
+        assert_eq!(server.request_count(), 2);
+    }
+
+    /// The gate in front of the retry: only a reachable, unclassified probe
+    /// over an env-derived username is worth a second request.
+    #[test]
+    fn only_an_inconclusive_probe_over_an_env_username_is_retried() {
+        let inconclusive = ProbeOutcome {
+            generation: None,
+            reachable: true,
+            evidence: "GET http://localhost:49374/api/info -> 401 (credentials rejected)".into(),
+        };
+        assert!(needs_default_username_retry(
+            &candidate(49374, "admin", "pw"),
+            &inconclusive
+        ));
+
+        assert!(
+            !needs_default_username_retry(&candidate(49374, DEFAULT_SERVER_USERNAME, "pw"), &inconclusive),
+            "the default username has no alternative to try"
+        );
+
+        let unreachable = ProbeOutcome {
+            generation: None,
+            reachable: false,
+            evidence: "GET http://localhost:49374/api/info failed: connection refused".into(),
+        };
+        assert!(
+            !needs_default_username_retry(&candidate(49374, "admin", "pw"), &unreachable),
+            "an unreachable server would only cost a second timeout"
+        );
+
+        let classified = v2_probe();
+        assert!(
+            !needs_default_username_retry(&candidate(49374, "admin", "pw"), &classified),
+            "a classified probe already named its generation"
+        );
+    }
+
     /// The fake server's listening port, as the scan would report it.
     fn server_port(server: &TestHttpServer) -> u16 {
         crate::config::port_from_url(&server.base_url()).expect("the fake server URL has a port")
+    }
+
+    /// V2's info envelope, as `GET /api/info` serves it.
+    fn v2_info_body() -> &'static str {
+        r#"{"version":"2.0.18","pid":4242,"urls":["http://localhost:4096"]}"#
+    }
+
+    /// The username half of a Basic `Authorization` header value.
+    fn basic_auth_username(header: Option<&str>) -> Option<String> {
+        use base64::Engine;
+        let encoded = header?.strip_prefix("Basic ")?;
+        let decoded = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+        let text = String::from_utf8(decoded).ok()?;
+        text.split_once(':').map(|(username, _)| username.to_string())
     }
 
     /// A transport pointing at the fake server with the env proxy disabled, so

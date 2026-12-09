@@ -166,9 +166,9 @@ fn default_data_home() -> std::path::PathBuf {
 /// lineage, because the generation is not known until the candidate is probed.
 /// It is the effective username **only** on V1: a V2 server ignores
 /// `OPENCODE_SERVER_USERNAME` and always accepts `opencode` (spec #364 §2), so
-/// [`super::attach::resolve_probe`] drops an env-derived username once the
-/// candidate classifies as V2 — and the probe itself is authenticated with this
-/// value first, which is #763.
+/// the probe asks with this value first and retries once as `opencode` when
+/// that answers inconclusively ([`super::attach::resolve_candidate_over`],
+/// #763); a V2 attachment carries `opencode` either way.
 fn username_from_env(env: &[String]) -> String {
     env.iter()
         .find_map(|kv| kv.strip_prefix("OPENCODE_SERVER_USERNAME="))

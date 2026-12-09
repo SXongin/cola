@@ -80,8 +80,28 @@ impl ProbeOutcome {
 /// loopback (the wire-test pattern, ADR-0031).
 pub(crate) async fn probe_transport(transport: &Transport) -> ProbeOutcome {
     let url = transport.url(INFO_PATH);
+    probe_with(transport.client().get(&url), &url).await
+}
+
+/// [`probe_transport`] with an explicit Basic pair in place of the client's
+/// baked-in one (#763). The client — and the proxy policy the attach path chose
+/// for it — stays the same; only the credentials change, so a retry can never
+/// route a discovered server's password somewhere the first probe would not.
+pub(crate) async fn probe_transport_as(
+    transport: &Transport,
+    username: &str,
+    password: &str,
+) -> ProbeOutcome {
+    let url = transport.url(INFO_PATH);
+    let request = transport.client().get(&url).basic_auth(username, Some(password));
+    probe_with(request, &url).await
+}
+
+/// The one request behind both probe entry points: bound the whole exchange
+/// (connect + body) and classify the answer.
+async fn probe_with(request: reqwest::RequestBuilder, url: &str) -> ProbeOutcome {
     let attempt = async {
-        let response = transport.client().get(&url).send().await?;
+        let response = request.send().await?;
         let status = response.status().as_u16();
         let content_type = response
             .headers()
@@ -98,7 +118,7 @@ pub(crate) async fn probe_transport(transport: &Transport) -> ProbeOutcome {
             ProbeOutcome::unreachable(format!("GET {url} timed out after {}s", PROBE_TIMEOUT.as_secs()))
         }
         Ok(Err(e)) => ProbeOutcome::unreachable(format!("GET {url} failed: {e}")),
-        Ok(Ok((status, content_type, body))) => classify(status, content_type.as_deref(), &body, &url),
+        Ok(Ok((status, content_type, body))) => classify(status, content_type.as_deref(), &body, url),
     }
 }
 
