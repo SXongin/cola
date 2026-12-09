@@ -1372,106 +1372,9 @@ impl ServerLifecycle for CodexLifecycle {
             }
         };
         let mut probe = ProbeThread::new(client.connection().clone(), directory.clone());
-        let mut inbound = client.connection().inbound();
         let cwd = directory.to_string_lossy().to_string();
-
-        let outcome = tokio::time::timeout(TURN_PROBE_TIMEOUT, async {
-            let thread = client
-                .threads()
-                .start(Some(&cwd), crate::codex::threads::ThreadModel::default())
-                .await
-                .map_err(|error| format!("could not create a probe thread: {error}"))?;
-            let thread_id = thread.id.clone();
-            probe.set_thread(thread_id.clone());
-            // Name it as cola's own diagnostic; a failure here is cosmetic.
-            let _ = tokio::time::timeout(
-                TURN_PROBE_CLEANUP_TIMEOUT,
-                client.connection().request(
-                    "thread/name/set",
-                    json!({ "threadId": thread_id, "name": TURN_PROBE_THREAD_NAME }),
-                ),
-            )
-            .await;
-
-            let started = client
-                .connection()
-                .request(
-                    "turn/start",
-                    json!({
-                        "threadId": thread_id,
-                        "input": [{
-                            "type": "text",
-                            "text": TURN_PROBE_PROMPT,
-                            "text_elements": [],
-                        }],
-                    }),
-                )
-                .await
-                .map_err(|error| format!("the server refused `turn/start`: {error}"))?;
-            let turn_id = started
-                .pointer("/turn/id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            if !turn_id.is_empty() {
-                probe.set_turn(turn_id.clone());
-            }
-
-            loop {
-                match inbound.recv().await {
-                    Ok(Inbound::Notification { method, params, .. }) if method == "error" => {
-                        if params.get("threadId").and_then(Value::as_str) != Some(thread_id.as_str())
-                            || !turn_matches(&params, &turn_id)
-                        {
-                            continue;
-                        }
-                        let message = params
-                            .pointer("/error/message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown error");
-                        if params.get("willRetry").and_then(Value::as_bool).unwrap_or(false) {
-                            return Err(format!(
-                                "the configured provider cannot complete a turn (the server will \
-                                 retry): {message}"
-                            ));
-                        }
-                        return Err(format!("the turn failed: {message}"));
-                    }
-                    Ok(Inbound::Notification { method, params, .. }) if method == "turn/completed" => {
-                        if params.get("threadId").and_then(Value::as_str) != Some(thread_id.as_str()) {
-                            continue;
-                        }
-                        let Some(turn) = params.get("turn") else {
-                            continue;
-                        };
-                        let id = turn.get("id").and_then(Value::as_str).unwrap_or_default();
-                        if !id.is_empty() && !turn_id.is_empty() && id != turn_id {
-                            continue;
-                        }
-                        let status = turn.get("status").and_then(Value::as_str).unwrap_or("unknown");
-                        if status == "completed" {
-                            return Ok(format!(
-                                "the configured provider completed a turn (thread {thread_id})"
-                            ));
-                        }
-                        let error = turn
-                            .get("error")
-                            .and_then(|error| error.get("message"))
-                            .and_then(Value::as_str);
-                        return Err(match error {
-                            Some(message) => format!("the turn ended as {status}: {message}"),
-                            None => format!("the turn ended as {status}"),
-                        });
-                    }
-                    Ok(Inbound::Closed) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        return Err("the connection closed before the turn completed".to_string());
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Ok(_) => continue,
-                }
-            }
-        })
-        .await;
+        let outcome =
+            tokio::time::timeout(TURN_PROBE_TIMEOUT, run_probe_turn(&client, &mut probe, &cwd)).await;
 
         let stop_turn = !matches!(&outcome, Ok(Ok(_)));
         let cleanup = probe.finish(stop_turn).await;
@@ -1507,6 +1410,120 @@ impl ServerLifecycle for CodexLifecycle {
         };
         if let Some(client) = client {
             client.release_all(budget).await;
+        }
+    }
+}
+
+/// Create the probe thread, start the probe turn, and wait for its outcome.
+/// The trait method keeps the attach, the budget and the cleanup; this carries
+/// the wire conversation itself, so neither stays over the function budget.
+async fn run_probe_turn(
+    client: &CodexClient,
+    probe: &mut ProbeThread,
+    cwd: &str,
+) -> std::result::Result<String, String> {
+    let mut inbound = client.connection().inbound();
+    let thread = client
+        .threads()
+        .start(Some(cwd), crate::codex::threads::ThreadModel::default())
+        .await
+        .map_err(|error| format!("could not create a probe thread: {error}"))?;
+    let thread_id = thread.id.clone();
+    probe.set_thread(thread_id.clone());
+    // Name it as cola's own diagnostic; a failure here is cosmetic.
+    let _ = tokio::time::timeout(
+        TURN_PROBE_CLEANUP_TIMEOUT,
+        client.connection().request(
+            "thread/name/set",
+            json!({ "threadId": thread_id, "name": TURN_PROBE_THREAD_NAME }),
+        ),
+    )
+    .await;
+
+    let started = client
+        .connection()
+        .request(
+            "turn/start",
+            json!({
+                "threadId": thread_id,
+                "input": [{
+                    "type": "text",
+                    "text": TURN_PROBE_PROMPT,
+                    "text_elements": [],
+                }],
+            }),
+        )
+        .await
+        .map_err(|error| format!("the server refused `turn/start`: {error}"))?;
+    let turn_id = started
+        .pointer("/turn/id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if !turn_id.is_empty() {
+        probe.set_turn(turn_id.clone());
+    }
+    await_probe_completion(&mut inbound, &thread_id, &turn_id).await
+}
+
+/// The probe turn's event loop: the first matching `error` or `turn/completed`
+/// decides, and unrelated traffic is skipped.
+async fn await_probe_completion(
+    inbound: &mut tokio::sync::broadcast::Receiver<Inbound>,
+    thread_id: &str,
+    turn_id: &str,
+) -> std::result::Result<String, String> {
+    loop {
+        match inbound.recv().await {
+            Ok(Inbound::Notification { method, params, .. }) if method == "error" => {
+                if params.get("threadId").and_then(Value::as_str) != Some(thread_id)
+                    || !turn_matches(&params, turn_id)
+                {
+                    continue;
+                }
+                let message = params
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error");
+                if params.get("willRetry").and_then(Value::as_bool).unwrap_or(false) {
+                    return Err(format!(
+                        "the configured provider cannot complete a turn (the server will \
+                         retry): {message}"
+                    ));
+                }
+                return Err(format!("the turn failed: {message}"));
+            }
+            Ok(Inbound::Notification { method, params, .. }) if method == "turn/completed" => {
+                if params.get("threadId").and_then(Value::as_str) != Some(thread_id) {
+                    continue;
+                }
+                let Some(turn) = params.get("turn") else {
+                    continue;
+                };
+                let id = turn.get("id").and_then(Value::as_str).unwrap_or_default();
+                if !id.is_empty() && !turn_id.is_empty() && id != turn_id {
+                    continue;
+                }
+                let status = turn.get("status").and_then(Value::as_str).unwrap_or("unknown");
+                if status == "completed" {
+                    return Ok(format!(
+                        "the configured provider completed a turn (thread {thread_id})"
+                    ));
+                }
+                let error = turn
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str);
+                return Err(match error {
+                    Some(message) => format!("the turn ended as {status}: {message}"),
+                    None => format!("the turn ended as {status}"),
+                });
+            }
+            Ok(Inbound::Closed) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                return Err("the connection closed before the turn completed".to_string());
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Ok(_) => continue,
         }
     }
 }
