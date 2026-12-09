@@ -16,6 +16,10 @@
 > reads the durable Turn Record's anchor and absorbed set, never
 > per-card facts, so a split, a new owner, a restart and LostContact decide the
 > same way. Issues #1282, #1284.
+>
+> **Amended by ADR-0129**: a run the server finalized as `aborted` after a
+> restart is an **Interrupted** step by the aborted-kind rule below, and a
+> server before 2.4.5 that leaves it unfinished still ends `Done`. Issue #1331.
 
 ## Context
 
