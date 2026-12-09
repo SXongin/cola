@@ -1521,9 +1521,15 @@ async fn live_v2_scripted_retry_id_chain() {
     let tool =
         raw_tool_part(&read).unwrap_or_else(|| panic!("the aborted turn carries its tool call: {read:#?}"));
     assert_eq!(tool["state"]["status"], "error", "{tool:#?}");
-    assert_eq!(
-        tool["state"]["error"]["type"], "aborted",
-        "the interrupted tool is recorded as aborted: {tool:#?}"
+    // 2.0.x records the interruption as `error.type = "aborted"`; 2.4.x
+    // re-parents it to `tool.execution` and marks the state
+    // `metadata.interrupted`. The neutral decoder reads the message, not the
+    // type, so both spellings are the same fact.
+    let interrupted = tool["state"]["error"]["type"] == "aborted"
+        || tool["state"]["metadata"]["interrupted"].as_bool() == Some(true);
+    assert!(
+        interrupted,
+        "the interrupted tool is recorded as interrupted: {tool:#?}"
     );
     // The neutral projection the matrix reads: `finish="error"` is a terminal
     // step finish, so the turn reads settled AND carries the abort text.
