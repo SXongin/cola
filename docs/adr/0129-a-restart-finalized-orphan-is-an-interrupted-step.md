@@ -56,7 +56,9 @@ second re-post is a pure no-op. The live chain pins this on 2.4.6
 
 - A Host whose server dies mid-turn on 2.4.5+ ends the card 「⏸ 已中断」 with
   Continue, instead of a ✅ that claimed the Turn completed; silent, with no
-  completion notice.
+  completion notice. **(Narrowed by the 2026-12-09 Amendment below: the crash
+  alone does not end ⏸; the read-only recovery still settles ✅ unless a
+  finalizing touch lands before cola settles the card.)**
 - A Host on 2.4.4 or older keeps the ✅ and the manually re-sent message.
 - The live suite proves the new shape; the old shape has no live evidence
   (unit fixtures still cover the neutral projection), which is the same
