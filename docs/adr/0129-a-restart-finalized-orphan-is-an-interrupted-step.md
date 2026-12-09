@@ -6,9 +6,10 @@
 >
 > **Amended 2026-12-09 (trigger probe)**: the finalizing touch is that
 > session's next prompt — a fresh id works — or a same-id re-post, never the
-> restart and never idle time. cola's recovery does neither, so a normally
-> recovered orphan still ends `Done` (✅); the ⏸ in §Consequences needs the
-> finalization to land before cola settles the card.
+> restart and never idle time; an interrupt alone does not. cola's read-only
+> recovery (reap/follow) issues neither, so a normally recovered orphan still
+> ends `Done` (✅); the ⏸ in §Consequences needs the finalization to land before
+> cola settles the card. The `Unreceived` resume path is outside this claim.
 
 ## Context
 
@@ -72,11 +73,16 @@ measured what issues it, and it narrows the first consequence:
   does not scan open steps at boot;
 - the next **prompt in that session** finalizes it, and a **fresh** id works as
   well as the same-id re-post (this is what the next user message does);
-- cola's normal orphan recovery issues neither: the reap and the follow only
-  read, the V2 `Unreceived` resume (interrupt + resume) applies to a message
-  that never landed, so no orphan row exists for it, and Continue mints a fresh
-  id. The reap/follow settles the unfinished Turn `Complete` → `Done` (✅)
-  before any finalizing touch.
+- an **interrupt alone does not** finalize it (same probe);
+- cola's **read-only** recovery issues no finalizing touch: the reap and the
+  follow only read, so they settle the unfinished Turn `Complete` → `Done` (✅);
+  Continue mints a fresh id, which is a prompt.
+
+The V2 `Unreceived` resume path (`interrupt` + `resume`) is deliberately outside
+this statement. A probe that queued a steer behind the crashed turn found the
+queue gone across the restart (the resume answered 404) and the orphan
+untouched, so it did not reproduce a finalizing resume; whether a queued message
+that survives a restart can finalize an earlier orphan is not measured here.
 
 So the ⏸ ending is reachable when the orphan is finalized *before* cola settles
 the card — for example, another client sends the session's next message inside
