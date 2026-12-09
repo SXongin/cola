@@ -278,7 +278,7 @@ worktree or run `codegraph init -y .` there.
 
 The live suite (ADR-0057) is opt-in: every test is `#[ignore]`-gated and runs one
 generation per test, always in a fresh isolated XDG tree (never the default
-store). The V1 chains need the pinned OpenCode **1.18.31** binary (the one
+store). The V1 chains need the pinned OpenCode V1 binary (the one
 `.github/actions/install-opencode-v1` installs — never V2); CI installs it on
 `PATH` and runs `cargo test --locked -- --ignored live_v1`. The V2 chains need a
 2.x binary, spawned directly with relocated XDG trees; point

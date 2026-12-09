@@ -16,7 +16,7 @@ inputs:
   version:
     description: The pinned OpenCode version. Bumps move this and the SHA256 below together.
     required: false
-    default: 1.18.31
+    default: 1.19.6
 
 runs:
   using: composite
@@ -43,7 +43,7 @@ runs:
     - name: Verify and install
       shell: bash
       env:
-        SHA256: b283e8dbe9e6fc224bb4b79992ce3bd2174b8b7b0c3e7d1b4e6024a1d11edc84
+        SHA256: 8443113b3f3dfebf8b0fa91c4377e5519a62b9231732d9344a5df001e4a852b3
       run: |
         set -euo pipefail
         archive="$HOME/.cache/opencode-v1/opencode-linux-x64-baseline.tar.gz"
