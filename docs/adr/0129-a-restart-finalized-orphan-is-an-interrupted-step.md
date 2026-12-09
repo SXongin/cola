@@ -3,6 +3,12 @@
 > **Amends ADR-0120** (its `Interrupted` enumeration now includes a run the
 > server finalized as `aborted` after a restart) and **ADR-0057**'s V2 pin (the
 > live artifact moves from 2.4.4 to 2.4.6). Issue #1331.
+>
+> **Amended 2026-12-09 (trigger probe)**: the finalizing touch is that
+> session's next prompt — a fresh id works — or a same-id re-post, never the
+> restart and never idle time. cola's recovery does neither, so a normally
+> recovered orphan still ends `Done` (✅); the ⏸ in §Consequences needs the
+> finalization to land before cola settles the card.
 
 ## Context
 
@@ -55,6 +61,31 @@ second re-post is a pure no-op. The live chain pins this on 2.4.6
   trade-off every pin bump makes.
 - The next V2 pin bump inherits a contract where a same-id re-post can change
   exactly one row (the orphan's finalize) before it becomes a pure no-op.
+
+## Amendment
+
+**2026-12-09 — when the finalization actually happens (2.4.6).** The Context
+above reaches it through the same-id re-post; a probe against the pinned binary
+measured what issues it, and it narrows the first consequence:
+
+- after the restart the row stays unfinished through 17 s of idle — the server
+  does not scan open steps at boot;
+- the next **prompt in that session** finalizes it, and a **fresh** id works as
+  well as the same-id re-post (this is what the next user message does);
+- cola's normal orphan recovery issues neither: the reap and the follow only
+  read, the V2 `Unreceived` resume (interrupt + resume) applies to a message
+  that never landed, so no orphan row exists for it, and Continue mints a fresh
+  id. The reap/follow settles the unfinished Turn `Complete` → `Done` (✅)
+  before any finalizing touch.
+
+So the ⏸ ending is reachable when the orphan is finalized *before* cola settles
+the card — for example, another client sends the session's next message inside
+the observation window — not because the server died. The decision stands: a
+finalized orphan is `Interrupted`, never `Error`; only the reachability claim is
+narrowed.
+
+Measured with a scratch copy of the live harness on
+`@opencode/cli-linux-x64@2.4.6`; no committed test pins the trigger yet.
 
 ## References
 
