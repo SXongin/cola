@@ -6232,9 +6232,23 @@ async fn a_failed_child_read_keeps_the_last_fragment_and_grows_its_age() {
     let first_age = activity_age_secs(&first);
 
     // The child read now fails: the fragment stays (same tool, same stored
-    // start) and its age keeps growing with the wall clock.
+    // start) and its age keeps growing with the wall clock. Wait for that
+    // growth rather than sleeping a fixed window — a loaded runner can starve
+    // the sync pass past any chosen sleep, and the invariant is the PATCH, not
+    // the wall time. A successful read cannot satisfy this: the child is
+    // failing from here on, so the row can only keep its last fragment.
     backend.fail_transcript_for("ses_call_sub").await;
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    wait_for_card_update(
+        &platform,
+        "the failed read's fragment growing its age",
+        CardUpdates::Latest,
+        |card| {
+            ledger_activity(card, "· subagent：**review the diff**").is_some_and(|activity| {
+                activity.starts_with("shell ") && activity_age_secs(&activity) > first_age
+            })
+        },
+    )
+    .await;
 
     let card = platform.updated_cards().await.last().cloned().unwrap();
     assert!(
