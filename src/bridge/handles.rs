@@ -553,6 +553,7 @@ impl SessionsHandle {
             if let Some(replaced) = store.pending_for(thread_key) {
                 pending.topic_anchor = replaced.topic_anchor.clone();
                 pending.topic_root = replaced.topic_root.clone();
+                pending.cover_root = replaced.cover_root.clone();
             }
         }
         self.set_pending(pending.clone()).await?;
@@ -590,6 +591,7 @@ impl SessionsHandle {
         if let Some(replaced) = store.pending_for(thread_key) {
             pending.topic_anchor = replaced.topic_anchor.clone();
             pending.topic_root = replaced.topic_root.clone();
+            pending.cover_root = replaced.cover_root.clone();
         }
         let Some(receipt) = store.set_pending_deferred(pending.clone(), deadline)? else {
             // The mutation overran the deadline and was rolled back: the click

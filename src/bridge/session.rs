@@ -564,6 +564,7 @@ impl SessionStore {
         if let Some(replaced) = self.pending_for(&pending.thread_key) {
             pending.topic_anchor = replaced.topic_anchor.clone();
             pending.topic_root = replaced.topic_root.clone();
+            pending.cover_root = replaced.cover_root.clone();
         }
         self.set_pending(pending.clone())?;
         Ok(Some(pending))

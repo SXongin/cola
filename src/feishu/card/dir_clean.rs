@@ -85,6 +85,7 @@ pub fn build_dir_clean_card(
     thread_key: &crate::config::ThreadKey,
     rows: &[DirCleanRow],
     expected_dirs: usize,
+    dirs_digest: u64,
     keyword: &str,
     page: usize,
     clean_page: usize,
@@ -125,6 +126,7 @@ pub fn build_dir_clean_card(
             "keyword": keyword,
             "page": page,
             "expected_dirs": expected_dirs,
+            "dirs_digest": dirs_digest,
         },
     });
     let cancel = json!({

@@ -43,6 +43,20 @@ pub(crate) fn is_gone(directory: &str) -> bool {
     }
 }
 
+/// A stable digest of a directory set (#864): the confirmation carries it so a
+/// same-size swap (one directory recovered, another newly gone) still reports a
+/// changed list. FNV-1a over the sorted paths, NUL-separated.
+pub(crate) fn set_digest(dirs: &BTreeSet<String>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for directory in dirs {
+        for byte in directory.as_bytes().iter().copied().chain(std::iter::once(0)) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    hash
+}
+
 /// The blocking half: stat every directory until `deadline`, returning the gone
 /// ones. The check between stats stops a slow pass even though the caller's
 /// timeout cannot cancel it.

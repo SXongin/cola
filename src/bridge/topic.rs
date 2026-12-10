@@ -109,6 +109,13 @@ pub(crate) async fn open_topic(
 }
 
 /// [`open_topic`]'s transaction body, run inside its `topic` span.
+/// Record a pending topic's cover title in one place (#864): `cover_sent` says
+/// whether a cover card actually exists, which is what lets a later Gone
+/// Directory cleanup patch it.
+async fn record_pending_cover(cards: &CardsHandle, key: &ThreadKey, title: &str, cover_sent: bool) {
+    record_cover_title(cards, &pending_cover_key(key), title, None, cover_sent, true).await;
+}
+
 async fn open_topic_inner(
     handles: &TopicHandles,
     chat_id: &str,
@@ -202,16 +209,16 @@ async fn open_topic_inner(
                 .sessions
                 .new_pending(&topic_key, parts.directory, title);
             pending.topic_anchor = Some(anchor.clone());
-            (pending.topic_root, pending.cover_root) = (Some(topic_root), cover_id.clone());
+            pending.topic_root = Some(topic_root);
+            // Persist the cover id so a restart can still patch this root (#864).
+            pending.cover_root = cover_id.clone();
             pending.worktree = parts.worktree;
             handles.flow.sessions.set_pending(pending).await?;
-            record_cover_title(
+            record_pending_cover(
                 &handles.flow.cards,
-                &pending_cover_key(&topic_key),
+                &topic_key,
                 &parts.display_title,
-                None,
                 cover_id.is_some(),
-                true,
             )
             .await;
             None
@@ -698,6 +705,13 @@ pub(crate) async fn cover_pending_gone(flow: &crate::bridge::handles::FlowHandle
         if let Err(error) = flow.cards.feishu.update_message(root, &card).await {
             tracing::warn!("could not restore the replacement pending's cover: {error}");
         }
+        return;
+    }
+    // The replacement may have materialised while the PATCH was in flight: the
+    // pending is gone, its cover record was claimed under the session id, so
+    // re-render the session's full brief on the same root.
+    if let Some(entry) = flow.sessions.active_entry(&pending.thread_key).await {
+        sync_topic_cover_title(&flow.cards, &flow.sessions, &flow.backend, &entry.session_id).await;
     }
     // The cover-title record is deliberately KEPT. Removing it here races a
     // replacement Pending (which reuses the same key): the replacement would

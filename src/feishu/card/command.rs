@@ -604,7 +604,16 @@ pub(crate) async fn send_dir_clean_card(
     let deadline = tokio::time::Instant::now() + crate::bridge::gone::SWEEP_BUDGET;
     match dir_clean_data(handles, thread_key, deadline).await {
         DirCleanData::Ready { rows, directories } => {
-            let card = super::dir_clean::build_dir_clean_card(thread_key, &rows, directories.len(), "", 1, 1);
+            let set: std::collections::BTreeSet<String> = directories.iter().cloned().collect();
+            let card = super::dir_clean::build_dir_clean_card(
+                thread_key,
+                &rows,
+                directories.len(),
+                crate::bridge::gone::set_digest(&set),
+                "",
+                1,
+                1,
+            );
             handles.flow.platform.reply_card(message_id, &card).await?;
         }
         DirCleanData::Nothing => {

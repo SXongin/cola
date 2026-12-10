@@ -381,17 +381,21 @@ impl App {
         match crate::feishu::card::command::dir_clean_data(&core.command_handles(), thread_key, deadline)
             .await
         {
-            DirCleanData::Ready { rows, directories } => CardActionResult {
-                card: Some(crate::feishu::card::dir_clean::build_dir_clean_card(
-                    thread_key,
-                    &rows,
-                    directories.len(),
-                    keyword,
-                    page,
-                    clean_page,
-                )),
-                toast: None,
-            },
+            DirCleanData::Ready { rows, directories } => {
+                let set: std::collections::BTreeSet<String> = directories.iter().cloned().collect();
+                CardActionResult {
+                    card: Some(crate::feishu::card::dir_clean::build_dir_clean_card(
+                        thread_key,
+                        &rows,
+                        directories.len(),
+                        crate::bridge::gone::set_digest(&set),
+                        keyword,
+                        page,
+                        clean_page,
+                    )),
+                    toast: None,
+                }
+            }
             DirCleanData::Nothing => CardActionResult {
                 card: None,
                 toast: Some("没有需要清理的项".to_string()),
@@ -424,6 +428,7 @@ impl App {
             .get("expected_dirs")
             .and_then(|value| value.as_u64())
             .unwrap_or_default() as usize;
+        let expected_digest = value.get("dirs_digest").and_then(|value| value.as_u64());
         let sessions = core.command_handles().flow.sessions;
         let candidates = match tokio::time::timeout_at(deadline, sessions.gone_candidates()).await {
             Ok(candidates) => candidates,
@@ -446,10 +451,13 @@ impl App {
                 toast: Some(CARD_STORE_TIMEOUT.to_string()),
             };
         };
-        // The card listed `expected` directories; a difference is reported as
-        // "the list changed", never as "recovered": a record may have been
-        // removed elsewhere, and that is not a directory coming back.
-        let changed = expected != still_gone.len();
+        // The set's digest catches a same-size swap too (A recovered while C
+        // became gone), not just a count difference. A card from before the
+        // digest falls back to the count.
+        let changed = match expected_digest {
+            Some(digest) => crate::bridge::gone::set_digest(&still_gone) != digest,
+            None => expected != still_gone.len(),
+        };
         if still_gone.is_empty() {
             return status_card(thread_key, "没有需要清理的项", changed, keyword, page);
         }

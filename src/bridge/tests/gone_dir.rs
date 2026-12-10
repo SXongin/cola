@@ -454,6 +454,84 @@ async fn confirm_patches_the_dead_pendings_topic_cover() {
     .await;
 }
 
+/// Every pending-replacement path that preserves the topic facts must carry the
+/// persisted cover id too, or the restart-safe patch regresses on the replacement.
+#[tokio::test]
+async fn a_replacement_pending_keeps_the_cover_root() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let mut original = crate::bridge::session::PendingEntry::new(key(), fixture.live.clone());
+    original.topic_root = Some("om_root".into());
+    original.cover_root = Some("om_cover".into());
+    seed_pending(&fixture.app, original).await;
+    let sessions = fixture.app.core.command_handles().flow.sessions;
+
+    async fn cover_root(sessions: &crate::bridge::handles::SessionsHandle) -> Option<String> {
+        sessions
+            .pending_for(&key())
+            .await
+            .and_then(|pending| pending.cover_root.clone())
+    }
+
+    // `/dir` and the card pick replace the pending.
+    sessions
+        .declare_pending(&key(), fixture.live.clone(), None)
+        .await
+        .expect("the pending is replaced");
+    assert_eq!(cover_root(&sessions).await.as_deref(), Some("om_cover"));
+    sessions
+        .declare_pending_until(
+            &key(),
+            fixture.live.clone(),
+            None,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("the pending is replaced");
+    assert_eq!(cover_root(&sessions).await.as_deref(), Some("om_cover"));
+
+    // A `/worktree` adjustment replaces it through the epoch-guarded path.
+    let epoch = sessions.pending_epoch_for(&key()).await;
+    let intent = crate::bridge::session::WorktreeIntent {
+        base: "origin/main".into(),
+        base_sha: "0123456789abcdef".into(),
+        slug: "checkout".into(),
+        branch: "feat/checkout".into(),
+        target: format!("{}/checkout", fixture.live),
+        path: None,
+    };
+    sessions
+        .declare_pending_worktree_if_unchanged(&key(), epoch, fixture.live.clone(), None, intent)
+        .await
+        .expect("the pending is replaced");
+    assert_eq!(
+        cover_root(&sessions).await.as_deref(),
+        Some("om_cover"),
+        "the adjusted pending keeps the persisted cover id"
+    );
+}
+
+/// The persisted cover id survives the store's own write/read round trip, which
+/// is what makes the restart path real.
+#[test]
+fn a_pending_cover_root_survives_a_store_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.json");
+    let mut store = crate::bridge::session::SessionStore::new(path.clone()).unwrap();
+    let mut pending = crate::bridge::session::PendingEntry::new(key(), "/gone");
+    pending.cover_root = Some("om_cover".into());
+    store.set_pending(pending).expect("the pending persists");
+    let reloaded = crate::bridge::session::SessionStore::new(path).unwrap();
+    assert_eq!(
+        reloaded
+            .pending_for(&key())
+            .and_then(|pending| pending.cover_root.clone())
+            .as_deref(),
+        Some("om_cover"),
+        "cover_root is in the file, not just in memory"
+    );
+}
+
 /// After a restart the in-memory cover record is gone; the cover id persisted
 /// on the Pending still lets the cleanup patch the root.
 #[tokio::test]
@@ -705,6 +783,128 @@ async fn a_replacement_landing_during_the_cover_patch_is_restored() {
             .get("pending:chat_1:chat_1")
             .is_some(),
         "the record stays with the replacement"
+    );
+}
+
+/// The real topic-opening flow persists the sent cover's id (not just the
+/// cleanup tests' hand-seeded field).
+#[tokio::test]
+async fn opening_a_topic_persists_the_cover_id() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    crate::bridge::topic::open_topic(
+        &fixture.app.topic_handles(),
+        "chat_1",
+        "msg_topic_cmd",
+        crate::bridge::topic::TopicOpening::Fresh {
+            directory: fixture.live.clone(),
+            name: None,
+            worktree: None,
+        },
+    )
+    .await
+    .expect("the topic opens");
+    let topic = ThreadKey::new("chat_1".into(), "omt_created_topic".into());
+    let pending = fixture
+        .app
+        .sessions
+        .lock()
+        .await
+        .pending_for(&topic)
+        .cloned()
+        .expect("a pending is declared");
+    assert_eq!(
+        pending.cover_root.as_deref(),
+        Some("msg_sent"),
+        "the sent cover id is persisted on the pending"
+    );
+}
+
+/// A replacement that has MATERIALISED while the warning PATCH was in flight
+/// gets the session's full brief re-rendered on the same root.
+#[tokio::test]
+async fn a_materialised_replacement_gets_its_brief_back() {
+    let _wd = test_work_dir();
+    let root = tempfile::tempdir().unwrap();
+    let live = root.path().join("live");
+    std::fs::create_dir_all(&live).unwrap();
+    let gone = root.path().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
+    let cfg = test_config(&root.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_sessions(vec![list_session(
+        "ses_live",
+        "在线会话",
+        &live.to_string_lossy(),
+        100,
+    )]);
+    backend.with_session_title("ses_live", "在线会话");
+    let (app, platform) = build_app(cfg, backend).await;
+    app.sessions.lock().await.check_gone_directories = true;
+
+    let mut removed = crate::bridge::session::PendingEntry::new(key(), gone.to_string_lossy());
+    removed.topic_root = Some("om_cover".into());
+    removed.cover_root = Some("om_cover".into());
+    let mut entry = crate::config::SessionEntry::new(key(), "ses_live", live.to_string_lossy());
+    entry.topic_root = Some("om_cover".into());
+    seed_entry(&app, entry).await;
+    app.core.cover_titles.lock().await.insert(
+        "ses_live".into(),
+        crate::bridge::core::CoverTitle {
+            title: "在线会话".into(),
+            model: None,
+            pending: true,
+        },
+    );
+
+    let flow = app.core.command_handles().flow;
+    crate::bridge::topic::cover_pending_gone(&flow, &removed).await;
+
+    let patches = patches_to(&platform, "om_cover").await;
+    assert!(
+        patches.len() >= 2,
+        "the warning and the restored brief are both patched: {patches:?}"
+    );
+    let last = patches.last().expect("the restored brief");
+    assert!(
+        !card_text(last).contains("目录已不存在") && card_text(last).contains("在线会话"),
+        "the materialised session's brief replaces the warning: {}",
+        patches[1]
+    );
+}
+
+/// A same-size change (A recovered while C became gone) is still reported as a
+/// changed list, and only the current dead set is removed.
+#[tokio::test]
+async fn confirm_reports_a_same_size_change() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+    let card = open_confirmation(&fixture).await;
+
+    // A comes back; C becomes a new dead directory.
+    std::fs::create_dir_all(&fixture.gone).unwrap();
+    let new_dead = fixture._root.path().join("new-dead");
+    std::fs::create_dir_all(&new_dead).unwrap();
+    std::fs::remove_dir_all(&new_dead).unwrap();
+    seed_session(&fixture.app, "ses_c", &new_dead.to_string_lossy()).await;
+
+    let result = fixture
+        .app
+        .host_action(button_value(&card, "clean_confirm"))
+        .await
+        .expect("confirm answers");
+    let text = card_text(&result.card.expect("the terminal card"));
+    assert!(text.contains("清单已变化"), "the swap is reported: {text}");
+    let store = fixture.app.sessions.lock().await;
+    assert!(
+        store.entry_for_session("ses_dead").is_some(),
+        "the recovered directory's mapping survives"
+    );
+    assert!(
+        store.entry_for_session("ses_c").is_none(),
+        "the current dead mapping is removed"
     );
 }
 

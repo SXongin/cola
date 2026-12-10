@@ -39,13 +39,16 @@ dead.
   rendered row, and there is no "unchecked" state.
 - **The mark is advisory.** A marked row keeps both buttons and stays
   clickable; `pick`/`topic` re-stat at the click and answer #450's
-  gone-directory ending instead of declaring a Pending Session. A card can be
+  gone-directory ending instead of declaring a Pending Session. A stat that
+  cannot answer (deadline, no free worker slot) refuses the click — unknown is
+  never acted on as live. A card can be
   stale; the click's own check is the authority.
 - **The cleanup is references-only and explicit.** `/dir clean` (the text form)
   and the card's 「清理失效目录」 open a confirmation listing exactly the store's
   mappings and Pendings under gone directories. The confirmation is paginated
-  and its payload carries only a **count** of affected directories, never a
-  path or a session id: the confirm recomputes the set under the store lock
+  and its payload carries only a **count and a digest** of the affected
+  directory set, never a path or a session id (the digest catches a same-size
+  swap that the count cannot): the confirm recomputes the set under the store lock
   (bounded by the click's deadline), re-stats it, reports a changed list
   neutrally (it never claims a directory "recovered": a record may have been
   removed elsewhere instead), and removes the rest in ONE mutation and ONE
@@ -56,7 +59,8 @@ dead.
   is collected (`Turn::collect_waiting`) and its mirror released; each removed
   Pending's pending topic cover is patched, with a few retries, so it stops
   promising 「下一条消息创建」; a replacement pending that lands while that PATCH
-  is in flight gets its own pending cover restored, and the cover-title record is
+  is in flight gets its own pending cover restored — or, if it already
+  materialised, the session's full brief is re-rendered — and the cover-title record is
   kept (removing it would race that replacement; a stale record renders nothing
   without a live pending). The sent cover's message id is persisted on the
   Pending (`cover_root`), so a restart — which loses the in-memory record — can
