@@ -1035,7 +1035,7 @@ async fn a_refused_prompt_drops_its_dead_pending_and_patches_the_cover() {
 /// `/dir clean`'s text form: the same confirmation card, and the explicit
 /// empty answer when nothing is dead.
 #[tokio::test]
-async fn dir_clean_text_form_opens_the_confirmation_or_answers_empty() {
+async fn dir_clean_text_form_answers_empty() {
     let _wd = test_work_dir();
     let fixture = fixture().await;
 
@@ -1049,8 +1049,15 @@ async fn dir_clean_text_form_opens_the_confirmation_or_answers_empty() {
             .any(|text| text == "没有需要清理的项"),
         "nothing dead answers the empty copy"
     );
+}
 
+/// `/dir clean` with a dead record opens the confirmation card.
+#[tokio::test]
+async fn dir_clean_text_form_opens_the_confirmation() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
     seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+
     send_command(&fixture.app, "/dir clean", "msg_clean").await;
     let cards = fixture.platform.replied_cards().await;
     assert!(
@@ -1500,6 +1507,52 @@ async fn a_cleanup_after_the_stop_began_runs_inline() {
         !patches_to(&fixture.platform, "om_cover").await.is_empty(),
         "the pass ran inline before the click answered"
     );
+}
+
+/// A slow mirror release must not delay a later waiting card's collect: every
+/// collect happens before any release, so a bounded stop cannot strand one.
+#[tokio::test]
+async fn a_slow_release_never_delays_the_waiting_card_collects() {
+    let _wd = test_work_dir();
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
+    let cfg = test_config(&root.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    backend.hang_release.store(4, std::sync::atomic::Ordering::SeqCst);
+    let (app, platform) = build_app(cfg, backend).await;
+
+    let mut entries = Vec::new();
+    for index in 0..4 {
+        let thread = ThreadKey::new(format!("chat_{index}"), format!("chat_{index}"));
+        let entry = crate::config::SessionEntry::new(thread, format!("ses_{index}"), gone.to_string_lossy());
+        seed_entry(&app, entry.clone()).await;
+        let card_id = format!("om_waiting_{index}");
+        Turn::seed_card(&app.cards_handle(), &format!("ses_{index}"), Some(&card_id)).await;
+        Turn::set_card_state(&app.cards_handle(), &format!("ses_{index}"), CardState::Waiting).await;
+        entries.push(entry);
+    }
+    let flow = app.core.command_handles().flow;
+    let handle = tokio::spawn(async move {
+        flow.finish_gone(entries, Vec::new()).await;
+    });
+
+    // All four collect before the first 2 s release can block the next collect.
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        for index in 0..4 {
+            wait_for("the waiting card collect", || async {
+                (!patches_to(&platform, &format!("om_waiting_{index}"))
+                    .await
+                    .is_empty())
+                .then_some(())
+            })
+            .await;
+        }
+    })
+    .await
+    .expect("every waiting card is collected before any slow release");
+    handle.abort();
 }
 
 /// A stop request drains the tracked cleanup passes before exit (#864).

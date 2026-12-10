@@ -55,8 +55,10 @@ dead.
   deferred write (ADR-0089). Cancel writes nothing. A deadline missed before the
   mutation refuses the click with no store change; once the snapshot is with
   the writer a late write still lands.
-- **Removal reuses the unmap semantics.** Each removed mapping's waiting card
-  is collected (`Turn::collect_waiting`) and its mirror released; each removed
+- **Removal reuses the unmap semantics.** Every removed mapping's waiting card
+  is collected (`Turn::collect_waiting`) before any mirror is released, so a
+  slow client release cannot delay a later card's collect; the releases then run
+  together (the slowest, not their sum); each removed
   Pending's pending topic cover is patched, with a few retries, so it stops
   promising 「下一条消息创建」; a replacement pending that lands while that PATCH
   is in flight gets its own pending cover restored — or, if it already

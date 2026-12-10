@@ -51,15 +51,6 @@ pub(crate) const SESSION_INFO_TIMEOUT: std::time::Duration = std::time::Duration
 /// claim was cancelled.
 pub(crate) const SETTLING_CLAIM_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// State shared across every flow: the session map, the per-session live cards
-/// ([`CardSession`] — accumulator + card identity in one place), the two
-/// request flows (permission/question pollers + card actions, on the core so
-/// question remembering is reachable from the command layer), the double-click
-/// guard, prompt serialization, and the two
-/// adapters. Owned by the bridge coordinator ([`super::App`]) and passed by
-/// handle to the flow modules that need it: a flow receives the narrow
-/// per-concern handles it uses ([`crate::bridge::handles`]), never the whole
-/// aggregate — [`SharedCore::turn_handles`] is the Turn's bundle (spec #298).
 /// The Gone Directory cleanup passes in flight, and whether a stop request has
 /// begun (#864). One mutex so a click cannot register a pass after the drain
 /// has already taken its snapshot.
@@ -69,6 +60,15 @@ pub(crate) struct CleanupTaskState {
     pub(crate) tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// State shared across every flow: the session map, the per-session live cards
+/// ([`CardSession`] — accumulator + card identity in one place), the two
+/// request flows (permission/question pollers + card actions, on the core so
+/// question remembering is reachable from the command layer), the double-click
+/// guard, prompt serialization, and the two
+/// adapters. Owned by the bridge coordinator ([`super::App`]) and passed by
+/// handle to the flow modules that need it: a flow receives the narrow
+/// per-concern handles it uses ([`crate::bridge::handles`]), never the whole
+/// aggregate — [`SharedCore::turn_handles`] is the Turn's bundle (spec #298).
 pub struct SharedCore {
     pub sessions: Arc<Mutex<SessionStore>>,
     /// The one owner of the on-disk layout (ADR-0090 §6): every state path —

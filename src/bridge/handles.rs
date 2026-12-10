@@ -3221,10 +3221,15 @@ impl FlowHandles {
     /// each removed Pending's pending topic cover. The card callback spawns it
     /// after the ack, so a slow release never delays the terminal card.
     pub(crate) async fn finish_gone(&self, entries: Vec<SessionEntry>, pendings: Vec<PendingEntry>) {
+        // Collect EVERY waiting card first: that is #864's acceptance invariant,
+        // and a slow release must not exhaust a bounded stop before a later
+        // card's collect. Releases are independent best-effort hygiene, so they
+        // batch (the slowest one, not their sum); covers follow.
         for entry in &entries {
             Turn::collect_waiting(&self.cards, &entry.session_id, CollectReason::SwitchedAway).await;
-            self.release_mirror(&entry.session_id).await;
         }
+        futures_util::future::join_all(entries.iter().map(|entry| self.release_mirror(&entry.session_id)))
+            .await;
         for pending in &pendings {
             crate::bridge::topic::cover_pending_gone(self, pending).await;
         }
