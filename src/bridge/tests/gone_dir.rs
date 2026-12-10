@@ -1625,7 +1625,15 @@ async fn a_stop_drain_waits_for_an_inline_pass() {
     let app = fixture.app.clone();
     let confirm_task = tokio::spawn(async move { app.host_action(confirm).await });
     wait_for("the inline pass", || async {
-        (fixture.app.cleanup_tasks.lock().await.inline_running > 0).then_some(())
+        (fixture
+            .app
+            .cleanup_tasks
+            .lock()
+            .await
+            .ops
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0)
+        .then_some(())
     })
     .await;
     let drain_app = fixture.app.clone();

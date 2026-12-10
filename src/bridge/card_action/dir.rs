@@ -420,6 +420,11 @@ impl App {
         page: usize,
         deadline: tokio::time::Instant,
     ) -> CardActionResult {
+        // Hold the stop drain off from the first read through the registered (or
+        // inline) post-write pass: a shutdown may otherwise take its snapshot in
+        // the mutate-before-register window this handler owns.
+        let ops = core.cleanup_tasks.lock().await.ops.clone();
+        let _op = CleanupOp::begin(&ops);
         // The card carries no paths, only the count it showed (ADR-0130): the
         // set is recomputed under the store lock, so the payload cannot grow
         // with the store and a stale card can never name a record the store no
@@ -786,6 +791,24 @@ impl App {
     }
 }
 
+/// Marks a cleanup click handler in flight for the stop drain (#864), from the
+/// confirm's entry through its post-write pass. A Drop guard, so a cancelled or
+/// panicked handler cannot leave the drain waiting on a phantom.
+struct CleanupOp(Arc<std::sync::atomic::AtomicUsize>);
+
+impl CleanupOp {
+    fn begin(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for CleanupOp {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Run the cleanup's post-write pass after the ack (#864): spawn it and register
 /// the handle for the stop drain, or — once a stop request has begun — run it
 /// inline, because a spawn would land in the shutdown window the drain has
@@ -798,13 +821,11 @@ async fn finish_gone_after_ack(
 ) {
     let mut state = core.cleanup_tasks.lock().await;
     if state.stopping {
-        state.inline_running += 1;
         drop(state);
         core.command_handles()
             .flow
             .finish_gone(entries, pendings, force_flush)
             .await;
-        core.cleanup_tasks.lock().await.inline_running -= 1;
         return;
     }
     state.tasks.retain(|task| !task.is_finished());

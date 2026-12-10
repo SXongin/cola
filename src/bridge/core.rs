@@ -58,9 +58,10 @@ pub(crate) const SETTLING_CLAIM_TTL: std::time::Duration = std::time::Duration::
 pub(crate) struct CleanupTaskState {
     pub(crate) stopping: bool,
     pub(crate) tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// Callbacks currently running a cleanup pass inline because the stop had
-    /// already begun; the drain waits for them too.
-    pub(crate) inline_running: usize,
+    /// Cleanup click handlers in flight, from the confirm's entry through its
+    /// post-write pass; an atomic with a Drop guard so a cancelled or panicked
+    /// handler still decrements. The stop drain waits for it.
+    pub(crate) ops: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// State shared across every flow: the session map, the per-session live cards
@@ -596,15 +597,22 @@ impl SharedCore {
                 }
             }
         }
-        // A callback that saw `stopping` and ran its pass inline is not in the
-        // task list; wait for it too, so its card flush is not cut at exit.
+        // A cleanup handler still in flight — including one running its pass
+        // inline after seeing `stopping`, or one in the mutate-before-register
+        // window — is not in the task list; wait for it too, so its card flush
+        // is not cut at exit.
         loop {
-            let running = self.cleanup_tasks.lock().await.inline_running;
+            let running = self
+                .cleanup_tasks
+                .lock()
+                .await
+                .ops
+                .load(std::sync::atomic::Ordering::SeqCst);
             if running == 0 {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                tracing::warn!("{running} inline cleanup pass(es) outlived the stop budget");
+                tracing::warn!("{running} cleanup handler(s) outlived the stop budget");
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
