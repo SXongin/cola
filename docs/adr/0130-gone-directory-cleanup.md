@@ -60,7 +60,10 @@ dead.
   after the write can never strand one. A collect PATCH the click budget cuts
   does not refuse the confirmed removal — the card state is already collected —
   and the post-write pass flushes it so the visible card matches the removed
-  mapping; the pass repeats the collect idempotently, then runs the releases
+  mapping; the confirmed removal then gets its own hard ADR-0089 budget, so a
+  collect that spent the click's budget cannot veto it (the terminal card may be
+  dropped by the ack race, but the store write and the forced card flush still
+  land). The pass repeats the collect idempotently, then runs the releases
   together (the slowest, not their sum); each removed
   Pending's pending topic cover is patched, with a few retries, so it stops
   promising 「下一条消息创建」; a replacement pending that lands while that PATCH

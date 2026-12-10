@@ -457,7 +457,7 @@ impl App {
         // collect PATCH the click budget cuts does not refuse the confirmed
         // removal (the card state is already collected); the post-write pass
         // flushes that card, so the visible card matches the removed mapping.
-        let (_, collected_pre) = collect_gone_cards(core, &still_gone, deadline).await;
+        let collected_pre = collect_gone_cards(core, &still_gone, deadline).await;
         let store_deadline = tokio::time::Instant::now() + crate::bridge::handler::CARD_STORE_BUDGET;
         match core
             .command_handles()
@@ -798,11 +798,13 @@ async fn finish_gone_after_ack(
 ) {
     let mut state = core.cleanup_tasks.lock().await;
     if state.stopping {
+        state.inline_running += 1;
         drop(state);
         core.command_handles()
             .flow
             .finish_gone(entries, pendings, force_flush)
             .await;
+        core.cleanup_tasks.lock().await.inline_running -= 1;
         return;
     }
     state.tasks.retain(|task| !task.is_finished());
@@ -817,18 +819,17 @@ async fn finish_gone_after_ack(
 }
 
 /// Collect every affected mapping's waiting card before the removal (#864).
-/// The bool says whether the pass finished inside the click budget; the ids are
-/// the cards whose state it changed, so a PATCH the deadline cut can be flushed
-/// by the post-write pass even though the confirmed removal still proceeds.
+/// Returns the ids a cut PATCH may still need flushed (empty when the pass
+/// finished inside the click budget).
 async fn collect_gone_cards(
     core: &Arc<SharedCore>,
     still_gone: &std::collections::BTreeSet<String>,
     deadline: tokio::time::Instant,
-) -> (bool, Vec<String>) {
+) -> Vec<String> {
     let sessions = core.command_handles().flow.sessions;
     let Ok((to_collect, _)) = tokio::time::timeout_at(deadline, sessions.gone_records(still_gone)).await
     else {
-        return (false, Vec::new());
+        return Vec::new();
     };
     let cards = core.command_handles().flow.cards;
     let mut attempted = Vec::new();
@@ -847,7 +848,7 @@ async fn collect_gone_cards(
     })
     .await
     .is_ok();
-    (completed, if completed { Vec::new() } else { attempted })
+    if completed { Vec::new() } else { attempted }
 }
 
 /// The store-deadline refusal a click answers when a read could not finish

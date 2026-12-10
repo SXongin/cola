@@ -58,6 +58,9 @@ pub(crate) const SETTLING_CLAIM_TTL: std::time::Duration = std::time::Duration::
 pub(crate) struct CleanupTaskState {
     pub(crate) stopping: bool,
     pub(crate) tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Callbacks currently running a cleanup pass inline because the stop had
+    /// already begun; the drain waits for them too.
+    pub(crate) inline_running: usize,
 }
 
 /// State shared across every flow: the session map, the per-session live cards
@@ -592,6 +595,19 @@ impl SharedCore {
                     break;
                 }
             }
+        }
+        // A callback that saw `stopping` and ran its pass inline is not in the
+        // task list; wait for it too, so its card flush is not cut at exit.
+        loop {
+            let running = self.cleanup_tasks.lock().await.inline_running;
+            if running == 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!("{running} inline cleanup pass(es) outlived the stop budget");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
 

@@ -1600,6 +1600,53 @@ async fn a_slow_release_never_delays_the_waiting_card_collects() {
     handle.abort();
 }
 
+/// The stop drain also waits for a callback already running its pass inline,
+/// so a slow card PATCH is not cut at exit.
+#[tokio::test]
+async fn a_stop_drain_waits_for_an_inline_pass() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let mut pending = crate::bridge::session::PendingEntry::new(key(), fixture.gone.clone());
+    pending.topic_root = Some("om_cover".into());
+    seed_pending(&fixture.app, pending).await;
+    fixture.app.core.cover_titles.lock().await.insert(
+        "pending:chat_1:chat_1".into(),
+        crate::bridge::core::CoverTitle {
+            title: "gone".into(),
+            model: None,
+            pending: true,
+        },
+    );
+    let card = open_confirmation(&fixture).await;
+    let confirm = button_value(&card, "clean_confirm");
+    let (_entered, release) = fixture.platform.pause("update", "om_cover");
+    fixture.app.cleanup_tasks.lock().await.stopping = true;
+
+    let app = fixture.app.clone();
+    let confirm_task = tokio::spawn(async move { app.host_action(confirm).await });
+    wait_for("the inline pass", || async {
+        (fixture.app.cleanup_tasks.lock().await.inline_running > 0).then_some(())
+    })
+    .await;
+    let drain_app = fixture.app.clone();
+    let drain = tokio::spawn(async move {
+        drain_app
+            .drain_cleanup_tasks(std::time::Duration::from_secs(5))
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !drain.is_finished(),
+        "the drain waits for the inline pass to finish"
+    );
+    release.notify_one();
+    confirm_task
+        .await
+        .expect("the confirm task joins")
+        .expect("the confirm answers");
+    drain.await.expect("the drain joins");
+}
+
 /// A stop request drains the tracked cleanup passes before exit (#864).
 #[tokio::test]
 async fn a_stop_request_drains_the_cleanup_tasks() {
