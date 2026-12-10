@@ -79,6 +79,31 @@ fn button_value(card: &Value, op: &str) -> Value {
         .unwrap_or_else(|| panic!("card carries an op={op} button: {card}"))
 }
 
+/// Every button anywhere in `value`, in walk order.
+fn all_buttons(value: &Value) -> Vec<&Value> {
+    let mut out = Vec::new();
+    fn walk<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
+        if value.get("tag").and_then(|tag| tag.as_str()) == Some("button") {
+            out.push(value);
+        }
+        match value {
+            Value::Object(map) => {
+                for child in map.values() {
+                    walk(child, out);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    walk(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(value, &mut out);
+    out
+}
+
 /// Open the cleanup's confirmation card through the Recent Directories card's
 /// `clean` op.
 async fn open_confirmation(fixture: &GoneFixture) -> Value {
@@ -371,7 +396,7 @@ async fn a_missed_deadline_refuses_the_cleanup_before_any_mutation() {
         .core
         .command_handles()
         .flow
-        .remove_gone(&gone, tokio::time::Instant::now())
+        .unmap_gone(&gone, tokio::time::Instant::now())
         .await
         .expect("a past deadline is not an error");
     assert!(outcome.is_none(), "a past deadline refuses the mutation");
@@ -579,6 +604,197 @@ async fn confirm_skips_a_directory_that_came_back() {
             .entry_for_session("ses_dead")
             .is_some(),
         "the mapping survives a recovered directory"
+    );
+}
+
+/// The confirmation is paginated and stays inside the card's component and
+/// byte ceilings even for a large store; confirm from a later page still
+/// removes the whole set (the payload carries every gone directory).
+#[tokio::test]
+async fn a_large_cleanup_card_is_paginated_and_fits_the_card_budget() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    {
+        let mut store = fixture.app.sessions.lock().await;
+        for index in 0..12 {
+            let thread = ThreadKey::new(format!("chat_{index}"), format!("chat_{index}"));
+            store.set_active(crate::config::SessionEntry::new(
+                thread,
+                format!("ses_dead_{index}"),
+                fixture.gone.clone(),
+            ));
+        }
+        store.persist().expect("the seeded store persists");
+    }
+
+    let card = open_confirmation(&fixture).await;
+    let text = card_text(&card);
+    assert_eq!(
+        text.matches(&format!("`{}`", fixture.gone)).count(),
+        6,
+        "one page holds six records: {text}"
+    );
+    assert!(
+        crate::feishu::card::session::fits_card(&card),
+        "the confirmation card fits the platform budgets"
+    );
+
+    // Page 2 keeps the same gone directory set on the confirm button.
+    let next = all_buttons(&card)
+        .into_iter()
+        .find(|button| {
+            button.pointer("/value/op").and_then(|op| op.as_str()) == Some("clean")
+                && button.pointer("/value/clean_page").and_then(|page| page.as_u64()) == Some(2)
+        })
+        .expect("the next-page button");
+    let page_two = fixture
+        .app
+        .host_action(next["value"].clone())
+        .await
+        .expect("the page flip answers")
+        .card
+        .expect("the second page");
+    assert_eq!(
+        card_text(&page_two)
+            .matches(&format!("`{}`", fixture.gone))
+            .count(),
+        6,
+        "the second page holds the remaining six"
+    );
+    let confirm = button_value(&page_two, "clean_confirm");
+    assert_eq!(
+        confirm["directories"].as_array().unwrap().len(),
+        1,
+        "the payload carries every gone directory, not just the page's: {confirm}"
+    );
+
+    let result = fixture.app.host_action(confirm).await.expect("confirm answers");
+    assert!(
+        card_text(&result.card.expect("the terminal card")).contains("已清理 12 条映射"),
+        "the whole set is removed from a later page"
+    );
+    assert!(
+        fixture
+            .app
+            .sessions
+            .lock()
+            .await
+            .entry_for_session("ses_dead_0")
+            .is_none(),
+        "page-one records are gone too"
+    );
+}
+
+/// The terminal card bounds the removed-directory list so a huge cleanup stays
+/// inside the platform budgets.
+#[test]
+fn the_cleanup_result_card_bounds_a_large_directory_list() {
+    let directories: Vec<String> = (0..300)
+        .map(|index| format!("/gone/{index}/{}", "x".repeat(200)))
+        .collect();
+    let card = crate::feishu::card::dir_clean::build_dir_clean_result_card(
+        &key(),
+        "已清理 300 条映射、0 个 Pending。",
+        &directories,
+        0,
+        false,
+        "",
+        1,
+    );
+    assert!(
+        crate::feishu::card::session::fits_card(&card),
+        "the terminal card fits the platform budgets"
+    );
+    let text = card_text(&card);
+    assert!(
+        text.contains("及其余 280 个目录"),
+        "the remainder is counted: {text}"
+    );
+}
+
+/// A failed deferred save is reported by the terminal card; the removal still
+/// leads in memory.
+#[tokio::test]
+async fn a_failed_cleanup_write_is_reported() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+    let card = open_confirmation(&fixture).await;
+    // A directory squatting on the store path makes the atomic rename fail —
+    // the shape the pick and session-store failure tests use.
+    let path = fixture._root.path().join("sessions.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let result = fixture
+        .app
+        .host_action(button_value(&card, "clean_confirm"))
+        .await
+        .expect("confirm answers");
+    let text = card_text(&result.card.expect("the terminal card"));
+    assert!(text.contains("保存失败"), "the failed save is named: {text}");
+    assert!(
+        fixture
+            .app
+            .sessions
+            .lock()
+            .await
+            .entry_for_session("ses_dead")
+            .is_none(),
+        "the removal leads in memory"
+    );
+}
+
+/// A cleanup cancelled while a materialisation is in flight must not let that
+/// creation promote a session under the gone directory when it finishes.
+#[tokio::test]
+async fn a_cleanup_cancels_an_in_flight_creation_claim() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_pending(
+        &fixture.app,
+        crate::bridge::session::PendingEntry::new(key(), fixture.gone.clone()),
+    )
+    .await;
+    let generation = {
+        let mut store = fixture.app.sessions.lock().await;
+        match store.claim_pending_for_creation(&key()) {
+            crate::bridge::session::PendingClaim::Claimed(_, generation) => generation,
+            _ => panic!("the seeded pending is claimable"),
+        }
+    };
+    let gone = std::collections::BTreeSet::from([fixture.gone.clone()]);
+    fixture
+        .app
+        .core
+        .command_handles()
+        .flow
+        .unmap_gone(
+            &gone,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("the cleanup answers");
+    let promoted = fixture
+        .app
+        .sessions
+        .lock()
+        .await
+        .activate_created(
+            crate::config::SessionEntry::new(key(), "ses_created", fixture.gone.clone()),
+            generation,
+        )
+        .expect("a stale creation is a clean no-op");
+    assert!(!promoted, "the cleanup cancelled the stale claim");
+    assert!(
+        fixture
+            .app
+            .sessions
+            .lock()
+            .await
+            .entry_for_session("ses_created")
+            .is_none(),
+        "no mapping under the gone directory"
     );
 }
 

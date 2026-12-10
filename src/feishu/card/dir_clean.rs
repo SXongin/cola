@@ -29,7 +29,8 @@ fn dir_recent_button(thread_key: &crate::config::ThreadKey, keyword: &str, page:
 
 /// One row of the Gone Directory cleanup's confirmation card (#864): a stored
 /// mapping (its server title, id tail, whether it is the current Active
-/// Session, whether it is live) or a Pending Session (no server identity yet).
+/// Session, whether the server still lists it) or a Pending Session (no server
+/// identity yet).
 #[derive(Clone, Debug)]
 pub struct DirCleanRow {
     pub directory: String,
@@ -42,7 +43,7 @@ pub struct DirCleanRow {
     pub active: bool,
     /// The session is still on the server (present in its session list), so it
     /// stays re-adoptable with `/switch` after the mapping is removed.
-    pub running: bool,
+    pub on_server: bool,
 }
 
 /// The visible text of one cleanup row: the directory plus the session identity
@@ -66,8 +67,8 @@ fn dir_clean_row_text(row: &DirCleanRow) -> String {
         if row.active {
             labels.push("当前会话".to_string());
         }
-        if row.running {
-            labels.push("运行中".to_string());
+        if row.on_server {
+            labels.push("服务端仍有".to_string());
         }
     }
     let text = format!("`{}`\n_{}_", row.directory, labels.join(" · "));
@@ -75,16 +76,20 @@ fn dir_clean_row_text(row: &DirCleanRow) -> String {
 }
 
 /// The cleanup's confirmation card (#864): exactly the stored records under
-/// Gone Directories, with an all-or-nothing confirm and a cancel. Its payload
-/// carries only the gone directories (never a session id), so the click
-/// recomputes the records under the store lock.
+/// Gone Directories, one page at a time (`CARD_PAGE_SIZE`, ADR-0052), with an
+/// all-or-nothing confirm and a cancel. Its payload carries only the gone
+/// directories (never a session id), so the click recomputes the records under
+/// the store lock.
+#[allow(clippy::too_many_arguments)] // card builder: every knob is a first-class card axis
 pub fn build_dir_clean_card(
     thread_key: &crate::config::ThreadKey,
     rows: &[DirCleanRow],
     directories: &[String],
     keyword: &str,
     page: usize,
+    clean_page: usize,
 ) -> serde_json::Value {
+    let window = super::session::page_window(rows.len(), clean_page);
     let mut elements = vec![json!({
         "tag": "markdown",
         "content": crate::feishu::card::sanitize::sanitize_markdown(
@@ -92,46 +97,127 @@ pub fn build_dir_clean_card(
              不会删除任何磁盘文件，也不会删除服务端会话。"
         ),
     })];
-    for row in rows {
+    for row in &rows[window.start..window.end] {
         elements.push(json!({
             "tag": "markdown",
             "content": crate::feishu::card::sanitize::sanitize_markdown(&dir_clean_row_text(row)),
         }));
     }
-    let button = |op: &str, content: &str, btn_type: &str| {
-        json!({
-            "tag": "button",
-            "text": { "tag": "plain_text", "content": content },
-            "type": btn_type,
-            "value": {
-                "action": "dir",
-                "op": op,
-                "chat_id": thread_key.chat_id,
-                "thread_id": thread_key.thread_id,
-                "keyword": keyword,
-                "page": page,
-                "directories": directories,
-            },
-        })
-    };
+    if let Some(pager) = clean_pager(
+        thread_key,
+        keyword,
+        page,
+        window.page,
+        window.total_pages,
+        rows.len(),
+    ) {
+        elements.push(pager);
+    }
+    let confirm = json!({
+        "tag": "button",
+        "text": { "tag": "plain_text", "content": "确认清理" },
+        "type": "danger",
+        "value": {
+            "action": "dir",
+            "op": "clean_confirm",
+            "chat_id": thread_key.chat_id,
+            "thread_id": thread_key.thread_id,
+            "keyword": keyword,
+            "page": page,
+            "directories": directories,
+        },
+    });
+    let cancel = json!({
+        "tag": "button",
+        "text": { "tag": "plain_text", "content": "取消" },
+        "type": "default",
+        "value": {
+            "action": "dir",
+            "op": "clean_cancel",
+            "chat_id": thread_key.chat_id,
+            "thread_id": thread_key.thread_id,
+            "keyword": keyword,
+            "page": page,
+        },
+    });
     elements.push(json!({
         "tag": "column_set",
         "flex_mode": "bisect",
         "horizontal_spacing": "default",
         "columns": [
-            { "tag": "column", "width": "auto", "vertical_align": "center",
-              "elements": [button("clean_confirm", "确认清理", "danger")] },
-            { "tag": "column", "width": "auto", "vertical_align": "center",
-              "elements": [button("clean_cancel", "取消", "default")] },
+            { "tag": "column", "width": "auto", "vertical_align": "center", "elements": [confirm] },
+            { "tag": "column", "width": "auto", "vertical_align": "center", "elements": [cancel] },
         ],
     }));
     elements.push(dir_recent_button(thread_key, keyword, page));
     card_shell("🧹 清理失效目录", "orange", elements)
 }
 
+/// The confirmation card's pager (#864): `CARD_PAGE_SIZE` records per page,
+/// bounded like every other list card on this surface. `page` is the Recent
+/// Directories filter the return button keeps; `clean_page` pages this card.
+fn clean_pager(
+    thread_key: &crate::config::ThreadKey,
+    keyword: &str,
+    page: usize,
+    clean_page: usize,
+    total_pages: usize,
+    total_rows: usize,
+) -> Option<serde_json::Value> {
+    if total_pages <= 1 {
+        return None;
+    }
+    let page_button = |content: &str, target: usize, disabled: bool| {
+        json!({
+            "tag": "column",
+            "width": "auto",
+            "vertical_align": "center",
+            "elements": [{
+                "tag": "button",
+                "text": { "tag": "plain_text", "content": content },
+                "type": "default",
+                "disabled": disabled,
+                "value": {
+                    "action": "dir",
+                    "op": "clean",
+                    "chat_id": thread_key.chat_id,
+                    "thread_id": thread_key.thread_id,
+                    "keyword": keyword,
+                    "page": page,
+                    "clean_page": target,
+                },
+            }],
+        })
+    };
+    let indicator = json!({
+        "tag": "column",
+        "width": "weighted",
+        "weight": 5,
+        "vertical_align": "center",
+        "elements": [{
+            "tag": "markdown",
+            "content": format!("第 {clean_page}/{total_pages} 页 · 共 {total_rows} 条记录"),
+        }],
+    });
+    Some(json!({
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "default",
+        "columns": [
+            page_button("上一页", clean_page - 1, clean_page == 1),
+            indicator,
+            page_button("下一页", clean_page + 1, clean_page == total_pages),
+        ],
+    }))
+}
+
 /// The cleanup's terminal card (#864), used by confirm and cancel alike: no
 /// input control and no buttons besides 「← 最近目录」, so a repaint cannot wipe
 /// a form.
+///
+/// The removed-directory list is bounded: the card names a head of the set and
+/// a remainder count, so a large cleanup still fits the platform's component
+/// and byte ceilings (the removal itself always covers the whole set).
 pub fn build_dir_clean_result_card(
     thread_key: &crate::config::ThreadKey,
     lead: &str,
@@ -150,10 +236,16 @@ pub fn build_dir_clean_result_card(
     let mut elements = vec![markdown(lead)];
     if !directories.is_empty() {
         let mut list = String::from("**目录**");
-        for directory in directories {
+        for directory in directories.iter().take(DIR_CLEAN_REPORT_LIMIT) {
             list.push_str(&format!(
                 "\n- `{}`",
-                clip::clip(directory).cut(budget::SurfaceBudget::chars(DIR_CLEAN_ROW_CHARS))
+                clip::clip(directory).cut(budget::SurfaceBudget::chars(DIR_CLEAN_REPORT_PATH_CHARS))
+            ));
+        }
+        if directories.len() > DIR_CLEAN_REPORT_LIMIT {
+            list.push_str(&format!(
+                "\n…及其余 {} 个目录",
+                directories.len() - DIR_CLEAN_REPORT_LIMIT
             ));
         }
         elements.push(markdown(&list));
@@ -174,3 +266,9 @@ pub fn build_dir_clean_result_card(
 /// One cleanup row's width: a per-line label, not a whole card surface
 /// (budget.rs's rule), so it lives here beside the row it clips.
 const DIR_CLEAN_ROW_CHARS: usize = 300;
+
+/// How many removed directories the terminal card names before a remainder
+/// count; each path is clipped to [`DIR_CLEAN_REPORT_PATH_CHARS`], keeping one
+/// markdown element well under [`budget::CARD_ELEMENT`].
+const DIR_CLEAN_REPORT_LIMIT: usize = 20;
+const DIR_CLEAN_REPORT_PATH_CHARS: usize = 120;

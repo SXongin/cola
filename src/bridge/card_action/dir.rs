@@ -309,9 +309,16 @@ impl App {
         deadline: tokio::time::Instant,
     ) -> CardActionResult {
         let (keyword, page) = filter;
+        // The confirmation's own page (ADR-0052); the Recent Directories
+        // filter's `page` rides separately for the return button.
+        let clean_page = value
+            .get("clean_page")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .max(1) as usize;
         match op {
             "clean" => {
-                self.dir_clean_card_for(core, thread_key, keyword, page, deadline)
+                self.dir_clean_card_for(core, thread_key, keyword, page, clean_page, deadline)
                     .await
             }
             "clean_confirm" => {
@@ -342,6 +349,7 @@ impl App {
         thread_key: &ThreadKey,
         keyword: &str,
         page: usize,
+        clean_page: usize,
         deadline: tokio::time::Instant,
     ) -> CardActionResult {
         match crate::feishu::card::command::dir_clean_data(&core.command_handles(), thread_key, deadline)
@@ -354,6 +362,7 @@ impl App {
                     &directories,
                     keyword,
                     page,
+                    clean_page,
                 )),
                 toast: None,
             },
@@ -416,7 +425,7 @@ impl App {
         match core
             .command_handles()
             .flow
-            .remove_gone(&still_gone, deadline)
+            .unmap_gone(&still_gone, deadline)
             .await
         {
             Ok(Some(GoneClean::Removed {

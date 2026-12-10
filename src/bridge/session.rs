@@ -1466,22 +1466,42 @@ impl SessionStore {
             return Ok(None);
         }
         let client_id = self.client_id.clone();
-        if !entries.is_empty() {
+        // Build the candidate state first; the clone/filter is the expensive
+        // part, so the deadline is re-checked AFTER it and before anything is
+        // published. A mutation that would itself overrun the click's budget
+        // must leave the store exactly as it was (ADR-0089).
+        let entries_candidate = if entries.is_empty() {
+            None
+        } else {
             let mut next = (*self.entries).clone();
             next.retain(|e| e.client_id != client_id || !gone.contains(&e.directory));
-            self.entries = Arc::new(next);
-        }
-        if !pendings.is_empty() {
+            Some(next)
+        };
+        let pending_candidate = if pendings.is_empty() {
+            None
+        } else {
             let mut next = (*self.pending).clone();
             next.retain(|p| !gone.contains(&p.directory));
+            Some(next)
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        if let Some(next) = entries_candidate {
+            self.entries = Arc::new(next);
+        }
+        if let Some(next) = pending_candidate {
             self.pending = Arc::new(next);
-            // A removed thread keeps no epoch entry: the bump invalidates any
-            // in-flight creation or pick, and with neither a claim nor a
-            // pending left there is nothing left to compare against (the rule
-            // `remove_thread` follows).
+            // A removed thread keeps no epoch entry and no creation claim: the
+            // bump invalidates any in-flight creation or pick, and removing the
+            // claim is what stops `activate_created` from promoting the session
+            // that creation may still finish into a mapping under the gone
+            // directory (the rule `remove_thread` follows).
             for pending in &pendings {
-                self.bump_pending_epoch(&pending.thread_key);
-                self.prune_pending_epoch(&pending.thread_key);
+                let key = &pending.thread_key;
+                self.creating.remove(key);
+                self.bump_pending_epoch(key);
+                self.prune_pending_epoch(key);
             }
         }
         let write = match self.write_to_disk_deferred() {
@@ -1516,6 +1536,10 @@ impl SessionStore {
         let mut pending = (*self.pending).clone();
         let removed = pending.remove(index);
         self.commit_state((*self.entries).clone(), pending)?;
+        // Drop the claim before the bump so an in-flight creation cannot
+        // promote the session it is about to finish into a mapping under the
+        // gone directory (`remove_thread`'s rule).
+        self.creating.remove(key);
         self.bump_pending_epoch(key);
         self.prune_pending_epoch(key);
         Ok(Some(removed))

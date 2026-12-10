@@ -704,7 +704,7 @@ impl SessionsHandle {
     ///
     /// `Ok(None)` means the store lock was still held at the deadline (or the
     /// deadline passed before the mutation), so nothing changed. This raw
-    /// mutator is module-private on purpose: `FlowHandles::remove_gone` is the
+    /// mutator is module-private on purpose: `FlowHandles::unmap_gone` is the
     /// collecting wrapper every production caller uses.
     pub(in crate::bridge::handles) async fn remove_gone(
         &self,
@@ -3165,7 +3165,7 @@ impl FlowHandles {
     /// The collect runs whether or not the deferred write settled: the mapping
     /// is gone from memory either way, so leaving its card on 「⏳ 等待后台任务」
     /// would strand it. A failed save is reported to the user as such.
-    pub(crate) async fn remove_gone(
+    pub(crate) async fn unmap_gone(
         &self,
         gone: &BTreeSet<String>,
         deadline: tokio::time::Instant,

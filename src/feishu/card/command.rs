@@ -515,10 +515,10 @@ pub(crate) async fn dir_clean_data(
         .iter()
         .map(|session| (session.id.as_str(), session.title.as_str()))
         .collect();
-    let mut running = std::collections::HashSet::new();
+    let mut on_server = std::collections::HashSet::new();
     for entry in &entries {
         if titles.contains_key(entry.session_id.as_str()) {
-            running.insert(entry.session_id.clone());
+            on_server.insert(entry.session_id.clone());
         }
     }
     let row = |entry: &crate::config::SessionEntry| super::dir_clean::DirCleanRow {
@@ -531,7 +531,7 @@ pub(crate) async fn dir_clean_data(
         pending: false,
         current: false,
         active: active_id.as_deref() == Some(entry.session_id.as_str()),
-        running: running.contains(&entry.session_id),
+        on_server: on_server.contains(&entry.session_id),
     };
     let pending_row = |pending: &crate::bridge::session::PendingEntry| super::dir_clean::DirCleanRow {
         directory: pending.directory.clone(),
@@ -540,7 +540,7 @@ pub(crate) async fn dir_clean_data(
         pending: true,
         current: &pending.thread_key == thread_key,
         active: false,
-        running: false,
+        on_server: false,
     };
     // The current ThreadKey's records first, then the rest; a Pending keeps its
     // 「当前」 marker on its own conversation's row.
@@ -588,7 +588,7 @@ pub(crate) async fn send_dir_clean_card(
     let deadline = tokio::time::Instant::now() + crate::bridge::gone::SWEEP_BUDGET;
     match dir_clean_data(handles, thread_key, deadline).await {
         DirCleanData::Ready { rows, directories } => {
-            let card = super::dir_clean::build_dir_clean_card(thread_key, &rows, &directories, "", 1);
+            let card = super::dir_clean::build_dir_clean_card(thread_key, &rows, &directories, "", 1, 1);
             handles.flow.platform.reply_card(message_id, &card).await?;
         }
         DirCleanData::Nothing => {

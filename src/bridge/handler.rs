@@ -2469,18 +2469,14 @@ impl App {
     /// Whether a prompt's target directory is definitively gone (#450). Test
     /// builds default the check off: the harness seeds Sessions at abstract
     /// paths no disk carries, so the ending tests opt in.
-    async fn prompt_target_is_gone(&self, target: &Option<(String, Option<u64>)>) -> bool {
+    async fn prompt_target_is_gone(&self, target: &(String, Option<u64>)) -> bool {
         #[cfg(test)]
         let check_missing = self
             .check_missing_directories
             .load(std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(test))]
         let check_missing = true;
-        check_missing
-            && match target {
-                Some((directory, _)) => directory_missing(directory).await,
-                None => false,
-            }
+        check_missing && directory_missing(&target.0).await
     }
 
     /// #450's ending plus #864's one automatic exception: after the gone text
@@ -2491,11 +2487,9 @@ impl App {
         &self,
         message_id: &str,
         thread_key: &ThreadKey,
-        target: Option<(String, Option<u64>)>,
+        target: (String, Option<u64>),
     ) -> crate::error::Result<()> {
-        let Some((directory, pending_epoch)) = target else {
-            return Ok(());
-        };
+        let (directory, pending_epoch) = target;
         self.feishu
             .reply_text(message_id, &gone_directory_text(&directory))
             .await?;
@@ -2556,8 +2550,9 @@ impl App {
         // claimed or created; a Session mapping stays intact so a `/dir`
         // re-root loses nothing, while the Pending that could never
         // materialise is dropped (#864).
-        let target = self.conversation_target(&thread_key).await;
-        if self.prompt_target_is_gone(&target).await {
+        if let Some(target) = self.conversation_target(&thread_key).await
+            && self.prompt_target_is_gone(&target).await
+        {
             self.end_prompt_for_gone_directory(&message_id, &thread_key, target)
                 .await?;
             return Ok(None);

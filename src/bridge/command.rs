@@ -344,7 +344,7 @@ pub enum AutoAcceptAction {
 /// picker, or a directory path.
 fn parse_dir_command(arg: Option<&str>) -> Command {
     match arg {
-        Some(path) if path.eq_ignore_ascii_case("clean") => Command::DirClean,
+        Some("clean") => Command::DirClean,
         Some(path) => Command::Dir(path.to_string()),
         None => Command::DirCard,
     }
