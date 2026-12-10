@@ -429,6 +429,10 @@ async fn a_prompt_in_a_removed_worktree_ends_before_dispatch() {
         "the ending names the missing directory: {texts}"
     );
     assert!(
+        texts.contains("/dir clean"),
+        "the ending names the references-only cleanup: {texts}"
+    );
+    assert!(
         texts.contains(".worktrees") && texts.contains("gone"),
         "the ending names the removed checkout (Windows uses `\\`): {texts}"
     );

@@ -1490,7 +1490,7 @@ impl RequestFlow {
                             dir,
                             &what,
                             "",
-                            format!("{e}; the directory is gone — skipping it until it returns"),
+                            format!("{e}; the directory is gone — skipping it until it returns. Clean the stale references with `/dir clean`"),
                         );
                     }
                 }
