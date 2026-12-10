@@ -85,7 +85,9 @@ selected set, and it touches no file and no server Session.
 - One local stat pass per preview/confirm over the store's distinct
   directories. The measured store has 5 dead paths among 454 mappings; a
   pathological store is bounded by the command budget, and a pass that cannot
-  finish refuses with no store change.
+  finish refuses with no store change. A blocked `stat` cannot be cancelled, so
+  at most four passes hold a blocking worker at once; a further `/dir clean`
+  refuses rather than parking another thread.
 - Dead rows stay visible until the command runs. Discovery is the pick/#450
   failure text and the #421 WARN, not a marker. This is the accepted trade for
   keeping ADR-0052 intact.
