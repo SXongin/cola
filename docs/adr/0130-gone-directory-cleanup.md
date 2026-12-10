@@ -60,7 +60,8 @@ dead.
   after the write can never strand one. A collect PATCH the click budget cuts
   does not refuse the confirmed removal — the card state is already collected —
   and the post-write pass flushes it so the visible card matches the removed
-  mapping; the confirmed removal then gets its own hard ADR-0089 budget, so a
+  mapping; a read that never answered changed nothing and still refuses with no
+  mutation. The confirmed removal then gets its own hard ADR-0089 budget, so a
   collect that spent the click's budget cannot veto it (the terminal card may be
   dropped by the ack race, but the store write and the forced card flush still
   land). The pass repeats the collect idempotently, then runs the releases

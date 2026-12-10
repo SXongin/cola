@@ -427,7 +427,10 @@ impl App {
         let _op = {
             let state = core.cleanup_tasks.lock().await;
             if state.stopping {
-                return store_timeout();
+                return CardActionResult {
+                    card: None,
+                    toast: Some("⚠️ 服务正在停止，本次操作未执行。".to_string()),
+                };
             }
             state.ops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             CleanupOp(Arc::clone(&state.ops))
@@ -469,7 +472,15 @@ impl App {
         // collect PATCH the click budget cuts does not refuse the confirmed
         // removal (the card state is already collected); the post-write pass
         // flushes that card, so the visible card matches the removed mapping.
-        let collected_pre = collect_gone_cards(core, &still_gone, deadline).await;
+        // Only a collect that actually changed a card state may proceed past a
+        // spent click budget: a read that never answered changed nothing and
+        // refuses here (the amended #864 acceptance).
+        let collected_pre = match collect_gone_cards(core, &still_gone, deadline).await {
+            GoneCollect::TimedOut => return store_timeout(),
+            GoneCollect::Done => Vec::new(),
+            GoneCollect::Cut(attempted) if attempted.is_empty() => return store_timeout(),
+            GoneCollect::Cut(attempted) => attempted,
+        };
         let store_deadline = tokio::time::Instant::now() + crate::bridge::handler::CARD_STORE_BUDGET;
         match core
             .command_handles()
@@ -839,18 +850,28 @@ async fn finish_gone_after_ack(
     state.tasks.push(handle);
 }
 
+/// What a pre-removal collect pass did (#864).
+enum GoneCollect {
+    /// Every card was collected inside the click budget.
+    Done,
+    /// The loop was cut; these cards' state may already have changed and need
+    /// the post-write flush.
+    Cut(Vec<String>),
+    /// The records could not even be read inside the budget: no card state
+    /// changed, so the caller must refuse rather than grant a fresh budget.
+    TimedOut,
+}
+
 /// Collect every affected mapping's waiting card before the removal (#864).
-/// Returns the ids a cut PATCH may still need flushed (empty when the pass
-/// finished inside the click budget).
 async fn collect_gone_cards(
     core: &Arc<SharedCore>,
     still_gone: &std::collections::BTreeSet<String>,
     deadline: tokio::time::Instant,
-) -> Vec<String> {
+) -> GoneCollect {
     let sessions = core.command_handles().flow.sessions;
     let Ok((to_collect, _)) = tokio::time::timeout_at(deadline, sessions.gone_records(still_gone)).await
     else {
-        return Vec::new();
+        return GoneCollect::TimedOut;
     };
     let cards = core.command_handles().flow.cards;
     let mut attempted = Vec::new();
@@ -869,7 +890,11 @@ async fn collect_gone_cards(
     })
     .await
     .is_ok();
-    if completed { Vec::new() } else { attempted }
+    if completed {
+        GoneCollect::Done
+    } else {
+        GoneCollect::Cut(attempted)
+    }
 }
 
 /// The store-deadline refusal a click answers when a read could not finish

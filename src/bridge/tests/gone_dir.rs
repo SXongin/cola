@@ -1545,8 +1545,8 @@ async fn a_cleanup_that_starts_after_the_stop_is_refused() {
         .expect("the click still answers");
     assert!(result.card.is_none(), "no terminal card past the stop");
     assert!(
-        result.toast.unwrap_or_default().contains("处理超时"),
-        "the refusal names the timeout"
+        result.toast.unwrap_or_default().contains("服务正在停止"),
+        "the refusal names the stop"
     );
     assert!(
         fixture.app.sessions.lock().await.pending_for(&key()).is_some(),
