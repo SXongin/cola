@@ -3087,10 +3087,10 @@ impl FlowHandles {
     /// Remove every store reference to a **Gone Directory** (#864): this
     /// client's mappings and every Pending whose directory is in `gone`, in ONE
     /// mutation and one write — the `/switch forget` shape, not one `unmap` per
-    /// record. Each removed mapping's waiting card is collected while its
-    /// mapping still exists, then the mirror released; each removed Pending's
-    /// topic cover is PATCHed to the gone copy. `Ok(None)` means the store had
-    /// no matching record by the time the write ran.
+    /// record. After the write, each removed mapping's waiting card is collected
+    /// (its Session stopped being active, ADR-0059), its mirror released, and
+    /// each removed Pending's topic cover PATCHed to the gone copy. `Ok(None)`
+    /// means the store had no matching record by the time the write ran.
     pub(crate) async fn forget_directories(
         &self,
         gone: &std::collections::BTreeSet<String>,
@@ -3099,18 +3099,15 @@ impl FlowHandles {
         if records.is_empty() {
             return Ok(None);
         }
-        // Collect before the write: the mapping still exists, so a process that
-        // dies before the write can never strand a waiting card on a mapping the
-        // store no longer holds. A refused write leaves both the mappings and
-        // the collected cards in place; the command reports the failure.
-        for entry in &records.entries {
-            Turn::collect_waiting(&self.cards, &entry.session_id, CollectReason::SwitchedAway).await;
-        }
+        // The write comes FIRST, exactly `/switch forget`'s order: a card is
+        // collected because its Session stopped being active (ADR-0059), so a
+        // refused write must leave a surviving mapping's card untouched.
         let (entries, pendings) = {
             let mut store = self.sessions.store.lock().await;
             store.remove_gone_records(gone, &records)?
         };
         for entry in &entries {
+            Turn::collect_waiting(&self.cards, &entry.session_id, CollectReason::SwitchedAway).await;
             self.release_mirror(&entry.session_id).await;
         }
         for pending in &pendings {
