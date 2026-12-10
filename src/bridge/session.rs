@@ -66,6 +66,12 @@ pub struct PendingEntry {
     /// around (ADR-0023), carried onto the materialised SessionEntry.
     #[serde(default)]
     pub topic_root: Option<String>,
+    /// The sent topic cover card's message id (#864), when one was sent.
+    /// `topic_root` is the cover when a cover exists and the user's command
+    /// message otherwise, so after a restart this separate fact is what tells
+    /// the Gone Directory cleanup it may patch the root as a cover.
+    #[serde(default)]
+    pub cover_root: Option<String>,
     /// ADR-0095: create a linked checkout when this pending materialises.
     /// `directory` above stays the SOURCE checkout for the whole pending
     /// window, so `/cat`, `/diff` and `/dir` read where the conversation
@@ -142,6 +148,7 @@ impl PendingEntry {
             auto_accept: false,
             topic_anchor: None,
             topic_root: None,
+            cover_root: None,
             worktree: None,
         }
     }

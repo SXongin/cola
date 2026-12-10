@@ -454,6 +454,37 @@ async fn confirm_patches_the_dead_pendings_topic_cover() {
     .await;
 }
 
+/// After a restart the in-memory cover record is gone; the cover id persisted
+/// on the Pending still lets the cleanup patch the root.
+#[tokio::test]
+async fn a_restarted_cleanup_still_patches_the_cover() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let mut pending = crate::bridge::session::PendingEntry::new(key(), fixture.gone.clone());
+    pending.topic_root = Some("om_cover".into());
+    pending.cover_root = Some("om_cover".into());
+    seed_pending(&fixture.app, pending).await;
+    // No cover_titles record: this is a fresh process after a restart.
+
+    let card = open_confirmation(&fixture).await;
+    fixture
+        .app
+        .host_action(button_value(&card, "clean_confirm"))
+        .await
+        .expect("confirm answers");
+
+    let patches = wait_for("the cover PATCH after a restart", || async {
+        let patches = patches_to(&fixture.platform, "om_cover").await;
+        (!patches.is_empty()).then_some(patches)
+    })
+    .await;
+    assert!(
+        card_text(&patches[0]).contains("目录已不存在"),
+        "the persisted cover id is patched: {}",
+        patches[0]
+    );
+}
+
 /// A failed cover PATCH keeps the cover record for a later retry (the record
 /// is the only evidence a cover card was sent).
 #[tokio::test]

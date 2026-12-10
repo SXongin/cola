@@ -202,12 +202,9 @@ async fn open_topic_inner(
                 .sessions
                 .new_pending(&topic_key, parts.directory, title);
             pending.topic_anchor = Some(anchor.clone());
-            pending.topic_root = Some(topic_root);
+            (pending.topic_root, pending.cover_root) = (Some(topic_root), cover_id.clone());
             pending.worktree = parts.worktree;
             handles.flow.sessions.set_pending(pending).await?;
-            // The cover record must survive until materialisation; keyed by the
-            // pending's thread (it has no session id yet) and flagged pending so
-            // the first successful sync re-renders the full brief.
             record_cover_title(
                 &handles.flow.cards,
                 &pending_cover_key(&topic_key),
@@ -639,13 +636,22 @@ pub(crate) async fn cover_pending_gone(flow: &crate::bridge::handles::FlowHandle
         let covers = flow.cards.cover_titles.lock().await;
         covers.contains_key(&key)
     };
-    if !has_cover {
-        // No cover card was sent (a fallback-rooted topic): its root is the
-        // user's command message and must never be patched.
-        return;
-    }
-    let Some(root) = pending.topic_root.as_deref() else {
-        return;
+    let root = match pending.cover_root.as_deref() {
+        // Persisted at topic open: valid even after a restart.
+        Some(root) => root,
+        None => {
+            // A pending written before the field existed: the in-memory record
+            // is the only evidence a cover was sent, so a restart loses it.
+            if !has_cover {
+                // No cover card was sent (a fallback-rooted topic): its root is
+                // the user's command message and must never be patched.
+                return;
+            }
+            let Some(root) = pending.topic_root.as_deref() else {
+                return;
+            };
+            root
+        }
     };
     // A replacement Pending in the thread owns this topic's cover now: it keeps
     // the same topic root, and its first message re-renders the full brief, so

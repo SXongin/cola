@@ -58,7 +58,10 @@ dead.
   promising 「下一条消息创建」; a replacement pending that lands while that PATCH
   is in flight gets its own pending cover restored, and the cover-title record is
   kept (removing it would race that replacement; a stale record renders nothing
-  without a live pending). Removing a Pending also
+  without a live pending). The sent cover's message id is persisted on the
+  Pending (`cover_root`), so a restart — which loses the in-memory record — can
+  still patch the right card; a Pending written before that field keeps relying
+  on the record, so its root is only patched in the same process. Removing a Pending also
   drops its materialisation claim, so a creation
   that finishes later cannot promote a Session under the gone directory. A
   removed mapping's server Session is never deleted and stays re-adoptable with

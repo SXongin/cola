@@ -102,14 +102,15 @@ pub(crate) async fn sweep_for_render(dirs: Vec<String>) -> BTreeSet<String> {
 }
 
 /// The click path's single-directory check, bounded by the click's deadline and
-/// by the same worker slots as a sweep. A bounded-out or failed stat is unknown,
-/// so it reads as live; the caller re-checks the deadline before acting.
-pub(crate) async fn is_gone_within(directory: &str, deadline: Instant) -> bool {
+/// by the same worker slots as a sweep. `None` means the stat could not answer
+/// (deadline, no free slot, join failure) — unknown, never live; the guard
+/// refuses the click rather than acting on a directory it could not check.
+pub(crate) async fn is_gone_within(directory: &str, deadline: Instant) -> Option<bool> {
     if Instant::now() >= deadline {
-        return false;
+        return None;
     }
     let Ok(permit) = SWEEP_SLOTS.clone().try_acquire_owned() else {
-        return false;
+        return None;
     };
     let owned = directory.to_string();
     match tokio::time::timeout_at(
@@ -121,7 +122,7 @@ pub(crate) async fn is_gone_within(directory: &str, deadline: Instant) -> bool {
     )
     .await
     {
-        Ok(Ok(gone)) => gone,
-        _ => false,
+        Ok(Ok(gone)) => Some(gone),
+        _ => None,
     }
 }

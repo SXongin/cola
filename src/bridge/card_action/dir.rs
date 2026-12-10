@@ -237,10 +237,13 @@ impl App {
         if tokio::time::Instant::now() >= deadline {
             return Some(store_timeout());
         }
-        if !gone::is_gone_within(directory, deadline).await {
-            // `is_gone_within` reports a timed-out stat as "not gone"; an
-            // expired deadline is unknown, never live, so the click refuses.
-            return (tokio::time::Instant::now() >= deadline).then(store_timeout);
+        match gone::is_gone_within(directory, deadline).await {
+            // A directory that can be checked and is live lets the click run.
+            Some(false) => return None,
+            Some(true) => {}
+            // Unknown (deadline, no worker slot, join failure) is never live: a
+            // `topic` click has no later deadline, so it must refuse.
+            None => return Some(store_timeout()),
         }
         let (keyword, page) = filter;
         // The full ending is a text reply, as on the prompt path (#450): a toast
