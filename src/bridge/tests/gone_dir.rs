@@ -1518,10 +1518,10 @@ async fn a_dead_stored_directory_beyond_the_sweep_cap_is_still_listed() {
     assert_eq!(expected_dirs(confirmation), 1);
 }
 
-/// A confirm that lands once the stop began runs its pass inline, not into the
-/// shutdown window the drain has already passed.
+/// A cleanup click that starts after the stop has begun is refused with
+/// nothing mutated, so the drain can never miss an unregistered handler.
 #[tokio::test]
-async fn a_cleanup_after_the_stop_began_runs_inline() {
+async fn a_cleanup_that_starts_after_the_stop_is_refused() {
     let _wd = test_work_dir();
     let fixture = fixture().await;
     let mut pending = crate::bridge::session::PendingEntry::new(key(), fixture.gone.clone());
@@ -1538,19 +1538,23 @@ async fn a_cleanup_after_the_stop_began_runs_inline() {
     let card = open_confirmation(&fixture).await;
     fixture.app.cleanup_tasks.lock().await.stopping = true;
 
-    fixture
+    let result = fixture
         .app
         .host_action(button_value(&card, "clean_confirm"))
         .await
-        .expect("confirm answers");
-
+        .expect("the click still answers");
+    assert!(result.card.is_none(), "no terminal card past the stop");
     assert!(
-        fixture.app.cleanup_tasks.lock().await.tasks.is_empty(),
-        "no pass is spawned once the stop has begun"
+        result.toast.unwrap_or_default().contains("处理超时"),
+        "the refusal names the timeout"
     );
     assert!(
-        !patches_to(&fixture.platform, "om_cover").await.is_empty(),
-        "the pass ran inline before the click answered"
+        fixture.app.sessions.lock().await.pending_for(&key()).is_some(),
+        "the pending is untouched"
+    );
+    assert!(
+        patches_to(&fixture.platform, "om_cover").await.is_empty(),
+        "the cover was not patched"
     );
 }
 
@@ -1600,10 +1604,9 @@ async fn a_slow_release_never_delays_the_waiting_card_collects() {
     handle.abort();
 }
 
-/// The stop drain also waits for a callback already running its pass inline,
-/// so a slow card PATCH is not cut at exit.
+/// The stop drain waits for a cleanup pass already registered and in flight.
 #[tokio::test]
-async fn a_stop_drain_waits_for_an_inline_pass() {
+async fn a_stop_drain_waits_for_a_cleanup_pass() {
     let _wd = test_work_dir();
     let fixture = fixture().await;
     let mut pending = crate::bridge::session::PendingEntry::new(key(), fixture.gone.clone());
@@ -1620,20 +1623,12 @@ async fn a_stop_drain_waits_for_an_inline_pass() {
     let card = open_confirmation(&fixture).await;
     let confirm = button_value(&card, "clean_confirm");
     let (_entered, release) = fixture.platform.pause("update", "om_cover");
-    fixture.app.cleanup_tasks.lock().await.stopping = true;
 
     let app = fixture.app.clone();
     let confirm_task = tokio::spawn(async move { app.host_action(confirm).await });
-    wait_for("the inline pass", || async {
-        (fixture
-            .app
-            .cleanup_tasks
-            .lock()
-            .await
-            .ops
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > 0)
-        .then_some(())
+    // The click registers its post-write pass, which parks on the cover PATCH.
+    wait_for("the cleanup pass", || async {
+        (!fixture.app.cleanup_tasks.lock().await.tasks.is_empty()).then_some(())
     })
     .await;
     let drain_app = fixture.app.clone();
@@ -1645,7 +1640,7 @@ async fn a_stop_drain_waits_for_an_inline_pass() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(
         !drain.is_finished(),
-        "the drain waits for the inline pass to finish"
+        "the drain waits for the in-flight cleanup pass"
     );
     release.notify_one();
     confirm_task

@@ -420,11 +420,18 @@ impl App {
         page: usize,
         deadline: tokio::time::Instant,
     ) -> CardActionResult {
-        // Hold the stop drain off from the first read through the registered (or
-        // inline) post-write pass: a shutdown may otherwise take its snapshot in
-        // the mutate-before-register window this handler owns.
-        let ops = core.cleanup_tasks.lock().await.ops.clone();
-        let _op = CleanupOp::begin(&ops);
+        // Claim the handler under the same lock the stop drain sets `stopping`
+        // in: a click that starts after the drain has begun is refused (nothing
+        // mutated), and one that starts before is counted from its first read
+        // through the registered (or inline) post-write pass.
+        let _op = {
+            let state = core.cleanup_tasks.lock().await;
+            if state.stopping {
+                return store_timeout();
+            }
+            state.ops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            CleanupOp(Arc::clone(&state.ops))
+        };
         // The card carries no paths, only the count it showed (ADR-0130): the
         // set is recomputed under the store lock, so the payload cannot grow
         // with the store and a stale card can never name a record the store no
@@ -795,13 +802,6 @@ impl App {
 /// confirm's entry through its post-write pass. A Drop guard, so a cancelled or
 /// panicked handler cannot leave the drain waiting on a phantom.
 struct CleanupOp(Arc<std::sync::atomic::AtomicUsize>);
-
-impl CleanupOp {
-    fn begin(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self(Arc::clone(counter))
-    }
-}
 
 impl Drop for CleanupOp {
     fn drop(&mut self) {
