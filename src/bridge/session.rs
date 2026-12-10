@@ -1,5 +1,6 @@
 use crate::config::{SessionEntry, ThreadKey};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -249,6 +250,12 @@ pub struct SessionStore {
     next_pending_epoch: u64,
     /// Monotonic generation for materialisation claims.
     next_creation: u64,
+    /// Whether cards and clicks treat a missing directory as gone (#864).
+    /// Test builds default it off: the harness seeds Sessions at abstract
+    /// paths ("/work") that no disk carries, and the feature's own tests turn
+    /// it on with real temp directories. Production always checks. Retiring
+    /// this gate with the fixtures is #1341.
+    pub(crate) check_gone_directories: bool,
     /// Test-only fault injection: the number of successful writes before the
     /// next one fails, or [`Self::WRITE_FAULT_DISARMED`]. A write is refused
     /// *before* the writer sees it, exactly like an unwritable file, so a test
@@ -386,6 +393,20 @@ pub(crate) enum PendingClaim {
     None,
 }
 
+/// What a batch removal of Gone Directory records took (#864). The deferred
+/// write receipt rides back with the records so the caller can settle it within
+/// its own budget (ADR-0089); `None` means the writer could not be started and
+/// the removal lives in memory only.
+pub(crate) enum GoneCleanOutcome {
+    /// No mapping or Pending matched the gone set under the lock: no write.
+    Nothing,
+    Removed {
+        entries: Vec<SessionEntry>,
+        pendings: Vec<PendingEntry>,
+        write: Option<crate::bridge::store_writer::DeferredWrite>,
+    },
+}
+
 impl SessionStore {
     /// The test/default construction: the implicit `default` client.
     #[cfg(test)]
@@ -458,6 +479,10 @@ impl SessionStore {
             pending_epoch: std::collections::HashMap::new(),
             next_pending_epoch: 0,
             next_creation: 0,
+            // Test builds start with the abstract-path fixtures' checks off;
+            // the feature's own tests flip it on (#864, retired with the
+            // fixtures by #1341).
+            check_gone_directories: !cfg!(test),
             #[cfg(test)]
             fail_after_writes: std::sync::atomic::AtomicUsize::new(Self::WRITE_FAULT_DISARMED),
         };
@@ -1380,6 +1405,120 @@ impl SessionStore {
             }
         }
         dirs
+    }
+
+    /// Whether the Gone Directory checks run (#864). Production always checks;
+    /// test builds default off (see the field).
+    pub(crate) fn gone_checks_enabled(&self) -> bool {
+        self.check_gone_directories
+    }
+
+    /// The directories the cleanup sweeps: every mapping's directory (this
+    /// client) plus every Pending's. A Pending has no server session and no
+    /// mapping entry, so `directories` alone would miss it.
+    pub(crate) fn gone_candidates(&self) -> Vec<String> {
+        let mut dirs = self.directories();
+        for pending in self.pending.iter() {
+            if !dirs.contains(&pending.directory) {
+                dirs.push(pending.directory.clone());
+            }
+        }
+        dirs
+    }
+
+    /// The store records whose directory is in `gone` (#864): this client's
+    /// mappings and every Pending. The confirmation card and the batch removal
+    /// both select through here, so they cannot disagree about the set.
+    pub(crate) fn gone_records(&self, gone: &BTreeSet<String>) -> (Vec<SessionEntry>, Vec<PendingEntry>) {
+        let entries = self
+            .entries
+            .iter()
+            .filter(|e| e.client_id == self.client_id && gone.contains(&e.directory))
+            .cloned()
+            .collect();
+        let pendings = self
+            .pending
+            .iter()
+            .filter(|p| gone.contains(&p.directory))
+            .cloned()
+            .collect();
+        (entries, pendings)
+    }
+
+    /// Remove every mapping (this client) and Pending whose directory is in
+    /// `gone`, in one candidate state and one deferred write (#864, ADR-0089).
+    ///
+    /// The deadline is hard **before** the mutation: a click that arrives this
+    /// late is refused with nothing changed. Once the candidates are in memory
+    /// and the snapshot is handed to the writer, a late write still lands and
+    /// the caller reports success (ADR-0089). A removed Pending's epoch is
+    /// bumped, so an in-flight creation or pick can never resolve it.
+    pub(crate) fn remove_gone_deferred(
+        &mut self,
+        gone: &BTreeSet<String>,
+        deadline: tokio::time::Instant,
+    ) -> crate::error::Result<Option<GoneCleanOutcome>> {
+        let (entries, pendings) = self.gone_records(gone);
+        if entries.is_empty() && pendings.is_empty() {
+            return Ok(Some(GoneCleanOutcome::Nothing));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let client_id = self.client_id.clone();
+        if !entries.is_empty() {
+            let mut next = (*self.entries).clone();
+            next.retain(|e| e.client_id != client_id || !gone.contains(&e.directory));
+            self.entries = Arc::new(next);
+        }
+        if !pendings.is_empty() {
+            let mut next = (*self.pending).clone();
+            next.retain(|p| !gone.contains(&p.directory));
+            self.pending = Arc::new(next);
+            // A removed thread keeps no epoch entry: the bump invalidates any
+            // in-flight creation or pick, and with neither a claim nor a
+            // pending left there is nothing left to compare against (the rule
+            // `remove_thread` follows).
+            for pending in &pendings {
+                self.bump_pending_epoch(&pending.thread_key);
+                self.prune_pending_epoch(&pending.thread_key);
+            }
+        }
+        let write = match self.write_to_disk_deferred() {
+            Ok(write) => Some(write),
+            Err(error) => {
+                tracing::warn!("the gone-directory cleanup could not start its store write: {error}");
+                None
+            }
+        };
+        Ok(Some(GoneCleanOutcome::Removed {
+            entries,
+            pendings,
+            write,
+        }))
+    }
+
+    /// Drop `key`'s Pending Session only while it is still the one `expected`
+    /// identifies (#864, #450's prompt-path exception): a `/dir`, `/new` or
+    /// `/topic` that landed meanwhile wins. One blocking write — the caller is
+    /// the prompt path, which has no click deadline to ride.
+    pub(crate) fn remove_pending_if_epoch(
+        &mut self,
+        key: &ThreadKey,
+        expected: u64,
+    ) -> crate::error::Result<Option<PendingEntry>> {
+        if self.pending_epoch_for(key) != expected {
+            return Ok(None);
+        }
+        let Some(index) = self.pending.iter().position(|p| &p.thread_key == key) else {
+            return Ok(None);
+        };
+        let mut pending = (*self.pending).clone();
+        let removed = pending.remove(index);
+        self.commit_state((*self.entries).clone(), pending)?;
+        self.bump_pending_epoch(key);
+        self.prune_pending_epoch(key);
+        Ok(Some(removed))
     }
 
     /// List all sessions in a thread.

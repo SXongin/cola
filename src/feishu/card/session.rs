@@ -799,6 +799,8 @@ pub fn build_dir_card(
     current_dir: Option<&str>,
     keyword: &str,
     page: usize,
+    gone: &std::collections::BTreeSet<String>,
+    clean_available: bool,
 ) -> serde_json::Value {
     let total = dirs.len();
     let window = page_window(total, page);
@@ -828,11 +830,15 @@ pub fn build_dir_card(
         }));
         for dir in &dirs[window.start..window.end] {
             let is_current = current_dir == Some(dir.as_str());
-            let text = if is_current {
-                format!("`{dir}`\n_(当前)_")
-            } else {
-                format!("`{dir}`")
-            };
+            let mut text = format!("`{dir}`");
+            if is_current {
+                text.push_str("\n_(当前)_");
+            }
+            // #864: the row is still pickable (the click re-stats and answers
+            // the gone-directory ending); the mark is advisory.
+            if gone.contains(dir.as_str()) {
+                text.push_str("\n_(目录已不存在)_");
+            }
             let btn = if is_current {
                 "✅ 当前"
             } else {
@@ -854,6 +860,12 @@ pub fn build_dir_card(
         &[],
     ) {
         elements.push(pager);
+    }
+
+    // #864: the cleanup surface appears only when a stored mapping or Pending
+    // points at a gone directory — there is nothing for it to do otherwise.
+    if clean_available {
+        elements.push(dir_clean_button(thread_key, keyword, page));
     }
 
     // Search form last (ADR-0051, issue #917): the Feishu Android client
@@ -928,6 +940,26 @@ fn dir_card_row(
         ]
     });
     vec![text_row, btn_row]
+}
+
+/// The Recent Directories card's 「清理失效目录」 entry (#864): opens the
+/// confirmation card in place. Shown only when a stored mapping or Pending
+/// points at a Gone Directory.
+fn dir_clean_button(thread_key: &crate::config::ThreadKey, keyword: &str, page: usize) -> serde_json::Value {
+    json!({
+        "tag": "button",
+        "width": "fill",
+        "type": "danger",
+        "text": { "tag": "plain_text", "content": "🧹 清理失效目录" },
+        "value": {
+            "action": "dir",
+            "op": "clean",
+            "chat_id": thread_key.chat_id,
+            "thread_id": thread_key.thread_id,
+            "keyword": keyword,
+            "page": page,
+        },
+    })
 }
 
 /// One child row of the `/dir` browse card (ADR-0078, ADR-0083 §3): the display
@@ -1941,6 +1973,26 @@ fn tail_preview(message: &TailMessage) -> (&'static str, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pre-#864 builder shape the card tests share: no gone set and no
+    /// cleanup button. The feature's own tests call `build_dir_card` directly.
+    fn build_dir_card(
+        thread_key: &crate::config::ThreadKey,
+        dirs: &[String],
+        current_dir: Option<&str>,
+        keyword: &str,
+        page: usize,
+    ) -> serde_json::Value {
+        super::build_dir_card(
+            thread_key,
+            dirs,
+            current_dir,
+            keyword,
+            page,
+            &Default::default(),
+            false,
+        )
+    }
 
     /// ADR-0025: every Recent Directories row carries both gestures — the
     /// re-root pick and the 建话题 topic opener (each with the routing payload

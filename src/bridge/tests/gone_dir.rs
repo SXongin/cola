@@ -1,0 +1,611 @@
+//! Gone Directory cleanup (#864): marking a dead row, refusing a dead pick,
+//! the confirmation card's exact record set, confirm/cancel, the bounded
+//! write, the pending topic cover, and the #450 prompt-path drop.
+//!
+//! The feature's tests turn the test-only gate on and use real temp
+//! directories; every other fixture keeps its abstract `/work` paths. Retiring
+//! that gate is #1341.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::bridge::test_support::*;
+use crate::config::{ConversationKind, ThreadKey};
+use crate::feishu::card::CardState;
+
+fn key() -> ThreadKey {
+    ThreadKey::new("chat_1".into(), "chat_1".into())
+}
+
+/// A live directory and a removed one, plus an app with the Gone Directory
+/// gate on and the removed directory's session mapped. `release_calls` is the
+/// backend's mirror teardown record.
+struct GoneFixture {
+    _root: tempfile::TempDir,
+    app: Arc<App>,
+    platform: Arc<RecordingPlatform>,
+    release_calls: Arc<tokio::sync::Mutex<Vec<String>>>,
+    live: String,
+    gone: String,
+}
+
+async fn fixture() -> GoneFixture {
+    let root = tempfile::tempdir().unwrap();
+    let live = root.path().join("live");
+    std::fs::create_dir_all(&live).unwrap();
+    let gone = root.path().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
+    let cfg = test_config(&root.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_sessions(vec![list_session(
+        "ses_live",
+        "在线会话",
+        &live.to_string_lossy(),
+        100,
+    )]);
+    let release_calls = backend.release_calls.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    app.sessions.lock().await.check_gone_directories = true;
+    GoneFixture {
+        _root: root,
+        app,
+        platform,
+        release_calls,
+        live: live.to_string_lossy().to_string(),
+        gone: gone.to_string_lossy().to_string(),
+    }
+}
+
+/// The first button carrying `op` anywhere in `value`.
+fn button_with_op<'a>(value: &'a Value, op: &str) -> Option<&'a Value> {
+    if value.get("tag").and_then(|tag| tag.as_str()) == Some("button")
+        && value.pointer("/value/op").and_then(|op| op.as_str()) == Some(op)
+    {
+        return Some(value);
+    }
+    match value {
+        Value::Object(map) => map.values().find_map(|child| button_with_op(child, op)),
+        Value::Array(items) => items.iter().find_map(|child| button_with_op(child, op)),
+        _ => None,
+    }
+}
+
+fn button_value(card: &Value, op: &str) -> Value {
+    button_with_op(card, op)
+        .and_then(|button| button.get("value"))
+        .cloned()
+        .unwrap_or_else(|| panic!("card carries an op={op} button: {card}"))
+}
+
+/// Open the cleanup's confirmation card through the Recent Directories card's
+/// `clean` op.
+async fn open_confirmation(fixture: &GoneFixture) -> Value {
+    let result = fixture
+        .app
+        .host_action(json!({
+            "action": "dir",
+            "op": "clean",
+            "chat_id": "chat_1",
+            "thread_id": "chat_1",
+        }))
+        .await
+        .expect("clean op answers");
+    result.card.expect("the confirmation card")
+}
+
+/// The confirmation card's carried directory list (what the confirm click
+/// would recompute from).
+fn carried_dirs(card: &Value) -> Vec<String> {
+    let value = button_value(card, "clean_confirm");
+    value["directories"]
+        .as_array()
+        .expect("the payload carries directories")
+        .iter()
+        .map(|directory| directory.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// `/dir` renders the dead row marked and the cleanup entry.
+#[tokio::test]
+async fn dir_card_marks_a_gone_row_and_offers_the_cleanup() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+
+    send_command(&fixture.app, "/dir", "msg_dir").await;
+
+    let cards = fixture.platform.replied_cards().await;
+    let card = cards
+        .iter()
+        .rev()
+        .find(|card| card_text(card).contains("最近目录"))
+        .expect("the Recent Directories card");
+    let text = card_text(card);
+    assert!(
+        text.contains(&fixture.gone) && text.contains("目录已不存在"),
+        "the dead row is marked: {text}"
+    );
+    assert!(
+        !text.contains(&format!("`{}`\n_(目录已不存在)_", fixture.live)),
+        "a live directory is not marked: {text}"
+    );
+    assert!(text.contains("清理失效目录"), "the cleanup entry: {text}");
+}
+
+/// A live directory with no stored record gets no cleanup entry.
+#[tokio::test]
+async fn dir_card_hides_the_cleanup_without_a_dead_store_record() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_live", &fixture.live).await;
+
+    send_command(&fixture.app, "/dir", "msg_dir").await;
+
+    let cards = fixture.platform.replied_cards().await;
+    let text = card_text(cards.last().expect("the Recent Directories card"));
+    assert!(!text.contains("目录已不存在"), "nothing is dead: {text}");
+    assert!(!text.contains("清理失效目录"), "no cleanup entry: {text}");
+}
+
+/// Picking a marked row re-stats and answers the #450 ending; no Pending is
+/// declared.
+#[tokio::test]
+async fn picking_a_gone_row_never_declares_a_pending() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+
+    send_command(&fixture.app, "/dir", "msg_dir").await;
+    let cards = fixture.platform.replied_cards().await;
+    let card = cards
+        .iter()
+        .rev()
+        .find(|card| card_text(card).contains("最近目录"))
+        .unwrap();
+    let pick = card
+        .pointer("/body/elements")
+        .and_then(|elements| elements.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|element| button_with_op(element, "pick"))
+        .find(|button| {
+            button.pointer("/value/directory").and_then(|d| d.as_str()) == Some(fixture.gone.as_str())
+        })
+        .unwrap_or_else(|| panic!("the dead row's pick button: {card}"));
+    let result = fixture
+        .app
+        .host_action_on_message(pick["value"].clone(), "om_dir_card")
+        .await
+        .expect("pick answers");
+    let toast = result.toast.unwrap_or_default();
+    assert!(
+        toast.contains("目录已不存在"),
+        "the short toast names the situation: {toast}"
+    );
+    let texts = fixture.platform.texts().await.join("\n");
+    assert!(
+        texts.contains("工作目录已不存在") && texts.contains(&fixture.gone),
+        "the full #450 ending is sent: {texts}"
+    );
+    assert!(
+        fixture.app.sessions.lock().await.pending_for(&key()).is_none(),
+        "a dead pick declares no Pending"
+    );
+}
+
+/// The confirmation lists exactly the store records under gone directories:
+/// no live directory and no record outside the store, and the payload carries
+/// directories only.
+#[tokio::test]
+async fn cleanup_lists_exactly_the_dead_store_records() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_live", &fixture.live).await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+    let other = ThreadKey::new("chat_2".into(), "chat_2".into());
+    seed_pending(
+        &fixture.app,
+        crate::bridge::session::PendingEntry::new(other.clone(), fixture.live.clone()),
+    )
+    .await;
+    seed_pending(
+        &fixture.app,
+        crate::bridge::session::PendingEntry::new(
+            ThreadKey::new("chat_3".into(), "chat_3".into()),
+            fixture.gone.clone(),
+        ),
+    )
+    .await;
+
+    let card = open_confirmation(&fixture).await;
+    let text = card_text(&card);
+    assert!(
+        text.contains(&fixture.gone),
+        "the dead directory is listed: {text}"
+    );
+    assert!(
+        !text.contains(&fixture.live),
+        "a live directory or its record is never listed: {text}"
+    );
+    assert_eq!(
+        carried_dirs(&card),
+        vec![fixture.gone.clone()],
+        "the payload carries only the gone directories"
+    );
+    let confirm = button_value(&card, "clean_confirm");
+    let directories = confirm["directories"].as_array().unwrap();
+    assert!(
+        directories
+            .iter()
+            .all(|directory| directory.as_str() != Some("ses_dead")),
+        "the payload carries no session id: {confirm}"
+    );
+}
+
+/// Cancel changes nothing: the store file stays byte-for-byte identical and
+/// the card ends in the cancelled terminal state.
+#[tokio::test]
+async fn cancel_leaves_the_store_byte_for_byte_unchanged() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+    let path = fixture._root.path().join("sessions.json");
+    let before = std::fs::read(&path).unwrap();
+
+    let card = open_confirmation(&fixture).await;
+    let cancel = button_value(&card, "clean_cancel");
+    let result = fixture.app.host_action(cancel).await.expect("cancel answers");
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(before, after, "cancel writes nothing");
+    let text = card_text(&result.card.expect("the terminal card"));
+    assert!(text.contains("已取消，未做任何修改"), "{text}");
+    assert!(
+        fixture
+            .app
+            .sessions
+            .lock()
+            .await
+            .entry_for_session("ses_dead")
+            .is_some(),
+        "the cancelled mapping is still there"
+    );
+}
+
+/// Confirm removes the dead mapping in one mutation: its waiting card is
+/// collected, its mirror released, and the terminal card reports the counts.
+#[tokio::test]
+async fn confirm_removes_the_mapping_and_collects_its_waiting_card() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+    Turn::seed_card(&fixture.app.cards_handle(), "ses_dead", Some("om_waiting")).await;
+    Turn::set_card_state(&fixture.app.cards_handle(), "ses_dead", CardState::Waiting).await;
+
+    let card = open_confirmation(&fixture).await;
+    let result = fixture
+        .app
+        .host_action(button_value(&card, "clean_confirm"))
+        .await
+        .expect("confirm answers");
+    let text = card_text(&result.card.expect("the terminal card"));
+    assert!(text.contains("已清理 1 条映射"), "{text}");
+
+    {
+        let store = fixture.app.sessions.lock().await;
+        assert!(
+            store.entry_for_session("ses_dead").is_none(),
+            "the dead mapping is removed"
+        );
+    }
+    let collected = patches_to(&fixture.platform, "om_waiting").await;
+    assert_eq!(collected.len(), 1, "the waiting card is collected: {collected:?}");
+    assert!(
+        card_text(&collected[0]).contains("已切换会话"),
+        "the collect names the switch: {}",
+        collected[0]
+    );
+    assert!(
+        fixture
+            .release_calls
+            .lock()
+            .await
+            .contains(&"ses_dead".to_string()),
+        "the mirror is released: {:?}",
+        fixture.release_calls.lock().await
+    );
+    let saved = std::fs::read_to_string(fixture._root.path().join("sessions.json")).unwrap();
+    assert!(!saved.contains("ses_dead"), "the mapping left the file: {saved}");
+}
+
+/// A dead Pending is removable; a live Pending is never listed or touched.
+#[tokio::test]
+async fn confirm_removes_a_dead_pending_and_keeps_a_live_one() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let live_key = ThreadKey::new("chat_2".into(), "chat_2".into());
+    seed_pending(
+        &fixture.app,
+        crate::bridge::session::PendingEntry::new(key(), fixture.gone.clone()),
+    )
+    .await;
+    seed_pending(
+        &fixture.app,
+        crate::bridge::session::PendingEntry::new(live_key.clone(), fixture.live.clone()),
+    )
+    .await;
+
+    let card = open_confirmation(&fixture).await;
+    assert!(
+        !card_text(&card).contains(&fixture.live),
+        "the live Pending is not listed: {}",
+        card_text(&card)
+    );
+    let result = fixture
+        .app
+        .host_action(button_value(&card, "clean_confirm"))
+        .await
+        .expect("confirm answers");
+    let text = card_text(&result.card.expect("the terminal card"));
+    assert!(text.contains("已清理 0 条映射、1 个 Pending"), "{text}");
+    let store = fixture.app.sessions.lock().await;
+    assert!(store.pending_for(&key()).is_none(), "the dead pending is removed");
+    assert!(
+        store.pending_for(&live_key).is_some(),
+        "the live pending survives"
+    );
+}
+
+/// A deadline that passed before the mutation refuses the batch with nothing
+/// changed.
+#[tokio::test]
+async fn a_missed_deadline_refuses_the_cleanup_before_any_mutation() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+    let gone = std::collections::BTreeSet::from([fixture.gone.clone()]);
+
+    let outcome = fixture
+        .app
+        .core
+        .command_handles()
+        .flow
+        .remove_gone(&gone, tokio::time::Instant::now())
+        .await
+        .expect("a past deadline is not an error");
+    assert!(outcome.is_none(), "a past deadline refuses the mutation");
+    let store = fixture.app.sessions.lock().await;
+    assert!(
+        store.entry_for_session("ses_dead").is_some(),
+        "nothing was removed"
+    );
+}
+
+/// Dropping a Pending that still had a pending topic cover PATCHes that cover
+/// to the gone-directory copy.
+#[tokio::test]
+async fn confirm_patches_the_dead_pendings_topic_cover() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let mut pending = crate::bridge::session::PendingEntry::new(key(), fixture.gone.clone());
+    pending.topic_root = Some("om_cover".into());
+    seed_pending(&fixture.app, pending).await;
+    fixture.app.core.cover_titles.lock().await.insert(
+        "pending:chat_1:chat_1".into(),
+        crate::bridge::core::CoverTitle {
+            title: "gone".into(),
+            model: None,
+            pending: true,
+        },
+    );
+
+    let card = open_confirmation(&fixture).await;
+    fixture
+        .app
+        .host_action(button_value(&card, "clean_confirm"))
+        .await
+        .expect("confirm answers");
+
+    let patches = patches_to(&fixture.platform, "om_cover").await;
+    assert_eq!(patches.len(), 1, "one cover PATCH: {patches:?}");
+    assert!(
+        card_text(&patches[0]).contains("目录已不存在") && card_text(&patches[0]).contains("/dir"),
+        "the cover names the gone directory and the route out: {}",
+        patches[0]
+    );
+    assert!(
+        fixture
+            .app
+            .core
+            .cover_titles
+            .lock()
+            .await
+            .get("pending:chat_1:chat_1")
+            .is_none(),
+        "the pending cover record is dropped with it"
+    );
+}
+
+/// A worktree Pending's `directory` is the SOURCE checkout, which exists; its
+/// not-yet-created checkout target is never stat'd, so it is neither listed nor
+/// marked.
+#[tokio::test]
+async fn a_worktree_pending_with_a_live_source_is_never_marked() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let target = format!("{}/checkout", fixture.live);
+    let mut pending = crate::bridge::session::PendingEntry::new(key(), fixture.live.clone());
+    pending.worktree = Some(crate::bridge::session::WorktreeIntent {
+        base: "origin/main".into(),
+        base_sha: "0123456789abcdef".into(),
+        slug: "checkout".into(),
+        branch: "feat/checkout".into(),
+        target: target.clone(),
+        path: None,
+    });
+    seed_pending(&fixture.app, pending).await;
+
+    send_command(&fixture.app, "/dir", "msg_dir").await;
+    let cards = fixture.platform.replied_cards().await;
+    let card = cards
+        .iter()
+        .rev()
+        .find(|card| card_text(card).contains("最近目录"))
+        .unwrap();
+    let text = card_text(card);
+    assert!(!text.contains("目录已不存在"), "the source is live: {text}");
+    assert!(!text.contains("清理失效目录"), "no cleanup entry: {text}");
+
+    let result = fixture
+        .app
+        .host_action(json!({
+            "action": "dir",
+            "op": "clean",
+            "chat_id": "chat_1",
+            "thread_id": "chat_1",
+        }))
+        .await
+        .expect("clean op answers");
+    assert!(result.card.is_none(), "there is nothing to clean");
+    assert_eq!(
+        result.toast.unwrap_or_default(),
+        "没有需要清理的项",
+        "the empty answer"
+    );
+}
+
+/// #450's exception: a refused prompt drops its dead Pending and patches its
+/// cover, after the gone-directory ending was sent.
+#[tokio::test]
+async fn a_refused_prompt_drops_its_dead_pending_and_patches_the_cover() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let mut pending = crate::bridge::session::PendingEntry::new(key(), fixture.gone.clone());
+    pending.topic_root = Some("om_cover".into());
+    seed_pending(&fixture.app, pending).await;
+    fixture.app.core.cover_titles.lock().await.insert(
+        "pending:chat_1:chat_1".into(),
+        crate::bridge::core::CoverTitle {
+            title: "gone".into(),
+            model: None,
+            pending: true,
+        },
+    );
+    fixture
+        .app
+        .check_missing_directories
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_prompt".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "继续".into(),
+            None,
+        ))
+        .await;
+
+    let texts = fixture.platform.texts().await.join("\n");
+    assert!(
+        texts.contains("工作目录已不存在") && texts.contains(&fixture.gone),
+        "the gone ending is sent: {texts}"
+    );
+    assert!(
+        fixture.app.sessions.lock().await.pending_for(&key()).is_none(),
+        "the dead Pending is dropped"
+    );
+    let patches = patches_to(&fixture.platform, "om_cover").await;
+    assert_eq!(patches.len(), 1, "the cover is patched: {patches:?}");
+    assert!(card_text(&patches[0]).contains("目录已不存在"));
+}
+
+/// `/dir clean`'s text form: the same confirmation card, and the explicit
+/// empty answer when nothing is dead.
+#[tokio::test]
+async fn dir_clean_text_form_opens_the_confirmation_or_answers_empty() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+
+    send_command(&fixture.app, "/dir clean", "msg_clean_empty").await;
+    assert!(
+        fixture
+            .platform
+            .texts()
+            .await
+            .iter()
+            .any(|text| text == "没有需要清理的项"),
+        "nothing dead answers the empty copy"
+    );
+
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+    send_command(&fixture.app, "/dir clean", "msg_clean").await;
+    let cards = fixture.platform.replied_cards().await;
+    assert!(
+        cards.iter().any(|card| card_text(card).contains("清理失效目录")),
+        "the text form opens the confirmation card"
+    );
+}
+
+/// A directory that came back between opening and confirming is skipped, not
+/// removed.
+#[tokio::test]
+async fn confirm_skips_a_directory_that_came_back() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+
+    let card = open_confirmation(&fixture).await;
+    std::fs::create_dir_all(&fixture.gone).unwrap();
+    let result = fixture
+        .app
+        .host_action(button_value(&card, "clean_confirm"))
+        .await
+        .expect("confirm answers");
+    let text = card_text(&result.card.expect("the terminal card"));
+    assert!(
+        text.contains("没有需要清理的项") && text.contains("已跳过 1 个已恢复的目录"),
+        "the recovered directory is reported as skipped: {text}"
+    );
+    assert!(
+        fixture
+            .app
+            .sessions
+            .lock()
+            .await
+            .entry_for_session("ses_dead")
+            .is_some(),
+        "the mapping survives a recovered directory"
+    );
+}
+
+/// `/dir clean` is refused inside a bound topic, like `/dir` (ADR-0007).
+#[tokio::test]
+async fn dir_clean_is_refused_in_a_bound_topic() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let topic = ThreadKey::new("chat_1".into(), "omt_1".into());
+    seed_entry(
+        &fixture.app,
+        crate::config::SessionEntry::new(topic.clone(), "ses_topic", fixture.live.clone()),
+    )
+    .await;
+
+    send_command_in(
+        &fixture.app,
+        "/dir clean",
+        topic,
+        "msg_clean",
+        ConversationKind::Topic,
+    )
+    .await;
+
+    let texts = fixture.platform.texts().await.join("\n");
+    assert!(
+        texts.contains("话题已绑定会话"),
+        "the bound-topic refusal: {texts}"
+    );
+}

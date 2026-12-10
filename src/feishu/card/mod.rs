@@ -2,6 +2,7 @@ pub(crate) mod budget;
 pub(crate) mod clip;
 pub(crate) mod command;
 pub(crate) mod compaction;
+pub(crate) mod dir_clean;
 pub(crate) mod element;
 pub(crate) mod help;
 pub(crate) mod lang;

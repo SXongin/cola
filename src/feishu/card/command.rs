@@ -308,28 +308,92 @@ pub(crate) async fn send_child_card(
     Ok(())
 }
 
-/// Fetch + shape the data the `/dir` Recent Directories card renders: distinct
-/// directories of recently-active sessions (children and archived excluded,
-/// deduped by directory, sorted by last activity), unioned with the
-/// directories cola has mapped, plus the thread's current directory. The
-/// session list alone loses a directory as soon as its last session is
-/// deleted or archived (OpenChamber's retention, `opencode session delete`),
-/// while the SessionStore is cola's own file and keeps its mappings. A
-/// non-empty `keyword` then narrows the union to paths matching it (ADR-0051),
-/// current directory included. Shared by the text send path (`send_dir_card`)
-/// and the card ack refresh (`App::build_dir_card_for`) so both render from
-/// one source of truth.
-pub(crate) async fn dir_card_data(
+/// One render's Recent Directories data (#864): the filtered rows, the current
+/// directory, the Gone Directory set the rows are marked from, and whether any
+/// store mapping or Pending points at one (which is what shows 「清理失效目录」).
+/// Shared by the text send path (`send_dir_card`) and the card ack refresh
+/// (`App::build_dir_card_for`) so both render from one source of truth.
+pub(crate) struct DirCardView {
+    pub(crate) dirs: Vec<String>,
+    pub(crate) current_dir: Option<String>,
+    pub(crate) gone: std::collections::BTreeSet<String>,
+    pub(crate) clean_available: bool,
+}
+
+/// The Recent Directories card's data, with the Gone Directory sweep (#864).
+///
+/// The sweep is ONE capped blocking pass over the union's distinct directories
+/// (never a stat per rendered row, ADR-0046/0052): bounded by `deadline` when
+/// the click owns one, else by the text send's own budget. A path past the cap
+/// or the deadline is simply not marked.
+pub(crate) async fn dir_card_view(
     handles: &CommandHandles,
     thread_key: &ThreadKey,
     keyword: &str,
-) -> (Vec<String>, Option<String>) {
+    deadline: Option<tokio::time::Instant>,
+) -> DirCardView {
+    let (mapped_dirs, current_dir, store_dirs, check_gone) = {
+        let store = handles.flow.sessions.store.lock().await;
+        (
+            store.directories(),
+            store.current_directory(thread_key),
+            store.gone_candidates(),
+            store.gone_checks_enabled(),
+        )
+    };
+    // The union is the session list's directories plus every stored one (see
+    // `dir_card_union`), with the conversation's current directory first when
+    // only a Pending names it.
     let sessions = handles
         .flow
         .sessions
         .cached_session_list(&handles.flow.backend)
         .await
         .unwrap_or_default();
+    let (mut dirs, current_dir) = dir_card_union(sessions, mapped_dirs, current_dir);
+    // Sweep the union's directories AND every stored one: a non-current
+    // Pending's directory may have no row on this card, but it still decides
+    // whether the cleanup entry shows.
+    let mut sweep_dirs = dirs.clone();
+    for dir in &store_dirs {
+        if !sweep_dirs.contains(dir) {
+            sweep_dirs.push(dir.clone());
+        }
+    }
+    let gone = if check_gone {
+        match deadline {
+            Some(deadline) => crate::bridge::gone::sweep_within(sweep_dirs, deadline)
+                .await
+                .unwrap_or_default(),
+            None => crate::bridge::gone::sweep_for_render(sweep_dirs).await,
+        }
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let clean_available = check_gone && store_dirs.iter().any(|dir| gone.contains(dir));
+    // ADR-0051: the card's keyword narrows the union — the current directory
+    // included, so a keyword that does not match it drops its row.
+    if !keyword.is_empty() {
+        let lower = keyword.to_lowercase();
+        dirs.retain(|dir| matches_directory(dir, &lower));
+    }
+    DirCardView {
+        dirs,
+        current_dir,
+        gone,
+        clean_available,
+    }
+}
+
+/// The Recent Directories union without the keyword filter (#864): server
+/// session directories, then every stored directory (most recently mapped
+/// first), then the conversation's current directory when only a Pending names
+/// it.
+fn dir_card_union(
+    sessions: Vec<crate::backend::types::SessionListInfo>,
+    mapped_dirs: Vec<String>,
+    current_dir: Option<String>,
+) -> (Vec<String>, Option<String>) {
     // Directory -> latest activity. A directory's freshness is its most
     // recently active session's `time.updated`.
     let mut by_dir: Vec<(String, i64)> = Vec::new();
@@ -346,11 +410,6 @@ pub(crate) async fn dir_card_data(
     }
     by_dir.sort_by_key(|(_, updated)| std::cmp::Reverse(*updated));
     let mut dirs: Vec<String> = by_dir.into_iter().map(|(d, _)| d).collect();
-    // Pending-first (ADR-0041): `get_active` is `None` while a pending exists.
-    let (mapped_dirs, current_dir) = {
-        let store = handles.flow.sessions.store.lock().await;
-        (store.directories(), store.current_directory(thread_key))
-    };
     // The store lists directories most recently mapped first — the sensible
     // tail position for directories the session list no longer carries (their
     // sessions were deleted or archived).
@@ -366,12 +425,6 @@ pub(crate) async fn dir_card_data(
         && !dirs.contains(current)
     {
         dirs.insert(0, current.clone());
-    }
-    // ADR-0051: the card's keyword narrows the union — the current directory
-    // included, so a keyword that does not match it drops its row.
-    if !keyword.is_empty() {
-        let lower = keyword.to_lowercase();
-        dirs.retain(|dir| matches_directory(dir, &lower));
     }
     (dirs, current_dir)
 }
@@ -392,9 +445,167 @@ pub(crate) async fn send_dir_card(
     thread_key: &ThreadKey,
     message_id: &str,
 ) -> Result<()> {
-    let (dirs, current_dir) = dir_card_data(handles, thread_key, "").await;
-    let card = super::session::build_dir_card(thread_key, &dirs, current_dir.as_deref(), "", 1);
+    let view = dir_card_view(handles, thread_key, "", None).await;
+    let card = super::session::build_dir_card(
+        thread_key,
+        &view.dirs,
+        view.current_dir.as_deref(),
+        "",
+        1,
+        &view.gone,
+        view.clean_available,
+    );
     handles.flow.platform.reply_card(message_id, &card).await?;
+    Ok(())
+}
+
+/// The Gone Directory cleanup's data (#864): the confirmation rows, or that
+/// there is nothing to clean / the sweep could not finish inside the budget.
+pub(crate) enum DirCleanData {
+    Nothing,
+    TimedOut,
+    Ready {
+        rows: Vec<super::dir_clean::DirCleanRow>,
+        directories: Vec<String>,
+    },
+}
+
+/// Gather exactly the store records a Gone Directory cleanup would remove
+/// (#864): this client's mappings and every Pending whose directory is gone.
+/// Nothing here deletes a file or reaches the server's session list beyond the
+/// best-effort title/status reads the card displays.
+pub(crate) async fn dir_clean_data(
+    handles: &CommandHandles,
+    thread_key: &ThreadKey,
+    deadline: tokio::time::Instant,
+) -> DirCleanData {
+    if !handles.flow.sessions.gone_checks_enabled().await {
+        return DirCleanData::Nothing;
+    }
+    let candidates = handles.flow.sessions.gone_candidates().await;
+    if candidates.is_empty() {
+        return DirCleanData::Nothing;
+    }
+    let Some(gone) = crate::bridge::gone::sweep_within(candidates, deadline).await else {
+        return DirCleanData::TimedOut;
+    };
+    let (entries, pendings) = handles.flow.sessions.gone_records(&gone).await;
+    if entries.is_empty() && pendings.is_empty() {
+        return DirCleanData::Nothing;
+    }
+    let active_id = handles
+        .flow
+        .sessions
+        .active_entry(thread_key)
+        .await
+        .map(|entry| entry.session_id);
+    // The session list supplies the server title and the live marker: a mapped
+    // session still present in the list is still on the server (re-adoptable
+    // with `/switch`). One cached read for the whole card — never a request or
+    // a stat per row.
+    let sessions = tokio::time::timeout_at(
+        deadline,
+        handles.flow.sessions.cached_session_list(&handles.flow.backend),
+    )
+    .await
+    .ok()
+    .and_then(|result| result.ok())
+    .unwrap_or_default();
+    let titles: std::collections::HashMap<&str, &str> = sessions
+        .iter()
+        .map(|session| (session.id.as_str(), session.title.as_str()))
+        .collect();
+    let mut running = std::collections::HashSet::new();
+    for entry in &entries {
+        if titles.contains_key(entry.session_id.as_str()) {
+            running.insert(entry.session_id.clone());
+        }
+    }
+    let row = |entry: &crate::config::SessionEntry| super::dir_clean::DirCleanRow {
+        directory: entry.directory.clone(),
+        title: titles
+            .get(entry.session_id.as_str())
+            .filter(|title| !title.is_empty())
+            .map(|title| (*title).to_string()),
+        session_id: Some(crate::bridge::display::id_tail(&entry.session_id)),
+        pending: false,
+        current: false,
+        active: active_id.as_deref() == Some(entry.session_id.as_str()),
+        running: running.contains(&entry.session_id),
+    };
+    let pending_row = |pending: &crate::bridge::session::PendingEntry| super::dir_clean::DirCleanRow {
+        directory: pending.directory.clone(),
+        title: None,
+        session_id: None,
+        pending: true,
+        current: &pending.thread_key == thread_key,
+        active: false,
+        running: false,
+    };
+    // The current ThreadKey's records first, then the rest; a Pending keeps its
+    // 「当前」 marker on its own conversation's row.
+    let mut rows: Vec<super::dir_clean::DirCleanRow> = Vec::new();
+    rows.extend(
+        pendings
+            .iter()
+            .filter(|pending| &pending.thread_key == thread_key)
+            .map(&pending_row),
+    );
+    rows.extend(
+        entries
+            .iter()
+            .filter(|entry| &entry.thread_key == thread_key)
+            .map(&row),
+    );
+    rows.extend(
+        entries
+            .iter()
+            .filter(|entry| &entry.thread_key != thread_key)
+            .map(&row),
+    );
+    rows.extend(
+        pendings
+            .iter()
+            .filter(|pending| &pending.thread_key != thread_key)
+            .map(&pending_row),
+    );
+    let mut directories: Vec<String> = Vec::new();
+    for row in &rows {
+        if !directories.contains(&row.directory) {
+            directories.push(row.directory.clone());
+        }
+    }
+    DirCleanData::Ready { rows, directories }
+}
+
+/// `/dir clean`'s text form (#864): the same confirmation card the card button
+/// opens, as its own message.
+pub(crate) async fn send_dir_clean_card(
+    handles: &CommandHandles,
+    thread_key: &ThreadKey,
+    message_id: &str,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + crate::bridge::gone::SWEEP_BUDGET;
+    match dir_clean_data(handles, thread_key, deadline).await {
+        DirCleanData::Ready { rows, directories } => {
+            let card = super::dir_clean::build_dir_clean_card(thread_key, &rows, &directories, "", 1);
+            handles.flow.platform.reply_card(message_id, &card).await?;
+        }
+        DirCleanData::Nothing => {
+            handles
+                .flow
+                .platform
+                .reply_text(message_id, "没有需要清理的项")
+                .await?;
+        }
+        DirCleanData::TimedOut => {
+            handles
+                .flow
+                .platform
+                .reply_text(message_id, "⚠️ 检查目录超时，请稍后重试。")
+                .await?;
+        }
+    }
     Ok(())
 }
 
@@ -1072,6 +1283,16 @@ fn loaded_skill_text(skills: &[crate::backend::SkillInfo], error: Option<&str>) 
 mod tests {
     use super::*;
     use crate::bridge::session::PendingEntry;
+
+    /// The row-only shape the `dir_card_view` tests share.
+    async fn dir_card_data(
+        handles: &CommandHandles,
+        thread_key: &ThreadKey,
+        keyword: &str,
+    ) -> (Vec<String>, Option<String>) {
+        let view = dir_card_view(handles, thread_key, keyword, None).await;
+        (view.dirs, view.current_dir)
+    }
     use crate::bridge::test_support::*;
 
     fn key() -> crate::config::ThreadKey {

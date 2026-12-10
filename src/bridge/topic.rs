@@ -17,6 +17,7 @@ use tracing::Instrument;
 use crate::backend::types::SessionListInfo;
 use crate::bridge::display::{dir_basename, id_tail, model_display};
 use crate::bridge::handles::{CardsHandle, SessionsHandle, TopicHandles};
+use crate::bridge::session::PendingEntry;
 use crate::config::{SessionEntry, ThreadKey};
 use crate::error::BridgeError;
 use crate::feishu;
@@ -618,6 +619,35 @@ async fn record_cover_title(
 /// ThreadKey until materialisation or adoption claims it for a real session.
 fn pending_cover_key(key: &ThreadKey) -> String {
     format!("pending:{}:{}", key.chat_id, key.thread_id)
+}
+
+/// #864: a removed Pending whose topic has a sent cover card gets that cover
+/// PATCHed to the gone-directory copy — `pending_topic_cover_text` promised
+/// 「下一条消息创建」, and nothing else refreshes the cover once the pending is
+/// gone. Best effort: a failed PATCH only logs. The cover-title record is
+/// dropped with it, so a later render cannot resurrect the pending brief.
+pub(crate) async fn cover_pending_gone(flow: &crate::bridge::handles::FlowHandles, pending: &PendingEntry) {
+    let key = pending_cover_key(&pending.thread_key);
+    let recorded = {
+        let mut covers = flow.cards.cover_titles.lock().await;
+        covers.remove(&key)
+    };
+    if recorded.is_none() {
+        // No cover card was sent (a fallback-rooted topic): its root is the
+        // user's command message and must never be patched.
+        return;
+    }
+    let Some(root) = pending.topic_root.as_deref() else {
+        return;
+    };
+    let text = format!(
+        "⚠️ 目录已不存在，会话未创建\n`{}`\n用 `/dir <目录>` 重新选择目录。",
+        pending.directory
+    );
+    let card = crate::feishu::client::markdown_card(&text);
+    if let Err(error) = flow.cards.feishu.update_message(root, &card).await {
+        tracing::warn!("could not patch the gone pending's topic cover: {error}");
+    }
 }
 
 /// ADR-0041 + ADR-0023: move a pending topic's cover record onto the real

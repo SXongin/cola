@@ -7,6 +7,7 @@ pub mod core;
 pub mod display;
 pub mod external;
 pub mod failure_latch;
+pub(crate) mod gone;
 pub mod handler;
 pub(crate) mod handles;
 pub(crate) mod mcp;

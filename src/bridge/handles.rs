@@ -24,7 +24,7 @@
 //!   the external flow the adoption tails settle through.
 //! - [`TurnHandles`] — the Turn's bundle (A1).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -38,7 +38,7 @@ use crate::bridge::message_pins::MessagePins;
 use crate::bridge::reminder::ReminderState;
 use crate::bridge::request::flow::RequestFlow;
 use crate::bridge::request::kind::InteractionKind;
-use crate::bridge::session::{PendingEntry, SessionSettings, SessionStore, WorktreeAdjust};
+use crate::bridge::session::{GoneCleanOutcome, PendingEntry, SessionSettings, SessionStore, WorktreeAdjust};
 use crate::bridge::turn::{CollectReason, Turn};
 use crate::config::{SessionEntry, ThreadKey};
 use crate::feishu;
@@ -677,6 +677,68 @@ impl SessionsHandle {
         let result = self.store.lock().await.remove_thread_persist(key);
         *self.cache.lock().await = None;
         result
+    }
+
+    /// Whether Gone Directory checks run (#864; test builds default them off).
+    pub(crate) async fn gone_checks_enabled(&self) -> bool {
+        self.store.lock().await.gone_checks_enabled()
+    }
+
+    /// The directories the cleanup sweeps: this client's mappings plus every
+    /// Pending (#864).
+    pub(crate) async fn gone_candidates(&self) -> Vec<String> {
+        self.store.lock().await.gone_candidates()
+    }
+
+    /// The store records under a gone set (#864), filtered to this client's
+    /// mappings and every Pending.
+    pub(crate) async fn gone_records(
+        &self,
+        gone: &std::collections::BTreeSet<String>,
+    ) -> (Vec<SessionEntry>, Vec<PendingEntry>) {
+        self.store.lock().await.gone_records(gone)
+    }
+
+    /// Remove every mapping and Pending under `gone` in ONE mutation and one
+    /// deferred write (#864, ADR-0089), bounded by `deadline`.
+    ///
+    /// `Ok(None)` means the store lock was still held at the deadline (or the
+    /// deadline passed before the mutation), so nothing changed. This raw
+    /// mutator is module-private on purpose: `FlowHandles::remove_gone` is the
+    /// collecting wrapper every production caller uses.
+    pub(in crate::bridge::handles) async fn remove_gone(
+        &self,
+        gone: &std::collections::BTreeSet<String>,
+        deadline: tokio::time::Instant,
+    ) -> crate::error::Result<Option<crate::bridge::session::GoneCleanOutcome>> {
+        let Ok(mut store) = tokio::time::timeout_at(deadline, self.store.lock()).await else {
+            return Ok(None);
+        };
+        // `timeout_at` polls its future first, so a lock released just after the
+        // deadline is still acquired; the deadline is hard here, the one place a
+        // mutation could still slip through (ADR-0089).
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let result = store.remove_gone_deferred(gone, deadline);
+        if matches!(
+            result,
+            Ok(Some(crate::bridge::session::GoneCleanOutcome::Removed { .. }))
+        ) {
+            *self.cache.lock().await = None;
+        }
+        result
+    }
+
+    /// Drop a thread's Pending Session while it is still the one `expected`
+    /// identifies (#864, the #450 prompt-path exception). `Ok(None)` means a
+    /// replacement landed first, or the pending is gone.
+    pub(in crate::bridge::handles) async fn remove_pending_if_epoch(
+        &self,
+        key: &ThreadKey,
+        expected: u64,
+    ) -> crate::error::Result<Option<PendingEntry>> {
+        self.store.lock().await.remove_pending_if_epoch(key, expected)
     }
 
     /// The session ids mapped to `thread_key`, in the store's order (the active
@@ -2951,6 +3013,20 @@ pub(crate) struct FlowHandles {
     pub(crate) layout: crate::state::StateLayout,
 }
 
+/// A Gone Directory cleanup's answer to a click (#864).
+#[derive(Debug)]
+pub(crate) enum GoneClean {
+    /// Nothing in the store matched the gone set: no write happened.
+    Nothing,
+    /// The records were removed; `saved` is whether the deferred write
+    /// settled successfully within the click's budget.
+    Removed {
+        entries: Vec<SessionEntry>,
+        pendings: Vec<PendingEntry>,
+        saved: bool,
+    },
+}
+
 impl FlowHandles {
     /// How long a mapping change waits for the client's best-effort release of
     /// the session it no longer mirrors. The client's unsubscribe is one round
@@ -3075,6 +3151,83 @@ impl FlowHandles {
             self.release_mirror(&entry.session_id).await;
         }
         Ok(removed)
+    }
+
+    /// Remove every mapping and Pending under a Gone Directory (#864): one
+    /// store mutation and one deferred write, bounded by `deadline`.
+    ///
+    /// Every removed mapping's waiting card is collected and its client-held
+    /// stream released best-effort, exactly as [`Self::unmap`] orders it. A
+    /// removed Pending that still had a pending topic cover gets that cover
+    /// PATCHed to the gone-directory copy, because `set_pending` never refreshes
+    /// it and the cover would otherwise keep promising 「下一条消息创建」.
+    ///
+    /// The collect runs whether or not the deferred write settled: the mapping
+    /// is gone from memory either way, so leaving its card on 「⏳ 等待后台任务」
+    /// would strand it. A failed save is reported to the user as such.
+    pub(crate) async fn remove_gone(
+        &self,
+        gone: &BTreeSet<String>,
+        deadline: tokio::time::Instant,
+    ) -> crate::error::Result<Option<GoneClean>> {
+        let Some(outcome) = self.sessions.remove_gone(gone, deadline).await? else {
+            return Ok(None);
+        };
+        let GoneCleanOutcome::Removed {
+            entries,
+            pendings,
+            write,
+        } = outcome
+        else {
+            return Ok(Some(GoneClean::Nothing));
+        };
+        let saved = match write {
+            Some(write) => match write.settle_until(deadline).await {
+                Some(Ok(())) => true,
+                Some(Err(error)) => {
+                    tracing::warn!("the gone-directory cleanup's store write failed: {error}");
+                    false
+                }
+                None => {
+                    // The write outlived the callback's bound; it still lands in
+                    // order, so the confirmation the user saw stays true.
+                    tracing::warn!("gone-directory cleanup write still in flight at the card deadline");
+                    true
+                }
+            },
+            None => false,
+        };
+        for entry in &entries {
+            Turn::collect_waiting(&self.cards, &entry.session_id, CollectReason::SwitchedAway).await;
+            self.release_mirror(&entry.session_id).await;
+        }
+        for pending in &pendings {
+            crate::bridge::topic::cover_pending_gone(self, pending).await;
+        }
+        Ok(Some(GoneClean::Removed {
+            entries,
+            pendings,
+            saved,
+        }))
+    }
+
+    /// #450's prompt-path exception (#864): drop a conversation's Pending
+    /// Session after its first message was refused because the directory is
+    /// gone. Epoch-guarded so a replacement declared meanwhile wins; the
+    /// pending's topic cover is patched when one was sent. Best effort — the
+    /// caller has already sent the gone-directory ending.
+    pub(crate) async fn drop_gone_pending(
+        &self,
+        key: &ThreadKey,
+        expected_epoch: u64,
+    ) -> crate::error::Result<bool> {
+        match self.sessions.remove_pending_if_epoch(key, expected_epoch).await? {
+            Some(pending) => {
+                crate::bridge::topic::cover_pending_gone(self, &pending).await;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Create a brand-new session on the current server and make it the

@@ -1506,7 +1506,7 @@ pub(crate) async fn declare_pending_dir(
 /// and the one route out. `/dir` re-roots the conversation (its Pending
 /// Session creates the next Session in the new directory), `/switch` adopts a
 /// Session that already exists elsewhere.
-fn gone_directory_text(directory: &str) -> String {
+pub(crate) fn gone_directory_text(directory: &str) -> String {
     format!(
         "⚠️ 工作目录已不存在或不可用：`{directory}`\n\
          可能已被删除（例如 worktree 被移除）。\n\
@@ -1527,13 +1527,13 @@ fn gone_directory_text(directory: &str) -> String {
 /// the harness seeds Sessions at abstract paths ("/work"), so a real stat
 /// would refuse every fixture. The tests that exercise the ending turn it on.
 async fn directory_missing(directory: &str) -> bool {
-    match tokio::fs::metadata(directory).await {
-        Ok(metadata) => !metadata.is_dir(),
-        Err(error) => matches!(
-            error.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-        ),
-    }
+    let directory = directory.to_string();
+    // The predicate is one helper (`gone::is_gone`) over filesystem metadata;
+    // the stat is blocking work, so it runs on the blocking pool. A join failure
+    // is unknown, never gone.
+    tokio::task::spawn_blocking(move || crate::bridge::gone::is_gone(&directory))
+        .await
+        .unwrap_or(false)
 }
 
 /// The card a click answers with, built under the SAME deadline as its store
@@ -2454,6 +2454,63 @@ impl App {
             .map(|_| ())
     }
 
+    /// The conversation's target directory and, when a Pending Session declared
+    /// it, that pending's identity (#864). The lock is read once so the epoch
+    /// still names the pending the directory belongs to.
+    async fn conversation_target(&self, thread_key: &ThreadKey) -> Option<(String, Option<u64>)> {
+        let store = self.sessions.lock().await;
+        let directory = store.current_directory(thread_key)?;
+        let epoch = store
+            .pending_for(thread_key)
+            .map(|_| store.pending_epoch_for(thread_key));
+        Some((directory, epoch))
+    }
+
+    /// Whether a prompt's target directory is definitively gone (#450). Test
+    /// builds default the check off: the harness seeds Sessions at abstract
+    /// paths no disk carries, so the ending tests opt in.
+    async fn prompt_target_is_gone(&self, target: &Option<(String, Option<u64>)>) -> bool {
+        #[cfg(test)]
+        let check_missing = self
+            .check_missing_directories
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let check_missing = true;
+        check_missing
+            && match target {
+                Some((directory, _)) => directory_missing(directory).await,
+                None => false,
+            }
+    }
+
+    /// #450's ending plus #864's one automatic exception: after the gone text
+    /// is sent, drop the conversation's Pending Session — it can never
+    /// materialise — epoch-guarded (a `/dir` or `/new` that landed meanwhile
+    /// wins), best-effort, one write, and patch its pending topic cover.
+    async fn end_prompt_for_gone_directory(
+        &self,
+        message_id: &str,
+        thread_key: &ThreadKey,
+        target: Option<(String, Option<u64>)>,
+    ) -> crate::error::Result<()> {
+        let Some((directory, pending_epoch)) = target else {
+            return Ok(());
+        };
+        self.feishu
+            .reply_text(message_id, &gone_directory_text(&directory))
+            .await?;
+        if let Some(epoch) = pending_epoch {
+            let flow = self.command_handles().flow;
+            if let Err(error) = flow.drop_gone_pending(thread_key, epoch).await {
+                tracing::warn!(
+                    "could not drop the gone Pending Session for thread {}: {error}",
+                    thread_key.thread_id
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The pipeline itself: every prompt — a typed message, a Skill dispatch, a
     /// Forward, and the Terminal Card's 「问 AI」 — goes through here, so none
     /// of them can grow a second routing rule. It returns what it did with the
@@ -2496,26 +2553,12 @@ impl App {
         // the attachment work and the dispatch. Only an existing Pending or
         // mapping is checked: a fresh conversation has no directory of its own
         // yet, and its create failure stays the server's to report. Nothing is
-        // claimed or created; the mapping and any Pending stay intact so a
-        // `/dir` re-root loses nothing.
-        let target_directory = {
-            let store = self.sessions.lock().await;
-            store.current_directory(&thread_key)
-        };
-        // Test builds default the check off: the harness seeds Sessions at
-        // abstract paths no disk carries, so the two ending tests opt in.
-        #[cfg(test)]
-        let check_missing = self
-            .check_missing_directories
-            .load(std::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(test))]
-        let check_missing = true;
-        if check_missing
-            && let Some(target_directory) = target_directory
-            && directory_missing(&target_directory).await
-        {
-            self.feishu
-                .reply_text(&message_id, &gone_directory_text(&target_directory))
+        // claimed or created; a Session mapping stays intact so a `/dir`
+        // re-root loses nothing, while the Pending that could never
+        // materialise is dropped (#864).
+        let target = self.conversation_target(&thread_key).await;
+        if self.prompt_target_is_gone(&target).await {
+            self.end_prompt_for_gone_directory(&message_id, &thread_key, target)
                 .await?;
             return Ok(None);
         }

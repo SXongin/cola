@@ -23,11 +23,14 @@ use tokio::time::Instant;
 
 use crate::bridge::card_action::VerbFuture;
 use crate::bridge::core::SharedCore;
+use crate::bridge::gone;
 use crate::bridge::handler::{
     App, CARD_STORE_TIMEOUT, CardActionResult, build_dir_browse_card_for, card_before, declare_pending_dir,
-    parse_show_hidden, reject_nested_topic, resolve_browse_dir, thread_key_from_value,
+    gone_directory_text, parse_show_hidden, reject_nested_topic, resolve_browse_dir, thread_key_from_value,
 };
+use crate::bridge::handles::GoneClean;
 use crate::config::ThreadKey;
+use crate::feishu::card::command::DirCleanData;
 use crate::feishu::card::session::BrowseView;
 
 /// The `/dir` card's callback: the Recent Directories ops, or — when the
@@ -51,10 +54,24 @@ impl App {
         thread_key: &ThreadKey,
         keyword: &str,
         page: usize,
+        deadline: tokio::time::Instant,
     ) -> serde_json::Value {
-        let (dirs, current_dir) =
-            crate::feishu::card::command::dir_card_data(&core.command_handles(), thread_key, keyword).await;
-        crate::feishu::card::session::build_dir_card(thread_key, &dirs, current_dir.as_deref(), keyword, page)
+        let view = crate::feishu::card::command::dir_card_view(
+            &core.command_handles(),
+            thread_key,
+            keyword,
+            Some(deadline),
+        )
+        .await;
+        crate::feishu::card::session::build_dir_card(
+            thread_key,
+            &view.dirs,
+            view.current_dir.as_deref(),
+            keyword,
+            page,
+            &view.gone,
+            view.clean_available,
+        )
     }
 
     /// Handle a `/dir` Recent Directories card button (ADR-0025): `op:
@@ -92,34 +109,13 @@ impl App {
             .to_string();
         let page = value.get("page").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
         // The search submit and a page flip carry no directory, so they are
-        // handled before the directory guard below. A search always lands on
-        // page 1; a flip rebuilds the payload's page.
-        if op == "search" {
-            return Some(CardActionResult {
-                card: Some(self.build_dir_card_for(core, &thread_key, &keyword, 1).await),
-                toast: None,
-            });
-        }
-        if op == "page" {
-            return Some(CardActionResult {
-                card: Some(self.build_dir_card_for(core, &thread_key, &keyword, page).await),
-                toast: None,
-            });
-        }
-        // ADR-0078: the Recent Directories card's 浏览目录 button opens the
-        // filesystem browse card in place.
-        if op == "browse" {
-            return Some(CardActionResult {
-                card: Some(self.build_dir_browse_for_start(core, &thread_key).await),
-                toast: None,
-            });
-        }
-        // ADR-0078: ← 最近目录 on the browse card swaps back in place.
-        if op == "recent" {
-            return Some(CardActionResult {
-                card: Some(self.build_dir_card_for(core, &thread_key, "", 1).await),
-                toast: None,
-            });
+        // handled before the directory guard below (as are the browse swap and
+        // the cleanup).
+        if let Some(result) = self
+            .dir_card_view_action(core, &thread_key, value, op, (&keyword, page), deadline)
+            .await
+        {
+            return Some(result);
         }
         let directory = value
             .get("directory")
@@ -131,6 +127,21 @@ impl App {
                 card: None,
                 toast: Some("无效操作".to_string()),
             });
+        }
+        // #864: a marked row's click re-stats before acting — the card's mark is
+        // advisory, never the click's authority.
+        if let Some(refusal) = self
+            .refuse_gone_row(
+                core,
+                &thread_key,
+                value,
+                (op, &directory),
+                (&keyword, page),
+                deadline,
+            )
+            .await
+        {
+            return Some(refusal);
         }
         match op {
             "pick" => {
@@ -146,7 +157,7 @@ impl App {
                     return Some(CardActionResult {
                         card: card_before(
                             deadline,
-                            self.build_dir_card_for(core, &thread_key, &keyword, page),
+                            self.build_dir_card_for(core, &thread_key, &keyword, page, deadline),
                         )
                         .await,
                         toast: Some("已在当前目录".to_string()),
@@ -157,7 +168,7 @@ impl App {
                         Some(toast) => CardActionResult {
                             card: card_before(
                                 deadline,
-                                self.build_dir_card_for(core, &thread_key, &keyword, page),
+                                self.build_dir_card_for(core, &thread_key, &keyword, page, deadline),
                             )
                             .await,
                             toast: Some(toast),
@@ -182,7 +193,10 @@ impl App {
                 let open_message_id = value.get("open_message_id").and_then(|v| v.as_str());
                 match open_topic_from_card(core, &thread_key, open_message_id, directory).await {
                     Ok(display) => Some(CardActionResult {
-                        card: Some(self.build_dir_card_for(core, &thread_key, &keyword, page).await),
+                        card: Some(
+                            self.build_dir_card_for(core, &thread_key, &keyword, page, deadline)
+                                .await,
+                        ),
                         toast: Some(format!("已建话题（{display}）——下一条消息创建会话")),
                     }),
                     Err(rejection) => Some(rejection),
@@ -192,6 +206,262 @@ impl App {
                 card: None,
                 toast: Some("无效操作".to_string()),
             }),
+        }
+    }
+
+    /// #864: a `pick`/`topic` click whose directory is definitively gone
+    /// answers #450's ending instead of declaring a Pending Session or opening
+    /// a topic that could never materialise. `None` means the click may proceed.
+    async fn refuse_gone_row(
+        self: &Arc<Self>,
+        core: &Arc<SharedCore>,
+        thread_key: &ThreadKey,
+        value: &serde_json::Value,
+        row: (&str, &str),
+        filter: (&str, usize),
+        deadline: tokio::time::Instant,
+    ) -> Option<CardActionResult> {
+        let (op, directory) = row;
+        if !matches!(op, "pick" | "topic")
+            || !core.command_handles().flow.sessions.gone_checks_enabled().await
+            || !gone::is_gone_within(directory, deadline).await
+        {
+            return None;
+        }
+        let (keyword, page) = filter;
+        // The full ending is a text reply, as on the prompt path (#450): a toast
+        // is too short for it. Without the card's message reference the short
+        // toast still names the situation.
+        if let Some(open_message_id) = value.get("open_message_id").and_then(|v| v.as_str())
+            && let Err(error) = core
+                .command_handles()
+                .flow
+                .platform
+                .reply_text(open_message_id, &gone_directory_text(directory))
+                .await
+        {
+            tracing::warn!("could not send the gone-directory ending: {error}");
+        }
+        Some(CardActionResult {
+            card: card_before(
+                deadline,
+                self.build_dir_card_for(core, thread_key, keyword, page, deadline),
+            )
+            .await,
+            toast: Some("目录已不存在".to_string()),
+        })
+    }
+
+    /// The Recent Directories ops that need no `directory` (#864): a search or
+    /// page rebuild, the browse swap, the cleanup. `None` when `op` is a row
+    /// action the caller handles below.
+    async fn dir_card_view_action(
+        self: &Arc<Self>,
+        core: &Arc<SharedCore>,
+        thread_key: &ThreadKey,
+        value: &serde_json::Value,
+        op: &str,
+        filter: (&str, usize),
+        deadline: tokio::time::Instant,
+    ) -> Option<CardActionResult> {
+        let (keyword, page) = filter;
+        let card = |card| {
+            Some(CardActionResult {
+                card: Some(card),
+                toast: None,
+            })
+        };
+        match op {
+            // A search always lands on page 1; a flip rebuilds the payload's.
+            "search" => card(
+                self.build_dir_card_for(core, thread_key, keyword, 1, deadline)
+                    .await,
+            ),
+            "page" => card(
+                self.build_dir_card_for(core, thread_key, keyword, page, deadline)
+                    .await,
+            ),
+            // ADR-0078: 浏览目录 opens the filesystem browse card in place.
+            "browse" => card(self.build_dir_browse_for_start(core, thread_key).await),
+            // ADR-0078: ← 最近目录 swaps back in place, keeping the filter/page
+            // the cleanup's terminal card carried (#864).
+            "recent" => card(
+                self.build_dir_card_for(core, thread_key, keyword, page, deadline)
+                    .await,
+            ),
+            "clean" | "clean_confirm" | "clean_cancel" => Some(
+                self.dir_clean_action(core, thread_key, value, op, filter, deadline)
+                    .await,
+            ),
+            _ => None,
+        }
+    }
+
+    /// The cleanup's three ops (#864): open the confirmation, confirm the
+    /// all-or-nothing removal, or cancel with no store write.
+    async fn dir_clean_action(
+        self: &Arc<Self>,
+        core: &Arc<SharedCore>,
+        thread_key: &ThreadKey,
+        value: &serde_json::Value,
+        op: &str,
+        filter: (&str, usize),
+        deadline: tokio::time::Instant,
+    ) -> CardActionResult {
+        let (keyword, page) = filter;
+        match op {
+            "clean" => {
+                self.dir_clean_card_for(core, thread_key, keyword, page, deadline)
+                    .await
+            }
+            "clean_confirm" => {
+                self.dir_clean_confirm(core, thread_key, value, keyword, page, deadline)
+                    .await
+            }
+            _ => CardActionResult {
+                card: Some(crate::feishu::card::dir_clean::build_dir_clean_result_card(
+                    thread_key,
+                    "已取消，未做任何修改。",
+                    &[],
+                    0,
+                    false,
+                    keyword,
+                    page,
+                )),
+                toast: None,
+            },
+        }
+    }
+
+    /// Open the cleanup's confirmation card (#864): exactly the store mappings
+    /// and Pendings under a Gone Directory, or a toast when there are none /
+    /// the sweep could not finish in the click's budget.
+    async fn dir_clean_card_for(
+        self: &Arc<Self>,
+        core: &Arc<SharedCore>,
+        thread_key: &ThreadKey,
+        keyword: &str,
+        page: usize,
+        deadline: tokio::time::Instant,
+    ) -> CardActionResult {
+        match crate::feishu::card::command::dir_clean_data(&core.command_handles(), thread_key, deadline)
+            .await
+        {
+            DirCleanData::Ready { rows, directories } => CardActionResult {
+                card: Some(crate::feishu::card::dir_clean::build_dir_clean_card(
+                    thread_key,
+                    &rows,
+                    &directories,
+                    keyword,
+                    page,
+                )),
+                toast: None,
+            },
+            DirCleanData::Nothing => CardActionResult {
+                card: None,
+                toast: Some("没有需要清理的项".to_string()),
+            },
+            DirCleanData::TimedOut => CardActionResult {
+                card: None,
+                toast: Some(CARD_STORE_TIMEOUT.to_string()),
+            },
+        }
+    }
+
+    /// Confirm the cleanup (#864): re-stat every carried directory, drop the
+    /// ones that came back, then remove exactly the records still under a gone
+    /// directory in ONE mutation and one deferred write. The deadline is hard
+    /// before that mutation; a miss refuses the click with nothing changed.
+    async fn dir_clean_confirm(
+        self: &Arc<Self>,
+        core: &Arc<SharedCore>,
+        thread_key: &ThreadKey,
+        value: &serde_json::Value,
+        keyword: &str,
+        page: usize,
+        deadline: tokio::time::Instant,
+    ) -> CardActionResult {
+        // The payload carries directories only; the records are recomputed
+        // under the store lock, so a stale card can never name a record the
+        // store no longer holds.
+        let carried: Vec<String> = value
+            .get("directories")
+            .and_then(|value| value.as_array())
+            .map(|directories| {
+                directories
+                    .iter()
+                    .filter_map(|directory| directory.as_str())
+                    .filter(|directory| !directory.is_empty())
+                    .take(gone::SWEEP_CAP)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if carried.is_empty() {
+            return status_card(thread_key, "没有需要清理的项", 0, keyword, page);
+        }
+        // Re-stat: only the directories that are STILL gone may be removed. A
+        // sweep that cannot finish is not evidence either way, so it refuses
+        // the click (ADR-0089's hard pre-mutation deadline).
+        let Some(still_gone) = gone::sweep_within(carried.clone(), deadline).await else {
+            return CardActionResult {
+                card: None,
+                toast: Some(CARD_STORE_TIMEOUT.to_string()),
+            };
+        };
+        let skipped = carried.len() - still_gone.len();
+        if still_gone.is_empty() {
+            return status_card(thread_key, "没有需要清理的项", skipped, keyword, page);
+        }
+        match core
+            .command_handles()
+            .flow
+            .remove_gone(&still_gone, deadline)
+            .await
+        {
+            Ok(Some(GoneClean::Removed {
+                entries,
+                pendings,
+                saved,
+            })) => {
+                let mut directories: Vec<String> = Vec::new();
+                for directory in entries
+                    .iter()
+                    .map(|entry| entry.directory.as_str())
+                    .chain(pendings.iter().map(|pending| pending.directory.as_str()))
+                {
+                    if !directories.iter().any(|seen| seen == directory) {
+                        directories.push(directory.to_string());
+                    }
+                }
+                let lead = format!("已清理 {} 条映射、{} 个 Pending。", entries.len(), pendings.len());
+                CardActionResult {
+                    card: Some(crate::feishu::card::dir_clean::build_dir_clean_result_card(
+                        thread_key,
+                        &lead,
+                        &directories,
+                        skipped,
+                        !saved,
+                        keyword,
+                        page,
+                    )),
+                    toast: None,
+                }
+            }
+            Ok(Some(GoneClean::Nothing)) => {
+                status_card(thread_key, "没有需要清理的项", skipped, keyword, page)
+            }
+            Ok(None) => CardActionResult {
+                card: None,
+                toast: Some(CARD_STORE_TIMEOUT.to_string()),
+            },
+            Err(error) => {
+                tracing::warn!("gone-directory cleanup failed: {error}");
+                CardActionResult {
+                    card: None,
+                    toast: Some("清理失败，请重试".to_string()),
+                }
+            }
         }
     }
 
@@ -463,6 +733,29 @@ impl App {
                 },
             },
         )
+    }
+}
+
+/// The cleanup's terminal card when nothing was removed (#864): still a
+/// terminal state, so a repaint cannot leave the confirmation buttons live.
+fn status_card(
+    thread_key: &ThreadKey,
+    lead: &str,
+    skipped: usize,
+    keyword: &str,
+    page: usize,
+) -> CardActionResult {
+    CardActionResult {
+        card: Some(crate::feishu::card::dir_clean::build_dir_clean_result_card(
+            thread_key,
+            lead,
+            &[],
+            skipped,
+            false,
+            keyword,
+            page,
+        )),
+        toast: None,
     }
 }
 
