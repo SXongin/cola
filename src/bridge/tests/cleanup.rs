@@ -367,12 +367,15 @@ async fn an_unknown_stat_error_never_removes_a_mapping() {
     );
 }
 
-/// A refused write reports the failure and leaves every mapping in place.
+/// A refused write reports the failure, leaves every mapping in place, and does
+/// not collect a surviving mapping's waiting card (the write comes first).
 #[tokio::test]
 async fn a_refused_write_reports_and_removes_nothing() {
     let _wd = test_work_dir();
     let fixture = fixture().await;
     seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+    Turn::seed_card(&fixture.app.cards_handle(), "ses_dead", Some("om_waiting")).await;
+    Turn::set_card_state(&fixture.app.cards_handle(), "ses_dead", CardState::Waiting).await;
     fixture.app.sessions.lock().await.fail_writes_after(0);
     let path = fixture._root.path().join("sessions.json");
     let before = std::fs::read(&path).unwrap();
@@ -388,6 +391,10 @@ async fn a_refused_write_reports_and_removes_nothing() {
             .unwrap()
             .contains("清理失败"),
         "the failure is reported"
+    );
+    assert!(
+        patches_to(&fixture.platform, "om_waiting").await.is_empty(),
+        "a refused write never collects a surviving mapping's waiting card"
     );
     assert!(
         fixture
@@ -515,4 +522,19 @@ async fn a_stat_pass_with_no_free_worker_slot_refuses() {
         .is_none()
     );
     drop(held);
+}
+
+/// A pass that exceeds its budget refuses, so `/dir clean` answers a timeout
+/// and never reaches the store write.
+#[tokio::test]
+async fn a_stat_pass_that_exceeds_its_budget_refuses() {
+    let dirs: Vec<String> = (0..10_000)
+        .map(|index| format!("/nonexistent/gone-{index}"))
+        .collect();
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    assert!(
+        crate::bridge::cleanup::gone_directories_with(dirs, std::time::Duration::from_nanos(1), slots,)
+            .await
+            .is_none()
+    );
 }

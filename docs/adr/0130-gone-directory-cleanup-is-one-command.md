@@ -65,10 +65,12 @@ selected set, and it touches no file and no server Session.
 6. **Removal is the `/switch forget` removal, generalized.** One candidate
    state and one write, not one `unmap` per record: the affected threads' Pendings
    are removed with their epoch bumped and pruned, a removed thread's creating
-   claim is dropped, each removed mapping's waiting card is collected before
-   the write and its mirror released after, and each removed Pending's topic
-   cover is PATCHed to the gone copy. `PendingEntry.cover_root` is persisted at
-   topic open so a Pending written before a restart still has a cover to patch.
+   claim is dropped, then each removed mapping's waiting card is collected —
+   after the write, because a card collects when its Session stops being active
+   (ADR-0059), so a refused write never touches a surviving mapping's card —
+   its mirror is released, and each removed Pending's topic cover is PATCHed to
+   the gone copy. `PendingEntry.cover_root` is persisted at topic open so a
+   Pending written before a restart still has a cover to patch.
 7. **No automatic mutation.** #450's prompt ending keeps the mapping and the
    Pending intact and adds `/dir clean` to its directions; no startup prune, no
    drop on first refusal. The command is the only path that removes references.
@@ -98,9 +100,9 @@ selected set, and it touches no file and no server Session.
   from a removed directory and would be cleaned. The preview is the mitigation:
   the command never runs unattended, and the paths are shown before `--yes`.
 - The removal's collect/release/cover are best-effort after the store write. A
-  process killed between the write and the cover PATCH leaves that cover
-  unpatched; a killed collect leaves a waiting card until the restart's Session
-  Sync collects it. Neither changes the store.
+  process killed between the write and the collect leaves that waiting card
+  uncollected; a killed cover PATCH leaves that cover unpatched. The mapping is
+  already gone from the store, so a restart never resurrects it.
 - #1343's sweep slots, render marking, record listing, pagination, digest and
   stop drain are discarded. `remove_gone_deferred`, `finish_gone`
   (collect → release → cover), `cover_root` / `cover_pending_gone`, and the
