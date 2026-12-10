@@ -222,7 +222,7 @@ pub fn build_dir_clean_result_card(
     thread_key: &crate::config::ThreadKey,
     lead: &str,
     directories: &[String],
-    skipped: usize,
+    changed: bool,
     save_failed: bool,
     keyword: &str,
     page: usize,
@@ -250,8 +250,8 @@ pub fn build_dir_clean_result_card(
         }
         elements.push(markdown(&list));
     }
-    if skipped > 0 {
-        elements.push(markdown(&format!("已跳过 {skipped} 个已恢复的目录。")));
+    if changed {
+        elements.push(markdown("清单已变化：本次只处理当前仍然失效的目录。"));
     }
     if save_failed {
         elements.push(markdown("⚠️ 已从内存清理，但保存失败；重启后这些记录会恢复。"));

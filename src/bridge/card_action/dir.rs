@@ -330,7 +330,7 @@ impl App {
                     thread_key,
                     "已取消，未做任何修改。",
                     &[],
-                    0,
+                    false,
                     false,
                     keyword,
                     page,
@@ -409,7 +409,7 @@ impl App {
             }
         };
         if candidates.is_empty() {
-            return status_card(thread_key, "没有需要清理的项", expected, keyword, page);
+            return status_card(thread_key, "没有需要清理的项", expected > 0, keyword, page);
         }
         // Re-stat: only the directories that are STILL gone may be removed. A
         // sweep that cannot finish is not evidence either way, so it refuses
@@ -420,9 +420,12 @@ impl App {
                 toast: Some(CARD_STORE_TIMEOUT.to_string()),
             };
         };
-        let skipped = expected.saturating_sub(still_gone.len());
+        // The card listed `expected` directories; a difference is reported as
+        // "the list changed", never as "recovered": a record may have been
+        // removed elsewhere, and that is not a directory coming back.
+        let changed = expected != still_gone.len();
         if still_gone.is_empty() {
-            return status_card(thread_key, "没有需要清理的项", skipped, keyword, page);
+            return status_card(thread_key, "没有需要清理的项", changed, keyword, page);
         }
         match core
             .command_handles()
@@ -451,7 +454,7 @@ impl App {
                         thread_key,
                         &lead,
                         &directories,
-                        skipped,
+                        changed,
                         !saved,
                         keyword,
                         page,
@@ -460,7 +463,7 @@ impl App {
                 }
             }
             Ok(Some(GoneClean::Nothing)) => {
-                status_card(thread_key, "没有需要清理的项", skipped, keyword, page)
+                status_card(thread_key, "没有需要清理的项", changed, keyword, page)
             }
             Ok(None) => CardActionResult {
                 card: None,
@@ -752,7 +755,7 @@ impl App {
 fn status_card(
     thread_key: &ThreadKey,
     lead: &str,
-    skipped: usize,
+    changed: bool,
     keyword: &str,
     page: usize,
 ) -> CardActionResult {
@@ -761,7 +764,7 @@ fn status_card(
             thread_key,
             lead,
             &[],
-            skipped,
+            changed,
             false,
             keyword,
             page,

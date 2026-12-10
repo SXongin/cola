@@ -445,6 +445,45 @@ async fn confirm_patches_the_dead_pendings_topic_cover() {
     );
 }
 
+/// A failed cover PATCH keeps the cover record for a later retry (the record
+/// is the only evidence a cover card was sent).
+#[tokio::test]
+async fn a_failed_cover_patch_keeps_the_record() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let mut pending = crate::bridge::session::PendingEntry::new(key(), fixture.gone.clone());
+    pending.topic_root = Some("om_cover".into());
+    seed_pending(&fixture.app, pending).await;
+    fixture.app.core.cover_titles.lock().await.insert(
+        "pending:chat_1:chat_1".into(),
+        crate::bridge::core::CoverTitle {
+            title: "gone".into(),
+            model: None,
+            pending: true,
+        },
+    );
+    fixture.platform.fail_update(UpdateFailure::Permanent, ALWAYS);
+
+    let card = open_confirmation(&fixture).await;
+    fixture
+        .app
+        .host_action(button_value(&card, "clean_confirm"))
+        .await
+        .expect("confirm answers");
+
+    assert!(
+        fixture
+            .app
+            .core
+            .cover_titles
+            .lock()
+            .await
+            .get("pending:chat_1:chat_1")
+            .is_some(),
+        "the cover record survives a failed PATCH"
+    );
+}
+
 /// A worktree Pending's `directory` is the SOURCE checkout, which exists; its
 /// not-yet-created checkout target is never stat'd, so it is neither listed nor
 /// marked.
@@ -571,7 +610,7 @@ async fn dir_clean_text_form_opens_the_confirmation_or_answers_empty() {
 /// A directory that came back between opening and confirming is skipped, not
 /// removed.
 #[tokio::test]
-async fn confirm_skips_a_directory_that_came_back() {
+async fn confirm_after_a_directory_came_back_removes_nothing() {
     let _wd = test_work_dir();
     let fixture = fixture().await;
     seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
@@ -585,8 +624,12 @@ async fn confirm_skips_a_directory_that_came_back() {
         .expect("confirm answers");
     let text = card_text(&result.card.expect("the terminal card"));
     assert!(
-        text.contains("没有需要清理的项") && text.contains("已跳过 1 个已恢复的目录"),
-        "the recovered directory is reported as skipped: {text}"
+        text.contains("没有需要清理的项") && text.contains("清单已变化"),
+        "a changed list is reported neutrally: {text}"
+    );
+    assert!(
+        !text.contains("已跳过") && !text.contains("已恢复"),
+        "a recovered (or forgotten) directory is never called recovered: {text}"
     );
     assert!(
         fixture
@@ -689,7 +732,7 @@ fn the_cleanup_result_card_bounds_a_large_directory_list() {
         &key(),
         "已清理 300 条映射、0 个 Pending。",
         &directories,
-        0,
+        false,
         false,
         "",
         1,
@@ -877,6 +920,98 @@ async fn a_cleanup_click_refuses_when_the_store_lock_outlives_the_deadline() {
             .is_some(),
         "nothing was mutated"
     );
+}
+
+/// A record removed elsewhere between opening and confirming is reported as a
+/// changed list, never as a "recovered" directory.
+#[tokio::test]
+async fn confirm_after_the_record_was_forgotten_is_neutral() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+
+    let card = open_confirmation(&fixture).await;
+    fixture
+        .app
+        .sessions
+        .lock()
+        .await
+        .remove_persist("ses_dead")
+        .expect("the mapping is removed");
+
+    let result = fixture
+        .app
+        .host_action(button_value(&card, "clean_confirm"))
+        .await
+        .expect("confirm answers");
+    let text = card_text(&result.card.expect("the terminal card"));
+    assert!(text.contains("没有需要清理的项"), "{text}");
+    assert!(text.contains("清单已变化"), "{text}");
+    assert!(
+        !text.contains("已跳过") && !text.contains("已恢复"),
+        "a forgotten record is not called recovered: {text}"
+    );
+}
+
+/// Every STORED directory is swept even past `SWEEP_CAP`: only the server-only
+/// rows are capped, so a dead mapping at position 261 is still found.
+#[tokio::test]
+async fn a_dead_stored_directory_beyond_the_sweep_cap_is_still_listed() {
+    let _wd = test_work_dir();
+    let root = tempfile::tempdir().unwrap();
+    let live_root = root.path().join("live");
+    std::fs::create_dir_all(&live_root).unwrap();
+    let gone = root.path().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
+    let cfg = test_config(&root.path().join("sessions.json"));
+    let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
+    {
+        let mut store = app.sessions.lock().await;
+        for index in 0..260 {
+            let directory = live_root.join(format!("d{index}"));
+            std::fs::create_dir_all(&directory).unwrap();
+            let thread = ThreadKey::new(format!("chat_{index}"), format!("chat_{index}"));
+            store.set_active(crate::config::SessionEntry::new(
+                thread,
+                format!("ses_{index}"),
+                directory.to_string_lossy().to_string(),
+            ));
+        }
+        store.set_active(crate::config::SessionEntry::new(
+            key(),
+            "ses_dead",
+            gone.to_string_lossy().to_string(),
+        ));
+        store.persist().expect("the seeded store persists");
+        store.check_gone_directories = true;
+    }
+
+    send_command(&app, "/dir", "msg_dir").await;
+    let cards = platform.replied_cards().await;
+    let card = cards
+        .iter()
+        .rev()
+        .find(|card| card_text(card).contains("最近目录"))
+        .expect("the Recent Directories card");
+    assert!(
+        card_text(card).contains("清理失效目录"),
+        "the cleanup entry survives 260 stored directories: {}",
+        card_text(card)
+    );
+
+    send_command(&app, "/dir clean", "msg_clean").await;
+    let cards = platform.replied_cards().await;
+    let confirmation = cards
+        .iter()
+        .rev()
+        .find(|card| card_text(card).contains("清理失效目录"))
+        .expect("the confirmation card");
+    assert!(
+        card_text(confirmation).contains(&gone.to_string_lossy().to_string()),
+        "the dead stored directory at position 261 is listed"
+    );
+    assert_eq!(expected_dirs(confirmation), 1);
 }
 
 /// `/dir clean` is refused inside a bound topic, like `/dir` (ADR-0007).

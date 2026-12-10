@@ -624,19 +624,20 @@ fn pending_cover_key(key: &ThreadKey) -> String {
 /// #864: a removed Pending whose topic has a sent cover card gets that cover
 /// PATCHed to the gone-directory copy — `pending_topic_cover_text` promised
 /// 「下一条消息创建」, and nothing else refreshes the cover once the pending is
-/// gone. Best effort: a failed PATCH only logs. The cover-title record is
-/// dropped with it, so a later render cannot resurrect the pending brief.
+/// gone. The cover-title record is dropped only after the PATCH lands, so a
+/// failed PATCH leaves the record (the only evidence a cover was sent) for a
+/// later attempt instead of silently keeping the stale promise.
 pub(crate) async fn cover_pending_gone(flow: &crate::bridge::handles::FlowHandles, pending: &PendingEntry) {
     let key = pending_cover_key(&pending.thread_key);
     let recorded = {
-        let mut covers = flow.cards.cover_titles.lock().await;
-        covers.remove(&key)
+        let covers = flow.cards.cover_titles.lock().await;
+        covers.get(&key).cloned()
     };
-    if recorded.is_none() {
+    let Some(recorded) = recorded else {
         // No cover card was sent (a fallback-rooted topic): its root is the
         // user's command message and must never be patched.
         return;
-    }
+    };
     let Some(root) = pending.topic_root.as_deref() else {
         return;
     };
@@ -645,8 +646,20 @@ pub(crate) async fn cover_pending_gone(flow: &crate::bridge::handles::FlowHandle
         pending.directory
     );
     let card = crate::feishu::client::markdown_card(&text);
-    if let Err(error) = flow.cards.feishu.update_message(root, &card).await {
-        tracing::warn!("could not patch the gone pending's topic cover: {error}");
+    match flow.cards.feishu.update_message(root, &card).await {
+        Ok(()) => {
+            let mut covers = flow.cards.cover_titles.lock().await;
+            // Only the record this PATCH was built from goes; a newer pending
+            // in the same thread may have replaced it meanwhile.
+            if covers.get(&key) == Some(&recorded) {
+                covers.remove(&key);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                "could not patch the gone pending's topic cover (record kept for a retry): {error}"
+            );
+        }
     }
 }
 

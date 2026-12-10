@@ -5,21 +5,21 @@
 //! directory", or "not found / not a directory", is gone; every other error —
 //! permission denied, a transient I/O failure, a symlink loop — is **unknown**
 //! and treated as live, so a filesystem hiccup can never delete a user's
-//! mapping. The sweep is one blocking pass, capped and bounded by the render's
-//! deadline (ADR-0046/0052); a path past either is simply not marked.
+//! mapping. The sweep is one blocking pass, bounded by the render's deadline;
+//! every stored directory is checked, server-only rows past [`SWEEP_CAP`] not.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// How many distinct directories one card render may stat. The Recent
-/// Directories union is small in practice; the cap keeps a pathological store
-/// from holding a card open on the blocking pool.
+/// How many SERVER-ONLY directories one card render may stat on top of the
+/// store's own. Every stored directory is always checked — its record is what
+/// the cleanup acts on — so this cap only bounds the rows the card shows but
+/// the cleanup would not touch.
 pub(crate) const SWEEP_CAP: usize = 256;
 
-/// The text send path's own budget for the sweep (a command reply has no
-/// click deadline to ride).
+/// The text send path's own budget for the sweep (no click deadline).
 pub(crate) const SWEEP_BUDGET: Duration = Duration::from_secs(2);
 
 /// Whether `directory` is a **Gone Directory**: definitively absent, or no
@@ -36,21 +36,17 @@ pub(crate) fn is_gone(directory: &str) -> bool {
     }
 }
 
-/// The blocking half: stat up to [`SWEEP_CAP`] distinct directories and return
-/// the gone ones. Order is irrelevant to the caller (`BTreeSet`).
+/// The blocking half: stat every directory and return the gone ones.
 fn sweep_blocking(dirs: Vec<String>) -> BTreeSet<String> {
-    dirs.into_iter()
-        .take(SWEEP_CAP)
-        .filter(|directory| is_gone(directory))
-        .collect()
+    dirs.into_iter().filter(|directory| is_gone(directory)).collect()
 }
 
 /// The card render's sweep: one blocking pass bounded by `deadline`.
 ///
 /// `None` means the pass could not finish — the deadline expired or the
-/// blocking task failed to join. Callers that only mark rows treat that as
-/// "nothing marked"; the cleanup's confirm treats it as a refusal, because a
-/// stat that never answered is not evidence a directory came back.
+/// blocking task failed to join. Marking treats that as "nothing marked"; the
+/// cleanup's confirm treats it as a refusal: an unanswered stat is not
+/// evidence a directory came back.
 pub(crate) async fn sweep_within(dirs: Vec<String>, deadline: Instant) -> Option<BTreeSet<String>> {
     if dirs.is_empty() {
         return Some(BTreeSet::new());

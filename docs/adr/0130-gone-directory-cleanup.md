@@ -27,11 +27,12 @@ dead.
   transient I/O failure can never delete a mapping. Symlinks follow their
   target (a dangling link is gone).
 - **One pass per render.** `send_dir_card` and the card-ack rebuild sweep the
-  distinct directories — the store's first, so a flood of server-only rows
-  cannot hide a dead mapping behind the cap — in a single `spawn_blocking`
-  pass, capped at 256 and abandoned at the click's deadline (the text send has
-  its own 2 s budget). A path past either is simply not marked: there is no
-  "unchecked" state. The render still performs no stat per rendered row.
+  distinct directories in a single `spawn_blocking` pass, abandoned at the
+  click's deadline (the text send has its own 2 s budget). **Every stored
+  directory is checked** — the cleanup's exactness rests on them — while at
+  most 256 server-only rows are checked on top; a server-only row past that, or
+  any path past the deadline, is simply not marked. The render still performs
+  no stat per rendered row, and there is no "unchecked" state.
 - **The mark is advisory.** A marked row keeps both buttons and stays
   clickable; `pick`/`topic` re-stat at the click and answer #450's
   gone-directory ending instead of declaring a Pending Session. A card can be
@@ -41,9 +42,10 @@ dead.
   mappings and Pendings under gone directories. The confirmation is paginated
   and its payload carries only a **count** of affected directories, never a
   path or a session id: the confirm recomputes the set under the store lock
-  (bounded by the click's deadline), re-stats it, reports recovered
-  directories as skipped, and removes the rest in ONE mutation and ONE deferred
-  write (ADR-0089). Cancel writes nothing. A deadline missed before the
+  (bounded by the click's deadline), re-stats it, reports a changed list
+  neutrally (it never claims a directory "recovered": a record may have been
+  removed elsewhere instead), and removes the rest in ONE mutation and ONE
+  deferred write (ADR-0089). Cancel writes nothing. A deadline missed before the
   mutation refuses the click with no store change; once the snapshot is with
   the writer a late write still lands.
 - **Removal reuses the unmap semantics.** Each removed mapping's waiting card
@@ -65,8 +67,10 @@ dead.
   less informative, never wrong.
 - The confirmation payload stays O(1) as the store grows; the set is always the
   store's current truth, not the card's snapshot. A directory that becomes gone
-  after the card opened is included; one that came back is skipped and
-  reported.
+  after the card opened is included; one that came back is skipped. The
+  terminal card says the list changed rather than counting "recovered"
+  directories, because a record removed elsewhere and a directory that came
+  back are indistinguishable without carrying the set.
 - The test-only gate that keeps abstract-path fixtures working is temporary:
   #1341 retires it with the fixtures.
 

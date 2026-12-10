@@ -351,15 +351,22 @@ pub(crate) async fn dir_card_view(
         .await
         .unwrap_or_default();
     let (mut dirs, current_dir) = dir_card_union(sessions, mapped_dirs, current_dir);
-    // Sweep every stored directory AND the union's: a non-current Pending's
-    // directory may have no row on this card, but it still decides whether the
-    // cleanup entry shows. Store directories come FIRST so the cap can never
-    // hide a dead mapping behind a flood of server-only rows (#864).
+    // Sweep every stored directory AND up to SWEEP_CAP server-only ones: a
+    // non-current Pending's directory may have no row on this card, but it
+    // still decides whether the cleanup entry shows. Store directories are
+    // never capped — the cleanup's exactness rests on them — while a flood of
+    // server-only rows stays bounded (#864, ADR-0130).
     let mut sweep_dirs = store_dirs.clone();
+    let mut extras = 0usize;
     for dir in &dirs {
-        if !sweep_dirs.contains(dir) {
-            sweep_dirs.push(dir.clone());
+        if sweep_dirs.contains(dir) {
+            continue;
         }
+        if extras == crate::bridge::gone::SWEEP_CAP {
+            break;
+        }
+        sweep_dirs.push(dir.clone());
+        extras += 1;
     }
     let gone = if check_gone {
         match deadline {
