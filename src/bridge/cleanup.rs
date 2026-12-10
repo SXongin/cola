@@ -8,7 +8,10 @@
 //! mutation and one write through `FlowHandles::forget_directories`.
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+
+use tokio::sync::Semaphore;
 
 use crate::bridge::handles::CommandHandles;
 
@@ -16,6 +19,13 @@ use crate::bridge::handles::CommandHandles;
 /// ack budget, so this is the user's patience bound on a stalled mount: a pass
 /// that cannot finish answers and changes nothing.
 pub(crate) const CLEAN_STAT_BUDGET: Duration = Duration::from_secs(5);
+
+/// How many stat passes may occupy blocking-pool workers at once. A stalled
+/// mount cannot cancel its blocking `stat` — the timeout only stops waiting —
+/// so the permit is held by the worker until the call returns. Past this many,
+/// a new `/dir clean` refuses instead of parking another thread; repeated
+/// commands can therefore never exhaust the blocking pool.
+static STAT_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(4)));
 
 /// How many paths the preview lists before it clips with `等 N 个`.
 const PREVIEW_PATHS: usize = 10;
@@ -44,25 +54,46 @@ pub(crate) fn is_gone(directory: &str) -> bool {
 }
 
 /// One bounded blocking pass over `dirs`, returning the gone ones sorted.
-/// `None` means the pass did not finish (the budget expired, or the blocking
-/// task failed to join): the caller must not read that as "nothing is gone".
+/// `None` means the pass did not finish (the budget expired, no worker slot was
+/// free, or the blocking task failed to join): the caller must not read that as
+/// "nothing is gone".
 async fn gone_directories(dirs: Vec<String>) -> Option<Vec<String>> {
+    gone_directories_with(dirs, CLEAN_STAT_BUDGET, STAT_SLOTS.clone()).await
+}
+
+/// [`gone_directories`] with the budget and slot pool explicit, so a test can
+/// exercise the refusal without touching the process-wide pool.
+pub(crate) async fn gone_directories_with(
+    dirs: Vec<String>,
+    budget: Duration,
+    slots: Arc<Semaphore>,
+) -> Option<Vec<String>> {
     if dirs.is_empty() {
         return Some(Vec::new());
     }
+    let Ok(permit) = slots.try_acquire_owned() else {
+        tracing::warn!("the gone-directory stat pass has no free worker slot; refusing");
+        return None;
+    };
     let task = tokio::task::spawn_blocking(move || {
+        // Held until the stat returns, even if the caller already timed out and
+        // dropped the join handle: that is what bounds the parked workers.
+        let _permit = permit;
         let mut gone: Vec<String> = dirs.into_iter().filter(|dir| is_gone(dir)).collect();
         gone.sort();
         gone
     });
-    match tokio::time::timeout(CLEAN_STAT_BUDGET, task).await {
+    match tokio::time::timeout(budget, task).await {
         Ok(Ok(gone)) => Some(gone),
         Ok(Err(error)) => {
             tracing::warn!("the gone-directory stat pass failed to run: {error}");
             None
         }
         Err(_) => {
-            tracing::warn!("the gone-directory stat pass did not finish within {CLEAN_STAT_BUDGET:?}");
+            tracing::warn!(
+                "the gone-directory stat pass did not finish within {budget:?}; \
+                 its blocking stat keeps its worker slot until it returns"
+            );
             None
         }
     }

@@ -498,3 +498,21 @@ async fn a_replacement_pending_keeps_the_cover_root() {
         .expect("the replacement is declared");
     assert_eq!(pending.cover_root.as_deref(), Some("om_cover"));
 }
+
+/// The stat pass refuses when every worker slot is held — the bound that stops
+/// a stalled mount from parking one blocking thread per command.
+#[tokio::test]
+async fn a_stat_pass_with_no_free_worker_slot_refuses() {
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let held = slots.clone().acquire_owned().await.unwrap();
+    assert!(
+        crate::bridge::cleanup::gone_directories_with(
+            vec!["/nonexistent".to_string()],
+            std::time::Duration::from_secs(1),
+            slots.clone(),
+        )
+        .await
+        .is_none()
+    );
+    drop(held);
+}
