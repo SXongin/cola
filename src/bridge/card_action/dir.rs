@@ -244,17 +244,26 @@ impl App {
         }
         let (keyword, page) = filter;
         // The full ending is a text reply, as on the prompt path (#450): a toast
-        // is too short for it. Without the card's message reference the short
-        // toast still names the situation.
-        if let Some(open_message_id) = value.get("open_message_id").and_then(|v| v.as_str())
-            && let Err(error) = core
-                .command_handles()
-                .flow
-                .platform
-                .reply_text(open_message_id, &gone_directory_text(directory))
-                .await
-        {
-            tracing::warn!("could not send the gone-directory ending: {error}");
+        // is too short for it. It rides the click's deadline like every other
+        // callback read/write; a stalled Feishu call must not outlive the ack.
+        if let Some(open_message_id) = value.get("open_message_id").and_then(|v| v.as_str()) {
+            match tokio::time::timeout_at(
+                deadline,
+                core.command_handles()
+                    .flow
+                    .platform
+                    .reply_text(open_message_id, &gone_directory_text(directory)),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!("could not send the gone-directory ending: {error}");
+                }
+                Err(_) => {
+                    tracing::warn!("the gone-directory ending did not fit the click budget");
+                }
+            }
         }
         Some(CardActionResult {
             card: card_before(

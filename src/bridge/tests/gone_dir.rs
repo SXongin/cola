@@ -440,7 +440,7 @@ async fn confirm_patches_the_dead_pendings_topic_cover() {
         "the cover names the gone directory and the route out: {}",
         patches[0]
     );
-    wait_for("the cover record to drop", || async {
+    wait_for("the cover record is kept", || async {
         fixture
             .app
             .core
@@ -448,7 +448,7 @@ async fn confirm_patches_the_dead_pendings_topic_cover() {
             .lock()
             .await
             .get("pending:chat_1:chat_1")
-            .is_none()
+            .is_some()
             .then_some(())
     })
     .await;
@@ -574,6 +574,41 @@ async fn a_replacement_pending_keeps_its_cover() {
     );
 }
 
+/// The gone-row ending's text reply rides the click deadline: a stalled Feishu
+/// call must not keep the callback waiting past its ack budget.
+#[tokio::test]
+async fn a_gone_pick_with_a_stalled_text_reply_still_answers() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+
+    // Park the ending's reply and never release it: the click must time it out
+    // and answer the refusal on its own.
+    let (_entered, _release) = fixture.platform.pause("reply_text", "om_dir_card");
+    let result = fixture
+        .app
+        .host_action_on_message(
+            json!({
+                "action": "dir",
+                "op": "pick",
+                "chat_id": "chat_1",
+                "thread_id": "chat_1",
+                "directory": fixture.gone,
+            }),
+            "om_dir_card",
+        )
+        .await
+        .expect("the click still answers");
+    assert!(
+        result.toast.unwrap_or_default().contains("目录已不存在"),
+        "the refusal answers even with the text reply stalled"
+    );
+    assert!(
+        fixture.app.sessions.lock().await.pending_for(&key()).is_none(),
+        "no Pending is declared"
+    );
+}
+
 /// A replacement that lands while the cover PATCH is in flight has its pending
 /// cover restored, so the shared root never keeps the old warning.
 #[tokio::test]
@@ -687,6 +722,26 @@ async fn a_worktree_pending_with_a_live_source_is_never_marked() {
         result.toast.unwrap_or_default(),
         "没有需要清理的项",
         "the empty answer"
+    );
+
+    // Prove the sweep actually ran: a dead mapping is marked while the worktree
+    // row (its live source) is not.
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+    send_command(&fixture.app, "/dir", "msg_dir_again").await;
+    let cards = fixture.platform.replied_cards().await;
+    let card = cards
+        .iter()
+        .rev()
+        .find(|card| card_text(card).contains("最近目录"))
+        .expect("the Recent Directories card");
+    let text = card_text(card);
+    assert!(
+        text.contains(&fixture.gone) && text.contains("目录已不存在"),
+        "the dead row is marked, so the sweep ran: {text}"
+    );
+    assert!(
+        !text.contains(&format!("`{}`\n_(目录已不存在)_", fixture.live)),
+        "the worktree source stays unmarked: {text}"
     );
 }
 

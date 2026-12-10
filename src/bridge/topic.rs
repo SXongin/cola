@@ -630,21 +630,20 @@ const COVER_PATCH_BACKOFF: std::time::Duration = std::time::Duration::from_milli
 /// #864: a removed Pending whose topic has a sent cover card gets that cover
 /// PATCHed to the gone-directory copy — `pending_topic_cover_text` promised
 /// 「下一条消息创建」, and nothing else refreshes the cover once the pending is
-/// gone. The PATCH is retried a few times; the cover-title record is dropped only
-/// after a success, so a failed run leaves it (the only evidence a cover was
-/// sent). A replacement Pending that lands while the PATCH is in flight gets its
-/// own pending cover restored, so the shared root never keeps the old warning.
+/// gone. The PATCH is retried a few times. A replacement Pending that lands while
+/// the PATCH is in flight gets its own pending cover restored, and the
+/// cover-title record is kept (removing it would race that replacement).
 pub(crate) async fn cover_pending_gone(flow: &crate::bridge::handles::FlowHandles, pending: &PendingEntry) {
     let key = pending_cover_key(&pending.thread_key);
-    let recorded = {
+    let has_cover = {
         let covers = flow.cards.cover_titles.lock().await;
-        covers.get(&key).cloned()
+        covers.contains_key(&key)
     };
-    let Some(recorded) = recorded else {
+    if !has_cover {
         // No cover card was sent (a fallback-rooted topic): its root is the
         // user's command message and must never be patched.
         return;
-    };
+    }
     let Some(root) = pending.topic_root.as_deref() else {
         return;
     };
@@ -678,7 +677,6 @@ pub(crate) async fn cover_pending_gone(flow: &crate::bridge::handles::FlowHandle
         }
     }
     if !patched {
-        // Record kept: the only evidence a cover was sent, for a later cleanup.
         return;
     }
     // A replacement may have landed while the PATCH was in flight; restore its
@@ -694,14 +692,12 @@ pub(crate) async fn cover_pending_gone(flow: &crate::bridge::handles::FlowHandle
         if let Err(error) = flow.cards.feishu.update_message(root, &card).await {
             tracing::warn!("could not restore the replacement pending's cover: {error}");
         }
-        return;
     }
-    let mut covers = flow.cards.cover_titles.lock().await;
-    // Only the record this PATCH was built from goes; a newer pending in the
-    // same thread may have replaced it meanwhile.
-    if covers.get(&key) == Some(&recorded) {
-        covers.remove(&key);
-    }
+    // The cover-title record is deliberately KEPT. Removing it here races a
+    // replacement Pending (which reuses the same key): the replacement would
+    // lose the record and its later cover refresh. A stale record renders
+    // nothing without a live pending, and a new pending in the thread overwrites
+    // it on its next cover send.
 }
 
 /// ADR-0041 + ADR-0023: move a pending topic's cover record onto the real

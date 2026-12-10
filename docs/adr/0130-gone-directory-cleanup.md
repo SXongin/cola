@@ -56,7 +56,9 @@ dead.
   is collected (`Turn::collect_waiting`) and its mirror released; each removed
   Pending's pending topic cover is patched, with a few retries, so it stops
   promising 「下一条消息创建」; a replacement pending that lands while that PATCH
-  is in flight gets its own pending cover restored. Removing a Pending also
+  is in flight gets its own pending cover restored, and the cover-title record is
+  kept (removing it would race that replacement; a stale record renders nothing
+  without a live pending). Removing a Pending also
   drops its materialisation claim, so a creation
   that finishes later cannot promote a Session under the gone directory. A
   removed mapping's server Session is never deleted and stays re-adoptable with
