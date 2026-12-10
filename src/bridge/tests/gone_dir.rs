@@ -317,22 +317,26 @@ async fn confirm_removes_the_mapping_and_collects_its_waiting_card() {
             "the dead mapping is removed"
         );
     }
-    let collected = patches_to(&fixture.platform, "om_waiting").await;
+    let collected = wait_for("the waiting card collect", || async {
+        let patches = patches_to(&fixture.platform, "om_waiting").await;
+        (!patches.is_empty()).then_some(patches)
+    })
+    .await;
     assert_eq!(collected.len(), 1, "the waiting card is collected: {collected:?}");
     assert!(
         card_text(&collected[0]).contains("已切换会话"),
         "the collect names the switch: {}",
         collected[0]
     );
-    assert!(
+    wait_for("the mirror release", || async {
         fixture
             .release_calls
             .lock()
             .await
-            .contains(&"ses_dead".to_string()),
-        "the mirror is released: {:?}",
-        fixture.release_calls.lock().await
-    );
+            .contains(&"ses_dead".to_string())
+            .then_some(())
+    })
+    .await;
     let saved = std::fs::read_to_string(fixture._root.path().join("sessions.json")).unwrap();
     assert!(!saved.contains("ses_dead"), "the mapping left the file: {saved}");
 }
@@ -425,14 +429,18 @@ async fn confirm_patches_the_dead_pendings_topic_cover() {
         .await
         .expect("confirm answers");
 
-    let patches = patches_to(&fixture.platform, "om_cover").await;
+    let patches = wait_for("the cover PATCH", || async {
+        let patches = patches_to(&fixture.platform, "om_cover").await;
+        (!patches.is_empty()).then_some(patches)
+    })
+    .await;
     assert_eq!(patches.len(), 1, "one cover PATCH: {patches:?}");
     assert!(
         card_text(&patches[0]).contains("目录已不存在") && card_text(&patches[0]).contains("/dir"),
         "the cover names the gone directory and the route out: {}",
         patches[0]
     );
-    assert!(
+    wait_for("the cover record to drop", || async {
         fixture
             .app
             .core
@@ -440,9 +448,10 @@ async fn confirm_patches_the_dead_pendings_topic_cover() {
             .lock()
             .await
             .get("pending:chat_1:chat_1")
-            .is_none(),
-        "the pending cover record is dropped with it"
-    );
+            .is_none()
+            .then_some(())
+    })
+    .await;
 }
 
 /// A failed cover PATCH keeps the cover record for a later retry (the record
@@ -471,6 +480,10 @@ async fn a_failed_cover_patch_keeps_the_record() {
         .await
         .expect("confirm answers");
 
+    wait_for("the failed cover PATCH attempt", || async {
+        (!patches_to(&fixture.platform, "om_cover").await.is_empty()).then_some(())
+    })
+    .await;
     assert!(
         fixture
             .app
@@ -481,6 +494,83 @@ async fn a_failed_cover_patch_keeps_the_record() {
             .get("pending:chat_1:chat_1")
             .is_some(),
         "the cover record survives a failed PATCH"
+    );
+}
+
+/// A `topic` click whose store read outlives the deadline refuses rather than
+/// letting the topic open run with no deadline of its own.
+#[tokio::test]
+async fn a_topic_click_refuses_when_the_store_lock_outlives_the_deadline() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let guard = fixture.app.sessions.lock().await;
+    let result = fixture
+        .app
+        .host_action_on_message(
+            json!({
+                "action": "dir",
+                "op": "topic",
+                "chat_id": "chat_1",
+                "thread_id": "chat_1",
+                "directory": fixture.gone,
+            }),
+            "om_dir_card",
+        )
+        .await
+        .expect("the click still answers");
+    drop(guard);
+    assert!(result.card.is_none(), "no card is built past the deadline");
+    assert!(
+        result.toast.unwrap_or_default().contains("处理超时"),
+        "the refusal names the timeout"
+    );
+    assert!(
+        fixture.app.sessions.lock().await.pending_for(&key()).is_none(),
+        "no Pending is declared"
+    );
+}
+
+/// A replacement Pending in the same thread owns the topic's cover: the old
+/// pending's gone warning must not overwrite it.
+#[tokio::test]
+async fn a_replacement_pending_keeps_its_cover() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let mut removed = crate::bridge::session::PendingEntry::new(key(), fixture.gone.clone());
+    removed.topic_root = Some("om_cover".into());
+    fixture.app.core.cover_titles.lock().await.insert(
+        "pending:chat_1:chat_1".into(),
+        crate::bridge::core::CoverTitle {
+            title: "gone".into(),
+            model: None,
+            pending: true,
+        },
+    );
+    // The cleanup removed the dead pending and a live `/dir` replaced it before
+    // the cover PATCH ran.
+    seed_pending(
+        &fixture.app,
+        crate::bridge::session::PendingEntry::new(key(), fixture.live.clone()),
+    )
+    .await;
+
+    let flow = fixture.app.core.command_handles().flow;
+    crate::bridge::topic::cover_pending_gone(&flow, &removed).await;
+
+    assert!(
+        patches_to(&fixture.platform, "om_cover").await.is_empty(),
+        "the replacement pending's cover is not overwritten"
+    );
+    assert!(
+        fixture
+            .app
+            .core
+            .cover_titles
+            .lock()
+            .await
+            .get("pending:chat_1:chat_1")
+            .is_some(),
+        "the cover record stays with the replacement"
     );
 }
 

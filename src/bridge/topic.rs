@@ -641,6 +641,12 @@ pub(crate) async fn cover_pending_gone(flow: &crate::bridge::handles::FlowHandle
     let Some(root) = pending.topic_root.as_deref() else {
         return;
     };
+    // A replacement Pending in the thread owns this topic's cover now: it keeps
+    // the same topic root, and its first message re-renders the full brief, so
+    // the old warning must not overwrite the new pending's cover.
+    if flow.sessions.pending_for(&pending.thread_key).await.is_some() {
+        return;
+    }
     let text = format!(
         "⚠️ 目录已不存在，会话未创建\n`{}`\n用 `/dir <目录>` 重新选择目录。",
         pending.directory

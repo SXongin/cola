@@ -222,11 +222,25 @@ impl App {
         deadline: tokio::time::Instant,
     ) -> Option<CardActionResult> {
         let (op, directory) = row;
-        if !matches!(op, "pick" | "topic")
-            || !core.command_handles().flow.sessions.gone_checks_enabled().await
-            || !gone::is_gone_within(directory, deadline).await
-        {
+        if !matches!(op, "pick" | "topic") {
             return None;
+        }
+        // Bound every read in this guard by the click's deadline (ADR-0089). A
+        // read that resumes late is not evidence the directory is live, and a
+        // `topic` click has no further deadline: refuse rather than let it run.
+        let sessions = core.command_handles().flow.sessions;
+        match tokio::time::timeout_at(deadline, sessions.gone_checks_enabled()).await {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(_) => return Some(store_timeout()),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Some(store_timeout());
+        }
+        if !gone::is_gone_within(directory, deadline).await {
+            // `is_gone_within` reports a timed-out stat as "not gone"; an
+            // expired deadline is unknown, never live, so the click refuses.
+            return (tokio::time::Instant::now() >= deadline).then(store_timeout);
         }
         let (keyword, page) = filter;
         // The full ending is a text reply, as on the prompt path (#450): a toast
@@ -449,6 +463,14 @@ impl App {
                     }
                 }
                 let lead = format!("已清理 {} 条映射、{} 个 Pending。", entries.len(), pendings.len());
+                // The collect/release/cover work is best-effort and can be slow
+                // (each release has its own bound); run it after the ack so a
+                // slow client can never drop the terminal card. The store is
+                // already mutated and the snapshot handed to the writer.
+                let post = Arc::clone(core);
+                tokio::spawn(async move {
+                    post.command_handles().flow.finish_gone(entries, pendings).await;
+                });
                 CardActionResult {
                     card: Some(crate::feishu::card::dir_clean::build_dir_clean_result_card(
                         thread_key,
@@ -747,6 +769,15 @@ impl App {
                 },
             },
         )
+    }
+}
+
+/// The store-deadline refusal a click answers when a read could not finish
+/// inside its budget.
+fn store_timeout() -> CardActionResult {
+    CardActionResult {
+        card: None,
+        toast: Some(CARD_STORE_TIMEOUT.to_string()),
     }
 }
 

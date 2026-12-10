@@ -370,6 +370,12 @@ impl SessionsHandle {
         self.store.lock().await.get_active(thread_key).cloned()
     }
 
+    /// The conversation's Pending Session, cloned out of the store (#864): the
+    /// cover PATCH uses it to stand down when a replacement pending landed.
+    pub(crate) async fn pending_for(&self, thread_key: &ThreadKey) -> Option<PendingEntry> {
+        self.store.lock().await.pending_for(thread_key).cloned()
+    }
+
     /// The active session's id for `thread_key`, if mapped.
     pub(crate) async fn get_session_id(&self, thread_key: &ThreadKey) -> Option<String> {
         self.store
@@ -3156,15 +3162,14 @@ impl FlowHandles {
     /// Remove every mapping and Pending under a Gone Directory (#864): one
     /// store mutation and one deferred write, bounded by `deadline`.
     ///
-    /// Every removed mapping's waiting card is collected and its client-held
-    /// stream released best-effort, exactly as [`Self::unmap`] orders it. A
-    /// removed Pending that still had a pending topic cover gets that cover
-    /// PATCHed to the gone-directory copy, because `set_pending` never refreshes
-    /// it and the cover would otherwise keep promising 「下一条消息创建」.
+    /// The returned records still owe their post-write work — the waiting-card
+    /// collect, the mirror release and the pending cover PATCH — which
+    /// [`Self::finish_gone`] runs. A card callback spawns that pass so a slow
+    /// release can never hold the ack past its budget.
     ///
-    /// The collect runs whether or not the deferred write settled: the mapping
-    /// is gone from memory either way, so leaving its card on 「⏳ 等待后台任务」
-    /// would strand it. A failed save is reported to the user as such.
+    /// The post-write work runs whether or not the deferred write settled: the
+    /// mapping is gone from memory either way, so leaving its card on
+    /// 「⏳ 等待后台任务」 would strand it. A failed save is reported to the user.
     pub(crate) async fn unmap_gone(
         &self,
         gone: &BTreeSet<String>,
@@ -3197,6 +3202,19 @@ impl FlowHandles {
             },
             None => false,
         };
+        Ok(Some(GoneClean::Removed {
+            entries,
+            pendings,
+            saved,
+        }))
+    }
+
+    /// The post-write half of a Gone Directory cleanup (#864): collect each
+    /// removed mapping's waiting card, release its client-held mirror, and PATCH
+    /// each removed Pending's pending topic cover. Called from a detached task by
+    /// the card callback (so the ack never waits on a slow release) and
+    /// synchronously where no budget applies.
+    pub(crate) async fn finish_gone(&self, entries: Vec<SessionEntry>, pendings: Vec<PendingEntry>) {
         for entry in &entries {
             Turn::collect_waiting(&self.cards, &entry.session_id, CollectReason::SwitchedAway).await;
             self.release_mirror(&entry.session_id).await;
@@ -3204,11 +3222,6 @@ impl FlowHandles {
         for pending in &pendings {
             crate::bridge::topic::cover_pending_gone(self, pending).await;
         }
-        Ok(Some(GoneClean::Removed {
-            entries,
-            pendings,
-            saved,
-        }))
     }
 
     /// #450's prompt-path exception (#864): drop a conversation's Pending
