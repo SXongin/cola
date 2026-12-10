@@ -60,6 +60,15 @@ pub(crate) const SETTLING_CLAIM_TTL: std::time::Duration = std::time::Duration::
 /// handle to the flow modules that need it: a flow receives the narrow
 /// per-concern handles it uses ([`crate::bridge::handles`]), never the whole
 /// aggregate — [`SharedCore::turn_handles`] is the Turn's bundle (spec #298).
+/// The Gone Directory cleanup passes in flight, and whether a stop request has
+/// begun (#864). One mutex so a click cannot register a pass after the drain
+/// has already taken its snapshot.
+#[derive(Default)]
+pub(crate) struct CleanupTaskState {
+    pub(crate) stopping: bool,
+    pub(crate) tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
 pub struct SharedCore {
     pub sessions: Arc<Mutex<SessionStore>>,
     /// The one owner of the on-disk layout (ADR-0090 §6): every state path —
@@ -278,8 +287,10 @@ pub struct SharedCore {
     /// In-flight Gone Directory cleanup post-write passes (#864). A card click
     /// spawns one so the ack never waits on a slow mirror release; a stop
     /// request drains them before exit, so a cancelled task cannot lose a
-    /// removed mapping's waiting-card collect or mirror release.
-    pub(crate) cleanup_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// removed mapping's waiting-card collect or mirror release. `stopping` is
+    /// set by the drain under the same lock, so a click landing after the drain
+    /// began runs its pass inline instead of spawning into the shutdown window.
+    pub(crate) cleanup_tasks: Arc<Mutex<CleanupTaskState>>,
     /// The process-local File Content image cache (ADR-0076): a content hash →
     /// the single-flight resolution of that content (`Some(image_key)` when
     /// embedded, `None` when the content is not an embeddable image), so
@@ -493,7 +504,7 @@ impl SharedCore {
             // own request bound (spec #571 review).
             preserved_view_timeout_ms: Arc::new(std::sync::atomic::AtomicU64::new(30_000)),
             runtime_reconcile: Arc::new(crate::bridge::runtime::RuntimeReconcile::new()),
-            cleanup_tasks: Arc::new(Mutex::new(Vec::new())),
+            cleanup_tasks: Arc::new(Mutex::new(CleanupTaskState::default())),
             file_images: Arc::new(Mutex::new(indexmap::IndexMap::new())),
             file_uploads: Arc::new(Mutex::new(indexmap::IndexMap::new())),
             file_messages_sent: Arc::new(Mutex::new(indexmap::IndexMap::new())),
@@ -563,14 +574,23 @@ impl SharedCore {
     /// lost to a cancelled task.
     pub(crate) async fn drain_cleanup_tasks(&self, budget: std::time::Duration) {
         let tasks = {
-            let mut tasks = self.cleanup_tasks.lock().await;
-            std::mem::take(&mut *tasks)
+            let mut state = self.cleanup_tasks.lock().await;
+            state.stopping = true;
+            std::mem::take(&mut state.tasks)
         };
         let deadline = tokio::time::Instant::now() + budget;
-        for task in tasks {
-            if tokio::time::timeout_at(deadline, task).await.is_err() {
-                tracing::warn!("a gone-directory cleanup pass outlived the stop budget");
-                break;
+        let remaining = tasks.len();
+        for (index, task) in tasks.into_iter().enumerate() {
+            match tokio::time::timeout_at(deadline, task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!("a gone-directory cleanup pass failed: {error}"),
+                Err(_) => {
+                    tracing::warn!(
+                        "{} gone-directory cleanup pass(es) outlived the stop budget and were abandoned",
+                        remaining - index
+                    );
+                    break;
+                }
             }
         }
     }

@@ -487,15 +487,23 @@ impl App {
                 // (each release has its own bound); run it after the ack so a
                 // slow client can never drop the terminal card. The store is
                 // already mutated and the snapshot handed to the writer.
-                let post = Arc::clone(core);
-                let handle = tokio::spawn(async move {
-                    post.command_handles().flow.finish_gone(entries, pendings).await;
-                });
-                // Track it so a stop request can drain it (#864); finished
-                // handles are pruned here, so the list stays small.
-                let mut tasks = core.cleanup_tasks.lock().await;
-                tasks.retain(|task| !task.is_finished());
-                tasks.push(handle);
+                //
+                // Registering and spawning share the state lock with the stop
+                // drain (#864): a click that lands once shutdown began runs the
+                // pass inline instead of spawning into the shutdown window,
+                // where the drain has already taken its snapshot.
+                let mut state = core.cleanup_tasks.lock().await;
+                if state.stopping {
+                    drop(state);
+                    core.command_handles().flow.finish_gone(entries, pendings).await;
+                } else {
+                    state.tasks.retain(|task| !task.is_finished());
+                    let post = Arc::clone(core);
+                    let handle = tokio::spawn(async move {
+                        post.command_handles().flow.finish_gone(entries, pendings).await;
+                    });
+                    state.tasks.push(handle);
+                }
                 CardActionResult {
                     card: Some(crate::feishu::card::dir_clean::build_dir_clean_result_card(
                         thread_key,

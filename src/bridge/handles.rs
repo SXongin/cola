@@ -729,7 +729,16 @@ impl SessionsHandle {
             result,
             Ok(Some(crate::bridge::session::GoneCleanOutcome::Removed { .. }))
         ) {
-            *self.cache.lock().await = None;
+            // The cache lock is a callback read too: bound it by the click's
+            // deadline. A lock still held at the deadline only means the list
+            // cache stays stale until its next invalidation; the store, which is
+            // authoritative, has already changed.
+            match tokio::time::timeout_at(deadline, self.cache.lock()).await {
+                Ok(mut cache) => *cache = None,
+                Err(_) => tracing::warn!(
+                    "the cleanup's session-list cache invalidation did not fit the click budget"
+                ),
+            }
         }
         result
     }

@@ -422,12 +422,20 @@ async fn confirm_patches_the_dead_pendings_topic_cover() {
         },
     );
 
+    // Park the cover PATCH so the detached pass is still in flight when the
+    // click answers.
+    let (_entered, release) = fixture.platform.pause("update", "om_cover");
     let card = open_confirmation(&fixture).await;
     fixture
         .app
         .host_action(button_value(&card, "clean_confirm"))
         .await
         .expect("confirm answers");
+    assert!(
+        !fixture.app.cleanup_tasks.lock().await.tasks.is_empty(),
+        "the post-write pass is tracked for the stop drain"
+    );
+    release.notify_one();
 
     let patches = wait_for("the cover PATCH", || async {
         let patches = patches_to(&fixture.platform, "om_cover").await;
@@ -1458,6 +1466,42 @@ async fn a_dead_stored_directory_beyond_the_sweep_cap_is_still_listed() {
     assert_eq!(expected_dirs(confirmation), 1);
 }
 
+/// A confirm that lands once the stop began runs its pass inline, not into the
+/// shutdown window the drain has already passed.
+#[tokio::test]
+async fn a_cleanup_after_the_stop_began_runs_inline() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let mut pending = crate::bridge::session::PendingEntry::new(key(), fixture.gone.clone());
+    pending.topic_root = Some("om_cover".into());
+    seed_pending(&fixture.app, pending).await;
+    fixture.app.core.cover_titles.lock().await.insert(
+        "pending:chat_1:chat_1".into(),
+        crate::bridge::core::CoverTitle {
+            title: "gone".into(),
+            model: None,
+            pending: true,
+        },
+    );
+    let card = open_confirmation(&fixture).await;
+    fixture.app.cleanup_tasks.lock().await.stopping = true;
+
+    fixture
+        .app
+        .host_action(button_value(&card, "clean_confirm"))
+        .await
+        .expect("confirm answers");
+
+    assert!(
+        fixture.app.cleanup_tasks.lock().await.tasks.is_empty(),
+        "no pass is spawned once the stop has begun"
+    );
+    assert!(
+        !patches_to(&fixture.platform, "om_cover").await.is_empty(),
+        "the pass ran inline before the click answered"
+    );
+}
+
 /// A stop request drains the tracked cleanup passes before exit (#864).
 #[tokio::test]
 async fn a_stop_request_drains_the_cleanup_tasks() {
@@ -1469,7 +1513,7 @@ async fn a_stop_request_drains_the_cleanup_tasks() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     });
-    fixture.app.cleanup_tasks.lock().await.push(handle);
+    fixture.app.cleanup_tasks.lock().await.tasks.push(handle);
     fixture
         .app
         .drain_cleanup_tasks(std::time::Duration::from_secs(2))
