@@ -1951,6 +1951,11 @@ impl App {
             // runtime cannot hold `cola stop` or Ctrl-C.
             _ = Self::shutdown_signal() => {
                 tracing::info!("stop requested; handing the runtime back before exit");
+                // A confirmed cleanup's post-write pass may still be running:
+                // let it collect the waiting cards and release the mirrors
+                // before the process exits (#864).
+                self.drain_cleanup_tasks(std::time::Duration::from_secs(5))
+                    .await;
                 shutdown_handles.detach_for_exit().await;
             }
         }

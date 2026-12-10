@@ -9,8 +9,8 @@ use super::budget;
 use super::clip;
 use super::shell::card_shell;
 
-/// The 「← 最近目录」 button on the cleanup's cards (#864): the same in-place
-/// swap the browse card uses, keeping the caller's filter and page.
+/// The 「← 最近目录」 button on the cleanup's cards: the same in-place swap the
+/// browse card uses, keeping the caller's filter and page.
 fn dir_recent_button(thread_key: &crate::config::ThreadKey, keyword: &str, page: usize) -> serde_json::Value {
     json!({
         "tag": "button",

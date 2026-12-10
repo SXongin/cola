@@ -275,6 +275,11 @@ pub struct SharedCore {
     /// The shared Background Task runtime reconciliation (#589): one verdict
     /// per Session per interval across Session Sync and the live loops.
     pub runtime_reconcile: Arc<crate::bridge::runtime::RuntimeReconcile>,
+    /// In-flight Gone Directory cleanup post-write passes (#864). A card click
+    /// spawns one so the ack never waits on a slow mirror release; a stop
+    /// request drains them before exit, so a cancelled task cannot lose a
+    /// removed mapping's waiting-card collect or mirror release.
+    pub(crate) cleanup_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// The process-local File Content image cache (ADR-0076): a content hash →
     /// the single-flight resolution of that content (`Some(image_key)` when
     /// embedded, `None` when the content is not an embeddable image), so
@@ -488,6 +493,7 @@ impl SharedCore {
             // own request bound (spec #571 review).
             preserved_view_timeout_ms: Arc::new(std::sync::atomic::AtomicU64::new(30_000)),
             runtime_reconcile: Arc::new(crate::bridge::runtime::RuntimeReconcile::new()),
+            cleanup_tasks: Arc::new(Mutex::new(Vec::new())),
             file_images: Arc::new(Mutex::new(indexmap::IndexMap::new())),
             file_uploads: Arc::new(Mutex::new(indexmap::IndexMap::new())),
             file_messages_sent: Arc::new(Mutex::new(indexmap::IndexMap::new())),
@@ -548,6 +554,24 @@ impl SharedCore {
             platform: Arc::clone(&self.feishu),
             runtime_reconcile: Arc::clone(&self.runtime_reconcile),
             layout: self.layout.clone(),
+        }
+    }
+
+    /// Await the in-flight Gone Directory cleanup passes, bounded by `budget`
+    /// (#864): a stop request calls this before handing the runtime back so a
+    /// removed mapping's waiting card is collected and its mirror released, not
+    /// lost to a cancelled task.
+    pub(crate) async fn drain_cleanup_tasks(&self, budget: std::time::Duration) {
+        let tasks = {
+            let mut tasks = self.cleanup_tasks.lock().await;
+            std::mem::take(&mut *tasks)
+        };
+        let deadline = tokio::time::Instant::now() + budget;
+        for task in tasks {
+            if tokio::time::timeout_at(deadline, task).await.is_err() {
+                tracing::warn!("a gone-directory cleanup pass outlived the stop budget");
+                break;
+            }
         }
     }
 

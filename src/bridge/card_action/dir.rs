@@ -488,9 +488,14 @@ impl App {
                 // slow client can never drop the terminal card. The store is
                 // already mutated and the snapshot handed to the writer.
                 let post = Arc::clone(core);
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     post.command_handles().flow.finish_gone(entries, pendings).await;
                 });
+                // Track it so a stop request can drain it (#864); finished
+                // handles are pruned here, so the list stays small.
+                let mut tasks = core.cleanup_tasks.lock().await;
+                tasks.retain(|task| !task.is_finished());
+                tasks.push(handle);
                 CardActionResult {
                     card: Some(crate::feishu::card::dir_clean::build_dir_clean_result_card(
                         thread_key,

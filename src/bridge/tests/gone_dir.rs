@@ -1458,6 +1458,81 @@ async fn a_dead_stored_directory_beyond_the_sweep_cap_is_still_listed() {
     assert_eq!(expected_dirs(confirmation), 1);
 }
 
+/// A stop request drains the tracked cleanup passes before exit (#864).
+#[tokio::test]
+async fn a_stop_request_drains_the_cleanup_tasks() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = done.clone();
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    fixture.app.cleanup_tasks.lock().await.push(handle);
+    fixture
+        .app
+        .drain_cleanup_tasks(std::time::Duration::from_secs(2))
+        .await;
+    assert!(
+        done.load(std::sync::atomic::Ordering::SeqCst),
+        "the post-write pass completed before the drain returned"
+    );
+}
+
+/// The Gone predicate's non-directory branch: a regular file is gone, a live
+/// directory is not.
+#[test]
+fn the_predicate_treats_a_file_as_gone_and_a_directory_as_live() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!crate::bridge::gone::is_gone(&dir.path().to_string_lossy()));
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(
+        crate::bridge::gone::is_gone(&file.to_string_lossy()),
+        "a file in the path's place is a Gone Directory"
+    );
+}
+
+/// A `topic` click on a gone row answers the #450 ending too, not just `pick`.
+#[tokio::test]
+async fn a_gone_topic_click_answers_the_ending() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+
+    send_command(&fixture.app, "/dir", "msg_dir").await;
+    let cards = fixture.platform.replied_cards().await;
+    let card = cards
+        .iter()
+        .rev()
+        .find(|card| card_text(card).contains("最近目录"))
+        .unwrap();
+    let topic = all_buttons(card)
+        .into_iter()
+        .find(|button| {
+            button.pointer("/value/op").and_then(|op| op.as_str()) == Some("topic")
+                && button.pointer("/value/directory").and_then(|dir| dir.as_str())
+                    == Some(fixture.gone.as_str())
+        })
+        .expect("the dead row's topic button");
+    let result = fixture
+        .app
+        .host_action_on_message(topic["value"].clone(), "om_dir_card")
+        .await
+        .expect("topic answers");
+    assert!(result.card.is_some(), "the card is refreshed");
+    let texts = fixture.platform.texts().await.join("\n");
+    assert!(
+        texts.contains("工作目录已不存在") && texts.contains(&fixture.gone),
+        "the ending is sent: {texts}"
+    );
+    assert!(
+        fixture.app.sessions.lock().await.pending_for(&key()).is_none(),
+        "no Pending or topic is declared"
+    );
+}
+
 /// `/dir clean` is refused inside a bound topic, like `/dir` (ADR-0007).
 #[tokio::test]
 async fn dir_clean_is_refused_in_a_bound_topic() {

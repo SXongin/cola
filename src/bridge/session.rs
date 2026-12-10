@@ -153,6 +153,16 @@ impl PendingEntry {
         }
     }
 
+    /// Carry the Feishu-topic facts of a replaced pending onto this one
+    /// (ADR-0023, #864): the reply/creation anchors, the topic root and the
+    /// persisted cover id. Every replacement path goes through here so a new
+    /// one cannot silently drop the restart-safe cover id.
+    pub(crate) fn carry_topic_facts(&mut self, replaced: &PendingEntry) {
+        self.topic_anchor = replaced.topic_anchor.clone();
+        self.topic_root = replaced.topic_root.clone();
+        self.cover_root = replaced.cover_root.clone();
+    }
+
     /// The Session Mapping entry a materialised session gets: this pending's
     /// directory and per-session fields under the new `session_id` (ADR-0041).
     pub fn into_entry(self, session_id: impl Into<String>) -> SessionEntry {
@@ -562,9 +572,7 @@ impl SessionStore {
             return Ok(None);
         }
         if let Some(replaced) = self.pending_for(&pending.thread_key) {
-            pending.topic_anchor = replaced.topic_anchor.clone();
-            pending.topic_root = replaced.topic_root.clone();
-            pending.cover_root = replaced.cover_root.clone();
+            pending.carry_topic_facts(replaced);
         }
         self.set_pending(pending.clone())?;
         Ok(Some(pending))
