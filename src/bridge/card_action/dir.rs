@@ -430,14 +430,8 @@ impl App {
             .unwrap_or_default() as usize;
         let expected_digest = value.get("dirs_digest").and_then(|value| value.as_u64());
         let sessions = core.command_handles().flow.sessions;
-        let candidates = match tokio::time::timeout_at(deadline, sessions.gone_candidates()).await {
-            Ok(candidates) => candidates,
-            Err(_) => {
-                return CardActionResult {
-                    card: None,
-                    toast: Some(CARD_STORE_TIMEOUT.to_string()),
-                };
-            }
+        let Ok(candidates) = tokio::time::timeout_at(deadline, sessions.gone_candidates()).await else {
+            return store_timeout();
         };
         if candidates.is_empty() {
             return status_card(thread_key, "没有需要清理的项", expected > 0, keyword, page);
@@ -446,10 +440,7 @@ impl App {
         // sweep that cannot finish is not evidence either way, so it refuses
         // the click (ADR-0089's hard pre-mutation deadline).
         let Some(still_gone) = gone::sweep_within(candidates, deadline).await else {
-            return CardActionResult {
-                card: None,
-                toast: Some(CARD_STORE_TIMEOUT.to_string()),
-            };
+            return store_timeout();
         };
         // The set's digest catches a same-size swap too (A recovered while C
         // became gone), not just a count difference. A card from before the
@@ -460,6 +451,13 @@ impl App {
         };
         if still_gone.is_empty() {
             return status_card(thread_key, "没有需要清理的项", changed, keyword, page);
+        }
+        // Collect every affected mapping's waiting card BEFORE the removal: a
+        // stop that lands after the store write can then never strand one, and
+        // a collect that cannot finish inside the budget refuses with nothing
+        // mutated. The post-write pass repeats the collect idempotently.
+        if collect_gone_cards(core, &still_gone, deadline).await.is_none() {
+            return store_timeout();
         }
         match core
             .command_handles()
@@ -483,27 +481,10 @@ impl App {
                     }
                 }
                 let lead = format!("已清理 {} 条映射、{} 个 Pending。", entries.len(), pendings.len());
-                // The collect/release/cover work is best-effort and can be slow
-                // (each release has its own bound); run it after the ack so a
-                // slow client can never drop the terminal card. The store is
-                // already mutated and the snapshot handed to the writer.
-                //
-                // Registering and spawning share the state lock with the stop
-                // drain (#864): a click that lands once shutdown began runs the
-                // pass inline instead of spawning into the shutdown window,
-                // where the drain has already taken its snapshot.
-                let mut state = core.cleanup_tasks.lock().await;
-                if state.stopping {
-                    drop(state);
-                    core.command_handles().flow.finish_gone(entries, pendings).await;
-                } else {
-                    state.tasks.retain(|task| !task.is_finished());
-                    let post = Arc::clone(core);
-                    let handle = tokio::spawn(async move {
-                        post.command_handles().flow.finish_gone(entries, pendings).await;
-                    });
-                    state.tasks.push(handle);
-                }
+                // The collect/release/cover work is best-effort and slow (each
+                // release has its own bound); run it after the ack so it never
+                // drops the terminal card, but register it for the stop drain.
+                finish_gone_after_ack(core, entries, pendings).await;
                 CardActionResult {
                     card: Some(crate::feishu::card::dir_clean::build_dir_clean_result_card(
                         thread_key,
@@ -803,6 +784,56 @@ impl App {
             },
         )
     }
+}
+
+/// Run the cleanup's post-write pass after the ack (#864): spawn it and register
+/// the handle for the stop drain, or — once a stop request has begun — run it
+/// inline, because a spawn would land in the shutdown window the drain has
+/// already passed.
+async fn finish_gone_after_ack(
+    core: &Arc<SharedCore>,
+    entries: Vec<crate::config::SessionEntry>,
+    pendings: Vec<crate::bridge::session::PendingEntry>,
+) {
+    let mut state = core.cleanup_tasks.lock().await;
+    if state.stopping {
+        drop(state);
+        core.command_handles().flow.finish_gone(entries, pendings).await;
+        return;
+    }
+    state.tasks.retain(|task| !task.is_finished());
+    let post = Arc::clone(core);
+    let handle = tokio::spawn(async move {
+        post.command_handles().flow.finish_gone(entries, pendings).await;
+    });
+    state.tasks.push(handle);
+}
+
+/// Collect every affected mapping's waiting card before the removal (#864).
+/// `None` means the read or a card PATCH could not finish inside the click's
+/// budget, so the caller refuses with nothing mutated.
+async fn collect_gone_cards(
+    core: &Arc<SharedCore>,
+    still_gone: &std::collections::BTreeSet<String>,
+    deadline: tokio::time::Instant,
+) -> Option<()> {
+    let sessions = core.command_handles().flow.sessions;
+    let (to_collect, _) = tokio::time::timeout_at(deadline, sessions.gone_records(still_gone))
+        .await
+        .ok()?;
+    let cards = core.command_handles().flow.cards;
+    tokio::time::timeout_at(deadline, async {
+        for entry in &to_collect {
+            crate::bridge::turn::Turn::collect_waiting(
+                &cards,
+                &entry.session_id,
+                crate::bridge::turn::CollectReason::SwitchedAway,
+            )
+            .await;
+        }
+    })
+    .await
+    .ok()
 }
 
 /// The store-deadline refusal a click answers when a read could not finish

@@ -341,6 +341,45 @@ async fn confirm_removes_the_mapping_and_collects_its_waiting_card() {
     assert!(!saved.contains("ses_dead"), "the mapping left the file: {saved}");
 }
 
+/// A waiting-card collect that cannot finish inside the click budget refuses
+/// BEFORE the store removal, so the mapping stays and no card is stranded.
+#[tokio::test]
+async fn a_stalled_waiting_card_collect_refuses_before_the_removal() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+    Turn::seed_card(&fixture.app.cards_handle(), "ses_dead", Some("om_waiting")).await;
+    Turn::set_card_state(&fixture.app.cards_handle(), "ses_dead", CardState::Waiting).await;
+    let card = open_confirmation(&fixture).await;
+    // Park the collect's card PATCH and never release it.
+    let (_entered, _release) = fixture.platform.pause("update", "om_waiting");
+
+    let result = fixture
+        .app
+        .host_action(button_value(&card, "clean_confirm"))
+        .await
+        .expect("the click still answers");
+    assert!(result.card.is_none(), "no terminal card past the deadline");
+    assert!(
+        result.toast.unwrap_or_default().contains("处理超时"),
+        "the refusal names the timeout"
+    );
+    assert!(
+        fixture
+            .app
+            .sessions
+            .lock()
+            .await
+            .entry_for_session("ses_dead")
+            .is_some(),
+        "nothing was removed before the card was collected"
+    );
+    assert!(
+        patches_to(&fixture.platform, "om_waiting").await.is_empty(),
+        "the parked collect never landed"
+    );
+}
+
 /// A dead Pending is removable; a live Pending is never listed or touched.
 #[tokio::test]
 async fn confirm_removes_a_dead_pending_and_keeps_a_live_one() {
