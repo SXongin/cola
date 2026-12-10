@@ -9,6 +9,7 @@
 //! every stored directory is checked, server-only rows past [`SWEEP_CAP`] not.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -18,6 +19,12 @@ use tokio::time::Instant;
 /// the cleanup acts on — so this cap only bounds the rows the card shows but
 /// the cleanup would not touch.
 pub(crate) const SWEEP_CAP: usize = 256;
+
+/// How many sweeps may occupy blocking-pool threads at once. A timed-out sweep
+/// cannot be cancelled (a stalled mount leaves its worker parked), so this
+/// bounds the accumulation: past it a render simply does not mark rows.
+static SWEEP_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(32)));
 
 /// The text send path's own budget for the sweep (no click deadline).
 pub(crate) const SWEEP_BUDGET: Duration = Duration::from_secs(2);
@@ -36,24 +43,44 @@ pub(crate) fn is_gone(directory: &str) -> bool {
     }
 }
 
-/// The blocking half: stat every directory and return the gone ones.
-fn sweep_blocking(dirs: Vec<String>) -> BTreeSet<String> {
-    dirs.into_iter().filter(|directory| is_gone(directory)).collect()
+/// The blocking half: stat every directory until `deadline`, returning the gone
+/// ones. The check between stats stops a slow pass even though the caller's
+/// timeout cannot cancel it.
+fn sweep_blocking(dirs: Vec<String>, deadline: Instant) -> BTreeSet<String> {
+    let mut gone = BTreeSet::new();
+    for directory in dirs {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if is_gone(&directory) {
+            gone.insert(directory);
+        }
+    }
+    gone
 }
 
 /// The card render's sweep: one blocking pass bounded by `deadline`.
 ///
-/// `None` means the pass could not finish — the deadline expired or the
-/// blocking task failed to join. Marking treats that as "nothing marked"; the
-/// cleanup's confirm treats it as a refusal: an unanswered stat is not
-/// evidence a directory came back.
+/// `None` means the pass could not finish — the deadline expired, no sweep slot
+/// was free, or the blocking task failed to join. Marking treats that as
+/// "nothing marked"; the cleanup's confirm treats it as a refusal: an unanswered
+/// stat is not evidence a directory came back.
 pub(crate) async fn sweep_within(dirs: Vec<String>, deadline: Instant) -> Option<BTreeSet<String>> {
     if dirs.is_empty() {
         return Some(BTreeSet::new());
     }
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let Ok(permit) = SWEEP_SLOTS.clone().try_acquire_owned() else {
+        return None;
+    };
     match tokio::time::timeout_at(
         deadline,
-        tokio::task::spawn_blocking(move || sweep_blocking(dirs)),
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            sweep_blocking(dirs, deadline)
+        }),
     )
     .await
     {
@@ -74,12 +101,26 @@ pub(crate) async fn sweep_for_render(dirs: Vec<String>) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-/// The click path's single-directory check, bounded by the click's deadline.
-/// A bounded-out or failed stat is unknown, so it reads as live and the click
-/// proceeds; the card's mark was only ever advisory.
+/// The click path's single-directory check, bounded by the click's deadline and
+/// by the same worker slots as a sweep. A bounded-out or failed stat is unknown,
+/// so it reads as live; the caller re-checks the deadline before acting.
 pub(crate) async fn is_gone_within(directory: &str, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    let Ok(permit) = SWEEP_SLOTS.clone().try_acquire_owned() else {
+        return false;
+    };
     let owned = directory.to_string();
-    match tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(move || is_gone(&owned))).await {
+    match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            is_gone(&owned)
+        }),
+    )
+    .await
+    {
         Ok(Ok(gone)) => gone,
         _ => false,
     }

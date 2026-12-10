@@ -480,8 +480,8 @@ async fn a_failed_cover_patch_keeps_the_record() {
         .await
         .expect("confirm answers");
 
-    wait_for("the failed cover PATCH attempt", || async {
-        (!patches_to(&fixture.platform, "om_cover").await.is_empty()).then_some(())
+    wait_for("the failed cover PATCH attempts", || async {
+        (patches_to(&fixture.platform, "om_cover").await.len() >= 3).then_some(())
     })
     .await;
     assert!(
@@ -493,7 +493,7 @@ async fn a_failed_cover_patch_keeps_the_record() {
             .await
             .get("pending:chat_1:chat_1")
             .is_some(),
-        "the cover record survives a failed PATCH"
+        "the cover record survives the failed attempts"
     );
 }
 
@@ -571,6 +571,74 @@ async fn a_replacement_pending_keeps_its_cover() {
             .get("pending:chat_1:chat_1")
             .is_some(),
         "the cover record stays with the replacement"
+    );
+}
+
+/// A replacement that lands while the cover PATCH is in flight has its pending
+/// cover restored, so the shared root never keeps the old warning.
+#[tokio::test]
+async fn a_replacement_landing_during_the_cover_patch_is_restored() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    let mut removed = crate::bridge::session::PendingEntry::new(key(), fixture.gone.clone());
+    removed.topic_root = Some("om_cover".into());
+    seed_pending(&fixture.app, removed.clone()).await;
+    fixture.app.core.cover_titles.lock().await.insert(
+        "pending:chat_1:chat_1".into(),
+        crate::bridge::core::CoverTitle {
+            title: "gone".into(),
+            model: None,
+            pending: true,
+        },
+    );
+    // The cleanup removed the pending before the cover pass runs.
+    {
+        let mut store = fixture.app.sessions.lock().await;
+        let epoch = store.pending_epoch_for(&key());
+        store
+            .remove_pending_if_epoch(&key(), epoch)
+            .expect("the pending is removed");
+    }
+
+    let (entered, release) = fixture.platform.pause("update", "om_cover");
+    let app = fixture.app.clone();
+    let task = tokio::spawn(async move {
+        let flow = app.core.command_handles().flow;
+        crate::bridge::topic::cover_pending_gone(&flow, &removed).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the cover PATCH is parked");
+    // The replacement lands while the warning PATCH is parked.
+    seed_pending(
+        &fixture.app,
+        crate::bridge::session::PendingEntry::new(key(), fixture.live.clone()),
+    )
+    .await;
+    release.notify_one();
+    task.await.expect("the cover task finishes");
+
+    let patches = wait_for("the restored cover", || async {
+        let patches = patches_to(&fixture.platform, "om_cover").await;
+        (patches.len() >= 2).then_some(patches)
+    })
+    .await;
+    let last = patches.last().expect("the correction PATCH");
+    assert!(
+        !card_text(last).contains("目录已不存在") && card_text(last).contains("下一条消息创建"),
+        "the replacement's pending cover is restored: {}",
+        patches[1]
+    );
+    assert!(
+        fixture
+            .app
+            .core
+            .cover_titles
+            .lock()
+            .await
+            .get("pending:chat_1:chat_1")
+            .is_some(),
+        "the record stays with the replacement"
     );
 }
 

@@ -3211,9 +3211,8 @@ impl FlowHandles {
 
     /// The post-write half of a Gone Directory cleanup (#864): collect each
     /// removed mapping's waiting card, release its client-held mirror, and PATCH
-    /// each removed Pending's pending topic cover. Called from a detached task by
-    /// the card callback (so the ack never waits on a slow release) and
-    /// synchronously where no budget applies.
+    /// each removed Pending's pending topic cover. The card callback spawns it
+    /// after the ack, so a slow release never delays the terminal card.
     pub(crate) async fn finish_gone(&self, entries: Vec<SessionEntry>, pendings: Vec<PendingEntry>) {
         for entry in &entries {
             Turn::collect_waiting(&self.cards, &entry.session_id, CollectReason::SwitchedAway).await;

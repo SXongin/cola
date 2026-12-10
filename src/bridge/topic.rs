@@ -621,12 +621,19 @@ fn pending_cover_key(key: &ThreadKey) -> String {
     format!("pending:{}:{}", key.chat_id, key.thread_id)
 }
 
+/// How many times a gone cover PATCH is attempted before the record is kept
+/// for a later cleanup (a transient Feishu failure should not leave the cover
+/// promising a session).
+const COVER_PATCH_ATTEMPTS: usize = 3;
+const COVER_PATCH_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// #864: a removed Pending whose topic has a sent cover card gets that cover
 /// PATCHed to the gone-directory copy — `pending_topic_cover_text` promised
 /// 「下一条消息创建」, and nothing else refreshes the cover once the pending is
-/// gone. The cover-title record is dropped only after the PATCH lands, so a
-/// failed PATCH leaves the record (the only evidence a cover was sent) for a
-/// later attempt instead of silently keeping the stale promise.
+/// gone. The PATCH is retried a few times; the cover-title record is dropped only
+/// after a success, so a failed run leaves it (the only evidence a cover was
+/// sent). A replacement Pending that lands while the PATCH is in flight gets its
+/// own pending cover restored, so the shared root never keeps the old warning.
 pub(crate) async fn cover_pending_gone(flow: &crate::bridge::handles::FlowHandles, pending: &PendingEntry) {
     let key = pending_cover_key(&pending.thread_key);
     let recorded = {
@@ -647,25 +654,53 @@ pub(crate) async fn cover_pending_gone(flow: &crate::bridge::handles::FlowHandle
     if flow.sessions.pending_for(&pending.thread_key).await.is_some() {
         return;
     }
-    let text = format!(
+    let warning = format!(
         "⚠️ 目录已不存在，会话未创建\n`{}`\n用 `/dir <目录>` 重新选择目录。",
         pending.directory
     );
-    let card = crate::feishu::client::markdown_card(&text);
-    match flow.cards.feishu.update_message(root, &card).await {
-        Ok(()) => {
-            let mut covers = flow.cards.cover_titles.lock().await;
-            // Only the record this PATCH was built from goes; a newer pending
-            // in the same thread may have replaced it meanwhile.
-            if covers.get(&key) == Some(&recorded) {
-                covers.remove(&key);
+    let mut patched = false;
+    for attempt in 1..=COVER_PATCH_ATTEMPTS {
+        let card = crate::feishu::client::markdown_card(&warning);
+        match flow.cards.feishu.update_message(root, &card).await {
+            Ok(()) => {
+                patched = true;
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "could not patch the gone pending's topic cover \
+                     (attempt {attempt}/{COVER_PATCH_ATTEMPTS}): {error}"
+                );
+                if attempt < COVER_PATCH_ATTEMPTS {
+                    tokio::time::sleep(COVER_PATCH_BACKOFF).await;
+                }
             }
         }
-        Err(error) => {
-            tracing::warn!(
-                "could not patch the gone pending's topic cover (record kept for a retry): {error}"
-            );
+    }
+    if !patched {
+        // Record kept: the only evidence a cover was sent, for a later cleanup.
+        return;
+    }
+    // A replacement may have landed while the PATCH was in flight; restore its
+    // pending cover so the shared root does not keep the old warning.
+    if let Some(replacement) = flow.sessions.pending_for(&pending.thread_key).await {
+        let title = replacement
+            .title
+            .clone()
+            .unwrap_or_else(|| dir_basename(&replacement.directory));
+        let text =
+            pending_topic_cover_text(&title, &replacement.directory, replacement.worktree.as_ref()).await;
+        let card = crate::feishu::client::markdown_card(&text);
+        if let Err(error) = flow.cards.feishu.update_message(root, &card).await {
+            tracing::warn!("could not restore the replacement pending's cover: {error}");
         }
+        return;
+    }
+    let mut covers = flow.cards.cover_titles.lock().await;
+    // Only the record this PATCH was built from goes; a newer pending in the
+    // same thread may have replaced it meanwhile.
+    if covers.get(&key) == Some(&recorded) {
+        covers.remove(&key);
     }
 }
 

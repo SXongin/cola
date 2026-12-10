@@ -31,8 +31,12 @@ dead.
   click's deadline (the text send has its own 2 s budget). **Every stored
   directory is checked** — the cleanup's exactness rests on them — while at
   most 256 server-only rows are checked on top; a server-only row past that, or
-  any path past the deadline, is simply not marked. The render still performs
-  no stat per rendered row, and there is no "unchecked" state.
+  any path past the deadline, is simply not marked. The pass stops between
+  stats at the deadline, and at most 32 sweeps or single-directory click
+  checks may occupy blocking workers at once (a timed-out pass cannot be
+  cancelled, so this bounds the accumulation; past it a render marks nothing
+  and a click's check reads as unknown). The render still performs no stat per
+  rendered row, and there is no "unchecked" state.
 - **The mark is advisory.** A marked row keeps both buttons and stays
   clickable; `pick`/`topic` re-stat at the click and answer #450's
   gone-directory ending instead of declaring a Pending Session. A card can be
@@ -50,8 +54,10 @@ dead.
   the writer a late write still lands.
 - **Removal reuses the unmap semantics.** Each removed mapping's waiting card
   is collected (`Turn::collect_waiting`) and its mirror released; each removed
-  Pending's pending topic cover is patched so it stops promising 「下一条消息
-  创建」. Removing a Pending also drops its materialisation claim, so a creation
+  Pending's pending topic cover is patched, with a few retries, so it stops
+  promising 「下一条消息创建」; a replacement pending that lands while that PATCH
+  is in flight gets its own pending cover restored. Removing a Pending also
+  drops its materialisation claim, so a creation
   that finishes later cannot promote a Session under the gone directory. A
   removed mapping's server Session is never deleted and stays re-adoptable with
   `/switch`.
