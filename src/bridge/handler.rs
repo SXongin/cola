@@ -1527,12 +1527,14 @@ fn gone_directory_text(directory: &str) -> String {
 /// the harness seeds Sessions at abstract paths ("/work"), so a real stat
 /// would refuse every fixture. The tests that exercise the ending turn it on.
 async fn directory_missing(directory: &str) -> bool {
-    match tokio::fs::metadata(directory).await {
-        Ok(metadata) => !metadata.is_dir(),
-        Err(error) => matches!(
-            error.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-        ),
+    let directory = directory.to_string();
+    match tokio::task::spawn_blocking(move || crate::bridge::cleanup::is_gone(&directory)).await {
+        Ok(gone) => gone,
+        // A join failure is unknown, never evidence of a removed directory.
+        Err(error) => {
+            tracing::warn!("the directory check failed to run: {error}");
+            false
+        }
     }
 }
 

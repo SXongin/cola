@@ -17,6 +17,7 @@ use tracing::Instrument;
 use crate::backend::types::SessionListInfo;
 use crate::bridge::display::{dir_basename, id_tail, model_display};
 use crate::bridge::handles::{CardsHandle, SessionsHandle, TopicHandles};
+use crate::bridge::session::PendingEntry;
 use crate::config::{SessionEntry, ThreadKey};
 use crate::error::BridgeError;
 use crate::feishu;
@@ -202,7 +203,7 @@ async fn open_topic_inner(
                 .new_pending(&topic_key, parts.directory, title);
             pending.topic_anchor = Some(anchor.clone());
             pending.topic_root = Some(topic_root);
-            pending.worktree = parts.worktree;
+            (pending.cover_root, pending.worktree) = (cover_id.clone(), parts.worktree);
             handles.flow.sessions.set_pending(pending).await?;
             // The cover record must survive until materialisation; keyed by the
             // pending's thread (it has no session id yet) and flagged pending so
@@ -618,6 +619,101 @@ async fn record_cover_title(
 /// ThreadKey until materialisation or adoption claims it for a real session.
 fn pending_cover_key(key: &ThreadKey) -> String {
     format!("pending:{}:{}", key.chat_id, key.thread_id)
+}
+
+/// How many times a gone cover PATCH is attempted before the record is kept
+/// for a later cleanup (a transient Feishu failure should not leave the cover
+/// promising a session).
+const COVER_PATCH_ATTEMPTS: usize = 3;
+const COVER_PATCH_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// #864: a removed Pending whose topic has a sent cover card gets that cover
+/// PATCHed to the gone-directory copy — `pending_topic_cover_text` promised
+/// 「下一条消息创建」, and nothing else refreshes the cover once the pending is
+/// gone. The PATCH is retried a few times. A replacement Pending that lands while
+/// the PATCH is in flight gets its own pending cover restored, and the
+/// cover-title record is kept (removing it would race that replacement).
+pub(crate) async fn cover_pending_gone(flow: &crate::bridge::handles::FlowHandles, pending: &PendingEntry) {
+    let key = pending_cover_key(&pending.thread_key);
+    let has_cover = {
+        let covers = flow.cards.cover_titles.lock().await;
+        covers.contains_key(&key)
+    };
+    let root = match pending.cover_root.as_deref() {
+        // Persisted at topic open: valid even after a restart.
+        Some(root) => root,
+        None => {
+            // A pending written before the field existed: the in-memory record
+            // is the only evidence a cover was sent, so a restart loses it.
+            if !has_cover {
+                // No cover card was sent (a fallback-rooted topic): its root is
+                // the user's command message and must never be patched.
+                return;
+            }
+            let Some(root) = pending.topic_root.as_deref() else {
+                return;
+            };
+            root
+        }
+    };
+    // A replacement Pending in the thread owns this topic's cover now: it keeps
+    // the same topic root, and its first message re-renders the full brief, so
+    // the old warning must not overwrite the new pending's cover.
+    if flow.sessions.pending_for(&pending.thread_key).await.is_some() {
+        return;
+    }
+    let warning = format!(
+        "⚠️ 目录已不存在，会话未创建\n`{}`\n用 `/dir <目录>` 重新选择目录。",
+        pending.directory
+    );
+    let mut patched = false;
+    for attempt in 1..=COVER_PATCH_ATTEMPTS {
+        let card = crate::feishu::client::markdown_card(&warning);
+        match flow.cards.feishu.update_message(root, &card).await {
+            Ok(()) => {
+                patched = true;
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "could not patch the gone pending's topic cover \
+                     (attempt {attempt}/{COVER_PATCH_ATTEMPTS}): {error}"
+                );
+                if attempt < COVER_PATCH_ATTEMPTS {
+                    tokio::time::sleep(COVER_PATCH_BACKOFF).await;
+                }
+            }
+        }
+    }
+    if !patched {
+        return;
+    }
+    // A replacement may have landed while the PATCH was in flight; restore its
+    // pending cover so the shared root does not keep the old warning.
+    if let Some(replacement) = flow.sessions.pending_for(&pending.thread_key).await {
+        let title = replacement
+            .title
+            .clone()
+            .unwrap_or_else(|| dir_basename(&replacement.directory));
+        let text =
+            pending_topic_cover_text(&title, &replacement.directory, replacement.worktree.as_ref()).await;
+        let card = crate::feishu::client::markdown_card(&text);
+        if let Err(error) = flow.cards.feishu.update_message(root, &card).await {
+            tracing::warn!("could not restore the replacement pending's cover: {error}");
+        }
+        return;
+    }
+    // The replacement may have materialised while the PATCH was in flight: the
+    // pending is gone, its cover record was claimed under the session id, so
+    // re-render the session's full brief on the same root.
+    if let Some(entry) = flow.sessions.active_entry(&pending.thread_key).await {
+        sync_topic_cover_title(&flow.cards, &flow.sessions, &flow.backend, &entry.session_id).await;
+    }
+    // The cover-title record is deliberately KEPT. Removing it here races a
+    // replacement Pending (which reuses the same key): the replacement would
+    // lose the record and its later cover refresh. A stale record renders
+    // nothing without a live pending, and a new pending in the thread overwrites
+    // it on its next cover send.
 }
 
 /// ADR-0041 + ADR-0023: move a pending topic's cover record onto the real
