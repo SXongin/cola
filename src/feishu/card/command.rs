@@ -351,11 +351,12 @@ pub(crate) async fn dir_card_view(
         .await
         .unwrap_or_default();
     let (mut dirs, current_dir) = dir_card_union(sessions, mapped_dirs, current_dir);
-    // Sweep the union's directories AND every stored one: a non-current
-    // Pending's directory may have no row on this card, but it still decides
-    // whether the cleanup entry shows.
-    let mut sweep_dirs = dirs.clone();
-    for dir in &store_dirs {
+    // Sweep every stored directory AND the union's: a non-current Pending's
+    // directory may have no row on this card, but it still decides whether the
+    // cleanup entry shows. Store directories come FIRST so the cap can never
+    // hide a dead mapping behind a flood of server-only rows (#864).
+    let mut sweep_dirs = store_dirs.clone();
+    for dir in &dirs {
         if !sweep_dirs.contains(dir) {
             sweep_dirs.push(dir.clone());
         }
@@ -479,30 +480,39 @@ pub(crate) async fn dir_clean_data(
     thread_key: &ThreadKey,
     deadline: tokio::time::Instant,
 ) -> DirCleanData {
-    if !handles.flow.sessions.gone_checks_enabled().await {
-        return DirCleanData::Nothing;
+    // Every store read shares the click's deadline (ADR-0089): a lock held by
+    // another operation must refuse the click, never answer it late.
+    match tokio::time::timeout_at(deadline, handles.flow.sessions.gone_checks_enabled()).await {
+        Ok(true) => {}
+        Ok(false) => return DirCleanData::Nothing,
+        Err(_) => return DirCleanData::TimedOut,
     }
-    let candidates = handles.flow.sessions.gone_candidates().await;
+    let candidates = match tokio::time::timeout_at(deadline, handles.flow.sessions.gone_candidates()).await {
+        Ok(candidates) => candidates,
+        Err(_) => return DirCleanData::TimedOut,
+    };
     if candidates.is_empty() {
         return DirCleanData::Nothing;
     }
     let Some(gone) = crate::bridge::gone::sweep_within(candidates, deadline).await else {
         return DirCleanData::TimedOut;
     };
-    let (entries, pendings) = handles.flow.sessions.gone_records(&gone).await;
+    let (entries, pendings) =
+        match tokio::time::timeout_at(deadline, handles.flow.sessions.gone_records(&gone)).await {
+            Ok(records) => records,
+            Err(_) => return DirCleanData::TimedOut,
+        };
     if entries.is_empty() && pendings.is_empty() {
         return DirCleanData::Nothing;
     }
-    let active_id = handles
-        .flow
-        .sessions
-        .active_entry(thread_key)
+    // The Active Session marker is display-only; a late read drops it.
+    let active_id = tokio::time::timeout_at(deadline, handles.flow.sessions.active_entry(thread_key))
         .await
+        .ok()
+        .flatten()
         .map(|entry| entry.session_id);
-    // The session list supplies the server title and the live marker: a mapped
-    // session still present in the list is still on the server (re-adoptable
-    // with `/switch`). One cached read for the whole card — never a request or
-    // a stat per row.
+    // One cached list read supplies the titles and the server-presence marker
+    // (a mapped session still listed is re-adoptable); never one per row.
     let sessions = tokio::time::timeout_at(
         deadline,
         handles.flow.sessions.cached_session_list(&handles.flow.backend),
@@ -515,12 +525,11 @@ pub(crate) async fn dir_clean_data(
         .iter()
         .map(|session| (session.id.as_str(), session.title.as_str()))
         .collect();
-    let mut on_server = std::collections::HashSet::new();
-    for entry in &entries {
-        if titles.contains_key(entry.session_id.as_str()) {
-            on_server.insert(entry.session_id.clone());
-        }
-    }
+    let on_server: std::collections::HashSet<&str> = entries
+        .iter()
+        .map(|entry| entry.session_id.as_str())
+        .filter(|id| titles.contains_key(*id))
+        .collect();
     let row = |entry: &crate::config::SessionEntry| super::dir_clean::DirCleanRow {
         directory: entry.directory.clone(),
         title: titles
@@ -531,7 +540,7 @@ pub(crate) async fn dir_clean_data(
         pending: false,
         current: false,
         active: active_id.as_deref() == Some(entry.session_id.as_str()),
-        on_server: on_server.contains(&entry.session_id),
+        on_server: on_server.contains(entry.session_id.as_str()),
     };
     let pending_row = |pending: &crate::bridge::session::PendingEntry| super::dir_clean::DirCleanRow {
         directory: pending.directory.clone(),
@@ -588,7 +597,7 @@ pub(crate) async fn send_dir_clean_card(
     let deadline = tokio::time::Instant::now() + crate::bridge::gone::SWEEP_BUDGET;
     match dir_clean_data(handles, thread_key, deadline).await {
         DirCleanData::Ready { rows, directories } => {
-            let card = super::dir_clean::build_dir_clean_card(thread_key, &rows, &directories, "", 1, 1);
+            let card = super::dir_clean::build_dir_clean_card(thread_key, &rows, directories.len(), "", 1, 1);
             handles.flow.platform.reply_card(message_id, &card).await?;
         }
         DirCleanData::Nothing => {

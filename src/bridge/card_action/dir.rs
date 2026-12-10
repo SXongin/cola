@@ -359,7 +359,7 @@ impl App {
                 card: Some(crate::feishu::card::dir_clean::build_dir_clean_card(
                     thread_key,
                     &rows,
-                    &directories,
+                    directories.len(),
                     keyword,
                     page,
                     clean_page,
@@ -377,10 +377,10 @@ impl App {
         }
     }
 
-    /// Confirm the cleanup (#864): re-stat every carried directory, drop the
-    /// ones that came back, then remove exactly the records still under a gone
-    /// directory in ONE mutation and one deferred write. The deadline is hard
-    /// before that mutation; a miss refuses the click with nothing changed.
+    /// Confirm the cleanup (#864): recompute the affected set under the store
+    /// lock, re-stat it, drop the directories that came back, then remove the
+    /// rest in ONE mutation and one deferred write. The deadline is hard before
+    /// that mutation; a miss refuses the click with nothing changed.
     async fn dir_clean_confirm(
         self: &Arc<Self>,
         core: &Arc<SharedCore>,
@@ -390,35 +390,37 @@ impl App {
         page: usize,
         deadline: tokio::time::Instant,
     ) -> CardActionResult {
-        // The payload carries directories only; the records are recomputed
-        // under the store lock, so a stale card can never name a record the
-        // store no longer holds.
-        let carried: Vec<String> = value
-            .get("directories")
-            .and_then(|value| value.as_array())
-            .map(|directories| {
-                directories
-                    .iter()
-                    .filter_map(|directory| directory.as_str())
-                    .filter(|directory| !directory.is_empty())
-                    .take(gone::SWEEP_CAP)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if carried.is_empty() {
-            return status_card(thread_key, "没有需要清理的项", 0, keyword, page);
+        // The card carries no paths, only the count it showed (ADR-0130): the
+        // set is recomputed under the store lock, so the payload cannot grow
+        // with the store and a stale card can never name a record the store no
+        // longer holds.
+        let expected = value
+            .get("expected_dirs")
+            .and_then(|value| value.as_u64())
+            .unwrap_or_default() as usize;
+        let sessions = core.command_handles().flow.sessions;
+        let candidates = match tokio::time::timeout_at(deadline, sessions.gone_candidates()).await {
+            Ok(candidates) => candidates,
+            Err(_) => {
+                return CardActionResult {
+                    card: None,
+                    toast: Some(CARD_STORE_TIMEOUT.to_string()),
+                };
+            }
+        };
+        if candidates.is_empty() {
+            return status_card(thread_key, "没有需要清理的项", expected, keyword, page);
         }
         // Re-stat: only the directories that are STILL gone may be removed. A
         // sweep that cannot finish is not evidence either way, so it refuses
         // the click (ADR-0089's hard pre-mutation deadline).
-        let Some(still_gone) = gone::sweep_within(carried.clone(), deadline).await else {
+        let Some(still_gone) = gone::sweep_within(candidates, deadline).await else {
             return CardActionResult {
                 card: None,
                 toast: Some(CARD_STORE_TIMEOUT.to_string()),
             };
         };
-        let skipped = carried.len() - still_gone.len();
+        let skipped = expected.saturating_sub(still_gone.len());
         if still_gone.is_empty() {
             return status_card(thread_key, "没有需要清理的项", skipped, keyword, page);
         }

@@ -3,6 +3,11 @@
 
 > **Supersedes** ADR-0046 (the union) and ADR-0051 (the search); amends
 > ADR-0100's 返回列表 rule (2026-11-06).
+>
+> **Amended by ADR-0130**: the Recent Directories build now does ONE bounded,
+> deadline-bounded filesystem sweep to mark Gone Directory rows. Validation and
+> the "no per-row I/O" rule are unchanged: the sweep never filters or rejects a
+> row, and a row's click re-stats.
 
 The `/switch` and `/dir` cards cap their rows at six (`MAX_SWITCH_ROWS`). Both
 now paginate six rows per page, and the active filter — keyword, scope, page —

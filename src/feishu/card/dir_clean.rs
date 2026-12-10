@@ -77,14 +77,14 @@ fn dir_clean_row_text(row: &DirCleanRow) -> String {
 
 /// The cleanup's confirmation card (#864): exactly the stored records under
 /// Gone Directories, one page at a time (`CARD_PAGE_SIZE`, ADR-0052), with an
-/// all-or-nothing confirm and a cancel. Its payload carries only the gone
-/// directories (never a session id), so the click recomputes the records under
-/// the store lock.
-#[allow(clippy::too_many_arguments)] // card builder: every knob is a first-class card axis
+/// all-or-nothing confirm and a cancel. Its payload carries only the count of
+/// affected directories — never a path or a session id: the click recomputes
+/// the set under the store lock, so the card cannot outgrow Feishu's payload
+/// ceiling as the store grows (ADR-0130).
 pub fn build_dir_clean_card(
     thread_key: &crate::config::ThreadKey,
     rows: &[DirCleanRow],
-    directories: &[String],
+    expected_dirs: usize,
     keyword: &str,
     page: usize,
     clean_page: usize,
@@ -124,7 +124,7 @@ pub fn build_dir_clean_card(
             "thread_id": thread_key.thread_id,
             "keyword": keyword,
             "page": page,
-            "directories": directories,
+            "expected_dirs": expected_dirs,
         },
     });
     let cancel = json!({
@@ -257,7 +257,7 @@ pub fn build_dir_clean_result_card(
         elements.push(markdown("⚠️ 已从内存清理，但保存失败；重启后这些记录会恢复。"));
     }
     elements.push(markdown(
-        "服务端会话仍然存在，可用 `/switch` 重新接管；本次清理没有删除任何磁盘文件。",
+        "本次清理只删除 cola 的映射与 Pending，不删除任何磁盘文件；仍在服务端的会话可用 `/switch` 重新接管。",
     ));
     elements.push(dir_recent_button(thread_key, keyword, page));
     card_shell("🧹 清理失效目录", "orange", elements)

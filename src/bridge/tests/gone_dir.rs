@@ -120,16 +120,12 @@ async fn open_confirmation(fixture: &GoneFixture) -> Value {
     result.card.expect("the confirmation card")
 }
 
-/// The confirmation card's carried directory list (what the confirm click
-/// would recompute from).
-fn carried_dirs(card: &Value) -> Vec<String> {
-    let value = button_value(card, "clean_confirm");
-    value["directories"]
-        .as_array()
-        .expect("the payload carries directories")
-        .iter()
-        .map(|directory| directory.as_str().unwrap().to_string())
-        .collect()
+/// The number of gone directories the confirmation showed (the confirm click
+/// recomputes the set itself, so the payload carries only this count).
+fn expected_dirs(card: &Value) -> u64 {
+    button_value(card, "clean_confirm")["expected_dirs"]
+        .as_u64()
+        .expect("the payload carries the expected count")
 }
 
 /// `/dir` renders the dead row marked and the cleanup entry.
@@ -255,17 +251,14 @@ async fn cleanup_lists_exactly_the_dead_store_records() {
         "a live directory or its record is never listed: {text}"
     );
     assert_eq!(
-        carried_dirs(&card),
-        vec![fixture.gone.clone()],
-        "the payload carries only the gone directories"
+        expected_dirs(&card),
+        1,
+        "the payload carries the affected-directory count"
     );
     let confirm = button_value(&card, "clean_confirm");
-    let directories = confirm["directories"].as_array().unwrap();
     assert!(
-        directories
-            .iter()
-            .all(|directory| directory.as_str() != Some("ses_dead")),
-        "the payload carries no session id: {confirm}"
+        confirm.get("directories").is_none() && !confirm.to_string().contains("ses_dead"),
+        "the payload carries no directory list and no session id: {confirm}"
     );
 }
 
@@ -663,9 +656,9 @@ async fn a_large_cleanup_card_is_paginated_and_fits_the_card_budget() {
     );
     let confirm = button_value(&page_two, "clean_confirm");
     assert_eq!(
-        confirm["directories"].as_array().unwrap().len(),
-        1,
-        "the payload carries every gone directory, not just the page's: {confirm}"
+        confirm["expected_dirs"].as_u64(),
+        Some(1),
+        "the payload carries the affected-directory count, not the page's rows: {confirm}"
     );
 
     let result = fixture.app.host_action(confirm).await.expect("confirm answers");
@@ -795,6 +788,94 @@ async fn a_cleanup_cancels_an_in_flight_creation_claim() {
             .entry_for_session("ses_created")
             .is_none(),
         "no mapping under the gone directory"
+    );
+}
+
+/// A dead mapping is found even when the server list alone fills the sweep cap:
+/// store directories are swept first, so a flood of server-only rows cannot
+/// hide the cleanup entry (#864).
+#[tokio::test]
+async fn a_dead_mapping_is_found_beyond_the_server_list_cap() {
+    let _wd = test_work_dir();
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
+    let cfg = test_config(&root.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    let sessions: Vec<_> = (0..256)
+        .map(|index| {
+            list_session(
+                &format!("ses_{index}"),
+                &format!("会话 {index}"),
+                &format!("/live/{index}"),
+                index,
+            )
+        })
+        .collect();
+    backend.given_sessions(sessions);
+    let (app, platform) = build_app(cfg, backend).await;
+    app.sessions.lock().await.check_gone_directories = true;
+    seed_session(&app, "ses_dead", &gone.to_string_lossy()).await;
+
+    send_command(&app, "/dir", "msg_dir").await;
+    let cards = platform.replied_cards().await;
+    let card = cards
+        .iter()
+        .rev()
+        .find(|card| card_text(card).contains("最近目录"))
+        .expect("the Recent Directories card");
+    assert!(
+        card_text(card).contains("清理失效目录"),
+        "the cleanup entry survives the server-list cap: {}",
+        card_text(card)
+    );
+
+    send_command(&app, "/dir clean", "msg_clean").await;
+    let cards = platform.replied_cards().await;
+    assert!(
+        cards
+            .iter()
+            .any(|card| card_text(card).contains(&gone.to_string_lossy().to_string())),
+        "the dead store directory is still listed: {}",
+        cards.last().map(card_text).unwrap_or_default()
+    );
+}
+
+/// A cleanup click whose store lock outlives the ack budget refuses with no
+/// mutation instead of answering late (ADR-0089).
+#[tokio::test]
+async fn a_cleanup_click_refuses_when_the_store_lock_outlives_the_deadline() {
+    let _wd = test_work_dir();
+    let fixture = fixture().await;
+    seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
+
+    let guard = fixture.app.sessions.lock().await;
+    let result = fixture
+        .app
+        .host_action(json!({
+            "action": "dir",
+            "op": "clean",
+            "chat_id": "chat_1",
+            "thread_id": "chat_1",
+        }))
+        .await
+        .expect("the click still answers");
+    drop(guard);
+    assert!(result.card.is_none(), "no card is built past the deadline");
+    assert!(
+        result.toast.unwrap_or_default().contains("处理超时"),
+        "the refusal names the timeout"
+    );
+    assert!(
+        fixture
+            .app
+            .sessions
+            .lock()
+            .await
+            .entry_for_session("ses_dead")
+            .is_some(),
+        "nothing was mutated"
     );
 }
 

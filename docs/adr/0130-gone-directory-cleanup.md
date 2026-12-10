@@ -1,0 +1,75 @@
+# 0130 — Gone Directory cleanup: a bounded sweep, and a references-only removal
+
+> **Amends ADR-0052**: the Recent Directories build now performs ONE bounded,
+> deadline-bounded filesystem sweep to mark Gone Directory rows. It still does
+> no per-row I/O, never filters a row out, and never validates a click.
+
+## Context
+
+A Session Mapping and a Pending Session are keyed by directory. When a
+directory disappears — a removed worktree, an unmounted disk, a deleted temp
+directory — cola keeps the reference: `/dir` still offers a row that can never
+materialise, `/switch` still lists Sessions there, and the request poll latches
+one WARN per dead directory (#421). There was no way to remove a dead Pending at
+all (`/switch forget` is per mapped Session).
+
+ADR-0052 rejected "validating paths against the filesystem" on the ground that
+"the card build does no I/O". That decision still holds for **validation**: the
+card never hides or rejects a row because of a stat. It is narrowed here for
+**marking**: the card may do exactly one bounded pass to tell the user a row is
+dead.
+
+## Decision
+
+- **The predicate is one helper** (`bridge/gone.rs::is_gone`): `metadata` says
+  the path exists but is not a directory, or answers NotFound/NotADirectory, is
+  gone; every other error is unknown and reads as live, so a permission or
+  transient I/O failure can never delete a mapping. Symlinks follow their
+  target (a dangling link is gone).
+- **One pass per render.** `send_dir_card` and the card-ack rebuild sweep the
+  distinct directories — the store's first, so a flood of server-only rows
+  cannot hide a dead mapping behind the cap — in a single `spawn_blocking`
+  pass, capped at 256 and abandoned at the click's deadline (the text send has
+  its own 2 s budget). A path past either is simply not marked: there is no
+  "unchecked" state. The render still performs no stat per rendered row.
+- **The mark is advisory.** A marked row keeps both buttons and stays
+  clickable; `pick`/`topic` re-stat at the click and answer #450's
+  gone-directory ending instead of declaring a Pending Session. A card can be
+  stale; the click's own check is the authority.
+- **The cleanup is references-only and explicit.** `/dir clean` (the text form)
+  and the card's 「清理失效目录」 open a confirmation listing exactly the store's
+  mappings and Pendings under gone directories. The confirmation is paginated
+  and its payload carries only a **count** of affected directories, never a
+  path or a session id: the confirm recomputes the set under the store lock
+  (bounded by the click's deadline), re-stats it, reports recovered
+  directories as skipped, and removes the rest in ONE mutation and ONE deferred
+  write (ADR-0089). Cancel writes nothing. A deadline missed before the
+  mutation refuses the click with no store change; once the snapshot is with
+  the writer a late write still lands.
+- **Removal reuses the unmap semantics.** Each removed mapping's waiting card
+  is collected (`Turn::collect_waiting`) and its mirror released; each removed
+  Pending's pending topic cover is patched so it stops promising 「下一条消息
+  创建」. Removing a Pending also drops its materialisation claim, so a creation
+  that finishes later cannot promote a Session under the gone directory. A
+  removed mapping's server Session is never deleted and stays re-adoptable with
+  `/switch`.
+- **Nothing runs automatically except one case.** A prompt refused because its
+  directory is gone drops the conversation's dead Pending, epoch-guarded, after
+  the ending is sent. No startup prune, no directory or branch deletion, no
+  `git worktree prune`.
+
+## Consequences
+
+- The card performs one bounded pass of host filesystem I/O it did not before.
+  The budget is the platform's callback window; past it, the card is simply
+  less informative, never wrong.
+- The confirmation payload stays O(1) as the store grows; the set is always the
+  store's current truth, not the card's snapshot. A directory that becomes gone
+  after the card opened is included; one that came back is skipped and
+  reported.
+- The test-only gate that keeps abstract-path fixtures working is temporary:
+  #1341 retires it with the fixtures.
+
+Origins: issue #864 (the grilling design comment of 2026-12-10). Related:
+#421 (the poll latch), #450 (the prompt ending), #1341 (the test-fixture
+follow-up).
