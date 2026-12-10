@@ -2,6 +2,7 @@ pub mod access;
 pub(crate) mod card_action;
 pub mod card_handles;
 pub(crate) mod chain;
+pub(crate) mod cleanup;
 pub mod command;
 pub mod core;
 pub mod display;

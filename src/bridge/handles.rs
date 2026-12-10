@@ -370,6 +370,11 @@ impl SessionsHandle {
         self.store.lock().await.get_active(thread_key).cloned()
     }
 
+    /// The Pending Session of `thread_key`, cloned out of the store.
+    pub(crate) async fn pending_for(&self, thread_key: &ThreadKey) -> Option<PendingEntry> {
+        self.store.lock().await.pending_for(thread_key).cloned()
+    }
+
     /// The active session's id for `thread_key`, if mapped.
     pub(crate) async fn get_session_id(&self, thread_key: &ThreadKey) -> Option<String> {
         self.store
@@ -547,6 +552,7 @@ impl SessionsHandle {
             if let Some(replaced) = store.pending_for(thread_key) {
                 pending.topic_anchor = replaced.topic_anchor.clone();
                 pending.topic_root = replaced.topic_root.clone();
+                pending.cover_root = replaced.cover_root.clone();
             }
         }
         self.set_pending(pending.clone()).await?;
@@ -584,6 +590,7 @@ impl SessionsHandle {
         if let Some(replaced) = store.pending_for(thread_key) {
             pending.topic_anchor = replaced.topic_anchor.clone();
             pending.topic_root = replaced.topic_root.clone();
+            pending.cover_root = replaced.cover_root.clone();
         }
         let Some(receipt) = store.set_pending_deferred(pending.clone(), deadline)? else {
             // The mutation overran the deadline and was rolled back: the click
@@ -3075,6 +3082,42 @@ impl FlowHandles {
             self.release_mirror(&entry.session_id).await;
         }
         Ok(removed)
+    }
+
+    /// Remove every store reference to a **Gone Directory** (#864): this
+    /// client's mappings and every Pending whose directory is in `gone`, in ONE
+    /// mutation and one write — the `/switch forget` shape, not one `unmap` per
+    /// record. Each removed mapping's waiting card is collected while its
+    /// mapping still exists, then the mirror released; each removed Pending's
+    /// topic cover is PATCHed to the gone copy. `Ok(None)` means the store had
+    /// no matching record by the time the write ran.
+    pub(crate) async fn forget_directories(
+        &self,
+        gone: &std::collections::BTreeSet<String>,
+    ) -> crate::error::Result<Option<(Vec<SessionEntry>, Vec<PendingEntry>)>> {
+        let records = { self.sessions.store.lock().await.gone_records(gone) };
+        if records.is_empty() {
+            return Ok(None);
+        }
+        // Collect before the write: the mapping still exists, so a process that
+        // dies before the write can never strand a waiting card on a mapping the
+        // store no longer holds. A refused write leaves both the mappings and
+        // the collected cards in place; the command reports the failure.
+        for entry in &records.entries {
+            Turn::collect_waiting(&self.cards, &entry.session_id, CollectReason::SwitchedAway).await;
+        }
+        let (entries, pendings) = {
+            let mut store = self.sessions.store.lock().await;
+            store.remove_gone_records(gone, &records)?
+        };
+        for entry in &entries {
+            self.release_mirror(&entry.session_id).await;
+        }
+        for pending in &pendings {
+            crate::bridge::topic::cover_pending_gone(self, pending).await;
+        }
+        self.sessions.invalidate_cache().await;
+        Ok(Some((entries, pendings)))
     }
 
     /// Create a brand-new session on the current server and make it the

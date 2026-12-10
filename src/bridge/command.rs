@@ -30,6 +30,10 @@ pub enum Command {
     Dir(String),
     /// `/dir` (no args) — interactive Recent Directories card.
     DirCard,
+    /// `/dir clean` — preview cola's references to **Gone Directories**;
+    /// `/dir clean --yes` removes them (#864, ADR-0130). A text command: no
+    /// card, no marking, references only.
+    DirClean { apply: bool },
     /// Session management (`/switch ...`): match, forget, adopt, or the
     /// interactive card. Absorbed the old `/attach` and `/forget`.
     Switch(SwitchAction),
@@ -225,6 +229,7 @@ impl Command {
             Command::TopicAdopt { .. } | Command::TopicAdoptCard => Some(TOPIC_ADOPT_NEST_REJECTION),
             Command::Dir(_)
             | Command::DirCard
+            | Command::DirClean { .. }
             | Command::Switch(_)
             | Command::Sub(SubAction::Attach { .. })
             | Command::New(_)
@@ -368,10 +373,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
     match cmd.as_str() {
         // Commands that need an arg show their own help when the arg is missing,
         // instead of silently becoming an AI prompt.
-        "/dir" => match arg {
-            Some(p) => Some(Command::Dir(p.to_string())),
-            None => Some(Command::DirCard),
-        },
+        "/dir" => Some(parse_dir_command(arg)),
         "/switch" => match arg {
             // `/switch` (no args) — the interactive session card.
             None => Some(Command::Switch(SwitchAction::Card)),
@@ -582,6 +584,26 @@ pub fn parse_command(text: &str) -> Option<Command> {
         })),
         // `/init`, `/review`, or any unknown /command — forward to OpenCode
         _ => Some(Command::Forward(trimmed.to_string())),
+    }
+}
+
+/// `/dir`'s two forms: the Recent Directories card, the `/dir clean` pair
+/// (preview and `--yes`), or a path. `clean` is matched as a subcommand before
+/// a path; a directory literally named `clean` stays reachable as `/dir ./clean`.
+fn parse_dir_command(arg: Option<&str>) -> Command {
+    let Some(a) = arg else {
+        return Command::DirCard;
+    };
+    let words: Vec<&str> = a.split_whitespace().collect();
+    match words.as_slice() {
+        [word] if word.eq_ignore_ascii_case("clean") => Command::DirClean { apply: false },
+        [word, flag] if word.eq_ignore_ascii_case("clean") && flag.eq_ignore_ascii_case("--yes") => {
+            Command::DirClean { apply: true }
+        }
+        // A malformed `clean` form is usage, never a directory named `clean`
+        // with trailing words.
+        [word, ..] if word.eq_ignore_ascii_case("clean") => Command::Help(Some("dir".into())),
+        _ => Command::Dir(a.to_string()),
     }
 }
 
@@ -821,6 +843,7 @@ pub fn help_text() -> String {
     "\
 **cola commands**
 `/dir <path> [name]` · Declare a new session in a project directory (created by the next message)
+`/dir clean` · Preview the mappings/Pendings whose directory no longer exists; `/dir clean --yes` removes them (references only)
 `/topic --worktree [--name <标题>] [--branch <分支>] [--base <ref>]` · Open a new topic whose first message creates a fresh checkout and starts there
 `/new --worktree [--name <标题>] [--branch <分支>] [--base <ref>]` · The same, in the current conversation
 `/worktree` · Show the pending checkout intent; `/worktree --branch <名字>` or `--base <ref>` changes it before the first message
@@ -855,7 +878,7 @@ pub fn help_text() -> String {
 `/mcp` · Read-only: this directory's MCP server statuses and pending Location Forms
 `/help <command>` · Show help for one command (e.g. `/help model`)
 
-话题规则：已绑定会话的话题里，`/switch`、`/switch <关键词>`、`/switch <id> --force`、`/new`、`/dir`、`/sub attach` 被拒绝，请回主对话操作；`/switch forget` 例外——它只解绑、不选会话，已绑定话题正是该用它丢掉自己映射的地方（服务器会话保留，之后话题回到未绑定状态）。从未绑定过会话的话题可以用上面那些命令绑定该话题的唯一会话。
+话题规则：已绑定会话的话题里，`/switch`、`/switch <关键词>`、`/switch <id> --force`、`/new`、`/dir`、`/dir clean`、`/sub attach` 被拒绝，请回主对话操作；`/switch forget` 例外——它只解绑、不选会话，已绑定话题正是该用它丢掉自己映射的地方（服务器会话保留，之后话题回到未绑定状态）。从未绑定过会话的话题可以用上面那些命令绑定该话题的唯一会话。
     "
     .to_string()
 }
@@ -873,7 +896,7 @@ pub fn command_help(name: &str) -> Option<String> {
             "/run [--timeout <n>[smh]] [--] <cmd>\nRun one shell command on the HOST machine and reply with a Terminal Card: the resolved cwd, the command, its merged stdout/stderr, the exit code and the elapsed time. No model is in the loop — this is a terminal, not a prompt — so nothing enters the session transcript.\n- `/run <cmd>` — one command, one `sh -c`; there is no persistent shell, so `cd`/`export` do not carry between runs. Path Scope: the session's directory, the current project while the session is still pending, else the default session directory; the card names the cwd it actually used.\n- `/run` (no arg) — bring this conversation's Terminal Card back to the newest position, the Terminal family's `/card`: a LIVE run's card is reposted at the bottom and the run keeps updating the NEW card (the old one is frozen as 「已下移」 with its controls gone), while a settled or lost run's card is rebuilt from its Terminal Run Record. Use it when command replies and other messages have buried the card — to read the output or to reach its 终止/继续.\n- `--timeout <n>[smh]` — this run's cap (default 10 minutes, maximum 24 hours). Flags are parsed only before the command, and `--` ends flag parsing so a command may begin with `-`.\n- `!<cmd>` — the same act from a message prefix: a message whose FIRST character is `!` runs the rest as the command, e.g. `!ls -la`. The `!` form accepts no flags — everything after `!` is the command, so `!ls #caveman` literally runs `ls #caveman` and loads no Skill. `!` alone, `! `, and a `!` anywhere but the first character stay prose for the model.\nThere is no pseudo-terminal: `/run` is line-oriented, so a full-screen or interactive program either fails fast (`top` → `failed tty get`, `git commit` → `unable to start editor`) or waits on input that never comes. Use its non-interactive flag (`top -b`, `git commit -m …`), or run it under `tmux` and capture the pane.\nWindows refuses: cola cannot safely terminate the whole process tree there (ADR-0086), so `/run` and `!` answer a refusal and execute nothing.\nThe output is command output, not a sandbox: it can read files, expose environment variables and change the working tree, and every member of the chat can read the card.\nExamples: `/run echo hi`, `/run --timeout 30s cargo test`, `/run -- --version`, `!ls #caveman`"
         }
         "dir" => {
-            "/dir <path> [name]\nDeclare a new session rooted at <path>: nothing is created yet — the conversation's next non-command message creates the session in that directory and maps it here, so a mistaken `/dir` can be corrected with another `/dir`, `/new`, `/switch` or `/topic` and leaves no session behind.\n- `/dir` (no arg) — Recent Directories card: pick a recently-used folder and declare it there, or open it as a fresh topic (each row's 建话题 = `/topic <dir>` without typing; only from the main conversation). When there are many directories, the card carries a search box over the paths. Its 📁 浏览目录 button opens a filesystem browser: drill into subdirectories, type a path (前往 browses it, 选择 declares it), toggle dot-directories, and filter the child names.\nExample: `/dir /root/proj/lib`"
+            "/dir <path> [name]\nDeclare a new session rooted at <path>: nothing is created yet — the conversation's next non-command message creates the session in that directory and maps it here, so a mistaken `/dir` can be corrected with another `/dir`, `/new`, `/switch` or `/topic` and leaves no session behind.\n- `/dir` (no arg) — Recent Directories card: pick a recently-used folder and declare it there, or open it as a fresh topic (each row's 建话题 = `/topic <dir>` without typing; only from the main conversation). When there are many directories, the card carries a search box over the paths. Its 📁 浏览目录 button opens a filesystem browser: drill into subdirectories, type a path (前往 browses it, 选择 declares it), toggle dot-directories, and filter the child names.\n- `/dir clean` — preview cola's own references to directories that no longer exist: the count, a bounded list of paths, and every Session Mapping and Pending Session under them. `/dir clean --yes` removes that set in one write: it collects each removed Session's waiting card, releases its client-held stream, and patches a removed Pending's topic cover. Only references are deleted — no file, no git metadata and no server Session; a removed Session is still on the server and can be re-adopted with `/switch`. A directory whose stat errors for any reason other than \"not found / not a directory\" is treated as live and left alone. Refused in a bound topic like `/dir` (use the main conversation).\nExample: `/dir /root/proj/lib`"
         }
         "worktree" => {
             "/worktree\nShow the pending checkout intent: the target directory, branch, the resolved base `ref @ sha`, and the source directory. It is only meaningful while a Pending Session declared by `/topic --worktree` or `/new --worktree` exists; the first message creates the checkout, so an abandoned pending creates nothing.\n- `/worktree --branch <branch>` — change the full branch (a repository-style `<type>/<slug>` is fine; the directory is its last segment)\n- `/worktree --base <ref>` — re-resolve the start ref to a SHA\nBoth are refused after the checkout exists (the directory is fixed). The old read-only inventory card is retired: list checkouts with `/run git worktree list`, and enter an existing one with `/dir <path>`.\nThe base ladder is `[worktree] base`, then `origin/HEAD`, `origin/main`, `origin/master`, `main`, `master`; an unresolvable explicit base is refused, never silently replaced.\nExamples: `/topic --worktree --name 修复登录 --branch feat/fix-login`, `/new --worktree --name Fix Login`, `/worktree --base origin/main`"
@@ -1749,6 +1772,9 @@ pub(crate) async fn handle_command(
         }
         Command::DirCard => {
             crate::feishu::card::command::send_dir_card(handles, &thread_key, message_id).await?;
+        }
+        Command::DirClean { apply } => {
+            crate::bridge::cleanup::run(handles, message_id, apply).await?;
         }
         Command::WorktreeStatus => {
             crate::bridge::worktree::status(handles, &thread_key, message_id).await?;
@@ -3752,6 +3778,31 @@ mod tests {
     fn parse_dir_missing_arg_is_dir_card() {
         assert_eq!(parse_command("/dir"), Some(Command::DirCard));
         assert_eq!(parse_command("/name"), Some(Command::Help(Some("name".into()))));
+    }
+
+    #[test]
+    fn parse_dir_clean_forms() {
+        assert_eq!(
+            parse_command("/dir clean"),
+            Some(Command::DirClean { apply: false })
+        );
+        assert_eq!(
+            parse_command("/dir CLEAN --YES"),
+            Some(Command::DirClean { apply: true })
+        );
+        assert_eq!(
+            parse_command("/dir clean --yse"),
+            Some(Command::Help(Some("dir".into())))
+        );
+        // A literal directory called `clean` stays reachable with a path form.
+        assert_eq!(
+            parse_command("/dir ./clean"),
+            Some(Command::Dir("./clean".into()))
+        );
+        assert_eq!(
+            parse_command("/dir /work/clean"),
+            Some(Command::Dir("/work/clean".into()))
+        );
     }
 
     #[test]

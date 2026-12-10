@@ -1,5 +1,6 @@
 use crate::config::{SessionEntry, ThreadKey};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -65,6 +66,12 @@ pub struct PendingEntry {
     /// around (ADR-0023), carried onto the materialised SessionEntry.
     #[serde(default)]
     pub topic_root: Option<String>,
+    /// The sent topic cover card's message id (#864), when one was sent.
+    /// `topic_root` is the cover when a cover exists and the user's command
+    /// message otherwise, so after a restart this separate fact is what tells
+    /// the Gone Directory cleanup it may patch the root as a cover.
+    #[serde(default)]
+    pub cover_root: Option<String>,
     /// ADR-0095: create a linked checkout when this pending materialises.
     /// `directory` above stays the SOURCE checkout for the whole pending
     /// window, so `/cat`, `/diff` and `/dir` read where the conversation
@@ -141,6 +148,7 @@ impl PendingEntry {
             auto_accept: false,
             topic_anchor: None,
             topic_root: None,
+            cover_root: None,
             worktree: None,
         }
     }
@@ -386,6 +394,21 @@ pub(crate) enum PendingClaim {
     None,
 }
 
+/// The store records that point at a set of directories: this client's
+/// Session Mappings and every Pending Session, with each pending's epoch so a
+/// removal cannot delete a replacement that landed after the read (#864).
+#[derive(Default)]
+pub(crate) struct GoneRecords {
+    pub(crate) entries: Vec<SessionEntry>,
+    pub(crate) pendings: Vec<(PendingEntry, u64)>,
+}
+
+impl GoneRecords {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.pendings.is_empty()
+    }
+}
+
 impl SessionStore {
     /// The test/default construction: the implicit `default` client.
     #[cfg(test)]
@@ -532,6 +555,7 @@ impl SessionStore {
         if let Some(replaced) = self.pending_for(&pending.thread_key) {
             pending.topic_anchor = replaced.topic_anchor.clone();
             pending.topic_root = replaced.topic_root.clone();
+            pending.cover_root = replaced.cover_root.clone();
         }
         self.set_pending(pending.clone())?;
         Ok(Some(pending))
@@ -1343,6 +1367,96 @@ impl SessionStore {
         let removed = self.remove_thread(key);
         self.write_to_disk()?;
         Ok(removed)
+    }
+
+    /// The distinct directories this store references: this client's mappings
+    /// plus every Pending Session (#864). The `/dir clean` pass stats exactly
+    /// this set — a directory only the server's session list carries has no
+    /// cola reference to clean and is never a candidate.
+    pub(crate) fn cleanup_directories(&self) -> Vec<String> {
+        let mut dirs = self.directories();
+        for pending in self.pending.iter() {
+            if !dirs.contains(&pending.directory) {
+                dirs.push(pending.directory.clone());
+            }
+        }
+        dirs
+    }
+
+    /// The store records whose directory is in `gone` (#864): the read half of
+    /// the cleanup. Each pending carries its epoch so a removal cannot delete a
+    /// replacement that landed after this read.
+    pub(crate) fn gone_records(&self, gone: &BTreeSet<String>) -> GoneRecords {
+        GoneRecords {
+            entries: self
+                .entries
+                .iter()
+                .filter(|entry| entry.client_id == self.client_id && gone.contains(&entry.directory))
+                .cloned()
+                .collect(),
+            pendings: self
+                .pending
+                .iter()
+                .filter(|pending| gone.contains(&pending.directory))
+                .map(|pending| (pending.clone(), self.pending_epoch_for(&pending.thread_key)))
+                .collect(),
+        }
+    }
+
+    /// Remove exactly the records `records` read, while their directory is
+    /// still gone, in ONE mutation and one write (#864). A mapping that moved to
+    /// a live directory, and a Pending replaced after the read, are kept.
+    pub(crate) fn remove_gone_records(
+        &mut self,
+        gone: &BTreeSet<String>,
+        records: &GoneRecords,
+    ) -> crate::error::Result<(Vec<SessionEntry>, Vec<PendingEntry>)> {
+        let client_id = self.client_id.clone();
+        let mut kept_entries = Vec::with_capacity(self.entries.len());
+        let mut removed_entries = Vec::new();
+        for entry in self.entries.iter() {
+            let matches = entry.client_id == client_id
+                && gone.contains(&entry.directory)
+                && records
+                    .entries
+                    .iter()
+                    .any(|snapshot| snapshot.session_id == entry.session_id);
+            if matches {
+                removed_entries.push(entry.clone());
+            } else {
+                kept_entries.push(entry.clone());
+            }
+        }
+        let mut kept_pendings = Vec::with_capacity(self.pending.len());
+        let mut removed_pendings = Vec::new();
+        for pending in self.pending.iter() {
+            let matches = gone.contains(&pending.directory)
+                && records.pendings.iter().any(|(snapshot, epoch)| {
+                    snapshot.thread_key == pending.thread_key
+                        && snapshot.directory == pending.directory
+                        && *epoch == self.pending_epoch_for(&pending.thread_key)
+                });
+            if matches {
+                removed_pendings.push(pending.clone());
+            } else {
+                kept_pendings.push(pending.clone());
+            }
+        }
+        if removed_entries.is_empty() && removed_pendings.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        self.commit_state(kept_entries, kept_pendings)?;
+        // A removed thread keeps no epoch entry and no creation claim: the bump
+        // invalidates a creation or pick that started on the removed pending,
+        // and dropping the claim stops `activate_created` from promoting the
+        // session that creation may still finish into the gone directory.
+        for pending in &removed_pendings {
+            let key = &pending.thread_key;
+            self.creating.remove(key);
+            self.bump_pending_epoch(key);
+            self.prune_pending_epoch(key);
+        }
+        Ok((removed_entries, removed_pendings))
     }
 
     /// Find the ThreadKey for a given session ID.
