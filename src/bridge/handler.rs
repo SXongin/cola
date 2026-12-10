@@ -39,7 +39,7 @@ const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 /// anyway (ADR-0089). Feishu drops a callback it has not heard from within 3 s
 /// and cola answers at `CARD_ACK_BUDGET`; the margin left here is for the
 /// card's other work and the response itself, which must not be raced.
-const CARD_STORE_BUDGET: std::time::Duration =
+pub(crate) const CARD_STORE_BUDGET: std::time::Duration =
     crate::feishu::ws::CARD_ACK_BUDGET.saturating_sub(std::time::Duration::from_millis(600));
 
 /// How long a Continue claim survives without its pipeline releasing it

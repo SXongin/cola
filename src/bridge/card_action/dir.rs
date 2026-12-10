@@ -453,16 +453,16 @@ impl App {
             return status_card(thread_key, "没有需要清理的项", changed, keyword, page);
         }
         // Collect every affected mapping's waiting card BEFORE the removal: a
-        // stop that lands after the store write can then never strand one, and
-        // a collect that cannot finish inside the budget refuses with nothing
-        // mutated. The post-write pass repeats the collect idempotently.
-        if collect_gone_cards(core, &still_gone, deadline).await.is_none() {
-            return store_timeout();
-        }
+        // stop that lands after the store write can then never strand one. A
+        // collect PATCH the click budget cuts does not refuse the confirmed
+        // removal (the card state is already collected); the post-write pass
+        // flushes that card, so the visible card matches the removed mapping.
+        let (_, collected_pre) = collect_gone_cards(core, &still_gone, deadline).await;
+        let store_deadline = tokio::time::Instant::now() + crate::bridge::handler::CARD_STORE_BUDGET;
         match core
             .command_handles()
             .flow
-            .unmap_gone(&still_gone, deadline)
+            .unmap_gone(&still_gone, store_deadline)
             .await
         {
             Ok(Some(GoneClean::Removed {
@@ -484,7 +484,7 @@ impl App {
                 // The collect/release/cover work is best-effort and slow (each
                 // release has its own bound); run it after the ack so it never
                 // drops the terminal card, but register it for the stop drain.
-                finish_gone_after_ack(core, entries, pendings).await;
+                finish_gone_after_ack(core, entries, pendings, collected_pre).await;
                 CardActionResult {
                     card: Some(crate::feishu::card::dir_clean::build_dir_clean_result_card(
                         thread_key,
@@ -794,36 +794,49 @@ async fn finish_gone_after_ack(
     core: &Arc<SharedCore>,
     entries: Vec<crate::config::SessionEntry>,
     pendings: Vec<crate::bridge::session::PendingEntry>,
+    force_flush: Vec<String>,
 ) {
     let mut state = core.cleanup_tasks.lock().await;
     if state.stopping {
         drop(state);
-        core.command_handles().flow.finish_gone(entries, pendings).await;
+        core.command_handles()
+            .flow
+            .finish_gone(entries, pendings, force_flush)
+            .await;
         return;
     }
     state.tasks.retain(|task| !task.is_finished());
     let post = Arc::clone(core);
     let handle = tokio::spawn(async move {
-        post.command_handles().flow.finish_gone(entries, pendings).await;
+        post.command_handles()
+            .flow
+            .finish_gone(entries, pendings, force_flush)
+            .await;
     });
     state.tasks.push(handle);
 }
 
 /// Collect every affected mapping's waiting card before the removal (#864).
-/// `None` means the read or a card PATCH could not finish inside the click's
-/// budget, so the caller refuses with nothing mutated.
+/// The bool says whether the pass finished inside the click budget; the ids are
+/// the cards whose state it changed, so a PATCH the deadline cut can be flushed
+/// by the post-write pass even though the confirmed removal still proceeds.
 async fn collect_gone_cards(
     core: &Arc<SharedCore>,
     still_gone: &std::collections::BTreeSet<String>,
     deadline: tokio::time::Instant,
-) -> Option<()> {
+) -> (bool, Vec<String>) {
     let sessions = core.command_handles().flow.sessions;
-    let (to_collect, _) = tokio::time::timeout_at(deadline, sessions.gone_records(still_gone))
-        .await
-        .ok()?;
+    let Ok((to_collect, _)) = tokio::time::timeout_at(deadline, sessions.gone_records(still_gone)).await
+    else {
+        return (false, Vec::new());
+    };
     let cards = core.command_handles().flow.cards;
-    tokio::time::timeout_at(deadline, async {
+    let mut attempted = Vec::new();
+    let completed = tokio::time::timeout_at(deadline, async {
         for entry in &to_collect {
+            // Record before the call: a collect cut mid-flush must still be
+            // flushed by the post-write pass (the state change happened first).
+            attempted.push(entry.session_id.clone());
             crate::bridge::turn::Turn::collect_waiting(
                 &cards,
                 &entry.session_id,
@@ -833,7 +846,8 @@ async fn collect_gone_cards(
         }
     })
     .await
-    .ok()
+    .is_ok();
+    (completed, if completed { Vec::new() } else { attempted })
 }
 
 /// The store-deadline refusal a click answers when a read could not finish

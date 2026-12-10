@@ -57,10 +57,11 @@ dead.
   the writer a late write still lands.
 - **Removal reuses the unmap semantics.** Every affected mapping's waiting card
   is collected (`Turn::collect_waiting`) **before the store mutation**, so a stop
-  after the write can never strand one; a collect that cannot finish inside the
-  click budget refuses the click with nothing removed. The post-write pass
-  repeats the collect idempotently, then runs the releases together (the
-  slowest, not their sum); each removed
+  after the write can never strand one. A collect PATCH the click budget cuts
+  does not refuse the confirmed removal — the card state is already collected —
+  and the post-write pass flushes it so the visible card matches the removed
+  mapping; the pass repeats the collect idempotently, then runs the releases
+  together (the slowest, not their sum); each removed
   Pending's pending topic cover is patched, with a few retries, so it stops
   promising 「下一条消息创建」; a replacement pending that lands while that PATCH
   is in flight gets its own pending cover restored — or, if it already

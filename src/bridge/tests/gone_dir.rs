@@ -341,17 +341,18 @@ async fn confirm_removes_the_mapping_and_collects_its_waiting_card() {
     assert!(!saved.contains("ses_dead"), "the mapping left the file: {saved}");
 }
 
-/// A waiting-card collect that cannot finish inside the click budget refuses
-/// BEFORE the store removal, so the mapping stays and no card is stranded.
+/// A waiting-card collect PATCH the click budget cuts does not refuse the
+/// confirmed removal; the post-write pass flushes the card so it matches the
+/// removed mapping.
 #[tokio::test]
-async fn a_stalled_waiting_card_collect_refuses_before_the_removal() {
+async fn a_stalled_waiting_card_collect_still_removes_and_flushes_it() {
     let _wd = test_work_dir();
     let fixture = fixture().await;
     seed_session(&fixture.app, "ses_dead", &fixture.gone).await;
     Turn::seed_card(&fixture.app.cards_handle(), "ses_dead", Some("om_waiting")).await;
     Turn::set_card_state(&fixture.app.cards_handle(), "ses_dead", CardState::Waiting).await;
     let card = open_confirmation(&fixture).await;
-    // Park the collect's card PATCH and never release it.
+    // Park the collect's first card PATCH; the click budget cuts it.
     let (_entered, _release) = fixture.platform.pause("update", "om_waiting");
 
     let result = fixture
@@ -359,10 +360,9 @@ async fn a_stalled_waiting_card_collect_refuses_before_the_removal() {
         .host_action(button_value(&card, "clean_confirm"))
         .await
         .expect("the click still answers");
-    assert!(result.card.is_none(), "no terminal card past the deadline");
     assert!(
-        result.toast.unwrap_or_default().contains("处理超时"),
-        "the refusal names the timeout"
+        card_text(&result.card.expect("the terminal card")).contains("已清理 1 条映射"),
+        "the confirmed removal proceeds"
     );
     assert!(
         fixture
@@ -371,12 +371,18 @@ async fn a_stalled_waiting_card_collect_refuses_before_the_removal() {
             .lock()
             .await
             .entry_for_session("ses_dead")
-            .is_some(),
-        "nothing was removed before the card was collected"
+            .is_none(),
+        "the mapping is removed"
     );
+    let patches = wait_for("the forced card flush", || async {
+        let patches = patches_to(&fixture.platform, "om_waiting").await;
+        (!patches.is_empty()).then_some(patches)
+    })
+    .await;
     assert!(
-        patches_to(&fixture.platform, "om_waiting").await.is_empty(),
-        "the parked collect never landed"
+        card_text(&patches[0]).contains("已切换会话"),
+        "the collected state reached the card: {}",
+        patches[0]
     );
 }
 
@@ -1574,7 +1580,7 @@ async fn a_slow_release_never_delays_the_waiting_card_collects() {
     }
     let flow = app.core.command_handles().flow;
     let handle = tokio::spawn(async move {
-        flow.finish_gone(entries, Vec::new()).await;
+        flow.finish_gone(entries, Vec::new(), Vec::new()).await;
     });
 
     // All four collect before the first 2 s release can block the next collect.
