@@ -641,6 +641,86 @@ fn stop_cli(assume_yes: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The running instance's restart-relevant identity, read once from the OS
+/// before any restart attempt. Extracted so the supervisor-vs-direct decision is
+/// testable without a live daemon (issue #718).
+struct RestartTarget {
+    /// The instance's own command line — the only record of how it started.
+    argv: Option<Vec<String>>,
+    /// Its executable, when the process table reports it.
+    exe: Option<std::path::PathBuf>,
+    /// Its working directory, so a relative `--config`/`./cola.toml` resolves.
+    cwd: Option<std::path::PathBuf>,
+    /// A registered supervisor's restart command, if any.
+    supervisor_command: Option<String>,
+    /// Whether that supervisor started `pid` (ADR-0021).
+    supervisor_owns: bool,
+}
+
+/// What `cola restart` will do with the instance.
+enum RestartPlan {
+    /// Restart the unit: the supervisor brings the daemon back itself.
+    Supervisor(String),
+    /// Re-exec the instance directly with a detached replacement.
+    Direct(DirectRestart),
+}
+
+/// The direct path's spawn inputs.
+struct DirectRestart {
+    program: String,
+    argv: Vec<String>,
+    cwd: Option<std::path::PathBuf>,
+}
+
+/// Choose the restart path from the instance's identity: the supervisor only
+/// when it both exists and OWNS the running process (ADR-0021) — restarting the
+/// unit while an unrelated manual instance holds the lock starts a process that
+/// cannot acquire it, which `Restart=on-failure` then crash-loops.
+fn plan_restart(target: &RestartTarget) -> anyhow::Result<RestartPlan> {
+    if target.supervisor_owns
+        && let Some(cmd) = &target.supervisor_command
+    {
+        return Ok(RestartPlan::Supervisor(cmd.clone()));
+    }
+    Ok(RestartPlan::Direct(plan_direct(target)?))
+}
+
+/// The direct re-exec: the INSTANCE's own argv, its live executable when the
+/// process table reports one (argv[0] may be relative or stale), and its working
+/// directory. `--replace` is appended at spawn ([`restart_args`]) so the
+/// successor takes the lock from the instance being replaced.
+fn plan_direct(target: &RestartTarget) -> anyhow::Result<DirectRestart> {
+    let Some(argv) = &target.argv else {
+        anyhow::bail!("无法读取运行中 cola 的启动参数；请先 `cola stop` 再手动启动。");
+    };
+    let Some((argv0, args)) = argv.split_first() else {
+        anyhow::bail!("运行中 cola 的启动参数为空");
+    };
+    // Prefer the process's own executable path, resolved through
+    // `live_exe_path`: it strips Linux's "/path/cola (deleted)" a replaced
+    // binary renders as and checks a file actually exists there (issue #551),
+    // which also protects the spawn from a phantom path. Fall back to argv[0]
+    // only when it is a real file or a bare name on PATH; otherwise refuse
+    // BEFORE touching the running instance, so a failed restart never leaves
+    // cola down.
+    let program = target
+        .exe
+        .as_deref()
+        .and_then(crate::update::live_exe_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty())
+        .filter(|p| spawnable(p))
+        .unwrap_or_else(|| argv0.clone());
+    if !spawnable(&program) {
+        anyhow::bail!("无法定位运行中 cola 的可执行文件（{program}）；请先 `cola stop` 再手动启动。");
+    }
+    Ok(DirectRestart {
+        program,
+        argv: args.to_vec(),
+        cwd: target.cwd.clone(),
+    })
+}
+
 /// `cola restart` (ADR-0081). A registered Supervisor restarts the unit
 /// (`systemctl --user restart` / `launchctl kickstart -k`), which also brings it
 /// back up. Without one, the lock holder is terminated and a detached
@@ -664,49 +744,33 @@ fn restart_cli(assume_yes: bool) -> anyhow::Result<()> {
     // Read the instance's identity BEFORE stopping it: without a supervisor its
     // command line, executable and working directory are the only record of how
     // it was started.
-    let argv = process::cmd(pid);
-    let exe = process::exe(pid);
-    let cwd = process::cwd(pid);
-    // Supervisor first — but ONLY when the supervisor actually owns the running
-    // process (ADR-0021): restarting the unit while an unrelated manual instance
-    // holds the lock starts a process that cannot acquire it, which
-    // `Restart=on-failure` then crash-loops. A command that FAILS falls back to
-    // the direct path below instead of leaving cola down.
-    if let Some(cmd) = autostart::supervisor_restart_command()
-        && autostart::supervisor_owns(pid)
-        && run_supervisor_command(&cmd).is_ok()
-    {
-        report_restart(wait_for_new_daemon(Some(pid)))?;
-        return Ok(());
-    }
-    let Some(argv) = argv else {
-        anyhow::bail!("无法读取运行中 cola 的启动参数；请先 `cola stop` 再手动启动。");
+    let target = RestartTarget {
+        argv: process::cmd(pid),
+        exe: process::exe(pid),
+        cwd: process::cwd(pid),
+        supervisor_command: autostart::supervisor_restart_command(),
+        supervisor_owns: autostart::supervisor_owns(pid),
     };
-    let Some((argv0, args)) = argv.split_first() else {
-        anyhow::bail!("运行中 cola 的启动参数为空");
-    };
-    // Prefer the process's own executable path, resolved through
-    // `live_exe_path`: it strips Linux's "/path/cola (deleted)" a replaced
-    // binary renders as and checks a file actually exists there (issue #551),
-    // which also protects the spawn from a phantom path. Fall back to argv[0]
-    // only when it is a real file or a bare name on PATH; otherwise refuse
-    // BEFORE touching the running instance, so a failed restart never leaves
-    // cola down.
-    let program = exe
-        .as_deref()
-        .and_then(crate::update::live_exe_path)
-        .map(|p| p.to_string_lossy().into_owned())
-        .filter(|p| !p.is_empty())
-        .filter(|p| spawnable(p))
-        .unwrap_or_else(|| argv0.clone());
-    if !spawnable(&program) {
-        anyhow::bail!("无法定位运行中 cola 的可执行文件（{program}）；请先 `cola stop` 再手动启动。");
+    match plan_restart(&target)? {
+        RestartPlan::Supervisor(cmd) => {
+            // A command that FAILS falls back to the direct path below instead
+            // of leaving cola down.
+            if run_supervisor_command(&cmd).is_ok() {
+                return report_restart(wait_for_new_daemon(Some(pid)));
+            }
+        }
+        RestartPlan::Direct(direct) => return finish_direct_restart(pid, direct),
     }
+    finish_direct_restart(pid, plan_direct(&target)?)
+}
+
+/// Spawn the direct replacement and wait for it to take the lock.
+fn finish_direct_restart(pid: i32, direct: DirectRestart) -> anyhow::Result<()> {
     // Spawn FIRST with `--replace`: the successor takes the lock by terminating
     // the old holder itself (the same takeover `/restart` uses), so there is no
     // window where cola is down. Re-exec in the instance's own working directory
     // so a relative `--config`/`./cola.toml` resolves as before.
-    spawn_detached(&program, args, cwd.as_deref())?;
+    spawn_detached(&direct.program, &direct.argv, direct.cwd.as_deref())?;
     report_restart(wait_for_new_daemon(Some(pid)))
 }
 
@@ -1727,6 +1791,110 @@ start_server = "never"
         // Already carrying it: not duplicated.
         let with = vec!["--replace".to_string()];
         assert_eq!(restart_args(&with), vec!["--replace"]);
+    }
+
+    /// A target with the same argv shape every direct-path test needs.
+    fn restart_target(supervisor_owns: bool) -> RestartTarget {
+        let argv0 = std::env::current_exe()
+            .expect("the test binary has a path")
+            .to_string_lossy()
+            .into_owned();
+        RestartTarget {
+            argv: Some(vec![argv0, "--config".to_string()]),
+            exe: None,
+            cwd: None,
+            supervisor_command: Some("systemctl --user restart cola.service".to_string()),
+            supervisor_owns,
+        }
+    }
+
+    #[test]
+    fn a_supervisor_owned_instance_takes_the_supervisor_path() {
+        match plan_restart(&restart_target(true)).expect("a supervisor-owned instance plans") {
+            RestartPlan::Supervisor(cmd) => {
+                assert_eq!(cmd, "systemctl --user restart cola.service")
+            }
+            RestartPlan::Direct(_) => {
+                panic!("a systemd-owned instance must restart through the unit")
+            }
+        }
+    }
+
+    /// ADR-0021: restarting the unit while a manual instance holds the lock
+    /// starts a process that cannot acquire it, which `Restart=on-failure`
+    /// then crash-loops. #718's acceptance: this test fails if the ownership
+    /// gate is dropped.
+    #[test]
+    fn a_non_supervisor_owned_instance_never_restarts_through_the_unit() {
+        let plan = plan_restart(&restart_target(false)).expect("a manual instance plans");
+        assert!(
+            matches!(plan, RestartPlan::Direct(_)),
+            "a non-supervisor-owned instance must take the direct path"
+        );
+    }
+
+    #[test]
+    fn the_direct_plan_forwards_the_instances_argv_and_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("cola");
+        std::fs::write(&program, b"#!/bin/sh\n").unwrap();
+        make_executable(&program);
+        let target = RestartTarget {
+            argv: Some(vec![
+                program.to_string_lossy().into_owned(),
+                "--config".to_string(),
+                "x.toml".to_string(),
+            ]),
+            exe: None,
+            cwd: Some(dir.path().to_path_buf()),
+            supervisor_command: None,
+            supervisor_owns: false,
+        };
+        let RestartPlan::Direct(direct) = plan_restart(&target).expect("the direct path plans") else {
+            panic!("without a supervisor the direct path must be chosen");
+        };
+        assert_eq!(direct.program, program.to_string_lossy());
+        assert_eq!(direct.argv, vec!["--config", "x.toml"]);
+        assert_eq!(direct.cwd.as_deref(), Some(dir.path()));
+        // The replacement is spawned with `--replace` so it may take the lock.
+        assert_eq!(
+            restart_args(&direct.argv),
+            vec!["--config", "x.toml", "--replace"]
+        );
+    }
+
+    #[test]
+    fn the_direct_plan_prefers_the_live_executable_over_argv0() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("cola-live");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        make_executable(&exe);
+        let target = RestartTarget {
+            argv: Some(vec!["cola-stale".to_string()]),
+            exe: Some(exe.clone()),
+            cwd: None,
+            supervisor_command: None,
+            supervisor_owns: false,
+        };
+        let RestartPlan::Direct(direct) = plan_restart(&target).expect("the direct path plans") else {
+            panic!("without a supervisor the direct path must be chosen");
+        };
+        assert_eq!(direct.program, exe.to_string_lossy());
+    }
+
+    #[test]
+    fn a_direct_plan_without_the_instances_argv_is_an_error() {
+        let target = RestartTarget {
+            argv: None,
+            exe: None,
+            cwd: None,
+            supervisor_command: None,
+            supervisor_owns: false,
+        };
+        assert!(
+            plan_restart(&target).is_err(),
+            "the direct path needs the instance's command line"
+        );
     }
 
     #[test]
