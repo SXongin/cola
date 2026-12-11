@@ -2099,16 +2099,12 @@ fn is_task_ledger_element(element: &serde_json::Value) -> bool {
     element.get("element_id").and_then(|id| id.as_str()) == Some(TASK_LEDGER_ELEMENT_ID)
 }
 
-/// The bare card — an ending, or the still-live orphan's restart stamp (#443)
-/// — restamped over the card's existing view (#434 acceptance feedback): the
-/// bare card's header leads, its own elements (the failure's message and/or
-/// the move line; none for the stamp) come before the view's body, and every
-/// interactive element is stripped from the view's elements — a whole-card read
-/// does not return a control's `value`, so a preserved control could only
-/// render dead. The view's `config` rules the restamped card (`streaming_mode`
-/// forced off so a preserved card never keeps a live-streaming presentation);
-/// a view without one keeps the bare card's. Schema 2.0, the one the PATCH API
-/// accepts back.
+/// The bare card restamped over the card's existing view (#434): the bare
+/// header leads, the bare elements precede the view's body, and the view's
+/// interactive elements are stripped — a whole-card read drops a control's
+/// `value`, so a preserved one could only render dead. The view's `config`
+/// rules the result (`streaming_mode` off); a view without one keeps the bare
+/// card's. Schema 2.0, the one the PATCH API accepts back.
 pub(crate) fn restamped_keeping_body(
     bare: &serde_json::Value,
     view: &serde_json::Value,
@@ -2149,46 +2145,18 @@ fn restamped_keeping_body_with(
     })
 }
 
-/// The card components that are interactive, or exist only to group controls.
-/// A preserved card must never show a control whose action can no longer run
-/// (its callback `value` did not survive the whole-card read), so these are
-/// stripped wherever they nest: panels, column sets and forms included. The
-/// list is Feishu's interactive card-JSON-2.0 components (`checker` is the
-/// documented 勾选器) plus the `form` container — `form` goes whole because an
-/// emptied form is invalid and every child it can hold is stripped anyway.
-const INTERACTIVE_TAGS: &[&str] = &[
-    "button",
-    "action",
-    "input",
-    "select_static",
-    "multi_select_static",
-    "select_person",
-    "multi_select_person",
-    "overflow",
-    "date_picker",
-    "picker_time",
-    "picker_datetime",
-    "select_img",
-    "checker",
-    "form",
-];
-
-/// Whether `tag` names an [`INTERACTIVE_TAGS`] component.
-fn is_interactive_element(tag: &str) -> bool {
-    INTERACTIVE_TAGS.contains(&tag)
+/// Whether an element is interactive; the card layer owns the tag vocabulary,
+/// so the strip cannot drift from the schema.
+fn is_interactive_element(element: &serde_json::Value) -> bool {
+    crate::feishu::card::element::tag(element)
+        .is_some_and(crate::feishu::card::element::ElementTag::is_control)
 }
 
 /// [`is_interactive_element`]'s recursive application: `None` for a stripped
-/// element, the element — its nested arrays and object fields filtered —
-/// otherwise. An interactive child is dropped **whole**: leaving a `null`
-/// placeholder would itself be invalid card JSON and get the preserved PATCH
-/// rejected.
+/// element, the filtered element otherwise. A dropped child goes **whole** — a
+/// `null` placeholder would itself be invalid card JSON.
 fn stripped_of_controls(element: &serde_json::Value) -> Option<serde_json::Value> {
-    if element
-        .get("tag")
-        .and_then(|tag| tag.as_str())
-        .is_some_and(is_interactive_element)
-    {
+    if is_interactive_element(element) {
         return None;
     }
     match element {

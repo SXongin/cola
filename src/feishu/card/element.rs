@@ -22,10 +22,15 @@ use super::vocab;
 /// The `tag` a card element carries on the JSON 2.0 wire. `PlainText` is also
 /// the tag of a plain-text *field* (a header, button, panel or image title):
 /// the platform uses one shape for both, so one variant names both.
+///
+/// `LarkMd` and `Text` are Card JSON 1.0's prose tags; one walker reads both
+/// card generations, so they live here rather than as literals at the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ElementTag {
     Markdown,
+    LarkMd,
     PlainText,
+    Text,
     Button,
     Panel,
     ColumnSet,
@@ -34,6 +39,16 @@ pub(crate) enum ElementTag {
     Hr,
     Action,
     Image,
+    SelectStatic,
+    MultiSelectStatic,
+    SelectPerson,
+    MultiSelectPerson,
+    Overflow,
+    DatePicker,
+    PickerTime,
+    PickerDatetime,
+    SelectImg,
+    Checker,
 }
 
 impl ElementTag {
@@ -41,7 +56,9 @@ impl ElementTag {
     pub(crate) fn wire(self) -> &'static str {
         match self {
             Self::Markdown => "markdown",
+            Self::LarkMd => "lark_md",
             Self::PlainText => "plain_text",
+            Self::Text => "text",
             Self::Button => "button",
             Self::Panel => "collapsible_panel",
             Self::ColumnSet => "column_set",
@@ -50,6 +67,16 @@ impl ElementTag {
             Self::Hr => "hr",
             Self::Action => "action",
             Self::Image => "img",
+            Self::SelectStatic => "select_static",
+            Self::MultiSelectStatic => "multi_select_static",
+            Self::SelectPerson => "select_person",
+            Self::MultiSelectPerson => "multi_select_person",
+            Self::Overflow => "overflow",
+            Self::DatePicker => "date_picker",
+            Self::PickerTime => "picker_time",
+            Self::PickerDatetime => "picker_datetime",
+            Self::SelectImg => "select_img",
+            Self::Checker => "checker",
         }
     }
 
@@ -58,7 +85,9 @@ impl ElementTag {
     pub(crate) fn from_wire(tag: &str) -> Option<Self> {
         Some(match tag {
             "markdown" => Self::Markdown,
+            "lark_md" => Self::LarkMd,
             "plain_text" => Self::PlainText,
+            "text" => Self::Text,
             "button" => Self::Button,
             "collapsible_panel" => Self::Panel,
             "column_set" => Self::ColumnSet,
@@ -67,8 +96,47 @@ impl ElementTag {
             "hr" => Self::Hr,
             "action" => Self::Action,
             "img" => Self::Image,
+            "select_static" => Self::SelectStatic,
+            "multi_select_static" => Self::MultiSelectStatic,
+            "select_person" => Self::SelectPerson,
+            "multi_select_person" => Self::MultiSelectPerson,
+            "overflow" => Self::Overflow,
+            "date_picker" => Self::DatePicker,
+            "picker_time" => Self::PickerTime,
+            "picker_datetime" => Self::PickerDatetime,
+            "select_img" => Self::SelectImg,
+            "checker" => Self::Checker,
             _ => return None,
         })
+    }
+
+    /// Whether the tag is prose this schema can read as text.
+    pub(crate) fn is_prose(self) -> bool {
+        matches!(self, Self::Markdown | Self::LarkMd | Self::PlainText | Self::Text)
+    }
+
+    /// Whether the tag is an interactive control (or a container that exists
+    /// only to group them). A preserved card must never show a control whose
+    /// action can no longer run, and a quoted card must not read a control's
+    /// labels as its content.
+    pub(crate) fn is_control(self) -> bool {
+        matches!(
+            self,
+            Self::Button
+                | Self::Action
+                | Self::Input
+                | Self::Form
+                | Self::SelectStatic
+                | Self::MultiSelectStatic
+                | Self::SelectPerson
+                | Self::MultiSelectPerson
+                | Self::Overflow
+                | Self::DatePicker
+                | Self::PickerTime
+                | Self::PickerDatetime
+                | Self::SelectImg
+                | Self::Checker
+        )
     }
 }
 

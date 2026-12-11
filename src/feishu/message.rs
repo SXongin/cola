@@ -220,25 +220,35 @@ pub(crate) async fn quoted_source(
 ) -> crate::error::Result<QuotedSource> {
     let msg = feishu.get_message(message_id).await?;
     let mut raw = message_text(&msg.msg_type, &msg.content);
+    let mut image_keys = extract_image_keys(&msg.content, &msg.msg_type);
     // A Card JSON 2.0 message's `raw_card_content` is the CardKit-internal
     // wrapper (`{"json_card": …}`), which the extractor cannot read — quoting a
     // cola card degraded to `[其他消息]` (#1302). The rendered view
     // (`user_card_content`) is the card as the user saw it, so one follow-up
-    // read is what recovers its prose. Cards only: Feishu documents the
-    // parameter as inert for every other `msg_type` (获取消息内容), and the
-    // quote fetch already shares its 1.5s budget with this read.
+    // read is what recovers its prose and its image keys. Cards only: Feishu
+    // documents the parameter as inert for every other `msg_type`
+    // (获取消息内容), and the quote fetch already shares its 1.5s budget.
     if msg.msg_type == "interactive" && raw == message_placeholder("interactive") {
         match feishu.get_card_view(message_id).await {
-            Ok(view) => match card_view_text(&view) {
-                Some(text) => raw = text,
-                None => tracing::debug!("quoted card {} has no readable prose", message_id),
-            },
+            Ok(view) => {
+                match crate::feishu::card::quote::view_text(&view) {
+                    Some(text) => raw = text,
+                    None => tracing::debug!("quoted card {} has no readable prose", message_id),
+                }
+                // The rendered view is the only place a 2.0 card's image keys
+                // live; dedupe against the raw walk, which covers 1.0 cards.
+                for key in crate::feishu::card::quote::view_image_keys(&view) {
+                    if !image_keys.contains(&key) {
+                        image_keys.push(key);
+                    }
+                }
+            }
             Err(e) => tracing::debug!("quoted card {} view fetch failed: {}", message_id, e),
         }
     }
     Ok(QuotedSource {
         text: strip_mentions(&raw, &msg.mentions, ""),
-        image_keys: extract_image_keys(&msg.content, &msg.msg_type),
+        image_keys,
         file_refs: extract_file_refs(&msg.content, &msg.msg_type),
     })
 }
@@ -345,84 +355,6 @@ fn collect_text_fields(v: &serde_json::Value, out: &mut String) {
             }
         }
         _ => {}
-    }
-}
-
-/// The readable prose of a card's **rendered view** (`user_card_content` — the
-/// JSON the client displayed), used by Quoted Context when the raw form is a
-/// CardKit wrapper (#1302). Returns the body's text elements in order, joined by
-/// newlines; controls (buttons, form fields) and the header are never part of
-/// it — a quoted card must read as its content, not as its chrome.
-fn card_view_text(view: &serde_json::Value) -> Option<String> {
-    let mut parts = Vec::new();
-    // Card JSON 2.0 keeps the body under `body`; starting there also keeps the
-    // header out (a state/title line, not content). A 1.0 card has no `body`, so
-    // the elements sit at the top level.
-    let root = view.get("body").unwrap_or(view);
-    collect_card_view_text(root, &mut parts);
-    let text = parts.join("\n");
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
-}
-
-/// Element tags whose `content` is prose.
-const CARD_PROSE_TAGS: [&str; 4] = ["markdown", "lark_md", "plain_text", "text"];
-
-/// Tags whose subtree is a control: labels, placeholders and selected values are
-/// not the card's content, so the walk stops at them.
-const CARD_CONTROL_TAGS: [&str; 9] = [
-    "button",
-    "form",
-    "input",
-    "select_static",
-    "multi_select_static",
-    "checker",
-    "overflow",
-    "date_picker",
-    "picker_time",
-];
-
-fn collect_card_view_text(v: &serde_json::Value, out: &mut Vec<String>) {
-    let Some(obj) = v.as_object() else {
-        // A `fields` row is an array of field objects; a `text` value is an
-        // object. The walk hands both shapes here, so arrays iterate.
-        if let Some(items) = v.as_array() {
-            for item in items {
-                collect_card_view_text(item, out);
-            }
-        }
-        return;
-    };
-    let tag = obj.get("tag").and_then(|t| t.as_str()).unwrap_or_default();
-    if CARD_PROSE_TAGS.contains(&tag) {
-        if let Some(content) = obj.get("content").and_then(|c| c.as_str())
-            && !content.trim().is_empty()
-        {
-            out.push(content.trim().to_string());
-        }
-        return;
-    }
-    if CARD_CONTROL_TAGS.contains(&tag) {
-        return;
-    }
-    if tag == "img" {
-        out.push("[图片]".to_string());
-        return;
-    }
-    // Containers: `elements` (column, collapsible_panel, note, a 1.0 `div`…) and
-    // `columns` (column_set); a 1.0 `div`'s prose sits under `text`, a `fields`
-    // row's under `fields`.
-    for key in ["elements", "columns"] {
-        if let Some(children) = obj.get(key).and_then(|c| c.as_array()) {
-            for child in children {
-                collect_card_view_text(child, out);
-            }
-        }
-    }
-    for key in ["text", "fields"] {
-        if let Some(child) = obj.get(key) {
-            collect_card_view_text(child, out);
-        }
     }
 }
 
@@ -708,90 +640,6 @@ mod tests {
             mentions: vec![],
         };
         assert_eq!(parse_message_content(&msg), "[其他消息]");
-    }
-
-    /// The rendered view is read as prose in document order; a control's labels
-    /// and the header (a state line) never leak into the quote.
-    #[test]
-    fn card_view_text_reads_the_body_and_skips_chrome() {
-        let view = serde_json::json!({
-            "schema": "2.0",
-            "header": { "title": { "tag": "plain_text", "content": "✍️ responding" } },
-            "body": { "elements": [
-                { "tag": "markdown", "content": "\n### 结论\n> 引用块" },
-                { "tag": "plain_text", "content": "第二段" },
-                { "tag": "button", "text": { "tag": "plain_text", "content": "允许" } },
-                { "tag": "form", "elements": [
-                    { "tag": "input", "label": { "tag": "plain_text", "content": "备注" }, "name": "note" }
-                ] },
-                { "tag": "img", "img_key": "img_1" }
-            ] }
-        });
-        assert_eq!(
-            card_view_text(&view).as_deref(),
-            Some("### 结论\n> 引用块\n第二段\n[图片]")
-        );
-    }
-
-    /// A Card JSON 1.0 card has no `body`; its prose hides under `div.text`,
-    /// which the same walk must still read.
-    #[test]
-    fn card_view_text_reads_a_one_point_oh_div() {
-        let view = serde_json::json!({
-            "config": {},
-            "elements": [
-                { "tag": "div", "text": { "tag": "lark_md", "content": "旧卡正文" } },
-                { "tag": "action", "actions": [
-                    { "tag": "button", "text": { "tag": "plain_text", "content": "忽略我" } }
-                ] }
-            ]
-        });
-        assert_eq!(card_view_text(&view).as_deref(), Some("旧卡正文"));
-    }
-
-    /// Container elements (a `column_set`, a collapsed panel) keep their prose in
-    /// the quote, in document order.
-    #[test]
-    fn card_view_text_walks_containers() {
-        let view = serde_json::json!({
-            "schema": "2.0",
-            "body": { "elements": [
-                { "tag": "column_set", "columns": [
-                    { "tag": "column", "elements": [ { "tag": "markdown", "content": "左栏" } ] },
-                    { "tag": "column", "elements": [ { "tag": "markdown", "content": "右栏" } ] }
-                ] },
-                { "tag": "collapsible_panel", "elements": [
-                    { "tag": "plain_text", "content": "折叠内" }
-                ] }
-            ] }
-        });
-        assert_eq!(card_view_text(&view).as_deref(), Some("左栏\n右栏\n折叠内"));
-    }
-
-    /// A Card JSON 1.0 `fields` row carries its prose under each field's `text`.
-    #[test]
-    fn card_view_text_reads_a_one_point_oh_fields_row() {
-        let view = serde_json::json!({
-            "elements": [
-                { "tag": "div", "fields": [
-                    { "is_short": true, "text": { "tag": "lark_md", "content": "**负责人**" } },
-                    { "is_short": true, "text": { "tag": "lark_md", "content": "张三" } }
-                ] }
-            ]
-        });
-        assert_eq!(card_view_text(&view).as_deref(), Some("**负责人**\n张三"));
-    }
-
-    #[test]
-    fn card_view_text_is_none_when_there_is_no_prose() {
-        assert_eq!(
-            card_view_text(&serde_json::json!({
-                "schema": "2.0",
-                "header": { "title": { "tag": "plain_text", "content": "✍️ responding" } },
-                "body": { "elements": [] }
-            })),
-            None
-        );
     }
 
     fn mention(key: &str, open_id: &str, name: &str) -> crate::feishu::event::Mention {
