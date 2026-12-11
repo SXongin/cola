@@ -779,10 +779,10 @@ mod macos {
             return Ok(());
         }
         println!("cola autostart: installed at {}", path.display());
-        if supervisor_is_active() {
-            println!("  launchd: loaded");
-        } else {
-            println!("  launchd: not loaded — run `cola autostart enable`");
+        match supervisor_is_active() {
+            Some(true) => println!("  launchd: loaded"),
+            Some(false) => println!("  launchd: not loaded — run `cola autostart enable`"),
+            None => println!("  launchd: could not query `launchctl print` (timed out)"),
         }
         Ok(())
     }
