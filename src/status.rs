@@ -1227,25 +1227,59 @@ fn multiple_servers_check(server: Option<&ServerStatus>) -> Check {
     }
 }
 
-/// Whether `opencode` is available where cola would spawn it — the PATH an
-/// autostart supervisor snapshots (ADR-0013).
+/// Whether `opencode` is available where cola would spawn it — the PATH the
+/// autostart supervisor gives the daemon when one is registered, else the
+/// caller's (ADR-0013; issue #717).
 fn opencode_binary_check() -> Check {
-    match which_opencode() {
-        Some(p) => Check::pass("opencode 二进制", p.display().to_string()),
-        None => Check::warn(
-            "opencode 二进制",
-            "PATH 中未找到 `opencode`（eager/lazy 启动会失败；attach 到已有服务器不受影响）".to_string(),
-        ),
+    binary_check_for(crate::autostart::supervisor_path(), std::env::var_os("PATH"))
+}
+
+/// The opencode row over explicit supervisor and caller PATHs, so the
+/// distinction is unit-testable without touching `$HOME` or the environment.
+///
+/// The supervisor's PATH is the one that matters: the daemon runs under the
+/// unit's snapshotted `Environment=PATH=` (Linux) or launchd's default (macOS),
+/// so a binary only the invoking shell can see would pass here and still fail
+/// at the first prompt — the false green this check exists to catch.
+fn binary_check_for(supervisor_path: Option<String>, caller_path: Option<std::ffi::OsString>) -> Check {
+    let Some(supervisor_path) = supervisor_path else {
+        return match which_opencode_in(caller_path.as_deref()) {
+            Some(p) => Check::pass("opencode 二进制", p.display().to_string()),
+            None => Check::warn(
+                "opencode 二进制",
+                "PATH 中未找到 `opencode`（eager/lazy 启动会失败；attach 到已有服务器不受影响）".to_string(),
+            ),
+        };
+    };
+    let searched = std::ffi::OsStr::new(&supervisor_path);
+    let mismatch = caller_path.as_deref() != Some(searched);
+    match which_opencode_in(Some(searched)) {
+        Some(p) => {
+            let mut detail = format!("{}（自启动 PATH：{supervisor_path}）", p.display());
+            if mismatch {
+                detail.push_str("；当前 shell 的 PATH 不同");
+            }
+            Check::pass("opencode 二进制", detail)
+        }
+        None => {
+            let mut detail = format!(
+                "自启动 PATH 中未找到 `opencode`（eager/lazy 启动会失败；attach 到已有服务器不受影响）；搜索的是 {supervisor_path}"
+            );
+            // The dangerous half: the shell finds it but the daemon will not.
+            if let Some(p) = which_opencode_in(caller_path.as_deref()) {
+                detail.push_str(&format!(
+                    "；当前 PATH 在 {} 找到了它——重新运行 `cola autostart enable` 或把该目录加入自启动 PATH",
+                    p.display()
+                ));
+            }
+            Check::warn("opencode 二进制", detail)
+        }
     }
 }
 
-/// Locate an executable named `opencode` on `PATH` (plus `.exe` on Windows).
-fn which_opencode() -> Option<PathBuf> {
-    which_opencode_in(std::env::var_os("PATH").as_deref())
-}
-
-/// [`which_opencode`] over an explicit PATH string, so the lookup is unit-testable
-/// without mutating the process environment (which would race sibling tests).
+/// Locate an executable named `opencode` on an explicit PATH string (plus
+/// `.exe` on Windows), so the lookup is unit-testable without mutating the
+/// process environment (which would race sibling tests).
 fn which_opencode_in(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     for dir in std::env::split_paths(path?) {
         for name in OPENCODE_BIN_NAMES {
@@ -2630,6 +2664,82 @@ generation = "v2"
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(which_opencode_in(Some(dir.path().as_os_str())), None);
         assert_eq!(which_opencode_in(None), None);
+    }
+
+    #[test]
+    fn binary_check_searches_the_supervisor_path_not_the_caller() {
+        // The false-green from #717: opencode is on the invoking shell's PATH
+        // (installed after `cola autostart enable`) but not on the unit's
+        // snapshotted PATH, where the daemon will actually look.
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(OPENCODE_BIN_NAMES[0]);
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        make_executable(&bin);
+
+        let check = binary_check_for(
+            Some("/nonexistent/cola-unit-path".to_string()),
+            Some(dir.path().as_os_str().to_owned()),
+        );
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(
+            check.detail.contains("/nonexistent/cola-unit-path"),
+            "the searched PATH must be named: {}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("当前 PATH 在"),
+            "the mismatch must be named: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn binary_check_passes_on_the_supervisor_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(OPENCODE_BIN_NAMES[0]);
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        make_executable(&bin);
+
+        let unit_path = dir.path().display().to_string();
+        let check = binary_check_for(
+            Some(unit_path.clone()),
+            Some(std::ffi::OsString::from("/nonexistent/caller-path")),
+        );
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert!(
+            check.detail.contains(&unit_path),
+            "the searched PATH must be named: {}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("当前 shell 的 PATH 不同"),
+            "a differing caller PATH is surfaced: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn binary_check_falls_back_to_the_caller_without_a_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(OPENCODE_BIN_NAMES[0]);
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        make_executable(&bin);
+        let check = binary_check_for(None, Some(dir.path().as_os_str().to_owned()));
+        assert_eq!(check.status, CheckStatus::Pass);
+    }
+
+    /// The lookup must accept a PATH parsed out of a systemd unit, not just a
+    /// caller-supplied string (acceptance in #717).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn which_opencode_follows_a_parsed_unit_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(OPENCODE_BIN_NAMES[0]);
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        make_executable(&bin);
+        let unit = format!("[Service]\nEnvironment=PATH={}\n", dir.path().display());
+        let parsed = crate::autostart::parse_environment_path(&unit).expect("the unit sets PATH");
+        assert_eq!(which_opencode_in(Some(std::ffi::OsStr::new(&parsed))), Some(bin));
     }
 
     /// `chmod +x` where it exists; a no-op elsewhere.

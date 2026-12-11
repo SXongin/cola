@@ -123,6 +123,44 @@ pub fn terminate(pid: i32) -> anyhow::Result<()> {
     }
 }
 
+/// One short-lived query process, captured and bounded: `None` when the program
+/// cannot be started or does not exit within `timeout` (the child is killed and
+/// reaped). Supervisor state queries (`systemctl --user is-active`,
+/// `launchctl print`) go through this, because a wedged user manager must read
+/// as unknown rather than hang `cola status`/`doctor` (ADR-0081, issue #716).
+pub(crate) fn output_with_deadline(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            // `try_wait` reaped the child and cached the status; draining its
+            // piped stdout now reads only what it wrote before exiting.
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Force-kill a process (SIGKILL on unix). No-op on Windows, where
 /// [`terminate`] already force-terminated.
 pub fn force_kill(pid: i32) -> anyhow::Result<()> {
@@ -187,5 +225,38 @@ mod tests {
         // Never steal a lock from a process the table cannot even be built to
         // look for (ADR-0005: "alive-but-unverifiable = alive").
         assert!(alive_in(Err(sysinfo::Error::Unsupported), i32::MAX - 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_with_deadline_collects_a_fast_command() {
+        let out = output_with_deadline("sh", &["-c", "printf active"], std::time::Duration::from_secs(5))
+            .expect("a fast command answers");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"active");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_with_deadline_kills_a_stalled_command() {
+        // The query must END at the deadline, not hang the caller: a wedged
+        // systemd user manager is exactly this shape.
+        let started = std::time::Instant::now();
+        let out = output_with_deadline("sh", &["-c", "sleep 30"], std::time::Duration::from_millis(100));
+        assert!(out.is_none(), "a stalled query reads as unknown");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the deadline must end the wait: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn output_with_deadline_reports_an_unrunnable_program() {
+        assert!(
+            output_with_deadline("cola-no-such-program-xyz", &[], std::time::Duration::from_secs(1))
+                .is_none(),
+            "a missing program is unknown, not a panic"
+        );
     }
 }

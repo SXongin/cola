@@ -22,6 +22,12 @@
 
 use anyhow::Context;
 
+/// How long a supervisor state query (`systemctl --user is-active|is-enabled`,
+/// `launchctl print`) may run before it is killed. `cola status`/`doctor` are
+/// fast one-shot snapshots (ADR-0081); a wedged user manager must read as
+/// unknown, never hang them (issue #716).
+const SUPERVISOR_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The subcommands of `cola autostart`.
 #[derive(Debug, Clone, Copy, clap::Subcommand)]
 pub enum AutostartAction {
@@ -82,6 +88,30 @@ pub(crate) fn supervisor_stop_command() -> Option<String> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
+        None
+    }
+}
+
+/// The PATH a registered autostart supervisor gives the daemon when it starts
+/// it, or `None` when nothing is registered and the caller's PATH applies.
+///
+/// `cola doctor` must search THIS path for `opencode`, not the invoking shell's
+/// (issue #717): the daemon runs under the unit's snapshotted
+/// `Environment=PATH=` (Linux) or launchd's default (macOS), so a binary that
+/// only the shell can see is exactly the false green the check exists to catch.
+pub(crate) fn supervisor_path() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::supervisor_path()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::supervisor_path()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        // Windows' Run key inherits the user's environment; the caller's PATH
+        // is the one the daemon gets.
         None
     }
 }
@@ -200,6 +230,33 @@ fn parse_supervisor_binary(
         .and_then(|content| parse(&content).map(std::path::PathBuf::from))
 }
 
+/// Parse the `PATH` assignment from a systemd unit's `Environment=` lines — the
+/// PATH the unit gives the daemon at start. systemd accepts one assignment per
+/// line or several on one (`Environment="A=1 B=2"`); a later `PATH=` overrides
+/// an earlier one, matching systemd's assignment semantics.
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_environment_path(content: &str) -> Option<String> {
+    let mut path = None;
+    for line in content.lines() {
+        let Some(rest) = line.trim().strip_prefix("Environment=") else {
+            continue;
+        };
+        let rest = rest.trim();
+        // A fully quoted value may contain spaces; generated units quote only
+        // when the value needs it.
+        let rest = rest
+            .strip_prefix('"')
+            .and_then(|r| r.strip_suffix('"'))
+            .unwrap_or(rest);
+        for assignment in rest.split_whitespace() {
+            if let Some(value) = assignment.strip_prefix("PATH=") {
+                path = Some(value.to_string());
+            }
+        }
+    }
+    path
+}
+
 // ---------------------------------------------------------------------------
 // Linux: systemd user unit
 // ---------------------------------------------------------------------------
@@ -223,6 +280,22 @@ mod linux {
     /// Whether the user unit is installed (its file exists).
     pub(super) fn is_registered() -> bool {
         unit_path().exists()
+    }
+
+    /// systemd's default `PATH` when a unit sets none. `cola autostart enable`
+    /// always writes one, so this only covers a hand-written unit.
+    const SYSTEMD_DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+    /// The PATH the installed unit gives the daemon (its `Environment=PATH=`),
+    /// or systemd's default when the unit sets none. `None` when no unit is
+    /// installed — the caller's PATH then applies.
+    pub(super) fn supervisor_path() -> Option<String> {
+        let path = unit_path();
+        if !path.exists() {
+            return None;
+        }
+        let content = std::fs::read_to_string(&path).ok()?;
+        Some(parse_environment_path(&content).unwrap_or_else(|| SYSTEMD_DEFAULT_PATH.to_string()))
     }
 
     /// Whether systemd owns `pid`: the unit stamps `INVOCATION_ID` into every
@@ -314,11 +387,13 @@ mod linux {
             return Ok(());
         }
         println!("cola autostart: installed at {}", path.display());
-        let out = std::process::Command::new("systemctl")
-            .args(["--user", "is-enabled", UNIT_NAME])
-            .output();
+        let out = crate::process::output_with_deadline(
+            "systemctl",
+            &["--user", "is-enabled", UNIT_NAME],
+            SUPERVISOR_QUERY_TIMEOUT,
+        );
         match out {
-            Ok(o) if o.status.success() => {
+            Some(o) if o.status.success() => {
                 println!(
                     "  systemd: enabled ({})",
                     String::from_utf8_lossy(&o.stdout).trim()
@@ -358,16 +433,15 @@ mod linux {
 
     /// Whether systemd has the unit active or activating. The printed state is
     /// authoritative — `is-active`'s exit status for an activating unit is not
-    /// stable across versions — and a query that cannot run (no systemd user
-    /// session) reads as not active.
+    /// stable across versions — and a query that cannot run or does not answer
+    /// within [`SUPERVISOR_QUERY_TIMEOUT`] reads as not active.
     pub(super) fn supervisor_is_active() -> bool {
-        let out = std::process::Command::new("systemctl")
-            .args(["--user", "is-active", UNIT_NAME])
-            .output();
-        match out {
-            Ok(o) => parse_is_active(&o.stdout),
-            Err(_) => false,
-        }
+        crate::process::output_with_deadline(
+            "systemctl",
+            &["--user", "is-active", UNIT_NAME],
+            SUPERVISOR_QUERY_TIMEOUT,
+        )
+        .is_some_and(|o| parse_is_active(&o.stdout))
     }
 
     fn parse_is_active(stdout: &[u8]) -> bool {
@@ -454,6 +528,43 @@ mod linux {
                 b"Failed to connect to user scope bus via local transport\n"
             ));
         }
+
+        #[test]
+        fn parse_environment_path_reads_the_generated_unit() {
+            // What `cola autostart enable` writes: one `Environment=PATH=` line.
+            let unit = super::unit_content("/usr/bin/cola", "/home/u/.bun/bin:/usr/bin");
+            assert_eq!(
+                crate::autostart::parse_environment_path(&unit).as_deref(),
+                Some("/home/u/.bun/bin:/usr/bin")
+            );
+        }
+
+        #[test]
+        fn parse_environment_path_handles_quoted_and_multi_assignment_lines() {
+            assert_eq!(
+                crate::autostart::parse_environment_path("[Service]\nEnvironment=\"PATH=/a:/b\"\n")
+                    .as_deref(),
+                Some("/a:/b")
+            );
+            // Several assignments on one line, and a later PATH wins.
+            let unit = "Environment=A=1 PATH=/first\nEnvironment=PATH=/second\n";
+            assert_eq!(
+                crate::autostart::parse_environment_path(unit).as_deref(),
+                Some("/second")
+            );
+        }
+
+        #[test]
+        fn parse_environment_path_is_none_without_an_assignment() {
+            assert_eq!(
+                crate::autostart::parse_environment_path("[Service]\nExecStart=/usr/bin/cola\n"),
+                None
+            );
+            assert_eq!(
+                crate::autostart::parse_environment_path("Environment=HOME=/home/u\n"),
+                None
+            );
+        }
     }
 }
 
@@ -480,6 +591,17 @@ mod macos {
     /// Whether the LaunchAgent plist is installed (its file exists).
     pub(super) fn is_registered() -> bool {
         plist_path().exists()
+    }
+
+    /// launchd's default `PATH` for an agent that sets none. The plist we write
+    /// sets no `EnvironmentVariables`, so this is the PATH the daemon actually
+    /// gets — not the login shell's.
+    const LAUNCHD_DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+    /// The PATH the installed agent gives the daemon. `None` when no plist is
+    /// installed — the caller's PATH then applies.
+    pub(super) fn supervisor_path() -> Option<String> {
+        plist_path().exists().then(|| LAUNCHD_DEFAULT_PATH.to_string())
     }
 
     /// Whether launchd owns `pid`: a job process carries its label in
@@ -599,14 +721,16 @@ mod macos {
     }
 
     /// Whether launchd has the agent loaded — `launchctl print` succeeding is
-    /// the same check `status` reports as "loaded".
+    /// the same check `status` reports as "loaded". A query that cannot run or
+    /// does not answer within [`SUPERVISOR_QUERY_TIMEOUT`] reads as not loaded.
     pub(super) fn supervisor_is_active() -> bool {
         let target = format!("gui/{}/{}", uid(), LABEL);
-        std::process::Command::new("launchctl")
-            .arg("print")
-            .arg(&target)
-            .output()
-            .is_ok_and(|o| o.status.success())
+        crate::process::output_with_deadline(
+            "launchctl",
+            &["print", target.as_str()],
+            SUPERVISOR_QUERY_TIMEOUT,
+        )
+        .is_some_and(|o| o.status.success())
     }
 
     /// Parse the first `ProgramArguments` string (the executable) from the
@@ -701,18 +825,22 @@ mod windows {
 
     /// Whether the `Run`-key value exists (the same `reg query` `status` uses).
     pub(super) fn is_registered() -> bool {
-        std::process::Command::new("reg")
-            .args(["query", RUN_KEY, "/v", VALUE])
-            .output()
-            .is_ok_and(|o| o.status.success())
+        crate::process::output_with_deadline(
+            "reg",
+            &["query", RUN_KEY, "/v", VALUE],
+            SUPERVISOR_QUERY_TIMEOUT,
+        )
+        .is_some_and(|o| o.status.success())
     }
 
     pub(super) fn status() -> anyhow::Result<()> {
-        let out = std::process::Command::new("reg")
-            .args(["query", RUN_KEY, "/v", VALUE])
-            .output();
+        let out = crate::process::output_with_deadline(
+            "reg",
+            &["query", RUN_KEY, "/v", VALUE],
+            SUPERVISOR_QUERY_TIMEOUT,
+        );
         match out {
-            Ok(o) if o.status.success() => {
+            Some(o) if o.status.success() => {
                 println!("cola autostart: enabled at {RUN_KEY}");
                 println!("  {}", String::from_utf8_lossy(&o.stdout).trim());
             }
