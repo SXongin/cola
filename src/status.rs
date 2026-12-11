@@ -110,7 +110,9 @@ pub struct ClientProcess {
 /// The registered boot-time launcher, as far as it can be read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutostartStatus {
-    pub registered: bool,
+    /// `None` when the registration query could not answer (a timed-out
+    /// `reg query` on Windows) — never reported as "not registered".
+    pub registered: Option<bool>,
     pub active: bool,
     /// The binary the installed supervisor would start.
     pub binary: Option<PathBuf>,
@@ -438,13 +440,18 @@ fn running_line(s: &Status) -> String {
 }
 
 fn autostart_line(a: &AutostartStatus) -> String {
-    if !a.registered {
-        return "✗ 未注册".to_string();
-    }
-    let state = if a.active { "active" } else { "inactive" };
-    match &a.binary {
-        Some(p) => format!("✅ 已注册 ({state}) → {}", p.display()),
-        None => format!("✅ 已注册 ({state})"),
+    match a.registered {
+        // The query could not answer: say so instead of claiming "not
+        // registered" (ADR-0081's fast snapshot must still be honest).
+        None => "? 未知（自启动状态查询超时）".to_string(),
+        Some(false) => "✗ 未注册".to_string(),
+        Some(true) => {
+            let state = if a.active { "active" } else { "inactive" };
+            match &a.binary {
+                Some(p) => format!("✅ 已注册 ({state}) → {}", p.display()),
+                None => format!("✅ 已注册 ({state})"),
+            }
+        }
     }
 }
 
@@ -704,7 +711,7 @@ async fn doctor_checks(
         // A registration exists but its executable could not be read (a
         // malformed unit/plist/Run value): the requested check must still
         // report, as a warning, rather than vanish from the list.
-        None if crate::autostart::is_registered() => checks.push(Check::warn(
+        None if matches!(crate::autostart::is_registered(), Some(true)) => checks.push(Check::warn(
             "自启动二进制",
             "已注册，但无法从注册中解析出可执行路径".to_string(),
         )),
@@ -1227,22 +1234,53 @@ fn multiple_servers_check(server: Option<&ServerStatus>) -> Check {
     }
 }
 
-/// Whether `opencode` is available where cola would spawn it — the PATH the
-/// autostart supervisor gives the daemon when one is registered, else the
-/// caller's (ADR-0013; issue #717).
+/// Whether `opencode` is available where cola would spawn it — the running
+/// daemon's own PATH when it is up, else the registered supervisor's effective
+/// PATH, else the caller's (ADR-0013; issue #717).
 fn opencode_binary_check() -> Check {
-    binary_check_for(crate::autostart::supervisor_path(), std::env::var_os("PATH"))
+    binary_check_for(opencode_daemon_path(), std::env::var_os("PATH"))
 }
 
-/// The opencode row over explicit supervisor and caller PATHs, so the
+/// A PATH the daemon would search, plus where that fact came from (the report
+/// names it, so a mismatch is diagnosable).
+struct DaemonPath {
+    value: String,
+    label: &'static str,
+}
+
+/// The PATH the daemon that would spawn `opencode` actually has. A live daemon's
+/// environment is definitive — it already has any `EnvironmentFile=` applied,
+/// which no static read of the unit can see. When no daemon is running, the
+/// registered supervisor's merged unit view is the best available answer.
+fn opencode_daemon_path() -> Option<DaemonPath> {
+    if let Some(value) = crate::running_daemon_pid()
+        .and_then(crate::process::environ)
+        .and_then(|env| {
+            env.into_iter()
+                .rev()
+                .find_map(|kv| kv.strip_prefix("PATH=").map(str::to_string))
+        })
+    {
+        return Some(DaemonPath {
+            value,
+            label: "运行中 daemon 的 PATH",
+        });
+    }
+    crate::autostart::supervisor_path().map(|value| DaemonPath {
+        value,
+        label: "自启动 PATH",
+    })
+}
+
+/// The opencode row over an explicit daemon PATH and the caller's PATH, so the
 /// distinction is unit-testable without touching `$HOME` or the environment.
 ///
-/// The supervisor's PATH is the one that matters: the daemon runs under the
-/// unit's snapshotted `Environment=PATH=` (Linux) or launchd's default (macOS),
-/// so a binary only the invoking shell can see would pass here and still fail
-/// at the first prompt — the false green this check exists to catch.
-fn binary_check_for(supervisor_path: Option<String>, caller_path: Option<std::ffi::OsString>) -> Check {
-    let Some(supervisor_path) = supervisor_path else {
+/// The daemon's PATH is the one that matters: the daemon runs under the unit's
+/// snapshotted `Environment=PATH=` (Linux) or launchd's default (macOS), so a
+/// binary only the invoking shell can see would pass here and still fail at the
+/// first prompt — the false green this check exists to catch.
+fn binary_check_for(daemon_path: Option<DaemonPath>, caller_path: Option<std::ffi::OsString>) -> Check {
+    let Some(daemon_path) = daemon_path else {
         return match which_opencode_in(caller_path.as_deref()) {
             Some(p) => Check::pass("opencode 二进制", p.display().to_string()),
             None => Check::warn(
@@ -1251,11 +1289,11 @@ fn binary_check_for(supervisor_path: Option<String>, caller_path: Option<std::ff
             ),
         };
     };
-    let searched = std::ffi::OsStr::new(&supervisor_path);
+    let searched = std::ffi::OsStr::new(&daemon_path.value);
     let mismatch = caller_path.as_deref() != Some(searched);
     match which_opencode_in(Some(searched)) {
         Some(p) => {
-            let mut detail = format!("{}（自启动 PATH：{supervisor_path}）", p.display());
+            let mut detail = format!("{}（{}：{}）", p.display(), daemon_path.label, daemon_path.value);
             if mismatch {
                 detail.push_str("；当前 shell 的 PATH 不同");
             }
@@ -1263,7 +1301,8 @@ fn binary_check_for(supervisor_path: Option<String>, caller_path: Option<std::ff
         }
         None => {
             let mut detail = format!(
-                "自启动 PATH 中未找到 `opencode`（eager/lazy 启动会失败；attach 到已有服务器不受影响）；搜索的是 {supervisor_path}"
+                "{} 中未找到 `opencode`（eager/lazy 启动会失败；attach 到已有服务器不受影响）；搜索的是 {}",
+                daemon_path.label, daemon_path.value
             );
             // The dangerous half: the shell finds it but the daemon will not.
             if let Some(p) = which_opencode_in(caller_path.as_deref()) {
@@ -1386,7 +1425,7 @@ mod tests {
             channel: "github".into(),
             running_pid: Some(4321),
             autostart: AutostartStatus {
-                registered: true,
+                registered: Some(true),
                 active: true,
                 binary: Some(PathBuf::from("/usr/local/bin/cola")),
             },
@@ -1442,7 +1481,7 @@ mod tests {
         let s = Status {
             running_pid: None,
             autostart: AutostartStatus {
-                registered: false,
+                registered: Some(false),
                 active: false,
                 binary: None,
             },
@@ -1459,6 +1498,24 @@ mod tests {
         assert!(text.contains("✗ 未认领"));
         assert!(text.contains("未找到"));
         assert!(text.contains("未发现共享服务器"));
+    }
+
+    /// A registration query that timed out must read as unknown, not as
+    /// "not registered" (#716's acceptance; a Windows `reg query` timeout).
+    #[test]
+    fn an_unanswered_autostart_query_reads_as_unknown() {
+        let s = Status {
+            autostart: AutostartStatus {
+                registered: None,
+                active: false,
+                binary: None,
+            },
+            ..sample_status()
+        };
+        let text = render(&s);
+        assert!(text.contains("未知"), "{}", text);
+        assert!(!text.contains("✗ 未注册"), "{}", text);
+        assert!(render_json(&s)["autostart"]["registered"].is_null());
     }
 
     #[tokio::test]
@@ -2676,7 +2733,10 @@ generation = "v2"
         make_executable(&bin);
 
         let check = binary_check_for(
-            Some("/nonexistent/cola-unit-path".to_string()),
+            Some(DaemonPath {
+                value: "/nonexistent/cola-unit-path".to_string(),
+                label: "自启动 PATH",
+            }),
             Some(dir.path().as_os_str().to_owned()),
         );
         assert_eq!(check.status, CheckStatus::Warn);
@@ -2701,7 +2761,10 @@ generation = "v2"
 
         let unit_path = dir.path().display().to_string();
         let check = binary_check_for(
-            Some(unit_path.clone()),
+            Some(DaemonPath {
+                value: unit_path.clone(),
+                label: "自启动 PATH",
+            }),
             Some(std::ffi::OsString::from("/nonexistent/caller-path")),
         );
         assert_eq!(check.status, CheckStatus::Pass);
@@ -2732,6 +2795,27 @@ generation = "v2"
         let check = binary_check_for(None, Some(std::ffi::OsString::from("/nonexistent/caller-path")));
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.detail.contains("`opencode`"), "{}", check.detail);
+    }
+
+    #[test]
+    fn binary_check_names_where_the_searched_path_came_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(OPENCODE_BIN_NAMES[0]);
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        make_executable(&bin);
+        let check = binary_check_for(
+            Some(DaemonPath {
+                value: dir.path().display().to_string(),
+                label: "运行中 daemon 的 PATH",
+            }),
+            Some(std::ffi::OsString::from("/nonexistent/caller-path")),
+        );
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert!(
+            check.detail.contains("运行中 daemon 的 PATH"),
+            "the report names the source: {}",
+            check.detail
+        );
     }
 
     /// The lookup must accept a PATH parsed out of a systemd unit, not just a
