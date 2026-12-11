@@ -631,7 +631,7 @@ mod tests {
 
     mod quote {
 
-        use super::super::quote::{view_image_keys, view_text};
+        use super::super::quote::quoted_view;
 
         /// The rendered view is read as prose in document order; a control's labels
         /// and the header (a state line) never leak into the quote.
@@ -651,7 +651,7 @@ mod tests {
                 ] }
             });
             assert_eq!(
-                view_text(&view).as_deref(),
+                quoted_view(&view).text.as_deref(),
                 Some("### 结论\n> 引用块\n第二段\n[图片]")
             );
         }
@@ -669,7 +669,7 @@ mod tests {
                     ] }
                 ]
             });
-            assert_eq!(view_text(&view).as_deref(), Some("旧卡正文"));
+            assert_eq!(quoted_view(&view).text.as_deref(), Some("旧卡正文"));
         }
 
         /// Container elements (a `column_set`, a collapsed panel) keep their prose in
@@ -688,7 +688,7 @@ mod tests {
                     ] }
                 ] }
             });
-            assert_eq!(view_text(&view).as_deref(), Some("左栏\n右栏\n折叠内"));
+            assert_eq!(quoted_view(&view).text.as_deref(), Some("左栏\n右栏\n折叠内"));
         }
 
         /// A Card JSON 1.0 `fields` row carries its prose under each field's `text`.
@@ -702,19 +702,32 @@ mod tests {
                     ] }
                 ]
             });
-            assert_eq!(view_text(&view).as_deref(), Some("**负责人**\n张三"));
+            assert_eq!(quoted_view(&view).text.as_deref(), Some("**负责人**\n张三"));
         }
 
         #[test]
         fn view_text_is_none_when_there_is_no_prose() {
             assert_eq!(
-                view_text(&serde_json::json!({
+                quoted_view(&serde_json::json!({
                     "schema": "2.0",
                     "header": { "title": { "tag": "plain_text", "content": "✍️ responding" } },
                     "body": { "elements": [] }
-                })),
+                }))
+                .text,
                 None
             );
+        }
+
+        /// A schema-2.0 view without a `body` is not a card body: walking the
+        /// envelope would read the header, which a quote never includes.
+        #[test]
+        fn a_two_point_oh_view_without_a_body_reads_nothing() {
+            let view = serde_json::json!({
+                "schema": "2.0",
+                "header": { "title": { "tag": "plain_text", "content": "标题不是正文" } }
+            });
+            assert_eq!(quoted_view(&view).text, None);
+            assert!(quoted_view(&view).image_keys.is_empty());
         }
 
         /// An image element names both the marker and the key a quote downloads; a
@@ -733,8 +746,8 @@ mod tests {
                     { "tag": "select_img", "img_key": "img_control" }
                 ] }
             });
-            assert_eq!(view_image_keys(&view), vec!["img_a", "img_b"]);
-            assert_eq!(view_text(&view).as_deref(), Some("[图片]\n[图片]"));
+            assert_eq!(quoted_view(&view).image_keys, vec!["img_a", "img_b"]);
+            assert_eq!(quoted_view(&view).text.as_deref(), Some("[图片]\n[图片]"));
         }
     }
 
