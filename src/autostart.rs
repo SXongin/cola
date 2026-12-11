@@ -143,7 +143,11 @@ pub(crate) fn supervisor_owns(pid: i32) -> bool {
 /// independent of whether a *supervisor restart* is available (Windows' Run key
 /// has none). `cola status` reports this; `restart` uses
 /// [`supervisor_restart_command`] instead.
-pub(crate) fn is_registered() -> bool {
+///
+/// `None` means the question could not be answered: the Linux/macOS checks are
+/// file reads, but Windows shells out to `reg query`, whose timeout must read
+/// as "unknown", never "not registered".
+pub(crate) fn is_registered() -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
         linux::is_registered()
@@ -158,7 +162,7 @@ pub(crate) fn is_registered() -> bool {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        false
+        Some(false)
     }
 }
 
@@ -296,31 +300,61 @@ mod linux {
     }
 
     /// Whether the user unit is installed (its file exists).
-    pub(super) fn is_registered() -> bool {
-        unit_path().exists()
+    pub(super) fn is_registered() -> Option<bool> {
+        Some(unit_path().exists())
     }
 
     /// systemd's default `PATH` when a unit sets none. `cola autostart enable`
     /// always writes one, so this only covers a hand-written unit.
     const SYSTEMD_DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-    /// The PATH the installed unit gives the daemon (its `Environment=PATH=`),
-    /// or systemd's default when the unit sets none. `None` when no unit is
-    /// installed — the caller's PATH then applies.
+    /// The PATH the installed unit gives the daemon. The merged unit view from
+    /// systemd itself is authoritative — it includes drop-ins, which a parse of
+    /// the file `enable` wrote would miss. `None` when no unit is installed (the
+    /// caller's PATH then applies).
     pub(super) fn supervisor_path() -> Option<String> {
         let path = unit_path();
         if !path.exists() {
             return None;
         }
-        match std::fs::read_to_string(&path) {
-            Ok(content) => {
-                Some(parse_environment_path(&content).unwrap_or_else(|| SYSTEMD_DEFAULT_PATH.to_string()))
-            }
-            // A present-but-unreadable unit is still a supervisor: assume
-            // systemd's default rather than falling back to the caller's PATH,
-            // which would re-open the false green this check exists to catch.
-            Err(_) => Some(SYSTEMD_DEFAULT_PATH.to_string()),
+        match systemd_environment_path() {
+            // The merged unit sets a PATH.
+            Some(Some(env_path)) => Some(env_path),
+            // The merged unit sets none: systemd's default applies.
+            Some(None) => Some(SYSTEMD_DEFAULT_PATH.to_string()),
+            // No systemd user session to ask: fall back to the file we wrote,
+            // or systemd's default if it is unreadable or sets no PATH. Never
+            // the caller's PATH — that is the false green this check catches.
+            None => Some(
+                std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|content| parse_environment_path(&content))
+                    .unwrap_or_else(|| SYSTEMD_DEFAULT_PATH.to_string()),
+            ),
         }
+    }
+
+    /// The merged unit's `PATH` as systemd reports it (drop-ins included):
+    /// `Some(Some(path))` when it sets one, `Some(None)` when it sets none, and
+    /// the outer `None` when the query cannot run or times out. `systemctl show`
+    /// reflects the loaded unit configuration; `EnvironmentFile=` contents are
+    /// read at exec time and are not part of this property.
+    fn systemd_environment_path() -> Option<Option<String>> {
+        let out = crate::process::output_with_deadline(
+            "systemctl",
+            &["--user", "show", UNIT_NAME, "--property=Environment", "--value"],
+            SUPERVISOR_QUERY_TIMEOUT,
+        )?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Some(
+            split_environment_assignments(text.trim())
+                .into_iter()
+                .filter_map(|assignment| assignment.strip_prefix("PATH=").map(str::to_string))
+                .next_back(),
+        )
     }
 
     /// Whether systemd owns `pid`: the unit stamps `INVOCATION_ID` into every
@@ -623,8 +657,8 @@ mod macos {
     }
 
     /// Whether the LaunchAgent plist is installed (its file exists).
-    pub(super) fn is_registered() -> bool {
-        plist_path().exists()
+    pub(super) fn is_registered() -> Option<bool> {
+        Some(plist_path().exists())
     }
 
     /// launchd's default `PATH` for an agent that sets none. The plist we write
@@ -858,13 +892,15 @@ mod windows {
     }
 
     /// Whether the `Run`-key value exists (the same `reg query` `status` uses).
-    pub(super) fn is_registered() -> bool {
+    /// A query that cannot run or times out is `None` (unknown); an exit status
+    /// the registry itself reports is a definite answer.
+    pub(super) fn is_registered() -> Option<bool> {
         crate::process::output_with_deadline(
             "reg",
             &["query", RUN_KEY, "/v", VALUE],
             SUPERVISOR_QUERY_TIMEOUT,
         )
-        .is_some_and(|o| o.status.success())
+        .map(|o| o.status.success())
     }
 
     pub(super) fn status() -> anyhow::Result<()> {
@@ -878,7 +914,8 @@ mod windows {
                 println!("cola autostart: enabled at {RUN_KEY}");
                 println!("  {}", String::from_utf8_lossy(&o.stdout).trim());
             }
-            _ => println!("cola autostart: not installed ({VALUE} absent from {RUN_KEY})"),
+            Some(_) => println!("cola autostart: not installed ({VALUE} absent from {RUN_KEY})"),
+            None => println!("cola autostart: could not query `reg query` (timed out)"),
         }
         Ok(())
     }
