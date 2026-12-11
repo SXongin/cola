@@ -92,14 +92,26 @@ pub(crate) fn supervisor_stop_command() -> Option<String> {
     }
 }
 
-/// The PATH a registered autostart supervisor gives the daemon when it starts
-/// it, or `None` when nothing is registered and the caller's PATH applies.
+/// The PATH a registered autostart supervisor gives the daemon, as far as it
+/// can be established.
 ///
 /// `cola doctor` must search THIS path for `opencode`, not the invoking shell's
 /// (issue #717): the daemon runs under the unit's snapshotted
 /// `Environment=PATH=` (Linux) or launchd's default (macOS), so a binary that
 /// only the shell can see is exactly the false green the check exists to catch.
-pub(crate) fn supervisor_path() -> Option<String> {
+pub(crate) enum SupervisorPath {
+    /// Nothing is registered: the caller's PATH applies.
+    NotRegistered,
+    /// The PATH the registered supervisor gives the daemon.
+    Known(String),
+    /// A registration exists but its merged PATH could not be read. `base` is
+    /// its file's own `Environment=PATH=`, for the report only — a drop-in may
+    /// override it, so it must not decide the check.
+    Unknown { base: Option<String> },
+}
+
+/// See [`SupervisorPath`].
+pub(crate) fn supervisor_path() -> SupervisorPath {
     #[cfg(target_os = "linux")]
     {
         linux::supervisor_path()
@@ -112,7 +124,7 @@ pub(crate) fn supervisor_path() -> Option<String> {
     {
         // Windows' Run key inherits the user's environment; the caller's PATH
         // is the one the daemon gets.
-        None
+        SupervisorPath::NotRegistered
     }
 }
 
@@ -167,12 +179,12 @@ pub(crate) fn is_registered() -> Option<bool> {
 }
 
 /// Whether the registered supervisor currently runs the unit: systemd
-/// `active`/`activating`/`reloading`, or a loaded launchd agent. `autostart
-/// disable` uses this to stop an instance that never took the Singleton Lock:
-/// still starting up (the lock comes after config/log setup) or crash-looping,
-/// which the lock-holder definition of "running" misses. Always `false` when
-/// no supervisor exists for this platform (ADR-0039 update).
-pub(crate) fn supervisor_is_active() -> bool {
+/// `active`/`activating`/`reloading`, or a loaded launchd agent. `None` when the
+/// query could not answer within its bound — `cola status` reports that as
+/// unknown, and `stop` treats it as "maybe active" (stopping an inactive unit
+/// is harmless; skipping a running one is not). Always `Some(false)` when no
+/// supervisor exists for this platform (ADR-0039 update).
+pub(crate) fn supervisor_is_active() -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
         linux::supervisor_is_active()
@@ -183,7 +195,7 @@ pub(crate) fn supervisor_is_active() -> bool {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        false
+        Some(false)
     }
 }
 
@@ -310,27 +322,27 @@ mod linux {
 
     /// The PATH the installed unit gives the daemon. The merged unit view from
     /// systemd itself is authoritative — it includes drop-ins, which a parse of
-    /// the file `enable` wrote would miss. `None` when no unit is installed (the
-    /// caller's PATH then applies).
-    pub(super) fn supervisor_path() -> Option<String> {
+    /// the file `enable` wrote would miss. When that view cannot be read, the
+    /// base file is NOT used to decide: a drop-in may override it, so the answer
+    /// is unknown (the caller's PATH is likewise never searched while a unit is
+    /// installed).
+    pub(super) fn supervisor_path() -> SupervisorPath {
         let path = unit_path();
         if !path.exists() {
-            return None;
+            return SupervisorPath::NotRegistered;
         }
         match systemd_environment_path() {
             // The merged unit sets a PATH.
-            Some(Some(env_path)) => Some(env_path),
+            Some(Some(env_path)) => SupervisorPath::Known(env_path),
             // The merged unit sets none: systemd's default applies.
-            Some(None) => Some(SYSTEMD_DEFAULT_PATH.to_string()),
-            // No systemd user session to ask: fall back to the file we wrote,
-            // or systemd's default if it is unreadable or sets no PATH. Never
-            // the caller's PATH — that is the false green this check catches.
-            None => Some(
-                std::fs::read_to_string(&path)
+            Some(None) => SupervisorPath::Known(SYSTEMD_DEFAULT_PATH.to_string()),
+            // Report the base file's PATH for diagnosis only; it may be
+            // overridden by a drop-in, so the check must warn, not pass.
+            None => SupervisorPath::Unknown {
+                base: std::fs::read_to_string(&path)
                     .ok()
-                    .and_then(|content| parse_environment_path(&content))
-                    .unwrap_or_else(|| SYSTEMD_DEFAULT_PATH.to_string()),
-            ),
+                    .and_then(|content| parse_environment_path(&content)),
+            },
         }
     }
 
@@ -493,14 +505,14 @@ mod linux {
     /// Whether systemd has the unit active or activating. The printed state is
     /// authoritative — `is-active`'s exit status for an activating unit is not
     /// stable across versions — and a query that cannot run or does not answer
-    /// within [`SUPERVISOR_QUERY_TIMEOUT`] reads as not active.
-    pub(super) fn supervisor_is_active() -> bool {
-        crate::process::output_with_deadline(
+    /// within [`SUPERVISOR_QUERY_TIMEOUT`] is `None` (unknown), never `false`.
+    pub(super) fn supervisor_is_active() -> Option<bool> {
+        let out = crate::process::output_with_deadline(
             "systemctl",
             &["--user", "is-active", UNIT_NAME],
             SUPERVISOR_QUERY_TIMEOUT,
-        )
-        .is_some_and(|o| parse_is_active(&o.stdout))
+        )?;
+        Some(parse_is_active(&out.stdout))
     }
 
     fn parse_is_active(stdout: &[u8]) -> bool {
@@ -666,10 +678,14 @@ mod macos {
     /// gets — not the login shell's.
     const LAUNCHD_DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
-    /// The PATH the installed agent gives the daemon. `None` when no plist is
-    /// installed — the caller's PATH then applies.
-    pub(super) fn supervisor_path() -> Option<String> {
-        plist_path().exists().then(|| LAUNCHD_DEFAULT_PATH.to_string())
+    /// The PATH the installed agent gives the daemon. `NotRegistered` when no
+    /// plist is installed — the caller's PATH then applies.
+    pub(super) fn supervisor_path() -> SupervisorPath {
+        if plist_path().exists() {
+            SupervisorPath::Known(LAUNCHD_DEFAULT_PATH.to_string())
+        } else {
+            SupervisorPath::NotRegistered
+        }
     }
 
     /// Whether launchd owns `pid`: a job process carries its label in
@@ -790,15 +806,15 @@ mod macos {
 
     /// Whether launchd has the agent loaded — `launchctl print` succeeding is
     /// the same check `status` reports as "loaded". A query that cannot run or
-    /// does not answer within [`SUPERVISOR_QUERY_TIMEOUT`] reads as not loaded.
-    pub(super) fn supervisor_is_active() -> bool {
+    /// does not answer within [`SUPERVISOR_QUERY_TIMEOUT`] is `None` (unknown).
+    pub(super) fn supervisor_is_active() -> Option<bool> {
         let target = format!("gui/{}/{}", uid(), LABEL);
-        crate::process::output_with_deadline(
+        let out = crate::process::output_with_deadline(
             "launchctl",
             &["print", target.as_str()],
             SUPERVISOR_QUERY_TIMEOUT,
-        )
-        .is_some_and(|o| o.status.success())
+        )?;
+        Some(out.status.success())
     }
 
     /// Parse the first `ProgramArguments` string (the executable) from the

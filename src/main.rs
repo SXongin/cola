@@ -604,7 +604,13 @@ pub(crate) fn stop_supervised_without_holder() -> anyhow::Result<bool> {
     let Some(cmd) = autostart::supervisor_stop_command() else {
         return Ok(false); // no registration: nothing to stop outside the lock
     };
-    stop_supervised_without_holder_at(&lock_file_path(), Some(&cmd), autostart::supervisor_is_active())
+    stop_supervised_without_holder_at(
+        &lock_file_path(),
+        Some(&cmd),
+        // Unknown counts as "maybe active": stopping an inactive unit is
+        // harmless, while skipping a crash-looping one leaves it running.
+        autostart::supervisor_is_active() != Some(false),
+    )
 }
 
 /// [`stop_supervised_without_holder`] with the lock path, supervisor command,
