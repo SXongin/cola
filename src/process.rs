@@ -128,26 +128,57 @@ pub fn terminate(pid: i32) -> anyhow::Result<()> {
 /// reaped). Supervisor state queries (`systemctl --user is-active`,
 /// `launchctl print`) go through this, because a wedged user manager must read
 /// as unknown rather than hang `cola status`/`doctor` (ADR-0081, issue #716).
+///
+/// Output is captured into a regular file, not a pipe: once the direct child
+/// exits, a descendant that inherited the handle cannot keep the read open —
+/// a pipe drain would wait for that descendant with no deadline at all.
 pub(crate) fn output_with_deadline(
     program: &str,
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
-    use std::process::{Command, Stdio};
+    use std::io::{Read, Seek, SeekFrom};
+    use std::process::{Command, Output, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    let mut child = Command::new(program)
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let path = std::env::temp_dir().join(format!(
+        "cola-query-{}-{}-{}.out",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .ok()?;
+    let Ok(writer) = file.try_clone() else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    let mut child = match Command::new(program)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(writer))
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+    {
+        Ok(child) => child,
+        Err(_) => {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+    };
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            // `try_wait` reaped the child and cached the status; draining its
-            // piped stdout now reads only what it wrote before exiting.
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => break status,
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
@@ -156,10 +187,24 @@ pub(crate) fn output_with_deadline(
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = std::fs::remove_file(&path);
                 return None;
             }
         }
-    }
+    };
+    let mut stdout = Vec::new();
+    let mut reader = file;
+    let read = reader
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| reader.read_to_end(&mut stdout));
+    drop(reader);
+    let _ = std::fs::remove_file(&path);
+    read.ok()?;
+    Some(Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 /// Force-kill a process (SIGKILL on unix). No-op on Windows, where
@@ -259,5 +304,29 @@ mod tests {
                 .is_none(),
             "a missing program is unknown, not a panic"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_with_deadline_does_not_wait_for_a_descendant_holding_stdout() {
+        // The direct child exits immediately after starting a background
+        // process that inherits stdout. Draining a pipe would block until that
+        // descendant exits; the file capture returns as soon as the direct
+        // child is gone.
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("sleep 30 & echo $! > {}; printf started", pidfile.display());
+        let started = std::time::Instant::now();
+        let out = output_with_deadline("sh", &["-c", &script], std::time::Duration::from_secs(5))
+            .expect("the direct child answered");
+        assert_eq!(out.stdout, b"started");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the descendant must not extend the bound: {:?}",
+            started.elapsed()
+        );
+        if let Ok(pid) = std::fs::read_to_string(&pidfile) {
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        }
     }
 }
