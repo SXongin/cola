@@ -297,6 +297,50 @@ async fn reply_to_a_card_quotes_the_rendered_body() {
     assert_eq!(*platform.card_view_reads.lock().unwrap(), vec!["om_card_parent"]);
 }
 
+/// A failed rendered-view read keeps the pre-change degrade: the parent becomes
+/// the per-type placeholder, never raw card JSON, and the user's text still
+/// reaches the model.
+#[tokio::test]
+async fn reply_to_a_card_degrades_when_the_view_read_fails() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    let prompt_calls = backend.prompt_calls.clone();
+    let platform = Arc::new(RecordingPlatform::new());
+    platform.quoted_messages.lock().unwrap().insert(
+        "om_card_parent".into(),
+        crate::feishu::client::FeishuMessage {
+            msg_type: "interactive".into(),
+            content: r#"{"json_card":"{\"schema\":\"2.0\",\"body\":{\"id\":\"_1\",\"property\":{\"elements\":[]}}}"}"#.into(),
+            mentions: vec![],
+        },
+    );
+    platform
+        .fail_card_view_transport_count
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let app = Arc::new(App::new(cfg, Arc::new(backend), platform).unwrap());
+
+    app.handle_message(crate::bridge::IncomingMessage {
+        message_id: "msg_reply".into(),
+        chat_id: "chat_1".into(),
+        chat_type: "p2p".into(),
+        thread_id: None,
+        parent_id: Some("om_card_parent".into()),
+        text: "继续".into(),
+        images: vec![],
+        files: vec![],
+        omitted: vec![],
+        requester_open_id: Some(TEST_HOST.into()),
+    })
+    .await;
+
+    assert_eq!(
+        *prompt_calls.lock().await,
+        vec!["[引用消息]:\n[其他消息]\n\n继续".to_string()]
+    );
+}
+
 /// A reply to an IMAGE message downloads the quoted image and attaches it as
 /// an Image Attachment (prompt_files > 0).
 #[tokio::test]
