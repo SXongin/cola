@@ -139,25 +139,8 @@ pub(crate) fn output_with_deadline(
 ) -> Option<std::process::Output> {
     use std::io::{Read, Seek, SeekFrom};
     use std::process::{Command, Output, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    let path = std::env::temp_dir().join(format!(
-        "cola-query-{}-{}-{}.out",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    ));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .ok()?;
+    let (file, path) = private_temp_file()?;
     let Ok(writer) = file.try_clone() else {
         let _ = std::fs::remove_file(&path);
         return None;
@@ -205,6 +188,34 @@ pub(crate) fn output_with_deadline(
         stdout,
         stderr: Vec::new(),
     })
+}
+
+/// A fresh, owner-only temp file for one query's captured output. The captured
+/// bytes can include a unit's `Environment=` secrets (`systemctl show`), so the
+/// file must never be readable by another local account while it exists: created
+/// `0600` on Unix, in the platform temp directory (per-user on Windows).
+fn private_temp_file() -> Option<(std::fs::File, std::path::PathBuf)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let path = std::env::temp_dir().join(format!(
+        "cola-query-{}-{}-{}.out",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&path).ok().map(|file| (file, path))
 }
 
 /// Force-kill a process (SIGKILL on unix). No-op on Windows, where
@@ -328,5 +339,19 @@ mod tests {
         if let Ok(pid) = std::fs::read_to_string(&pidfile) {
             let _ = std::process::Command::new("kill").arg(pid.trim()).status();
         }
+    }
+
+    /// The captured output can hold a unit's `Environment=` secrets, so the
+    /// file must not be readable by another local account while it exists.
+    #[cfg(unix)]
+    #[test]
+    fn the_query_capture_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (file, path) = private_temp_file().expect("a temp file");
+        let mode = file.metadata().unwrap().permissions().mode();
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode & 0o077, 0, "group/other bits: {:o}", mode & 0o777);
     }
 }
