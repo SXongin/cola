@@ -324,9 +324,11 @@ mod linux {
     /// systemd itself is authoritative — it includes drop-ins, which a parse of
     /// the file `enable` wrote would miss. `EnvironmentFile=` values are applied
     /// at exec time and override `Environment=`, so any such file makes the
-    /// effective PATH unknowable here: report unknown rather than guess. When
-    /// the view cannot be read at all, the answer is likewise unknown; the
-    /// caller's PATH is never searched while a unit is installed.
+    /// effective PATH unknowable here: report unknown rather than guess. A unit
+    /// that sets no PATH inherits the user manager's environment, and only when
+    /// the manager defines none does systemd's built-in default apply. When a
+    /// query cannot answer, the result is unknown; the caller's PATH is never
+    /// searched while a unit is installed.
     pub(super) fn supervisor_path() -> SupervisorPath {
         let path = unit_path();
         if !path.exists() {
@@ -344,10 +346,36 @@ mod linux {
         match systemd_environment_path() {
             // The merged unit sets a PATH.
             Some(Some(env_path)) => SupervisorPath::Known(env_path),
-            // The merged unit sets none: systemd's default applies.
-            Some(None) => SupervisorPath::Known(SYSTEMD_DEFAULT_PATH.to_string()),
+            // The unit sets none: the service inherits the user manager's
+            // environment (e.g. `systemctl --user set-environment PATH=…`),
+            // and only then systemd's built-in default. Ask the manager.
+            Some(None) => match manager_environment_path() {
+                Some(Some(manager_path)) => SupervisorPath::Known(manager_path),
+                Some(None) => SupervisorPath::Known(SYSTEMD_DEFAULT_PATH.to_string()),
+                None => SupervisorPath::Unknown { base: base() },
+            },
             None => SupervisorPath::Unknown { base: base() },
         }
+    }
+
+    /// The user manager's own `PATH` (`systemctl --user show-environment`). A
+    /// unit with no explicit PATH inherits it, so it is the service's effective
+    /// PATH. `Some(None)` means the manager defines none (systemd's built-in
+    /// default applies); the outer `None` means the query could not answer.
+    fn manager_environment_path() -> Option<Option<String>> {
+        let out = crate::process::output_with_deadline(
+            "systemctl",
+            &["--user", "show-environment"],
+            SUPERVISOR_QUERY_TIMEOUT,
+        )?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Some(
+            text.lines()
+                .find_map(|line| line.strip_prefix("PATH=").map(str::to_string)),
+        )
     }
 
     /// Whether the unit reads any `EnvironmentFile=` (listed by systemd,
