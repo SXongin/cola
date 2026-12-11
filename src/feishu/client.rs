@@ -1037,8 +1037,11 @@ impl Client {
 
     /// Fetch a message by id (`GET /im/v1/messages/{id}`), returning the fields
     /// cola needs for quote injection. `card_msg_content_type=raw_card_content`
-    /// keeps the raw card JSON (so interactive cards yield extractable text)
-    /// instead of a template that discards the content.
+    /// keeps card internals instead of a template, and Feishu documents the
+    /// parameter as inert for every other `msg_type` — but a Card JSON 2.0
+    /// card comes back as the CardKit wrapper (`{"json_card": …}`), not
+    /// readable prose. A quoting caller therefore falls back to
+    /// [`Self::get_card_view`] when this text is empty (#1302).
     ///
     /// Requires the `im:message` permission. Any failure (missing permission,
     /// deleted message) surfaces as an error; callers degrade to text-only.
@@ -1094,10 +1097,12 @@ impl Client {
     /// rejected (`unknown property: id`).
     ///
     /// The durable reap (ADR-0063, #434 acceptance feedback) reads a card this
-    /// way to keep the card's existing body while it restamps the header.
-    /// Requires the `im:message` permission. Any failure (missing permission,
-    /// deleted message, a non-card message, unparseable content) surfaces as an
-    /// error; the reap degrades to its bare ending, never to a guess.
+    /// way to keep the card's existing body while it restamps the header;
+    /// Quoted Context reads it when a card's raw form is the unreadable
+    /// CardKit wrapper (#1302). Requires the `im:message` permission. Any
+    /// failure (missing permission, deleted message, a non-card message,
+    /// unparseable content) surfaces as an error; the reap degrades to its bare
+    /// ending, never to a guess, and a quote degrades to text-only.
     pub async fn get_card_view(&self, message_id: &str) -> crate::error::Result<serde_json::Value> {
         let text = self
             .send_with_token(

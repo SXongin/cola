@@ -211,7 +211,8 @@ async fn reply_injects_quoted_parent_text() {
             }],
         },
     );
-    let app = Arc::new(App::new(cfg, Arc::new(backend), Arc::new(platform)).unwrap());
+    let platform = Arc::new(platform);
+    let app = Arc::new(App::new(cfg, Arc::new(backend), platform.clone()).unwrap());
 
     app.handle_message(crate::bridge::IncomingMessage {
         message_id: "msg_reply".into(),
@@ -234,6 +235,66 @@ async fn reply_injects_quoted_parent_text() {
     );
     // The text parent carries no images.
     assert_eq!(*prompt_files.lock().await, vec![0]);
+    // Only a card's raw form is unreadable; a text parent never pays the
+    // second read.
+    assert!(platform.card_view_reads.lock().unwrap().is_empty());
+}
+
+/// Quoting a Card JSON 2.0 message recovers its prose from the rendered view.
+/// `raw_card_content` returns the CardKit wrapper, which reads as
+/// `[其他消息]`; the quote fetch takes one follow-up `user_card_content` read
+/// (#1302).
+#[tokio::test]
+async fn reply_to_a_card_quotes_the_rendered_body() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    let prompt_calls = backend.prompt_calls.clone();
+    let platform = Arc::new(RecordingPlatform::new());
+    platform.quoted_messages.lock().unwrap().insert(
+        "om_card_parent".into(),
+        crate::feishu::client::FeishuMessage {
+            msg_type: "interactive".into(),
+            // The real `raw_card_content` shape: the card is wrapped in a
+            // CardKit `json_card` string the extractor cannot walk.
+            content: r#"{"json_card":"{\"schema\":\"2.0\",\"body\":{\"id\":\"_1\",\"property\":{\"elements\":[]}}}"}"#.into(),
+            mentions: vec![],
+        },
+    );
+    platform.given_card_view(
+        "om_card_parent",
+        serde_json::json!({
+            "schema": "2.0",
+            "header": { "title": { "tag": "plain_text", "content": "✍️ responding" } },
+            "body": { "elements": [
+                { "tag": "markdown", "content": "**改动已合入**" },
+                { "tag": "markdown", "content": "| 文件 | 变更 |" },
+                { "tag": "button", "text": { "tag": "plain_text", "content": "允许" } }
+            ] }
+        }),
+    );
+    let app = Arc::new(App::new(cfg, Arc::new(backend), platform.clone()).unwrap());
+
+    app.handle_message(crate::bridge::IncomingMessage {
+        message_id: "msg_reply".into(),
+        chat_id: "chat_1".into(),
+        chat_type: "p2p".into(),
+        thread_id: None,
+        parent_id: Some("om_card_parent".into()),
+        text: "继续".into(),
+        images: vec![],
+        files: vec![],
+        omitted: vec![],
+        requester_open_id: Some(TEST_HOST.into()),
+    })
+    .await;
+
+    assert_eq!(
+        *prompt_calls.lock().await,
+        vec!["[引用消息]:\n**改动已合入**\n| 文件 | 变更 |\n\n继续".to_string()]
+    );
+    assert_eq!(*platform.card_view_reads.lock().unwrap(), vec!["om_card_parent"]);
 }
 
 /// A reply to an IMAGE message downloads the quoted image and attaches it as

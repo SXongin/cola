@@ -145,8 +145,9 @@ pub trait Platform: Send + Sync {
     /// (`GET /im/v1/messages/{id}?card_msg_content_type=user_card_content`):
     /// the schema-2.0 JSON a PATCH of the same message accepts back. The
     /// durable reap reads it to keep an orphaned card's existing body while it
-    /// restamps the header (ADR-0063, #434 acceptance feedback). Best-effort:
-    /// callers degrade to the bare ending on any error.
+    /// restamps the header (ADR-0063, #434 acceptance feedback); Quoted Context
+    /// reads it when a card's raw form is the unreadable CardKit wrapper
+    /// (#1302). Best-effort: callers degrade to the bare ending on any error.
     async fn get_card_view(&self, message_id: &str) -> Result<Value>;
 
     /// Upload a File Content as a Feishu image and return the reusable
