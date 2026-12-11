@@ -23,14 +23,13 @@ use super::vocab;
 /// the tag of a plain-text *field* (a header, button, panel or image title):
 /// the platform uses one shape for both, so one variant names both.
 ///
-/// `LarkMd` and `Text` are Card JSON 1.0's prose tags; one walker reads both
-/// card generations, so they live here rather than as literals at the caller.
+/// `LarkMd` is Card JSON 1.0's prose tag; one walker reads both generations, so
+/// it lives here rather than as a literal at the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ElementTag {
     Markdown,
     LarkMd,
     PlainText,
-    Text,
     Button,
     Panel,
     ColumnSet,
@@ -58,7 +57,6 @@ impl ElementTag {
             Self::Markdown => "markdown",
             Self::LarkMd => "lark_md",
             Self::PlainText => "plain_text",
-            Self::Text => "text",
             Self::Button => "button",
             Self::Panel => "collapsible_panel",
             Self::ColumnSet => "column_set",
@@ -87,7 +85,6 @@ impl ElementTag {
             "markdown" => Self::Markdown,
             "lark_md" => Self::LarkMd,
             "plain_text" => Self::PlainText,
-            "text" => Self::Text,
             "button" => Self::Button,
             "collapsible_panel" => Self::Panel,
             "column_set" => Self::ColumnSet,
@@ -112,7 +109,7 @@ impl ElementTag {
 
     /// Whether the tag is prose this schema can read as text.
     pub(crate) fn is_prose(self) -> bool {
-        matches!(self, Self::Markdown | Self::LarkMd | Self::PlainText | Self::Text)
+        matches!(self, Self::Markdown | Self::LarkMd | Self::PlainText)
     }
 
     /// Whether the tag is an interactive control (or a container that exists

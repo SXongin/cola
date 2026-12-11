@@ -10,23 +10,36 @@
 use super::element::{self, ElementTag};
 use serde_json::Value;
 
-/// The body's prose in document order, joined by newlines. The header (a
-/// state/title line) and control labels are never part of it — a quoted card
-/// must read as its content, not as its chrome.
-pub(crate) fn view_text(view: &Value) -> Option<String> {
-    let mut rendered = Rendered::default();
-    walk(view.get("body").unwrap_or(view), &mut rendered);
-    let text = rendered.prose.join("\n");
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
+/// What a rendered card view contributes to a quote.
+pub(crate) struct QuotedView {
+    pub text: Option<String>,
+    pub image_keys: Vec<String>,
 }
 
-/// The downloadable image keys in the view's body, in document order. A quote
-/// attaches these beside the `[图片]` marker the same walk emits.
-pub(crate) fn view_image_keys(view: &Value) -> Vec<String> {
+/// Read the view once: the body's prose (document order, newline-joined, header
+/// and controls excluded) and the image keys a quote can attach.
+pub(crate) fn quoted_view(view: &Value) -> QuotedView {
     let mut rendered = Rendered::default();
-    walk(view.get("body").unwrap_or(view), &mut rendered);
-    rendered.image_keys
+    if let Some(body) = body(view) {
+        walk(body, &mut rendered);
+    }
+    let text = rendered.prose.join("\n");
+    let text = text.trim();
+    QuotedView {
+        text: (!text.is_empty()).then(|| text.to_string()),
+        image_keys: rendered.image_keys,
+    }
+}
+
+/// The element tree to walk: a 2.0 view's `body`, or a 1.0 view itself. A
+/// 2.0 view missing its `body` is not a card body — walking the envelope would
+/// read the header, which a quote never includes.
+fn body(view: &Value) -> Option<&Value> {
+    match view.get("body") {
+        Some(body) => Some(body),
+        None if view.get("schema").is_some() => None,
+        None => Some(view),
+    }
 }
 
 #[derive(Default)]
@@ -68,7 +81,9 @@ fn walk(value: &Value, out: &mut Rendered) {
                 .filter(|key| !key.is_empty())
             {
                 out.prose.push(IMAGE_MARKER.to_string());
-                out.image_keys.push(key.to_string());
+                if !out.image_keys.iter().any(|seen| seen == key) {
+                    out.image_keys.push(key.to_string());
+                }
             }
             return;
         }

@@ -204,6 +204,10 @@ pub(crate) struct QuotedSource {
     pub file_refs: Vec<FileRef>,
 }
 
+/// The slice of the quote's 1.5s budget a card's rendered-view read may spend.
+/// It is a second sequential request, so it must not starve the outer race.
+const QUOTED_CARD_VIEW_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Fetch + parse a message for quote injection (Quoted Context): fetch it by
 /// id and extract its text (mention placeholders → names) plus the refs of the
 /// images and files it carries — no download. The returned text is prepended to
@@ -229,21 +233,25 @@ pub(crate) async fn quoted_source(
     // documents the parameter as inert for every other `msg_type`
     // (获取消息内容), and the quote fetch already shares its 1.5s budget.
     if msg.msg_type == "interactive" && raw == message_placeholder("interactive") {
-        match feishu.get_card_view(message_id).await {
-            Ok(view) => {
-                match crate::feishu::card::quote::view_text(&view) {
+        // The caller races the whole quote at 1.5s and the first read may have
+        // spent most of it, so the view read gets its own slice: a slow second
+        // read keeps today's `[其他消息]` instead of starving the outer budget
+        // and dropping the quote entirely.
+        let view = tokio::time::timeout(QUOTED_CARD_VIEW_BUDGET, feishu.get_card_view(message_id)).await;
+        match view {
+            Ok(Ok(view)) => {
+                let quoted = crate::feishu::card::quote::quoted_view(&view);
+                match quoted.text {
                     Some(text) => raw = text,
                     None => tracing::debug!("quoted card {} has no readable prose", message_id),
                 }
                 // The rendered view is the only place a 2.0 card's image keys
-                // live; dedupe against the raw walk, which covers 1.0 cards.
-                for key in crate::feishu::card::quote::view_image_keys(&view) {
-                    if !image_keys.contains(&key) {
-                        image_keys.push(key);
-                    }
-                }
+                // live; a card's raw form carries `image_key`, never `img_key`,
+                // so the two lists cannot collide.
+                image_keys.extend(quoted.image_keys);
             }
-            Err(e) => tracing::debug!("quoted card {} view fetch failed: {}", message_id, e),
+            Ok(Err(e)) => tracing::debug!("quoted card {} view fetch failed: {}", message_id, e),
+            Err(_) => tracing::debug!("quoted card {} view read timed out", message_id),
         }
     }
     Ok(QuotedSource {
