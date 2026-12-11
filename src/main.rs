@@ -607,9 +607,10 @@ pub(crate) fn stop_supervised_without_holder() -> anyhow::Result<bool> {
     stop_supervised_without_holder_at(
         &lock_file_path(),
         Some(&cmd),
-        // Unknown counts as "maybe active": stopping an inactive unit is
-        // harmless, while skipping a crash-looping one leaves it running.
-        autostart::supervisor_is_active() != Some(false),
+        // ADR-0039 bounds this stop by the supervisor's own state — an
+        // inactive or unloaded unit is never poked. An unknown answer is not
+        // "active", so it does not widen that scope.
+        autostart::supervisor_is_active() == Some(true),
     )
 }
 
