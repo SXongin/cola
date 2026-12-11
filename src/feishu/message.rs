@@ -60,7 +60,7 @@ fn message_placeholder(message_type: &str) -> String {
         "file" => "文件",
         "sticker" => "表情",
         "share_chat" | "share_user" => "分享",
-        "merged_forward" => "合并转发",
+        "merge_forward" => "合并转发",
         _ => "其他消息",
     };
     format!("[{label}]")
@@ -466,7 +466,9 @@ mod tests {
             ("file", "[文件]"),
             ("sticker", "[表情]"),
             ("share_chat", "[分享]"),
-            ("merged_forward", "[合并转发]"),
+            // Feishu spells it `merge_forward` (no `d`); the old test pinned a
+            // type the platform never sends, so the placeholder never fired.
+            ("merge_forward", "[合并转发]"),
             ("unknown_type", "[其他消息]"),
         ];
         for (msg_type, expected) in cases {
