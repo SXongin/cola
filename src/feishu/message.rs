@@ -210,8 +210,42 @@ pub(crate) struct QuotedSource {
 /// outer race, which would drop the quote entirely.
 const QUOTED_SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1400);
 
-/// The most a card's rendered-view read may spend of the remaining budget.
-const QUOTED_CARD_VIEW_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+/// The most a rendered-view read may spend. The quote (#1302) and the receive
+/// path (#1353) both cap it here, so a slow Feishu answer degrades to the
+/// placeholder instead of holding a caller's window.
+pub(crate) const CARD_VIEW_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether a message needs the rendered-view follow-up read: only an
+/// `interactive` message whose raw content is the unreadable CardKit wrapper
+/// (its `json_card` string is no text the extractor can walk) degrades to the
+/// placeholder. Text, image and file messages are structurally excluded, so
+/// they never pay a `card_view` read (#1353).
+pub(crate) fn needs_rendered_view(message_type: &str, text: &str) -> bool {
+    message_type == "interactive" && text == message_placeholder("interactive")
+}
+
+/// Read a message's rendered view (`user_card_content`) within `slice`, mapping
+/// every failure to `None` so the caller keeps its placeholder. One reader for
+/// the quote (#1302) and the receive path (#1353), so the budget and the
+/// degrade cannot drift apart; the failure lines are DEBUG — the raw card JSON
+/// never reaches a prompt.
+pub(crate) async fn rendered_card_view(
+    feishu: &Arc<dyn Platform>,
+    message_id: &str,
+    slice: std::time::Duration,
+) -> Option<crate::feishu::card::quote::QuotedView> {
+    match tokio::time::timeout(slice, feishu.get_card_view(message_id)).await {
+        Ok(Ok(view)) => Some(crate::feishu::card::quote::quoted_view(&view)),
+        Ok(Err(e)) => {
+            tracing::debug!("card {} view fetch failed: {}", message_id, e);
+            None
+        }
+        Err(_) => {
+            tracing::debug!("card {} view read timed out", message_id);
+            None
+        }
+    }
+}
 
 /// Fetch + parse a message for quote injection (Quoted Context): fetch it by
 /// id and extract its text (mention placeholders → names) plus the refs of the
@@ -238,28 +272,22 @@ pub(crate) async fn quoted_source(
     // read is what recovers its prose and its image keys. Cards only: Feishu
     // documents the parameter as inert for every other `msg_type`
     // (获取消息内容), and the quote fetch already shares its 1.5s budget.
-    if msg.msg_type == "interactive" && raw == message_placeholder("interactive") {
+    if needs_rendered_view(&msg.msg_type, &raw) {
         // What is left of the quote's own deadline, capped: the view read can
         // never push `quoted_source` past the caller's 1.5s race, so a slow
         // second read keeps today's `[其他消息]` instead of dropping the quote.
         let slice = QUOTED_SOURCE_BUDGET
             .saturating_sub(started.elapsed())
-            .min(QUOTED_CARD_VIEW_BUDGET);
-        let view = tokio::time::timeout(slice, feishu.get_card_view(message_id)).await;
-        match view {
-            Ok(Ok(view)) => {
-                let quoted = crate::feishu::card::quote::quoted_view(&view);
-                match quoted.text {
-                    Some(text) => raw = text,
-                    None => tracing::debug!("quoted card {} has no readable prose", message_id),
-                }
-                // The rendered view is the only place a 2.0 card's image keys
-                // live; a card's raw form carries `image_key`, never `img_key`,
-                // so the two lists cannot collide.
-                image_keys.extend(quoted.image_keys);
+            .min(CARD_VIEW_BUDGET);
+        if let Some(quoted) = rendered_card_view(feishu, message_id, slice).await {
+            match quoted.text {
+                Some(text) => raw = text,
+                None => tracing::debug!("quoted card {} has no readable prose", message_id),
             }
-            Ok(Err(e)) => tracing::debug!("quoted card {} view fetch failed: {}", message_id, e),
-            Err(_) => tracing::debug!("quoted card {} view read timed out", message_id),
+            // The rendered view is the only place a 2.0 card's image keys
+            // live; a card's raw form carries `image_key`, never `img_key`, so
+            // the two lists cannot collide.
+            image_keys.extend(quoted.image_keys);
         }
     }
     Ok(QuotedSource {
@@ -658,6 +686,19 @@ mod tests {
             mentions: vec![],
         };
         assert_eq!(parse_message_content(&msg), "[其他消息]");
+    }
+
+    /// The rendered-view read is guarded structurally: only an `interactive`
+    /// message that degraded to its placeholder asks for one, so text, image
+    /// and file messages never pay the extra request (#1353).
+    #[test]
+    fn only_an_unreadable_interactive_message_needs_the_rendered_view() {
+        assert!(needs_rendered_view("interactive", "[其他消息]"));
+        assert!(!needs_rendered_view("interactive", "readable user text"));
+        assert!(!needs_rendered_view("text", "hi"));
+        assert!(!needs_rendered_view("image", "[图片]"));
+        assert!(!needs_rendered_view("file", "[文件: a.pdf]"));
+        assert!(!needs_rendered_view("merge_forward", "[合并转发]"));
     }
 
     fn mention(key: &str, open_id: &str, name: &str) -> crate::feishu::event::Mention {

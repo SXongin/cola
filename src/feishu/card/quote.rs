@@ -1,5 +1,6 @@
 //! What a **rendered** card view (`user_card_content`) contributes to a Quoted
-//! Context (#1302): its prose, and the image keys a quote can attach.
+//! Context (#1302), and to a directly forwarded card on the receive path
+//! (#1353): its prose, and the image keys a prompt can attach.
 //!
 //! The reader lives in the card layer because card JSON does: the element tags
 //! come from [`ElementTag`], so a quote never re-derives the schema (ADR-0110
@@ -10,7 +11,7 @@
 use super::element::{self, ElementTag};
 use serde_json::Value;
 
-/// What a rendered card view contributes to a quote.
+/// What a rendered card view contributes to a prompt.
 pub(crate) struct QuotedView {
     pub text: Option<String>,
     pub image_keys: Vec<String>,

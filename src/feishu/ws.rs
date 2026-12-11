@@ -2,8 +2,8 @@ use crate::bridge::EventSink;
 use crate::feishu::Platform;
 use crate::feishu::event::MessageReceiveEvent;
 use crate::feishu::message::{
-    FileRef, download_attachments, extract_file_refs, extract_image_keys, is_mentioned,
-    parse_message_content, strip_mentions,
+    CARD_VIEW_BUDGET, FileRef, download_attachments, extract_file_refs, extract_image_keys, is_mentioned,
+    needs_rendered_view, parse_message_content, rendered_card_view, strip_mentions,
 };
 #[cfg(test)]
 use crate::feishu::pbbp2::Routing;
@@ -240,20 +240,39 @@ async fn connect_and_listen(
 }
 
 /// The spawned receive-path step for one message: admit it (ADR-0035 — the
-/// Principal is resolved BEFORE anything else happens), then download its
-/// attachments and deliver it. Split out so the gate-before-download order is
-/// directly testable: a denied message must never fetch its file.
+/// Principal is resolved BEFORE anything else happens), then recover a
+/// forwarded card's rendered body, download its attachments and deliver it.
+/// Split out so the gate-before-download order is directly testable: a denied
+/// message must never fetch its file — or its card view.
 async fn deliver_message(
     sink: &dyn EventSink,
     feishu: &Arc<dyn Platform>,
     mut incoming: crate::bridge::IncomingMessage,
-    image_keys: &[String],
+    mut image_keys: Vec<String>,
     file_refs: &[FileRef],
+    unreadable_card: bool,
 ) {
     if !sink.admit(&incoming).await {
         return;
     }
-    let attachments = download_attachments(feishu, &incoming.message_id, image_keys, file_refs).await;
+    // A directly forwarded Card JSON 2.0 message arrives as a NEW `interactive`
+    // event whose raw content is the CardKit wrapper (`{"json_card": …}`), so
+    // without the rendered view the model only saw `[其他消息]` (#1353) — the
+    // same gap the quote path closed (#1302). The read runs here, on the
+    // spawned handler task, never the WS read loop: the ack is already sent and
+    // the next frames must not wait for it. A slow or failed read keeps the
+    // placeholder; the view's `img_key`s join the message's own keys so the
+    // `[图片]` marker and the attachment agree.
+    if unreadable_card
+        && let Some(view) = rendered_card_view(feishu, &incoming.message_id, CARD_VIEW_BUDGET).await
+    {
+        match view.text {
+            Some(text) => incoming.text = text,
+            None => tracing::debug!("forwarded card {} has no readable prose", incoming.message_id),
+        }
+        image_keys.extend(view.image_keys);
+    }
+    let attachments = download_attachments(feishu, &incoming.message_id, &image_keys, file_refs).await;
     incoming.images = attachments.images;
     incoming.files = attachments.files;
     incoming.omitted = attachments.omitted;
@@ -791,6 +810,10 @@ async fn handle_binary_frame(
                 // recorded as an omission, never dropped silently (ADR-0076).
                 let image_keys = extract_image_keys(&msg_data.content, &msg_data.message_type);
                 let file_refs = extract_file_refs(&msg_data.content, &msg_data.message_type);
+                // The guard is structural, not a guess: only an `interactive`
+                // message whose raw content degrades to the placeholder pays
+                // the rendered-view read (#1353).
+                let unreadable_card = needs_rendered_view(&msg_data.message_type, &text);
                 let msg_id = msg_data.message_id.clone();
                 let chat_id = msg_data.chat_id.clone();
                 let chat_type = msg_data.chat_type.clone();
@@ -814,8 +837,9 @@ async fn handle_binary_frame(
                                 omitted: Vec::new(),
                                 requester_open_id: sender_open_id,
                             },
-                            &image_keys,
+                            image_keys,
                             &file_refs,
+                            unreadable_card,
                         )
                         .await;
                     }
@@ -1661,7 +1685,15 @@ async fn a_denied_message_is_not_downloaded() {
         admits: false,
         delivered: delivered.clone(),
     };
-    deliver_message(&denied, &feishu, incoming(), &["img_1".to_string()], &file_refs).await;
+    deliver_message(
+        &denied,
+        &feishu,
+        incoming(),
+        vec!["img_1".to_string()],
+        &file_refs,
+        false,
+    )
+    .await;
     assert!(
         platform.download_file_calls.lock().unwrap().is_empty(),
         "a denied message must never download its attachments"
@@ -1673,7 +1705,15 @@ async fn a_denied_message_is_not_downloaded() {
         admits: true,
         delivered: delivered.clone(),
     };
-    deliver_message(&allowed, &feishu, incoming(), &["img_1".to_string()], &file_refs).await;
+    deliver_message(
+        &allowed,
+        &feishu,
+        incoming(),
+        vec!["img_1".to_string()],
+        &file_refs,
+        false,
+    )
+    .await;
     assert_eq!(
         platform.download_file_calls.lock().unwrap().clone(),
         vec![("om_1".to_string(), "fk".to_string(), "a.pdf".to_string())]
@@ -1940,11 +1980,14 @@ mod transport_tests {
         actions: Mutex<Vec<serde_json::Value>>,
         /// Each dispatched message's downloaded file names, in dispatch order.
         files: Mutex<Vec<Vec<String>>>,
+        /// Each dispatched message's downloaded image count, in dispatch order.
+        images: Mutex<Vec<usize>>,
     }
 
     #[async_trait::async_trait]
     impl EventSink for RecordingSink {
         async fn handle_message(&self, msg: IncomingMessage) {
+            self.images.lock().await.push(msg.images.len());
             self.files
                 .lock()
                 .await
@@ -2082,6 +2125,47 @@ mod transport_tests {
         .into_bytes()
     }
 
+    /// The `user_card_content` read(s) the receive path made — its
+    /// rendered-view follow-up (#1353). Text, image and file messages must
+    /// leave this empty: the guard is structural, not a runtime guess.
+    fn card_view_reads(rig: &TestRig) -> Vec<String> {
+        rig.http
+            .requests()
+            .into_iter()
+            .filter(|request| {
+                request.query_param("card_msg_content_type").as_deref() == Some("user_card_content")
+            })
+            .map(|request| request.path)
+            .collect()
+    }
+
+    /// The fake `GET /messages/{id}?card_msg_content_type=user_card_content`
+    /// answer: Feishu's envelope carrying the rendered card JSON as a string.
+    fn card_view_body(view: serde_json::Value) -> String {
+        serde_json::json!({
+            "code": 0,
+            "msg": "ok",
+            "data": { "items": [ { "body": { "content": view.to_string() } } ] }
+        })
+        .to_string()
+    }
+
+    /// A `raw_card_content` `interactive` event's content: the CardKit wrapper
+    /// the extractor cannot read, so the receive path degrades to `[其他消息]`
+    /// without the rendered view.
+    const FORWARDED_CARD_CONTENT: &str =
+        r#"{"json_card":"{\"schema\":\"2.0\",\"body\":{\"id\":\"_1\",\"property\":{\"elements\":[]}}}"}"#;
+
+    /// Register the tenant-token fetch every real `Client` call starts with.
+    fn serve_token(rig: &TestRig) {
+        rig.http.route(
+            "POST",
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            200,
+            r#"{"code":0,"msg":"ok","tenant_access_token":"t-abc","expire":7200}"#,
+        );
+    }
+
     fn card_action_payload() -> Vec<u8> {
         serde_json::json!({
             "header": { "event_type": "card.action.trigger", "event_id": "e_card" },
@@ -2146,6 +2230,11 @@ mod transport_tests {
         assert_eq!(ack.routing.seq_id, 42, "the ack must echo the request routing");
         wait_for_texts(&recorder, 1).await;
         assert_eq!(recorder.texts.lock().await[0], "hi");
+        assert!(
+            card_view_reads(&rig).is_empty(),
+            "a text receive never reads a card view: {:?}",
+            card_view_reads(&rig)
+        );
 
         // A re-delivery of the same event id is acked but not dispatched twice.
         socket.send_binary(frame_bytes).await;
@@ -2189,13 +2278,15 @@ mod transport_tests {
         assert!(result.is_ok(), "a clean close should end the loop with Ok");
     }
 
-    /// The whole receive path for an attachment: a `file` event and a rich-text
-    /// `post` event with a top-level `files[]` each reach the sink with their
-    /// file downloaded and the named body (ADR-0076's inbound amendment). This
-    /// is the seam the bridge-mock tests bypass — if the wiring stopped passing
-    /// the refs, the file would silently vanish again.
+    /// The whole receive path for a media attachment: a `file` event, a
+    /// rich-text `post` event with a top-level `files[]`, and an `image` event
+    /// each reach the sink with their payload downloaded and the named body
+    /// (ADR-0076's inbound amendment). None of them may take the forwarded
+    /// card's rendered-view read (#1353): the guard is structural. This is the
+    /// seam the bridge-mock tests bypass — if the wiring stopped passing the
+    /// refs, the file would silently vanish again.
     #[tokio::test]
-    async fn file_and_post_events_download_their_attachments_through_the_receive_path() {
+    async fn media_events_download_their_attachments_through_the_receive_path() {
         let rig = rig().await;
         rig.http.route(
             "POST",
@@ -2216,6 +2307,13 @@ mod transport_tests {
             200,
             "application/octet-stream",
             b"# notes".to_vec(),
+        );
+        rig.http.route_raw(
+            "GET",
+            "/open-apis/im/v1/messages/om_image/resources/img_msg",
+            200,
+            "image/png",
+            b"\x89PNG\r\n".to_vec(),
         );
 
         let recorder = Arc::new(RecordingSink::default());
@@ -2248,19 +2346,304 @@ mod transport_tests {
                 r#"{"content":[[{"tag":"text","text":"我发这个文件吧"}]],"files":[{"file_key":"file_v3_2","file_name":"notes.md","is_folder":false}]}"#,
             )))
             .await;
+        // A standalone image message: its image is downloaded from its own key.
+        socket
+            .send_binary(event_bytes(&media_receive_payload(
+                "e_image",
+                chrono::Utc::now().timestamp_millis(),
+                "om_image",
+                "image",
+                r#"{"image_key":"img_msg"}"#,
+            )))
+            .await;
 
-        wait_for_texts(&recorder, 2).await;
+        wait_for_texts(&recorder, 3).await;
         assert_eq!(
             recorder.texts.lock().await.clone(),
-            vec!["[文件: P3173R0.pdf]", "我发这个文件吧"]
+            vec!["[文件: P3173R0.pdf]", "我发这个文件吧", "[图片]"]
         );
         assert_eq!(
             recorder.files.lock().await.clone(),
-            vec![vec!["P3173R0.pdf".to_string()], vec!["notes.md".to_string()]]
+            vec![
+                vec!["P3173R0.pdf".to_string()],
+                vec!["notes.md".to_string()],
+                vec![]
+            ]
+        );
+        assert_eq!(
+            *recorder.images.lock().await,
+            vec![0, 0, 1],
+            "only the image message downloads an image"
+        );
+        assert!(
+            card_view_reads(&rig).is_empty(),
+            "file/post/image receive paths never read a card view: {:?}",
+            card_view_reads(&rig)
         );
 
         socket.close().await;
         let _ = tokio::time::timeout(Duration::from_secs(5), listener).await;
+    }
+
+    /// A directly forwarded Card JSON 2.0 message arrives as a NEW `interactive`
+    /// event whose raw content is the CardKit wrapper. The receive path must
+    /// read the rendered view and hand the model the body, not `[其他消息]`
+    /// (#1353).
+    #[tokio::test]
+    async fn a_forwarded_card_yields_its_rendered_body() {
+        let rig = rig().await;
+        serve_token(&rig);
+        rig.http.route(
+            "GET",
+            "/open-apis/im/v1/messages/om_forward",
+            200,
+            card_view_body(serde_json::json!({
+                "schema": "2.0",
+                "header": { "title": { "tag": "plain_text", "content": "✍️ responding" } },
+                "body": { "elements": [
+                    { "tag": "markdown", "content": "**改动已合入**" }
+                ] }
+            })),
+        );
+
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+        let listener = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { connect_and_listen(&sink, &feishu, &state).await }
+        });
+        let mut socket = rig.ws.accept().await;
+
+        socket
+            .send_binary(event_bytes(&media_receive_payload(
+                "e_forward",
+                chrono::Utc::now().timestamp_millis(),
+                "om_forward",
+                "interactive",
+                FORWARDED_CARD_CONTENT,
+            )))
+            .await;
+        let ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await).expect("ack decodes");
+        let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).expect("ack json");
+        assert_eq!(ack_json["code"], 200);
+
+        wait_for_texts(&recorder, 1).await;
+        assert_eq!(
+            recorder.texts.lock().await.as_slice(),
+            ["**改动已合入**"],
+            "the prompt carries the rendered body, never the CardKit wrapper"
+        );
+        assert_eq!(
+            card_view_reads(&rig),
+            vec!["/open-apis/im/v1/messages/om_forward".to_string()]
+        );
+
+        socket.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), listener).await;
+    }
+
+    /// A forwarded card's image is attached, not merely marked: the view's
+    /// `img_key` joins the message's own keys so `[图片]` and the prompt
+    /// attachment agree (#1353). The raw wrapper carries no key, so the served
+    /// resource under `img_view` proves the view was the source.
+    #[tokio::test]
+    async fn a_forwarded_card_attaches_the_views_image() {
+        let rig = rig().await;
+        serve_token(&rig);
+        rig.http.route(
+            "GET",
+            "/open-apis/im/v1/messages/om_forward",
+            200,
+            card_view_body(serde_json::json!({
+                "schema": "2.0",
+                "body": { "elements": [
+                    { "tag": "markdown", "content": "截图如下" },
+                    { "tag": "img", "img_key": "img_view" }
+                ] }
+            })),
+        );
+        rig.http.route_raw(
+            "GET",
+            "/open-apis/im/v1/messages/om_forward/resources/img_view",
+            200,
+            "image/png",
+            b"\x89PNG\r\n".to_vec(),
+        );
+
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+        let listener = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { connect_and_listen(&sink, &feishu, &state).await }
+        });
+        let mut socket = rig.ws.accept().await;
+
+        socket
+            .send_binary(event_bytes(&media_receive_payload(
+                "e_forward_img",
+                chrono::Utc::now().timestamp_millis(),
+                "om_forward",
+                "interactive",
+                FORWARDED_CARD_CONTENT,
+            )))
+            .await;
+        wait_for_texts(&recorder, 1).await;
+
+        assert_eq!(
+            recorder.texts.lock().await.as_slice(),
+            ["截图如下\n[图片]"],
+            "the marker and the attachment come from the same rendered view"
+        );
+        assert_eq!(*recorder.images.lock().await, vec![1], "one prompt attachment");
+        assert!(
+            rig.http
+                .requests()
+                .iter()
+                .any(|request| request.path.ends_with("/resources/img_view")),
+            "the image download names the view's img_key, not a raw-wrapper key"
+        );
+
+        socket.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), listener).await;
+    }
+
+    /// A parked rendered-view read neither holds the ack/next frame nor escapes
+    /// its 500ms bound: the forwarded message degrades to `[其他消息]`, and a
+    /// follow-up text event is still acked and delivered while the read hangs.
+    #[tokio::test]
+    async fn a_parked_card_view_read_degrades_without_holding_the_ws_loop() {
+        let rig = rig().await;
+        serve_token(&rig);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let handler_entered = Arc::clone(&entered);
+        let handler_release = Arc::clone(&release);
+        let body = card_view_body(serde_json::json!({
+            "schema": "2.0",
+            "body": { "elements": [ { "tag": "markdown", "content": "迟到的正文" } ] }
+        }));
+        rig.http
+            .route_async_dynamic("GET", "/open-apis/im/v1/messages/om_forward", move |_request| {
+                let entered = Arc::clone(&handler_entered);
+                let release = Arc::clone(&handler_release);
+                let body = body.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    crate::test_http::DynamicResponse::new(200, "application/json", body)
+                }
+            });
+
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+        let listener = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { connect_and_listen(&sink, &feishu, &state).await }
+        });
+        let mut socket = rig.ws.accept().await;
+
+        socket
+            .send_binary(event_bytes(&media_receive_payload(
+                "e_forward_parked",
+                chrono::Utc::now().timestamp_millis(),
+                "om_forward",
+                "interactive",
+                FORWARDED_CARD_CONTENT,
+            )))
+            .await;
+        let ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await).expect("ack decodes");
+        let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).expect("ack json");
+        assert_eq!(ack_json["code"], 200);
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the rendered-view read started");
+
+        // While the read is parked, the next event's ack must still flow.
+        socket
+            .send_binary(event_bytes(&receive_payload(
+                "e_after_parked",
+                chrono::Utc::now().timestamp_millis(),
+            )))
+            .await;
+        let next_ack = Frame::decode(
+            &tokio::time::timeout(Duration::from_secs(1), socket.next_binary(Duration::from_secs(1)))
+                .await
+                .expect("the next event's ack must not wait for the parked read"),
+        )
+        .expect("next ack decodes");
+        let next_json: serde_json::Value = serde_json::from_slice(&next_ack.payload).expect("ack json");
+        assert_eq!(next_json["code"], 200);
+
+        // Both messages land: the follow-up immediately, the forwarded card's
+        // placeholder once the read's own bound expires.
+        wait_for_texts(&recorder, 2).await;
+        let texts = recorder.texts.lock().await.clone();
+        assert!(
+            texts.contains(&"hi".to_string()),
+            "the follow-up prompt is not held by the parked read: {texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|text| text.as_str() == "[其他消息]").count(),
+            1,
+            "the parked read degrades to the placeholder inside the bound: {texts:?}"
+        );
+
+        release.notify_one();
+        socket.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), listener).await;
+    }
+
+    /// A failed rendered-view read degrades to the placeholder and logs at
+    /// DEBUG: the raw CardKit wrapper never reaches a prompt (#1353).
+    #[tokio::test]
+    async fn a_failed_forwarded_card_read_stays_a_placeholder() {
+        let rig = rig().await;
+        serve_token(&rig);
+        rig.http.route(
+            "GET",
+            "/open-apis/im/v1/messages/om_forward",
+            403,
+            r#"{"code":230002,"msg":"no card view"}"#,
+        );
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+
+        let (_, logs) = crate::bridge::test_support::capture_logs(async {
+            let listener = tokio::spawn({
+                let sink = Arc::clone(&sink);
+                let feishu = Arc::clone(&rig.feishu);
+                let state = Arc::clone(&rig.state);
+                async move { connect_and_listen(&sink, &feishu, &state).await }
+            });
+            let mut socket = rig.ws.accept().await;
+            socket
+                .send_binary(event_bytes(&media_receive_payload(
+                    "e_forward_failed",
+                    chrono::Utc::now().timestamp_millis(),
+                    "om_forward",
+                    "interactive",
+                    FORWARDED_CARD_CONTENT,
+                )))
+                .await;
+            wait_for_texts(&recorder, 1).await;
+            socket.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), listener).await;
+        })
+        .await;
+
+        let text = recorder.texts.lock().await[0].clone();
+        assert_eq!(text, "[其他消息]", "a failed read keeps the per-type placeholder");
+        assert!(
+            !text.contains("json_card"),
+            "raw card JSON must never reach a prompt: {text}"
+        );
+        crate::bridge::test_support::assert_line_level(&logs, "view fetch failed", "DEBUG");
     }
 
     /// ADR-0048: the inbound message path enters its chat/topic span at receipt
