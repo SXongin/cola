@@ -510,7 +510,12 @@ impl feishu::Platform for RecordingPlatform {
     ) -> crate::error::Result<crate::feishu::client::FeishuMessage> {
         // The mock serves parents via `quoted_messages`; a missing entry is
         // a hard failure (like a real `im:message` permission error) so
-        // degradation paths are testable.
+        // degradation paths are testable. A scripted delay spends a quote's
+        // budget the way a slow first read does.
+        let delay = *self.quoted_message_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         self.quoted_messages
             .lock()
             .unwrap()

@@ -204,8 +204,13 @@ pub(crate) struct QuotedSource {
     pub file_refs: Vec<FileRef>,
 }
 
-/// The slice of the quote's 1.5s budget a card's rendered-view read may spend.
-/// It is a second sequential request, so it must not starve the outer race.
+/// The deadline a quote's own reads must finish inside. The caller races the
+/// whole `quoted_source` at 1.5s, so a card's second (view) read gets only what
+/// the first read left of this: the placeholder is decided here, never by the
+/// outer race, which would drop the quote entirely.
+const QUOTED_SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1400);
+
+/// The most a card's rendered-view read may spend of the remaining budget.
 const QUOTED_CARD_VIEW_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Fetch + parse a message for quote injection (Quoted Context): fetch it by
@@ -222,6 +227,7 @@ pub(crate) async fn quoted_source(
     feishu: &Arc<dyn Platform>,
     message_id: &str,
 ) -> crate::error::Result<QuotedSource> {
+    let started = tokio::time::Instant::now();
     let msg = feishu.get_message(message_id).await?;
     let mut raw = message_text(&msg.msg_type, &msg.content);
     let mut image_keys = extract_image_keys(&msg.content, &msg.msg_type);
@@ -233,11 +239,13 @@ pub(crate) async fn quoted_source(
     // documents the parameter as inert for every other `msg_type`
     // (获取消息内容), and the quote fetch already shares its 1.5s budget.
     if msg.msg_type == "interactive" && raw == message_placeholder("interactive") {
-        // The caller races the whole quote at 1.5s and the first read may have
-        // spent most of it, so the view read gets its own slice: a slow second
-        // read keeps today's `[其他消息]` instead of starving the outer budget
-        // and dropping the quote entirely.
-        let view = tokio::time::timeout(QUOTED_CARD_VIEW_BUDGET, feishu.get_card_view(message_id)).await;
+        // What is left of the quote's own deadline, capped: the view read can
+        // never push `quoted_source` past the caller's 1.5s race, so a slow
+        // second read keeps today's `[其他消息]` instead of dropping the quote.
+        let slice = QUOTED_SOURCE_BUDGET
+            .saturating_sub(started.elapsed())
+            .min(QUOTED_CARD_VIEW_BUDGET);
+        let view = tokio::time::timeout(slice, feishu.get_card_view(message_id)).await;
         match view {
             Ok(Ok(view)) => {
                 let quoted = crate::feishu::card::quote::quoted_view(&view);
