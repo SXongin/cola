@@ -18,10 +18,18 @@ pub(crate) struct QuotedView {
 
 /// Read the view once: the body's prose (document order, newline-joined, header
 /// and controls excluded) and the image keys a quote can attach.
+///
+/// Folded panels are skipped: a turn card keeps its reasoning and tool detail
+/// in `collapsible_panel`s, and the answer the user quoted is the body beside
+/// them. A card whose only content is folded (a compaction row, a viewer) still
+/// quotes that content rather than degrading to the placeholder.
 pub(crate) fn quoted_view(view: &Value) -> QuotedView {
     let mut rendered = Rendered::default();
     if let Some(body) = body(view) {
-        walk(body, &mut rendered);
+        walk(body, &mut rendered, false);
+        if rendered.prose.is_empty() && rendered.image_keys.is_empty() {
+            walk(body, &mut rendered, true);
+        }
     }
     let text = rendered.prose.join("\n");
     let text = text.trim();
@@ -52,18 +60,19 @@ struct Rendered {
 /// quote downloads, so the marker never stands for an image that is missing.
 const IMAGE_MARKER: &str = "[图片]";
 
-fn walk(value: &Value, out: &mut Rendered) {
+fn walk(value: &Value, out: &mut Rendered, folded: bool) {
     let Some(object) = value.as_object() else {
         // A `fields` row is an array of field objects; a `text` value is an
         // object. The walk hands both shapes here, so arrays iterate.
         if let Some(items) = value.as_array() {
             for item in items {
-                walk(item, out);
+                walk(item, out, folded);
             }
         }
         return;
     };
     match element::tag(value) {
+        Some(ElementTag::Panel) if !folded => return,
         Some(tag) if tag.is_prose() => {
             if let Some(content) = object.get("content").and_then(Value::as_str) {
                 let content = content.trim();
@@ -96,13 +105,13 @@ fn walk(value: &Value, out: &mut Rendered) {
     for key in ["elements", "columns"] {
         if let Some(children) = object.get(key).and_then(Value::as_array) {
             for child in children {
-                walk(child, out);
+                walk(child, out, folded);
             }
         }
     }
     for key in ["text", "fields"] {
         if let Some(child) = object.get(key) {
-            walk(child, out);
+            walk(child, out, folded);
         }
     }
 }

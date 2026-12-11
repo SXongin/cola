@@ -682,13 +682,43 @@ mod tests {
                     { "tag": "column_set", "columns": [
                         { "tag": "column", "elements": [ { "tag": "markdown", "content": "左栏" } ] },
                         { "tag": "column", "elements": [ { "tag": "markdown", "content": "右栏" } ] }
-                    ] },
+                    ] }
+                ] }
+            });
+            assert_eq!(quoted_view(&view).text.as_deref(), Some("左栏\n右栏"));
+        }
+
+        /// A completed turn card keeps its reasoning and tool detail in folded
+        /// panels; the quote is the answer beside them, not that chrome (found
+        /// live: quoting a finished card injected the thinking text).
+        #[test]
+        fn view_text_skips_folded_reasoning_and_tool_panels() {
+            let view = serde_json::json!({
+                "schema": "2.0",
+                "body": { "elements": [
+                    { "tag": "collapsible_panel", "header": { "title": { "tag": "plain_text", "content": "🧠 思考过程" } },
+                      "elements": [ { "tag": "markdown", "content": "The user asks whether it compiled." } ] },
+                    { "tag": "markdown", "content": "最终答案" },
+                    { "tag": "collapsible_panel", "header": { "title": { "tag": "plain_text", "content": "🛠 shell" } },
+                      "elements": [ { "tag": "markdown", "content": "**输入** ls" } ] }
+                ] }
+            });
+            assert_eq!(quoted_view(&view).text.as_deref(), Some("最终答案"));
+        }
+
+        /// A card whose only content is folded (a compaction row, a viewer)
+        /// still quotes it rather than degrading to the placeholder.
+        #[test]
+        fn view_text_reads_a_panel_when_it_is_all_there_is() {
+            let view = serde_json::json!({
+                "schema": "2.0",
+                "body": { "elements": [
                     { "tag": "collapsible_panel", "elements": [
                         { "tag": "plain_text", "content": "折叠内" }
                     ] }
                 ] }
             });
-            assert_eq!(quoted_view(&view).text.as_deref(), Some("左栏\n右栏\n折叠内"));
+            assert_eq!(quoted_view(&view).text.as_deref(), Some("折叠内"));
         }
 
         /// A Card JSON 1.0 `fields` row carries its prose under each field's `text`.
