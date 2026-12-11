@@ -1277,9 +1277,8 @@ fn binary_check_for(supervisor_path: Option<String>, caller_path: Option<std::ff
     }
 }
 
-/// Locate an executable named `opencode` on an explicit PATH string (plus
-/// `.exe` on Windows), so the lookup is unit-testable without mutating the
-/// process environment (which would race sibling tests).
+/// Runs the lookup over an explicit PATH so tests need not mutate the process
+/// environment (which would race sibling tests).
 fn which_opencode_in(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     for dir in std::env::split_paths(path?) {
         for name in OPENCODE_BIN_NAMES {
@@ -2726,6 +2725,13 @@ generation = "v2"
         make_executable(&bin);
         let check = binary_check_for(None, Some(dir.path().as_os_str().to_owned()));
         assert_eq!(check.status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn binary_check_warns_when_the_caller_path_lacks_opencode() {
+        let check = binary_check_for(None, Some(std::ffi::OsString::from("/nonexistent/caller-path")));
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("`opencode`"), "{}", check.detail);
     }
 
     /// The lookup must accept a PATH parsed out of a systemd unit, not just a
