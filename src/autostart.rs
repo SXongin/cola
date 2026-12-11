@@ -181,9 +181,9 @@ pub(crate) fn is_registered() -> Option<bool> {
 /// Whether the registered supervisor currently runs the unit: systemd
 /// `active`/`activating`/`reloading`, or a loaded launchd agent. `None` when the
 /// query could not answer within its bound — `cola status` reports that as
-/// unknown, and `stop` treats it as "maybe active" (stopping an inactive unit
-/// is harmless; skipping a running one is not). Always `Some(false)` when no
-/// supervisor exists for this platform (ADR-0039 update).
+/// unknown, and `stop` treats it as not-active (ADR-0039: an inactive or
+/// unloaded unit is never poked). Always `Some(false)` when no supervisor
+/// exists for this platform (ADR-0039 update).
 pub(crate) fn supervisor_is_active() -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
@@ -726,19 +726,35 @@ mod macos {
         Some(plist_path().exists())
     }
 
-    /// launchd's default `PATH` for an agent that sets none. The plist we write
-    /// sets no `EnvironmentVariables`, so this is the PATH the daemon actually
-    /// gets — not the login shell's.
+    /// launchd's default `PATH` for an agent whose environment sets none.
     const LAUNCHD_DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
     /// The PATH the installed agent gives the daemon. `NotRegistered` when no
-    /// plist is installed — the caller's PATH then applies.
+    /// plist is installed — the caller's PATH then applies. The launchd user
+    /// domain's own `PATH` (`launchctl setenv PATH=…`) is what the agent
+    /// inherits; the hardcoded default applies only when the domain has none.
     pub(super) fn supervisor_path() -> SupervisorPath {
-        if plist_path().exists() {
-            SupervisorPath::Known(LAUNCHD_DEFAULT_PATH.to_string())
-        } else {
-            SupervisorPath::NotRegistered
+        if !plist_path().exists() {
+            return SupervisorPath::NotRegistered;
         }
+        match launchd_environment_path() {
+            Some(Some(path)) => SupervisorPath::Known(path),
+            Some(None) => SupervisorPath::Known(LAUNCHD_DEFAULT_PATH.to_string()),
+            None => SupervisorPath::Unknown { base: None },
+        }
+    }
+
+    /// The launchd user domain's `PATH` (`launchctl getenv PATH`). `Some(None)`
+    /// means the domain sets none (launchd's default applies); the outer `None`
+    /// means the query could not answer.
+    fn launchd_environment_path() -> Option<Option<String>> {
+        let out =
+            crate::process::output_with_deadline("launchctl", &["getenv", "PATH"], SUPERVISOR_QUERY_TIMEOUT)?;
+        if !out.status.success() {
+            return None;
+        }
+        let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Some((!value.is_empty()).then_some(value))
     }
 
     /// Whether launchd owns `pid`: a job process carries its label in
