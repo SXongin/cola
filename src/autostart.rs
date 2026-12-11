@@ -241,20 +241,38 @@ pub(crate) fn parse_environment_path(content: &str) -> Option<String> {
         let Some(rest) = line.trim().strip_prefix("Environment=") else {
             continue;
         };
-        let rest = rest.trim();
-        // A fully quoted value may contain spaces; generated units quote only
-        // when the value needs it.
-        let rest = rest
-            .strip_prefix('"')
-            .and_then(|r| r.strip_suffix('"'))
-            .unwrap_or(rest);
-        for assignment in rest.split_whitespace() {
+        for assignment in split_environment_assignments(rest.trim()) {
             if let Some(value) = assignment.strip_prefix("PATH=") {
                 path = Some(value.to_string());
             }
         }
     }
     path
+}
+
+/// Split one `Environment=` line's assignment list on unquoted whitespace,
+/// dropping the quotes that group a value (`PATH="/a b"` → `PATH=/a b`).
+/// Backslash escapes are not interpreted; the generated unit needs neither.
+#[cfg(target_os = "linux")]
+fn split_environment_assignments(text: &str) -> Vec<String> {
+    let mut assignments = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for ch in text.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    assignments.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        assignments.push(current);
+    }
+    assignments
 }
 
 // ---------------------------------------------------------------------------
@@ -294,8 +312,15 @@ mod linux {
         if !path.exists() {
             return None;
         }
-        let content = std::fs::read_to_string(&path).ok()?;
-        Some(parse_environment_path(&content).unwrap_or_else(|| SYSTEMD_DEFAULT_PATH.to_string()))
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                Some(parse_environment_path(&content).unwrap_or_else(|| SYSTEMD_DEFAULT_PATH.to_string()))
+            }
+            // A present-but-unreadable unit is still a supervisor: assume
+            // systemd's default rather than falling back to the caller's PATH,
+            // which would re-open the false green this check exists to catch.
+            Err(_) => Some(SYSTEMD_DEFAULT_PATH.to_string()),
+        }
     }
 
     /// Whether systemd owns `pid`: the unit stamps `INVOCATION_ID` into every
@@ -400,7 +425,7 @@ mod linux {
                 );
             }
             _ => println!(
-                "  systemd: could not query `systemctl --user is-enabled` (no systemd user session?)"
+                "  systemd: could not query `systemctl --user is-enabled` (no systemd user session, or the query timed out)"
             ),
         }
         Ok(())
@@ -540,13 +565,22 @@ mod linux {
         }
 
         #[test]
-        fn parse_environment_path_handles_quoted_and_multi_assignment_lines() {
+        fn parse_environment_path_reads_quoted_values() {
             assert_eq!(
                 crate::autostart::parse_environment_path("[Service]\nEnvironment=\"PATH=/a:/b\"\n")
                     .as_deref(),
                 Some("/a:/b")
             );
-            // Several assignments on one line, and a later PATH wins.
+            // Per-assignment quoting inside a mixed line, spaces included.
+            assert_eq!(
+                crate::autostart::parse_environment_path("Environment=A=1 PATH=\"/a b:/c\" B=2\n").as_deref(),
+                Some("/a b:/c")
+            );
+        }
+
+        #[test]
+        fn parse_environment_path_takes_the_last_assignment() {
+            // systemd applies later assignments last; the last PATH wins.
             let unit = "Environment=A=1 PATH=/first\nEnvironment=PATH=/second\n";
             assert_eq!(
                 crate::autostart::parse_environment_path(unit).as_deref(),
@@ -853,10 +887,11 @@ mod windows {
     /// supervisor's `ExecStart`, so `cola doctor` can flag a stale registration
     /// (a moved binary). The value is written double-quoted (`enable`).
     pub(super) fn supervisor_binary_path() -> Option<PathBuf> {
-        let out = std::process::Command::new("reg")
-            .args(["query", RUN_KEY, "/v", VALUE])
-            .output()
-            .ok()?;
+        let out = crate::process::output_with_deadline(
+            "reg",
+            &["query", RUN_KEY, "/v", VALUE],
+            SUPERVISOR_QUERY_TIMEOUT,
+        )?;
         if !out.status.success() {
             return None;
         }

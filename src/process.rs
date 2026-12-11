@@ -151,12 +151,13 @@ pub(crate) fn output_with_deadline(
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            Ok(None) => {
+            // The deadline was reached, or the wait itself failed: kill and
+            // reap, and let the caller read the query as unknown.
+            _ => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
-            Err(_) => return None,
         }
     }
 }
