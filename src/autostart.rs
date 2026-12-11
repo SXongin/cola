@@ -322,28 +322,53 @@ mod linux {
 
     /// The PATH the installed unit gives the daemon. The merged unit view from
     /// systemd itself is authoritative — it includes drop-ins, which a parse of
-    /// the file `enable` wrote would miss. When that view cannot be read, the
-    /// base file is NOT used to decide: a drop-in may override it, so the answer
-    /// is unknown (the caller's PATH is likewise never searched while a unit is
-    /// installed).
+    /// the file `enable` wrote would miss. `EnvironmentFile=` values are applied
+    /// at exec time and override `Environment=`, so any such file makes the
+    /// effective PATH unknowable here: report unknown rather than guess. When
+    /// the view cannot be read at all, the answer is likewise unknown; the
+    /// caller's PATH is never searched while a unit is installed.
     pub(super) fn supervisor_path() -> SupervisorPath {
         let path = unit_path();
         if !path.exists() {
             return SupervisorPath::NotRegistered;
+        }
+        let base = || {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|content| parse_environment_path(&content))
+        };
+        match reads_environment_files() {
+            Some(false) => {}
+            Some(true) | None => return SupervisorPath::Unknown { base: base() },
         }
         match systemd_environment_path() {
             // The merged unit sets a PATH.
             Some(Some(env_path)) => SupervisorPath::Known(env_path),
             // The merged unit sets none: systemd's default applies.
             Some(None) => SupervisorPath::Known(SYSTEMD_DEFAULT_PATH.to_string()),
-            // Report the base file's PATH for diagnosis only; it may be
-            // overridden by a drop-in, so the check must warn, not pass.
-            None => SupervisorPath::Unknown {
-                base: std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|content| parse_environment_path(&content)),
-            },
+            None => SupervisorPath::Unknown { base: base() },
         }
+    }
+
+    /// Whether the unit reads any `EnvironmentFile=` (listed by systemd,
+    /// drop-ins included). `None` when the query cannot answer; callers treat
+    /// that as unknown, never as "no files".
+    fn reads_environment_files() -> Option<bool> {
+        let out = crate::process::output_with_deadline(
+            "systemctl",
+            &[
+                "--user",
+                "show",
+                UNIT_NAME,
+                "--property=EnvironmentFiles",
+                "--value",
+            ],
+            SUPERVISOR_QUERY_TIMEOUT,
+        )?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(out.stdout.iter().any(|byte| !byte.is_ascii_whitespace()))
     }
 
     /// The merged unit's `PATH` as systemd reports it (drop-ins included):
