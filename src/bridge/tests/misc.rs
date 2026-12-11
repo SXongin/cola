@@ -297,6 +297,59 @@ async fn reply_to_a_card_quotes_the_rendered_body() {
     assert_eq!(*platform.card_view_reads.lock().unwrap(), vec!["om_card_parent"]);
 }
 
+/// A quoted card's image is attached, not merely marked: the `[图片]` marker and
+/// a prompt attachment must agree (#1302's image criterion). The rendered view
+/// is the only place a 2.0 card's `img_key` lives.
+#[tokio::test]
+async fn reply_to_a_card_attaches_its_image() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    let prompt_calls = backend.prompt_calls.clone();
+    let prompt_files = backend.prompt_files.clone();
+    let platform = Arc::new(RecordingPlatform::new());
+    platform.quoted_messages.lock().unwrap().insert(
+        "om_card_parent".into(),
+        crate::feishu::client::FeishuMessage {
+            msg_type: "interactive".into(),
+            content: r#"{"json_card":"{\"schema\":\"2.0\",\"body\":{\"id\":\"_1\",\"property\":{\"elements\":[]}}}"}"#.into(),
+            mentions: vec![],
+        },
+    );
+    platform.given_card_view(
+        "om_card_parent",
+        serde_json::json!({
+            "schema": "2.0",
+            "body": { "elements": [
+                { "tag": "markdown", "content": "截图如下" },
+                { "tag": "img", "img_key": "img_card" }
+            ] }
+        }),
+    );
+    let app = Arc::new(App::new(cfg, Arc::new(backend), platform).unwrap());
+
+    app.handle_message(crate::bridge::IncomingMessage {
+        message_id: "msg_reply".into(),
+        chat_id: "chat_1".into(),
+        chat_type: "p2p".into(),
+        thread_id: None,
+        parent_id: Some("om_card_parent".into()),
+        text: "继续".into(),
+        images: vec![],
+        files: vec![],
+        omitted: vec![],
+        requester_open_id: Some(TEST_HOST.into()),
+    })
+    .await;
+
+    assert_eq!(
+        *prompt_calls.lock().await,
+        vec!["[引用消息]:\n截图如下\n[图片]\n\n继续".to_string()]
+    );
+    assert_eq!(*prompt_files.lock().await, vec![1]);
+}
+
 /// A failed rendered-view read keeps the pre-change degrade: the parent becomes
 /// the per-type placeholder, never raw card JSON, and the user's text still
 /// reaches the model.

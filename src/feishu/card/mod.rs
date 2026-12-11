@@ -10,6 +10,7 @@ pub(crate) mod mcp;
 pub(crate) mod notify;
 pub(crate) mod picker;
 pub(crate) mod question;
+pub(crate) mod quote;
 pub(crate) mod restart;
 pub(crate) mod sanitize;
 pub(crate) mod session;
@@ -627,6 +628,115 @@ pub(crate) fn format_tokens(n: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod quote {
+
+        use super::super::quote::{view_image_keys, view_text};
+
+        /// The rendered view is read as prose in document order; a control's labels
+        /// and the header (a state line) never leak into the quote.
+        #[test]
+        fn view_text_reads_the_body_and_skips_chrome() {
+            let view = serde_json::json!({
+                "schema": "2.0",
+                "header": { "title": { "tag": "plain_text", "content": "✍️ responding" } },
+                "body": { "elements": [
+                    { "tag": "markdown", "content": "\n### 结论\n> 引用块" },
+                    { "tag": "plain_text", "content": "第二段" },
+                    { "tag": "button", "text": { "tag": "plain_text", "content": "允许" } },
+                    { "tag": "form", "elements": [
+                        { "tag": "input", "label": { "tag": "plain_text", "content": "备注" }, "name": "note" }
+                    ] },
+                    { "tag": "img", "img_key": "img_1" }
+                ] }
+            });
+            assert_eq!(
+                view_text(&view).as_deref(),
+                Some("### 结论\n> 引用块\n第二段\n[图片]")
+            );
+        }
+
+        /// A Card JSON 1.0 card has no `body`; its prose hides under `div.text`,
+        /// which the same walk must still read.
+        #[test]
+        fn view_text_reads_a_one_point_oh_div() {
+            let view = serde_json::json!({
+                "config": {},
+                "elements": [
+                    { "tag": "div", "text": { "tag": "lark_md", "content": "旧卡正文" } },
+                    { "tag": "action", "actions": [
+                        { "tag": "button", "text": { "tag": "plain_text", "content": "忽略我" } }
+                    ] }
+                ]
+            });
+            assert_eq!(view_text(&view).as_deref(), Some("旧卡正文"));
+        }
+
+        /// Container elements (a `column_set`, a collapsed panel) keep their prose in
+        /// the quote, in document order.
+        #[test]
+        fn view_text_walks_containers() {
+            let view = serde_json::json!({
+                "schema": "2.0",
+                "body": { "elements": [
+                    { "tag": "column_set", "columns": [
+                        { "tag": "column", "elements": [ { "tag": "markdown", "content": "左栏" } ] },
+                        { "tag": "column", "elements": [ { "tag": "markdown", "content": "右栏" } ] }
+                    ] },
+                    { "tag": "collapsible_panel", "elements": [
+                        { "tag": "plain_text", "content": "折叠内" }
+                    ] }
+                ] }
+            });
+            assert_eq!(view_text(&view).as_deref(), Some("左栏\n右栏\n折叠内"));
+        }
+
+        /// A Card JSON 1.0 `fields` row carries its prose under each field's `text`.
+        #[test]
+        fn view_text_reads_a_one_point_oh_fields_row() {
+            let view = serde_json::json!({
+                "elements": [
+                    { "tag": "div", "fields": [
+                        { "is_short": true, "text": { "tag": "lark_md", "content": "**负责人**" } },
+                        { "is_short": true, "text": { "tag": "lark_md", "content": "张三" } }
+                    ] }
+                ]
+            });
+            assert_eq!(view_text(&view).as_deref(), Some("**负责人**\n张三"));
+        }
+
+        #[test]
+        fn view_text_is_none_when_there_is_no_prose() {
+            assert_eq!(
+                view_text(&serde_json::json!({
+                    "schema": "2.0",
+                    "header": { "title": { "tag": "plain_text", "content": "✍️ responding" } },
+                    "body": { "elements": [] }
+                })),
+                None
+            );
+        }
+
+        /// An image element names both the marker and the key a quote downloads; a
+        /// control that selects an image contributes neither.
+        #[test]
+        fn view_image_keys_are_the_body_images() {
+            let view = serde_json::json!({
+                "schema": "2.0",
+                "body": { "elements": [
+                    { "tag": "column_set", "columns": [
+                        { "tag": "column", "elements": [
+                            { "tag": "img", "img_key": "img_a" },
+                            { "tag": "img", "img_key": "img_b" }
+                        ] }
+                    ] },
+                    { "tag": "select_img", "img_key": "img_control" }
+                ] }
+            });
+            assert_eq!(view_image_keys(&view), vec!["img_a", "img_b"]);
+            assert_eq!(view_text(&view).as_deref(), Some("[图片]\n[图片]"));
+        }
+    }
 
     mod restart {
         use super::super::restart::{
