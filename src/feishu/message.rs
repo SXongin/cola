@@ -227,12 +227,14 @@ pub(crate) async fn quoted_source(
     // read is what recovers its prose. Cards only: Feishu documents the
     // parameter as inert for every other `msg_type` (获取消息内容), and the
     // quote fetch already shares its 1.5s budget with this read.
-    if msg.msg_type == "interactive"
-        && raw == message_placeholder("interactive")
-        && let Ok(view) = feishu.get_card_view(message_id).await
-        && let Some(text) = card_view_text(&view)
-    {
-        raw = text;
+    if msg.msg_type == "interactive" && raw == message_placeholder("interactive") {
+        match feishu.get_card_view(message_id).await {
+            Ok(view) => match card_view_text(&view) {
+                Some(text) => raw = text,
+                None => tracing::debug!("quoted card {} has no readable prose", message_id),
+            },
+            Err(e) => tracing::debug!("quoted card {} view fetch failed: {}", message_id, e),
+        }
     }
     Ok(QuotedSource {
         text: strip_mentions(&raw, &msg.mentions, ""),
@@ -382,6 +384,13 @@ const CARD_CONTROL_TAGS: [&str; 9] = [
 
 fn collect_card_view_text(v: &serde_json::Value, out: &mut Vec<String>) {
     let Some(obj) = v.as_object() else {
+        // A `fields` row is an array of field objects; a `text` value is an
+        // object. The walk hands both shapes here, so arrays iterate.
+        if let Some(items) = v.as_array() {
+            for item in items {
+                collect_card_view_text(item, out);
+            }
+        }
         return;
     };
     let tag = obj.get("tag").and_then(|t| t.as_str()).unwrap_or_default();
@@ -738,6 +747,39 @@ mod tests {
             ]
         });
         assert_eq!(card_view_text(&view).as_deref(), Some("旧卡正文"));
+    }
+
+    /// Container elements (a `column_set`, a collapsed panel) keep their prose in
+    /// the quote, in document order.
+    #[test]
+    fn card_view_text_walks_containers() {
+        let view = serde_json::json!({
+            "schema": "2.0",
+            "body": { "elements": [
+                { "tag": "column_set", "columns": [
+                    { "tag": "column", "elements": [ { "tag": "markdown", "content": "左栏" } ] },
+                    { "tag": "column", "elements": [ { "tag": "markdown", "content": "右栏" } ] }
+                ] },
+                { "tag": "collapsible_panel", "elements": [
+                    { "tag": "plain_text", "content": "折叠内" }
+                ] }
+            ] }
+        });
+        assert_eq!(card_view_text(&view).as_deref(), Some("左栏\n右栏\n折叠内"));
+    }
+
+    /// A Card JSON 1.0 `fields` row carries its prose under each field's `text`.
+    #[test]
+    fn card_view_text_reads_a_one_point_oh_fields_row() {
+        let view = serde_json::json!({
+            "elements": [
+                { "tag": "div", "fields": [
+                    { "is_short": true, "text": { "tag": "lark_md", "content": "**负责人**" } },
+                    { "is_short": true, "text": { "tag": "lark_md", "content": "张三" } }
+                ] }
+            ]
+        });
+        assert_eq!(card_view_text(&view).as_deref(), Some("**负责人**\n张三"));
     }
 
     #[test]
