@@ -3,6 +3,7 @@ pub mod client;
 pub(crate) mod delivery;
 pub mod event;
 pub(crate) mod file;
+pub(crate) mod forward;
 pub(crate) mod image;
 pub(crate) mod message;
 pub(crate) mod pbbp2;

@@ -13,7 +13,7 @@ use std::sync::Arc;
 /// Text messages carry `{"text": "..."}`; cards/interactive/post messages may
 /// embed user text (extracted once, never duplicated); anything else degrades
 /// to a per-type placeholder instead of leaking raw content JSON.
-fn message_text(message_type: &str, content: &str) -> String {
+pub(crate) fn message_text(message_type: &str, content: &str) -> String {
     if message_type == "text"
         && let Ok(content) = serde_json::from_str::<serde_json::Value>(content)
     {

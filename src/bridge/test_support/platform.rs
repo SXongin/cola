@@ -235,6 +235,12 @@ pub struct RecordingPlatform {
     pub calls: Arc<tokio::sync::Mutex<Vec<PlatformCall>>>,
     /// open_id → display name served by `user_name` (empty = lookup fails).
     pub user_names: std::collections::HashMap<String, String>,
+    /// Every `user_name` call, in order: a test counts lookups (one per
+    /// distinct sender) or proves they ran in parallel.
+    pub user_name_calls: std::sync::Mutex<Vec<String>>,
+    /// How long `user_name` parks before answering: a hanging lookup must not
+    /// cost a rendered transcript.
+    pub user_name_delay: std::sync::Mutex<Option<std::time::Duration>>,
     /// chat_id → display name served by `chat_name` (absent = None).
     pub chat_names: std::collections::HashMap<String, String>,
     /// The next N `send_card` calls fail definitely (the topic cover falls
@@ -370,6 +376,8 @@ impl RecordingPlatform {
         Self {
             calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             user_names: std::collections::HashMap::new(),
+            user_name_calls: std::sync::Mutex::new(Vec::new()),
+            user_name_delay: std::sync::Mutex::new(None),
             chat_names: std::collections::HashMap::new(),
             fail_send_card: std::sync::atomic::AtomicUsize::new(0),
             fail_reply_in_thread: std::sync::atomic::AtomicUsize::new(0),

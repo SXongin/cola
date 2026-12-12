@@ -471,6 +471,11 @@ impl feishu::Platform for RecordingPlatform {
     }
 
     async fn user_name(&self, open_id: &str) -> crate::error::Result<Option<String>> {
+        self.user_name_calls.lock().unwrap().push(open_id.to_string());
+        let delay = *self.user_name_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(self.user_names.get(open_id).cloned())
     }
 
