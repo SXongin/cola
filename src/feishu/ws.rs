@@ -2382,6 +2382,16 @@ mod transport_tests {
     const FORWARDED_CARD_CONTENT: &str =
         r#"{"json_card":"{\"schema\":\"2.0\",\"body\":{\"id\":\"_1\",\"property\":{\"elements\":[]}}}"}"#;
 
+    /// The raw content a directly forwarded Card JSON 2.0 message actually
+    /// carries: Feishu's legacy 1.0 fallback copy — a title, the upgrade
+    /// placeholder `img`, and 「请升级至最新版本客户端，以查看内容」 (#1355).
+    const LEGACY_FALLBACK_CARD_CONTENT: &str = r#"{"title":"✅ 完成\n自动重启是否出现黑窗 · d9cd53b · 12-11","elements":[[{"tag":"img","image_key":"img_placeholder"},{"tag":"text","text":"请升级至最新版本客户端，以查看内容"},{"tag":"text","text":""}]]}"#;
+
+    /// A readable 1.0 card's own raw content: one real image, no fallback copy
+    /// (#1355).
+    const LEGACY_CARD_CONTENT: &str =
+        r#"{"title":"截图","elements":[[{"tag":"img","image_key":"img_real"}]]}"#;
+
     /// Register the tenant-token fetch every real `Client` call starts with.
     fn serve_token(rig: &TestRig) {
         rig.http.route(
@@ -2738,6 +2748,151 @@ mod transport_tests {
                 .iter()
                 .any(|request| request.path.ends_with("/resources/img_view")),
             "the image download names the view's img_key, not a raw-wrapper key"
+        );
+
+        socket.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), listener).await;
+    }
+
+    /// The raw legacy fallback copy a forwarded Card JSON 2.0 message carries
+    /// is decoration, not the card: the prompt takes the view's prose and the
+    /// fallback's upgrade-placeholder `img` never becomes an attachment. The
+    /// placeholder resource IS served, so a path that still walks the raw copy
+    /// downloads it and fails here (#1355, ADR-0131 §5.2).
+    #[tokio::test]
+    async fn a_legacy_fallback_card_does_not_attach_its_placeholder_image() {
+        let rig = rig().await;
+        serve_token(&rig);
+        rig.http.route(
+            "GET",
+            "/open-apis/im/v1/messages/om_legacy",
+            200,
+            card_view_body(serde_json::json!({
+                "schema": "2.0",
+                "body": { "elements": [
+                    { "tag": "markdown", "content": "**改动已合入**\n自动重启不再出现黑窗" }
+                ] }
+            })),
+        );
+        rig.http.route_raw(
+            "GET",
+            "/open-apis/im/v1/messages/om_legacy/resources/img_placeholder",
+            200,
+            "image/png",
+            b"\x89PNG\r\n".to_vec(),
+        );
+
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+        let listener = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { connect_and_listen(&sink, &feishu, &state).await }
+        });
+        let mut socket = rig.ws.accept().await;
+
+        socket
+            .send_binary(event_bytes(&media_receive_payload(
+                "e_legacy_placeholder",
+                chrono::Utc::now().timestamp_millis(),
+                "om_legacy",
+                "interactive",
+                LEGACY_FALLBACK_CARD_CONTENT,
+            )))
+            .await;
+        wait_for_texts(&recorder, 1).await;
+
+        assert_eq!(
+            recorder.texts.lock().await.as_slice(),
+            ["**改动已合入**\n自动重启不再出现黑窗"],
+            "the prompt carries the rendered view's prose"
+        );
+        assert_eq!(
+            recorder.images.lock().await.as_slice(),
+            [0],
+            "the fallback's upgrade-placeholder illustration is decoration, not a ref"
+        );
+        assert!(
+            !rig.http
+                .requests()
+                .iter()
+                .any(|request| request.path.ends_with("/resources/img_placeholder")),
+            "the placeholder image is never downloaded"
+        );
+        assert_eq!(
+            card_view_reads(&rig),
+            vec!["/open-apis/im/v1/messages/om_legacy".to_string()],
+            "the guard filters refs the message already carried; it adds no read"
+        );
+
+        socket.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), listener).await;
+    }
+
+    /// A readable 1.0 raw card of the same `interactive` shape carries no
+    /// fallback copy, so its own image is real and still attaches — the guard
+    /// only filters the legacy placeholder (#1355).
+    #[tokio::test]
+    async fn a_readable_legacy_card_still_attaches_its_own_image() {
+        let rig = rig().await;
+        serve_token(&rig);
+        rig.http.route(
+            "GET",
+            "/open-apis/im/v1/messages/om_legacy",
+            200,
+            card_view_body(serde_json::json!({
+                "schema": "2.0",
+                "body": { "elements": [
+                    { "tag": "markdown", "content": "截图如下" }
+                ] }
+            })),
+        );
+        rig.http.route_raw(
+            "GET",
+            "/open-apis/im/v1/messages/om_legacy/resources/img_real",
+            200,
+            "image/png",
+            b"\x89PNG\r\n".to_vec(),
+        );
+
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+        let listener = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { connect_and_listen(&sink, &feishu, &state).await }
+        });
+        let mut socket = rig.ws.accept().await;
+
+        socket
+            .send_binary(event_bytes(&media_receive_payload(
+                "e_legacy_image",
+                chrono::Utc::now().timestamp_millis(),
+                "om_legacy",
+                "interactive",
+                LEGACY_CARD_CONTENT,
+            )))
+            .await;
+        wait_for_texts(&recorder, 1).await;
+
+        assert_eq!(
+            recorder.texts.lock().await.as_slice(),
+            ["截图如下"],
+            "the prompt carries the rendered view's prose"
+        );
+        assert_eq!(
+            recorder.images.lock().await.as_slice(),
+            [1],
+            "a real 1.0 raw image is part of the card and still attaches"
+        );
+        assert!(
+            rig.http
+                .requests()
+                .iter()
+                .any(|request| request.path.ends_with("/resources/img_real")),
+            "the download names the raw card's own image key"
         );
 
         socket.close().await;
