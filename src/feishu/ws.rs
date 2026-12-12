@@ -1,10 +1,8 @@
 use crate::bridge::EventSink;
 use crate::feishu::Platform;
 use crate::feishu::event::MessageReceiveEvent;
-use crate::feishu::message::{
-    CARD_VIEW_BUDGET, FileRef, download_attachments, extract_file_refs, extract_image_keys, is_mentioned,
-    needs_rendered_view, parse_message_content, rendered_card_view, strip_mentions,
-};
+use crate::feishu::inbound::{self, Path};
+use crate::feishu::message::{download_attachments, is_mentioned};
 #[cfg(test)]
 use crate::feishu::pbbp2::Routing;
 use crate::feishu::pbbp2::{self, Frame};
@@ -240,72 +238,37 @@ async fn connect_and_listen(
 }
 
 /// The spawned receive-path step for one message: admit it (ADR-0035 — the
-/// Principal is resolved BEFORE anything else happens), then recover a
-/// **Merged Forward**'s transcript or a forwarded card's rendered body,
-/// download its attachments and deliver it. Split out so the
-/// gate-before-fetch order is directly testable: a denied message must never
-/// fetch its file, its card view, or its forward tree. `merged_forward` and
-/// `unreadable_card` are the caller's guard results: `IncomingMessage` carries
-/// no `message_type`, so neither can be re-derived here.
+/// Principal is resolved BEFORE anything else happens), then hydrate the view's
+/// one deferred read (a **Merged Forward**'s tree or a forwarded card's rendered
+/// body), download its attachments and deliver the `Direct` render. Split out so
+/// the gate-before-fetch order is directly testable: a denied message must never
+/// fetch its file, its card view, or its forward tree.
 async fn deliver_message(
     sink: &dyn EventSink,
     feishu: &Arc<dyn Platform>,
     mut incoming: crate::bridge::IncomingMessage,
-    mut image_keys: Vec<String>,
-    file_refs: &[FileRef],
-    merged_forward: bool,
-    unreadable_card: bool,
 ) {
     if !sink.admit(&incoming).await {
         return;
     }
-    // A directly received **Merged Forward** carries no content in its event:
-    // the sub-messages live only in the get-message response (#1350). The
-    // same 1.5s bound the quote path pays applies here, on the spawned handler
-    // task — a slow or failed fetch leaves the `[合并转发]` placeholder.
-    if merged_forward {
-        let started = tokio::time::Instant::now();
-        let fetch = tokio::time::timeout(
-            crate::feishu::forward::FORWARD_FETCH_BUDGET,
-            feishu.get_message(&incoming.message_id),
-        )
-        .await;
-        match fetch {
-            Ok(Ok(message)) => {
-                if let Some(transcript) = crate::feishu::forward::render_forward(
-                    feishu,
-                    &incoming.message_id,
-                    &message.items,
-                    started + crate::feishu::forward::FORWARD_FETCH_BUDGET,
-                    crate::feishu::forward::local_stamp,
-                )
-                .await
-                {
-                    incoming.text = transcript;
-                }
-            }
-            Ok(Err(e)) => tracing::debug!("forwarded message {} fetch failed: {}", incoming.message_id, e),
-            Err(_) => tracing::debug!("forwarded message {} fetch timed out", incoming.message_id),
-        }
-    }
-    // A directly forwarded Card JSON 2.0 message arrives as a NEW `interactive`
-    // event whose raw content is the CardKit wrapper (`{"json_card": …}`), so
-    // without the rendered view the model only saw `[其他消息]` (#1353) — the
-    // same gap the quote path closed (#1302). The read runs here, on the
-    // spawned handler task, never the WS read loop: the ack is already sent and
-    // the next frames must not wait for it. A slow or failed read keeps the
-    // placeholder; the view's `img_key`s join the message's own keys so the
-    // `[图片]` marker and the attachment agree.
-    if unreadable_card
-        && let Some(view) = rendered_card_view(feishu, &incoming.message_id, CARD_VIEW_BUDGET).await
-    {
-        match view.text {
-            Some(text) => incoming.text = text,
-            None => tracing::debug!("forwarded card {} has no readable prose", incoming.message_id),
-        }
-        image_keys.extend(view.image_keys);
-    }
-    let attachments = download_attachments(feishu, &incoming.message_id, &image_keys, file_refs).await;
+    let Some(view) = incoming.view.as_mut() else {
+        sink.handle_message(incoming).await;
+        return;
+    };
+    // The direct path's longest read is the forward fetch; the per-type budget
+    // inside `hydrate` caps a card view at its own 500 ms.
+    inbound::hydrate(
+        feishu,
+        view,
+        &incoming.message_id,
+        None,
+        tokio::time::Instant::now() + inbound::FORWARD_FETCH_BUDGET,
+    )
+    .await;
+    let rendered = inbound::render(view, Path::Direct);
+    incoming.text = rendered.text;
+    let attachments =
+        download_attachments(feishu, &incoming.message_id, &rendered.images, &rendered.files).await;
     incoming.images = attachments.images;
     incoming.files = attachments.files;
     incoming.omitted = attachments.omitted;
@@ -809,7 +772,7 @@ async fn handle_binary_frame(
                 );
                 tracing::info!("WS event: type=im.message.receive_v1");
 
-                let mut text = parse_message_content(&msg_data);
+                let mut view = inbound::read_payload(&msg_data.message_type, &msg_data.content);
                 // Replace @mention placeholders (`@_user_N`) with real names so the
                 // AI sees who was referenced; the bot's own mention is dropped.
                 // Feishu otherwise leaks opaque `@_user_1` tokens into the prompt.
@@ -820,9 +783,13 @@ async fn handle_binary_frame(
                     {
                         tracing::info!("event {} mentions bot", eid);
                     }
-                    text = strip_mentions(&text, &msg_data.mentions, &bot_id);
+                    view.strip_mentions(&msg_data.mentions, &bot_id);
                 }
                 let thread_id = msg_data.thread_id.clone();
+                // The pre-hydration `Direct` render is what the access gate
+                // reads; `deliver_message` replaces it after the one deferred
+                // read (ADR-0131 §1).
+                let text = inbound::render(&view, Path::Direct).text;
                 // Who sent the message: needed for the group completion notice.
                 let sender_open_id = event_data
                     .sender
@@ -836,18 +803,10 @@ async fn handle_binary_frame(
                     thread_id.as_deref().unwrap_or("-"),
                     &text.chars().take(50).collect::<String>()
                 );
-                // Images and files embedded in this message (image/post/file)
-                // are downloaded on the spawned task so the WS read loop keeps
-                // reading (heartbeats, new messages, card actions) while a
-                // download is in flight. A ref that cannot be downloaded is
-                // recorded as an omission, never dropped silently (ADR-0076).
-                let image_keys = extract_image_keys(&msg_data.content, &msg_data.message_type);
-                let file_refs = extract_file_refs(&msg_data.content, &msg_data.message_type);
-                // The guard is structural, not a guess: only an `interactive`
-                // message whose raw content degrades to the placeholder pays
-                // the rendered-view read (#1353).
-                let unreadable_card = needs_rendered_view(&msg_data.message_type, &text);
-                let merged_forward = msg_data.message_type == "merge_forward";
+                // Attachments are downloaded on the spawned task so the WS read
+                // loop keeps reading (heartbeats, new messages, card actions)
+                // while a download is in flight. A ref that cannot be downloaded
+                // is recorded as an omission, never dropped silently (ADR-0076).
                 let msg_id = msg_data.message_id.clone();
                 let chat_id = msg_data.chat_id.clone();
                 let chat_type = msg_data.chat_type.clone();
@@ -866,15 +825,12 @@ async fn handle_binary_frame(
                                 thread_id,
                                 parent_id,
                                 text,
+                                view: Some(view),
                                 images: Vec::new(),
                                 files: Vec::new(),
                                 omitted: Vec::new(),
                                 requester_open_id: sender_open_id,
                             },
-                            image_keys,
-                            &file_refs,
-                            merged_forward,
-                            unreadable_card,
                         )
                         .await;
                     }
@@ -995,7 +951,10 @@ mod tests {
 
         // This mirrors handle_binary_frame's routing decision.
         assert_eq!(msg.thread_id, None);
-        assert_eq!(parse_message_content(&msg), "hi");
+        assert_eq!(
+            inbound::read_payload(&msg.message_type, &msg.content).body(),
+            "hi"
+        );
 
         // And the dedup key used by the handler:
         let event_id = event.header.as_ref().and_then(|h| h.event_id.clone());
@@ -1536,6 +1495,30 @@ mod tests {
         }
     }
 
+    /// A sink that records both renders: the `text` the access gate decides on
+    /// (pre-hydration) and the `text` the handler receives (hydrated).
+    struct GateSink {
+        gate: std::sync::Arc<tokio::sync::Mutex<Option<String>>>,
+        text: std::sync::Arc<tokio::sync::Mutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::bridge::EventSink for GateSink {
+        async fn admit(&self, msg: &crate::bridge::IncomingMessage) -> bool {
+            *self.gate.lock().await = Some(msg.text.clone());
+            true
+        }
+        async fn handle_message(&self, msg: crate::bridge::IncomingMessage) {
+            *self.text.lock().await = Some(msg.text);
+        }
+        async fn handle_card_action(
+            &self,
+            _value: serde_json::Value,
+        ) -> Option<crate::bridge::handler::CardActionResult> {
+            None
+        }
+    }
+
     /// A forwarded parent message built from the get-message response shape.
     fn merged_forward(
         items: Vec<crate::feishu::client::FetchedItem>,
@@ -1566,7 +1549,6 @@ mod tests {
     #[tokio::test]
     async fn a_received_merged_forward_renders_its_transcript() {
         use crate::bridge::test_support::RecordingPlatform;
-        use crate::feishu::message::FileRef;
 
         let platform = Arc::new(RecordingPlatform::new());
         platform.quoted_messages.lock().unwrap().insert(
@@ -1593,16 +1575,13 @@ mod tests {
                 chat_type: "p2p".into(),
                 thread_id: None,
                 parent_id: None,
+                view: Some(inbound::read_payload("merge_forward", "{}")),
                 text: "[合并转发]".into(),
                 images: Vec::new(),
                 files: Vec::new(),
                 omitted: Vec::new(),
                 requester_open_id: Some("ou_1".into()),
             },
-            Vec::new(),
-            &[] as &[FileRef],
-            true,
-            false,
         )
         .await;
 
@@ -1621,7 +1600,6 @@ mod tests {
     #[tokio::test]
     async fn a_failed_forward_fetch_keeps_the_placeholder() {
         use crate::bridge::test_support::RecordingPlatform;
-        use crate::feishu::message::FileRef;
 
         let platform = Arc::new(RecordingPlatform::new());
         let feishu: Arc<dyn Platform> = platform.clone();
@@ -1640,16 +1618,13 @@ mod tests {
                 chat_type: "p2p".into(),
                 thread_id: None,
                 parent_id: None,
+                view: Some(inbound::read_payload("merge_forward", "{}")),
                 text: "[合并转发]".into(),
                 images: Vec::new(),
                 files: Vec::new(),
                 omitted: Vec::new(),
                 requester_open_id: Some("ou_1".into()),
             },
-            Vec::new(),
-            &[] as &[FileRef],
-            true,
-            false,
         )
         .await;
 
@@ -1661,7 +1636,6 @@ mod tests {
     #[tokio::test]
     async fn a_denied_merged_forward_is_not_fetched() {
         use crate::bridge::test_support::RecordingPlatform;
-        use crate::feishu::message::FileRef;
 
         let platform = Arc::new(RecordingPlatform::new());
         let feishu: Arc<dyn Platform> = platform.clone();
@@ -1679,22 +1653,138 @@ mod tests {
                 chat_type: "p2p".into(),
                 thread_id: None,
                 parent_id: None,
+                view: Some(inbound::read_payload("merge_forward", "{}")),
                 text: "[合并转发]".into(),
                 images: Vec::new(),
                 files: Vec::new(),
                 omitted: Vec::new(),
                 requester_open_id: Some("ou_1".into()),
             },
-            Vec::new(),
-            &[] as &[FileRef],
-            true,
-            false,
         )
         .await;
 
         assert!(
             platform.get_message_calls.lock().unwrap().is_empty(),
             "a denied message must never fetch its forward tree"
+        );
+    }
+
+    /// A card's gate sees the pre-hydration placeholder and the handler sees
+    /// the rendered prose; the view is read exactly once, after admission
+    /// (ADR-0131 §1).
+    #[tokio::test]
+    async fn a_card_view_hydrates_after_the_gate() {
+        use crate::bridge::test_support::RecordingPlatform;
+
+        let platform = Arc::new(RecordingPlatform::new());
+        platform.given_card_view(
+            "om_card",
+            serde_json::json!({
+                "schema": "2.0",
+                "body": { "elements": [ { "tag": "markdown", "content": "卡片正文" } ] }
+            }),
+        );
+        let feishu: Arc<dyn Platform> = platform.clone();
+        let gate = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let text = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let sink = GateSink {
+            gate: gate.clone(),
+            text: text.clone(),
+        };
+        let view = inbound::read_payload("interactive", r#"{"json_card":"{}"}"#);
+        assert_eq!(inbound::render(&view, Path::Direct).text, inbound::UNREADABLE);
+
+        deliver_message(
+            &sink,
+            &feishu,
+            crate::bridge::IncomingMessage {
+                message_id: "om_card".into(),
+                chat_id: "oc_1".into(),
+                chat_type: "p2p".into(),
+                thread_id: None,
+                parent_id: None,
+                view: Some(view),
+                text: inbound::UNREADABLE.into(),
+                images: Vec::new(),
+                files: Vec::new(),
+                omitted: Vec::new(),
+                requester_open_id: Some("ou_1".into()),
+            },
+        )
+        .await;
+
+        assert_eq!(
+            gate.lock().await.as_deref(),
+            Some(inbound::UNREADABLE),
+            "the gate reads the pre-hydration render"
+        );
+        assert_eq!(
+            text.lock().await.as_deref(),
+            Some("卡片正文"),
+            "the handler reads the hydrated render"
+        );
+        assert_eq!(
+            platform.card_view_reads.lock().unwrap().clone(),
+            vec!["om_card".to_string()],
+            "one view read, after admission"
+        );
+    }
+
+    /// A forward's gate sees `[合并转发]` and the handler sees the transcript,
+    /// from exactly one `get_message` after admission.
+    #[tokio::test]
+    async fn a_forward_hydrates_after_the_gate() {
+        use crate::bridge::test_support::RecordingPlatform;
+
+        let platform = Arc::new(RecordingPlatform::new());
+        platform.quoted_messages.lock().unwrap().insert(
+            "om_fwd".into(),
+            merged_forward(vec![
+                forward_row("om_fwd", None, "不可见的根"),
+                forward_row("om_c1", Some("om_fwd"), "第一条"),
+            ]),
+        );
+        let feishu: Arc<dyn Platform> = platform.clone();
+        let gate = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let text = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let sink = GateSink {
+            gate: gate.clone(),
+            text: text.clone(),
+        };
+
+        deliver_message(
+            &sink,
+            &feishu,
+            crate::bridge::IncomingMessage {
+                message_id: "om_fwd".into(),
+                chat_id: "oc_1".into(),
+                chat_type: "p2p".into(),
+                thread_id: None,
+                parent_id: None,
+                view: Some(inbound::read_payload("merge_forward", "{}")),
+                text: "[合并转发]".into(),
+                images: Vec::new(),
+                files: Vec::new(),
+                omitted: Vec::new(),
+                requester_open_id: Some("ou_1".into()),
+            },
+        )
+        .await;
+
+        assert_eq!(
+            gate.lock().await.as_deref(),
+            Some("[合并转发]"),
+            "the gate reads the pre-hydration render"
+        );
+        assert_eq!(
+            text.lock().await.as_deref(),
+            Some("[01-02 03:04] 成员 1: 第一条"),
+            "the handler reads the hydrated transcript"
+        );
+        assert_eq!(
+            platform.get_message_calls.lock().unwrap().clone(),
+            vec!["om_fwd".to_string()],
+            "one tree fetch, after admission"
         );
     }
 }
@@ -1757,7 +1847,10 @@ fn process_frame_dispatches_fresh_message() {
     match process_frame(&frame, &mut seen) {
         FrameAction::Message(ev) => {
             let msg = ev.event.unwrap().message.unwrap();
-            assert_eq!(parse_message_content(&msg), "hi");
+            assert_eq!(
+                inbound::read_payload(&msg.message_type, &msg.content).body(),
+                "hi"
+            );
         }
         other => panic!("expected Message, got {:?}", std::mem::discriminant(&other)),
     }
@@ -1859,7 +1952,6 @@ async fn a_denied_message_is_not_downloaded() {
     use crate::bridge::handler::CardActionResult;
     use crate::bridge::test_support::RecordingPlatform;
     use crate::bridge::{EventSink, IncomingMessage};
-    use crate::feishu::message::FileRef;
 
     struct Sink {
         admits: bool,
@@ -1881,17 +1973,16 @@ async fn a_denied_message_is_not_downloaded() {
     let platform = Arc::new(RecordingPlatform::new());
     let feishu: Arc<dyn Platform> = platform.clone();
     let delivered = std::sync::Arc::new(tokio::sync::Mutex::new(false));
-    let file_refs = vec![FileRef {
-        key: "fk".into(),
-        name: "a.pdf".into(),
-        folder: false,
-    }];
     let incoming = || IncomingMessage {
         message_id: "om_1".into(),
         chat_id: "oc_1".into(),
         chat_type: "p2p".into(),
         thread_id: None,
         parent_id: None,
+        view: Some(inbound::read_payload(
+            "interactive",
+            r#"{"json_card":"{}","files":[{"file_key":"fk","file_name":"a.pdf","is_folder":false}]}"#,
+        )),
         text: "hi".into(),
         images: Vec::new(),
         files: Vec::new(),
@@ -1905,16 +1996,7 @@ async fn a_denied_message_is_not_downloaded() {
         admits: false,
         delivered: delivered.clone(),
     };
-    deliver_message(
-        &denied,
-        &feishu,
-        incoming(),
-        vec!["img_1".to_string()],
-        &file_refs,
-        false,
-        true,
-    )
-    .await;
+    deliver_message(&denied, &feishu, incoming()).await;
     assert!(
         platform.download_file_calls.lock().unwrap().is_empty(),
         "a denied message must never download its attachments"
@@ -1930,16 +2012,7 @@ async fn a_denied_message_is_not_downloaded() {
         admits: true,
         delivered: delivered.clone(),
     };
-    deliver_message(
-        &allowed,
-        &feishu,
-        incoming(),
-        vec!["img_1".to_string()],
-        &file_refs,
-        false,
-        false,
-    )
-    .await;
+    deliver_message(&allowed, &feishu, incoming()).await;
     assert_eq!(
         platform.download_file_calls.lock().unwrap().clone(),
         vec![("om_1".to_string(), "fk".to_string(), "a.pdf".to_string())]

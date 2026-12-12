@@ -126,8 +126,14 @@ pub struct IncomingMessage {
     pub thread_id: Option<String>,
     /// The message this one replies to, if any (Feishu `parent_id`).
     pub parent_id: Option<String>,
-    /// Extracted plain text (mention placeholders already replaced).
+    /// Extracted plain text (mention placeholders already replaced) — the
+    /// view's pre-hydration `Direct` render the access gate reads. The receive
+    /// path replaces it with the hydrated render before `handle_message`.
     pub text: String,
+    /// The inbound view this message was read into (ADR-0131 §1). `None` for a
+    /// message the bridge synthesised (a command forward, a card action), which
+    /// has no inbound payload to hydrate; the receive path always fills it.
+    pub(crate) view: Option<crate::feishu::inbound::InboundView>,
     /// Images embedded in this message, already downloaded by the platform.
     pub images: Vec<ImageAttachment>,
     /// Files attached to this message (a `file` message, or a rich-text

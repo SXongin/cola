@@ -1,43 +1,14 @@
-//! What a Feishu message means to cola: its readable text, the images and
-//! files it carries, and its @mentions. The per-shape reading lives in the
-//! sibling `inbound` module (#1364); these helpers adapt it for the receive and
-//! quoted paths, which `quoted_source` composes. The WS transport lives in the
-//! sibling `ws` module.
+//! What a Feishu message means to cola: its Quoted Context, the images and
+//! files it carries, and its @mentions. The per-shape reading and the three
+//! path renders live in the sibling `inbound` module (ADR-0131); these helpers
+//! adapt that view for the quote and the receive path. The WS transport lives
+//! in the sibling `ws` module.
 
 use crate::feishu::Platform;
 use crate::feishu::client::{FileAttachment, ImageAttachment};
-use crate::feishu::event::{Mention, MessageData};
+use crate::feishu::event::Mention;
 use crate::feishu::inbound;
 use std::sync::Arc;
-
-/// The readable text of a message payload — the receive path's pre-hydration
-/// body, and a thin adapter over [`inbound::read_payload`] (#1364) so the
-/// per-shape reading has one owner. A `system` notice contributes no block
-/// (ADR-0131 §3); the receive path still renders today's placeholder until
-/// #1365 stops delivering it.
-pub(crate) fn message_text(message_type: &str, content: &str) -> String {
-    let view = inbound::read_payload(message_type, content);
-    if view.origin == inbound::Origin::Ignored {
-        return inbound::UNREADABLE.to_string();
-    }
-    view.body()
-}
-
-pub(crate) fn parse_message_content(msg: &MessageData) -> String {
-    message_text(&msg.message_type, &msg.content)
-}
-
-/// The image keys a message payload carries — thin adapter over the view
-/// (#1364). An `interactive` payload carrying the legacy upgrade-placeholder
-/// prose contributes no raw key: its `img` is the fallback copy's illustration,
-/// not the card the user sees (ADR-0131 §5.2, #1355).
-pub(crate) fn extract_image_keys(content: &str, message_type: &str) -> Vec<String> {
-    inbound::read_payload(message_type, content)
-        .images
-        .into_iter()
-        .map(|image| image.key)
-        .collect()
-}
 
 /// One file reference embedded in a message: the `file_key` to download and the
 /// display name. A rich-text message's top-level `files[]` carries entries the
@@ -52,11 +23,6 @@ pub(crate) struct FileRef {
     pub folder: bool,
 }
 
-/// The files a message payload carries — thin adapter over the view (#1364).
-pub(crate) fn extract_file_refs(content: &str, message_type: &str) -> Vec<FileRef> {
-    inbound::read_payload(message_type, content).files
-}
-
 /// A message's prompt-relevant source, before any download: the quoted text and
 /// the attachment references. The split lets the caller inject the text on its
 /// own budget and download the attachments best-effort afterwards (ADR-0076's
@@ -68,62 +34,12 @@ pub(crate) struct QuotedSource {
     pub file_refs: Vec<FileRef>,
 }
 
-/// The most a non-forward quote's text may occupy. A merged forward is not
-/// re-capped here: the renderer's own 4000-character tree cap is the budget for
-/// its transcript (#1350).
-const QUOTED_TEXT_CAP: usize = 2000;
-
-/// The deadline a quote's own reads must finish inside. The caller races the
-/// whole `quoted_source` at 1.5s, so a card's second (view) read — or a
-/// merged-forward render — gets only what the first read left of this: the
-/// placeholder is decided here, never by the outer race, which would drop the
-/// quote entirely.
-const QUOTED_SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1400);
-
-/// The most a rendered-view read may spend. The quote (#1302) and the receive
-/// path (#1353) both cap it here, so a slow Feishu answer degrades to the
-/// placeholder instead of holding a caller's window.
-pub(crate) const CARD_VIEW_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Whether a message needs the rendered-view follow-up read: only an
-/// `interactive` message whose raw content is the unreadable CardKit wrapper
-/// (its `json_card` string is no text any extractor can walk) degrades to the
-/// placeholder. Text, image and file messages are structurally excluded, so
-/// they never pay a `card_view` read (#1353). The sentinel is #1365's deletion
-/// target; the reader itself decides shapes by payload.
-pub(crate) fn needs_rendered_view(message_type: &str, text: &str) -> bool {
-    message_type == "interactive" && text == inbound::UNREADABLE
-}
-
-/// Read a message's rendered view (`user_card_content`) within `slice`, mapping
-/// every failure to `None` so the caller keeps its placeholder. One reader for
-/// the quote (#1302) and the receive path (#1353), so the budget and the
-/// degrade cannot drift apart; the failure lines are DEBUG — the raw card JSON
-/// never reaches a prompt.
-pub(crate) async fn rendered_card_view(
-    feishu: &Arc<dyn Platform>,
-    message_id: &str,
-    slice: std::time::Duration,
-) -> Option<crate::feishu::card::quote::QuotedView> {
-    match tokio::time::timeout(slice, feishu.get_card_view(message_id)).await {
-        Ok(Ok(view)) => Some(crate::feishu::card::quote::quoted_view(&view)),
-        Ok(Err(e)) => {
-            tracing::debug!("card {} view fetch failed: {}", message_id, e);
-            None
-        }
-        Err(_) => {
-            tracing::debug!("card {} view read timed out", message_id);
-            None
-        }
-    }
-}
-
 /// Fetch + parse a message for quote injection (Quoted Context): fetch it by
-/// id and extract its text (mention placeholders → names) plus the refs of the
-/// images and files it carries — no download. The returned text is prepended to
-/// the reply's prompt so the model sees what the reply answers, including when
-/// the parent is missing from session history (lobby-session switch,
-/// compaction).
+/// id, hydrate the one read its origin still needs (a card view or a forward
+/// tree), and render the view through the `Quoted` path — no download. The
+/// returned text is prepended to the reply's prompt so the model sees what the
+/// reply answers, including when the parent is missing from session history
+/// (lobby-session switch, compaction).
 ///
 /// The bot's own @mention in the quoted text is not stripped (resolving the bot
 /// id would add an API call per quote); a quoted bot mention keeps its display
@@ -134,63 +50,24 @@ pub(crate) async fn quoted_source(
 ) -> crate::error::Result<QuotedSource> {
     let started = tokio::time::Instant::now();
     let msg = feishu.get_message(message_id).await?;
-    let mut raw = message_text(&msg.msg_type, &msg.content);
-    let mut image_keys = extract_image_keys(&msg.content, &msg.msg_type);
-    // A **Merged Forward**'s readable content is its sub-message tree, which
-    // `get_message` already returned; the same renderer the receive path uses
-    // turns it into a transcript (#1350). On failure (or an empty tree) the
-    // `[合并转发]` placeholder stands.
-    if msg.msg_type == "merge_forward" {
-        let deadline = started + QUOTED_SOURCE_BUDGET;
-        if let Some(transcript) = crate::feishu::forward::render_forward(
-            feishu,
-            message_id,
-            &msg.items,
-            deadline,
-            crate::feishu::forward::local_stamp,
-        )
-        .await
-        {
-            raw = transcript;
-        }
-    }
-    // A Card JSON 2.0 message's `raw_card_content` is the CardKit-internal
-    // wrapper (`{"json_card": …}`), which the extractor cannot read — quoting a
-    // cola card degraded to `[其他消息]` (#1302). The rendered view
-    // (`user_card_content`) is the card as the user saw it, so one follow-up
-    // read is what recovers its prose and its image keys. Cards only: Feishu
-    // documents the parameter as inert for every other `msg_type`
-    // (获取消息内容), and the quote fetch already shares its 1.5s budget.
-    if needs_rendered_view(&msg.msg_type, &raw) {
-        // What is left of the quote's own deadline, capped: the view read can
-        // never push `quoted_source` past the caller's 1.5s race, so a slow
-        // second read keeps today's `[其他消息]` instead of dropping the quote.
-        let slice = QUOTED_SOURCE_BUDGET
-            .saturating_sub(started.elapsed())
-            .min(CARD_VIEW_BUDGET);
-        if let Some(quoted) = rendered_card_view(feishu, message_id, slice).await {
-            match quoted.text {
-                Some(text) => raw = text,
-                None => tracing::debug!("quoted card {} has no readable prose", message_id),
-            }
-            // The rendered view is the only place a 2.0 card's image keys
-            // live; a card's raw form carries `image_key`, never `img_key`, so
-            // the two lists cannot collide.
-            image_keys.extend(quoted.image_keys);
-        }
-    }
-    let text = strip_mentions(&raw, &msg.mentions, "");
-    // The 2000-character quote cap lives here, not in the caller: the renderer
-    // already capped a merged forward's tree at 4000 (#1350).
-    let text = if msg.msg_type == "merge_forward" {
-        text
-    } else {
-        text.chars().take(QUOTED_TEXT_CAP).collect()
-    };
+    let mut view = inbound::read_payload(&msg.msg_type, &msg.content);
+    // The quote's own reads share one inner budget; the caller races the whole
+    // fetch at `QUOTE_TOTAL_BUDGET`, and the fetched `items` spare a forwarded
+    // quote a second `get_message`.
+    inbound::hydrate(
+        feishu,
+        &mut view,
+        message_id,
+        Some(&msg.items),
+        started + inbound::QUOTE_INNER_BUDGET,
+    )
+    .await;
+    view.strip_mentions(&msg.mentions, "");
+    let rendered = inbound::render(&view, inbound::Path::Quoted);
     Ok(QuotedSource {
-        text,
-        image_keys,
-        file_refs: extract_file_refs(&msg.content, &msg.msg_type),
+        text: rendered.text,
+        image_keys: rendered.images,
+        file_refs: rendered.files,
     })
 }
 
@@ -306,6 +183,34 @@ pub(crate) fn strip_mention_tokens(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feishu::event::MessageData;
+
+    /// The pre-hydration body of a payload — the receive path's old adapter,
+    /// kept here so the reader's vocabulary is still pinned beside the quote's
+    /// own tests. A notice contributes no block (ADR-0131 §3).
+    fn message_text(message_type: &str, content: &str) -> String {
+        let view = inbound::read_payload(message_type, content);
+        if view.origin == inbound::Origin::Ignored {
+            return inbound::UNREADABLE.to_string();
+        }
+        view.body()
+    }
+
+    fn parse_message_content(msg: &MessageData) -> String {
+        message_text(&msg.message_type, &msg.content)
+    }
+
+    fn extract_image_keys(content: &str, message_type: &str) -> Vec<String> {
+        inbound::read_payload(message_type, content)
+            .images
+            .into_iter()
+            .map(|image| image.key)
+            .collect()
+    }
+
+    fn extract_file_refs(content: &str, message_type: &str) -> Vec<FileRef> {
+        inbound::read_payload(message_type, content).files
+    }
 
     #[test]
     fn parse_text_message() {
@@ -568,16 +473,27 @@ mod tests {
     }
 
     /// The rendered-view read is guarded structurally: only an `interactive`
-    /// message that degraded to its placeholder asks for one, so text, image
-    /// and file messages never pay the extra request (#1353).
+    /// whose inline body would be `[其他消息]` asks for one, so text, image and
+    /// file messages never pay the extra request (#1353). The body decides,
+    /// not the origin — an inline wrapper with no text is view-eligible too.
     #[test]
     fn only_an_unreadable_interactive_message_needs_the_rendered_view() {
-        assert!(needs_rendered_view("interactive", "[其他消息]"));
-        assert!(!needs_rendered_view("interactive", "readable user text"));
-        assert!(!needs_rendered_view("text", "hi"));
-        assert!(!needs_rendered_view("image", "[图片]"));
-        assert!(!needs_rendered_view("file", "[文件: a.pdf]"));
-        assert!(!needs_rendered_view("merge_forward", "[合并转发]"));
+        let eligible = |message_type: &str, content: &str| {
+            inbound::read_payload(message_type, content).wants_card_view()
+        };
+        assert!(eligible("interactive", r#"{"json_card":"{\"schema\":\"2.0\"}"}"#));
+        assert!(eligible(
+            "interactive",
+            r#"{"content_v2":[[{"tag":"img","image_key":"img_only"}]]}"#
+        ));
+        assert!(!eligible(
+            "interactive",
+            r#"{"content_v2":[[{"tag":"text","text":"readable user text"}]]}"#
+        ));
+        assert!(!eligible("text", r#"{"text":"hi"}"#));
+        assert!(!eligible("image", r#"{"image_key":"img_1"}"#));
+        assert!(!eligible("file", r#"{"file_key":"fk_1","file_name":"a.pdf"}"#));
+        assert!(!eligible("merge_forward", "{}"));
     }
 
     fn mention(key: &str, open_id: &str, name: &str) -> crate::feishu::event::Mention {
@@ -663,7 +579,11 @@ mod tests {
         let feishu: Arc<dyn Platform> = Arc::new(platform);
 
         let source = quoted_source(&feishu, "om_long").await.unwrap();
-        assert_eq!(source.text.chars().count(), 2000);
+        let body = source
+            .text
+            .strip_prefix("[引用消息]:\n")
+            .expect("the quote carries its path prefix");
+        assert_eq!(body.chars().count(), 2000);
     }
 
     /// A rendered merged forward is not re-capped at 2000: its renderer's own
@@ -706,11 +626,15 @@ mod tests {
         let feishu: Arc<dyn Platform> = Arc::new(platform);
 
         let source = quoted_source(&feishu, "om_fwd").await.unwrap();
+        let body = source
+            .text
+            .strip_prefix("[引用消息]:\n")
+            .expect("the quote carries its path prefix");
         assert!(
-            source.text.chars().count() > 2000,
+            body.chars().count() > 2000,
             "the forward keeps its own 4000-character budget: {}",
-            source.text.chars().count()
+            body.chars().count()
         );
-        assert!(source.text.chars().count() <= 4000);
+        assert!(body.chars().count() <= 4000);
     }
 }

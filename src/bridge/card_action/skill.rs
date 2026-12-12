@@ -89,6 +89,7 @@ pub(crate) fn run<'a>(
                     chat_type,
                     thread_id,
                     parent_id: None,
+                    view: None,
                     text: format!("#{id}"),
                     images: vec![],
                     files: vec![],
