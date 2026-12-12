@@ -5,6 +5,7 @@ pub mod event;
 pub(crate) mod file;
 pub(crate) mod forward;
 pub(crate) mod image;
+pub(crate) mod inbound;
 pub(crate) mod message;
 pub(crate) mod pbbp2;
 pub mod ws;
