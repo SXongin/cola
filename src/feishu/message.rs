@@ -66,13 +66,41 @@ fn message_placeholder(message_type: &str) -> String {
     format!("[{label}]")
 }
 
+/// The prose Feishu's legacy 1.0 fallback copy shows in place of a Card JSON
+/// 2.0 body, alongside an "upgrade your client" illustration (#1355).
+const UPGRADE_PLACEHOLDER_TEXT: &str = "请升级至最新版本客户端";
+
+/// Whether a raw payload carries the legacy upgrade-placeholder prose. A
+/// forwarded Card JSON 2.0 message's raw content is that fallback copy — a
+/// title, the placeholder `img` and 「请升级至最新版本客户端，以查看内容」 — whose
+/// image is decoration, never part of the card the user sees (ADR-0131 §5.2).
+/// Pure: the guard filters refs the message already carried and adds no read.
+fn carries_upgrade_placeholder(v: &serde_json::Value) -> bool {
+    fn any_string_contains(v: &serde_json::Value, needle: &str) -> bool {
+        match v {
+            serde_json::Value::String(s) => s.contains(needle),
+            serde_json::Value::Array(arr) => arr.iter().any(|val| any_string_contains(val, needle)),
+            serde_json::Value::Object(map) => map.values().any(|val| any_string_contains(val, needle)),
+            _ => false,
+        }
+    }
+    any_string_contains(v, UPGRADE_PLACEHOLDER_TEXT)
+}
+
 /// The image keys embedded in a message's content: for `image` messages the
 /// content is `{"image_key":"..."}`; for rich-text `post` messages elements
 /// carry `tag: "img"` with an `image_key`. Empty when nothing is downloadable.
+///
+/// A payload carrying the legacy upgrade-placeholder prose contributes no raw
+/// key at all: its `img` is the fallback copy's illustration, not the card's
+/// image (ADR-0131 §5.2, #1355). A readable 1.0 card's own image is untouched.
 pub(crate) fn extract_image_keys(content: &str, message_type: &str) -> Vec<String> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(content) else {
         return Vec::new();
     };
+    if carries_upgrade_placeholder(&v) {
+        return Vec::new();
+    }
     if message_type == "image" {
         return v
             .get("image_key")
@@ -577,6 +605,20 @@ mod tests {
         // key per actual image.
         let post = r#"{"title":"","content":[[{"tag":"text","text":"看图"}],[{"tag":"img","image_key":"img_a"},{"tag":"img","image_key":"img_b"}]],"content_v2":[[{"tag":"text","text":"看图"}],[{"tag":"img","image_key":"img_a"},{"tag":"img","image_key":"img_b"}]]}"#;
         assert_eq!(extract_image_keys(post, "post"), vec!["img_a", "img_b"]);
+    }
+
+    /// A forwarded Card JSON 2.0 message's raw content is Feishu's legacy 1.0
+    /// fallback copy: title, the upgrade-placeholder `img` and 「请升级至最新
+    /// 版本客户端，以查看内容」. That illustration is decoration, never a ref —
+    /// a payload carrying the fallback prose contributes no raw image key —
+    /// while a readable 1.0 card's own image still does (#1355, ADR-0131 §5.2).
+    #[test]
+    fn a_legacy_upgrade_placeholder_image_is_not_a_ref() {
+        let fallback = r#"{"title":"✅ 完成","elements":[[{"tag":"img","image_key":"img_placeholder"},{"tag":"text","text":"请升级至最新版本客户端，以查看内容"},{"tag":"text","text":""}]]}"#;
+        assert!(extract_image_keys(fallback, "interactive").is_empty());
+
+        let readable = r#"{"title":"截图","elements":[[{"tag":"img","image_key":"img_real"}]]}"#;
+        assert_eq!(extract_image_keys(readable, "interactive"), vec!["img_real"]);
     }
 
     #[test]
