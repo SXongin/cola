@@ -186,21 +186,21 @@ pub(crate) struct Rendered {
 /// a notice (`Origin::Ignored`) renders nothing on every path, so no caller can
 /// deliver it.
 pub(crate) fn render(view: &InboundView, path: Path) -> Rendered {
-    // A notice is `Ignored` in the view (ADR-0131 §3); this refactor keeps
-    // today's placeholder delivery until its own commit flips the row to 不读.
-    let body = if view.origin == Origin::Ignored {
-        UNREADABLE.to_string()
-    } else {
-        view.body()
-    };
+    if view.origin == Origin::Ignored {
+        return Rendered {
+            text: String::new(),
+            images: Vec::new(),
+            files: Vec::new(),
+        };
+    }
     let text = match path {
-        Path::Direct | Path::ForwardRow => body,
+        Path::Direct | Path::ForwardRow => view.body(),
         Path::Quoted => {
             let cap = match view.kind {
                 MessageKind::MergeForward => FORWARD_TEXT_CAP,
                 _ => QUOTE_TEXT_CAP,
             };
-            let body = body.chars().take(cap).collect::<String>();
+            let body = view.body().chars().take(cap).collect::<String>();
             format!("[引用消息]:\n{body}")
         }
     };
