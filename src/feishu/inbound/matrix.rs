@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::feishu::Platform;
-use crate::feishu::card::quote::quoted_view;
+use crate::feishu::card::quote::{QuotedView, quoted_view};
 use crate::feishu::client::FetchedItem;
 use crate::feishu::forward::render_forward;
 use serde_json::json;
@@ -167,6 +167,19 @@ fn interactive_view() -> InboundView {
         "body": { "elements": [
             { "tag": "markdown", "content": "**改动已合入**" },
             { "tag": "img", "img_key": "img_view" }
+        ] }
+    })));
+    view
+}
+
+/// A rendered view whose prose opens with a fence: the shape a label pasted in
+/// front of it would turn into a mid-line opener (ADR-0131 §4.3).
+fn fenced_view() -> InboundView {
+    let mut view = read_payload("interactive", r#"{"json_card":"{}"}"#);
+    view.apply_card_view(quoted_view(&json!({
+        "schema": "2.0",
+        "body": { "elements": [
+            { "tag": "markdown", "content": "```\ncode\n```" }
         ] }
     })));
     view
@@ -748,6 +761,59 @@ fn interactive_view_skips_folded_panels() {
             ] }
         ])),
         "[卡片] 只有折叠"
+    );
+}
+
+/// §4.3: the label never hides a leading fence — it takes its own line, so the
+/// opener stays at column 0 and the quote's closing fence stays closed.
+#[test]
+fn interactive_view_leading_fence_keeps_column_zero() {
+    let view = fenced_view();
+    assert_eq!(render(&view, Path::Direct).text, "[卡片]\n```\ncode\n```");
+    assert_eq!(
+        render(&view, Path::Quoted).text,
+        "[引用消息]:\n[卡片]\n```\ncode\n```"
+    );
+}
+
+/// §4.3: through the real row writer, the label's own line lets `push_lines`
+/// hoist the fence to column 0, and the next row still starts its own line.
+#[test]
+fn interactive_view_row_hoists_its_leading_fence() {
+    let body = render(&fenced_view(), Path::ForwardRow).text;
+    let mut lines = Vec::new();
+    crate::feishu::forward::push_lines(&mut lines, "", STAMP, LABEL, &body);
+    crate::feishu::forward::push_lines(&mut lines, "", STAMP, LABEL, "后一行");
+    assert_eq!(
+        lines.join("\n"),
+        concat!(
+            "[01-02 03:04] 成员 1: [卡片]\n",
+            "```\n",
+            "code\n",
+            "```\n",
+            "[01-02 03:04] 成员 1: 后一行",
+        )
+    );
+}
+
+/// §6: a view that yields no prose contributes no label — the per-type
+/// placeholder stands on every path.
+#[test]
+fn interactive_view_without_prose_keeps_the_placeholder() {
+    let mut view = read_payload("interactive", r#"{"json_card":"{}"}"#);
+    view.apply_card_view(QuotedView {
+        text: None,
+        image_keys: Vec::new(),
+    });
+    assert_eq!(view.origin, Origin::CardView);
+    expect_cell(&view, Path::Direct, UNREADABLE, &[], &[]);
+    expect_cell(&view, Path::Quoted, "[引用消息]:\n[其他消息]", &[], &[]);
+    expect_cell(
+        &view,
+        Path::ForwardRow,
+        "[01-02 03:04] 成员 1: [其他消息]",
+        &[],
+        &[],
     );
 }
 
