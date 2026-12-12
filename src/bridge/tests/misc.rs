@@ -486,6 +486,91 @@ async fn reply_to_a_card_keeps_the_placeholder_when_the_parent_read_is_slow() {
     );
 }
 
+/// Quoting a **Merged Forward** injects its rendered transcript — the
+/// sub-messages live only in the get-message response, which the client now
+/// keeps whole (#1350).
+#[tokio::test]
+async fn reply_to_a_merged_forward_quotes_its_transcript() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    let prompt_calls = backend.prompt_calls.clone();
+    let platform = RecordingPlatform::new();
+    let stamp = crate::feishu::card::test_local_ms(2026, 1, 2, 3, 4);
+    platform.quoted_messages.lock().unwrap().insert(
+        "om_fwd".into(),
+        crate::feishu::client::FeishuMessage {
+            msg_type: "merge_forward".into(),
+            content: "{}".into(),
+            mentions: vec![],
+            items: vec![
+                forward_item("om_fwd", None, "text", r#"{"text":"根"}"#, "ou_root", stamp),
+                forward_item(
+                    "om_c1",
+                    Some("om_fwd"),
+                    "text",
+                    r#"{"text":"第一条\n第二行"}"#,
+                    "ou_a",
+                    stamp,
+                ),
+                forward_item(
+                    "om_c2",
+                    Some("om_fwd"),
+                    "text",
+                    r#"{"text":"第二条"}"#,
+                    "ou_b",
+                    stamp,
+                ),
+            ],
+        },
+    );
+    let app = Arc::new(App::new(cfg, Arc::new(backend), Arc::new(platform)).unwrap());
+
+    app.handle_message(crate::bridge::IncomingMessage {
+        message_id: "msg_reply".into(),
+        chat_id: "chat_1".into(),
+        chat_type: "p2p".into(),
+        thread_id: None,
+        parent_id: Some("om_fwd".into()),
+        text: "继续".into(),
+        images: vec![],
+        files: vec![],
+        omitted: vec![],
+        requester_open_id: Some(TEST_HOST.into()),
+    })
+    .await;
+
+    assert_eq!(
+        *prompt_calls.lock().await,
+        vec![
+            "[引用消息]:\n[01-02 03:04] 成员 1: 第一条\n  第二行\n[01-02 03:04] 成员 2: 第二条\n\n继续"
+                .to_string()
+        ]
+    );
+}
+
+/// One fetched row for the merged-forward quote tests.
+fn forward_item(
+    id: &str,
+    parent: Option<&str>,
+    msg_type: &str,
+    content: &str,
+    sender: &str,
+    create_time: i64,
+) -> crate::feishu::client::FetchedItem {
+    crate::feishu::client::FetchedItem {
+        message_id: id.into(),
+        upper_message_id: parent.map(str::to_string),
+        msg_type: msg_type.into(),
+        content: content.into(),
+        mentions: vec![],
+        sender_id: Some(sender.into()),
+        sender_type: Some("user".into()),
+        create_time: Some(create_time),
+    }
+}
+
 /// A reply to an IMAGE message downloads the quoted image and attaches it as
 /// an Image Attachment (prompt_files > 0).
 #[tokio::test]

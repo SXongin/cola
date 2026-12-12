@@ -204,10 +204,16 @@ pub(crate) struct QuotedSource {
     pub file_refs: Vec<FileRef>,
 }
 
+/// The most a non-forward quote's text may occupy. A merged forward is not
+/// re-capped here: the renderer's own 4000-character tree cap is the budget for
+/// its transcript (#1350).
+const QUOTED_TEXT_CAP: usize = 2000;
+
 /// The deadline a quote's own reads must finish inside. The caller races the
-/// whole `quoted_source` at 1.5s, so a card's second (view) read gets only what
-/// the first read left of this: the placeholder is decided here, never by the
-/// outer race, which would drop the quote entirely.
+/// whole `quoted_source` at 1.5s, so a card's second (view) read — or a
+/// merged-forward render — gets only what the first read left of this: the
+/// placeholder is decided here, never by the outer race, which would drop the
+/// quote entirely.
 const QUOTED_SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1400);
 
 /// The most a rendered-view read may spend. The quote (#1302) and the receive
@@ -265,6 +271,24 @@ pub(crate) async fn quoted_source(
     let msg = feishu.get_message(message_id).await?;
     let mut raw = message_text(&msg.msg_type, &msg.content);
     let mut image_keys = extract_image_keys(&msg.content, &msg.msg_type);
+    // A **Merged Forward**'s readable content is its sub-message tree, which
+    // `get_message` already returned; the same renderer the receive path uses
+    // turns it into a transcript (#1350). On failure (or an empty tree) the
+    // `[合并转发]` placeholder stands.
+    if msg.msg_type == "merge_forward" {
+        let deadline = started + QUOTED_SOURCE_BUDGET;
+        if let Some(transcript) = crate::feishu::forward::render_forward(
+            feishu,
+            message_id,
+            &msg.items,
+            deadline,
+            crate::feishu::forward::local_stamp,
+        )
+        .await
+        {
+            raw = transcript;
+        }
+    }
     // A Card JSON 2.0 message's `raw_card_content` is the CardKit-internal
     // wrapper (`{"json_card": …}`), which the extractor cannot read — quoting a
     // cola card degraded to `[其他消息]` (#1302). The rendered view
@@ -290,8 +314,16 @@ pub(crate) async fn quoted_source(
             image_keys.extend(quoted.image_keys);
         }
     }
+    let text = strip_mentions(&raw, &msg.mentions, "");
+    // The 2000-character quote cap lives here, not in the caller: the renderer
+    // already capped a merged forward's tree at 4000 (#1350).
+    let text = if msg.msg_type == "merge_forward" {
+        text
+    } else {
+        text.chars().take(QUOTED_TEXT_CAP).collect()
+    };
     Ok(QuotedSource {
-        text: strip_mentions(&raw, &msg.mentions, ""),
+        text,
         image_keys,
         file_refs: extract_file_refs(&msg.content, &msg.msg_type),
     })
@@ -762,5 +794,76 @@ mod tests {
         assert!(is_mentioned(&mentions, "ou_bot"));
         assert!(!is_mentioned(&mentions, "ou_other"));
         assert!(!is_mentioned(&[], "ou_bot"));
+    }
+
+    /// The 2000-character quote cap lives in `quoted_source` (#1350), not in
+    /// the caller: a long ordinary parent is capped here.
+    #[tokio::test]
+    async fn a_quoted_parent_is_capped_at_two_thousand_chars() {
+        use crate::bridge::test_support::RecordingPlatform;
+
+        let platform = RecordingPlatform::new();
+        let long = "很".repeat(2500);
+        platform.quoted_messages.lock().unwrap().insert(
+            "om_long".into(),
+            crate::feishu::client::FeishuMessage {
+                msg_type: "text".into(),
+                content: serde_json::json!({ "text": long }).to_string(),
+                mentions: vec![],
+                items: vec![],
+            },
+        );
+        let feishu: Arc<dyn Platform> = Arc::new(platform);
+
+        let source = quoted_source(&feishu, "om_long").await.unwrap();
+        assert_eq!(source.text.chars().count(), 2000);
+    }
+
+    /// A rendered merged forward is not re-capped at 2000: its renderer's own
+    /// 4000-character tree cap is the budget (#1350).
+    #[tokio::test]
+    async fn a_quoted_forward_keeps_the_renderers_own_cap() {
+        use crate::bridge::test_support::RecordingPlatform;
+
+        let platform = RecordingPlatform::new();
+        platform.quoted_messages.lock().unwrap().insert(
+            "om_fwd".into(),
+            crate::feishu::client::FeishuMessage {
+                msg_type: "merge_forward".into(),
+                content: "{}".into(),
+                mentions: vec![],
+                items: vec![
+                    crate::feishu::client::FetchedItem {
+                        message_id: "om_fwd".into(),
+                        upper_message_id: None,
+                        msg_type: "merge_forward".into(),
+                        content: "{}".into(),
+                        mentions: vec![],
+                        sender_id: Some("ou_root".into()),
+                        sender_type: Some("user".into()),
+                        create_time: Some(0),
+                    },
+                    crate::feishu::client::FetchedItem {
+                        message_id: "om_c1".into(),
+                        upper_message_id: Some("om_fwd".into()),
+                        msg_type: "text".into(),
+                        content: serde_json::json!({ "text": "很".repeat(2500) }).to_string(),
+                        mentions: vec![],
+                        sender_id: Some("ou_a".into()),
+                        sender_type: Some("user".into()),
+                        create_time: Some(0),
+                    },
+                ],
+            },
+        );
+        let feishu: Arc<dyn Platform> = Arc::new(platform);
+
+        let source = quoted_source(&feishu, "om_fwd").await.unwrap();
+        assert!(
+            source.text.chars().count() > 2000,
+            "the forward keeps its own 4000-character budget: {}",
+            source.text.chars().count()
+        );
+        assert!(source.text.chars().count() <= 4000);
     }
 }

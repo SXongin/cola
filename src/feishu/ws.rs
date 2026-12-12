@@ -241,21 +241,52 @@ async fn connect_and_listen(
 
 /// The spawned receive-path step for one message: admit it (ADR-0035 — the
 /// Principal is resolved BEFORE anything else happens), then recover a
-/// forwarded card's rendered body, download its attachments and deliver it.
-/// Split out so the gate-before-download order is directly testable: a denied
-/// message must never fetch its file — or its card view. `unreadable_card` is
-/// the caller's guard result: `IncomingMessage` carries no `message_type`, so
-/// it cannot be re-derived here.
+/// **Merged Forward**'s transcript or a forwarded card's rendered body,
+/// download its attachments and deliver it. Split out so the
+/// gate-before-fetch order is directly testable: a denied message must never
+/// fetch its file, its card view, or its forward tree. `merged_forward` and
+/// `unreadable_card` are the caller's guard results: `IncomingMessage` carries
+/// no `message_type`, so neither can be re-derived here.
 async fn deliver_message(
     sink: &dyn EventSink,
     feishu: &Arc<dyn Platform>,
     mut incoming: crate::bridge::IncomingMessage,
     mut image_keys: Vec<String>,
     file_refs: &[FileRef],
+    merged_forward: bool,
     unreadable_card: bool,
 ) {
     if !sink.admit(&incoming).await {
         return;
+    }
+    // A directly received **Merged Forward** carries no content in its event:
+    // the sub-messages live only in the get-message response (#1350). The
+    // same 1.5s bound the quote path pays applies here, on the spawned handler
+    // task — a slow or failed fetch leaves the `[合并转发]` placeholder.
+    if merged_forward {
+        let started = tokio::time::Instant::now();
+        let fetch = tokio::time::timeout(
+            crate::feishu::forward::FORWARD_FETCH_BUDGET,
+            feishu.get_message(&incoming.message_id),
+        )
+        .await;
+        match fetch {
+            Ok(Ok(message)) => {
+                if let Some(transcript) = crate::feishu::forward::render_forward(
+                    feishu,
+                    &incoming.message_id,
+                    &message.items,
+                    started + crate::feishu::forward::FORWARD_FETCH_BUDGET,
+                    crate::feishu::forward::local_stamp,
+                )
+                .await
+                {
+                    incoming.text = transcript;
+                }
+            }
+            Ok(Err(e)) => tracing::debug!("forwarded message {} fetch failed: {}", incoming.message_id, e),
+            Err(_) => tracing::debug!("forwarded message {} fetch timed out", incoming.message_id),
+        }
     }
     // A directly forwarded Card JSON 2.0 message arrives as a NEW `interactive`
     // event whose raw content is the CardKit wrapper (`{"json_card": …}`), so
@@ -816,6 +847,7 @@ async fn handle_binary_frame(
                 // message whose raw content degrades to the placeholder pays
                 // the rendered-view read (#1353).
                 let unreadable_card = needs_rendered_view(&msg_data.message_type, &text);
+                let merged_forward = msg_data.message_type == "merge_forward";
                 let msg_id = msg_data.message_id.clone();
                 let chat_id = msg_data.chat_id.clone();
                 let chat_type = msg_data.chat_type.clone();
@@ -841,6 +873,7 @@ async fn handle_binary_frame(
                             },
                             image_keys,
                             &file_refs,
+                            merged_forward,
                             unreadable_card,
                         )
                         .await;
@@ -1480,6 +1513,190 @@ mod tests {
         assert_eq!(value["answer"], "/b");
         assert_eq!(value["question_index"], 1);
     }
+
+    /// A sink that records the delivered prompt text as well as admittance.
+    struct TextSink {
+        admits: bool,
+        text: std::sync::Arc<tokio::sync::Mutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::bridge::EventSink for TextSink {
+        async fn admit(&self, _msg: &crate::bridge::IncomingMessage) -> bool {
+            self.admits
+        }
+        async fn handle_message(&self, msg: crate::bridge::IncomingMessage) {
+            *self.text.lock().await = Some(msg.text);
+        }
+        async fn handle_card_action(
+            &self,
+            _value: serde_json::Value,
+        ) -> Option<crate::bridge::handler::CardActionResult> {
+            None
+        }
+    }
+
+    /// A forwarded parent message built from the get-message response shape.
+    fn merged_forward(
+        items: Vec<crate::feishu::client::FetchedItem>,
+    ) -> crate::feishu::client::FeishuMessage {
+        crate::feishu::client::FeishuMessage {
+            msg_type: "merge_forward".into(),
+            content: "{}".into(),
+            mentions: vec![],
+            items,
+        }
+    }
+
+    fn forward_row(id: &str, parent: Option<&str>, text: &str) -> crate::feishu::client::FetchedItem {
+        crate::feishu::client::FetchedItem {
+            message_id: id.into(),
+            upper_message_id: parent.map(str::to_string),
+            msg_type: "text".into(),
+            content: serde_json::json!({ "text": text }).to_string(),
+            mentions: vec![],
+            sender_id: Some("ou_a".into()),
+            sender_type: Some("user".into()),
+            create_time: Some(crate::feishu::card::test_local_ms(2026, 1, 2, 3, 4)),
+        }
+    }
+
+    /// A merged forward received directly renders its transcript through the same
+    /// function the quote path uses (#1350).
+    #[tokio::test]
+    async fn a_received_merged_forward_renders_its_transcript() {
+        use crate::bridge::test_support::RecordingPlatform;
+        use crate::feishu::message::FileRef;
+
+        let platform = Arc::new(RecordingPlatform::new());
+        platform.quoted_messages.lock().unwrap().insert(
+            "om_fwd".into(),
+            merged_forward(vec![
+                forward_row("om_fwd", None, "不可见的根"),
+                forward_row("om_c1", Some("om_fwd"), "第一条"),
+                forward_row("om_c2", Some("om_fwd"), "继续"),
+            ]),
+        );
+        let feishu: Arc<dyn Platform> = platform.clone();
+        let text = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let sink = TextSink {
+            admits: true,
+            text: text.clone(),
+        };
+
+        deliver_message(
+            &sink,
+            &feishu,
+            crate::bridge::IncomingMessage {
+                message_id: "om_fwd".into(),
+                chat_id: "oc_1".into(),
+                chat_type: "p2p".into(),
+                thread_id: None,
+                parent_id: None,
+                text: "[合并转发]".into(),
+                images: Vec::new(),
+                files: Vec::new(),
+                omitted: Vec::new(),
+                requester_open_id: Some("ou_1".into()),
+            },
+            Vec::new(),
+            &[] as &[FileRef],
+            true,
+            false,
+        )
+        .await;
+
+        assert_eq!(
+            text.lock().await.as_deref(),
+            Some("[01-02 03:04] 成员 1: 第一条\n[01-02 03:04] 成员 1: 继续")
+        );
+        assert_eq!(
+            platform.get_message_calls.lock().unwrap().clone(),
+            vec!["om_fwd".to_string()]
+        );
+    }
+
+    /// A failed (or timed-out) forward fetch leaves the placeholder, never a
+    /// dropped message.
+    #[tokio::test]
+    async fn a_failed_forward_fetch_keeps_the_placeholder() {
+        use crate::bridge::test_support::RecordingPlatform;
+        use crate::feishu::message::FileRef;
+
+        let platform = Arc::new(RecordingPlatform::new());
+        let feishu: Arc<dyn Platform> = platform.clone();
+        let text = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let sink = TextSink {
+            admits: true,
+            text: text.clone(),
+        };
+
+        deliver_message(
+            &sink,
+            &feishu,
+            crate::bridge::IncomingMessage {
+                message_id: "om_missing".into(),
+                chat_id: "oc_1".into(),
+                chat_type: "p2p".into(),
+                thread_id: None,
+                parent_id: None,
+                text: "[合并转发]".into(),
+                images: Vec::new(),
+                files: Vec::new(),
+                omitted: Vec::new(),
+                requester_open_id: Some("ou_1".into()),
+            },
+            Vec::new(),
+            &[] as &[FileRef],
+            true,
+            false,
+        )
+        .await;
+
+        assert_eq!(text.lock().await.as_deref(), Some("[合并转发]"));
+    }
+
+    /// A denied forwarded message is never fetched: the gate is asked before any
+    /// read (ADR-0035), the forward tree included.
+    #[tokio::test]
+    async fn a_denied_merged_forward_is_not_fetched() {
+        use crate::bridge::test_support::RecordingPlatform;
+        use crate::feishu::message::FileRef;
+
+        let platform = Arc::new(RecordingPlatform::new());
+        let feishu: Arc<dyn Platform> = platform.clone();
+        let sink = TextSink {
+            admits: false,
+            text: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+        };
+
+        deliver_message(
+            &sink,
+            &feishu,
+            crate::bridge::IncomingMessage {
+                message_id: "om_fwd".into(),
+                chat_id: "oc_1".into(),
+                chat_type: "p2p".into(),
+                thread_id: None,
+                parent_id: None,
+                text: "[合并转发]".into(),
+                images: Vec::new(),
+                files: Vec::new(),
+                omitted: Vec::new(),
+                requester_open_id: Some("ou_1".into()),
+            },
+            Vec::new(),
+            &[] as &[FileRef],
+            true,
+            false,
+        )
+        .await;
+
+        assert!(
+            platform.get_message_calls.lock().unwrap().is_empty(),
+            "a denied message must never fetch its forward tree"
+        );
+    }
 }
 
 // --- process_frame: pure dedupe / age / dispatch decisions ---
@@ -1694,6 +1911,7 @@ async fn a_denied_message_is_not_downloaded() {
         incoming(),
         vec!["img_1".to_string()],
         &file_refs,
+        false,
         true,
     )
     .await;
@@ -1718,6 +1936,7 @@ async fn a_denied_message_is_not_downloaded() {
         incoming(),
         vec!["img_1".to_string()],
         &file_refs,
+        false,
         false,
     )
     .await;

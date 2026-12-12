@@ -288,6 +288,9 @@ pub struct RecordingPlatform {
     /// the default text parent). Lets tests script quote-injection cases.
     pub quoted_messages:
         std::sync::Mutex<std::collections::HashMap<String, crate::feishu::client::FeishuMessage>>,
+    /// Every `get_message` call's target, in order — including a merged
+    /// forward's receive-path fetch.
+    pub get_message_calls: std::sync::Mutex<Vec<String>>,
     /// How long `get_message` parks before answering, so a quote test can
     /// spend the budget before the card-view read starts. `None` = immediate.
     pub quoted_message_delay: std::sync::Mutex<Option<std::time::Duration>>,
@@ -390,6 +393,7 @@ impl RecordingPlatform {
             fail_pin: std::sync::atomic::AtomicBool::new(false),
             reply_in_thread_thread_id: Some("omt_created_topic".into()),
             quoted_messages: std::sync::Mutex::new(std::collections::HashMap::new()),
+            get_message_calls: std::sync::Mutex::new(Vec::new()),
             quoted_message_delay: std::sync::Mutex::new(None),
             card_views: std::sync::Mutex::new(std::collections::HashMap::new()),
             card_view_reads: std::sync::Mutex::new(Vec::new()),
