@@ -1134,6 +1134,10 @@ impl Client {
         Ok(view)
     }
 
+    /// ADR-0131 §7: the most an image download may take. An image is a
+    /// screenshot beside its caption, not the turn's payload.
+    const IMAGE_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
     /// Download an image embedded in a message (`GET /im/v1/messages/{id}/resources/{key}?type=image`),
     /// returning its bytes and the server-declared content type. Requires the
     /// `im:message` permission (already held); callers degrade to a `[图片]`
@@ -1151,7 +1155,7 @@ impl Client {
                             "/open-apis/im/v1/messages/{message_id}/resources/{image_key}?type=image"
                         )))
                         .bearer_auth(token)
-                        .timeout(std::time::Duration::from_secs(10))
+                        .timeout(Self::IMAGE_DOWNLOAD_TIMEOUT)
                 },
                 "download image",
                 BodyKind::Binary,
@@ -1173,6 +1177,10 @@ impl Client {
             .to_string();
         Ok(ImageAttachment { mime, data: raw.body })
     }
+
+    /// ADR-0131 §7: a file is commonly larger than an image and a slow one
+    /// must not discard the rest of the turn, so it gets a longer bound.
+    const FILE_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// Download a file attached to a message (`GET
     /// /im/v1/messages/{id}/resources/{key}?type=file`, ADR-0076's inbound
@@ -1197,7 +1205,7 @@ impl Client {
                             "/open-apis/im/v1/messages/{message_id}/resources/{file_key}?type=file"
                         )))
                         .bearer_auth(token)
-                        .timeout(std::time::Duration::from_secs(30))
+                        .timeout(Self::FILE_DOWNLOAD_TIMEOUT)
                 },
                 "download file",
                 BodyKind::Binary,

@@ -271,12 +271,12 @@ impl InboundView {
     }
 
     /// Whether a rendered card view is still due (#1365 keeps today's rule
-    /// exactly): an `interactive` message whose body would be `UNREADABLE`.
-    /// The payload decides *whether it is interactive*; the body decides
-    /// *whether the view is still needed* — an inline wrapper with no readable
-    /// text is view-eligible, not just a CardKit/1.0 shape (§3).
+    /// exactly): the reader gives an `interactive` this origin only when its
+    /// shape has no readable inline body — a CardKit/1.0 wrapper, a keyless
+    /// payload, or an inline wrapper with no text or files. The shape decides;
+    /// no rendered string is compared (ADR-0131 §3).
     pub(crate) fn wants_card_view(&self) -> bool {
-        self.kind == MessageKind::Interactive && self.body() == UNREADABLE
+        self.kind == MessageKind::Interactive && self.origin == Origin::CardView
     }
 
     /// Replace @mention placeholders in every block (ADR-0131 §3): the bot's

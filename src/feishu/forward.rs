@@ -249,7 +249,6 @@ impl Writer<'_> {
             let nested = view.kind == MessageKind::MergeForward;
             if let Some(prose) = self.cards.get(&item.message_id) {
                 view.blocks = vec![Block::Prose(prose.clone())];
-                view.origin = Origin::CardView;
             }
             view.strip_mentions(&item.mentions, "");
             let body = if nested && depth >= FORWARD_MAX_DEPTH {

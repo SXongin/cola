@@ -473,9 +473,9 @@ mod tests {
     }
 
     /// The rendered-view read is guarded structurally: only an `interactive`
-    /// whose inline body would be `[其他消息]` asks for one, so text, image and
-    /// file messages never pay the extra request (#1353). The body decides,
-    /// not the origin — an inline wrapper with no text is view-eligible too.
+    /// shape with no readable inline body asks for one, so text, image and
+    /// file messages never pay the extra request (#1353). The shape decides —
+    /// an inline wrapper with no text and no files is view-eligible too.
     #[test]
     fn only_an_unreadable_interactive_message_needs_the_rendered_view() {
         let eligible = |message_type: &str, content: &str| {
