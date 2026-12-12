@@ -23,15 +23,10 @@ drive it.
 
 *The name: **Co**de with **La**rk — Lark's China brand is Feishu.*
 
-<!--
-Hero media — drop the recorded GIF in and uncomment (see docs/images/README.md
-for the shot list and naming). Keep the width so the card is legible on desktop
-without dominating the page.
 <p align="center">
-  <img src="docs/images/turn-card.gif" width="340"
-       alt="A cola turn in Feishu: reasoning and tool calls stream into one card, then a permission card is approved with one tap">
+  <img src="docs/images/turn-card.gif" width="880"
+       alt="One turn in two clients: a message sent in Feishu (left) and the same turn streaming in the OpenCode TUI (right), ending with 1 file, +3 −1">
 </p>
--->
 
 **中文文档**: [用户使用手册（简体中文）](docs/user-guide.zh-CN.md)。
 
@@ -225,12 +220,24 @@ To detach from the terminal instead:
 - **Decisions are two taps.** Permission requests render as
   Allow / Deny / Always buttons on the card, and questions become a
   multi-select card that accepts custom answers.
+  <p align="center">
+    <img src="docs/images/permission-card.png" width="360"
+         alt="A permission request card: 执行 Shell 命令 python -m unittest -v, with 允许 / 总是允许 / 拒绝">
+    <img src="docs/images/question-card.png" width="360"
+         alt="A question card: four options with one selected, a custom-answer field, and 自定义 / 无法回答 buttons">
+  </p>
 - **See what changed, and read the code.** A finished turn with edits carries
   `N files · +A −D` and delivers the whole diff as one self-contained red/green
   HTML file — open it anywhere, nothing to install (OpenCode 2; V1 has no
   session diff). `/diff [--base <ref>]` does it for a branch, and `/cat <path>`
   previews any file on the host: paged, markdown/raw toggle, images and
   directory browsing, sendable as a file.
+  <p align="center">
+    <img src="docs/images/turn-diff.png" width="440"
+         alt="The self-contained HTML diff of one turn: money.py, 1 file, +3 −1">
+    <img src="docs/images/file-viewer.png" width="290"
+         alt="The /cat file card: money.py with its pager and the 重新读取 / 所在目录 / 发为文件 buttons">
+  </p>
 - **The host's terminal, too.** `/run <cmd>` — or any message starting with `!`
   — runs one shell command on the host and replies with a terminal card: the
   cwd, the merged output, the exit code and the elapsed time. `/run` on its own
@@ -243,6 +250,10 @@ To detach from the terminal instead:
   the CLI and OpenChamber; with Codex, a TUI attached to the same app-server
   daemon shares its sessions. Either way a session begun elsewhere continues
   here — and messages sent from another client come back into Feishu.
+  <p align="center">
+    <img src="docs/images/sessions.png" width="470"
+         alt="The /switch card: four sessions with their directories and relative times, the active one marked 当前 and the rest offering 接管">
+  </p>
 - **A checkout per task, from your phone.** `/topic --worktree` or
   `/new --worktree` starts the next conversation in its own `git worktree`:
   name a branch and base if you want specific ones (both default), and the first
