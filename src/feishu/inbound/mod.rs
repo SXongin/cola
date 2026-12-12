@@ -40,6 +40,12 @@ pub(crate) const QUOTE_TOTAL_BUDGET: Duration = Duration::from_millis(1500);
 /// §3, §6).
 pub(crate) const UNREADABLE: &str = "[其他消息]";
 
+/// ADR-0131 §6's label for a rendered card view, applied where the view folds
+/// into the body so every path carries it from one place. An inline client card
+/// gets none — the user typed that text — and a view with no prose keeps
+/// [`UNREADABLE`].
+const CARD_LABEL: &str = "[卡片] ";
+
 /// Every `msg_type` ADR-0131 §3 names, plus `Unknown`. [`read_payload`] and
 /// the matrix both match it exhaustively, so a new kind cannot be folded into
 /// `Unknown` without naming its reader and its cells.
@@ -255,13 +261,13 @@ impl InboundView {
     }
 
     /// Fold in a rendered card view — the pure half of hydration (#1365 owns
-    /// the bounded read). Today's rule: the view's prose replaces the body with
-    /// no `[卡片]` label (#1357 adds it), and its `img_key`s join the payload's,
-    /// deduplicated by key (§5.2).
+    /// the bounded read): the view's prose replaces the body behind
+    /// [`CARD_LABEL`] (§6), and its `img_key`s join the payload's, deduplicated
+    /// by key (§5.2). A view with no prose leaves the placeholder standing.
     pub(crate) fn apply_card_view(&mut self, view: QuotedView) {
         self.origin = Origin::CardView;
         if let Some(text) = view.text {
-            self.blocks = vec![Block::Prose(text)];
+            self.blocks = vec![Block::Prose(format!("{CARD_LABEL}{text}"))];
         }
         for key in view.image_keys {
             if !self.images.iter().any(|image| image.key == key) {

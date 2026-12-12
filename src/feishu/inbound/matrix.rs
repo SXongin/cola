@@ -468,14 +468,14 @@ fn interactive_inline_row() {
     );
 }
 
-/// The `[卡片]` label #1357 adds is absent today: the view's prose replaces the
-/// body bare.
+/// ADR-0131 §6: a rendered card view's prose leads with the literal `[卡片] `,
+/// applied where the view folds into the body so every path inherits it.
 #[test]
 fn interactive_view_direct() {
     expect_cell(
         &interactive_view(),
         Path::Direct,
-        "**改动已合入**\n[图片]",
+        "[卡片] **改动已合入**\n[图片]",
         &["img_view"],
         &[],
     );
@@ -486,7 +486,7 @@ fn interactive_view_quoted() {
     expect_cell(
         &interactive_view(),
         Path::Quoted,
-        "[引用消息]:\n**改动已合入**\n[图片]",
+        "[引用消息]:\n[卡片] **改动已合入**\n[图片]",
         &["img_view"],
         &[],
     );
@@ -497,7 +497,7 @@ fn interactive_view_row() {
     expect_cell(
         &interactive_view(),
         Path::ForwardRow,
-        "[01-02 03:04] 成员 1: **改动已合入**\n  [图片]",
+        "[01-02 03:04] 成员 1: [卡片] **改动已合入**\n  [图片]",
         &[],
         &[],
     );
@@ -505,7 +505,7 @@ fn interactive_view_row() {
 
 #[test]
 fn interactive_legacy_direct() {
-    expect_cell(&interactive_legacy(), Path::Direct, "构建成功", &[], &[]);
+    expect_cell(&interactive_legacy(), Path::Direct, "[卡片] 构建成功", &[], &[]);
 }
 
 #[test]
@@ -513,7 +513,7 @@ fn interactive_legacy_quoted() {
     expect_cell(
         &interactive_legacy(),
         Path::Quoted,
-        "[引用消息]:\n构建成功",
+        "[引用消息]:\n[卡片] 构建成功",
         &[],
         &[],
     );
@@ -524,7 +524,7 @@ fn interactive_legacy_row() {
     expect_cell(
         &interactive_legacy(),
         Path::ForwardRow,
-        "[01-02 03:04] 成员 1: 构建成功",
+        "[01-02 03:04] 成员 1: [卡片] 构建成功",
         &[],
         &[],
     );
@@ -739,7 +739,7 @@ fn interactive_view_skips_folded_panels() {
                 { "tag": "markdown", "content": "折叠的推理" }
             ] }
         ])),
-        "结论"
+        "[卡片] 结论"
     );
     assert_eq!(
         read(json!([
@@ -747,7 +747,7 @@ fn interactive_view_skips_folded_panels() {
                 { "tag": "markdown", "content": "只有折叠" }
             ] }
         ])),
-        "只有折叠"
+        "[卡片] 只有折叠"
     );
 }
 

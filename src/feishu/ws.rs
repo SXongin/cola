@@ -1728,7 +1728,7 @@ mod tests {
         );
         assert_eq!(
             text.lock().await.as_deref(),
-            Some("卡片正文"),
+            Some("[卡片] 卡片正文"),
             "the handler reads the hydrated render"
         );
         assert_eq!(
@@ -2807,8 +2807,8 @@ mod transport_tests {
         wait_for_texts(&recorder, 1).await;
         assert_eq!(
             recorder.texts.lock().await.as_slice(),
-            ["**改动已合入**"],
-            "the prompt carries the rendered body, never the CardKit wrapper"
+            ["[卡片] **改动已合入**"],
+            "the prompt carries the rendered body behind §6's label, never the CardKit wrapper"
         );
         assert_eq!(
             card_view_reads(&rig),
@@ -2870,7 +2870,7 @@ mod transport_tests {
 
         assert_eq!(
             recorder.texts.lock().await.as_slice(),
-            ["截图如下\n[图片]"],
+            ["[卡片] 截图如下\n[图片]"],
             "the marker and the attachment come from the same rendered view"
         );
         assert_eq!(*recorder.images.lock().await, vec![1], "one prompt attachment");
@@ -2937,7 +2937,7 @@ mod transport_tests {
 
         assert_eq!(
             recorder.texts.lock().await.as_slice(),
-            ["**改动已合入**\n自动重启不再出现黑窗"],
+            ["[卡片] **改动已合入**\n自动重启不再出现黑窗"],
             "the prompt carries the rendered view's prose"
         );
         assert_eq!(
@@ -3011,7 +3011,7 @@ mod transport_tests {
 
         assert_eq!(
             recorder.texts.lock().await.as_slice(),
-            ["截图如下"],
+            ["[卡片] 截图如下"],
             "the prompt carries the rendered view's prose"
         );
         assert_eq!(

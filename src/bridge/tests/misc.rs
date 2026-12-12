@@ -296,7 +296,7 @@ async fn reply_to_a_card_quotes_the_rendered_body() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec!["[引用消息]:\n**改动已合入**\n| 文件 | 变更 |\n\n继续".to_string()]
+        vec!["[引用消息]:\n[卡片] **改动已合入**\n| 文件 | 变更 |\n\n继续".to_string()]
     );
     assert_eq!(*platform.card_view_reads.lock().unwrap(), vec!["om_card_parent"]);
 }
@@ -351,7 +351,7 @@ async fn reply_to_a_card_attaches_its_image() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec!["[引用消息]:\n截图如下\n[图片]\n\n继续".to_string()]
+        vec!["[引用消息]:\n[卡片] 截图如下\n[图片]\n\n继续".to_string()]
     );
     assert_eq!(*prompt_files.lock().await, vec![1]);
 }

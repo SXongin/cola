@@ -745,7 +745,10 @@ mod tests {
         )
         .await
         .expect("renders");
-        assert!(rendered.contains("成员 1: 卡片正文"), "{rendered}");
+        assert_eq!(
+            rendered, "[01-02 03:04] 成员 1: [卡片] 卡片正文",
+            "the row carries the rendered view behind §6's label"
+        );
         assert_eq!(
             platform.card_view_reads.lock().unwrap().clone(),
             vec!["om_card".to_string()]
