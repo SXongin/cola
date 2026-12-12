@@ -1067,26 +1067,24 @@ impl Client {
                 body_snippet(&text, 300)
             )));
         }
-        let Some(item) = v["data"]["items"].get(0) else {
+        // A merged forward answers with its root message PLUS every sub-message,
+        // linked by `upper_message_id` — so the whole transcript arrives in this
+        // one response and nothing is dropped here (#1350).
+        let items: Vec<FetchedItem> = v["data"]["items"]
+            .as_array()
+            .map(|rows| rows.iter().map(fetched_item).collect())
+            .unwrap_or_default();
+        let Some(item) = items.first() else {
             return Err(crate::error::BridgeError::Feishu(format!(
                 "get message error: no data for {message_id} — body: {}",
                 body_snippet(&text, 300)
             )));
         };
-        let mentions: Vec<crate::feishu::event::Mention> = serde_json::from_value(
-            item.get("mentions")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([])),
-        )
-        .unwrap_or_default();
         Ok(FeishuMessage {
-            msg_type: item
-                .get("msg_type")
-                .and_then(|m| m.as_str())
-                .unwrap_or_default()
-                .to_string(),
-            content: item["body"]["content"].as_str().unwrap_or_default().to_string(),
-            mentions,
+            msg_type: item.msg_type.clone(),
+            content: item.content.clone(),
+            mentions: item.mentions.clone(),
+            items,
         })
     }
 
@@ -1607,12 +1605,64 @@ pub struct ChatMessage {
 }
 
 /// A message fetched by id (`get_message`), carrying the fields cola needs for
-/// quote injection: the message type, raw content and mentions.
+/// quote injection: the message type, raw content and mentions. `items` carries
+/// the whole `data.items` response: one row for an ordinary message, and the
+/// root plus every sub-message for a **Merged Forward** (#1350).
 #[derive(Debug, Clone)]
 pub struct FeishuMessage {
     pub msg_type: String,
     pub content: String,
     pub mentions: Vec<crate::feishu::event::Mention>,
+    // Read by the transcript renderer; the parsing commit lands first (#1350).
+    #[allow(dead_code)]
+    pub items: Vec<FetchedItem>,
+}
+
+/// One row of a fetched message response. A merged forward's tree is rebuilt
+/// from `upper_message_id`; the sender fields and `create_time` exist only so
+/// the transcript renderer can label and date each entry.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct FetchedItem {
+    pub message_id: String,
+    pub upper_message_id: Option<String>,
+    pub msg_type: String,
+    pub content: String,
+    pub mentions: Vec<crate::feishu::event::Mention>,
+    pub sender_id: Option<String>,
+    pub sender_type: Option<String>,
+    /// `create_time` as epoch milliseconds; `None` when the field is absent or
+    /// not a number (the renderer then omits the timestamp).
+    pub create_time: Option<i64>,
+}
+
+/// Parse one `data.items` row. Every field degrades to its empty value rather
+/// than failing the whole response: a row cola cannot label is still readable
+/// transcript content.
+fn fetched_item(row: &serde_json::Value) -> FetchedItem {
+    let mentions: Vec<crate::feishu::event::Mention> = serde_json::from_value(
+        row.get("mentions")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([])),
+    )
+    .unwrap_or_default();
+    let sender = row.get("sender");
+    FetchedItem {
+        message_id: row["message_id"].as_str().unwrap_or_default().to_string(),
+        upper_message_id: row["upper_message_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
+        msg_type: row["msg_type"].as_str().unwrap_or_default().to_string(),
+        content: row["body"]["content"].as_str().unwrap_or_default().to_string(),
+        mentions,
+        sender_id: sender.and_then(|s| s["id"].as_str()).map(str::to_string),
+        sender_type: sender.and_then(|s| s["sender_type"].as_str()).map(str::to_string),
+        create_time: row["create_time"]
+            .as_str()
+            .and_then(|ms| ms.parse().ok())
+            .or_else(|| row["create_time"].as_i64()),
+    }
 }
 
 /// A downloaded Feishu image, ready to be attached to a prompt as a vision
@@ -2940,6 +2990,7 @@ mod tests {
                 "msg": "ok",
                 "data": {
                     "items": [{
+                        "message_id": "om_7",
                         "msg_type": "text",
                         "body": {"content": r#"{"text":"hi"}"#},
                         "mentions": [{
@@ -2957,6 +3008,10 @@ mod tests {
         assert_eq!(message.msg_type, "text");
         assert_eq!(message.content, r#"{"text":"hi"}"#);
         assert_eq!(message.mentions.len(), 1);
+        // An ordinary message answers with exactly its own row (no
+        // `upper_message_id` to fold in) — #1350.
+        assert_eq!(message.items.len(), 1);
+        assert_eq!(message.items[0].message_id, "om_7");
         assert_eq!(message.mentions[0].name.as_deref(), Some("Alice"));
         assert_eq!(
             message.mentions[0]
@@ -2974,6 +3029,64 @@ mod tests {
             request.query_param("card_msg_content_type").as_deref(),
             Some("raw_card_content")
         );
+    }
+
+    /// A merged forward's `data.items` is the root plus every sub-message,
+    /// linked by `upper_message_id`; the client hands all of them back in one
+    /// response so the renderer can rebuild the tree (#1350).
+    #[tokio::test]
+    async fn get_message_keeps_every_item_of_a_merged_forward() {
+        let (server, client) = wire_client().await;
+        server.route(
+            "GET",
+            "/open-apis/im/v1/messages/om_fwd",
+            200,
+            serde_json::json!({
+                "code": 0,
+                "msg": "ok",
+                "data": {
+                    "items": [
+                        {
+                            "message_id": "om_fwd",
+                            "msg_type": "merge_forward",
+                            "create_time": "1720000000000",
+                            "sender": {"id": "ou_root", "sender_type": "user"},
+                            "body": {"content": "{}"},
+                        },
+                        {
+                            "message_id": "om_child_1",
+                            "upper_message_id": "om_fwd",
+                            "msg_type": "text",
+                            "create_time": "1720000001000",
+                            "sender": {"id": "ou_a", "sender_type": "user"},
+                            "body": {"content": r#"{"text":"第一条"}"#},
+                        },
+                        {
+                            "message_id": "om_child_2",
+                            "upper_message_id": "om_fwd",
+                            "msg_type": "image",
+                            "create_time": "1720000002000",
+                            "sender": {"id": "cli_bot", "sender_type": "app"},
+                            "body": {"content": r#"{"image_key":"img_1"}"#},
+                        },
+                    ],
+                },
+            })
+            .to_string(),
+        );
+
+        let message = client.get_message("om_fwd").await.unwrap();
+        assert_eq!(message.msg_type, "merge_forward");
+        assert_eq!(message.content, "{}");
+        assert_eq!(message.items.len(), 3);
+        assert_eq!(message.items[0].message_id, "om_fwd");
+        assert_eq!(message.items[0].upper_message_id, None);
+        assert_eq!(message.items[1].upper_message_id.as_deref(), Some("om_fwd"));
+        assert_eq!(message.items[1].sender_id.as_deref(), Some("ou_a"));
+        assert_eq!(message.items[1].sender_type.as_deref(), Some("user"));
+        assert_eq!(message.items[1].create_time, Some(1_720_000_001_000));
+        assert_eq!(message.items[2].sender_type.as_deref(), Some("app"));
+        assert_eq!(message.items[2].content, r#"{"image_key":"img_1"}"#);
     }
 
     /// The reap's whole-card read (#434 acceptance feedback): `user_card_content`

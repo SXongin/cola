@@ -457,6 +457,7 @@ async fn pending_topic_plain_reply_skips_own_root_and_seed_injection() {
                 msg_type: "text".into(),
                 content: format!(r#"{{"text":"{text}"}}"#),
                 mentions: vec![],
+                items: vec![],
             },
         );
     }
@@ -2253,6 +2254,7 @@ async fn topic_plain_reply_skips_own_root_and_seed_injection() {
                 msg_type: "text".into(),
                 content: format!(r#"{{"text":"{text}"}}"#),
                 mentions: vec![],
+                items: vec![],
             },
         );
     }
@@ -2324,6 +2326,7 @@ async fn forget_drops_the_topic_anchors_so_the_root_injects_again() {
             msg_type: "text".into(),
             content: r#"{"text":"📌 已创建会话 `api-refactor`"}"#.into(),
             mentions: vec![],
+            items: vec![],
         },
     );
     let app = Arc::new(App::new(cfg, Arc::new(backend), Arc::new(platform)).unwrap());
@@ -2403,6 +2406,7 @@ async fn topic_explicit_quote_of_real_message_still_injects() {
             msg_type: "text".into(),
             content: r#"{"text":"真正的上下文"}"#.into(),
             mentions: vec![],
+            items: vec![],
         },
     );
     let app = Arc::new(App::new(cfg, Arc::new(backend), Arc::new(platform)).unwrap());
@@ -2463,6 +2467,7 @@ async fn manual_topic_plain_reply_injects_user_root() {
             msg_type: "text".into(),
             content: r#"{"text":"用户的主题消息"}"#.into(),
             mentions: vec![],
+            items: vec![],
         },
     );
     let app = Arc::new(App::new(cfg, Arc::new(backend), Arc::new(platform)).unwrap());

@@ -209,6 +209,7 @@ async fn reply_injects_quoted_parent_text() {
                 }),
                 name: Some("李明".into()),
             }],
+            items: vec![],
         },
     );
     let platform = Arc::new(platform);
@@ -260,6 +261,7 @@ async fn reply_to_a_card_quotes_the_rendered_body() {
             // CardKit `json_card` string the extractor cannot walk.
             content: r#"{"json_card":"{\"schema\":\"2.0\",\"body\":{\"id\":\"_1\",\"property\":{\"elements\":[]}}}"}"#.into(),
             mentions: vec![],
+            items: vec![],
         },
     );
     platform.given_card_view(
@@ -315,6 +317,7 @@ async fn reply_to_a_card_attaches_its_image() {
             msg_type: "interactive".into(),
             content: r#"{"json_card":"{\"schema\":\"2.0\",\"body\":{\"id\":\"_1\",\"property\":{\"elements\":[]}}}"}"#.into(),
             mentions: vec![],
+            items: vec![],
         },
     );
     platform.given_card_view(
@@ -367,6 +370,7 @@ async fn reply_to_a_card_degrades_when_the_view_read_fails() {
             msg_type: "interactive".into(),
             content: r#"{"json_card":"{\"schema\":\"2.0\",\"body\":{\"id\":\"_1\",\"property\":{\"elements\":[]}}}"}"#.into(),
             mentions: vec![],
+            items: vec![],
         },
     );
     platform
@@ -410,6 +414,7 @@ async fn reply_to_a_card_keeps_the_placeholder_when_the_view_read_is_slow() {
             msg_type: "interactive".into(),
             content: r#"{"json_card":"{\"schema\":\"2.0\",\"body\":{\"id\":\"_1\",\"property\":{\"elements\":[]}}}"}"#.into(),
             mentions: vec![],
+            items: vec![],
         },
     );
     let (entered, _release) = platform.pause("card_view", "om_card_parent");
@@ -454,6 +459,7 @@ async fn reply_to_a_card_keeps_the_placeholder_when_the_parent_read_is_slow() {
             msg_type: "interactive".into(),
             content: r#"{"json_card":"{\"schema\":\"2.0\",\"body\":{\"id\":\"_1\",\"property\":{\"elements\":[]}}}"}"#.into(),
             mentions: vec![],
+            items: vec![],
         },
     );
     *platform.quoted_message_delay.lock().unwrap() = Some(std::time::Duration::from_millis(1100));
@@ -496,6 +502,7 @@ async fn reply_to_image_downloads_quoted_image() {
             msg_type: "image".into(),
             content: r#"{"image_key":"img_q"}"#.into(),
             mentions: vec![],
+            items: vec![],
         },
     );
     let app = Arc::new(App::new(cfg, Arc::new(backend), Arc::new(platform)).unwrap());
@@ -872,6 +879,7 @@ async fn a_slow_quoted_download_keeps_the_quoted_text() {
             msg_type: "file".into(),
             content: r#"{"file_key":"fk_slow","file_name":"slow.pdf"}"#.into(),
             mentions: vec![],
+            items: vec![],
         },
     );
     // The parent's download outlives the text's 1.5s budget.
@@ -921,6 +929,7 @@ async fn reply_to_file_downloads_the_quoted_file() {
             msg_type: "file".into(),
             content: r#"{"file_key":"fk_q","file_name":"q.pdf"}"#.into(),
             mentions: vec![],
+            items: vec![],
         },
     );
     let app = std::sync::Arc::new(App::new(cfg, std::sync::Arc::new(backend), platform.clone()).unwrap());
@@ -974,6 +983,7 @@ async fn reply_reports_an_unsupported_quoted_file() {
             msg_type: "post".into(),
             content: r#"{"content":[[{"tag":"text","text":"我发这个文件吧"}]],"files":[{"file_key":"fk_docx","file_name":"x.docx","is_folder":false}]}"#.into(),
             mentions: vec![],
+            items: vec![],
         },
     );
     // The download succeeds but is generic-typed, so the name's extension is
