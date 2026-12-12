@@ -145,7 +145,10 @@ impl Block {
 
     fn strip_mentions(&mut self, mentions: &[Mention], bot_open_id: &str) {
         match self {
-            Self::Prose(text) | Self::Marker(text) | Self::Code { body: text, .. } => {
+            // Code is literal: a `@_user_N` inside it is code, and the body's
+            // indentation must survive (ADR-0131 §4.1).
+            Self::Code { .. } => {}
+            Self::Prose(text) | Self::Marker(text) => {
                 *text = strip_mentions(text, mentions, bot_open_id);
             }
             Self::Reply { stamp, name, excerpt } => {

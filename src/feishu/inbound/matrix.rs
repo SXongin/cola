@@ -641,6 +641,32 @@ fn post_code_block_fences_past_its_body() {
     assert_eq!(view.body(), "````md\n```\ninner\n```\n````");
 }
 
+/// A code block is literal text (#1359 review): a live mention-strip pass
+/// leaves its body exactly as authored — no placeholder replacement and no
+/// `trim()` of the first line's indentation. The `at` row makes the strip path
+/// live, as a received `post` always does.
+#[test]
+fn post_code_block_survives_mention_stripping() {
+    let mut view = read_payload(
+        "post",
+        r#"{"content":[[{"tag":"at","user_id":"@_user_1"}],[{"tag":"code_block","language":"python","text":"    return x\nif @_user_1:\n    pass"}]]}"#,
+    );
+    view.strip_mentions(
+        &[crate::feishu::event::Mention {
+            key: Some("@_user_1".into()),
+            id: Some(crate::feishu::event::MentionId {
+                open_id: Some("ou_li".into()),
+            }),
+            name: Some("李明".into()),
+        }],
+        "",
+    );
+    assert_eq!(
+        view.body(),
+        "@李明\n```python\n    return x\nif @_user_1:\n    pass\n```"
+    );
+}
+
 /// `a` becomes `[text](href)` and an empty href keeps the text alone; `at`
 /// keeps its placeholder for `strip_mentions`; the inline markers keep their
 /// paragraph position (ADR-0131 §3, §5.1).
