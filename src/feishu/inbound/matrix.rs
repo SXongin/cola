@@ -1,7 +1,7 @@
 //! ADR-0131 §C's matrix, executable: one case per cell, named `<kind>_<path>`,
-//! asserting the exact body and refs today's paths produce. The `interactive`
-//! row carries its three sub-shapes (inline wrapper, rendered view, legacy
-//! fallback), and five structural cases pin the shapes a gap ticket flips
+//! asserting the exact body and refs the path renders. The `interactive` row
+//! carries its three sub-shapes (inline wrapper, rendered view, legacy
+//! fallback), and the structural cases pin the shapes a gap ticket flips
 //! (#1355, #1357, #1359, #1360) or the reader's own decision (#1365). A
 //! behaviour change flips one case; a case is never edited to match new
 //! behaviour silently.
@@ -19,66 +19,19 @@ use std::sync::Arc;
 const STAMP: &str = "01-02 03:04";
 const LABEL: &str = "成员 1";
 
-/// ADR-0131 §7's quoted caps, named by #1365.
-const QUOTE_TEXT_CAP: usize = 2000;
-const FORWARD_TEXT_CAP: usize = 4000;
-
-/// One message's message-level contribution: its body, and the refs the path
-/// keeps (ADR-0131 §B).
-struct Applied {
-    body: String,
-    images: Vec<String>,
-    files: Vec<String>,
-}
-
-#[derive(Clone, Copy)]
-enum Path {
-    Direct,
-    Quoted,
-    ForwardRow,
-}
-
-/// What one path makes of a view. This is the only place a cell applies policy
-/// (prefix, caps, attachment decision) — #1365 swaps this call for
-/// `render(view, Path)` without touching a case.
-fn apply(view: &InboundView, path: Path) -> Applied {
-    // A notice is `Ignored` in the view (ADR-0131 §3), but today's paths still
-    // deliver the placeholder `message_text` returns for it; #1365 flips this
-    // row to 不读 (ADR-0131 §C).
-    let raw = if view.origin == Origin::Ignored {
-        UNREADABLE.to_string()
-    } else {
-        view.body()
+/// What one path makes of a view is [`render`]'s job; the row header (stamp and
+/// roster) stays `forward`'s, so a cell applies it after the render.
+fn expect_cell(view: &InboundView, path: Path, body: &str, images: &[&str], files: &[&str]) {
+    let rendered = render(view, path);
+    let text = match path {
+        Path::ForwardRow => row(&rendered.text),
+        Path::Direct | Path::Quoted => rendered.text,
     };
-    let cap = match path {
-        Path::Quoted if view.kind == MessageKind::MergeForward => Some(FORWARD_TEXT_CAP),
-        Path::Quoted => Some(QUOTE_TEXT_CAP),
-        Path::Direct | Path::ForwardRow => None,
-    };
-    let body = match cap {
-        Some(cap) => raw.chars().take(cap).collect::<String>(),
-        None => raw,
-    };
-    let body = match path {
-        // The caller appends the reply's own text after the quote's `\n\n`.
-        Path::Quoted => format!("[引用消息]:\n{body}"),
-        Path::ForwardRow => row(&body),
-        Path::Direct => body,
-    };
-    let attaches = !matches!(path, Path::ForwardRow);
-    Applied {
-        body,
-        images: if attaches {
-            view.images.iter().map(|image| image.key.clone()).collect()
-        } else {
-            Vec::new()
-        },
-        files: if attaches {
-            view.files.iter().map(|file| file.name.clone()).collect()
-        } else {
-            Vec::new()
-        },
-    }
+    assert_eq!(text, body);
+    let keys: Vec<&str> = rendered.images.iter().map(String::as_str).collect();
+    assert_eq!(keys, images);
+    let names: Vec<&str> = rendered.files.iter().map(|file| file.name.as_str()).collect();
+    assert_eq!(names, files);
 }
 
 /// One forwarded row: `[stamp] label: 首行`, continuation lines indented two
@@ -91,16 +44,6 @@ fn row(body: &str) -> String {
         out.push_str(line);
     }
     out
-}
-
-/// Assert one cell: the path's exact body string and the refs it keeps.
-fn expect_cell(view: &InboundView, path: Path, body: &str, images: &[&str], files: &[&str]) {
-    let applied = apply(view, path);
-    assert_eq!(applied.body, body);
-    let keys: Vec<&str> = applied.images.iter().map(String::as_str).collect();
-    assert_eq!(keys, images);
-    let names: Vec<&str> = applied.files.iter().map(String::as_str).collect();
-    assert_eq!(names, files);
 }
 
 // --- fixtures -------------------------------------------------------------
@@ -581,8 +524,8 @@ fn unknown_row() {
 }
 
 /// A notice's view is `Ignored` with no block (ADR-0131 §3), while today's path
-/// still delivers the placeholder its `message_text` returns; #1365 flips the
-/// row to 不读 (§C).
+/// still delivers the placeholder its body would have; the flip to 不读 is its
+/// own commit (§C).
 fn expect_notice(view: &InboundView, path: Path, body: &str) {
     assert_eq!(view.origin, Origin::Ignored);
     assert!(view.blocks.is_empty(), "an ignored notice contributes no block");
@@ -651,7 +594,54 @@ fn interactive_unreadable_requests_the_view() {
         let view = read_payload("interactive", content);
         assert_eq!(view.origin, Origin::CardView, "{content}");
         assert_eq!(view.body(), UNREADABLE, "{content}");
+        assert!(view.wants_card_view(), "{content}");
     }
+}
+
+/// The body, not the origin, decides whether a view is still due (#1365 keeps
+/// today's `needs_rendered_view` exactly): an inline wrapper with an image but
+/// no readable text is `Origin::InlineCard` and still requests the view, while
+/// an inline wrapper with text does not.
+#[test]
+fn an_inline_card_with_no_text_still_requests_the_view() {
+    let view = read_payload(
+        "interactive",
+        r#"{"content_v2":[[{"tag":"img","image_key":"img_only"}]]}"#,
+    );
+    assert_eq!(view.origin, Origin::InlineCard);
+    assert_eq!(view.body(), UNREADABLE);
+    assert!(view.wants_card_view());
+
+    let view = read_payload(
+        "interactive",
+        r#"{"content_v2":[[{"tag":"text","text":"typed"}]]}"#,
+    );
+    assert_eq!(view.origin, Origin::InlineCard);
+    assert!(!view.wants_card_view());
+}
+
+/// ADR-0131 §7: a quote's own reads must finish inside the outer race, so the
+/// renderer's budget is strictly smaller.
+#[test]
+fn the_quote_inner_budget_is_below_the_total() {
+    assert!(QUOTE_INNER_BUDGET < QUOTE_TOTAL_BUDGET);
+}
+
+/// §B/§7: the direct path has no text cap (the platform's body is the bound),
+/// while a quote caps a non-forward parent at [`QUOTE_TEXT_CAP`].
+#[test]
+fn direct_keeps_text_past_the_quote_cap() {
+    let long = "很".repeat(QUOTE_TEXT_CAP + 1);
+    let view = read_payload("text", &json!({ "text": long }).to_string());
+    assert_eq!(
+        render(&view, Path::Direct).text.chars().count(),
+        QUOTE_TEXT_CAP + 1
+    );
+    let quoted = render(&view, Path::Quoted).text;
+    assert_eq!(
+        quoted.chars().count(),
+        "[引用消息]:\n".chars().count() + QUOTE_TEXT_CAP
+    );
 }
 
 /// §4.4's reply marker is #1360's: `FetchedItem` carries no `parent_id` today,

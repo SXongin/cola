@@ -18,9 +18,7 @@
 
 use crate::feishu::Platform;
 use crate::feishu::client::FetchedItem;
-use crate::feishu::message::{
-    CARD_VIEW_BUDGET, message_text, needs_rendered_view, rendered_card_view, strip_mentions,
-};
+use crate::feishu::inbound::{self, Block, FORWARD_TEXT_CAP, MessageKind, Origin, Path, read_payload};
 use futures_util::future::join_all;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -29,23 +27,17 @@ use tokio::time::Instant;
 
 /// The most rows a transcript carries. A forward is a prompt prefix, not the
 /// turn's subject; a longer one is cut with the end marker.
-const MAX_ITEMS: usize = 30;
-
-/// The most characters the whole tree may occupy, marker included.
-const MAX_CHARS: usize = 4000;
+const FORWARD_MAX_ITEMS: usize = 30;
 
 /// How many nested-forward levels are expanded (root rows are depth 0).
-const MAX_DEPTH: usize = 2;
+const FORWARD_MAX_DEPTH: usize = 2;
 
 /// The total a forward's sender-name lookups may spend, in parallel. Past it
 /// the stable `成员 N` labels stand.
-const NAME_BUDGET: Duration = Duration::from_millis(500);
+const NAME_LOOKUP_BUDGET: Duration = Duration::from_millis(500);
 
-/// The fetch a caller allows a received forward's `get_message` (the quote path
-/// shares [`QUOTED_SOURCE_BUDGET`](crate::feishu::message::QUOTED_SOURCE_BUDGET)).
-pub(crate) const FORWARD_FETCH_BUDGET: Duration = Duration::from_millis(1500);
-
-/// What a nested forward past [`MAX_DEPTH`] renders in place of its children.
+/// What a nested forward past [`FORWARD_MAX_DEPTH`] renders in place of its
+/// children.
 const DEEPER: &str = "[合并转发（更深，已省略）]";
 
 /// The end marker a cut transcript carries; `N` is the forward's whole row
@@ -82,7 +74,8 @@ pub(crate) fn local_stamp(epoch_ms: i64) -> String {
 /// Resolve sender names and card prose for the rows that need them, both while
 /// the caller's deadline still holds. Name lookups run in parallel, one per
 /// distinct human sender; card reads run in parallel, one per unreadable card
-/// child, each capped at [`CARD_VIEW_BUDGET`].
+/// child, each capped at
+/// [`CARD_VIEW_BUDGET`](crate::feishu::inbound::CARD_VIEW_BUDGET).
 async fn prefetch(
     feishu: &Arc<dyn Platform>,
     root: &str,
@@ -93,7 +86,7 @@ async fn prefetch(
     // across renders, and the lookups must dedupe.
     let mut seen = HashSet::new();
     let mut sender_ids = Vec::new();
-    let mut card_ids = Vec::new();
+    let mut card_items = Vec::new();
     for item in items {
         if item.message_id == root {
             continue;
@@ -104,14 +97,12 @@ async fn prefetch(
         {
             sender_ids.push(id.to_string());
         }
-        if item.msg_type == "interactive"
-            && needs_rendered_view(&item.msg_type, &message_text(&item.msg_type, &item.content))
-        {
-            card_ids.push(item.message_id.clone());
+        if read_payload(&item.msg_type, &item.content).wants_card_view() {
+            card_items.push(item);
         }
     }
-    let names = resolve_names(feishu, &sender_ids, budget(deadline, NAME_BUDGET));
-    let cards = resolve_cards(feishu, &card_ids, budget(deadline, CARD_VIEW_BUDGET));
+    let names = resolve_names(feishu, &sender_ids, budget(deadline, NAME_LOOKUP_BUDGET));
+    let cards = resolve_cards(feishu, &card_items, deadline);
     tokio::join!(names, cards)
 }
 
@@ -146,24 +137,24 @@ async fn resolve_names(
     }
 }
 
-/// The rendered prose of every unreadable card child, read in parallel. A
-/// failed or slow read leaves that child on its per-type placeholder.
+/// The rendered prose of every unreadable card child, read in parallel through
+/// [`inbound::hydrate_card`](crate::feishu::inbound::hydrate_card). A failed or
+/// slow read leaves that child on its per-type placeholder.
 async fn resolve_cards(
     feishu: &Arc<dyn Platform>,
-    ids: &[String],
-    slice: Duration,
+    items: &[&FetchedItem],
+    deadline: Instant,
 ) -> HashMap<String, String> {
     // A spent deadline must not issue requests whose answers are discarded.
-    if ids.is_empty() || slice.is_zero() {
+    if items.is_empty() || deadline <= Instant::now() {
         return HashMap::new();
     }
-    let reads = ids.iter().map(|id| rendered_card_view(feishu, id, slice));
-    join_all(reads)
-        .await
-        .into_iter()
-        .zip(ids)
-        .filter_map(|(view, id)| view.and_then(|view| view.text).map(|text| (id.clone(), text)))
-        .collect()
+    let reads = items.iter().map(|item| async move {
+        let mut view = read_payload(&item.msg_type, &item.content);
+        inbound::hydrate_card(feishu, &mut view, &item.message_id, deadline).await;
+        (item.message_id.clone(), view.body())
+    });
+    join_all(reads).await.into_iter().collect()
 }
 
 /// The pure half: rebuild the tree and write it under the caps. Split out so
@@ -235,34 +226,30 @@ impl Writer<'_> {
         };
         let indent = "  ".repeat(depth);
         for item in rows {
-            if self.rendered >= MAX_ITEMS {
+            if self.rendered >= FORWARD_MAX_ITEMS {
                 self.truncated = true;
                 return;
             }
-            let nested = item.msg_type == "merge_forward";
-            let body = if nested && depth >= MAX_DEPTH {
+            let mut view = read_payload(&item.msg_type, &item.content);
+            let nested = view.kind == MessageKind::MergeForward;
+            if let Some(prose) = self.cards.get(&item.message_id) {
+                view.blocks = vec![Block::Prose(prose.clone())];
+                view.origin = Origin::CardView;
+            }
+            view.strip_mentions(&item.mentions, "");
+            let body = if nested && depth >= FORWARD_MAX_DEPTH {
                 DEEPER.to_string()
             } else {
-                item_body(item, self.cards)
+                inbound::render(&view, Path::ForwardRow).text
             };
             let stamp = item.create_time.map(self.format_time).unwrap_or_default();
             push_lines(&mut self.lines, &indent, &stamp, self.roster.label(item), &body);
             self.rendered += 1;
-            if nested && depth < MAX_DEPTH {
+            if nested && depth < FORWARD_MAX_DEPTH {
                 self.walk(&item.message_id, depth + 1);
             }
         }
     }
-}
-
-/// A row's own text: the rendered card prose when a card child was readable,
-/// otherwise the payload's text with mention placeholders replaced
-/// (attachments stay markers — nothing inside a forward is downloaded).
-fn item_body(item: &FetchedItem, cards: &HashMap<String, String>) -> String {
-    if let Some(prose) = cards.get(&item.message_id) {
-        return prose.clone();
-    }
-    strip_mentions(&message_text(&item.msg_type, &item.content), &item.mentions, "")
 }
 
 fn push_lines(lines: &mut Vec<String>, indent: &str, stamp: &str, label: &str, body: &str) {
@@ -329,15 +316,15 @@ impl Roster {
     }
 }
 
-/// Join the lines under [`MAX_CHARS`]. A cut tree keeps the end marker on its
-/// own line and truncates the row it stopped in with `…`.
+/// Join the lines under [`FORWARD_TEXT_CAP`]. A cut tree keeps the end marker
+/// on its own line and truncates the row it stopped in with `…`.
 fn assemble(lines: Vec<String>, total: usize, truncated: bool) -> String {
     let length = lines.iter().map(|line| line.chars().count()).sum::<usize>() + lines.len().saturating_sub(1);
-    if !truncated && length <= MAX_CHARS {
+    if !truncated && length <= FORWARD_TEXT_CAP {
         return lines.join("\n");
     }
     let marker = end_marker(total);
-    let allowed = MAX_CHARS.saturating_sub(marker.chars().count() + 1);
+    let allowed = FORWARD_TEXT_CAP.saturating_sub(marker.chars().count() + 1);
     let mut out = String::new();
     let mut used = 0usize;
     for line in lines {
@@ -467,7 +454,7 @@ mod tests {
         let rendered = render(&items);
         assert_eq!(
             rendered.lines().filter(|line| line.contains("一条")).count(),
-            MAX_ITEMS
+            FORWARD_MAX_ITEMS
         );
         assert!(
             rendered.ends_with("（已截断，共 32 条）"),
@@ -487,7 +474,7 @@ mod tests {
             ));
         }
         let rendered = render(&items);
-        assert!(rendered.chars().count() <= MAX_CHARS, "cap holds");
+        assert!(rendered.chars().count() <= FORWARD_TEXT_CAP, "cap holds");
         assert!(rendered.contains('…'), "the cut row is marked: {rendered}");
         assert!(rendered.ends_with("（已截断，共 3 条）"));
     }

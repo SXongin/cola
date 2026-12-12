@@ -2042,6 +2042,7 @@ impl App {
                     thread_id: msg.thread_id,
                     parent_id: None,
                     text,
+                    view: None,
                     images: msg.images,
                     files: msg.files,
                     omitted: msg.omitted,
@@ -2557,14 +2558,14 @@ impl App {
             None => false,
         };
         if let Some(pid) = parent_id.as_deref().filter(|_| !parent_is_topic_creation) {
-            // Phase 1, on its own 1.5s budget: the parent's TEXT (and the
-            // attachment refs). The text is injected the moment it arrives.
+            // Phase 1, on its own budget: the parent's TEXT (and the attachment
+            // refs). The text is injected the moment it arrives.
             let fetch = feishu::message::quoted_source(&self.feishu, pid);
-            let fetch = tokio::time::timeout(std::time::Duration::from_millis(1500), fetch);
+            let fetch = tokio::time::timeout(crate::feishu::inbound::QUOTE_TOTAL_BUDGET, fetch);
             match fetch.await {
                 Ok(Ok(source)) => {
                     if !source.text.is_empty() {
-                        text = format!("[引用消息]:\n{}\n\n{}", source.text, text);
+                        text = format!("{}\n\n{}", source.text, text);
                     }
                     // Phase 2, best-effort and outside the 1.5s budget: the
                     // parent's attachments, each within its own platform timeout
@@ -4907,6 +4908,7 @@ impl App {
             // not a parent message to fetch.
             parent_id: None,
             text,
+            view: None,
             images: Vec::new(),
             files: Vec::new(),
             omitted: Vec::new(),

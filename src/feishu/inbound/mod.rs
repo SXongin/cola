@@ -1,24 +1,43 @@
-//! One inbound message's path-independent prompt contribution (ADR-0131,
-//! ticket #1364): what the payload says, read once, before a path shapes it.
+//! One inbound message's path-independent prompt contribution (ADR-0131): what
+//! the payload says, read once, before a path shapes it.
 //!
 //! [`read_payload`] is pure — no platform, no clock — and every shape is the
 //! payload's own fact (`json_card`, `content_v2`, `elements`, `items`), never a
-//! comparison of rendered text. Hydration (a card view, a forward tree) and the
-//! three path policies arrive with #1365; this module only reads, and `matrix`
-//! is the executable form of ADR-0131's §C table.
+//! comparison of rendered text. [`hydrate`] fills in the two reads that need
+//! the platform (a card view, a forward tree), and [`render`] applies one of
+//! the three path policies to the result. `matrix` is the executable form of
+//! ADR-0131's §C table.
 //!
 //! The view's fields are one model: a path reads the ones it needs, so a field
-//! no path reads yet (the `kind` the matrix names, a ref's source, the block
-//! vocabulary #1359/#1360 emit) is not dead code — #1365 is its first reader.
-#![allow(dead_code)]
-
+//! no path reads yet (a ref's source, the block vocabulary #1359/#1360 emit) is
+//! not dead code — its owning ticket is the reader.
 mod content;
 
-use crate::feishu::card::quote::QuotedView;
-use crate::feishu::message::FileRef;
+use crate::feishu::Platform;
+use crate::feishu::card::quote::{QuotedView, quoted_view};
+use crate::feishu::client::FetchedItem;
+use crate::feishu::event::Mention;
+use crate::feishu::message::{FileRef, strip_mentions};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 
-/// The body a payload with nothing readable contributes, and the sentinel the
-/// receive path still compares against until #1365 deletes it (ADR-0131 §6).
+/// ADR-0131 §7's path policy: the cap a non-forward quote may occupy, and the
+/// cap a merged forward's tree keeps on every path (`forward`'s own assemble).
+pub(crate) const QUOTE_TEXT_CAP: usize = 2000;
+pub(crate) const FORWARD_TEXT_CAP: usize = 4000;
+
+/// How long a card's rendered-view read may take, and how long a forward's
+/// `get_message` fetch (or tree render) may take; the quote's two budgets are
+/// the outer race and the renderer's own share of it.
+pub(crate) const CARD_VIEW_BUDGET: Duration = Duration::from_millis(500);
+pub(crate) const FORWARD_FETCH_BUDGET: Duration = Duration::from_millis(1500);
+pub(crate) const QUOTE_INNER_BUDGET: Duration = Duration::from_millis(1400);
+pub(crate) const QUOTE_TOTAL_BUDGET: Duration = Duration::from_millis(1500);
+
+/// The body a payload with nothing readable contributes, and the body that
+/// decides an `interactive` message still needs its rendered view (ADR-0131
+/// §3, §6).
 pub(crate) const UNREADABLE: &str = "[其他消息]";
 
 /// Every `msg_type` ADR-0131 §3 names, plus `Unknown`. [`read_payload`] and
@@ -91,6 +110,9 @@ pub(crate) enum Origin {
 /// One block of a body (ADR-0131 §1, §4.1). Prose, code and rules are the
 /// shapes a `post` paragraph can take; markers are an attachment's position and
 /// the per-type labels; a reply is the marker a forward row carries (#1360).
+/// `Code`, `Rule` and `Reply` have no production constructor until #1359/#1360
+/// emit them; their render rules already live here.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Block {
     Prose(String),
@@ -120,12 +142,78 @@ impl Block {
             }
         }
     }
+
+    fn strip_mentions(&mut self, mentions: &[Mention], bot_open_id: &str) {
+        match self {
+            Self::Prose(text) | Self::Marker(text) | Self::Code { body: text, .. } => {
+                *text = strip_mentions(text, mentions, bot_open_id);
+            }
+            Self::Reply { stamp, name, excerpt } => {
+                *stamp = strip_mentions(stamp, mentions, bot_open_id);
+                *name = strip_mentions(name, mentions, bot_open_id);
+                *excerpt = strip_mentions(excerpt, mentions, bot_open_id);
+            }
+            Self::Rule => {}
+        }
+    }
 }
 
 /// The longest run of backticks in `text`, so a code fence is always longer
 /// than any run inside it (ADR-0131 §4.1).
 fn longest_backtick_run(text: &str) -> usize {
     text.split(|c| c != '`').map(str::len).max().unwrap_or_default()
+}
+
+/// The three paths ADR-0131 §2 names. The path decides attachments, labels and
+/// caps; it never decides what the message is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Path {
+    Direct,
+    Quoted,
+    ForwardRow,
+}
+
+/// What one path makes of a view: the prompt text, and the refs it downloads.
+/// A `ForwardRow` keeps none — its body carries the markers only (§5.1).
+pub(crate) struct Rendered {
+    pub text: String,
+    pub images: Vec<String>,
+    pub files: Vec<FileRef>,
+}
+
+/// Render one hydrated view through `path` (ADR-0131 §2, §7). This is the only
+/// place that decides the quote's prefix and cap and whether refs are attached;
+/// a notice (`Origin::Ignored`) renders nothing on every path, so no caller can
+/// deliver it.
+pub(crate) fn render(view: &InboundView, path: Path) -> Rendered {
+    // A notice is `Ignored` in the view (ADR-0131 §3); this refactor keeps
+    // today's placeholder delivery until its own commit flips the row to 不读.
+    let body = if view.origin == Origin::Ignored {
+        UNREADABLE.to_string()
+    } else {
+        view.body()
+    };
+    let text = match path {
+        Path::Direct | Path::ForwardRow => body,
+        Path::Quoted => {
+            let cap = match view.kind {
+                MessageKind::MergeForward => FORWARD_TEXT_CAP,
+                _ => QUOTE_TEXT_CAP,
+            };
+            let body = body.chars().take(cap).collect::<String>();
+            format!("[引用消息]:\n{body}")
+        }
+    };
+    let attaches = path != Path::ForwardRow;
+    Rendered {
+        text,
+        images: if attaches {
+            view.images.iter().map(|image| image.key.clone()).collect()
+        } else {
+            Vec::new()
+        },
+        files: if attaches { view.files.clone() } else { Vec::new() },
+    }
 }
 
 /// One image a payload carries, and where the key came from (§5.2).
@@ -182,6 +270,27 @@ impl InboundView {
         }
     }
 
+    /// Whether a rendered card view is still due (#1365 keeps today's rule
+    /// exactly): an `interactive` message whose body would be `UNREADABLE`.
+    /// The payload decides *whether it is interactive*; the body decides
+    /// *whether the view is still needed* — an inline wrapper with no readable
+    /// text is view-eligible, not just a CardKit/1.0 shape (§3).
+    pub(crate) fn wants_card_view(&self) -> bool {
+        self.kind == MessageKind::Interactive && self.body() == UNREADABLE
+    }
+
+    /// Replace @mention placeholders in every block (ADR-0131 §3): the bot's
+    /// own mention is dropped when the caller knows its open_id, others become
+    /// `@名字`.
+    pub(crate) fn strip_mentions(&mut self, mentions: &[Mention], bot_open_id: &str) {
+        if mentions.is_empty() {
+            return;
+        }
+        for block in &mut self.blocks {
+            block.strip_mentions(mentions, bot_open_id);
+        }
+    }
+
     fn with_images(mut self, images: Vec<ImageRef>) -> Self {
         self.images = images;
         self
@@ -191,6 +300,89 @@ impl InboundView {
         self.files = files;
         self
     }
+}
+
+/// Fill in the read a view still needs (ADR-0131 §1): a merged forward's tree,
+/// or a card's rendered view. `items` is the quote's already-fetched tree, so a
+/// quoted forward pays one `get_message`, not two; `None` lets the direct path
+/// fetch its own. Every read is bounded by `deadline` and its type's budget,
+/// and a failed or slow read leaves the placeholder standing.
+pub(crate) async fn hydrate(
+    feishu: &Arc<dyn Platform>,
+    view: &mut InboundView,
+    message_id: &str,
+    items: Option<&[FetchedItem]>,
+    deadline: Instant,
+) {
+    if view.origin != Origin::Forward {
+        hydrate_card(feishu, view, message_id, deadline).await;
+        return;
+    }
+    if let Some(items) = items {
+        hydrate_forward(feishu, view, message_id, items, deadline).await;
+        return;
+    }
+    let slice = remaining(deadline).min(FORWARD_FETCH_BUDGET);
+    match tokio::time::timeout(slice, feishu.get_message(message_id)).await {
+        Ok(Ok(message)) => {
+            hydrate_forward(feishu, view, message_id, &message.items, deadline).await;
+        }
+        Ok(Err(e)) => tracing::debug!("forwarded message {} fetch failed: {}", message_id, e),
+        Err(_) => tracing::debug!("forwarded message {} fetch timed out", message_id),
+    }
+}
+
+/// Render a forward's already-fetched tree into the view's body; a failed or
+/// empty tree keeps `[合并转发]` (ADR-0131 §3).
+pub(crate) async fn hydrate_forward(
+    feishu: &Arc<dyn Platform>,
+    view: &mut InboundView,
+    message_id: &str,
+    items: &[FetchedItem],
+    deadline: Instant,
+) {
+    if let Some(transcript) = crate::feishu::forward::render_forward(
+        feishu,
+        message_id,
+        items,
+        deadline,
+        crate::feishu::forward::local_stamp,
+    )
+    .await
+    {
+        view.blocks = vec![Block::Prose(transcript)];
+    }
+}
+
+/// One rendered-view read, capped at [`CARD_VIEW_BUDGET`] and the caller's
+/// deadline. A slow or failed answer keeps the placeholder; the raw card JSON
+/// never reaches a prompt.
+pub(crate) async fn hydrate_card(
+    feishu: &Arc<dyn Platform>,
+    view: &mut InboundView,
+    message_id: &str,
+    deadline: Instant,
+) {
+    if !view.wants_card_view() {
+        return;
+    }
+    let slice = remaining(deadline).min(CARD_VIEW_BUDGET);
+    match tokio::time::timeout(slice, feishu.get_card_view(message_id)).await {
+        Ok(Ok(card)) => {
+            let card = quoted_view(&card);
+            if card.text.is_none() {
+                tracing::debug!("card {} has no readable prose", message_id);
+            }
+            view.apply_card_view(card);
+        }
+        Ok(Err(e)) => tracing::debug!("card {} view fetch failed: {}", message_id, e),
+        Err(_) => tracing::debug!("card {} view read timed out", message_id),
+    }
+}
+
+/// What is left of a deadline, never negative.
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
 /// Read one message payload into its view. Pure: the payload decides every
