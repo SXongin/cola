@@ -1,150 +1,42 @@
 //! What a Feishu message means to cola: its readable text, the images and
-//! files it carries, and its @mentions. Pure content helpers plus the
-//! quoted-context fetch that composes them; the WS transport lives in the
+//! files it carries, and its @mentions. The per-shape reading lives in the
+//! sibling `inbound` module (#1364); these helpers adapt it for the receive and
+//! quoted paths, which `quoted_source` composes. The WS transport lives in the
 //! sibling `ws` module.
 
 use crate::feishu::Platform;
 use crate::feishu::client::{FileAttachment, ImageAttachment};
 use crate::feishu::event::{Mention, MessageData};
+use crate::feishu::inbound;
 use std::sync::Arc;
 
-/// The readable text of a message payload — shared by the live receive path and
-/// the quoted-context fetch so "what is this message's text" is defined once.
-/// Text messages carry `{"text": "..."}`; cards/interactive/post messages may
-/// embed user text (extracted once, never duplicated); anything else degrades
-/// to a per-type placeholder instead of leaking raw content JSON.
+/// The readable text of a message payload — the receive path's pre-hydration
+/// body, and a thin adapter over [`inbound::read_payload`] (#1364) so the
+/// per-shape reading has one owner. A `system` notice contributes no block
+/// (ADR-0131 §3); the receive path still renders today's placeholder until
+/// #1365 stops delivering it.
 pub(crate) fn message_text(message_type: &str, content: &str) -> String {
-    if message_type == "text"
-        && let Ok(content) = serde_json::from_str::<serde_json::Value>(content)
-    {
-        return content["text"].as_str().unwrap_or("").to_string();
+    let view = inbound::read_payload(message_type, content);
+    if view.origin == inbound::Origin::Ignored {
+        return inbound::UNREADABLE.to_string();
     }
-    // Non-text messages can still be cards with user text inside (the client
-    // sometimes wraps input in a card: {"title":"","content":[[{"tag":"text",
-    // "text":"..."}]]}). Without extracting it, the raw JSON leaks into the
-    // prompt and shows up verbatim on the OpenChamber side.
-    if let Some(text) = extract_card_text(content) {
-        return text;
-    }
-    // A message with no text of its own reads as its files — `[文件: <name>]`,
-    // one per file (a `file` message, or a rich-text message that attached a
-    // file with no caption). The model (and the user's own transcript record)
-    // then sees WHICH file, never the opaque `{"file_key":…}` JSON; an unnamed
-    // file falls back to the neutral default. A payload with no downloadable
-    // ref keeps the per-type placeholder.
-    let files = extract_file_refs(content, message_type);
-    if !files.is_empty() {
-        return files
-            .iter()
-            .map(|file| format!("[文件: {}]", file.name))
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-    // No readable text — never leak raw content JSON (`{"image_key":...}`) into
-    // the prompt. A per-type placeholder tells the model what kind of message
-    // it was instead of wasting tokens on opaque JSON.
-    message_placeholder(message_type)
+    view.body()
 }
 
 pub(crate) fn parse_message_content(msg: &MessageData) -> String {
     message_text(&msg.message_type, &msg.content)
 }
 
-/// A human-readable placeholder for a message with no extractable text,
-/// replacing what would otherwise leak raw content JSON into the prompt.
-fn message_placeholder(message_type: &str) -> String {
-    let label = match message_type {
-        "image" => "图片",
-        "video" | "media" => "视频",
-        "audio" => "语音",
-        "file" => "文件",
-        "sticker" => "表情",
-        "share_chat" | "share_user" => "分享",
-        "merge_forward" => "合并转发",
-        _ => "其他消息",
-    };
-    format!("[{label}]")
-}
-
-/// The prose Feishu's legacy 1.0 fallback copy shows in place of a Card JSON
-/// 2.0 body, alongside an "upgrade your client" illustration (#1355).
-const UPGRADE_PLACEHOLDER_TEXT: &str = "请升级至最新版本客户端";
-
-/// Whether a raw payload carries the legacy upgrade-placeholder prose. A
-/// forwarded Card JSON 2.0 message's raw content is that fallback copy — a
-/// title, the placeholder `img` and 「请升级至最新版本客户端，以查看内容」 — whose
-/// image is decoration, never part of the card the user sees (ADR-0131 §5.2).
-/// Only `interactive` payloads ever carry that copy, so the caller scopes the
-/// guard there: ordinary prose may quote the notice and keep its own images.
-/// Pure: the guard filters refs the message already carried and adds no read.
-fn carries_upgrade_placeholder(v: &serde_json::Value) -> bool {
-    fn any_string_contains(v: &serde_json::Value, needle: &str) -> bool {
-        match v {
-            serde_json::Value::String(s) => s.contains(needle),
-            serde_json::Value::Array(arr) => arr.iter().any(|val| any_string_contains(val, needle)),
-            serde_json::Value::Object(map) => map.values().any(|val| any_string_contains(val, needle)),
-            _ => false,
-        }
-    }
-    any_string_contains(v, UPGRADE_PLACEHOLDER_TEXT)
-}
-
-/// The image keys embedded in a message's content: for `image` messages the
-/// content is `{"image_key":"..."}`; for rich-text `post` messages elements
-/// carry `tag: "img"` with an `image_key`. Empty when nothing is downloadable.
-///
-/// An `interactive` payload carrying the legacy upgrade-placeholder prose
-/// contributes no raw key at all: its `img` is the fallback copy's
-/// illustration, not the card's image (ADR-0131 §5.2, #1355). A readable 1.0
-/// card's own image is untouched, and every other `msg_type` — a `post` whose
-/// prose merely quotes the notice, for one — is never filtered.
+/// The image keys a message payload carries — thin adapter over the view
+/// (#1364). An `interactive` payload carrying the legacy upgrade-placeholder
+/// prose contributes no raw key: its `img` is the fallback copy's illustration,
+/// not the card the user sees (ADR-0131 §5.2, #1355).
 pub(crate) fn extract_image_keys(content: &str, message_type: &str) -> Vec<String> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(content) else {
-        return Vec::new();
-    };
-    if message_type == "interactive" && carries_upgrade_placeholder(&v) {
-        return Vec::new();
-    }
-    if message_type == "image" {
-        return v
-            .get("image_key")
-            .and_then(|k| k.as_str())
-            .map(|k| vec![k.to_string()])
-            .unwrap_or_default();
-    }
-    // The client's post payload carries the SAME elements in both `content` and
-    // `content_v2` — when both are present, walk only one (v2 is canonical),
-    // otherwise every embedded image is collected twice and the prompt gets
-    // duplicate attachments. Same rule as `extract_card_text`.
-    let source = if v.get("content").is_some() && v.get("content_v2").is_some() {
-        &v["content_v2"]
-    } else {
-        &v
-    };
-    let mut out = Vec::new();
-    collect_image_keys(source, &mut out);
-    out
-}
-
-fn collect_image_keys(v: &serde_json::Value, out: &mut Vec<String>) {
-    match v {
-        serde_json::Value::Object(map) => {
-            if map.get("tag").and_then(|t| t.as_str()) == Some("img")
-                && let Some(k) = map.get("image_key").and_then(|k| k.as_str())
-            {
-                out.push(k.to_string());
-            }
-            for val in map.values() {
-                collect_image_keys(val, out);
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for val in arr {
-                collect_image_keys(val, out);
-            }
-        }
-        _ => {}
-    }
+    inbound::read_payload(message_type, content)
+        .images
+        .into_iter()
+        .map(|image| image.key)
+        .collect()
 }
 
 /// One file reference embedded in a message: the `file_key` to download and the
@@ -160,69 +52,9 @@ pub(crate) struct FileRef {
     pub folder: bool,
 }
 
-/// The display name an inbound attachment reads when the message carried none
-/// (`file_name` absent on an older payload). The same neutral default a File
-/// Content uses (ADR-0076).
-fn default_attachment_name() -> &'static str {
-    crate::backend::file_content::DEFAULT_FILE_NAME
-}
-
-/// The files embedded in a message: a `file` message's own content
-/// (`{"file_key":"…","file_name":"…"}`), and a rich-text message's top-level
-/// `files[]` array (the shape the Feishu client produces when a file is
-/// attached to a message with text — the `msg_type:"post"` form). Empty when
-/// there is nothing downloadable.
+/// The files a message payload carries — thin adapter over the view (#1364).
 pub(crate) fn extract_file_refs(content: &str, message_type: &str) -> Vec<FileRef> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(content) else {
-        return Vec::new();
-    };
-    if message_type == "file" {
-        let key = v.get("file_key").and_then(|k| k.as_str());
-        return key
-            .filter(|k| !k.is_empty())
-            .map(|key| {
-                vec![FileRef {
-                    key: key.to_string(),
-                    name: file_name(&v),
-                    folder: false,
-                }]
-            })
-            .unwrap_or_default();
-    }
-    let Some(files) = v.get("files").and_then(|f| f.as_array()) else {
-        return Vec::new();
-    };
-    files
-        .iter()
-        .filter_map(|entry| {
-            let folder = entry.get("is_folder").and_then(|f| f.as_bool()).unwrap_or(false);
-            let key = entry
-                .get("file_key")
-                .and_then(|k| k.as_str())
-                .unwrap_or_default()
-                .to_string();
-            // Nothing to download and not a folder: no reference at all (never
-            // a guessed one).
-            if key.is_empty() && !folder {
-                return None;
-            }
-            Some(FileRef {
-                key,
-                name: file_name(entry),
-                folder,
-            })
-        })
-        .collect()
-}
-
-/// A file entry's display name, or the neutral default when it carried none.
-fn file_name(entry: &serde_json::Value) -> String {
-    entry
-        .get("file_name")
-        .and_then(|n| n.as_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or(default_attachment_name())
-        .to_string()
+    inbound::read_payload(message_type, content).files
 }
 
 /// A message's prompt-relevant source, before any download: the quoted text and
@@ -255,11 +87,12 @@ pub(crate) const CARD_VIEW_BUDGET: std::time::Duration = std::time::Duration::fr
 
 /// Whether a message needs the rendered-view follow-up read: only an
 /// `interactive` message whose raw content is the unreadable CardKit wrapper
-/// (its `json_card` string is no text the extractor can walk) degrades to the
+/// (its `json_card` string is no text any extractor can walk) degrades to the
 /// placeholder. Text, image and file messages are structurally excluded, so
-/// they never pay a `card_view` read (#1353).
+/// they never pay a `card_view` read (#1353). The sentinel is #1365's deletion
+/// target; the reader itself decides shapes by payload.
 pub(crate) fn needs_rendered_view(message_type: &str, text: &str) -> bool {
-    message_type == "interactive" && text == message_placeholder("interactive")
+    message_type == "interactive" && text == inbound::UNREADABLE
 }
 
 /// Read a message's rendered view (`user_card_content`) within `slice`, mapping
@@ -422,47 +255,6 @@ pub(crate) async fn download_attachments(
         images,
         files,
         omitted,
-    }
-}
-
-/// Extract the user-visible text from a card/interactive message JSON. The
-/// client's card payload carries the SAME text in both `content` and `content_v2`
-/// — walk only one of them (v2 is canonical), otherwise the text is collected
-/// twice and the prompt gets a duplicated message. Returns None when there is
-/// no readable text (e.g. an image message), so the caller falls back to raw.
-fn extract_card_text(content: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(content).ok()?;
-    let source = if v.get("content_v2").is_some() {
-        v.get("content_v2")
-    } else {
-        v.get("content")
-    }?;
-    let mut out = String::new();
-    collect_text_fields(source, &mut out);
-    let text = out.trim();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.to_string())
-    }
-}
-
-fn collect_text_fields(v: &serde_json::Value, out: &mut String) {
-    match v {
-        serde_json::Value::Object(map) => {
-            if let Some(serde_json::Value::String(s)) = map.get("text") {
-                out.push_str(s);
-            }
-            for val in map.values() {
-                collect_text_fields(val, out);
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for val in arr {
-                collect_text_fields(val, out);
-            }
-        }
-        _ => {}
     }
 }
 
