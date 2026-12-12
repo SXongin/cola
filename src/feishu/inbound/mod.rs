@@ -15,6 +15,7 @@ mod content;
 
 use crate::feishu::Platform;
 use crate::feishu::card::quote::{QuotedView, quoted_view};
+use crate::feishu::card::sanitize::opens_fence;
 use crate::feishu::client::FetchedItem;
 use crate::feishu::event::Mention;
 use crate::feishu::message::{FileRef, strip_mentions};
@@ -43,8 +44,9 @@ pub(crate) const UNREADABLE: &str = "[其他消息]";
 /// ADR-0131 §6's label for a rendered card view, applied where the view folds
 /// into the body so every path carries it from one place. An inline client card
 /// gets none — the user typed that text — and a view with no prose keeps
-/// [`UNREADABLE`].
-const CARD_LABEL: &str = "[卡片] ";
+/// [`UNREADABLE`]. The token takes no trailing space: the inline form adds one,
+/// and a label on its own line ends there.
+const CARD_LABEL: &str = "[卡片]";
 
 /// Every `msg_type` ADR-0131 §3 names, plus `Unknown`. [`read_payload`] and
 /// the matrix both match it exhaustively, so a new kind cannot be folded into
@@ -262,12 +264,12 @@ impl InboundView {
 
     /// Fold in a rendered card view — the pure half of hydration (#1365 owns
     /// the bounded read): the view's prose replaces the body behind
-    /// [`CARD_LABEL`] (§6), and its `img_key`s join the payload's, deduplicated
-    /// by key (§5.2). A view with no prose leaves the placeholder standing.
+    /// [`CARD_LABEL`], and its `img_key`s join the payload's, deduplicated by
+    /// key (§5.2). A view with no prose leaves the placeholder standing.
     pub(crate) fn apply_card_view(&mut self, view: QuotedView) {
         self.origin = Origin::CardView;
         if let Some(text) = view.text {
-            self.blocks = vec![Block::Prose(format!("{CARD_LABEL}{text}"))];
+            self.blocks = card_blocks(text);
         }
         for key in view.image_keys {
             if !self.images.iter().any(|image| image.key == key) {
@@ -308,6 +310,23 @@ impl InboundView {
     fn with_files(mut self, files: Vec<FileRef>) -> Self {
         self.files = files;
         self
+    }
+}
+
+/// The body a rendered card view contributes (§6): the label leads the prose,
+/// unless that prose's first line opens a fence — pasting it in front would put
+/// the opener mid-line, hide it from `forward::push_lines` and leave the
+/// payload's closer to open a stray block (§4.3). Then the label takes its own
+/// line and the fence keeps column 0.
+fn card_blocks(text: String) -> Vec<Block> {
+    let opens_with_a_fence = text
+        .lines()
+        .next()
+        .is_some_and(|line| opens_fence(line).is_some());
+    if opens_with_a_fence {
+        vec![Block::Marker(CARD_LABEL.to_string()), Block::Prose(text)]
+    } else {
+        vec![Block::Prose(format!("{CARD_LABEL} {text}"))]
     }
 }
 
