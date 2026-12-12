@@ -1613,7 +1613,8 @@ pub struct FeishuMessage {
     pub msg_type: String,
     pub content: String,
     pub mentions: Vec<crate::feishu::event::Mention>,
-    // Read by the transcript renderer; the parsing commit lands first (#1350).
+    // Read by the transcript renderer (forward.rs), which lands in this same
+    // change one commit later; the wiring commit drops this allow.
     #[allow(dead_code)]
     pub items: Vec<FetchedItem>,
 }
