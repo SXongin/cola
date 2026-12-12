@@ -1613,16 +1613,12 @@ pub struct FeishuMessage {
     pub msg_type: String,
     pub content: String,
     pub mentions: Vec<crate::feishu::event::Mention>,
-    // Read by the transcript renderer (forward.rs), which lands in this same
-    // change one commit later; the wiring commit drops this allow.
-    #[allow(dead_code)]
     pub items: Vec<FetchedItem>,
 }
 
 /// One row of a fetched message response. A merged forward's tree is rebuilt
 /// from `upper_message_id`; the sender fields and `create_time` exist only so
 /// the transcript renderer can label and date each entry.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct FetchedItem {
     pub message_id: String,

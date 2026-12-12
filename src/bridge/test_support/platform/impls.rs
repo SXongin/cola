@@ -513,6 +513,10 @@ impl feishu::Platform for RecordingPlatform {
         &self,
         message_id: &str,
     ) -> crate::error::Result<crate::feishu::client::FeishuMessage> {
+        self.get_message_calls
+            .lock()
+            .unwrap()
+            .push(message_id.to_string());
         // The mock serves parents via `quoted_messages`; a missing entry is
         // a hard failure (like a real `im:message` permission error) so
         // degradation paths are testable. A scripted delay spends a quote's

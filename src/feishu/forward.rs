@@ -16,10 +16,6 @@
 //! or slow read degrades to the stable `成员 N` label or the per-type
 //! placeholder — never to a dropped transcript and never to an open_id.
 
-// The module lands one commit ahead of its two callers (#1350); the wiring
-// commit removes this allow together with the ones on `FetchedItem`.
-#![allow(dead_code)]
-
 use crate::feishu::Platform;
 use crate::feishu::client::FetchedItem;
 use crate::feishu::message::{
@@ -185,24 +181,20 @@ fn render_rows(
     }
     let total = items.iter().filter(|item| item.message_id != root).count();
     let roster = Roster::new(items, names, root);
-    let mut lines = Vec::new();
-    let mut rendered = 0usize;
-    let mut truncated = false;
-    walk(
-        root,
-        0,
-        &children,
-        &roster,
+    let mut writer = Writer {
+        children: &children,
+        roster: &roster,
         cards,
         format_time,
-        &mut lines,
-        &mut rendered,
-        &mut truncated,
-    );
-    if lines.is_empty() {
+        lines: Vec::new(),
+        rendered: 0,
+        truncated: false,
+    };
+    writer.walk(root, 0);
+    if writer.lines.is_empty() {
         return None;
     }
-    Some(assemble(lines, total, truncated))
+    Some(assemble(writer.lines, total, writer.truncated))
 }
 
 /// Group rows by their parent. A row naming a parent the response did not
@@ -224,48 +216,41 @@ fn tree<'a>(root: &'a str, items: &'a [FetchedItem]) -> HashMap<&'a str, Vec<&'a
     children
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk(
-    parent: &str,
-    depth: usize,
-    children: &HashMap<&str, Vec<&FetchedItem>>,
-    roster: &Roster,
-    cards: &HashMap<String, String>,
+/// The tree writer: one cursor over the children map, the label/card lookups
+/// and the caps that stop it.
+struct Writer<'a> {
+    children: &'a HashMap<&'a str, Vec<&'a FetchedItem>>,
+    roster: &'a Roster,
+    cards: &'a HashMap<String, String>,
     format_time: fn(i64) -> String,
-    lines: &mut Vec<String>,
-    rendered: &mut usize,
-    truncated: &mut bool,
-) {
-    let Some(rows) = children.get(parent) else {
-        return;
-    };
-    let indent = "  ".repeat(depth);
-    for item in rows {
-        if *rendered >= MAX_ITEMS {
-            *truncated = true;
+    lines: Vec<String>,
+    rendered: usize,
+    truncated: bool,
+}
+
+impl Writer<'_> {
+    fn walk(&mut self, parent: &str, depth: usize) {
+        let Some(rows) = self.children.get(parent) else {
             return;
-        }
-        let nested = item.msg_type == "merge_forward";
-        let body = if nested && depth >= MAX_DEPTH {
-            DEEPER.to_string()
-        } else {
-            item_body(item, cards)
         };
-        let stamp = item.create_time.map(format_time).unwrap_or_default();
-        push_lines(lines, &indent, &stamp, roster.label(item), &body);
-        *rendered += 1;
-        if nested && depth < MAX_DEPTH {
-            walk(
-                &item.message_id,
-                depth + 1,
-                children,
-                roster,
-                cards,
-                format_time,
-                lines,
-                rendered,
-                truncated,
-            );
+        let indent = "  ".repeat(depth);
+        for item in rows {
+            if self.rendered >= MAX_ITEMS {
+                self.truncated = true;
+                return;
+            }
+            let nested = item.msg_type == "merge_forward";
+            let body = if nested && depth >= MAX_DEPTH {
+                DEEPER.to_string()
+            } else {
+                item_body(item, self.cards)
+            };
+            let stamp = item.create_time.map(self.format_time).unwrap_or_default();
+            push_lines(&mut self.lines, &indent, &stamp, self.roster.label(item), &body);
+            self.rendered += 1;
+            if nested && depth < MAX_DEPTH {
+                self.walk(&item.message_id, depth + 1);
+            }
         }
     }
 }

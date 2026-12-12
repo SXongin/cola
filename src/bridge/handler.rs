@@ -2564,8 +2564,7 @@ impl App {
             match fetch.await {
                 Ok(Ok(source)) => {
                     if !source.text.is_empty() {
-                        let capped: String = source.text.chars().take(2000).collect();
-                        text = format!("[引用消息]:\n{}\n\n{}", capped, text);
+                        text = format!("[引用消息]:\n{}\n\n{}", source.text, text);
                     }
                     // Phase 2, best-effort and outside the 1.5s budget: the
                     // parent's attachments, each within its own platform timeout

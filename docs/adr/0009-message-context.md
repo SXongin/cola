@@ -51,3 +51,31 @@ their bytes too; only the mimes the server reads as model content are attached
 (text files normalized to `text/plain`), and an unattachable file leaves a note
 in the prompt instead of vanishing. See the ADR-0076 amendment of the same date
 for the decision and the quoted-context budget change.
+
+## Amendment (2026-12-12): a merged forward renders as a transcript (#1350)
+
+A **Merged Forward** (`msg_type: merge_forward`) carries no readable content of
+its own: `GET /im/v1/messages/{id}` answers with `data.items` = the root plus
+every sub-message, linked by `upper_message_id`, and cola kept only `items[0]`.
+Both quoting one and receiving one directly therefore read as `[合并转发]`.
+
+- **One renderer, two paths.** `src/feishu/forward.rs` turns the rows into a
+  transcript, used by the received path (a bounded 1.5 s `get_message` after
+  admission) and by Quoted Context. A failed, slow or empty fetch leaves
+  `[合并转发]`; the placeholder is decided before the caller's race, never by it.
+- **Rendering.** `[MM-DD HH:MM] 名字: 首行` per row, continuation lines
+  indented two spaces and a nested forward two more. Depth ≤ 2 — a deeper
+  forward emits `[合并转发（更深，已省略）]`; ≤ 30 rows and ≤ 4000 characters
+  across the tree, a cut row ends in `…`, and a cut tree ends with
+  `（已截断，共 N 条）`. `create_time` renders in local time.
+- **Sender labels.** The real name when `contact:user.base:readonly` answers —
+  one lookup per distinct sender, in parallel, 500 ms total — otherwise a
+  stable `成员 1`, `成员 2` by first appearance. `sender_type: "app"` renders
+  `机器人` and consumes no member number. An open_id never reaches the prompt.
+  A row's bot mention keeps its display name, exactly as a quoted message's
+  does; resolving the bot id per forward would add a lookup.
+- **Attachments** inside a forward are markers only — `[图片]`, `[文件: name]`
+  — nothing inside is downloaded in this amendment.
+- **Budgets.** The 2000-character quote cap moves from the caller into
+  `quoted_source`, where it applies to a non-forward parent; a rendered
+  forward keeps the renderer's own 4000-character tree cap.
