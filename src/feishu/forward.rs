@@ -91,13 +91,19 @@ async fn prefetch(
         if item.message_id == root {
             continue;
         }
+        let view = read_payload(&item.msg_type, &item.content);
+        // A notice is never delivered (ADR-0131 §3): it consumes no name
+        // lookup, no row and no roster number.
+        if view.origin == Origin::Ignored {
+            continue;
+        }
         if item.sender_type.as_deref() != Some("app")
             && let Some(id) = item.sender_id.as_deref().filter(|id| !id.is_empty())
             && seen.insert(id)
         {
             sender_ids.push(id.to_string());
         }
-        if read_payload(&item.msg_type, &item.content).wants_card_view() {
+        if view.wants_card_view() {
             card_items.push(item);
         }
     }
@@ -170,7 +176,12 @@ fn render_rows(
     if children.is_empty() {
         return None;
     }
-    let total = items.iter().filter(|item| item.message_id != root).count();
+    let total = items
+        .iter()
+        .filter(|item| {
+            item.message_id != root && read_payload(&item.msg_type, &item.content).origin != Origin::Ignored
+        })
+        .count();
     let roster = Roster::new(items, names, root);
     let mut writer = Writer {
         children: &children,
@@ -231,6 +242,10 @@ impl Writer<'_> {
                 return;
             }
             let mut view = read_payload(&item.msg_type, &item.content);
+            // A notice is not user content: it emits no row (ADR-0131 §3).
+            if view.origin == Origin::Ignored {
+                continue;
+            }
             let nested = view.kind == MessageKind::MergeForward;
             if let Some(prose) = self.cards.get(&item.message_id) {
                 view.blocks = vec![Block::Prose(prose.clone())];
@@ -284,6 +299,10 @@ impl Roster {
             // The root row is the forward container itself, never a rendered
             // line; letting it consume a number would shift every label.
             if item.message_id == root {
+                continue;
+            }
+            // A notice emits no row and consumes no number (ADR-0131 §3).
+            if read_payload(&item.msg_type, &item.content).origin == Origin::Ignored {
                 continue;
             }
             let label = if item.sender_type.as_deref() == Some("app") {
@@ -661,6 +680,24 @@ mod tests {
             "[01-02 03:04] 成员 1: 孤儿",
             "a row naming a parent the response omitted is kept, not dropped"
         );
+    }
+
+    /// A system notice inside a forward is not delivered: it emits no row and
+    /// consumes no roster number (ADR-0131 §3, §C's `system_row` is 不读).
+    #[test]
+    fn a_system_row_is_not_rendered() {
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            row(
+                "om_sys",
+                Some("om_root"),
+                "system",
+                r#"{"content":"{\"text\":\"群公告\"}"}"#,
+                "ou_sys",
+            ),
+            text("om_a", "om_root", "甲", "ou_a"),
+        ];
+        assert_eq!(render(&items), "[01-02 03:04] 成员 1: 甲");
     }
 
     #[test]

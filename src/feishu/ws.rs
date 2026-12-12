@@ -242,12 +242,20 @@ async fn connect_and_listen(
 /// one deferred read (a **Merged Forward**'s tree or a forwarded card's rendered
 /// body), download its attachments and deliver the `Direct` render. Split out so
 /// the gate-before-fetch order is directly testable: a denied message must never
-/// fetch its file, its card view, or its forward tree.
+/// fetch its file, its card view, or its forward tree. A system notice never
+/// reaches either step — no prompt text and no reply (ADR-0131 §3).
 async fn deliver_message(
     sink: &dyn EventSink,
     feishu: &Arc<dyn Platform>,
     mut incoming: crate::bridge::IncomingMessage,
 ) {
+    if incoming
+        .view
+        .as_ref()
+        .is_some_and(|view| view.origin == inbound::Origin::Ignored)
+    {
+        return;
+    }
     if !sink.admit(&incoming).await {
         return;
     }
@@ -1785,6 +1793,53 @@ mod tests {
             platform.get_message_calls.lock().unwrap().clone(),
             vec!["om_fwd".to_string()],
             "one tree fetch, after admission"
+        );
+    }
+
+    /// A `system` notice is never admitted or delivered: no prompt text and no
+    /// reply (ADR-0131 §3, §C's 不读 cells).
+    #[tokio::test]
+    async fn a_system_notice_is_not_delivered() {
+        use crate::bridge::test_support::RecordingPlatform;
+
+        let platform = Arc::new(RecordingPlatform::new());
+        let feishu: Arc<dyn Platform> = platform.clone();
+        let gate = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let text = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let sink = GateSink {
+            gate: gate.clone(),
+            text: text.clone(),
+        };
+        let view = inbound::read_payload("system", r#"{"content":"{\"text\":\"群公告\"}"}"#);
+        assert_eq!(inbound::render(&view, Path::Direct).text, "");
+
+        deliver_message(
+            &sink,
+            &feishu,
+            crate::bridge::IncomingMessage {
+                message_id: "om_notice".into(),
+                chat_id: "oc_1".into(),
+                chat_type: "p2p".into(),
+                thread_id: None,
+                parent_id: None,
+                view: Some(view),
+                text: String::new(),
+                images: Vec::new(),
+                files: Vec::new(),
+                omitted: Vec::new(),
+                requester_open_id: Some("ou_1".into()),
+            },
+        )
+        .await;
+
+        assert_eq!(gate.lock().await.as_deref(), None);
+        assert!(
+            text.lock().await.is_none(),
+            "a notice is never handed to the handler"
+        );
+        assert!(
+            platform.card_view_reads.lock().unwrap().is_empty(),
+            "a notice triggers no read"
         );
     }
 }

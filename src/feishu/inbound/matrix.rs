@@ -489,17 +489,17 @@ fn interactive_legacy_row() {
 
 #[test]
 fn system_direct() {
-    expect_notice(&system(), Path::Direct, "[其他消息]");
+    expect_notice(&system(), Path::Direct);
 }
 
 #[test]
 fn system_quoted() {
-    expect_notice(&system(), Path::Quoted, "[引用消息]:\n[其他消息]");
+    expect_notice(&system(), Path::Quoted);
 }
 
 #[test]
 fn system_row() {
-    expect_notice(&system(), Path::ForwardRow, "[01-02 03:04] 成员 1: [其他消息]");
+    expect_notice(&system(), Path::ForwardRow);
 }
 
 #[test]
@@ -523,13 +523,16 @@ fn unknown_row() {
     );
 }
 
-/// A notice's view is `Ignored` with no block (ADR-0131 §3), while today's path
-/// still delivers the placeholder its body would have; the flip to 不读 is its
-/// own commit (§C).
-fn expect_notice(view: &InboundView, path: Path, body: &str) {
+/// A notice's view is `Ignored` with no block (ADR-0131 §3): every path
+/// renders nothing — no prompt text and no refs — so `deliver_message` has
+/// nothing to hand the bridge (the `system_*` cells are 不读, §C).
+fn expect_notice(view: &InboundView, path: Path) {
     assert_eq!(view.origin, Origin::Ignored);
     assert!(view.blocks.is_empty(), "an ignored notice contributes no block");
-    expect_cell(view, path, body, &[], &[]);
+    let rendered = render(view, path);
+    assert_eq!(rendered.text, "", "a notice is not delivered");
+    assert!(rendered.images.is_empty());
+    assert!(rendered.files.is_empty());
 }
 
 // --- structural sub-shapes ------------------------------------------------
