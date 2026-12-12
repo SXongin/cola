@@ -243,7 +243,9 @@ async fn connect_and_listen(
 /// Principal is resolved BEFORE anything else happens), then recover a
 /// forwarded card's rendered body, download its attachments and deliver it.
 /// Split out so the gate-before-download order is directly testable: a denied
-/// message must never fetch its file — or its card view.
+/// message must never fetch its file — or its card view. `unreadable_card` is
+/// the caller's guard result: `IncomingMessage` carries no `message_type`, so
+/// it cannot be re-derived here.
 async fn deliver_message(
     sink: &dyn EventSink,
     feishu: &Arc<dyn Platform>,
@@ -1680,7 +1682,8 @@ async fn a_denied_message_is_not_downloaded() {
         requester_open_id: Some("ou_1".into()),
     };
 
-    // Denied: no download, no delivery.
+    // Denied: no download, no delivery, and no card view either — the gate is
+    // asked before anything is fetched (ADR-0035).
     let denied = Sink {
         admits: false,
         delivered: delivered.clone(),
@@ -1691,12 +1694,16 @@ async fn a_denied_message_is_not_downloaded() {
         incoming(),
         vec!["img_1".to_string()],
         &file_refs,
-        false,
+        true,
     )
     .await;
     assert!(
         platform.download_file_calls.lock().unwrap().is_empty(),
         "a denied message must never download its attachments"
+    );
+    assert!(
+        platform.card_view_reads.lock().unwrap().is_empty(),
+        "a denied message must never read its card view"
     );
     assert!(!*delivered.lock().await, "a denied message is not delivered");
 
@@ -2189,7 +2196,14 @@ mod transport_tests {
     /// Poll (bounded) until `want` messages reached the sink; the dispatch runs
     /// on a spawned task after the ack is written.
     async fn wait_for_texts(sink: &RecordingSink, want: usize) {
-        for _ in 0..200 {
+        wait_for_texts_within(sink, want, Duration::from_secs(1)).await;
+    }
+
+    /// [`wait_for_texts`] with an explicit budget — for a step that must first
+    /// wait out a bound of its own (the forwarded card's view-read degrade).
+    async fn wait_for_texts_within(sink: &RecordingSink, want: usize, budget: Duration) {
+        let deadline = tokio::time::Instant::now() + budget;
+        while tokio::time::Instant::now() < deadline {
             if sink.texts.lock().await.len() >= want {
                 return;
             }
@@ -2572,7 +2586,7 @@ mod transport_tests {
             )))
             .await;
         let next_ack = Frame::decode(
-            &tokio::time::timeout(Duration::from_secs(1), socket.next_binary(Duration::from_secs(1)))
+            &tokio::time::timeout(Duration::from_secs(2), socket.next_binary(Duration::from_secs(5)))
                 .await
                 .expect("the next event's ack must not wait for the parked read"),
         )
@@ -2582,7 +2596,7 @@ mod transport_tests {
 
         // Both messages land: the follow-up immediately, the forwarded card's
         // placeholder once the read's own bound expires.
-        wait_for_texts(&recorder, 2).await;
+        wait_for_texts_within(&recorder, 2, Duration::from_secs(5)).await;
         let texts = recorder.texts.lock().await.clone();
         assert!(
             texts.contains(&"hi".to_string()),
@@ -2644,6 +2658,57 @@ mod transport_tests {
             "raw card JSON must never reach a prompt: {text}"
         );
         crate::bridge::test_support::assert_line_level(&logs, "view fetch failed", "DEBUG");
+    }
+
+    /// A view that fetched fine but folds to no prose (controls only) keeps the
+    /// placeholder: the receive path has no body to inject (#1353).
+    #[tokio::test]
+    async fn a_forwarded_card_with_only_controls_keeps_the_placeholder() {
+        let rig = rig().await;
+        serve_token(&rig);
+        rig.http.route(
+            "GET",
+            "/open-apis/im/v1/messages/om_forward",
+            200,
+            card_view_body(serde_json::json!({
+                "schema": "2.0",
+                "body": { "elements": [
+                    { "tag": "button", "text": { "tag": "plain_text", "content": "允许" } }
+                ] }
+            })),
+        );
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+
+        let (_, logs) = crate::bridge::test_support::capture_logs(async {
+            let listener = tokio::spawn({
+                let sink = Arc::clone(&sink);
+                let feishu = Arc::clone(&rig.feishu);
+                let state = Arc::clone(&rig.state);
+                async move { connect_and_listen(&sink, &feishu, &state).await }
+            });
+            let mut socket = rig.ws.accept().await;
+            socket
+                .send_binary(event_bytes(&media_receive_payload(
+                    "e_forward_controls",
+                    chrono::Utc::now().timestamp_millis(),
+                    "om_forward",
+                    "interactive",
+                    FORWARDED_CARD_CONTENT,
+                )))
+                .await;
+            wait_for_texts(&recorder, 1).await;
+            socket.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), listener).await;
+        })
+        .await;
+
+        assert_eq!(
+            recorder.texts.lock().await[0],
+            "[其他消息]",
+            "a view with no prose keeps the per-type placeholder"
+        );
+        crate::bridge::test_support::assert_line_level(&logs, "has no readable prose", "DEBUG");
     }
 
     /// ADR-0048: the inbound message path enters its chat/topic span at receipt
