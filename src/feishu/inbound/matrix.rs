@@ -1,9 +1,10 @@
 //! ADR-0131 §C's matrix, executable: one case per cell, named `<kind>_<path>`,
 //! asserting the exact body and refs today's paths produce. The `interactive`
 //! row carries its three sub-shapes (inline wrapper, rendered view, legacy
-//! fallback), and four structural cases pin the shapes a gap ticket flips
-//! (#1355, #1357, #1359, #1360). A behaviour change flips one case; a case is
-//! never edited to match new behaviour silently.
+//! fallback), and five structural cases pin the shapes a gap ticket flips
+//! (#1355, #1357, #1359, #1360) or the reader's own decision (#1365). A
+//! behaviour change flips one case; a case is never edited to match new
+//! behaviour silently.
 
 use super::*;
 use crate::feishu::Platform;
@@ -40,18 +41,23 @@ enum Path {
 /// What one path makes of a view. This is the only place a cell applies policy
 /// (prefix, caps, attachment decision) — #1365 swaps this call for
 /// `render(view, Path)` without touching a case.
-fn apply(view: &InboundView, path: Path) -> Option<Applied> {
-    if view.origin == Origin::Ignored {
-        return None;
-    }
+fn apply(view: &InboundView, path: Path) -> Applied {
+    // A notice is `Ignored` in the view (ADR-0131 §3), but today's paths still
+    // deliver the placeholder `message_text` returns for it; #1365 flips this
+    // row to 不读 (ADR-0131 §C).
+    let raw = if view.origin == Origin::Ignored {
+        UNREADABLE.to_string()
+    } else {
+        view.body()
+    };
     let cap = match path {
         Path::Quoted if view.kind == MessageKind::MergeForward => Some(FORWARD_TEXT_CAP),
         Path::Quoted => Some(QUOTE_TEXT_CAP),
         Path::Direct | Path::ForwardRow => None,
     };
     let body = match cap {
-        Some(cap) => view.body().chars().take(cap).collect::<String>(),
-        None => view.body(),
+        Some(cap) => raw.chars().take(cap).collect::<String>(),
+        None => raw,
     };
     let body = match path {
         // The caller appends the reply's own text after the quote's `\n\n`.
@@ -60,7 +66,7 @@ fn apply(view: &InboundView, path: Path) -> Option<Applied> {
         Path::Direct => body,
     };
     let attaches = !matches!(path, Path::ForwardRow);
-    Some(Applied {
+    Applied {
         body,
         images: if attaches {
             view.images.iter().map(|image| image.key.clone()).collect()
@@ -72,7 +78,7 @@ fn apply(view: &InboundView, path: Path) -> Option<Applied> {
         } else {
             Vec::new()
         },
-    })
+    }
 }
 
 /// One forwarded row: `[stamp] label: 首行`, continuation lines indented two
@@ -89,7 +95,7 @@ fn row(body: &str) -> String {
 
 /// Assert one cell: the path's exact body string and the refs it keeps.
 fn expect_cell(view: &InboundView, path: Path, body: &str, images: &[&str], files: &[&str]) {
-    let applied = apply(view, path).expect("a non-ignored view is delivered");
+    let applied = apply(view, path);
     assert_eq!(applied.body, body);
     let keys: Vec<&str> = applied.images.iter().map(String::as_str).collect();
     assert_eq!(keys, images);
@@ -540,17 +546,17 @@ fn interactive_legacy_row() {
 
 #[test]
 fn system_direct() {
-    expect_ignored(&system(), Path::Direct);
+    expect_notice(&system(), Path::Direct, "[其他消息]");
 }
 
 #[test]
 fn system_quoted() {
-    expect_ignored(&system(), Path::Quoted);
+    expect_notice(&system(), Path::Quoted, "[引用消息]:\n[其他消息]");
 }
 
 #[test]
 fn system_row() {
-    expect_ignored(&system(), Path::ForwardRow);
+    expect_notice(&system(), Path::ForwardRow, "[01-02 03:04] 成员 1: [其他消息]");
 }
 
 #[test]
@@ -574,11 +580,13 @@ fn unknown_row() {
     );
 }
 
-/// ADR-0131 §3: a notice is not user content, so no path delivers one.
-fn expect_ignored(view: &InboundView, path: Path) {
+/// A notice's view is `Ignored` with no block (ADR-0131 §3), while today's path
+/// still delivers the placeholder its `message_text` returns; #1365 flips the
+/// row to 不读 (§C).
+fn expect_notice(view: &InboundView, path: Path, body: &str) {
     assert_eq!(view.origin, Origin::Ignored);
     assert!(view.blocks.is_empty(), "an ignored notice contributes no block");
-    assert!(apply(view, path).is_none(), "no path delivers an ignored view");
+    expect_cell(view, path, body, &[], &[]);
 }
 
 // --- structural sub-shapes ------------------------------------------------
@@ -632,6 +640,18 @@ fn interactive_legacy_refs() {
     let view = read_payload("interactive", LEGACY_CARD);
     let keys: Vec<&str> = view.images.iter().map(|image| image.key.as_str()).collect();
     assert_eq!(keys, ["img_real"]);
+}
+
+/// An `interactive` with no readable shape — a keyless payload or unparseable
+/// content — is still view-eligible (ADR-0131 §1: the reader decides whether a
+/// rendered view is needed), exactly as today's `[其他消息]` sentinel did.
+#[test]
+fn interactive_unreadable_requests_the_view() {
+    for content in [r#"{"some_key":"xyz"}"#, "not json"] {
+        let view = read_payload("interactive", content);
+        assert_eq!(view.origin, Origin::CardView, "{content}");
+        assert_eq!(view.body(), UNREADABLE, "{content}");
+    }
 }
 
 /// §4.4's reply marker is #1360's: `FetchedItem` carries no `parent_id` today,
