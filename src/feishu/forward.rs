@@ -17,6 +17,7 @@
 //! placeholder — never to a dropped transcript and never to an open_id.
 
 use crate::feishu::Platform;
+use crate::feishu::card::sanitize::{closes_fence, opens_fence};
 use crate::feishu::client::FetchedItem;
 use crate::feishu::inbound::{self, Block, FORWARD_TEXT_CAP, MessageKind, Origin, Path, read_payload};
 use futures_util::future::join_all;
@@ -266,7 +267,10 @@ impl Writer<'_> {
     }
 }
 
-fn push_lines(lines: &mut Vec<String>, indent: &str, stamp: &str, label: &str, body: &str) {
+/// Write one row: `[stamp] label: 首行`, continuation lines indented two spaces
+/// per depth. A fenced block inside the body is hoisted to column 0 and the
+/// continuation indent resumes after it (ADR-0131 §4.3).
+pub(crate) fn push_lines(lines: &mut Vec<String>, indent: &str, stamp: &str, label: &str, body: &str) {
     let head = if stamp.is_empty() {
         String::new()
     } else {
@@ -274,9 +278,34 @@ fn push_lines(lines: &mut Vec<String>, indent: &str, stamp: &str, label: &str, b
     };
     let mut body_lines = body.lines();
     let first = body_lines.next().unwrap_or_default();
-    lines.push(format!("{indent}{head}{label}: {first}"));
+    // A fence on the body's first line cannot sit after the label and still
+    // parse, so the header stands alone and the opener starts at column 0.
+    let mut fence = opens_fence(first);
+    if fence.is_some() {
+        lines.push(format!("{indent}{head}{label}:"));
+        lines.push(first.to_string());
+    } else {
+        lines.push(format!("{indent}{head}{label}: {first}"));
+    }
     for line in body_lines {
-        lines.push(format!("{indent}  {line}"));
+        match fence {
+            // Inside a fence: opener, content and closer are hoisted to column
+            // 0, or the row's indent would render them as an indented code
+            // block (ADR-0131 §4.3).
+            Some(open) => {
+                lines.push(line.to_string());
+                if closes_fence(line, open) {
+                    fence = None;
+                }
+            }
+            None => match opens_fence(line) {
+                Some(open) => {
+                    lines.push(line.to_string());
+                    fence = Some(open);
+                }
+                None => lines.push(format!("{indent}  {line}")),
+            },
+        }
     }
 }
 
@@ -418,6 +447,61 @@ mod tests {
             text("om_a", "om_root", "第一条", "ou_a"),
         ];
         assert_eq!(render(&items), "[01-02 03:04] 成员 1: 第一条");
+    }
+
+    #[test]
+    fn a_fenced_row_hoists_its_fence_to_column_zero() {
+        // A depth-2 post child: its continuation indent is four spaces plus the
+        // row's own two, which would turn a fence into an indented code block;
+        // the fence's opener, content and closer are hoisted (ADR-0131 §4.3).
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            row("om_f1", Some("om_root"), "merge_forward", "{}", "ou_a"),
+            row("om_f2", Some("om_f1"), "merge_forward", "{}", "ou_a"),
+            row(
+                "om_post",
+                Some("om_f2"),
+                "post",
+                r#"{"content":[[{"tag":"text","text":"先看"}],[{"tag":"md","text":"```\ncode\n```"}],[{"tag":"text","text":"后看"}]]}"#,
+                "ou_b",
+            ),
+        ];
+        let rendered = render(&items);
+        assert!(
+            !rendered.contains("``````"),
+            "adjacent fences never glue: {rendered}"
+        );
+        assert_eq!(
+            rendered,
+            concat!(
+                "[01-02 03:04] 成员 1: [合并转发]\n",
+                "  [01-02 03:04] 成员 1: [合并转发]\n",
+                "    [01-02 03:04] 成员 2: 先看\n",
+                "```\n",
+                "code\n",
+                "```\n",
+                "      后看",
+            ),
+            "the fence leaves the row indent; the continuation indent resumes"
+        );
+    }
+
+    #[test]
+    fn a_row_whose_body_starts_with_a_fence_hoists_the_opener() {
+        // A code-only body has no 首行 to put after the label: the header stands
+        // alone so the opener still starts at column 0 (ADR-0131 §4.3).
+        let mut lines = Vec::new();
+        push_lines(
+            &mut lines,
+            "  ",
+            "01-02 03:04",
+            "成员 1",
+            "```rust\nfn main() {}\n```",
+        );
+        assert_eq!(
+            lines.join("\n"),
+            "  [01-02 03:04] 成员 1:\n```rust\nfn main() {}\n```"
+        );
     }
 
     #[test]

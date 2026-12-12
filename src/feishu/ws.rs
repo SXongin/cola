@@ -2731,7 +2731,11 @@ mod transport_tests {
         wait_for_texts(&recorder, 3).await;
         assert_eq!(
             recorder.texts.lock().await.clone(),
-            vec!["[文件: P3173R0.pdf]", "我发这个文件吧", "[图片]"]
+            vec![
+                "[文件: P3173R0.pdf]",
+                "我发这个文件吧\n[文件: notes.md]",
+                "[图片]"
+            ]
         );
         assert_eq!(
             recorder.files.lock().await.clone(),

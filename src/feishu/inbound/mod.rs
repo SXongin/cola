@@ -110,9 +110,8 @@ pub(crate) enum Origin {
 /// One block of a body (ADR-0131 §1, §4.1). Prose, code and rules are the
 /// shapes a `post` paragraph can take; markers are an attachment's position and
 /// the per-type labels; a reply is the marker a forward row carries (#1360).
-/// `Code`, `Rule` and `Reply` have no production constructor until #1359/#1360
-/// emit them; their render rules already live here.
-#[allow(dead_code)]
+/// `Reply` has no production constructor until #1360; its render rule already
+/// lives here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Block {
     Prose(String),
@@ -122,6 +121,7 @@ pub(crate) enum Block {
     },
     Marker(String),
     Rule,
+    #[allow(dead_code)] // #1360 constructs it
     Reply {
         stamp: String,
         name: String,

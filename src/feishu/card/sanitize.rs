@@ -1094,15 +1094,16 @@ fn is_delimiter_row(line: &str) -> bool {
 
 /// A line that opens a fenced code block: up to three leading spaces, a run
 /// of three or more backticks, and no backtick in the info string. Returns
-/// the run length (a closing fence must be at least as long).
-fn opens_fence(line: &str) -> Option<usize> {
+/// the run length (a closing fence must be at least as long). Shared with the
+/// forward transcript, which hoists a row's fence to column 0 (ADR-0131 §4.3).
+pub(crate) fn opens_fence(line: &str) -> Option<usize> {
     let (indent, run) = fence_opener(line)?;
     (indent <= 3).then_some(run)
 }
 
 /// A line that closes a fence opened with `open` backticks: only backticks
 /// (at least `open`) and trailing whitespace.
-fn closes_fence(line: &str, open: usize) -> bool {
+pub(crate) fn closes_fence(line: &str, open: usize) -> bool {
     let trimmed = line.trim_start_matches(' ');
     let run = trimmed.chars().take_while(|c| *c == '`').count();
     run >= open && trimmed[run..].trim().is_empty()
