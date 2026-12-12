@@ -589,8 +589,8 @@ fn interactive_legacy_refs() {
 }
 
 /// An `interactive` with no readable shape — a keyless payload or unparseable
-/// content — is still view-eligible (ADR-0131 §1: the reader decides whether a
-/// rendered view is needed), exactly as today's `[其他消息]` sentinel did.
+/// content — is still view-eligible: the reader marks the shape `Origin::CardView`
+/// (ADR-0131 §1, §3), never because of a rendered string.
 #[test]
 fn interactive_unreadable_requests_the_view() {
     for content in [r#"{"some_key":"xyz"}"#, "not json"] {
@@ -601,17 +601,17 @@ fn interactive_unreadable_requests_the_view() {
     }
 }
 
-/// The body, not the origin, decides whether a view is still due (#1365 keeps
-/// today's `needs_rendered_view` exactly): an inline wrapper with an image but
-/// no readable text is `Origin::InlineCard` and still requests the view, while
-/// an inline wrapper with text does not.
+/// The shape, not the rendered body, decides whether a view is still due: an
+/// inline wrapper with an image but no readable text is `Origin::CardView` and
+/// still requests the view, while an inline wrapper with text stays
+/// `Origin::InlineCard` and does not.
 #[test]
 fn an_inline_card_with_no_text_still_requests_the_view() {
     let view = read_payload(
         "interactive",
         r#"{"content_v2":[[{"tag":"img","image_key":"img_only"}]]}"#,
     );
-    assert_eq!(view.origin, Origin::InlineCard);
+    assert_eq!(view.origin, Origin::CardView);
     assert_eq!(view.body(), UNREADABLE);
     assert!(view.wants_card_view());
 

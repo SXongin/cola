@@ -67,9 +67,10 @@ pub(super) fn read_merge_forward() -> InboundView {
 }
 
 /// The `interactive` shapes (ADR-0131 §3): the client's inline wrapper, and a
-/// CardKit wrapper, a raw 1.0 card or a payload with none of those keys — all
-/// three waiting for the rendered view (ADR-0131 §1: the reader decides whether
-/// a view is still needed, so no readable shape stays view-eligible).
+/// CardKit wrapper, a raw 1.0 card, a payload with none of those keys, or an
+/// inline wrapper with neither text nor files — the last three wait for the
+/// rendered view (ADR-0131 §1: the reader decides whether a view is still
+/// needed, so no readable shape stays view-eligible).
 pub(super) fn read_interactive(payload: Option<&Value>) -> InboundView {
     let Some(payload) = payload else {
         return marker_view(MessageKind::Interactive, Origin::CardView);
@@ -77,13 +78,14 @@ pub(super) fn read_interactive(payload: Option<&Value>) -> InboundView {
     let files = payload_files(payload, MessageKind::Interactive);
     let card = payload.get("json_card").is_some() || payload.get("elements").is_some();
     let inline = payload.get("content_v2").is_some() || payload.get("content").is_some();
-    let (origin, blocks) = if card || !inline {
+    let text = card_text(payload);
+    // An inline wrapper with no readable text and no file carries nothing the
+    // prompt can use, so its *shape* still waits for the rendered view; the
+    // body stays the same `[其他消息]` marker.
+    let (origin, blocks) = if card || !inline || (text.is_none() && files.is_empty()) {
         (Origin::CardView, vec![Block::Marker(UNREADABLE.to_string())])
     } else {
-        (
-            Origin::InlineCard,
-            text_or_files_or_placeholder(card_text(payload), &files),
-        )
+        (Origin::InlineCard, text_or_files_or_placeholder(text, &files))
     };
     view(MessageKind::Interactive, origin, blocks)
         .with_images(payload_images(payload, MessageKind::Interactive))
