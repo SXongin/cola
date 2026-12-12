@@ -374,12 +374,11 @@ mod tests {
         assert!(extract_file_refs(r#"{"some_key":"xyz"}"#, "file").is_empty());
     }
 
-    /// A rich-text message with NO text of its own but a file attached reads as
-    /// its file (`[文件: <name>]`), not the opaque per-type placeholder; with
-    /// text, the caption stands (the success marker is only for a text-less
-    /// message — ADR-0076's inbound amendment).
+    /// A rich-text message's attached file appends its `[文件: <name>]` marker
+    /// after every paragraph, caption or not (#1359; ADR-0131 §3, §5.1). The
+    /// image keeps its `[图片]` position instead of vanishing.
     #[test]
-    fn a_text_less_post_attachment_names_the_file() {
+    fn a_post_attachment_names_the_file_after_its_body() {
         let msg = |content: &str| MessageData {
             message_id: "m".into(),
             root_id: None,
@@ -393,10 +392,13 @@ mod tests {
         };
         // An attached file with nothing else (here beside an image element).
         let bare = r#"{"content":[[{"tag":"img","image_key":"img_x"}]],"files":[{"file_key":"fk_1","file_name":"P3173R0.pdf","is_folder":false}]}"#;
-        assert_eq!(parse_message_content(&msg(bare)), "[文件: P3173R0.pdf]");
-        // With a caption, the caption is the body; no marker is added.
+        assert_eq!(parse_message_content(&msg(bare)), "[图片]\n[文件: P3173R0.pdf]");
+        // With a caption, the caption is the body and the file follows it.
         let captioned = r#"{"content":[[{"tag":"text","text":"我发这个文件吧"}]],"files":[{"file_key":"fk_1","file_name":"P3173R0.pdf","is_folder":false}]}"#;
-        assert_eq!(parse_message_content(&msg(captioned)), "我发这个文件吧");
+        assert_eq!(
+            parse_message_content(&msg(captioned)),
+            "我发这个文件吧\n[文件: P3173R0.pdf]"
+        );
     }
 
     /// A rich-text message's top-level `files[]` (the shape the Feishu client

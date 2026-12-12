@@ -1,12 +1,13 @@
 //! The per-kind payload readers behind [`read_payload`](super::read_payload):
 //! one `read_<kind>` per matrix row (ADR-0131 §9), each deciding that kind's
-//! body and refs from the JSON alone. Today's `post` reader concatenates its
-//! text fields with no separator and inserts no marker; #1359 owns the block
-//! boundaries, the title and the fence the ADR §3 describes.
+//! body and refs from the JSON alone. A `post` reads block-aware (#1359): the
+//! outer array is the block boundary, an `md` passes through verbatim, a
+//! `code_block` becomes a dynamic fence, and every marker keeps its paragraph
+//! position (ADR-0131 §3, §4.1, §5.1).
 
 use super::{Block, ImageRef, ImageSource, InboundView, MessageKind, Origin, UNREADABLE};
 use crate::feishu::message::FileRef;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 pub(super) fn read_text(payload: Option<&Value>) -> InboundView {
     let Some(payload) = payload else {
@@ -25,16 +26,139 @@ pub(super) fn read_post(payload: Option<&Value>) -> InboundView {
         return placeholder(MessageKind::Post);
     };
     let files = payload_files(payload, MessageKind::Post);
-    let text = card_text(payload);
-    let origin = if text.is_some() || !files.is_empty() {
-        Origin::RichText
-    } else {
+    let mut blocks = post_blocks(payload);
+    blocks.extend(file_markers(&files));
+    let origin = if blocks.is_empty() {
         Origin::Placeholder
+    } else {
+        Origin::RichText
     };
-    let blocks = text_or_files_or_placeholder(text, &files);
+    if blocks.is_empty() {
+        blocks.push(Block::Marker(UNREADABLE.to_string()));
+    }
     view(MessageKind::Post, origin, blocks)
         .with_images(payload_images(payload, MessageKind::Post))
         .with_files(files)
+}
+
+/// A `post` body (ADR-0131 §3): the title first as its own line, then one
+/// block per outer row of the one representation the payload walks
+/// (`content_v2` over `content`). `md` passes through verbatim; a `code_block`
+/// is a [`Block::Code`] so the renderer sizes its fence; `hr` is a
+/// [`Block::Rule`]. The top-level `files[]` markers are appended by the caller,
+/// after every paragraph.
+fn post_blocks(payload: &Value) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    if let Some(title) = payload.get("title").and_then(Value::as_str) {
+        let title = title.trim();
+        if !title.is_empty() {
+            blocks.push(Block::Prose(title.to_string()));
+        }
+    }
+    if let Some(source) = payload.get("content_v2").or_else(|| payload.get("content")) {
+        match source {
+            Value::Array(rows) => {
+                for row in rows {
+                    blocks.extend(row_blocks(row));
+                }
+            }
+            // A single row is still one paragraph, not a dropped payload.
+            Value::Object(_) => blocks.extend(row_blocks(source)),
+            _ => {}
+        }
+    }
+    blocks
+}
+
+/// One outer row of a `post`: its inline runs concatenate in order, so a
+/// `text` run followed by a bold `text` run stays one line (ADR-0131 §3). An
+/// `img`/`media`/`emotion` marker keeps its position inside that line; an `hr`
+/// or `code_block` is block-level, so it flushes the line and resumes after it.
+fn row_blocks(row: &Value) -> Vec<Block> {
+    let elements: &[Value] = match row {
+        Value::Array(elements) => elements,
+        Value::Object(_) => std::slice::from_ref(row),
+        _ => return Vec::new(),
+    };
+    let mut blocks = Vec::new();
+    let mut line = String::new();
+    for element in elements {
+        let Some(element) = element.as_object() else {
+            continue;
+        };
+        match element.get("tag").and_then(Value::as_str).unwrap_or_default() {
+            "text" | "md" => push_text(&mut line, element),
+            "a" => push_link(&mut line, element),
+            "at" => push_text_field(&mut line, element, "user_id"),
+            "img" => line.push_str("[图片]"),
+            "media" => line.push_str("[视频]"),
+            "emotion" => line.push_str("[表情]"),
+            "hr" => {
+                flush_line(&mut blocks, &mut line);
+                blocks.push(Block::Rule);
+            }
+            "code_block" => {
+                flush_line(&mut blocks, &mut line);
+                blocks.push(code_block(element));
+            }
+            _ => {}
+        }
+    }
+    flush_line(&mut blocks, &mut line);
+    blocks
+}
+
+/// Append a run's `text` field.
+fn push_text(line: &mut String, element: &Map<String, Value>) {
+    push_text_field(line, element, "text");
+}
+
+fn push_text_field(line: &mut String, element: &Map<String, Value>, field: &str) {
+    if let Some(text) = element.get(field).and_then(Value::as_str) {
+        line.push_str(text);
+    }
+}
+
+/// An `a` element: `[text](href)`, or the text alone when the href is empty
+/// (ADR-0131 §3).
+fn push_link(line: &mut String, element: &Map<String, Value>) {
+    let text = element.get("text").and_then(Value::as_str).unwrap_or_default();
+    match element.get("href").and_then(Value::as_str) {
+        Some(href) if !href.is_empty() => {
+            line.push('[');
+            line.push_str(text);
+            line.push_str("](");
+            line.push_str(href);
+            line.push(')');
+        }
+        _ => line.push_str(text),
+    }
+}
+
+/// A block-level `code_block` (ADR-0131 §4.1): the renderer sizes the fence
+/// past the longest backtick run in the body, with the language on the opener.
+fn code_block(element: &Map<String, Value>) -> Block {
+    Block::Code {
+        lang: element
+            .get("language")
+            .and_then(Value::as_str)
+            .filter(|lang| !lang.is_empty())
+            .map(str::to_string),
+        body: element
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
+/// Push the line a row has accumulated so far, unless it is blank.
+fn flush_line(blocks: &mut Vec<Block>, line: &mut String) {
+    if !line.trim().is_empty() {
+        blocks.push(Block::Prose(std::mem::take(line)));
+    } else {
+        line.clear();
+    }
 }
 
 pub(super) fn read_image(payload: Option<&Value>) -> InboundView {
@@ -185,7 +309,8 @@ fn text_or_files_or_placeholder(text: Option<String>, files: &[FileRef]) -> Vec<
 }
 
 /// One `[文件: name]` marker per file — ADR-0131 §3's line per `files[]` entry,
-/// and today's whole body for a text-less rich-text message.
+/// appended after a rich-text body and the whole body of a text-less inline
+/// card.
 fn file_markers(files: &[FileRef]) -> Vec<Block> {
     files
         .iter()

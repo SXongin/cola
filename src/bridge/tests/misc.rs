@@ -1119,7 +1119,10 @@ async fn reply_reports_an_unsupported_quoted_file() {
     assert_eq!(*prompt_files.lock().await, vec![0], "nothing attached");
     assert_eq!(
         *prompt_calls.lock().await,
-        vec!["[引用消息]:\n我发这个文件吧\n\n看看这个\n[文件: x.docx · 未附带：类型不支持]".to_string()]
+        vec![
+            "[引用消息]:\n我发这个文件吧\n[文件: x.docx]\n\n看看这个\n[文件: x.docx · 未附带：类型不支持]"
+                .to_string()
+        ]
     );
     let texts = platform.texts().await.join("\n");
     assert!(

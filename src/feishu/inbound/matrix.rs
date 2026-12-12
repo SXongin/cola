@@ -35,15 +35,13 @@ fn expect_cell(view: &InboundView, path: Path, body: &str, images: &[&str], file
 }
 
 /// One forwarded row: `[stamp] label: 首行`, continuation lines indented two
-/// spaces. Nesting, truncation and the roster stay `forward`'s.
+/// spaces. The same writer `forward` uses, so the hoist of a fence inside a
+/// row (ADR-0131 §4.3) is asserted here exactly as it is delivered. Nesting,
+/// truncation and the roster stay `forward`'s.
 fn row(body: &str) -> String {
-    let mut lines = body.lines();
-    let mut out = format!("[{STAMP}] {LABEL}: {}", lines.next().unwrap_or_default());
-    for line in lines {
-        out.push_str("\n  ");
-        out.push_str(line);
-    }
-    out
+    let mut lines = Vec::new();
+    crate::feishu::forward::push_lines(&mut lines, "", STAMP, LABEL, body);
+    lines.join("\n")
 }
 
 // --- fixtures -------------------------------------------------------------
@@ -52,13 +50,58 @@ fn text() -> InboundView {
     read_payload("text", r#"{"text":"你好 cola"}"#)
 }
 
-/// #1359's five-block `post`, plus one `img` element and one `files[]` entry:
-/// today the blocks concatenate with no separator, the adjacent fences glue
-/// into six backticks, and neither ref marks its position (#1359).
-const POST: &str = r#"{"title":"","content_v2":[[{"tag":"md","text":"💻 terminal"},{"tag":"img","image_key":"img_shot"}],[{"tag":"md","text":"```\ncurl -sS example.test\n```"}],[{"tag":"md","text":"```\ncd /repo && cargo test\n```"}],[{"tag":"md","text":"```\necho done\n```"}],[{"tag":"md","text":"🐍 Running code"}]],"files":[{"file_key":"fk_notes","file_name":"notes.txt","is_folder":false}]}"#;
-const POST_BODY: &str = "💻 terminal```\ncurl -sS example.test\n``````\ncd /repo && cargo test\n``````\necho done\n```🐍 Running code";
-const POST_QUOTED: &str = "[引用消息]:\n💻 terminal```\ncurl -sS example.test\n``````\ncd /repo && cargo test\n``````\necho done\n```🐍 Running code";
-const POST_ROW: &str = "[01-02 03:04] 成员 1: 💻 terminal```\n  curl -sS example.test\n  ``````\n  cd /repo && cargo test\n  ``````\n  echo done\n  ```🐍 Running code";
+/// #1359's five-block `post`, plus one `img` paragraph and one `files[]`
+/// entry: the outer rows are the block boundaries (the prose line and the
+/// image marker on their own lines, then each `md` block verbatim), and the
+/// file marker is appended after every paragraph (#1359; ADR-0131 §3, §4.1,
+/// §5.1). Feishu requires an image element to be its own paragraph.
+const POST: &str = r#"{"title":"","content_v2":[[{"tag":"md","text":"💻 terminal"}],[{"tag":"img","image_key":"img_shot"}],[{"tag":"md","text":"```\ncurl -sS example.test\n```"}],[{"tag":"md","text":"```\ncd /repo && cargo test\n```"}],[{"tag":"md","text":"```\necho done\n```"}],[{"tag":"md","text":"🐍 Running code"}]],"files":[{"file_key":"fk_notes","file_name":"notes.txt","is_folder":false}]}"#;
+const POST_BODY: &str = concat!(
+    "💻 terminal\n",
+    "[图片]\n",
+    "```\n",
+    "curl -sS example.test\n",
+    "```\n",
+    "```\n",
+    "cd /repo && cargo test\n",
+    "```\n",
+    "```\n",
+    "echo done\n",
+    "```\n",
+    "🐍 Running code\n",
+    "[文件: notes.txt]",
+);
+const POST_QUOTED: &str = concat!(
+    "[引用消息]:\n",
+    "💻 terminal\n",
+    "[图片]\n",
+    "```\n",
+    "curl -sS example.test\n",
+    "```\n",
+    "```\n",
+    "cd /repo && cargo test\n",
+    "```\n",
+    "```\n",
+    "echo done\n",
+    "```\n",
+    "🐍 Running code\n",
+    "[文件: notes.txt]",
+);
+const POST_ROW: &str = concat!(
+    "[01-02 03:04] 成员 1: 💻 terminal\n",
+    "  [图片]\n",
+    "```\n",
+    "curl -sS example.test\n",
+    "```\n",
+    "```\n",
+    "cd /repo && cargo test\n",
+    "```\n",
+    "```\n",
+    "echo done\n",
+    "```\n",
+    "  🐍 Running code\n",
+    "  [文件: notes.txt]",
+);
 
 fn post() -> InboundView {
     read_payload("post", POST)
@@ -537,11 +580,118 @@ fn expect_notice(view: &InboundView, path: Path) {
 
 // --- structural sub-shapes ------------------------------------------------
 
-/// #1359's five-block shape glues adjacent fences into a six-backtick run; the
-/// exact body is pinned by the `post_*` cells, this names the defect.
+/// AC1 (#1359): the five outer rows are five block lines — the prose line,
+/// then each `md` block verbatim — every fence opens and closes on its own
+/// line, and no run of backticks is longer than three, so the six-backtick
+/// glue is gone (ADR-0131 §4.1).
 #[test]
-fn post_fences_glue_today() {
-    assert_eq!(post().body().matches("``````").count(), 2);
+fn post_fences_never_glue() {
+    let body = post().body();
+    assert_eq!(body, POST_BODY);
+    let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or_default();
+    assert_eq!(longest, 3, "no fence run exceeds one fence: {body}");
+    assert_eq!(
+        body.lines().filter(|line| *line == "```").count(),
+        6,
+        "three code blocks each open and close with their own fence: {body}"
+    );
+    assert_eq!(
+        body.lines().next(),
+        Some("💻 terminal"),
+        "the prose line stands alone first"
+    );
+    assert!(
+        body.lines().any(|line| line == "[图片]"),
+        "the image marker keeps its paragraph: {body}"
+    );
+    for block in ["curl -sS example.test", "cd /repo && cargo test", "echo done"] {
+        assert!(body.contains(&format!("\n{block}\n")), "{block}: {body}");
+    }
+}
+
+/// AC2 (#1359): the outer row is the block boundary, so two `text` runs in one
+/// row stay one line while a second row starts a new one (ADR-0131 §3).
+#[test]
+fn post_text_runs_in_one_row_stay_one_line() {
+    let view = read_payload(
+        "post",
+        r#"{"content":[[{"tag":"text","text":"按目前能查到的数据："},{"tag":"text","text":"没有 6.3 Astra…"}],[{"tag":"text","text":"第二段"}]]}"#,
+    );
+    assert_eq!(view.body(), "按目前能查到的数据：没有 6.3 Astra…\n第二段");
+}
+
+/// The top-level `title` leads the body as its own line (#1359; ADR-0131 §3).
+#[test]
+fn post_title_leads_the_body() {
+    let view = read_payload(
+        "post",
+        r#"{"title":"终端记录","content":[[{"tag":"text","text":"正文"}]]}"#,
+    );
+    assert_eq!(view.body(), "终端记录\n正文");
+}
+
+/// A `code_block` becomes a fenced block whose fence is one longer than any
+/// backtick run inside it, with its language on the opener (ADR-0131 §4.1).
+#[test]
+fn post_code_block_fences_past_its_body() {
+    let view = read_payload(
+        "post",
+        r#"{"content":[[{"tag":"code_block","language":"md","text":"```\ninner\n```"}]]}"#,
+    );
+    assert_eq!(view.body(), "````md\n```\ninner\n```\n````");
+}
+
+/// `a` becomes `[text](href)` and an empty href keeps the text alone; `at`
+/// keeps its placeholder for `strip_mentions`; the inline markers keep their
+/// paragraph position (ADR-0131 §3, §5.1).
+#[test]
+fn post_links_mentions_and_markers_keep_their_place() {
+    let view = read_payload(
+        "post",
+        r#"{"content":[[{"tag":"text","text":"见 "},{"tag":"a","text":"文档","href":"https://example.test"},{"tag":"a","text":"无链接","href":""},{"tag":"at","user_id":"@_user_1"},{"tag":"img","image_key":"img_pos"},{"tag":"media","file_key":"fk_video"},{"tag":"emotion","emoji_type":"SMILE"}]]}"#,
+    );
+    assert_eq!(
+        view.body(),
+        "见 [文档](https://example.test)无链接@_user_1[图片][视频][表情]"
+    );
+    assert!(view.files.is_empty(), "media carries no downloadable ref");
+    let keys: Vec<&str> = view.images.iter().map(|image| image.key.as_str()).collect();
+    assert_eq!(keys, ["img_pos"]);
+}
+
+/// An `hr` is a rule block on its own line, between the prose rows (ADR-0131
+/// §3).
+#[test]
+fn post_hr_is_a_rule_line() {
+    let view = read_payload(
+        "post",
+        r#"{"content":[[{"tag":"text","text":"上"}],[{"tag":"hr"}],[{"tag":"text","text":"下"}]]}"#,
+    );
+    assert_eq!(view.body(), "上\n---\n下");
+}
+
+/// `files[]` appends one `[文件: name]` line after every paragraph — including
+/// a captioned post, the gap the old early return left (#1359; ADR-0131 §3).
+#[test]
+fn post_files_follow_the_caption() {
+    let view = read_payload(
+        "post",
+        r#"{"content":[[{"tag":"text","text":"说明"}]],"files":[{"file_key":"fk_a","file_name":"a.pdf","is_folder":false},{"file_key":"fk_b","file_name":"b.md","is_folder":false}]}"#,
+    );
+    assert_eq!(view.body(), "说明\n[文件: a.pdf]\n[文件: b.md]");
+    let names: Vec<&str> = view.files.iter().map(|file| file.name.as_str()).collect();
+    assert_eq!(names, ["a.pdf", "b.md"]);
+}
+
+/// `content_v2` is the one representation walked when both keys are present,
+/// so no body is counted twice (#1359 acceptance 5; ADR-0131 §3).
+#[test]
+fn post_reads_only_content_v2() {
+    let view = read_payload(
+        "post",
+        r#"{"content":[[{"tag":"text","text":"旧"}]],"content_v2":[[{"tag":"text","text":"新"}]]}"#,
+    );
+    assert_eq!(view.body(), "新");
 }
 
 /// §4.2: a folded panel is skipped while unfolded prose exists, and a card
