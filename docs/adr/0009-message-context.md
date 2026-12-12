@@ -1,5 +1,12 @@
 # Feishu message context: quote injection & image attachment
 
+> **Amended by ADR-0131**: an inbound message is read once into an **Inbound
+> View**, and the direct, quoted and forwarded paths only shape it. The
+> Quoted Context stays **full text** (no compact form until cola keeps an
+> inbound message ledger), a non-forward parent keeps the 2000-character cap,
+> and a card view's placeholder image never attaches. The rules below that
+> ADR-0131 does not restate still hold.
+
 A reply to a Feishu message used to reach the model as bare text: `parent_id` was
 parsed but dropped, so the model never knew which message it was answering, and
 non-text messages leaked raw JSON (`{"image_key":"..."}`) into the prompt.

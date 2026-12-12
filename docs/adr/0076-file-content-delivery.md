@@ -1,5 +1,11 @@
 # File Content delivery: embed images in the card, send the rest as a File Message
 
+> **Amended by ADR-0131**: the inbound Prompt Attachment's **marker** is
+> path-independent (the body always marks the ref's position), while the
+> **bytes** are the path's decision — direct receive and Quoted Context attach,
+> a forwarded row does not. The mime, 20MB and failure rules below are
+> unchanged.
+
 > **Amended by ADR-0076 (2026-11-18)**: the inbound Prompt Attachment contract
 > gains Codex — an image rides as an inline `image` input part and a non-image
 > is refused by name (issue #1055) — see the amendment at the end.
