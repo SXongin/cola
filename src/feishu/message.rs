@@ -74,6 +74,8 @@ const UPGRADE_PLACEHOLDER_TEXT: &str = "请升级至最新版本客户端";
 /// forwarded Card JSON 2.0 message's raw content is that fallback copy — a
 /// title, the placeholder `img` and 「请升级至最新版本客户端，以查看内容」 — whose
 /// image is decoration, never part of the card the user sees (ADR-0131 §5.2).
+/// Only `interactive` payloads ever carry that copy, so the caller scopes the
+/// guard there: ordinary prose may quote the notice and keep its own images.
 /// Pure: the guard filters refs the message already carried and adds no read.
 fn carries_upgrade_placeholder(v: &serde_json::Value) -> bool {
     fn any_string_contains(v: &serde_json::Value, needle: &str) -> bool {
@@ -91,14 +93,16 @@ fn carries_upgrade_placeholder(v: &serde_json::Value) -> bool {
 /// content is `{"image_key":"..."}`; for rich-text `post` messages elements
 /// carry `tag: "img"` with an `image_key`. Empty when nothing is downloadable.
 ///
-/// A payload carrying the legacy upgrade-placeholder prose contributes no raw
-/// key at all: its `img` is the fallback copy's illustration, not the card's
-/// image (ADR-0131 §5.2, #1355). A readable 1.0 card's own image is untouched.
+/// An `interactive` payload carrying the legacy upgrade-placeholder prose
+/// contributes no raw key at all: its `img` is the fallback copy's
+/// illustration, not the card's image (ADR-0131 §5.2, #1355). A readable 1.0
+/// card's own image is untouched, and every other `msg_type` — a `post` whose
+/// prose merely quotes the notice, for one — is never filtered.
 pub(crate) fn extract_image_keys(content: &str, message_type: &str) -> Vec<String> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(content) else {
         return Vec::new();
     };
-    if carries_upgrade_placeholder(&v) {
+    if message_type == "interactive" && carries_upgrade_placeholder(&v) {
         return Vec::new();
     }
     if message_type == "image" {
@@ -619,6 +623,15 @@ mod tests {
 
         let readable = r#"{"title":"截图","elements":[[{"tag":"img","image_key":"img_real"}]]}"#;
         assert_eq!(extract_image_keys(readable, "interactive"), vec!["img_real"]);
+    }
+
+    /// The filter is scoped to the `interactive` legacy copy: a rich-text
+    /// `post` may quote the upgrade notice as ordinary prose and still carry a
+    /// real screenshot, which must attach (#1355).
+    #[test]
+    fn a_post_quoting_the_upgrade_notice_keeps_its_image() {
+        let post = r#"{"content":[[{"tag":"text","text":"请升级至最新版本客户端"},{"tag":"img","image_key":"img_v2"}]]}"#;
+        assert_eq!(extract_image_keys(post, "post"), vec!["img_v2"]);
     }
 
     #[test]
