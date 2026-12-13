@@ -2410,11 +2410,11 @@ fn handle_server_response(state: &State, connection_id: usize, value: &Value) {
 /// `item/*` shape). Never to the whole server: a broadcast would also reach a
 /// connection that never subscribed.
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 fn now_secs() -> i64 {
-    chrono::Utc::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }
 
 fn emit(state: &State, thread_id: &str, method: &str, params: Value) {

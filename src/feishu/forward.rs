@@ -103,8 +103,13 @@ fn read_rows(items: &[FetchedItem]) -> HashMap<String, InboundView> {
 /// The `MM-DD HH:MM` stamp in the machine's local time — the same clock the
 /// cards use. An unparseable epoch renders no stamp.
 pub(crate) fn local_stamp(epoch_ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(epoch_ms)
-        .map(|at| at.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+    jiff::Timestamp::from_millisecond(epoch_ms)
+        .ok()
+        .map(|at| {
+            at.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%m-%d %H:%M")
+                .to_string()
+        })
         .unwrap_or_default()
 }
 

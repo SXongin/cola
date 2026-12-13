@@ -934,7 +934,7 @@ impl Timeline {
             .order_seq
             .saturating_add(1)
             .max(self.last_key.saturating_add(1))
-            .max(chrono::Utc::now().timestamp_millis());
+            .max(jiff::Timestamp::now().as_millisecond());
         self.order_seq
     }
 

@@ -683,7 +683,7 @@ fn process_frame(frame: &Frame, seen: &mut DedupeSet) -> FrameAction {
                 }
                 // Skip events older than 5 minutes (Feishu replays old unacked
                 // events after an outage).
-                let now_ms = chrono::Utc::now().timestamp_millis();
+                let now_ms = jiff::Timestamp::now().as_millisecond();
                 let event_age = v
                     .get("header")
                     .and_then(|h| h.get("create_time"))
@@ -1986,7 +1986,10 @@ fn process_frame_routes_ping_and_unknown() {
 
 #[test]
 fn process_frame_dispatches_fresh_message() {
-    let frame = event_frame(&receive_payload("e_fresh", chrono::Utc::now().timestamp_millis()));
+    let frame = event_frame(&receive_payload(
+        "e_fresh",
+        jiff::Timestamp::now().as_millisecond(),
+    ));
     let mut seen = DedupeSet::new(10);
     match process_frame(&frame, &mut seen) {
         FrameAction::Message(ev) => {
@@ -2002,7 +2005,7 @@ fn process_frame_dispatches_fresh_message() {
 
 #[test]
 fn process_frame_dedupes_a_replayed_event_but_acks_it() {
-    let frame = event_frame(&receive_payload("e_dup", chrono::Utc::now().timestamp_millis()));
+    let frame = event_frame(&receive_payload("e_dup", jiff::Timestamp::now().as_millisecond()));
     let mut seen = DedupeSet::new(10);
     // First delivery: dispatched.
     assert!(matches!(
@@ -2015,7 +2018,7 @@ fn process_frame_dedupes_a_replayed_event_but_acks_it() {
 
 #[test]
 fn process_frame_acks_stale_events_without_dispatch() {
-    let old = chrono::Utc::now().timestamp_millis() - 400_000;
+    let old = jiff::Timestamp::now().as_millisecond() - 400_000;
     let frame = event_frame(&receive_payload("e_old", old));
     let mut seen = DedupeSet::new(10);
     assert!(matches!(process_frame(&frame, &mut seen), FrameAction::Ack));
@@ -2680,7 +2683,7 @@ mod transport_tests {
 
         // A message event is acked (code 200, null data, echoed routing) and
         // then dispatched to the sink.
-        let payload = receive_payload("e_transport", chrono::Utc::now().timestamp_millis());
+        let payload = receive_payload("e_transport", jiff::Timestamp::now().as_millisecond());
         let frame_bytes = event_bytes(&payload);
         socket.send_binary(frame_bytes.clone()).await;
         let ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await).expect("ack decodes");
@@ -2790,7 +2793,7 @@ mod transport_tests {
         socket
             .send_binary(event_bytes(&media_receive_payload(
                 "e_file",
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
                 "om_file",
                 "file",
                 r#"{"file_key":"file_v3_1","file_name":"P3173R0.pdf"}"#,
@@ -2800,7 +2803,7 @@ mod transport_tests {
         socket
             .send_binary(event_bytes(&media_receive_payload(
                 "e_post",
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
                 "om_post",
                 "post",
                 r#"{"content":[[{"tag":"text","text":"我发这个文件吧"}]],"files":[{"file_key":"file_v3_2","file_name":"notes.md","is_folder":false}]}"#,
@@ -2810,7 +2813,7 @@ mod transport_tests {
         socket
             .send_binary(event_bytes(&media_receive_payload(
                 "e_image",
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
                 "om_image",
                 "image",
                 r#"{"image_key":"img_msg"}"#,
@@ -2883,7 +2886,7 @@ mod transport_tests {
         socket
             .send_binary(event_bytes(&media_receive_payload(
                 "e_forward",
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
                 "om_forward",
                 "interactive",
                 FORWARDED_CARD_CONTENT,
@@ -2949,7 +2952,7 @@ mod transport_tests {
         socket
             .send_binary(event_bytes(&media_receive_payload(
                 "e_forward_img",
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
                 "om_forward",
                 "interactive",
                 FORWARDED_CARD_CONTENT,
@@ -3016,7 +3019,7 @@ mod transport_tests {
         socket
             .send_binary(event_bytes(&media_receive_payload(
                 "e_legacy_placeholder",
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
                 "om_legacy",
                 "interactive",
                 LEGACY_FALLBACK_CARD_CONTENT,
@@ -3090,7 +3093,7 @@ mod transport_tests {
         socket
             .send_binary(event_bytes(&media_receive_payload(
                 "e_legacy_image",
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
                 "om_legacy",
                 "interactive",
                 LEGACY_CARD_CONTENT,
@@ -3160,7 +3163,7 @@ mod transport_tests {
         socket
             .send_binary(event_bytes(&media_receive_payload(
                 "e_forward_parked",
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
                 "om_forward",
                 "interactive",
                 FORWARDED_CARD_CONTENT,
@@ -3177,7 +3180,7 @@ mod transport_tests {
         socket
             .send_binary(event_bytes(&receive_payload(
                 "e_after_parked",
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
             )))
             .await;
         let next_ack = Frame::decode(
@@ -3234,7 +3237,7 @@ mod transport_tests {
             socket
                 .send_binary(event_bytes(&media_receive_payload(
                     "e_forward_failed",
-                    chrono::Utc::now().timestamp_millis(),
+                    jiff::Timestamp::now().as_millisecond(),
                     "om_forward",
                     "interactive",
                     FORWARDED_CARD_CONTENT,
@@ -3286,7 +3289,7 @@ mod transport_tests {
             socket
                 .send_binary(event_bytes(&media_receive_payload(
                     "e_forward_controls",
-                    chrono::Utc::now().timestamp_millis(),
+                    jiff::Timestamp::now().as_millisecond(),
                     "om_forward",
                     "interactive",
                     FORWARDED_CARD_CONTENT,
@@ -3328,7 +3331,7 @@ mod transport_tests {
             socket
                 .send_binary(event_bytes(&topic_receive_payload(
                     "e_topic",
-                    chrono::Utc::now().timestamp_millis(),
+                    jiff::Timestamp::now().as_millisecond(),
                 )))
                 .await;
             let ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await).expect("ack decodes");
@@ -3380,7 +3383,7 @@ mod transport_tests {
             socket
                 .send_binary(event_bytes(&topic_receive_payload(
                     "e_payload",
-                    chrono::Utc::now().timestamp_millis(),
+                    jiff::Timestamp::now().as_millisecond(),
                 )))
                 .await;
             let ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await).expect("ack decodes");
@@ -3530,7 +3533,7 @@ mod transport_tests {
         socket
             .send_binary(event_bytes(&receive_payload(
                 "e_after_panic",
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
             )))
             .await;
         let ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await).expect("next ack decodes");
@@ -3575,7 +3578,7 @@ mod transport_tests {
         second
             .send_binary(event_bytes(&receive_payload(
                 "e_reconnect",
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
             )))
             .await;
         let ack = Frame::decode(&second.next_binary(Duration::from_secs(5)).await).expect("ack decodes");

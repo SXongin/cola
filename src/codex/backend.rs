@@ -8234,7 +8234,7 @@ mod tests {
         ));
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("authored_turns.json");
-        let aged = chrono::Utc::now().timestamp_millis() - crate::codex::authorship::PENDING_ID_TTL_MS - 1;
+        let aged = jiff::Timestamp::now().as_millisecond() - crate::codex::authorship::PENDING_ID_TTL_MS - 1;
         std::fs::write(
             &path,
             format!(
@@ -8318,7 +8318,7 @@ mod tests {
 
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("authored_turns.json");
-        let aged = chrono::Utc::now().timestamp_millis() - crate::codex::authorship::PENDING_ID_TTL_MS - 1;
+        let aged = jiff::Timestamp::now().as_millisecond() - crate::codex::authorship::PENDING_ID_TTL_MS - 1;
         std::fs::write(
             &path,
             format!(

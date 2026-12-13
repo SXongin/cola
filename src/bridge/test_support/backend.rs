@@ -1766,7 +1766,7 @@ impl MockBackend {
     /// no transcript for the session: cola's own or an external user message
     /// when modeled, otherwise the assistant side of cola's own turn.
     fn default_transcript(&self, session_id: &str) -> SessionTranscript {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let mut messages: Vec<TranscriptMessage> = Vec::new();
         // cola's OWN user message persisting on the store (ADR-0026): id starts
         // with `msg_cola_`, created time stable across polls. Simulates a prompt
@@ -1776,7 +1776,7 @@ impl MockBackend {
             let created = {
                 let mut map = self.cola_user_created.lock().unwrap();
                 *map.entry(session_id.to_string())
-                    .or_insert_with(|| chrono::Utc::now().timestamp_millis())
+                    .or_insert_with(|| jiff::Timestamp::now().as_millisecond())
             };
             messages.push(typed_message(
                 "msg_cola_mock_user",
@@ -1800,7 +1800,7 @@ impl MockBackend {
             // seen as "new" on every poll.
             let created = {
                 let mut slot = self.external_user_created.lock().unwrap();
-                *slot.get_or_insert_with(|| chrono::Utc::now().timestamp_millis())
+                *slot.get_or_insert_with(|| jiff::Timestamp::now().as_millisecond())
             };
             // If cola's own message is also present, guarantee the external one
             // is NEWEST — it was posted after cola's (the heal scenario).

@@ -412,7 +412,7 @@ async fn read_child_evidence(
     // The runs (spec #1057's P4): a child thread's own terminal item is the
     // evidence, so a child that ends with no Wake retires its row and settles
     // the yielded Turn.
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
     for wait in runs
         .evidence_waits(transcript, anchor)
         .into_iter()
@@ -1624,7 +1624,7 @@ mod tests {
         mock.with_child_evidence("thread_child", crate::backend::ChildEvidence::Unfinished)
             .await;
         let backend: Arc<dyn Backend> = Arc::new(mock);
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let transcript_at = spawn_run_at;
 
         let mut young = transcript_at(now - 60_000);
@@ -1750,7 +1750,7 @@ mod tests {
         let backend: Arc<dyn Backend> = running_child_backend().await;
 
         // Well past the ten-minute window, with the read concluding nothing.
-        let mut live = spawn_run_at(chrono::Utc::now().timestamp_millis() - 11 * 60 * 1000);
+        let mut live = spawn_run_at(jiff::Timestamp::now().as_millisecond() - 11 * 60 * 1000);
         reconcile_now(
             &backend,
             "ses_test",
@@ -1777,7 +1777,7 @@ mod tests {
     #[tokio::test]
     async fn a_running_verdict_resolves_a_carried_marker() {
         let backend: Arc<dyn Backend> = running_child_backend().await;
-        let mut live = spawn_run_at(chrono::Utc::now().timestamp_millis() - 11 * 60 * 1000);
+        let mut live = spawn_run_at(jiff::Timestamp::now().as_millisecond() - 11 * 60 * 1000);
         live.unconfirmed_tasks.insert("thread_child".into());
 
         let pass = reconcile_now(
@@ -1809,7 +1809,7 @@ mod tests {
         mock.fail_child_evidence_reads
             .store(1, std::sync::atomic::Ordering::SeqCst);
         let backend: Arc<dyn Backend> = mock;
-        let mut live = spawn_run_at(chrono::Utc::now().timestamp_millis() - 11 * 60 * 1000);
+        let mut live = spawn_run_at(jiff::Timestamp::now().as_millisecond() - 11 * 60 * 1000);
 
         reconcile_now(
             &backend,

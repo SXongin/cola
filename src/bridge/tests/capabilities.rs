@@ -324,7 +324,7 @@ async fn command_surfaces_follow_their_axis() {
 /// child read and shows no activity fragment.
 #[tokio::test]
 async fn panel_liveness_follows_the_child_agent_axis() {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let transcript =
         crate::backend::SessionTranscript::new(vec![user("msg_cola_anchor", 1_000, "跑一下构建并审阅")])
             .with_background_tasks(vec![BackgroundTask {
@@ -425,7 +425,7 @@ async fn ledger_follows_reports_live_runs() {
     );
 
     // Background-only: the launch it reports has its row.
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let transcript = crate::backend::SessionTranscript::new(vec![
         user("msg_cola_anchor", 1_000, "跑一下构建"),
         assistant(2_000, "已经交给后台。"),

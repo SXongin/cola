@@ -584,21 +584,23 @@ pub(crate) fn fmt_local_date(epoch_ms: i64) -> Option<String> {
 }
 
 fn format_local(epoch_ms: i64, fmt: &str) -> Option<String> {
-    chrono::DateTime::from_timestamp_millis(epoch_ms)
-        .map(|at| at.with_timezone(&chrono::Local).format(fmt).to_string())
+    jiff::Timestamp::from_millisecond(epoch_ms).ok().map(|at| {
+        at.to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime(fmt)
+            .to_string()
+    })
 }
 
 /// Build an epoch-millisecond instant from a local wall time, so tests can
 /// assert `HH:MM` / `MM-DD` strings that hold in any machine timezone.
 #[cfg(test)]
 pub(crate) fn test_local_ms(y: i32, m: u32, d: u32, h: u32, min: u32) -> i64 {
-    use chrono::TimeZone;
-
-    chrono::Local
-        .with_ymd_and_hms(y, m, d, h, min, 0)
-        .single()
+    jiff::civil::date(y as i16, m as i8, d as i8)
+        .at(h as i8, min as i8, 0, 0)
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
         .expect("unambiguous local time")
-        .timestamp_millis()
+        .timestamp()
+        .as_millisecond()
 }
 
 /// Byte length of the first `n` characters of `s` — what a render that clips

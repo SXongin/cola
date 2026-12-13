@@ -1475,7 +1475,7 @@ fn tool_panel_title(
     {
         title.push_str(&format!(
             " · {}",
-            liveness.title_fragment(chrono::Utc::now().timestamp_millis())
+            liveness.title_fragment(jiff::Timestamp::now().as_millisecond())
         ));
     }
     // The File Contents' compact marker closes the header (ADR-0076 amendment):
@@ -5192,9 +5192,9 @@ mod tests {
         tool.set_liveness(Some(TaskLiveness {
             activity: ChildActivity::Tool {
                 name: "bash".into(),
-                started_at: Some(chrono::Utc::now().timestamp_millis() - 12_000),
+                started_at: Some(jiff::Timestamp::now().as_millisecond() - 12_000),
             },
-            last_activity_ms: Some(chrono::Utc::now().timestamp_millis() - 12_000),
+            last_activity_ms: Some(jiff::Timestamp::now().as_millisecond() - 12_000),
             wait: Some(AwaitingAction::Permission),
         }));
         let card = CardBuilder::new()

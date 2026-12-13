@@ -332,7 +332,7 @@ impl CardBuilder {
     /// order stays the accumulator's; a no-op while no task is live, so an
     /// empty ledger never leaves an empty panel.
     pub fn with_task_ledger(mut self, rows: &[TaskLedgerRow]) -> Self {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         if let (Some(title), Some(body)) = (task_ledger_title(rows), task_ledger_text(rows, now_ms)) {
             let content = self.markdown.element(&body);
             self.body

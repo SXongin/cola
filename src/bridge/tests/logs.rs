@@ -475,7 +475,7 @@ async fn an_external_message_observation_carries_its_session_chat_and_topic() {
     let topic = ThreadKey::new("oc_group_1".into(), "omt_topic".into());
     seed_entry(&app, SessionEntry::new(topic, "ses_ext", "/tmp/ext")).await;
     // Baseline: a minute ago, so the fresh user message is "new".
-    let watermark = chrono::Utc::now().timestamp_millis() - 60_000;
+    let watermark = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .last_user_msg_epoch
         .lock()
@@ -528,7 +528,7 @@ async fn an_external_reply_render_carries_its_session() {
     let (app, platform) = build_app(cfg, backend).await;
     let topic = ThreadKey::new("oc_group_1".into(), "omt_topic".into());
     seed_entry(&app, SessionEntry::new(topic, "ses_ext", "/tmp/ext")).await;
-    let watermark = chrono::Utc::now().timestamp_millis() - 60_000;
+    let watermark = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .last_user_msg_epoch
         .lock()

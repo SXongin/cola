@@ -3075,7 +3075,7 @@ fn refresh_ledger(
         transcript,
         activities,
         finished,
-        chrono::Utc::now().timestamp_millis(),
+        jiff::Timestamp::now().as_millisecond(),
         LedgerCadence::Minute,
     )
 }
@@ -9565,7 +9565,7 @@ Index: /x/src/main.rs
     /// server's own user-message time instead.
     #[test]
     fn a_server_clock_behind_cola_does_not_drop_the_turns_parts() {
-        let cola_now = chrono::Utc::now().timestamp_millis();
+        let cola_now = jiff::Timestamp::now().as_millisecond();
         let server_user = cola_now - 3_600_000; // the server is an hour behind
         let assistant = server_user + 250;
 
@@ -9606,7 +9606,7 @@ Index: /x/src/main.rs
     /// anchor separates the two turns.
     #[test]
     fn a_server_clock_ahead_of_cola_does_not_bleed_the_previous_turn() {
-        let cola_now = chrono::Utc::now().timestamp_millis();
+        let cola_now = jiff::Timestamp::now().as_millisecond();
         let previous_assistant = cola_now + 30_000; // still future to cola
         let server_user = cola_now + 60_000; // this turn's user message
         let assistant = server_user + 250;
@@ -12425,7 +12425,7 @@ Index: /x/src/main.rs
     #[tokio::test]
     async fn render_and_flush_flushes_once_on_a_typed_liveness_change_and_never_on_age_seconds() {
         let _wd = test_work_dir();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(&dir.path().join("sessions.json"));
         let backend = Arc::new(MockBackend::new(realistic_parts()));
@@ -12946,7 +12946,7 @@ Index: /x/src/main.rs
     #[tokio::test]
     async fn one_render_reads_a_child_shared_by_a_panel_and_a_ledger_row_once() {
         let _wd = test_work_dir();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(&dir.path().join("sessions.json"));
         let backend = Arc::new(MockBackend::new(realistic_parts()));
@@ -13055,7 +13055,7 @@ Index: /x/src/main.rs
     #[tokio::test]
     async fn a_child_session_client_without_live_runs_still_reads_panel_liveness() {
         let _wd = test_work_dir();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(&dir.path().join("sessions.json"));
         let mut backend = MockBackend::new(realistic_parts());
@@ -13338,7 +13338,7 @@ Index: /x/src/main.rs
     #[tokio::test]
     async fn an_activity_report_client_renders_panel_liveness_from_the_run() {
         let _wd = test_work_dir();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(&dir.path().join("sessions.json"));
         let mut backend = MockBackend::new(realistic_parts());
@@ -13475,7 +13475,7 @@ Index: /x/src/main.rs
     #[tokio::test]
     async fn an_activity_report_panel_merges_the_child_call_and_wait() {
         let _wd = test_work_dir();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(&dir.path().join("sessions.json"));
         let mut backend = MockBackend::new(realistic_parts());
@@ -13799,7 +13799,7 @@ Index: /x/src/main.rs
         let _wd = test_work_dir();
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(&dir.path().join("sessions.json"));
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let mut backend = MockBackend::new(realistic_parts());
         let child = |started: i64, name: &str| {
             // The child's call declares its neutral semantics, exactly as an
@@ -13891,7 +13891,7 @@ Index: /x/src/main.rs
         let _wd = test_work_dir();
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(&dir.path().join("sessions.json"));
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let mut backend = MockBackend::new(realistic_parts());
         backend.given_transcript(
             "ses_v2_child",
@@ -13985,7 +13985,7 @@ Index: /x/src/main.rs
         let _wd = test_work_dir();
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(&dir.path().join("sessions.json"));
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let backend = MockBackend::new(realistic_parts());
         let parent = SessionTranscript::new(vec![message(
             "a1",
@@ -14063,7 +14063,7 @@ Index: /x/src/main.rs
         let _wd = test_work_dir();
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(&dir.path().join("sessions.json"));
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let backend = MockBackend::new(realistic_parts());
         let read = |status: ToolStatus| {
             SessionTranscript::new(vec![message(

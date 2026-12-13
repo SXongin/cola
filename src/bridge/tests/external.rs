@@ -105,7 +105,7 @@ fn subagent_reply(created: i64, child: &str, status: ToolStatus) -> TranscriptMe
 }
 
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 #[tokio::test]
@@ -146,7 +146,7 @@ async fn external_message_from_shared_store_notifies_feishu() {
     )
     .await;
     // Baseline: a minute ago, so the fresh user message is "new".
-    let watermark = chrono::Utc::now().timestamp_millis() - 60_000;
+    let watermark = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .last_user_msg_epoch
         .lock()
@@ -402,7 +402,7 @@ async fn external_file_message_notifies_with_the_record_line() {
         },
     )
     .await;
-    let watermark = chrono::Utc::now().timestamp_millis() - 60_000;
+    let watermark = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .last_user_msg_epoch
         .lock()
@@ -493,7 +493,7 @@ async fn external_poller_recovers_when_messages_hangs() {
     )
     .await;
     // Baseline: a minute ago, so the fresh user message is "new".
-    let watermark = chrono::Utc::now().timestamp_millis() - 60_000;
+    let watermark = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .last_user_msg_epoch
         .lock()
@@ -637,7 +637,7 @@ async fn cola_own_message_after_heal_is_never_notified_external() {
     .await;
     // Stale watermark: the old run_prompt-era epoch predates the message the
     // dying server actually persisted — the exact state that caused the bug.
-    let stale = chrono::Utc::now().timestamp_millis() - 60_000;
+    let stale = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .last_user_msg_epoch
         .lock()
@@ -719,7 +719,7 @@ async fn newer_external_message_after_cola_own_still_notifies() {
         },
     )
     .await;
-    let stale = chrono::Utc::now().timestamp_millis() - 60_000;
+    let stale = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .last_user_msg_epoch
         .lock()
@@ -817,7 +817,7 @@ async fn external_message_to_historical_session_is_not_notified() {
         "ses_active"
     );
     // Both sessions have a watermark from before the external message.
-    let watermark = chrono::Utc::now().timestamp_millis() - 60_000;
+    let watermark = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .last_user_msg_epoch
         .lock()
@@ -1016,7 +1016,7 @@ async fn external_message_to_topic_session_notifies_into_thread() {
         },
     )
     .await;
-    let watermark = chrono::Utc::now().timestamp_millis() - 60_000;
+    let watermark = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .last_user_msg_epoch
         .lock()
@@ -1121,7 +1121,7 @@ async fn external_message_reply_renders_into_notification_card() {
         },
     )
     .await;
-    let watermark = chrono::Utc::now().timestamp_millis() - 60_000;
+    let watermark = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .poll_interval_ms
         .store(50, std::sync::atomic::Ordering::Relaxed);
@@ -1393,7 +1393,7 @@ async fn external_reply_render_times_out_and_finalizes_partial_content() {
     app.external
         .render_idle_timeout_ms
         .store(20, std::sync::atomic::Ordering::Relaxed);
-    let watermark = chrono::Utc::now().timestamp_millis() - 60_000;
+    let watermark = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .last_user_msg_epoch
         .lock()
@@ -1558,7 +1558,7 @@ async fn external_reply_render_leaves_the_notification_card_when_nothing_produce
     app.external
         .render_idle_timeout_ms
         .store(30, std::sync::atomic::Ordering::Relaxed);
-    let watermark = chrono::Utc::now().timestamp_millis() - 60_000;
+    let watermark = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .last_user_msg_epoch
         .lock()
@@ -2561,7 +2561,7 @@ async fn external_reply_render_honors_a_stop_and_drops_a_stale_marker() {
     app.external
         .render_poll_ms
         .store(5, std::sync::atomic::Ordering::Relaxed);
-    let watermark = chrono::Utc::now().timestamp_millis() - 60_000;
+    let watermark = jiff::Timestamp::now().as_millisecond() - 60_000;
     app.external
         .last_user_msg_epoch
         .lock()
@@ -2625,7 +2625,7 @@ async fn external_reply_keeps_the_user_message_above_it() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let mut mock = MockBackend::new(realistic_parts());
     mock.external_message("OpenChamber 里发的消息");
     // The external message was posted half a minute ago; the reply's parts
@@ -2764,7 +2764,7 @@ async fn external_reply_renders_its_user_message_as_a_separate_block() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let mut mock = MockBackend::new(realistic_parts());
     mock.external_message("这是个什么项目？");
     mock.external_message_created_at(now - 30_000);
@@ -2876,7 +2876,7 @@ async fn new_pending_stops_syncing_and_switch_back_resyncs_silently() {
         .last_user_msg_epoch
         .lock()
         .await
-        .insert("ses_old".into(), chrono::Utc::now().timestamp_millis());
+        .insert("ses_old".into(), jiff::Timestamp::now().as_millisecond());
 
     send_command_in(
         &app,

@@ -38,10 +38,15 @@ impl DailyLog {
         // If a `cola.log` already exists (a previous run), seed the day from its
         // mtime so a restart across midnight rotates yesterday's content on the
         // first write instead of appending today's logs into the old file.
-        let day = std::fs::metadata(&base).and_then(|m| m.modified()).ok().map(|t| {
-            let dt: chrono::DateTime<chrono::Local> = t.into();
-            dt.format("%Y-%m-%d").to_string()
-        });
+        let day = std::fs::metadata(&base)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| jiff::Timestamp::try_from(t).ok())
+            .map(|ts| {
+                ts.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%Y-%m-%d")
+                    .to_string()
+            });
         let log = Self {
             base,
             log_days,
@@ -171,6 +176,25 @@ impl<'a> MakeVisitor<tracing_subscriber::fmt::format::Writer<'a>> for MirrorFiel
     }
 }
 
+/// Local-time RFC 3339 timer for [`tracing_subscriber::fmt`].
+///
+/// tracing-subscriber ships timers for `chrono` and `time` only; cola's time
+/// stack is `jiff`, so this is the one adapter between them. The format
+/// matches `ChronoLocal::rfc_3339` (`%Y-%m-%dT%H:%M:%S%.f%:z`) so existing log
+/// lines keep their shape.
+#[derive(Clone, Copy)]
+struct LocalRfc3339;
+
+impl tracing_subscriber::fmt::time::FormatTime for LocalRfc3339 {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        write!(
+            w,
+            "{}",
+            jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S%.f%:z")
+        )
+    }
+}
+
 /// The two-layer subscriber cola installs (ADR-0048): the plain daily file
 /// plus, for a real terminal, the ANSI mirror, under the level `filter`.
 /// `main` passes `EnvFilter::try_from_default_env()` with cola's `cola=info`
@@ -186,13 +210,14 @@ where
 {
     // Stamp every line in the machine's local time, with the offset spelled
     // out. Without an explicit timer tracing prints UTC, so the line clock
-    // would disagree with both the card clocks (also `chrono::Local`) and the
-    // daily rotation date — the log file's day would start at 08:00 Beijing.
-    let timer = tracing_subscriber::fmt::time::ChronoLocal::rfc_3339();
+    // would disagree with both the card clocks (also `jiff::ZonedDateTime`)
+    // and the daily rotation date — the log file's day would start at 08:00
+    // Beijing.
+    let timer = LocalRfc3339;
     let file_layer = tracing_subscriber::fmt::layer()
         .with_writer(file)
         .with_ansi(false)
-        .with_timer(timer.clone());
+        .with_timer(timer);
     let mirror_layer = mirror.map(|writer| {
         tracing_subscriber::fmt::layer()
             .with_writer(writer)
@@ -455,9 +480,9 @@ fn handle_identity(file: &std::fs::File) -> Option<u128> {
     Some(created.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos())
 }
 
-/// `YYYY-MM-DD` for the local timezone, as chrono is already a dependency.
+/// `YYYY-MM-DD` for the local timezone.
 fn today_str() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
+    jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string()
 }
 
 /// The base file stem (e.g. `cola` from `~/.cola/cola.log`), used to recognize
@@ -483,9 +508,9 @@ fn is_date(s: &str) -> bool {
 
 /// How many days ago a `YYYY-MM-DD` string is (0 = today).
 fn age_in_days(day: &str) -> Option<i64> {
-    let d = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
-    let today = chrono::Local::now().date_naive();
-    Some(today.signed_duration_since(d).num_days())
+    let d = day.parse::<jiff::civil::Date>().ok()?;
+    let today = jiff::ZonedDateTime::now().date();
+    Some(i64::from((today - d).get_days()))
 }
 
 #[cfg(test)]
@@ -539,11 +564,11 @@ mod tests {
         let log = DailyLog::new(base.clone(), 14).unwrap();
         // Force the writer onto "yesterday" (recent enough to survive the
         // retention sweep — a real rotation moves yesterday's content).
-        let yesterday = chrono::Local::now()
-            .date_naive()
-            .pred_opt()
+        let yesterday = jiff::ZonedDateTime::now()
+            .date()
+            .yesterday()
             .unwrap()
-            .format("%Y-%m-%d")
+            .strftime("%Y-%m-%d")
             .to_string();
         {
             let mut st = log.state.lock().unwrap();
