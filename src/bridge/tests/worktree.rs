@@ -261,6 +261,17 @@ async fn a_chinese_title_falls_back_to_the_date_slug() {
     assert!(date.chars().all(|ch| ch.is_ascii_digit()), "{}", intent.slug);
 }
 
+/// The fallback token is the UTC date, not the machine's local date: west of
+/// UTC a late-evening run must not name tomorrow's directory.
+#[test]
+fn the_date_slug_uses_the_utc_date() {
+    // 2025-12-31T16:30:00Z is already 2026-01-01 in Beijing (+08:00).
+    let now = "2025-12-31T16:30:00Z"
+        .parse::<jiff::Timestamp>()
+        .expect("a valid RFC 3339 instant");
+    assert_eq!(crate::bridge::worktree::default_slug(now), "20251231-1");
+}
+
 /// A session-create failure keeps the pending and the message, and the retry
 /// reuses the checkout the first attempt already made — never a `-2` sibling.
 #[tokio::test]
