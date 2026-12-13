@@ -15,7 +15,7 @@ mod content;
 
 use crate::feishu::Platform;
 use crate::feishu::card::quote::{QuotedView, quoted_view};
-use crate::feishu::card::sanitize::opens_fence;
+use crate::feishu::card::sanitize::{closes_fence, opens_fence};
 use crate::feishu::client::FetchedItem;
 use crate::feishu::event::Mention;
 use crate::feishu::message::{FileRef, replace_mentions};
@@ -219,7 +219,7 @@ pub(crate) fn render(view: &InboundView, path: Path) -> Rendered {
                 MessageKind::MergeForward => FORWARD_TEXT_CAP,
                 _ => QUOTE_TEXT_CAP,
             };
-            let body = view.body().chars().take(cap).collect::<String>();
+            let body = cap_quoted(&view.body(), cap);
             format!("[引用消息]:\n{body}")
         }
     };
@@ -233,6 +233,92 @@ pub(crate) fn render(view: &InboundView, path: Path) -> Rendered {
         },
         files: if attaches { view.files.clone() } else { Vec::new() },
     }
+}
+
+/// Cut a quote body to `cap` characters without ending inside a fenced block.
+/// A body whose blind cut ends outside a fence is returned exactly as
+/// `chars().take(cap)` — the plain-text byte behaviour. A cut that lands inside
+/// a fence is rebuilt line by line with the same
+/// [`opens_fence`]/[`closes_fence`] state machine the forward transcript's cut
+/// uses, reserving the opener's run so a closer always fits before the cap
+/// (ADR-0131 §4.1, §4.3).
+fn cap_quoted(body: &str, cap: usize) -> String {
+    let taken = body.chars().take(cap).collect::<String>();
+    if open_fence(&taken).is_none() {
+        return taken;
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut open: Option<usize> = None;
+    for line in body.lines() {
+        let separator = usize::from(!out.is_empty());
+        let closes = open.is_some_and(|run| closes_fence(line, run));
+        let opening = match open {
+            None => opens_fence(line).filter(|run| !closes_fence(line, *run)),
+            Some(_) => None,
+        };
+        let reserve = match (open, closes) {
+            (Some(run), false) => run + 1,
+            (None, _) if opening.is_some() => opening.unwrap_or_default() + 1,
+            _ => 0,
+        };
+        let line_len = line.chars().count();
+        if used + separator + line_len + reserve <= cap {
+            if separator == 1 {
+                out.push('\n');
+            }
+            out.push_str(line);
+            used += separator + line_len;
+            if closes {
+                open = None;
+            } else if let Some(run) = opening {
+                open = Some(run);
+            }
+            continue;
+        }
+        if let Some(run) = open {
+            // Stop at the line boundary and close the opener's run; the reserve
+            // guaranteed the room.
+            if used + separator + run <= cap {
+                if separator == 1 {
+                    out.push('\n');
+                }
+                out.push_str(&"`".repeat(run));
+                open = None;
+            }
+        } else if opening.is_none() {
+            // Outside a fence the blind cut may stop mid-line, as before.
+            let room = cap.saturating_sub(used + separator);
+            if room > 0 {
+                if separator == 1 {
+                    out.push('\n');
+                }
+                out.extend(line.chars().take(room));
+            }
+        }
+        break;
+    }
+    if let Some(run) = open {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&"`".repeat(run));
+    }
+    out
+}
+
+/// The fence left open after `text`, using the same state machine the quote
+/// cut rebuilds with.
+fn open_fence(text: &str) -> Option<usize> {
+    let mut open = None;
+    for line in text.lines() {
+        open = match open {
+            Some(run) if closes_fence(line, run) => None,
+            Some(run) => Some(run),
+            None => opens_fence(line).filter(|run| !closes_fence(line, *run)),
+        };
+    }
+    open
 }
 
 /// One image a payload carries, and where the key came from (§5.2).
