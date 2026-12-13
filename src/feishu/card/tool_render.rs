@@ -2693,10 +2693,24 @@ pub(super) fn command_input(shape: &CommandShape<'_>) -> String {
             // marked cut appends before the closing fence stops Feishu
             // rendering the block as code at all (#788).
             let overhead = fenced_block_overhead(shape.command) + "bash".len();
-            let reserve = (suffix.chars().count() + overhead)
-                .min(budget::TOOL_INPUT.max.saturating_sub(COMMAND_BODY_FLOOR));
-            let body = clip::clip(shape.command).cut(budget::TOOL_INPUT.less(reserve).bare());
+            let reserve = |note: usize| {
+                (suffix.chars().count() + overhead + note)
+                    .min(budget::TOOL_INPUT.max.saturating_sub(COMMAND_BODY_FLOOR))
+            };
+            let cut = clip::clip(shape.command).exceeds(budget::TOOL_INPUT.less(reserve(0)).bare());
+            let note = if cut {
+                COMMAND_TRUNCATION_NOTE.chars().count() + 1
+            } else {
+                0
+            };
+            let body = clip::clip(shape.command).cut(budget::TOOL_INPUT.less(reserve(note)).bare());
             line.push_str(&fenced_code(&body, Some("bash")));
+            if cut {
+                // Outside the fence, before the suffix: a `…` inside would stop
+                // Feishu rendering the block (#788), and the suffix can be what
+                // the panel's own clamp cuts.
+                line.push_str(&format!("\n{COMMAND_TRUNCATION_NOTE}"));
+            }
         } else {
             line.push_str(&inline_code(shape.command));
         }
@@ -2710,6 +2724,12 @@ pub(super) fn command_input(shape: &CommandShape<'_>) -> String {
 /// sits outside the fence, so the panel's outer clamp cuts it safely; starving
 /// the script instead would hide the call's actual request.
 const COMMAND_BODY_FLOOR: usize = 80;
+
+/// What a clipped multi-line command says under its fence. The cut is bare
+/// because a `…` immediately before the closing fence stops Feishu rendering
+/// the block at all (#788), so this note — outside the fence — is the reader's
+/// only signal that the script is partial.
+const COMMAND_TRUNCATION_NOTE: &str = "_（命令过长，已截断）_";
 
 /// The Input line a Code Mode `Program` renders: its source, fenced with the
 /// OUTPUT budget (`tool_panel_element` widens the input clamp for this shape),
@@ -9383,8 +9403,8 @@ Report
             "the fence outgrows the inner run: {md}"
         );
         assert!(
-            md.contains("\n````\n📁 `/work`"),
-            "the longer closing fence survives the clamp: {md}"
+            md.contains(&format!("\n````\n{COMMAND_TRUNCATION_NOTE}\n📁 `/work`")),
+            "the longer closing fence, the disclosed cut and the suffix survive: {md}"
         );
     }
 
@@ -9405,8 +9425,14 @@ Report
             None,
         );
         let md = panel_md(tool);
-        assert!(md.contains("set -e\n# keep me"), "the script survives: {md}");
-        assert!(md.contains("\n```\n"), "and the fence closes: {md}");
+        assert!(
+            md.contains("set -e\n# keep me\nrg pattern src\n```"),
+            "the whole script survives inside the fence: {md}"
+        );
+        assert!(
+            md.contains('…'),
+            "the suffix — outside the fence — takes the clamp's marker: {md}"
+        );
     }
 
     /// The Input clamp is [`budget::TOOL_INPUT`] characters and is applied
@@ -9430,8 +9456,8 @@ Report
         );
         let md = panel_md(tool);
         assert!(
-            md.contains("```\n📁 `/work`"),
-            "the closing fence and its suffix survive the clamp: {md}"
+            md.contains(&format!("```\n{COMMAND_TRUNCATION_NOTE}\n📁 `/work`")),
+            "the closing fence, the disclosed cut and the suffix all survive the clamp: {md}"
         );
         assert!(
             !md.contains("…\n```"),
