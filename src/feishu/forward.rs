@@ -80,8 +80,24 @@ pub(crate) async fn render_forward(
     deadline: Instant,
     format_time: fn(i64) -> String,
 ) -> Option<Vec<Block>> {
-    let (names, cards) = prefetch(feishu, root_message_id, items, deadline).await;
-    render_message(root_message_id, items, &names, &cards, format_time)
+    let views = read_rows(items);
+    let (names, cards) = prefetch(feishu, root_message_id, items, &views, deadline).await;
+    render_message(root_message_id, items, &views, &names, &cards, format_time)
+}
+
+/// Read every fetched row exactly once (ADR-0131 §1). The whole forward
+/// pipeline — prefetch, the total, the roster and row rendering — consults this
+/// map; no later stage re-parses a payload.
+fn read_rows(items: &[FetchedItem]) -> HashMap<String, InboundView> {
+    items
+        .iter()
+        .map(|item| {
+            (
+                item.message_id.clone(),
+                read_payload(&item.msg_type, &item.content),
+            )
+        })
+        .collect()
 }
 
 /// The `MM-DD HH:MM` stamp in the machine's local time — the same clock the
@@ -101,6 +117,7 @@ async fn prefetch(
     feishu: &Arc<dyn Platform>,
     root: &str,
     items: &[FetchedItem],
+    views: &HashMap<String, InboundView>,
     deadline: Instant,
 ) -> (HashMap<String, String>, HashMap<String, String>) {
     // First appearance decides both sets: the label order must be stable
@@ -112,7 +129,9 @@ async fn prefetch(
         if item.message_id == root {
             continue;
         }
-        let view = read_payload(&item.msg_type, &item.content);
+        let view = views
+            .get(&item.message_id)
+            .expect("every fetched row was read once");
         // A notice is never delivered (ADR-0131 §3): it consumes no name
         // lookup, no row and no roster number.
         if view.origin == Origin::Ignored {
@@ -129,7 +148,7 @@ async fn prefetch(
         }
     }
     let names = resolve_names(feishu, &sender_ids, budget(deadline, NAME_LOOKUP_BUDGET));
-    let cards = resolve_cards(feishu, &card_items, deadline);
+    let cards = resolve_cards(feishu, &card_items, views, deadline);
     tokio::join!(names, cards)
 }
 
@@ -170,6 +189,7 @@ async fn resolve_names(
 async fn resolve_cards(
     feishu: &Arc<dyn Platform>,
     items: &[&FetchedItem],
+    views: &HashMap<String, InboundView>,
     deadline: Instant,
 ) -> HashMap<String, String> {
     // A spent deadline must not issue requests whose answers are discarded.
@@ -177,7 +197,10 @@ async fn resolve_cards(
         return HashMap::new();
     }
     let reads = items.iter().map(|item| async move {
-        let mut view = read_payload(&item.msg_type, &item.content);
+        let mut view = views
+            .get(&item.message_id)
+            .cloned()
+            .expect("every fetched row was read once");
         inbound::hydrate_card(feishu, &mut view, &item.message_id, deadline).await;
         (item.message_id.clone(), view.body())
     });
@@ -197,6 +220,7 @@ struct Rows {
 fn render_rows(
     root: &str,
     items: &[FetchedItem],
+    views: &HashMap<String, InboundView>,
     names: &HashMap<String, String>,
     cards: &HashMap<String, String>,
     format_time: fn(i64) -> String,
@@ -208,10 +232,13 @@ fn render_rows(
     let total = items
         .iter()
         .filter(|item| {
-            item.message_id != root && read_payload(&item.msg_type, &item.content).origin != Origin::Ignored
+            item.message_id != root
+                && views
+                    .get(&item.message_id)
+                    .is_some_and(|view| view.origin != Origin::Ignored)
         })
         .count();
-    let roster = Roster::new(items, names, root);
+    let roster = Roster::new(items, views, names, root);
     let by_id: HashMap<&str, &FetchedItem> = items
         .iter()
         .map(|item| (item.message_id.as_str(), item))
@@ -220,6 +247,7 @@ fn render_rows(
         children: &children,
         root,
         items: &by_id,
+        views,
         roster: &roster,
         cards,
         format_time,
@@ -245,11 +273,12 @@ fn render_rows(
 fn render_message(
     root: &str,
     items: &[FetchedItem],
+    views: &HashMap<String, InboundView>,
     names: &HashMap<String, String>,
     cards: &HashMap<String, String>,
     format_time: fn(i64) -> String,
 ) -> Option<Vec<Block>> {
-    let rows = render_rows(root, items, names, cards, format_time)?;
+    let rows = render_rows(root, items, views, names, cards, format_time)?;
     let header = FORWARD_HEADER.chars().count();
     let plain_footer = count_marker(rows.total);
     // Two separators: header\nrows\nfooter.
@@ -296,6 +325,8 @@ struct Writer<'a> {
     /// Every fetched row by id: the reply marker's parent is looked up here,
     /// inside the response, never with another read (#1360).
     items: &'a HashMap<&'a str, &'a FetchedItem>,
+    /// Each row's payload, read once for the whole render (ADR-0131 §1).
+    views: &'a HashMap<String, InboundView>,
     roster: &'a Roster,
     cards: &'a HashMap<String, String>,
     format_time: fn(i64) -> String,
@@ -333,10 +364,15 @@ impl Writer<'_> {
         }
     }
 
-    /// A row's payload view with the card prose and mention names folded in —
-    /// everything its own line shows except the reply marker.
+    /// A row's payload view, cloned before the card prose and mention names are
+    /// folded in so the stored one stays untouched — everything its own line
+    /// shows except the reply marker.
     fn row_view(&self, item: &FetchedItem) -> InboundView {
-        let mut view = read_payload(&item.msg_type, &item.content);
+        let mut view = self
+            .views
+            .get(&item.message_id)
+            .cloned()
+            .expect("every fetched row was read once");
         if let Some(prose) = self.cards.get(&item.message_id) {
             view.blocks = vec![Block::Prose(prose.clone())];
         }
@@ -458,7 +494,12 @@ struct Roster {
 }
 
 impl Roster {
-    fn new(items: &[FetchedItem], names: &HashMap<String, String>, root: &str) -> Self {
+    fn new(
+        items: &[FetchedItem],
+        views: &HashMap<String, InboundView>,
+        names: &HashMap<String, String>,
+        root: &str,
+    ) -> Self {
         let mut by_row = HashMap::new();
         let mut named: HashMap<&str, String> = HashMap::new();
         let mut next = 0usize;
@@ -469,7 +510,10 @@ impl Roster {
                 continue;
             }
             // A notice emits no row and consumes no number (ADR-0131 §3).
-            if read_payload(&item.msg_type, &item.content).origin == Origin::Ignored {
+            if views
+                .get(&item.message_id)
+                .is_some_and(|view| view.origin == Origin::Ignored)
+            {
                 continue;
             }
             let label = if item.sender_type.as_deref() == Some("app") {
@@ -633,17 +677,31 @@ mod tests {
     }
 
     fn render(items: &[FetchedItem]) -> String {
-        render_rows("om_root", items, &HashMap::new(), &HashMap::new(), stamp)
-            .expect("the forward renders")
-            .lines
-            .join("\n")
+        render_rows(
+            "om_root",
+            items,
+            &read_rows(items),
+            &HashMap::new(),
+            &HashMap::new(),
+            stamp,
+        )
+        .expect("the forward renders")
+        .lines
+        .join("\n")
     }
 
     /// The whole message-level text: header, rows and footer.
     fn message(items: &[FetchedItem]) -> String {
         blocks_text(
-            &render_message("om_root", items, &HashMap::new(), &HashMap::new(), stamp)
-                .expect("the forward renders"),
+            &render_message(
+                "om_root",
+                items,
+                &read_rows(items),
+                &HashMap::new(),
+                &HashMap::new(),
+                stamp,
+            )
+            .expect("the forward renders"),
         )
     }
 
@@ -962,7 +1020,15 @@ mod tests {
             text("om_b", "om_root", "乙", "ou_b"),
         ];
         let names = HashMap::from([("ou_a".to_string(), "李明".to_string())]);
-        let rendered = render_rows("om_root", &items, &names, &HashMap::new(), stamp).unwrap();
+        let rendered = render_rows(
+            "om_root",
+            &items,
+            &read_rows(&items),
+            &names,
+            &HashMap::new(),
+            stamp,
+        )
+        .unwrap();
         assert_eq!(
             rendered.lines.iter().map(String::as_str).collect::<Vec<_>>(),
             vec!["[01-02 03:04] 李明: 甲", "[01-02 03:04] 成员 2: 乙"],
@@ -1152,7 +1218,17 @@ mod tests {
     #[test]
     fn a_forward_with_no_rows_degrades_to_none() {
         let items = vec![row("om_root", None, "merge_forward", "{}", "ou_root")];
-        assert!(render_rows("om_root", &items, &HashMap::new(), &HashMap::new(), stamp).is_none());
+        assert!(
+            render_rows(
+                "om_root",
+                &items,
+                &read_rows(&items),
+                &HashMap::new(),
+                &HashMap::new(),
+                stamp,
+            )
+            .is_none()
+        );
     }
 
     /// AC1/AC2 (#1360): a row whose `parent_id` names another row of the same
