@@ -777,6 +777,51 @@ mod tests {
         assert_eq!(render(&items), "[01-02 03:04] 成员 1: 第一条");
     }
 
+    /// A four-space-indented ``` inside an `md` fence is code, not a closer:
+    /// the fence stays open until the real closer, and the next row and footer
+    /// stay outside it (CommonMark's closing fence is indented at most three).
+    #[test]
+    fn an_indented_backtick_line_inside_a_fence_stays_code() {
+        use crate::feishu::card::sanitize::{closes_fence, opens_fence};
+
+        let md = "```\n    ```\ninner\n```";
+        let post = serde_json::json!({ "content": [[{ "tag": "md", "text": md }]] }).to_string();
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            row("om_post", Some("om_root"), "post", &post, "ou_a"),
+            text("om_next", "om_root", "后续", "ou_b"),
+        ];
+
+        let rendered = message(&items);
+        let mut open = None;
+        for line in rendered.lines() {
+            match open {
+                Some(run) if closes_fence(line, run) => open = None,
+                Some(_) => {}
+                None => {
+                    if let Some(run) = opens_fence(line)
+                        && !closes_fence(line, run)
+                    {
+                        open = Some(run);
+                    }
+                }
+            }
+        }
+        assert!(open.is_none(), "the real closer ends the block: {rendered}");
+        assert!(
+            rendered.contains("    ```"),
+            "the indented run stays code: {rendered}"
+        );
+        assert!(
+            rendered.contains("[01-02 03:04] 成员 2: 后续"),
+            "the next row is outside the fence: {rendered}"
+        );
+        assert!(
+            rendered.ends_with("（共 2 条）"),
+            "the footer is outside the fence: {rendered}"
+        );
+    }
+
     #[test]
     fn a_fenced_row_hoists_its_fence_to_column_zero() {
         // A depth-2 post child: its continuation indent is four spaces plus the
