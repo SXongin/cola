@@ -860,6 +860,25 @@ fn interactive_legacy_refs() {
     assert_eq!(keys, ["img_real"]);
 }
 
+/// §5.2 (#1355): the upgrade sentence only suppresses the illustration when it
+/// is the fallback copy's element text. The same sentence in the card's
+/// `title` is not prose the reader shows, so a real 1.0 image is kept.
+#[test]
+fn the_upgrade_phrase_in_a_title_keeps_the_real_image() {
+    let titled = read_payload(
+        "interactive",
+        r#"{"title":"请升级至最新版本客户端，以查看内容","elements":[[{"tag":"img","image_key":"img_real"}]]}"#,
+    );
+    let keys: Vec<&str> = titled.images.iter().map(|image| image.key.as_str()).collect();
+    assert_eq!(keys, ["img_real"]);
+
+    let fallback = read_payload("interactive", LEGACY_FALLBACK);
+    assert!(
+        fallback.images.is_empty(),
+        "the fallback copy's element text still suppresses the illustration"
+    );
+}
+
 /// An `interactive` with no readable shape — a keyless payload or unparseable
 /// content — is still view-eligible: the reader marks the shape `Origin::CardView`
 /// (ADR-0131 §1, §3), never because of a rendered string.
