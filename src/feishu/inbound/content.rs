@@ -381,18 +381,36 @@ fn collect_img_keys(value: &Value, out: &mut Vec<String>) {
 /// 2.0 body, alongside an "upgrade your client" illustration (§5.2, #1355).
 const UPGRADE_PLACEHOLDER_TEXT: &str = "请升级至最新版本客户端";
 
-/// Whether a raw payload carries the legacy upgrade-placeholder prose: pure,
-/// and it filters refs the message already carried rather than adding a read.
-fn carries_upgrade_placeholder(value: &Value) -> bool {
-    fn any_string_contains(value: &Value, needle: &str) -> bool {
-        match value {
-            Value::String(text) => text.contains(needle),
-            Value::Array(items) => items.iter().any(|item| any_string_contains(item, needle)),
-            Value::Object(map) => map.values().any(|item| any_string_contains(item, needle)),
-            _ => false,
+/// Whether the payload carries the legacy upgrade-placeholder prose in an
+/// element's own `text` field. The card's `title` is not prose the reader
+/// shows, so the same sentence there never suppresses a real image. Pure, and
+/// it filters refs the message already carried rather than adding a read.
+fn carries_upgrade_placeholder(payload: &Value) -> bool {
+    ["content", "content_v2", "elements"]
+        .iter()
+        .filter_map(|key| payload.get(*key))
+        .any(|root| element_text_contains(root, UPGRADE_PLACEHOLDER_TEXT))
+}
+
+/// Walk element containers, checking only an element's `text` value — never a
+/// `title` field, which is not the fallback copy's prose.
+fn element_text_contains(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(|item| element_text_contains(item, needle)),
+        Value::Object(map) => {
+            if map
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains(needle))
+            {
+                return true;
+            }
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "title")
+                .any(|(_, child)| element_text_contains(child, needle))
         }
+        _ => false,
     }
-    any_string_contains(value, UPGRADE_PLACEHOLDER_TEXT)
 }
 
 /// The files a payload carries (ADR-0131 §3): a `file` message's own key, and
