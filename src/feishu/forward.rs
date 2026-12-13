@@ -19,7 +19,9 @@
 use crate::feishu::Platform;
 use crate::feishu::card::sanitize::{closes_fence, opens_fence};
 use crate::feishu::client::FetchedItem;
-use crate::feishu::inbound::{self, Block, FORWARD_TEXT_CAP, MessageKind, Origin, Path, read_payload};
+use crate::feishu::inbound::{
+    self, Block, FORWARD_TEXT_CAP, InboundView, MessageKind, Origin, Path, read_payload,
+};
 use futures_util::future::join_all;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -184,8 +186,14 @@ fn render_rows(
         })
         .count();
     let roster = Roster::new(items, names, root);
+    let by_id: HashMap<&str, &FetchedItem> = items
+        .iter()
+        .map(|item| (item.message_id.as_str(), item))
+        .collect();
     let mut writer = Writer {
         children: &children,
+        root,
+        items: &by_id,
         roster: &roster,
         cards,
         format_time,
@@ -223,6 +231,10 @@ fn tree<'a>(root: &'a str, items: &'a [FetchedItem]) -> HashMap<&'a str, Vec<&'a
 /// and the caps that stop it.
 struct Writer<'a> {
     children: &'a HashMap<&'a str, Vec<&'a FetchedItem>>,
+    root: &'a str,
+    /// Every fetched row by id: the reply marker's parent is looked up here,
+    /// inside the response, never with another read (#1360).
+    items: &'a HashMap<&'a str, &'a FetchedItem>,
     roster: &'a Roster,
     cards: &'a HashMap<String, String>,
     format_time: fn(i64) -> String,
@@ -242,28 +254,94 @@ impl Writer<'_> {
                 self.truncated = true;
                 return;
             }
-            let mut view = read_payload(&item.msg_type, &item.content);
+            let mut view = self.row_view(item);
             // A notice is not user content: it emits no row (ADR-0131 §3).
             if view.origin == Origin::Ignored {
                 continue;
             }
-            let nested = view.kind == MessageKind::MergeForward;
-            if let Some(prose) = self.cards.get(&item.message_id) {
-                view.blocks = vec![Block::Prose(prose.clone())];
+            if let Some(reply) = self.reply_block(item) {
+                view.blocks.insert(0, reply);
             }
-            view.strip_mentions(&item.mentions, "");
-            let body = if nested && depth >= FORWARD_MAX_DEPTH {
-                DEEPER.to_string()
-            } else {
-                inbound::render(&view, Path::ForwardRow).text
-            };
+            let body = self.render_body(&view, depth);
             let stamp = item.create_time.map(self.format_time).unwrap_or_default();
             push_lines(&mut self.lines, &indent, &stamp, self.roster.label(item), &body);
             self.rendered += 1;
-            if nested && depth < FORWARD_MAX_DEPTH {
+            if view.kind == MessageKind::MergeForward && depth < FORWARD_MAX_DEPTH {
                 self.walk(&item.message_id, depth + 1);
             }
         }
+    }
+
+    /// A row's payload view with the card prose and mention names folded in —
+    /// everything its own line shows except the reply marker.
+    fn row_view(&self, item: &FetchedItem) -> InboundView {
+        let mut view = read_payload(&item.msg_type, &item.content);
+        if let Some(prose) = self.cards.get(&item.message_id) {
+            view.blocks = vec![Block::Prose(prose.clone())];
+        }
+        view.strip_mentions(&item.mentions, "");
+        view
+    }
+
+    fn render_body(&self, view: &InboundView, depth: usize) -> String {
+        if view.kind == MessageKind::MergeForward && depth >= FORWARD_MAX_DEPTH {
+            DEEPER.to_string()
+        } else {
+            inbound::render(view, Path::ForwardRow).text
+        }
+    }
+
+    /// A row's content without its reply marker — the excerpt source, so a
+    /// reply to a reply stays one level (ADR-0009's depth-1 scope).
+    fn content_body(&self, item: &FetchedItem, depth: usize) -> String {
+        self.render_body(&self.row_view(item), depth)
+    }
+
+    /// §4.4's marker, emitted only when the row's `parent_id` names another
+    /// row of this fetched tree. A missing row, the container root, or an
+    /// `Ignored` notice (which has no roster label) emits nothing — and every
+    /// case costs no read: the parent is right here in `items`.
+    fn reply_block(&self, item: &FetchedItem) -> Option<Block> {
+        let parent_id = item.parent_id.as_deref()?;
+        if parent_id == self.root {
+            return None;
+        }
+        let parent = *self.items.get(parent_id)?;
+        let name = self.roster.label_of(parent_id)?;
+        let excerpt = self
+            .content_body(parent, self.depth_of(parent_id))
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        Some(Block::Reply {
+            stamp: parent.create_time.map(self.format_time).unwrap_or_default(),
+            name: name.to_string(),
+            excerpt,
+        })
+    }
+
+    /// How deep a row renders: the nested forwards between it and the root,
+    /// with a root child at depth 0. A row whose `upper_message_id` the response
+    /// omitted attaches to the root, exactly as [`tree`] places it.
+    fn depth_of(&self, id: &str) -> usize {
+        let mut depth = 0;
+        let mut current = id;
+        let mut seen = HashSet::new();
+        while seen.insert(current) {
+            let Some(item) = self.items.get(current) else {
+                break;
+            };
+            let Some(parent) = item.upper_message_id.as_deref() else {
+                break;
+            };
+            if parent == self.root || !self.items.contains_key(parent) {
+                break;
+            }
+            depth += 1;
+            current = parent;
+        }
+        depth
     }
 }
 
@@ -361,6 +439,12 @@ impl Roster {
             .map(String::as_str)
             .expect("every rendered row carries a roster label")
     }
+
+    /// The label of a row by id, but only for a row that emits a line: the root
+    /// container and an `Ignored` notice have none (ADR-0131 §3, §4.4).
+    fn label_of(&self, id: &str) -> Option<&str> {
+        self.by_row.get(id).map(String::as_str)
+    }
 }
 
 /// Join the lines under [`FORWARD_TEXT_CAP`]. A cut tree keeps the end marker
@@ -413,6 +497,7 @@ mod tests {
         FetchedItem {
             message_id: id.into(),
             upper_message_id: parent.map(str::to_string),
+            parent_id: None,
             msg_type: msg_type.into(),
             content: content.into(),
             mentions: Vec::new(),
@@ -430,6 +515,12 @@ mod tests {
             &serde_json::json!({ "text": body }).to_string(),
             sender,
         )
+    }
+
+    fn reply(id: &str, parent: &str, body: &str, sender: &str, reply_to: &str) -> FetchedItem {
+        let mut item = text(id, parent, body, sender);
+        item.parent_id = Some(reply_to.into());
+        item
     }
 
     fn stamp(_ms: i64) -> String {
@@ -790,5 +881,229 @@ mod tests {
     fn a_forward_with_no_rows_degrades_to_none() {
         let items = vec![row("om_root", None, "merge_forward", "{}", "ou_root")];
         assert!(render_rows("om_root", &items, &HashMap::new(), &HashMap::new(), stamp).is_none());
+    }
+
+    /// AC1/AC2 (#1360): a row whose `parent_id` names another row of the same
+    /// fetched set carries one compact marker before its body — the parent's
+    /// stamp, the parent's roster label and its first rendered line — and the
+    /// parent's own row is untouched.
+    #[test]
+    fn a_reply_row_marks_its_parent_in_the_same_forward() {
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            text("om_a", "om_root", "现在支持了吗？", "ou_a"),
+            reply("om_b", "om_root", "支持了", "ou_b", "om_a"),
+        ];
+        assert_eq!(
+            render(&items),
+            concat!(
+                "[01-02 03:04] 成员 1: 现在支持了吗？\n",
+                "[01-02 03:04] 成员 2: ↪ 回复 [01-02 03:04] 成员 1: 现在支持了吗？\n",
+                "  支持了",
+            )
+        );
+    }
+
+    /// AC3 (#1360): a parent outside the fetched set emits no marker and no
+    /// extra read — the reply body alone still renders.
+    #[test]
+    fn a_reply_to_a_parent_outside_the_set_has_no_marker() {
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            reply("om_b", "om_root", "收到", "ou_b", "om_missing"),
+        ];
+        assert_eq!(render(&items), "[01-02 03:04] 成员 1: 收到");
+    }
+
+    /// The forward container is not a row, so replying to it is not a reply to
+    /// anything the transcript shows; an `Ignored` notice has no label either.
+    #[test]
+    fn a_reply_to_the_container_or_a_notice_has_no_marker() {
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            row(
+                "om_sys",
+                Some("om_root"),
+                "system",
+                r#"{"content":"{\"text\":\"群公告\"}"}"#,
+                "ou_sys",
+            ),
+            reply("om_b", "om_root", "收到", "ou_b", "om_root"),
+            reply("om_c", "om_root", "也收到", "ou_b", "om_sys"),
+        ];
+        assert_eq!(
+            render(&items),
+            concat!("[01-02 03:04] 成员 1: 收到\n", "[01-02 03:04] 成员 1: 也收到",)
+        );
+    }
+
+    /// §4.4's stamp comes from the parent's `create_time`; a parent without one
+    /// drops the `[…]` group instead of rendering empty brackets.
+    #[test]
+    fn a_reply_marker_omits_the_stamp_when_the_parent_has_none() {
+        let mut parent = text("om_a", "om_root", "父行", "ou_a");
+        parent.create_time = None;
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            parent,
+            reply("om_b", "om_root", "回复", "ou_a", "om_a"),
+        ];
+        assert_eq!(
+            render(&items),
+            concat!(
+                "成员 1: 父行\n",
+                "[01-02 03:04] 成员 1: ↪ 回复 成员 1: 父行\n",
+                "  回复",
+            )
+        );
+    }
+
+    /// AC (nested forwards, #1360): the rule and the indent are the writer's,
+    /// so a reply two levels deep is marked at that depth.
+    #[test]
+    fn a_nested_forwards_reply_uses_the_same_rule_and_indent() {
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            row("om_f1", Some("om_root"), "merge_forward", "{}", "ou_a"),
+            text("om_a", "om_f1", "父行", "ou_a"),
+            reply("om_b", "om_f1", "回复", "ou_a", "om_a"),
+        ];
+        assert_eq!(
+            render(&items),
+            concat!(
+                "[01-02 03:04] 成员 1: [合并转发]\n",
+                "  [01-02 03:04] 成员 1: 父行\n",
+                "  [01-02 03:04] 成员 1: ↪ 回复 [01-02 03:04] 成员 1: 父行\n",
+                "    回复",
+            )
+        );
+    }
+
+    /// ADR-0009's depth-1 scope: a reply to a reply quotes the parent's own
+    /// first line, not the parent's marker, so a chain never nests.
+    #[test]
+    fn a_reply_to_a_reply_does_not_nest_its_marker() {
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            text("om_a", "om_root", "原始", "ou_a"),
+            reply("om_b", "om_root", "一级回复", "ou_a", "om_a"),
+            reply("om_c", "om_root", "二级回复", "ou_a", "om_b"),
+        ];
+        assert_eq!(
+            render(&items),
+            concat!(
+                "[01-02 03:04] 成员 1: 原始\n",
+                "[01-02 03:04] 成员 1: ↪ 回复 [01-02 03:04] 成员 1: 原始\n",
+                "  一级回复\n",
+                "[01-02 03:04] 成员 1: ↪ 回复 [01-02 03:04] 成员 1: 一级回复\n",
+                "  二级回复",
+            )
+        );
+    }
+
+    /// AC4 (#1360): the marker is part of the row body, so a marked deep tree
+    /// is still cut at [`FORWARD_TEXT_CAP`] with the end marker's count of the
+    /// whole forward unchanged.
+    #[test]
+    fn a_marked_tree_keeps_the_caps_and_the_whole_row_count() {
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            row("om_f1", Some("om_root"), "merge_forward", "{}", "ou_a"),
+            row("om_f2", Some("om_f1"), "merge_forward", "{}", "ou_a"),
+            text("om_parent", "om_f2", "父", "ou_a"),
+            reply("om_reply", "om_f2", &"回".repeat(5000), "ou_a", "om_parent"),
+        ];
+        let rendered = render(&items);
+        assert!(rendered.chars().count() <= FORWARD_TEXT_CAP, "cap holds");
+        assert!(rendered.contains('↪'), "the marker is part of the cut tree");
+        assert!(
+            rendered.ends_with("（已截断，共 4 条）"),
+            "the count is every row, marked or not: {rendered}"
+        );
+    }
+
+    /// AC5 (#1360): the parent is inside the already-fetched set, so the marker
+    /// adds no `get_message` and no `user_name` call; a parent outside it adds
+    /// none either. The resolved name wins over the member index.
+    #[tokio::test]
+    async fn a_reply_marker_costs_no_extra_read() {
+        let mut platform = RecordingPlatform::new();
+        platform.user_names.insert("ou_a".into(), "李明".into());
+        let platform = Arc::new(platform);
+        let feishu: Arc<dyn Platform> = platform.clone();
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            text("om_a", "om_root", "父", "ou_a"),
+            reply("om_b", "om_root", "子", "ou_b", "om_a"),
+            reply("om_c", "om_root", "孤儿回复", "ou_b", "om_missing"),
+        ];
+        let rendered = render_forward(
+            &feishu,
+            "om_root",
+            &items,
+            Instant::now() + Duration::from_secs(2),
+            stamp,
+        )
+        .await
+        .expect("renders");
+        assert!(rendered.contains("↪ 回复 [01-02 03:04] 李明: 父"), "{rendered}");
+        assert_eq!(
+            platform.user_name_calls.lock().unwrap().clone(),
+            vec!["ou_a".to_string(), "ou_b".to_string()],
+            "one lookup per distinct sender, no lookup for the parent"
+        );
+        assert!(
+            platform.get_message_calls.lock().unwrap().is_empty(),
+            "the parent is in the fetched set"
+        );
+        assert!(
+            platform.card_view_reads.lock().unwrap().is_empty(),
+            "no card is involved"
+        );
+    }
+
+    /// §4.4: the excerpt is the parent's *rendered* body, so a card parent's
+    /// view prose is quoted rather than its raw JSON.
+    #[tokio::test]
+    async fn a_reply_marker_excerpts_the_parents_rendered_card_prose() {
+        let platform = Arc::new(RecordingPlatform::new());
+        platform.given_card_view(
+            "om_card",
+            serde_json::json!({
+                "schema": "2.0",
+                "body": { "elements": [
+                    { "tag": "markdown", "content": "卡片正文" }
+                ] }
+            }),
+        );
+        let feishu: Arc<dyn Platform> = platform.clone();
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            row(
+                "om_card",
+                Some("om_root"),
+                "interactive",
+                r#"{"json_card":"{\"schema\":\"2.0\",\"body\":{\"elements\":[]}}"}"#,
+                "ou_a",
+            ),
+            reply("om_b", "om_root", "看到了", "ou_b", "om_card"),
+        ];
+        let rendered = render_forward(
+            &feishu,
+            "om_root",
+            &items,
+            Instant::now() + Duration::from_secs(2),
+            stamp,
+        )
+        .await
+        .expect("renders");
+        assert!(
+            rendered.contains("↪ 回复 [01-02 03:04] 成员 1: [卡片] 卡片正文"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("json_card"),
+            "the marker never quotes raw JSON: {rendered}"
+        );
     }
 }

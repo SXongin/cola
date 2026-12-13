@@ -118,8 +118,6 @@ pub(crate) enum Origin {
 /// One block of a body (ADR-0131 §1, §4.1). Prose, code and rules are the
 /// shapes a `post` paragraph can take; markers are an attachment's position and
 /// the per-type labels; a reply is the marker a forward row carries (#1360).
-/// `Reply` has no production constructor until #1360; its render rule already
-/// lives here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Block {
     Prose(String),
@@ -129,7 +127,6 @@ pub(crate) enum Block {
     },
     Marker(String),
     Rule,
-    #[allow(dead_code)] // #1360 constructs it
     Reply {
         stamp: String,
         name: String,
@@ -142,6 +139,12 @@ impl Block {
         match self {
             Self::Prose(text) | Self::Marker(text) => text.clone(),
             Self::Rule => "---".to_string(),
+            // A parent without a `create_time` has no stamp: the marker drops
+            // the whole `[…]` group rather than emitting empty brackets
+            // (ADR-0131 §4.4).
+            Self::Reply { stamp, name, excerpt } if stamp.is_empty() => {
+                format!("↪ 回复 {name}: {excerpt}")
+            }
             Self::Reply { stamp, name, excerpt } => format!("↪ 回复 [{stamp}] {name}: {excerpt}"),
             Self::Code { lang, body } => {
                 let fence = "`".repeat(longest_backtick_run(body).max(2) + 1);

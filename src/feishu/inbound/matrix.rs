@@ -437,14 +437,38 @@ fn merge_forward_quoted() {
     );
 }
 
-#[test]
-fn merge_forward_row() {
-    expect_cell(
-        &merge_forward(),
-        Path::ForwardRow,
-        "[01-02 03:04] 成员 1: [合并转发]",
-        &[],
-        &[],
+/// §4.4 / §C's `merge_forward_row`: a nested forward rendered as a row carries
+/// its reply marker like any other row, then `[合并转发]` on the continuation
+/// line and its children one indent deeper (#1360).
+#[tokio::test]
+async fn merge_forward_row() {
+    let platform = Arc::new(crate::bridge::test_support::RecordingPlatform::new());
+    let feishu: Arc<dyn Platform> = platform;
+    let mut nested = fetched("om_f1", Some("om_root"), "merge_forward", "{}");
+    nested.parent_id = Some("om_a".into());
+    let items = vec![
+        fetched("om_root", None, "merge_forward", "{}"),
+        fetched("om_a", Some("om_root"), "text", r#"{"text":"父行"}"#),
+        nested,
+        fetched("om_f2", Some("om_f1"), "text", r#"{"text":"嵌套内容"}"#),
+    ];
+    let rendered = render_forward(
+        &feishu,
+        "om_root",
+        &items,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        |_| STAMP.to_string(),
+    )
+    .await
+    .expect("the transcript renders");
+    assert_eq!(
+        rendered,
+        concat!(
+            "[01-02 03:04] 成员 1: 父行\n",
+            "[01-02 03:04] 成员 1: ↪ 回复 [01-02 03:04] 成员 1: 父行\n",
+            "  [合并转发]\n",
+            "  [01-02 03:04] 成员 1: 嵌套内容",
+        )
     );
 }
 
@@ -891,15 +915,53 @@ fn direct_keeps_text_past_the_quote_cap() {
     );
 }
 
-/// §4.4's reply marker is #1360's: `FetchedItem` carries no `parent_id` today,
-/// so a reply renders as a plain row and the transcript has no marker line.
+/// §4.4 (#1360): a reply whose parent is another row of the same fetched set
+/// carries one compact marker line before its body — the parent's stamp through
+/// the rows' `format_time`, the parent's roster label, and the parent's first
+/// rendered line. The parent's own row is unchanged.
 #[tokio::test]
-async fn forward_reply_marker_absent() {
+async fn forward_reply_marker_present() {
     let platform = Arc::new(crate::bridge::test_support::RecordingPlatform::new());
     let feishu: Arc<dyn Platform> = platform;
     let items = vec![
         fetched("om_root", None, "merge_forward", "{}"),
-        fetched("om_reply", Some("om_root"), "text", r#"{"text":"收到"}"#),
+        fetched(
+            "om_a",
+            Some("om_root"),
+            "text",
+            r#"{"text":"现在 GitHub Copilot 支持最新的 6.3 Astra 了吗？"}"#,
+        ),
+        reply_fetched("om_b", Some("om_root"), "om_a", r#"{"text":"是的，支持了"}"#),
+    ];
+    let rendered = render_forward(
+        &feishu,
+        "om_root",
+        &items,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        |_| STAMP.to_string(),
+    )
+    .await
+    .expect("the transcript renders");
+    assert_eq!(
+        rendered,
+        concat!(
+            "[01-02 03:04] 成员 1: 现在 GitHub Copilot 支持最新的 6.3 Astra 了吗？\n",
+            "[01-02 03:04] 成员 1: ↪ 回复 [01-02 03:04] 成员 1: 现在 GitHub Copilot 支持最新的 6.3 Astra 了吗？\n",
+            "  是的，支持了",
+        )
+    );
+}
+
+/// §4.4 (#1360): a parent outside the fetched set emits no marker — the reply
+/// body still renders — and there is no extra read to find it: the mock's call
+/// counts are the same as a plain transcript's.
+#[tokio::test]
+async fn forward_reply_marker_absent_for_a_parent_outside_the_set() {
+    let platform = Arc::new(crate::bridge::test_support::RecordingPlatform::new());
+    let feishu: Arc<dyn Platform> = platform.clone();
+    let items = vec![
+        fetched("om_root", None, "merge_forward", "{}"),
+        reply_fetched("om_b", Some("om_root"), "om_missing", r#"{"text":"收到"}"#),
     ];
     let rendered = render_forward(
         &feishu,
@@ -911,16 +973,19 @@ async fn forward_reply_marker_absent() {
     .await
     .expect("the transcript renders");
     assert_eq!(rendered, "[01-02 03:04] 成员 1: 收到");
-    assert!(
-        !rendered.contains('↪'),
-        "the reply marker arrives with #1360: {rendered}"
+    assert_eq!(
+        platform.user_name_calls.lock().unwrap().clone(),
+        vec!["ou_sender".to_string()],
+        "only the reply row's own sender is looked up"
     );
+    assert!(platform.get_message_calls.lock().unwrap().is_empty());
 }
 
 fn fetched(id: &str, parent: Option<&str>, msg_type: &str, content: &str) -> FetchedItem {
     FetchedItem {
         message_id: id.into(),
         upper_message_id: parent.map(str::to_string),
+        parent_id: None,
         msg_type: msg_type.into(),
         content: content.into(),
         mentions: Vec::new(),
@@ -928,6 +993,14 @@ fn fetched(id: &str, parent: Option<&str>, msg_type: &str, content: &str) -> Fet
         sender_type: Some("user".into()),
         create_time: Some(0),
     }
+}
+
+/// A fetched text row that replies to `reply_to`; `parent` stays the forward
+/// tree's parent.
+fn reply_fetched(id: &str, parent: Option<&str>, reply_to: &str, content: &str) -> FetchedItem {
+    let mut item = fetched(id, parent, "text", content);
+    item.parent_id = Some(reply_to.into());
+    item
 }
 
 // --- exhaustiveness -------------------------------------------------------
@@ -1025,6 +1098,18 @@ fn a_block_renders_as_its_markdown() {
         view.body(),
         "第一段\n```rust\nfn main() {}\n```\n[图片]\n---\n↪ 回复 [01-02 03:04] 李明: 上一行"
     );
+}
+
+/// §4.4: a parent with no `create_time` has no stamp, so the marker drops the
+/// `[…]` group rather than emitting empty brackets.
+#[test]
+fn a_reply_without_a_stamp_omits_the_brackets() {
+    let block = Block::Reply {
+        stamp: String::new(),
+        name: "成员 1".into(),
+        excerpt: "上一行".into(),
+    };
+    assert_eq!(block.render(), "↪ 回复 成员 1: 上一行");
 }
 
 /// A fence is longer than any run inside it, so a body that already carries a

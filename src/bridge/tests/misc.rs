@@ -569,6 +569,7 @@ fn forward_item(
     crate::feishu::client::FetchedItem {
         message_id: id.into(),
         upper_message_id: parent.map(str::to_string),
+        parent_id: None,
         msg_type: msg_type.into(),
         content: content.into(),
         mentions: vec![],

@@ -1543,6 +1543,7 @@ mod tests {
         crate::feishu::client::FetchedItem {
             message_id: id.into(),
             upper_message_id: parent.map(str::to_string),
+            parent_id: None,
             msg_type: "text".into(),
             content: serde_json::json!({ "text": text }).to_string(),
             mentions: vec![],
