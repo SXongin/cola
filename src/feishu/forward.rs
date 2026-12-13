@@ -515,32 +515,69 @@ fn joined_len(lines: &[String]) -> usize {
 
 /// Join the rows under `budget`, the caller having already reserved the header
 /// and footer inside [`FORWARD_TEXT_CAP`]. When the tree was capped or the rows
-/// do not fit, the row it stopped in is truncated with `…`; the caller's footer
-/// says how many rows the whole forward holds.
+/// do not fit, the cut is construct-aware: outside a fence it stops mid-row
+/// with `…`; inside one it stops at the line boundary, emits the opener's
+/// closing run, then `…`, so the delivered text never ends inside an open
+/// fenced block (ADR-0131 §4.1, §4.3).
 fn assemble(lines: Vec<String>, budget: usize, truncated: bool) -> String {
     if !truncated && joined_len(&lines) <= budget {
         return lines.join("\n");
     }
     let mut out = String::new();
     let mut used = 0usize;
+    let mut open: Option<usize> = None;
     for line in lines {
         let separator = usize::from(!out.is_empty());
+        let closes = open.is_some_and(|run| closes_fence(&line, run));
+        // An opener we emit must keep room for the synthetic closer and cut
+        // mark; a line already inside a fence reserves the same room.
+        let opening = match open {
+            None => opens_fence(&line).filter(|run| !closes_fence(&line, *run)),
+            Some(_) => None,
+        };
+        let reserve = match (open, closes) {
+            (Some(run), false) => run + 3,
+            (None, _) if opening.is_some() => opening.unwrap_or_default() + 3,
+            _ => 0,
+        };
         let line_len = line.chars().count();
-        if used + separator + line_len <= budget {
+        if used + separator + line_len + reserve <= budget {
             if separator == 1 {
                 out.push('\n');
             }
             out.push_str(&line);
             used += separator + line_len;
+            if closes {
+                open = None;
+            } else if let Some(run) = opening {
+                open = Some(run);
+            }
             continue;
         }
-        // Stop mid-row: whatever fits of it, then `…`.
-        let room = budget.saturating_sub(used + separator + 1);
-        if room > 0 {
+        let Some(run) = open else {
+            // Never emit half an opener: stop at the line boundary instead.
+            if opening.is_some() {
+                break;
+            }
+            // Outside a fence, stop mid-row with the cut mark.
+            let room = budget.saturating_sub(used + separator + 1);
+            if room > 0 {
+                if separator == 1 {
+                    out.push('\n');
+                }
+                out.extend(line.chars().take(room));
+                out.push('…');
+            }
+            break;
+        };
+        // Inside a fence, close the opener's run before the cut mark.
+        let need = separator + run + 3;
+        if used + need <= budget {
             if separator == 1 {
                 out.push('\n');
             }
-            out.extend(line.chars().take(room));
+            out.push_str(&"`".repeat(run));
+            out.push('\n');
             out.push('…');
         }
         break;
@@ -768,6 +805,53 @@ mod tests {
                 "[01-02 03:04] 成员 2: 第二条\n",
                 "（共 2 条）",
             )
+        );
+    }
+
+    /// §4.1/§4.3: a cap cut that lands inside a hoisted fence closes it with
+    /// the opener's run before the `…`, so a following (quoted) reply can never
+    /// be swallowed into an open code block.
+    #[test]
+    fn a_cut_inside_a_fence_closes_it() {
+        use crate::feishu::card::sanitize::{closes_fence, opens_fence};
+
+        let long = "x".repeat(FORWARD_TEXT_CAP + 500);
+        let fenced = format!("```text\n{long}\n```");
+        let post = serde_json::json!({
+            "content": [[{ "tag": "md", "text": fenced }]]
+        })
+        .to_string();
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            row("om_f1", Some("om_root"), "merge_forward", "{}", "ou_a"),
+            row("om_f2", Some("om_f1"), "merge_forward", "{}", "ou_a"),
+            row("om_post", Some("om_f2"), "post", &post, "ou_a"),
+            text("om_next", "om_root", "后续", "ou_b"),
+        ];
+        let rendered = message(&items);
+        assert!(
+            rendered.chars().count() <= FORWARD_TEXT_CAP,
+            "cap holds including header and footer: {}",
+            rendered.chars().count()
+        );
+        let mut open = None;
+        for line in rendered.lines() {
+            match open {
+                Some(run) if closes_fence(line, run) => open = None,
+                Some(_) => {}
+                None => {
+                    if let Some(run) = opens_fence(line)
+                        && !closes_fence(line, run)
+                    {
+                        open = Some(run);
+                    }
+                }
+            }
+        }
+        assert!(open.is_none(), "the cut fence is closed: {rendered}");
+        assert!(
+            rendered.ends_with("（已截断，共 4 条）"),
+            "the footer is intact: {rendered}"
         );
     }
 
