@@ -481,8 +481,10 @@ fn interactive_inline_row() {
     );
 }
 
-/// ADR-0131 §6: a rendered card view's prose leads with the literal `[卡片] `,
-/// applied where the view folds into the body so every path inherits it.
+/// ADR-0131 §6: a rendered card view leads with the literal `[卡片] `, applied
+/// where the view folds into the body so every path inherits it. A prose that
+/// opens a fenced block takes the label on its own line instead
+/// (`interactive_view_leading_fence_keeps_column_zero`).
 #[test]
 fn interactive_view_direct() {
     expect_cell(
