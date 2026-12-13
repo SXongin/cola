@@ -2135,13 +2135,18 @@ pub(super) fn delegation_input(input: &serde_json::Value) -> String {
 /// A **skill** call's raw output: an adapter may wrap the loaded skill content in
 /// a `<skill_content …>` envelope, which the card unwraps. Any other shape passes
 /// through unchanged.
+///
+/// The body is authored **Markdown**, not literal tool output, so it uses
+/// [`BodyStyle::Markdown`]: its headings and lists render the way the
+/// loaded-skill fold renders them (`skill.rs`), and the heading rule that keeps
+/// a script comment literal (#1068) never turns the skill into source.
 pub(super) fn skill_output(output: &str) -> (Option<String>, BodyStyle, String) {
     if output.starts_with("<skill_content ")
         && let Some(body) = parse_skill_envelope(output)
     {
-        return (None, BodyStyle::Auto, body);
+        return (None, BodyStyle::Markdown, body);
     }
-    (None, BodyStyle::Auto, output.to_string())
+    (None, BodyStyle::Markdown, output.to_string())
 }
 
 /// The plan surface's output: the neutral [`TodoList`] parsed from the call's
@@ -5611,7 +5616,10 @@ boom
 
     /// #202: a `skill` output is a `<skill_content>` XML envelope; the panel
     /// shows the skill's instructions alone (the sampled `<skill_files>` list is
-    /// a file inventory the reader can't use).
+    /// a file inventory the reader can't use). The body is authored **Markdown**,
+    /// not literal tool output, so its headings render instead of tripping the
+    /// heading fence (#1068) — the same treatment `skill.rs` gives the
+    /// loaded-skill fold.
     #[test]
     fn skill_output_strips_the_envelope_and_file_list() {
         let raw = "\
@@ -5647,15 +5655,41 @@ Relative paths in this skill (e.g., scripts/, reference/) are relative to this b
         };
         let (header, style, body) = format_tool_output(&skill(raw), raw);
         assert_eq!(header, None, "the input names the skill");
-        assert_eq!(style, BodyStyle::Auto);
+        assert_eq!(style, BodyStyle::Markdown);
         assert!(body.contains("Do the work."), "content kept: {body:?}");
         assert!(!body.contains("<skill_content"), "wrapper stripped: {body:?}");
         assert!(!body.contains("skill_files"), "file list stripped: {body:?}");
         assert!(!body.contains("other.md"), "sampled files stripped: {body:?}");
+        // A raw (unenveloped) body is authored Markdown too, not literal
+        // output: the heading fence must not turn it into source.
+        let (_, raw_style, _) =
+            format_tool_output(&skill("# Plain skill\n\nUse it."), "# Plain skill\n\nUse it.");
+        assert_eq!(raw_style, BodyStyle::Markdown);
         // An empty envelope is stripped too, never leaked raw.
         let empty_raw = "<skill_content name=\"x\">\n</skill_content>";
         let (_, _, empty) = format_tool_output(&skill(empty_raw), empty_raw);
         assert_eq!(empty, "");
+    }
+
+    /// A skill's body is authored Markdown, so the card renders its headings
+    /// instead of fencing the whole body as literal output (#1068).
+    #[test]
+    fn a_skill_body_renders_as_markdown_not_a_code_block() {
+        let content = "<skill_content name=\"m15\">\n# Skill: m15\n\nUse `cargo fmt`.\n</skill_content>";
+        let mut tool = ToolPanel::for_test(
+            "skill",
+            ToolStatus::Completed,
+            Some(json!({"name": "m15"})),
+            Some(content),
+        );
+        tool.call.kind = ToolKind::Other;
+        tool.call.detail = ToolDetail::Skill;
+        let md = panel_md(tool);
+        assert!(md.contains("# Skill: m15"), "the heading survives: {md}");
+        assert!(
+            !md.contains("```\n# Skill: m15"),
+            "the body is not fenced as literal output: {md}"
+        );
     }
 
     /// #202: a `websearch` output is a JSON result envelope. The panel shows a
@@ -10359,7 +10393,7 @@ excerpt two";
                     Some("<skill_content name=\"m15\">\n# Body\n</skill_content>"),
                 ),
                 "🧩 m15",
-                Some((None, BodyStyle::Auto, "# Body")),
+                Some((None, BodyStyle::Markdown, "# Body")),
                 54,
             ),
             (
