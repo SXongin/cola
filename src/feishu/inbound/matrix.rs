@@ -1069,6 +1069,46 @@ fn direct_keeps_text_past_the_quote_cap() {
     );
 }
 
+/// §4.1/§4.3: a quote's 2000-character cap must not cut a generated
+/// `code_block` fence open. The closer lands before the cap, so the caller's
+/// `\n\n` and the reply are never swallowed into the block.
+#[test]
+fn a_quoted_code_block_closes_at_the_quote_cap() {
+    use crate::feishu::card::sanitize::{closes_fence, opens_fence};
+
+    let code = "x".repeat(QUOTE_TEXT_CAP + 500);
+    let view = read_payload(
+        "post",
+        &json!({ "content_v2": [[{ "tag": "code_block", "language": "rust", "text": code }]] }).to_string(),
+    );
+    let rendered = render(&view, Path::Quoted);
+    let quoted = rendered
+        .text
+        .strip_prefix("[引用消息]:\n")
+        .expect("the quote carries its path prefix");
+    assert!(
+        quoted.chars().count() <= QUOTE_TEXT_CAP,
+        "the body stays within the cap: {}",
+        quoted.chars().count()
+    );
+    let mut open = None;
+    for line in quoted.lines() {
+        match open {
+            Some(run) if closes_fence(line, run) => open = None,
+            Some(_) => {}
+            None => {
+                if let Some(run) = opens_fence(line)
+                    && !closes_fence(line, run)
+                {
+                    open = Some(run);
+                }
+            }
+        }
+    }
+    assert!(open.is_none(), "the quoted cut closes the fence: {quoted}");
+    assert!(quoted.ends_with("```"), "the closer is present: {quoted}");
+}
+
 /// §4.4 (#1360): a reply whose parent is another row of the same fetched set
 /// carries one compact marker line before its body — the parent's stamp through
 /// the rows' `format_time`, the parent's roster label, and the parent's first
