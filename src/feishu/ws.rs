@@ -244,10 +244,16 @@ async fn connect_and_listen(
 /// the gate-before-fetch order is directly testable: a denied message must never
 /// fetch its file, its card view, or its forward tree. A system notice never
 /// reaches either step — no prompt text and no reply (ADR-0131 §3).
+///
+/// The pre-hydration strip happened in `handle_binary_frame` for the text the
+/// gate reads; hydration replaces those blocks (card prose or transcript), so
+/// the same mention metadata is applied again before the final render.
 async fn deliver_message(
     sink: &dyn EventSink,
     feishu: &Arc<dyn Platform>,
     mut incoming: crate::bridge::IncomingMessage,
+    mentions: &[crate::feishu::event::Mention],
+    bot_open_id: &str,
 ) {
     if incoming
         .view
@@ -273,6 +279,9 @@ async fn deliver_message(
         tokio::time::Instant::now() + inbound::FORWARD_FETCH_BUDGET,
     )
     .await;
+    // Hydration replaced the blocks (card prose or transcript), so apply the
+    // message's mention names to the final view before it reaches the prompt.
+    view.strip_mentions(mentions, bot_open_id);
     let rendered = inbound::render(view, Path::Direct);
     incoming.text = rendered.text;
     let attachments =
@@ -781,11 +790,15 @@ async fn handle_binary_frame(
                 tracing::info!("WS event: type=im.message.receive_v1");
 
                 let mut view = inbound::read_payload(&msg_data.message_type, &msg_data.content);
+                let bot_id = if msg_data.mentions.is_empty() {
+                    String::new()
+                } else {
+                    state.bot_open_id(feishu).await.unwrap_or_default()
+                };
                 // Replace @mention placeholders (`@_user_N`) with real names so the
                 // AI sees who was referenced; the bot's own mention is dropped.
                 // Feishu otherwise leaks opaque `@_user_1` tokens into the prompt.
                 if !msg_data.mentions.is_empty() {
-                    let bot_id = state.bot_open_id(feishu).await.unwrap_or_default();
                     if let Some(eid) = event_id.as_deref()
                         && is_mentioned(&msg_data.mentions, &bot_id)
                     {
@@ -821,6 +834,7 @@ async fn handle_binary_frame(
                 let parent_id = msg_data.parent_id.clone();
                 let sink = sink.clone();
                 let feishu = feishu.clone();
+                let mentions = msg_data.mentions.clone();
                 tokio::spawn(
                     async move {
                         deliver_message(
@@ -839,6 +853,8 @@ async fn handle_binary_frame(
                                 omitted: Vec::new(),
                                 requester_open_id: sender_open_id,
                             },
+                            &mentions,
+                            &bot_id,
                         )
                         .await;
                     }
@@ -1591,6 +1607,8 @@ mod tests {
                 omitted: Vec::new(),
                 requester_open_id: Some("ou_1".into()),
             },
+            &[],
+            "",
         )
         .await;
 
@@ -1634,6 +1652,8 @@ mod tests {
                 omitted: Vec::new(),
                 requester_open_id: Some("ou_1".into()),
             },
+            &[],
+            "",
         )
         .await;
 
@@ -1669,6 +1689,8 @@ mod tests {
                 omitted: Vec::new(),
                 requester_open_id: Some("ou_1".into()),
             },
+            &[],
+            "",
         )
         .await;
 
@@ -1719,6 +1741,8 @@ mod tests {
                 omitted: Vec::new(),
                 requester_open_id: Some("ou_1".into()),
             },
+            &[],
+            "",
         )
         .await;
 
@@ -1736,6 +1760,66 @@ mod tests {
             platform.card_view_reads.lock().unwrap().clone(),
             vec!["om_card".to_string()],
             "one view read, after admission"
+        );
+    }
+
+    /// A directly received card's rendered prose carries `@_user_N`; the
+    /// post-hydration strip applies the message mentions so the token becomes
+    /// `@名字` instead of reaching the prompt (ADR-0131 §3).
+    #[tokio::test]
+    async fn a_direct_card_view_replaces_mentions_after_hydration() {
+        use crate::bridge::test_support::RecordingPlatform;
+
+        let platform = Arc::new(RecordingPlatform::new());
+        platform.given_card_view(
+            "om_card",
+            serde_json::json!({
+                "schema": "2.0",
+                "body": { "elements": [
+                    { "tag": "markdown", "content": "@_user_1 看这里" }
+                ] }
+            }),
+        );
+        let feishu: Arc<dyn Platform> = platform.clone();
+        let text = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let sink = TextSink {
+            admits: true,
+            text: text.clone(),
+        };
+        let view = inbound::read_payload("interactive", r#"{"json_card":"{}"}"#);
+        let mentions = vec![crate::feishu::event::Mention {
+            key: Some("@_user_1".into()),
+            id: Some(crate::feishu::event::MentionId {
+                open_id: Some("ou_li".into()),
+            }),
+            name: Some("李明".into()),
+        }];
+
+        deliver_message(
+            &sink,
+            &feishu,
+            crate::bridge::IncomingMessage {
+                message_id: "om_card".into(),
+                chat_id: "oc_1".into(),
+                chat_type: "p2p".into(),
+                thread_id: None,
+                parent_id: None,
+                view: Some(view),
+                text: inbound::UNREADABLE.into(),
+                images: Vec::new(),
+                files: Vec::new(),
+                omitted: Vec::new(),
+                requester_open_id: Some("ou_1".into()),
+            },
+            &mentions,
+            "ou_bot",
+        )
+        .await;
+
+        assert_eq!(
+            text.lock().await.as_deref(),
+            Some("[卡片] @李明 看这里"),
+            "the hydrated card prose learns the mention name"
         );
     }
 
@@ -1777,6 +1861,8 @@ mod tests {
                 omitted: Vec::new(),
                 requester_open_id: Some("ou_1".into()),
             },
+            &[],
+            "",
         )
         .await;
 
@@ -1830,6 +1916,8 @@ mod tests {
                 omitted: Vec::new(),
                 requester_open_id: Some("ou_1".into()),
             },
+            &[],
+            "",
         )
         .await;
 
@@ -2052,7 +2140,7 @@ async fn a_denied_message_is_not_downloaded() {
         admits: false,
         delivered: delivered.clone(),
     };
-    deliver_message(&denied, &feishu, incoming()).await;
+    deliver_message(&denied, &feishu, incoming(), &[], "").await;
     assert!(
         platform.download_file_calls.lock().unwrap().is_empty(),
         "a denied message must never download its attachments"
@@ -2068,7 +2156,7 @@ async fn a_denied_message_is_not_downloaded() {
         admits: true,
         delivered: delivered.clone(),
     };
-    deliver_message(&allowed, &feishu, incoming()).await;
+    deliver_message(&allowed, &feishu, incoming(), &[], "").await;
     assert_eq!(
         platform.download_file_calls.lock().unwrap().clone(),
         vec![("om_1".to_string(), "fk".to_string(), "a.pdf".to_string())]
