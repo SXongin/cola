@@ -182,7 +182,6 @@ impl<'a> MakeVisitor<tracing_subscriber::fmt::format::Writer<'a>> for MirrorFiel
 /// stack is `jiff`, so this is the one adapter between them. The format
 /// matches `ChronoLocal::rfc_3339` (`%Y-%m-%dT%H:%M:%S%.f%:z`) so existing log
 /// lines keep their shape.
-#[derive(Clone, Copy)]
 struct LocalRfc3339;
 
 impl tracing_subscriber::fmt::time::FormatTime for LocalRfc3339 {
@@ -213,16 +212,15 @@ where
     // would disagree with both the card clocks (also `jiff::ZonedDateTime`)
     // and the daily rotation date — the log file's day would start at 08:00
     // Beijing.
-    let timer = LocalRfc3339;
     let file_layer = tracing_subscriber::fmt::layer()
         .with_writer(file)
         .with_ansi(false)
-        .with_timer(timer);
+        .with_timer(LocalRfc3339);
     let mirror_layer = mirror.map(|writer| {
         tracing_subscriber::fmt::layer()
             .with_writer(writer)
             .with_ansi(true)
-            .with_timer(timer)
+            .with_timer(LocalRfc3339)
             .fmt_fields(MirrorFields::default())
     });
     tracing_subscriber::registry()
@@ -824,17 +822,6 @@ mod tests {
         assert!(recent.exists(), "recent file kept");
     }
 
-    /// Two `fmt` layers must not share their span-fields extension.
-    ///
-    /// `tracing-subscriber` stores a span's formatted prefix in a span
-    /// extension keyed by `FormattedFields<N>` — the FIELD formatter type, not
-    /// the layer. Two layers that format fields with the same type share one
-    /// extension, so every `Span::record` (the `session`/`chat`/`topic` fills
-    /// in `bridge::span`) is appended once per layer and each line's prefix
-    /// prints its fields twice:
-    /// `turn{session=ses_x session=ses_x chat=oc_x chat=oc_x}`. Single-layer
-    /// tests never see it; it fires exactly when stdout is a real terminal,
-    /// because only then does the mirror layer exist.
     #[test]
     fn the_log_timer_stamps_local_rfc_3339() {
         use tracing_subscriber::fmt::time::FormatTime;
@@ -854,6 +841,17 @@ mod tests {
         );
     }
 
+    /// Two `fmt` layers must not share their span-fields extension.
+    ///
+    /// `tracing-subscriber` stores a span's formatted prefix in a span
+    /// extension keyed by `FormattedFields<N>` — the FIELD formatter type, not
+    /// the layer. Two layers that format fields with the same type share one
+    /// extension, so every `Span::record` (the `session`/`chat`/`topic` fills
+    /// in `bridge::span`) is appended once per layer and each line's prefix
+    /// prints its fields twice:
+    /// `turn{session=ses_x session=ses_x chat=oc_x chat=oc_x}`. Single-layer
+    /// tests never see it; it fires exactly when stdout is a real terminal,
+    /// because only then does the mirror layer exist.
     #[test]
     fn a_mirror_layer_does_not_double_the_span_fields() {
         // A second, never-installed dispatcher keeps the callsite interest
