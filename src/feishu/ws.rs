@@ -1596,7 +1596,7 @@ mod tests {
 
         assert_eq!(
             text.lock().await.as_deref(),
-            Some("[01-02 03:04] 成员 1: 第一条\n[01-02 03:04] 成员 1: 继续")
+            Some("[合并转发]\n[01-02 03:04] 成员 1: 第一条\n[01-02 03:04] 成员 1: 继续\n（共 2 条）")
         );
         assert_eq!(
             platform.get_message_calls.lock().unwrap().clone(),
@@ -1787,7 +1787,7 @@ mod tests {
         );
         assert_eq!(
             text.lock().await.as_deref(),
-            Some("[01-02 03:04] 成员 1: 第一条"),
+            Some("[合并转发]\n[01-02 03:04] 成员 1: 第一条\n（共 1 条）"),
             "the handler reads the hydrated transcript"
         );
         assert_eq!(

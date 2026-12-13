@@ -452,22 +452,26 @@ async fn merge_forward_row() {
         nested,
         fetched("om_f2", Some("om_f1"), "text", r#"{"text":"嵌套内容"}"#),
     ];
-    let rendered = render_forward(
-        &feishu,
-        "om_root",
-        &items,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-        |_| STAMP.to_string(),
-    )
-    .await
-    .expect("the transcript renders");
+    let rendered = transcript(
+        &render_forward(
+            &feishu,
+            "om_root",
+            &items,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            |_| STAMP.to_string(),
+        )
+        .await
+        .expect("the transcript renders"),
+    );
     assert_eq!(
         rendered,
         concat!(
+            "[合并转发]\n",
             "[01-02 03:04] 成员 1: 父行\n",
             "[01-02 03:04] 成员 1: ↪ 回复 [01-02 03:04] 成员 1: 父行\n",
             "  [合并转发]\n",
-            "  [01-02 03:04] 成员 1: 嵌套内容",
+            "  [01-02 03:04] 成员 1: 嵌套内容\n",
+            "（共 3 条）",
         )
     );
 }
@@ -933,21 +937,25 @@ async fn forward_reply_marker_present() {
         ),
         reply_fetched("om_b", Some("om_root"), "om_a", r#"{"text":"是的，支持了"}"#),
     ];
-    let rendered = render_forward(
-        &feishu,
-        "om_root",
-        &items,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-        |_| STAMP.to_string(),
-    )
-    .await
-    .expect("the transcript renders");
+    let rendered = transcript(
+        &render_forward(
+            &feishu,
+            "om_root",
+            &items,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            |_| STAMP.to_string(),
+        )
+        .await
+        .expect("the transcript renders"),
+    );
     assert_eq!(
         rendered,
         concat!(
+            "[合并转发]\n",
             "[01-02 03:04] 成员 1: 现在 GitHub Copilot 支持最新的 6.3 Astra 了吗？\n",
             "[01-02 03:04] 成员 1: ↪ 回复 [01-02 03:04] 成员 1: 现在 GitHub Copilot 支持最新的 6.3 Astra 了吗？\n",
-            "  是的，支持了",
+            "  是的，支持了\n",
+            "（共 2 条）",
         )
     );
 }
@@ -963,22 +971,29 @@ async fn forward_reply_marker_absent_for_a_parent_outside_the_set() {
         fetched("om_root", None, "merge_forward", "{}"),
         reply_fetched("om_b", Some("om_root"), "om_missing", r#"{"text":"收到"}"#),
     ];
-    let rendered = render_forward(
-        &feishu,
-        "om_root",
-        &items,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-        |_| STAMP.to_string(),
-    )
-    .await
-    .expect("the transcript renders");
-    assert_eq!(rendered, "[01-02 03:04] 成员 1: 收到");
+    let rendered = transcript(
+        &render_forward(
+            &feishu,
+            "om_root",
+            &items,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            |_| STAMP.to_string(),
+        )
+        .await
+        .expect("the transcript renders"),
+    );
+    assert_eq!(rendered, "[合并转发]\n[01-02 03:04] 成员 1: 收到\n（共 1 条）");
     assert_eq!(
         platform.user_name_calls.lock().unwrap().clone(),
         vec!["ou_sender".to_string()],
         "only the reply row's own sender is looked up"
     );
     assert!(platform.get_message_calls.lock().unwrap().is_empty());
+}
+
+/// The whole message-level transcript text: header, rows and footer.
+fn transcript(blocks: &[Block]) -> String {
+    blocks.iter().map(Block::render).collect::<Vec<_>>().join("\n")
 }
 
 fn fetched(id: &str, parent: Option<&str>, msg_type: &str, content: &str) -> FetchedItem {

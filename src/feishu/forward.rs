@@ -7,6 +7,9 @@
 //! One renderer serves both paths. The tree is rebuilt from
 //! `upper_message_id`; each row is one `[MM-DD HH:MM] 名字: 首行` line with
 //! continuation lines indented two spaces, nested forwards indented two more.
+//! A message-level transcript opens with `[合并转发]` and ends with `（共 N 条）`
+//! (or `（已截断，共 N 条）`); a nested forward rendered as a row keeps only its
+//! marker line (ADR-0131 §4.5).
 //! Attachments are text markers only — nothing inside a forward is downloaded
 //! (ADR-0009 amendment): `[图片]` / `[文件: name]`.
 //!
@@ -43,14 +46,29 @@ const NAME_LOOKUP_BUDGET: Duration = Duration::from_millis(500);
 /// children.
 const DEEPER: &str = "[合并转发（更深，已省略）]";
 
+/// What a message-level forward opens with (ADR-0131 §4.5). A nested forward
+/// rendered as a row keeps only its `read_payload` marker and never this
+/// message-level header/footer.
+const FORWARD_HEADER: &str = "[合并转发]";
+
 /// The end marker a cut transcript carries; `N` is the forward's whole row
 /// count, so the model knows how much it is missing.
 fn end_marker(total: usize) -> String {
     format!("（已截断，共 {total} 条）")
 }
 
-/// Render a forward's subtree as prompt text, or `None` when it has no rows to
-/// render (the caller keeps its `[合并转发]` placeholder).
+/// The footer a complete transcript carries (ADR-0131 §4.5).
+fn count_marker(total: usize) -> String {
+    format!("（共 {total} 条）")
+}
+
+/// Render a message-level forward's subtree as prompt blocks, or `None` when
+/// it has no rows to render (the caller keeps its `[合并转发]` placeholder).
+///
+/// A successful tree is the header marker, one prose block of rows, and the
+/// count footer; an empty or failed tree returns `None`, so no header/footer is
+/// added (ADR-0131 §4.5). The whole text, header and footer included, stays
+/// within [`FORWARD_TEXT_CAP`].
 ///
 /// `deadline` bounds every read this makes; `format_time` turns a row's
 /// `create_time` (epoch ms) into the `MM-DD HH:MM` stamp, injected so tests do
@@ -61,9 +79,9 @@ pub(crate) async fn render_forward(
     items: &[FetchedItem],
     deadline: Instant,
     format_time: fn(i64) -> String,
-) -> Option<String> {
+) -> Option<Vec<Block>> {
     let (names, cards) = prefetch(feishu, root_message_id, items, deadline).await;
-    render_rows(root_message_id, items, &names, &cards, format_time)
+    render_message(root_message_id, items, &names, &cards, format_time)
 }
 
 /// The `MM-DD HH:MM` stamp in the machine's local time — the same clock the
@@ -166,15 +184,23 @@ async fn resolve_cards(
     join_all(reads).await.into_iter().collect()
 }
 
-/// The pure half: rebuild the tree and write it under the caps. Split out so
-/// the nesting, labels and truncation are decided without any I/O.
+/// The rows a message-level forward renders, before its header and footer.
+struct Rows {
+    lines: Vec<String>,
+    total: usize,
+    truncated: bool,
+}
+
+/// The pure row writer: rebuild the tree and write it under the row/char caps.
+/// Split out so nesting, labels and truncation are decided without any I/O;
+/// [`render_message`] adds the message-level header and footer.
 fn render_rows(
     root: &str,
     items: &[FetchedItem],
     names: &HashMap<String, String>,
     cards: &HashMap<String, String>,
     format_time: fn(i64) -> String,
-) -> Option<String> {
+) -> Option<Rows> {
     let children = tree(root, items);
     if children.is_empty() {
         return None;
@@ -205,7 +231,42 @@ fn render_rows(
     if writer.lines.is_empty() {
         return None;
     }
-    Some(assemble(writer.lines, total, writer.truncated))
+    Some(Rows {
+        lines: writer.lines,
+        total,
+        truncated: writer.truncated,
+    })
+}
+
+/// The message-level render (ADR-0131 §4.5): `[合并转发]` as a marker block,
+/// the rows as one prose block, and the count footer as a marker block. The
+/// whole text — header, rows and footer — stays within [`FORWARD_TEXT_CAP`],
+/// and the footer is never cut: the row budget is what shrinks.
+fn render_message(
+    root: &str,
+    items: &[FetchedItem],
+    names: &HashMap<String, String>,
+    cards: &HashMap<String, String>,
+    format_time: fn(i64) -> String,
+) -> Option<Vec<Block>> {
+    let rows = render_rows(root, items, names, cards, format_time)?;
+    let header = FORWARD_HEADER.chars().count();
+    let plain_footer = count_marker(rows.total);
+    // Two separators: header\nrows\nfooter.
+    let fixed = header + 2;
+    let plain_budget = FORWARD_TEXT_CAP.saturating_sub(fixed + plain_footer.chars().count());
+    let truncated = rows.truncated || joined_len(&rows.lines) > plain_budget;
+    let footer = if truncated {
+        end_marker(rows.total)
+    } else {
+        plain_footer
+    };
+    let budget = FORWARD_TEXT_CAP.saturating_sub(fixed + footer.chars().count());
+    Some(vec![
+        Block::Marker(FORWARD_HEADER.to_string()),
+        Block::Prose(assemble(rows.lines, budget, truncated)),
+        Block::Marker(footer),
+    ])
 }
 
 /// Group rows by their parent. A row naming a parent the response did not
@@ -447,21 +508,25 @@ impl Roster {
     }
 }
 
-/// Join the lines under [`FORWARD_TEXT_CAP`]. A cut tree keeps the end marker
-/// on its own line and truncates the row it stopped in with `…`.
-fn assemble(lines: Vec<String>, total: usize, truncated: bool) -> String {
-    let length = lines.iter().map(|line| line.chars().count()).sum::<usize>() + lines.len().saturating_sub(1);
-    if !truncated && length <= FORWARD_TEXT_CAP {
+/// The character length of the joined rows, separators included.
+fn joined_len(lines: &[String]) -> usize {
+    lines.iter().map(|line| line.chars().count()).sum::<usize>() + lines.len().saturating_sub(1)
+}
+
+/// Join the rows under `budget`, the caller having already reserved the header
+/// and footer inside [`FORWARD_TEXT_CAP`]. When the tree was capped or the rows
+/// do not fit, the row it stopped in is truncated with `…`; the caller's footer
+/// says how many rows the whole forward holds.
+fn assemble(lines: Vec<String>, budget: usize, truncated: bool) -> String {
+    if !truncated && joined_len(&lines) <= budget {
         return lines.join("\n");
     }
-    let marker = end_marker(total);
-    let allowed = FORWARD_TEXT_CAP.saturating_sub(marker.chars().count() + 1);
     let mut out = String::new();
     let mut used = 0usize;
     for line in lines {
         let separator = usize::from(!out.is_empty());
         let line_len = line.chars().count();
-        if used + separator + line_len <= allowed {
+        if used + separator + line_len <= budget {
             if separator == 1 {
                 out.push('\n');
             }
@@ -470,7 +535,7 @@ fn assemble(lines: Vec<String>, total: usize, truncated: bool) -> String {
             continue;
         }
         // Stop mid-row: whatever fits of it, then `…`.
-        let room = allowed.saturating_sub(used + separator + 1);
+        let room = budget.saturating_sub(used + separator + 1);
         if room > 0 {
             if separator == 1 {
                 out.push('\n');
@@ -480,10 +545,6 @@ fn assemble(lines: Vec<String>, total: usize, truncated: bool) -> String {
         }
         break;
     }
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    out.push_str(&marker);
     out
 }
 
@@ -528,7 +589,22 @@ mod tests {
     }
 
     fn render(items: &[FetchedItem]) -> String {
-        render_rows("om_root", items, &HashMap::new(), &HashMap::new(), stamp).expect("the forward renders")
+        render_rows("om_root", items, &HashMap::new(), &HashMap::new(), stamp)
+            .expect("the forward renders")
+            .lines
+            .join("\n")
+    }
+
+    /// The whole message-level text: header, rows and footer.
+    fn message(items: &[FetchedItem]) -> String {
+        blocks_text(
+            &render_message("om_root", items, &HashMap::new(), &HashMap::new(), stamp)
+                .expect("the forward renders"),
+        )
+    }
+
+    fn blocks_text(blocks: &[Block]) -> String {
+        blocks.iter().map(Block::render).collect::<Vec<_>>().join("\n")
     }
 
     #[test]
@@ -644,7 +720,7 @@ mod tests {
         for n in 0..32 {
             items.push(text(&format!("om_{n}"), "om_root", "一条", "ou_a"));
         }
-        let rendered = render(&items);
+        let rendered = message(&items);
         assert_eq!(
             rendered.lines().filter(|line| line.contains("一条")).count(),
             FORWARD_MAX_ITEMS
@@ -666,10 +742,33 @@ mod tests {
                 "ou_a",
             ));
         }
-        let rendered = render(&items);
-        assert!(rendered.chars().count() <= FORWARD_TEXT_CAP, "cap holds");
+        let rendered = message(&items);
+        assert!(
+            rendered.chars().count() <= FORWARD_TEXT_CAP,
+            "cap holds including header and footer"
+        );
         assert!(rendered.contains('…'), "the cut row is marked: {rendered}");
         assert!(rendered.ends_with("（已截断，共 3 条）"));
+    }
+
+    /// §4.5: a successful message-level forward opens `[合并转发]` on its own
+    /// line and ends with the count footer; the whole text stays inside the cap.
+    #[test]
+    fn a_message_level_forward_has_a_header_and_a_count_footer() {
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            text("om_a", "om_root", "第一条", "ou_a"),
+            text("om_b", "om_root", "第二条", "ou_b"),
+        ];
+        assert_eq!(
+            message(&items),
+            concat!(
+                "[合并转发]\n",
+                "[01-02 03:04] 成员 1: 第一条\n",
+                "[01-02 03:04] 成员 2: 第二条\n",
+                "（共 2 条）",
+            )
+        );
     }
 
     #[test]
@@ -703,7 +802,7 @@ mod tests {
         let names = HashMap::from([("ou_a".to_string(), "李明".to_string())]);
         let rendered = render_rows("om_root", &items, &names, &HashMap::new(), stamp).unwrap();
         assert_eq!(
-            rendered.lines().collect::<Vec<_>>(),
+            rendered.lines.iter().map(String::as_str).collect::<Vec<_>>(),
             vec!["[01-02 03:04] 李明: 甲", "[01-02 03:04] 成员 2: 乙"],
             "an unresolvable sender falls back to its stable member index"
         );
@@ -755,15 +854,17 @@ mod tests {
             text("om_b", "om_root", "乙", "ou_a"),
             text("om_c", "om_root", "丙", "ou_b"),
         ];
-        let rendered = render_forward(
-            &feishu,
-            "om_root",
-            &items,
-            Instant::now() + Duration::from_secs(2),
-            stamp,
-        )
-        .await
-        .expect("renders");
+        let rendered = blocks_text(
+            &render_forward(
+                &feishu,
+                "om_root",
+                &items,
+                Instant::now() + Duration::from_secs(2),
+                stamp,
+            )
+            .await
+            .expect("renders"),
+        );
         assert_eq!(
             platform.user_name_calls.lock().unwrap().clone(),
             vec!["ou_a".to_string(), "ou_b".to_string()],
@@ -786,15 +887,17 @@ mod tests {
             text("om_a", "om_root", "甲", "ou_a"),
         ];
         let started = std::time::Instant::now();
-        let rendered = render_forward(
-            &feishu,
-            "om_root",
-            &items,
-            Instant::now() + Duration::from_secs(2),
-            stamp,
-        )
-        .await
-        .expect("renders");
+        let rendered = blocks_text(
+            &render_forward(
+                &feishu,
+                "om_root",
+                &items,
+                Instant::now() + Duration::from_secs(2),
+                stamp,
+            )
+            .await
+            .expect("renders"),
+        );
         assert!(rendered.contains("成员 1: 甲"), "{rendered}");
         assert!(
             started.elapsed() < Duration::from_secs(2),
@@ -827,17 +930,24 @@ mod tests {
                 "ou_a",
             ),
         ];
-        let rendered = render_forward(
-            &feishu,
-            "om_root",
-            &items,
-            Instant::now() + Duration::from_secs(2),
-            stamp,
-        )
-        .await
-        .expect("renders");
+        let rendered = blocks_text(
+            &render_forward(
+                &feishu,
+                "om_root",
+                &items,
+                Instant::now() + Duration::from_secs(2),
+                stamp,
+            )
+            .await
+            .expect("renders"),
+        );
         assert_eq!(
-            rendered, "[01-02 03:04] 成员 1: [卡片] 卡片正文",
+            rendered,
+            concat!(
+                "[合并转发]\n",
+                "[01-02 03:04] 成员 1: [卡片] 卡片正文\n",
+                "（共 1 条）",
+            ),
             "the row carries the rendered view behind §6's label"
         );
         assert_eq!(
@@ -1013,8 +1123,11 @@ mod tests {
             text("om_parent", "om_f2", "父", "ou_a"),
             reply("om_reply", "om_f2", &"回".repeat(5000), "ou_a", "om_parent"),
         ];
-        let rendered = render(&items);
-        assert!(rendered.chars().count() <= FORWARD_TEXT_CAP, "cap holds");
+        let rendered = message(&items);
+        assert!(
+            rendered.chars().count() <= FORWARD_TEXT_CAP,
+            "cap holds including header and footer"
+        );
         assert!(rendered.contains('↪'), "the marker is part of the cut tree");
         assert!(
             rendered.ends_with("（已截断，共 4 条）"),
@@ -1037,15 +1150,17 @@ mod tests {
             reply("om_b", "om_root", "子", "ou_b", "om_a"),
             reply("om_c", "om_root", "孤儿回复", "ou_b", "om_missing"),
         ];
-        let rendered = render_forward(
-            &feishu,
-            "om_root",
-            &items,
-            Instant::now() + Duration::from_secs(2),
-            stamp,
-        )
-        .await
-        .expect("renders");
+        let rendered = blocks_text(
+            &render_forward(
+                &feishu,
+                "om_root",
+                &items,
+                Instant::now() + Duration::from_secs(2),
+                stamp,
+            )
+            .await
+            .expect("renders"),
+        );
         assert!(rendered.contains("↪ 回复 [01-02 03:04] 李明: 父"), "{rendered}");
         assert_eq!(
             platform.user_name_calls.lock().unwrap().clone(),
@@ -1088,15 +1203,17 @@ mod tests {
             ),
             reply("om_b", "om_root", "看到了", "ou_b", "om_card"),
         ];
-        let rendered = render_forward(
-            &feishu,
-            "om_root",
-            &items,
-            Instant::now() + Duration::from_secs(2),
-            stamp,
-        )
-        .await
-        .expect("renders");
+        let rendered = blocks_text(
+            &render_forward(
+                &feishu,
+                "om_root",
+                &items,
+                Instant::now() + Duration::from_secs(2),
+                stamp,
+            )
+            .await
+            .expect("renders"),
+        );
         assert!(
             rendered.contains("↪ 回复 [01-02 03:04] 成员 1: [卡片] 卡片正文"),
             "{rendered}"
