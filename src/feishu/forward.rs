@@ -342,15 +342,21 @@ impl Writer<'_> {
         };
         let indent = "  ".repeat(depth);
         for item in rows {
+            // A notice is not user content: it is classified before the cap,
+            // so it neither consumes a slot nor marks the tree truncated
+            // (ADR-0131 §3, §4.5).
+            if self
+                .views
+                .get(&item.message_id)
+                .is_some_and(|view| view.origin == Origin::Ignored)
+            {
+                continue;
+            }
             if self.rendered >= FORWARD_MAX_ITEMS {
                 self.truncated = true;
                 return;
             }
             let mut view = self.row_view(item);
-            // A notice is not user content: it emits no row (ADR-0131 §3).
-            if view.origin == Origin::Ignored {
-                continue;
-            }
             if let Some(reply) = self.reply_block(item) {
                 view.blocks.insert(0, reply);
             }
@@ -830,6 +836,48 @@ mod tests {
         assert!(
             rendered.ends_with("（已截断，共 32 条）"),
             "the marker counts the whole forward: {rendered}"
+        );
+    }
+
+    /// A trailing notice neither consumes a row slot nor truncates: exactly 30
+    /// visible rows followed by `system` keep the plain footer, while a 31st
+    /// visible row still cuts (ADR-0131 §3, §4.5).
+    #[test]
+    fn a_trailing_notice_does_not_truncate_the_row_cap() {
+        let mut items = vec![row("om_root", None, "merge_forward", "{}", "ou_root")];
+        for n in 0..30 {
+            items.push(text(&format!("om_{n}"), "om_root", "一条", "ou_a"));
+        }
+        items.push(row(
+            "om_sys",
+            Some("om_root"),
+            "system",
+            r#"{"content":"{\"text\":\"群公告\"}"}"#,
+            "ou_sys",
+        ));
+        let rendered = message(&items);
+        assert_eq!(
+            rendered.lines().filter(|line| line.contains("一条")).count(),
+            FORWARD_MAX_ITEMS
+        );
+        assert!(
+            rendered.ends_with("（共 30 条）"),
+            "a trailing notice adds no cut: {rendered}"
+        );
+        assert!(!rendered.contains("已截断"), "{rendered}");
+
+        let mut items = vec![row("om_root", None, "merge_forward", "{}", "ou_root")];
+        for n in 0..31 {
+            items.push(text(&format!("om_{n}"), "om_root", "一条", "ou_a"));
+        }
+        let rendered = message(&items);
+        assert_eq!(
+            rendered.lines().filter(|line| line.contains("一条")).count(),
+            FORWARD_MAX_ITEMS
+        );
+        assert!(
+            rendered.ends_with("（已截断，共 31 条）"),
+            "a 31st visible row still cuts: {rendered}"
         );
     }
 
