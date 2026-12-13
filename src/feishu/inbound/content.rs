@@ -334,9 +334,11 @@ fn payload_images(payload: &Value, kind: MessageKind) -> Vec<ImageRef> {
             .map(|key| vec![key.to_string()])
             .unwrap_or_default(),
         MessageKind::Post => img_keys(payload),
-        // The legacy fallback copy's `img` is the upgrade illustration, not the
-        // card the user sees, so it never becomes a ref (ADR-0131 §5.2, #1355).
-        MessageKind::Interactive if !carries_upgrade_placeholder(payload) => img_keys(payload),
+        // Only the legacy 1.0 fallback copy's `img` is the upgrade
+        // illustration, not the card the user sees; an inline wrapper is the
+        // user's typed text, so its images are always real (ADR-0131 §5.2,
+        // #1355).
+        MessageKind::Interactive if !is_legacy_fallback(payload) => img_keys(payload),
         _ => Vec::new(),
     };
     keys.into_iter()
@@ -384,15 +386,16 @@ fn collect_img_keys(value: &Value, out: &mut Vec<String>) {
 /// 2.0 body, alongside an "upgrade your client" illustration (§5.2, #1355).
 const UPGRADE_PLACEHOLDER_TEXT: &str = "请升级至最新版本客户端";
 
-/// Whether the payload carries the legacy upgrade-placeholder prose in an
-/// element's own `text` field. The card's `title` is not prose the reader
-/// shows, so the same sentence there never suppresses a real image. Pure, and
-/// it filters refs the message already carried rather than adding a read.
-fn carries_upgrade_placeholder(payload: &Value) -> bool {
-    ["content", "content_v2", "elements"]
-        .iter()
-        .filter_map(|key| payload.get(*key))
-        .any(|root| element_text_contains(root, UPGRADE_PLACEHOLDER_TEXT))
+/// Whether the payload is Feishu's legacy 1.0 fallback copy: it has the
+/// `elements` shape and an element's own `text` carries the upgrade sentence.
+/// The filter is scoped to that shape — an inline `content`/`content_v2`
+/// wrapper is the user's typed text, and a card's `title` is not prose, so
+/// neither suppresses a real image. Pure, and it filters refs the message
+/// already carried rather than adding a read (§5.2, #1355).
+fn is_legacy_fallback(payload: &Value) -> bool {
+    payload
+        .get("elements")
+        .is_some_and(|elements| element_text_contains(elements, UPGRADE_PLACEHOLDER_TEXT))
 }
 
 /// Walk element containers, checking only an element's `text` value — never a
