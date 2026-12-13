@@ -295,14 +295,6 @@ fn render_message(
     } else {
         (plain, plain_footer)
     };
-    if let Some(run) = assembled.open {
-        let closer = "`".repeat(run);
-        debug_assert_eq!(
-            assembled.text.lines().last().map(str::trim),
-            Some(closer.as_str()),
-            "a reported open fence is closed on its own last line"
-        );
-    }
     Some(vec![
         Block::Marker(FORWARD_HEADER.to_string()),
         Block::Prose(assembled.text),
@@ -570,13 +562,10 @@ impl Roster {
     }
 }
 
-/// What the row assembler produced: the text, the fence it had to close
-/// synthetically (if any), and whether it dropped a line.
+/// What the row assembler produced: the fence-balanced text and whether it
+/// dropped a line.
 struct Assembled {
     text: String,
-    /// The fence the assembler closed on the rows' behalf. The returned text
-    /// always ends outside it; `None` means the rows ended balanced.
-    open: Option<usize>,
     /// A line or part of one was dropped (`…`, a mid-fence close, or an opener
     /// that never fit), so a plain footer would be misleading.
     cut: bool,
@@ -671,7 +660,7 @@ fn assemble(lines: &[String], budget: usize) -> Assembled {
         }
         out.push_str(&"`".repeat(run));
     }
-    Assembled { text: out, open, cut }
+    Assembled { text: out, cut }
 }
 
 #[cfg(test)]
