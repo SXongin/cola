@@ -301,6 +301,64 @@ async fn reply_to_a_card_quotes_the_rendered_body() {
     assert_eq!(*platform.card_view_reads.lock().unwrap(), vec!["om_card_parent"]);
 }
 
+/// A quoted CardKit message's rendered prose carries `@_user_N`; the quote path
+/// strips mentions after hydration, so the fetched prose learns the name
+/// instead of leaking the token (ADR-0131 §3).
+#[tokio::test]
+async fn a_quoted_card_view_replaces_mentions_after_hydration() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    let prompt_calls = backend.prompt_calls.clone();
+    let platform = Arc::new(RecordingPlatform::new());
+    platform.quoted_messages.lock().unwrap().insert(
+        "om_card_parent".into(),
+        crate::feishu::client::FeishuMessage {
+            msg_type: "interactive".into(),
+            content: r#"{"json_card":"{\"schema\":\"2.0\",\"body\":{\"id\":\"_1\",\"property\":{\"elements\":[]}}}"}"#.into(),
+            mentions: vec![crate::feishu::event::Mention {
+                key: Some("@_user_1".into()),
+                id: Some(crate::feishu::event::MentionId {
+                    open_id: Some("ou_li".into()),
+                }),
+                name: Some("李明".into()),
+            }],
+            items: vec![],
+        },
+    );
+    platform.given_card_view(
+        "om_card_parent",
+        serde_json::json!({
+            "schema": "2.0",
+            "body": { "elements": [
+                { "tag": "markdown", "content": "@_user_1 看这里" }
+            ] }
+        }),
+    );
+    let app = Arc::new(App::new(cfg, Arc::new(backend), platform).unwrap());
+
+    app.handle_message(crate::bridge::IncomingMessage {
+        message_id: "msg_reply".into(),
+        chat_id: "chat_1".into(),
+        chat_type: "p2p".into(),
+        thread_id: None,
+        parent_id: Some("om_card_parent".into()),
+        view: None,
+        text: "继续".into(),
+        images: vec![],
+        files: vec![],
+        omitted: vec![],
+        requester_open_id: Some(TEST_HOST.into()),
+    })
+    .await;
+
+    assert_eq!(
+        *prompt_calls.lock().await,
+        vec!["[引用消息]:\n[卡片] @李明 看这里\n\n继续".to_string()]
+    );
+}
+
 /// A quoted card's image is attached, not merely marked: the `[图片]` marker and
 /// a prompt attachment must agree (#1302's image criterion). The rendered view
 /// is the only place a 2.0 card's `img_key` lives.
