@@ -2147,7 +2147,7 @@ pub(super) fn delegation_input(input: &serde_json::Value) -> String {
 /// The body is authored **Markdown**, not literal tool output, so it uses
 /// [`BodyStyle::Markdown`]: its headings and lists render the way the
 /// loaded-skill fold renders them (`skill.rs`), and the heading rule that keeps
-/// a script comment literal never turns the skill into source.
+/// a script comment literal never turns the skill into source (#1068).
 pub(super) fn skill_output(output: &str) -> (Option<String>, BodyStyle, String) {
     if output.starts_with("<skill_content ")
         && let Some(body) = parse_skill_envelope(output)
@@ -5685,7 +5685,7 @@ boom
     /// shows the skill's instructions alone (the sampled `<skill_files>` list is
     /// a file inventory the reader can't use). The body is authored **Markdown**,
     /// not literal tool output, so its headings render instead of tripping the
-    /// heading fence — the same treatment `skill.rs` gives the
+    /// heading fence (#1068) — the same treatment `skill.rs` gives the
     /// loaded-skill fold.
     #[test]
     fn skill_output_strips_the_envelope_and_file_list() {
@@ -7961,7 +7961,7 @@ LSP errors detected in a.rs, please fix:
 
     /// A body line that Feishu reads as an ATX heading would render bold and
     /// larger — exactly what a script comment or a log line must not do — so it
-    /// fences the body instead.
+    /// fences the body instead (#1068).
     #[test]
     fn needs_code_block_flags_a_markdown_heading() {
         assert!(needs_code_block("build\n# Results\nok"));
@@ -9307,7 +9307,7 @@ Report
     }
 
     /// A command that spans lines is a script, so it renders as a fenced
-    /// `bash` block: Feishu does not reliably parse a multi-line inline
+    /// `bash` block (#1068): Feishu does not reliably parse a multi-line inline
     /// span, and a `#` comment line would otherwise become a heading. The
     /// `📁`/`📝` lines stay outside the fence, and a single-line command keeps
     /// its inline span.
@@ -9361,7 +9361,7 @@ Report
     }
 
     /// A script that itself carries a ``` run must still close: the fence grows
-    /// past the inner run, and the pre-clip reserve accounts for it.
+    /// past the inner run, and the pre-clip reserve accounts for it (#1068).
     #[test]
     fn a_multiline_command_carrying_a_fence_keeps_a_longer_closing_fence() {
         let script = format!(
@@ -9390,7 +9390,7 @@ Report
 
     /// A huge cwd/description must not starve the script: the suffix sits
     /// outside the fence, so the panel's clamp can cut it, and the body keeps a
-    /// floor instead of collapsing to `…`.
+    /// floor instead of collapsing to `…` (#1068).
     #[test]
     fn a_huge_command_suffix_still_shows_the_script() {
         let script = "set -e\n# keep me\nrg pattern src";
@@ -10145,7 +10145,7 @@ excerpt two";
     }
 
     /// A command output whose line would become a heading is fenced, while
-    /// ordinary short output stays Markdown. The same rule reaches the
+    /// ordinary short output stays Markdown (#1068). The same rule reaches the
     /// Host Terminal Card's log through the shared block.
     #[test]
     fn a_command_output_with_a_heading_line_fences() {
