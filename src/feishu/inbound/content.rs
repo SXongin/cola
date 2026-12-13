@@ -43,10 +43,8 @@ pub(super) fn read_post(payload: Option<&Value>) -> InboundView {
 
 /// A `post` body (ADR-0131 §3): the title first as its own line, then one
 /// block per outer row of the one representation the payload walks
-/// (`content_v2` over `content`). `md` passes through verbatim; a `code_block`
-/// is a [`Block::Code`] so the renderer sizes its fence; `hr` is a
-/// [`Block::Rule`]. The top-level `files[]` markers are appended by the caller,
-/// after every paragraph.
+/// (`content_v2` over `content`). The top-level `files[]` markers are appended
+/// by the caller, after every paragraph.
 fn post_blocks(payload: &Value) -> Vec<Block> {
     let mut blocks = Vec::new();
     if let Some(title) = payload.get("title").and_then(Value::as_str) {
@@ -55,19 +53,24 @@ fn post_blocks(payload: &Value) -> Vec<Block> {
             blocks.push(Block::Prose(title.to_string()));
         }
     }
-    if let Some(source) = payload.get("content_v2").or_else(|| payload.get("content")) {
-        match source {
-            Value::Array(rows) => {
-                for row in rows {
-                    blocks.extend(row_blocks(row));
-                }
-            }
-            // A single row is still one paragraph, not a dropped payload.
-            Value::Object(_) => blocks.extend(row_blocks(source)),
-            _ => {}
-        }
-    }
+    blocks.extend(content_blocks(payload));
     blocks
+}
+
+/// The paragraphs of a card-shaped body, with no title: one block per outer row
+/// of the one representation the payload walks (`content_v2` over `content`).
+/// Shared by `post` and the inline `interactive` wrapper, which are the same
+/// rows (ADR-0131 §3).
+fn content_blocks(payload: &Value) -> Vec<Block> {
+    let Some(source) = payload.get("content_v2").or_else(|| payload.get("content")) else {
+        return Vec::new();
+    };
+    match source {
+        Value::Array(rows) => rows.iter().flat_map(row_blocks).collect(),
+        // A single row is still one paragraph, not a dropped payload.
+        Value::Object(_) => row_blocks(source),
+        _ => Vec::new(),
+    }
 }
 
 /// One outer row of a `post`: its inline runs concatenate in order, so a
@@ -203,13 +206,22 @@ pub(super) fn read_interactive(payload: Option<&Value>) -> InboundView {
     let card = payload.get("json_card").is_some() || payload.get("elements").is_some();
     let inline = payload.get("content_v2").is_some() || payload.get("content").is_some();
     let text = card_text(payload);
+    let readable = text.is_some() || !files.is_empty();
     // An inline wrapper with no readable text and no file carries nothing the
     // prompt can use, so its *shape* still waits for the rendered view; the
-    // body stays the same `[其他消息]` marker.
-    let (origin, blocks) = if card || !inline || (text.is_none() && files.is_empty()) {
+    // body stays the same `[其他消息]` marker. A readable inline wrapper is the
+    // user's typed text, read block-aware like a `post` body but with no title
+    // line (ADR-0131 §3, §5.1).
+    let (origin, blocks) = if card || !inline || !readable {
         (Origin::CardView, vec![Block::Marker(UNREADABLE.to_string())])
     } else {
-        (Origin::InlineCard, text_or_files_or_placeholder(text, &files))
+        let mut blocks = content_blocks(payload);
+        if blocks.is_empty() {
+            // A shape the row walker does not know still keeps its text.
+            blocks.push(Block::Prose(text.unwrap_or_default()));
+        }
+        blocks.extend(file_markers(&files));
+        (Origin::InlineCard, blocks)
     };
     view(MessageKind::Interactive, origin, blocks)
         .with_images(payload_images(payload, MessageKind::Interactive))
@@ -298,19 +310,8 @@ fn collect_text(value: &Value, out: &mut String) {
     }
 }
 
-/// A card-shaped payload's body when no rendered view is due: its own text,
-/// else one marker per file, else the placeholder.
-fn text_or_files_or_placeholder(text: Option<String>, files: &[FileRef]) -> Vec<Block> {
-    match text {
-        Some(text) => vec![Block::Prose(text)],
-        None if !files.is_empty() => file_markers(files),
-        None => vec![Block::Marker(UNREADABLE.to_string())],
-    }
-}
-
 /// One `[文件: name]` marker per file — ADR-0131 §3's line per `files[]` entry,
-/// appended after a rich-text body and the whole body of a text-less inline
-/// card.
+/// appended after a rich-text or inline body.
 fn file_markers(files: &[FileRef]) -> Vec<Block> {
     files
         .iter()
