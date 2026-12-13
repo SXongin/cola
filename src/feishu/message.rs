@@ -518,8 +518,8 @@ mod tests {
             mention("@_user_2", "ou_li", "李明"),
         ];
         assert_eq!(
-            replace_mentions(text, &mentions, "ou_bot").trim_start(),
-            "你好 @李明 请 review"
+            replace_mentions(text, &mentions, "ou_bot"),
+            " 你好 @李明 请 review"
         );
     }
 
@@ -541,10 +541,7 @@ mod tests {
     fn replace_mentions_handles_bot_only_message() {
         let text = "@_user_1 你能做什么？";
         let mentions = vec![mention("@_user_1", "ou_bot", "cola")];
-        assert_eq!(
-            replace_mentions(text, &mentions, "ou_bot").trim_start(),
-            "你能做什么？"
-        );
+        assert_eq!(replace_mentions(text, &mentions, "ou_bot"), " 你能做什么？");
     }
 
     #[test]

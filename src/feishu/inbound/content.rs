@@ -388,35 +388,43 @@ fn collect_img_keys(value: &Value, out: &mut Vec<String>) {
 const UPGRADE_PLACEHOLDER_TEXT: &str = "请升级至最新版本客户端";
 
 /// Whether the payload is Feishu's legacy 1.0 fallback copy: it has the
-/// `elements` shape and an element's own `text` carries the upgrade sentence.
-/// The filter is scoped to that shape — an inline `content`/`content_v2`
-/// wrapper is the user's typed text, and a card's `title` is not prose, so
-/// neither suppresses a real image. Pure, and it filters refs the message
-/// already carried rather than adding a read (§5.2, #1355).
+/// `elements` shape and the placeholder sentence is its **only** non-empty
+/// element-level text. A real 1.0 card that also carries its own prose is not
+/// the fallback and keeps its image. The filter never reads a `title`; an
+/// inline `content`/`content_v2` wrapper is not this shape. Pure, and it
+/// filters refs the message already carried rather than adding a read (§5.2,
+/// #1355).
 fn is_legacy_fallback(payload: &Value) -> bool {
-    payload
-        .get("elements")
-        .is_some_and(|elements| element_text_contains(elements, UPGRADE_PLACEHOLDER_TEXT))
+    let Some(elements) = payload.get("elements") else {
+        return false;
+    };
+    let mut texts = Vec::new();
+    element_texts(elements, &mut texts);
+    texts.len() == 1 && texts[0].contains(UPGRADE_PLACEHOLDER_TEXT)
 }
 
-/// Walk element containers, checking only an element's `text` value — never a
-/// `title` field, which is not the fallback copy's prose.
-fn element_text_contains(value: &Value, needle: &str) -> bool {
+/// Collect every non-empty element-level `text` value under `elements`, never a
+/// `title` string.
+fn element_texts<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
     match value {
-        Value::Array(items) => items.iter().any(|item| element_text_contains(item, needle)),
-        Value::Object(map) => {
-            if map
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.contains(needle))
-            {
-                return true;
+        Value::Array(items) => {
+            for item in items {
+                element_texts(item, out);
             }
-            map.iter()
-                .filter(|(key, _)| key.as_str() != "title")
-                .any(|(_, child)| element_text_contains(child, needle))
         }
-        _ => false,
+        Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
+                out.push(text);
+            }
+            for (key, child) in map {
+                if key != "title" {
+                    element_texts(child, out);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

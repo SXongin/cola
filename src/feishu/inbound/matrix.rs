@@ -880,6 +880,19 @@ fn the_upgrade_phrase_in_a_title_keeps_the_real_image() {
     );
 }
 
+/// §5.2 (#1355): a real 1.0 card may quote the upgrade sentence as its own
+/// prose; only a payload whose *sole* non-empty element text is the sentence is
+/// the fallback. The card's own second text keeps the image.
+#[test]
+fn a_real_1_0_card_with_its_own_prose_keeps_its_image() {
+    let view = read_payload(
+        "interactive",
+        r#"{"elements":[[{"tag":"img","image_key":"img_real"},{"tag":"text","text":"请升级至最新版本客户端，以查看内容"},{"tag":"text","text":"作者自己的说明"}]]}"#,
+    );
+    let keys: Vec<&str> = view.images.iter().map(|image| image.key.as_str()).collect();
+    assert_eq!(keys, ["img_real"]);
+}
+
 /// §5.2 (#1355): an inline wrapper is the user's typed text, not the legacy
 /// fallback copy — a real image stays a ref even when the prose carries the
 /// upgrade sentence.
@@ -974,6 +987,11 @@ fn a_card_view_keeps_its_file_markers() {
         "schema": "2.0",
         "body": { "elements": [ { "tag": "markdown", "content": "卡片正文" } ] }
     })));
+    assert_eq!(
+        view.body().matches("[文件: a.txt]").count(),
+        1,
+        "a successful view appends the marker exactly once"
+    );
     expect_cell(
         &view,
         Path::Direct,
@@ -997,8 +1015,31 @@ fn a_card_view_keeps_its_file_markers() {
     );
 }
 
-/// §3/§4.1: mention cleanup trims a block's leading edge but keeps a trailing
-/// run — two spaces before the join separator are a CommonMark hard break.
+/// §5.1: a failed card-view read still leaves the payload's file markers in
+/// the body; the file can attach even when the prose cannot be fetched.
+#[tokio::test]
+async fn a_failed_card_view_still_marks_its_files() {
+    use crate::bridge::test_support::RecordingPlatform;
+
+    let platform = Arc::new(RecordingPlatform::new());
+    let feishu: Arc<dyn Platform> = platform;
+    let mut view = read_payload(
+        "interactive",
+        r#"{"json_card":"{}","files":[{"file_key":"fk_a","file_name":"a.txt","is_folder":false}]}"#,
+    );
+    hydrate_card(
+        &feishu,
+        &mut view,
+        "om_card",
+        tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(view.body(), "[其他消息]\n[文件: a.txt]");
+    assert_eq!(view.body().matches("[文件: a.txt]").count(), 1);
+}
+
+/// §3/§4.1: mention cleanup replaces tokens only — neither edge is trimmed, so
+/// two spaces before the join separator remain a CommonMark hard break.
 #[test]
 fn an_md_hard_break_survives_mention_stripping() {
     let mut view = read_payload(
@@ -1016,10 +1057,29 @@ fn an_md_hard_break_survives_mention_stripping() {
     assert_eq!(view.body(), "@李明 第一段\n第二段  \n第三段");
 }
 
-/// A plain `text` body is verbatim after mention cleanup: leading whitespace
-/// is trimmed, a trailing run is kept.
+/// §3/§4.1: four leading spaces on an `md` block are an indented code block;
+/// mention cleanup must not trim them away.
 #[test]
-fn a_text_message_keeps_its_trailing_spaces() {
+fn an_md_indented_code_block_survives_mention_stripping() {
+    let mut view = read_payload(
+        "post",
+        r#"{"content_v2":[[{"tag":"text","text":"@_user_1 第一段"}],[{"tag":"md","text":"    缩进代码"}]]}"#,
+    );
+    let mentions = vec![Mention {
+        key: Some("@_user_1".into()),
+        id: Some(MentionId {
+            open_id: Some("ou_li".into()),
+        }),
+        name: Some("李明".into()),
+    }];
+    view.strip_mentions(&mentions, "ou_bot");
+    assert_eq!(view.body(), "@李明 第一段\n    缩进代码");
+}
+
+/// A plain `text` body survives mention cleanup verbatim, edges included: the
+/// reader, not the stripper, decides what a body's whitespace means.
+#[test]
+fn a_text_message_keeps_its_surrounding_spaces() {
     let mut view = read_payload("text", r#"{"text":"  @_user_1 你好  "}"#);
     let mentions = vec![Mention {
         key: Some("@_user_1".into()),
@@ -1029,7 +1089,7 @@ fn a_text_message_keeps_its_trailing_spaces() {
         name: Some("李明".into()),
     }];
     view.strip_mentions(&mentions, "ou_bot");
-    assert_eq!(view.body(), "@李明 你好  ");
+    assert_eq!(view.body(), "  @李明 你好  ");
 }
 
 /// An inline wrapper with an empty `content_v2` and a top-level `files[]`
