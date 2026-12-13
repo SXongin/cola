@@ -2147,7 +2147,7 @@ pub(super) fn delegation_input(input: &serde_json::Value) -> String {
 /// The body is authored **Markdown**, not literal tool output, so it uses
 /// [`BodyStyle::Markdown`]: its headings and lists render the way the
 /// loaded-skill fold renders them (`skill.rs`), and the heading rule that keeps
-/// a script comment literal (#1068) never turns the skill into source.
+/// a script comment literal never turns the skill into source.
 pub(super) fn skill_output(output: &str) -> (Option<String>, BodyStyle, String) {
     if output.starts_with("<skill_content ")
         && let Some(body) = parse_skill_envelope(output)
@@ -2586,15 +2586,23 @@ fn needs_code_block(text: &str) -> bool {
 /// the whole body, which `fenced_code` keeps legal by sizing the outer fence
 /// past the inner run.
 fn is_atx_heading(line: &str) -> bool {
-    let body = line.trim_start_matches(' ');
-    if line.len() - body.len() > 3 {
+    let Some(body) = body_up_to_three_spaces(line) else {
         return false;
-    }
+    };
     let hashes = body.bytes().take_while(|b| *b == b'#').count();
     if !(1..=6).contains(&hashes) {
         return false;
     }
     matches!(body.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
+}
+
+/// The body of `line` when it is indented by at most three spaces — the only
+/// indentation a CommonMark block construct (a heading, an underline) may
+/// carry. `None` when four or more spaces make the line an indented code block
+/// instead.
+fn body_up_to_three_spaces(line: &str) -> Option<&str> {
+    let body = line.trim_start_matches(' ');
+    (line.len() - body.len() <= 3).then_some(body)
 }
 
 /// A line Feishu's markdown parser reads as a Setext heading underline: up to
@@ -2603,9 +2611,10 @@ fn is_atx_heading(line: &str) -> bool {
 /// whitespace (`- - -`) is a thematic break — which can interrupt a paragraph,
 /// so neither folds the lines above it.
 fn is_setext_underline(line: &str) -> bool {
-    let t = line.trim_end();
-    let body = t.trim_start_matches(' ');
-    if t.len() - body.len() > 3 || body.is_empty() {
+    let Some(body) = body_up_to_three_spaces(line.trim_end()) else {
+        return false;
+    };
+    if body.is_empty() {
         return false;
     }
     body.bytes().all(|b| b == b'-') || body.bytes().all(|b| b == b'=')
@@ -2679,11 +2688,14 @@ pub(super) fn command_input(shape: &CommandShape<'_>) -> String {
         if shape.command.contains('\n') {
             // The panel clamps the composed line AFTER this function, so the
             // script is cut INSIDE the fence: reserve the fence (sized from the
-            // source's longest backtick run — clipping only shortens one), the
-            // `…` a marked cut appends, and the suffix that follows the block.
-            let overhead = fenced_block_overhead(shape.command) + "bash".len() + 1;
-            let body =
-                clip::clip(shape.command).cut(budget::TOOL_INPUT.less(suffix.chars().count() + overhead));
+            // source's longest backtick run — clipping only shortens one) and
+            // the suffix that follows the block. The cut is BARE: the `…` a
+            // marked cut appends before the closing fence stops Feishu
+            // rendering the block as code at all (#788).
+            let overhead = fenced_block_overhead(shape.command) + "bash".len();
+            let reserve = (suffix.chars().count() + overhead)
+                .min(budget::TOOL_INPUT.max.saturating_sub(COMMAND_BODY_FLOOR));
+            let body = clip::clip(shape.command).cut(budget::TOOL_INPUT.less(reserve).bare());
             line.push_str(&fenced_code(&body, Some("bash")));
         } else {
             line.push_str(&inline_code(shape.command));
@@ -2692,6 +2704,12 @@ pub(super) fn command_input(shape: &CommandShape<'_>) -> String {
     line.push_str(&suffix);
     line
 }
+
+/// The least a multi-line command's body keeps when a huge cwd/description
+/// would otherwise consume the whole [`budget::TOOL_INPUT`] budget. The suffix
+/// sits outside the fence, so the panel's outer clamp cuts it safely; starving
+/// the script instead would hide the call's actual request.
+const COMMAND_BODY_FLOOR: usize = 80;
 
 /// The Input line a Code Mode `Program` renders: its source, fenced with the
 /// OUTPUT budget (`tool_panel_element` widens the input clamp for this shape),
@@ -5667,7 +5685,7 @@ boom
     /// shows the skill's instructions alone (the sampled `<skill_files>` list is
     /// a file inventory the reader can't use). The body is authored **Markdown**,
     /// not literal tool output, so its headings render instead of tripping the
-    /// heading fence (#1068) — the same treatment `skill.rs` gives the
+    /// heading fence — the same treatment `skill.rs` gives the
     /// loaded-skill fold.
     #[test]
     fn skill_output_strips_the_envelope_and_file_list() {
@@ -5709,36 +5727,36 @@ Relative paths in this skill (e.g., scripts/, reference/) are relative to this b
         assert!(!body.contains("<skill_content"), "wrapper stripped: {body:?}");
         assert!(!body.contains("skill_files"), "file list stripped: {body:?}");
         assert!(!body.contains("other.md"), "sampled files stripped: {body:?}");
-        // A raw (unenveloped) body is authored Markdown too, not literal
-        // output: the heading fence must not turn it into source.
-        let (_, raw_style, _) =
-            format_tool_output(&skill("# Plain skill\n\nUse it."), "# Plain skill\n\nUse it.");
-        assert_eq!(raw_style, BodyStyle::Markdown);
         // An empty envelope is stripped too, never leaked raw.
         let empty_raw = "<skill_content name=\"x\">\n</skill_content>";
         let (_, _, empty) = format_tool_output(&skill(empty_raw), empty_raw);
         assert_eq!(empty, "");
     }
 
-    /// A skill's body is authored Markdown, so the card renders its headings
-    /// instead of fencing the whole body as literal output (#1068).
+    /// A skill's body is authored Markdown — enveloped or raw — so the card
+    /// renders its headings instead of fencing the whole body as literal
+    /// output.
     #[test]
     fn a_skill_body_renders_as_markdown_not_a_code_block() {
-        let content = "<skill_content name=\"m15\">\n# Skill: m15\n\nUse `cargo fmt`.\n</skill_content>";
-        let mut tool = ToolPanel::for_test(
-            "skill",
-            ToolStatus::Completed,
-            Some(json!({"name": "m15"})),
-            Some(content),
-        );
-        tool.call.kind = ToolKind::Other;
-        tool.call.detail = ToolDetail::Skill;
-        let md = panel_md(tool);
-        assert!(md.contains("# Skill: m15"), "the heading survives: {md}");
-        assert!(
-            !md.contains("```\n# Skill: m15"),
-            "the body is not fenced as literal output: {md}"
-        );
+        for content in [
+            "<skill_content name=\"m15\">\n# Skill: m15\n\nUse `cargo fmt`.\n</skill_content>",
+            "# Skill: m15\n\nUse `cargo fmt`.",
+        ] {
+            let mut tool = ToolPanel::for_test(
+                "skill",
+                ToolStatus::Completed,
+                Some(json!({"name": "m15"})),
+                Some(content),
+            );
+            tool.call.kind = ToolKind::Other;
+            tool.call.detail = ToolDetail::Skill;
+            let md = panel_md(tool);
+            assert!(md.contains("# Skill: m15"), "the heading survives: {md}");
+            assert!(
+                !md.contains("```\n# Skill: m15"),
+                "the body is not fenced as literal output: {md}"
+            );
+        }
     }
 
     /// #202: a `websearch` output is a JSON result envelope. The panel shows a
@@ -7943,7 +7961,7 @@ LSP errors detected in a.rs, please fix:
 
     /// A body line that Feishu reads as an ATX heading would render bold and
     /// larger — exactly what a script comment or a log line must not do — so it
-    /// fences the body instead (#1068).
+    /// fences the body instead.
     #[test]
     fn needs_code_block_flags_a_markdown_heading() {
         assert!(needs_code_block("build\n# Results\nok"));
@@ -9289,7 +9307,7 @@ Report
     }
 
     /// A command that spans lines is a script, so it renders as a fenced
-    /// `bash` block (#1068): Feishu does not reliably parse a multi-line inline
+    /// `bash` block: Feishu does not reliably parse a multi-line inline
     /// span, and a `#` comment line would otherwise become a heading. The
     /// `📁`/`📝` lines stay outside the fence, and a single-line command keeps
     /// its inline span.
@@ -9319,13 +9337,76 @@ Report
             None,
         );
         assert_eq!(format_tool_input(&one_line), "`make test`\n📁 `/work`");
-        // Card level: the script comment stays literal inside the fence instead
-        // of becoming a heading.
+    }
+
+    /// Card level: a script comment stays literal inside the fence instead of
+    /// becoming a heading — the failure #1068 observed on a live card.
+    #[test]
+    fn a_multiline_command_card_keeps_its_comment_literal() {
+        let script = "set -euo pipefail\n# that anchor doesn't exist, fall back\nrg pattern src";
+        let tool = command_panel(
+            "shell",
+            ToolStatus::Completed,
+            script,
+            Some("/work"),
+            Some(0),
+            false,
+            None,
+        );
         let md = panel_md(tool);
         assert!(
             md.contains("```bash\nset -euo pipefail\n# that anchor doesn't exist, fall back"),
             "the comment is inside the fenced block: {md}"
         );
+    }
+
+    /// A script that itself carries a ``` run must still close: the fence grows
+    /// past the inner run, and the pre-clip reserve accounts for it.
+    #[test]
+    fn a_multiline_command_carrying_a_fence_keeps_a_longer_closing_fence() {
+        let script = format!(
+            "cat <<'EOF'\n```\n{}\nEOF",
+            "rg --hidden --glob '!target' pattern src\n".repeat(30)
+        );
+        let tool = command_panel(
+            "shell",
+            ToolStatus::Completed,
+            &script,
+            Some("/work"),
+            Some(0),
+            false,
+            Some("ok"),
+        );
+        let md = panel_md(tool);
+        assert!(
+            md.contains("````bash\n"),
+            "the fence outgrows the inner run: {md}"
+        );
+        assert!(
+            md.contains("\n````\n📁 `/work`"),
+            "the longer closing fence survives the clamp: {md}"
+        );
+    }
+
+    /// A huge cwd/description must not starve the script: the suffix sits
+    /// outside the fence, so the panel's clamp can cut it, and the body keeps a
+    /// floor instead of collapsing to `…`.
+    #[test]
+    fn a_huge_command_suffix_still_shows_the_script() {
+        let script = "set -e\n# keep me\nrg pattern src";
+        let dir = format!("/{}", "d".repeat(380));
+        let tool = command_panel(
+            "shell",
+            ToolStatus::Completed,
+            script,
+            Some(&dir),
+            Some(0),
+            false,
+            None,
+        );
+        let md = panel_md(tool);
+        assert!(md.contains("set -e\n# keep me"), "the script survives: {md}");
+        assert!(md.contains("\n```\n"), "and the fence closes: {md}");
     }
 
     /// The Input clamp is [`budget::TOOL_INPUT`] characters and is applied
@@ -9351,6 +9432,10 @@ Report
         assert!(
             md.contains("```\n📁 `/work`"),
             "the closing fence and its suffix survive the clamp: {md}"
+        );
+        assert!(
+            !md.contains("…\n```"),
+            "a marked cut before the closing fence stops Feishu rendering the block (#788): {md}"
         );
     }
 
@@ -10060,7 +10145,7 @@ excerpt two";
     }
 
     /// A command output whose line would become a heading is fenced, while
-    /// ordinary short output stays Markdown (#1068). The same rule reaches the
+    /// ordinary short output stays Markdown. The same rule reaches the
     /// Host Terminal Card's log through the shared block.
     #[test]
     fn a_command_output_with_a_heading_line_fences() {
