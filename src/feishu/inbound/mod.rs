@@ -135,7 +135,7 @@ pub(crate) enum Block {
 }
 
 impl Block {
-    fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         match self {
             Self::Prose(text) | Self::Marker(text) => text.clone(),
             Self::Rule => "---".to_string(),
@@ -363,8 +363,9 @@ pub(crate) async fn hydrate(
     }
 }
 
-/// Render a forward's already-fetched tree into the view's body; a failed or
-/// empty tree keeps `[合并转发]` (ADR-0131 §3).
+/// Replace a forward view's blocks with a successful transcript — the message
+/// header, rows and count footer (ADR-0131 §4.5); a failed or empty tree keeps
+/// the reader's `[合并转发]` marker and adds no footer (§3).
 pub(crate) async fn hydrate_forward(
     feishu: &Arc<dyn Platform>,
     view: &mut InboundView,
@@ -372,7 +373,7 @@ pub(crate) async fn hydrate_forward(
     items: &[FetchedItem],
     deadline: Instant,
 ) {
-    if let Some(transcript) = crate::feishu::forward::render_forward(
+    if let Some(blocks) = crate::feishu::forward::render_forward(
         feishu,
         message_id,
         items,
@@ -381,7 +382,7 @@ pub(crate) async fn hydrate_forward(
     )
     .await
     {
-        view.blocks = vec![Block::Prose(transcript)];
+        view.blocks = blocks;
     }
 }
 

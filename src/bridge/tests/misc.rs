@@ -551,7 +551,7 @@ async fn reply_to_a_merged_forward_quotes_its_transcript() {
     assert_eq!(
         *prompt_calls.lock().await,
         vec![
-            "[引用消息]:\n[01-02 03:04] 成员 1: 第一条\n  第二行\n[01-02 03:04] 成员 2: 第二条\n\n继续"
+            "[引用消息]:\n[合并转发]\n[01-02 03:04] 成员 1: 第一条\n  第二行\n[01-02 03:04] 成员 2: 第二条\n（共 2 条）\n\n继续"
                 .to_string()
         ]
     );
