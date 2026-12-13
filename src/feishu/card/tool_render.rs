@@ -2573,9 +2573,59 @@ fn parse_websearch_markdown(output: &str) -> Option<Vec<SearchEntry>> {
 /// is the same hazard for literal output: a script comment or a log line must
 /// not render bold and larger, so the output is shown literally inside a fence
 /// instead (#1068).
+///
+/// A line already inside a fenced block is literal, so it is never a hazard:
+/// an output that carries its own ```text block keeps that block instead of
+/// gaining an outer fence that would turn the inner fence into visible text.
 fn needs_code_block(text: &str) -> bool {
-    text.lines()
-        .any(|l| l.chars().count() > 100 || is_setext_underline(l) || is_atx_heading(l))
+    let mut open: Option<(u8, usize)> = None;
+    for line in text.lines() {
+        match open {
+            Some((marker, run)) => {
+                if is_fence_close(line, marker, run) {
+                    open = None;
+                }
+            }
+            None => {
+                if let Some(fence) = fence_open(line) {
+                    open = Some(fence);
+                } else if line.chars().count() > 100 || is_setext_underline(line) || is_atx_heading(line) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The fenced block a line opens: up to three leading spaces, then a run of at
+/// least three backticks or tildes. Four spaces is an indented code block, not
+/// a fence, and a backtick fence's info string may not itself carry a backtick
+/// (CommonMark). The marker and run length are what a closing line must match.
+fn fence_open(line: &str) -> Option<(u8, usize)> {
+    let body = body_up_to_three_spaces(line)?;
+    let marker = *body.as_bytes().first()?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let run = body.bytes().take_while(|b| *b == marker).count();
+    if run < 3 || (marker == b'`' && body.as_bytes()[run..].contains(&b'`')) {
+        return None;
+    }
+    Some((marker, run))
+}
+
+/// Whether `line` closes the block a `marker`/`run` opening began: the same
+/// marker, at least as long, then only spaces or tabs to the end of the line.
+fn is_fence_close(line: &str, marker: u8, run: usize) -> bool {
+    let Some(body) = body_up_to_three_spaces(line) else {
+        return false;
+    };
+    let closing = body.bytes().take_while(|b| *b == marker).count();
+    closing >= run
+        && body.as_bytes()[closing..]
+            .iter()
+            .all(|b| *b == b' ' || *b == b'\t')
 }
 
 /// A line Feishu's markdown parser reads as an ATX heading: up to three leading
@@ -7994,6 +8044,25 @@ LSP errors detected in a.rs, please fix:
         assert!(!needs_code_block("ordinary prose\nand a note"));
     }
 
+    /// A line already inside a fenced block is literal Markdown, not a hazard:
+    /// an output that carries its own ```text block must not gain an outer
+    /// fence, which would turn the inner fence into visible text.
+    #[test]
+    fn needs_code_block_ignores_lines_inside_an_existing_fence() {
+        assert!(!needs_code_block("```text\n# Results\n```"));
+        assert!(!needs_code_block("~~~\n# Results\n~~~"));
+        assert!(
+            needs_code_block("```text\n# Results\n```\n# After the block"),
+            "a heading after the fence still fences"
+        );
+        assert!(
+            !needs_code_block("```\n# unclosed\nstill literal"),
+            "an unclosed fence makes the rest literal"
+        );
+        let long = format!("```\n{}\n```", "x".repeat(140));
+        assert!(!needs_code_block(&long), "a long line inside a fence is safe");
+    }
+
     /// The ATX rule is CommonMark's: at most three leading spaces, one to six
     /// `#`, then a space, a tab or the end of the line.
     #[test]
@@ -10184,6 +10253,15 @@ excerpt two";
             plain, "build ok\nall tests passed",
             "ordinary output is unchanged"
         );
+    }
+
+    /// An output that already carries a fenced block is not fenced again: the
+    /// inner fence stays a fence instead of becoming visible text.
+    #[test]
+    fn a_fenced_command_output_is_not_fenced_twice() {
+        let fenced = "```text\n# Results\n```";
+        let (block, _) = command_output_block(fenced, budget::TOOL_PANEL, false);
+        assert_eq!(block, fenced);
     }
 
     /// One `Command` shape, three producers: `bash`, `shell` and
