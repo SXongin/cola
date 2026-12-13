@@ -246,7 +246,10 @@ pub(crate) enum ImageSource {
     CardView,
 }
 
-/// One message, read once (ADR-0131 §1).
+/// One message, read once (ADR-0131 §1). `Clone` lets a path fold a derived
+/// state (card prose, mention names) onto a copy without mutating the stored
+/// view.
+#[derive(Clone)]
 pub(crate) struct InboundView {
     pub kind: MessageKind,
     pub origin: Origin,
