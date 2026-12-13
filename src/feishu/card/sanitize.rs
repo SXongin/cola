@@ -876,16 +876,16 @@ fn hoist_list_blocks(text: &str) -> Cow<'_, str> {
                 i += 1;
                 while i < lines.len() {
                     let body = lines[i];
-                    if closes_fence(body, run) {
+                    let raw_cut = leading_spaces(body);
+                    let content_cut = raw_cut.min(base);
+                    if closes_fence(&body[content_cut..], run) {
                         // The platform wants the closer at the line's start
                         // too; an indented one would leave the fence open.
-                        let cut = leading_spaces(body);
-                        out.push(Cow::Owned(body[cut..].to_string()));
+                        out.push(Cow::Owned(body[raw_cut..].to_string()));
                         i += 1;
                         break;
                     }
-                    let cut = leading_spaces(body).min(base);
-                    out.push(Cow::Owned(body[cut..].to_string()));
+                    out.push(Cow::Owned(body[content_cut..].to_string()));
                     i += 1;
                 }
                 dedent_rest = item.is_some();
@@ -1101,12 +1101,18 @@ pub(crate) fn opens_fence(line: &str) -> Option<usize> {
     (indent <= 3).then_some(run)
 }
 
-/// A line that closes a fence opened with `open` backticks: only backticks
-/// (at least `open`) and trailing whitespace.
+/// A line that closes a fence opened with `open` backticks: at most three
+/// leading spaces, a run of at least `open` backticks, then only whitespace
+/// (CommonMark). A four-space-indented run inside a fence is code content, not
+/// a closer.
 pub(crate) fn closes_fence(line: &str, open: usize) -> bool {
-    let trimmed = line.trim_start_matches(' ');
-    let run = trimmed.chars().take_while(|c| *c == '`').count();
-    run >= open && trimmed[run..].trim().is_empty()
+    let indent = leading_spaces(line);
+    if indent > 3 {
+        return false;
+    }
+    let rest = &line[indent..];
+    let run = rest.bytes().take_while(|b| *b == b'`').count();
+    run >= open && rest[run..].trim().is_empty()
 }
 
 /// Escape `<` and downgrade images in one line, leaving inline code spans
@@ -2652,6 +2658,14 @@ mod tests {
             CardMarkdown::new().clean(text),
             "- 引用：\n> 第一行\n> 第二行\n- 下一条\n"
         );
+    }
+
+    /// CommonMark: a closing fence is indented at most three spaces; a
+    /// four-space-indented run inside a fence is code content.
+    #[test]
+    fn a_closing_fence_is_indented_at_most_three_spaces() {
+        assert!(closes_fence("   ```", 3));
+        assert!(!closes_fence("    ```", 3));
     }
 
     /// The closing fence is hoisted to column 0 as well: an indented closer
