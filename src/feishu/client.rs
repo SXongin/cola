@@ -1631,6 +1631,10 @@ pub struct FeishuMessage {
 pub struct FetchedItem {
     pub message_id: String,
     pub upper_message_id: Option<String>,
+    /// The message this row replies to. `upper_message_id` stays the forward
+    /// tree's parent; a reply marker is emitted only when this id names another
+    /// row of the same fetched tree (#1360).
+    pub parent_id: Option<String>,
     pub msg_type: String,
     pub content: String,
     pub mentions: Vec<crate::feishu::event::Mention>,
@@ -1655,6 +1659,10 @@ fn fetched_item(row: &serde_json::Value) -> FetchedItem {
     FetchedItem {
         message_id: row["message_id"].as_str().unwrap_or_default().to_string(),
         upper_message_id: row["upper_message_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
+        parent_id: row["parent_id"]
             .as_str()
             .filter(|id| !id.is_empty())
             .map(str::to_string),
@@ -3017,6 +3025,7 @@ mod tests {
         // `upper_message_id` to fold in) — #1350.
         assert_eq!(message.items.len(), 1);
         assert_eq!(message.items[0].message_id, "om_7");
+        assert_eq!(message.items[0].parent_id, None, "a plain text row is no reply");
         assert_eq!(message.mentions[0].name.as_deref(), Some("Alice"));
         assert_eq!(
             message.mentions[0]
@@ -3069,6 +3078,7 @@ mod tests {
                         {
                             "message_id": "om_child_2",
                             "upper_message_id": "om_fwd",
+                            "parent_id": "om_child_1",
                             "msg_type": "image",
                             "create_time": "1720000002000",
                             "sender": {"id": "cli_bot", "sender_type": "app"},
@@ -3086,12 +3096,35 @@ mod tests {
         assert_eq!(message.items.len(), 3);
         assert_eq!(message.items[0].message_id, "om_fwd");
         assert_eq!(message.items[0].upper_message_id, None);
+        assert_eq!(message.items[0].parent_id, None, "the container is no reply");
         assert_eq!(message.items[1].upper_message_id.as_deref(), Some("om_fwd"));
+        assert_eq!(message.items[1].parent_id, None, "a plain row is no reply");
         assert_eq!(message.items[1].sender_id.as_deref(), Some("ou_a"));
         assert_eq!(message.items[1].sender_type.as_deref(), Some("user"));
         assert_eq!(message.items[1].create_time, Some(1_720_000_001_000));
         assert_eq!(message.items[2].sender_type.as_deref(), Some("app"));
+        assert_eq!(message.items[2].parent_id.as_deref(), Some("om_child_1"));
         assert_eq!(message.items[2].content, r#"{"image_key":"img_1"}"#);
+    }
+
+    /// The reply link is the row's `parent_id`; an empty string is the wire's
+    /// way of saying none, exactly as `upper_message_id` treats it (#1360).
+    #[test]
+    fn fetched_item_reads_parent_id_and_treats_an_empty_string_as_none() {
+        let parent = serde_json::json!({
+            "message_id": "om_b",
+            "parent_id": "om_a",
+            "msg_type": "text",
+            "body": {"content": r#"{"text":"回复"}"#},
+        });
+        assert_eq!(fetched_item(&parent).parent_id.as_deref(), Some("om_a"));
+
+        let none = serde_json::json!({
+            "message_id": "om_c",
+            "parent_id": "",
+            "msg_type": "text",
+        });
+        assert_eq!(fetched_item(&none).parent_id, None);
     }
 
     /// The reap's whole-card read (#434 acceptance feedback): `user_card_content`

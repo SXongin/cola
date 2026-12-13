@@ -605,6 +605,7 @@ mod tests {
                     crate::feishu::client::FetchedItem {
                         message_id: "om_fwd".into(),
                         upper_message_id: None,
+                        parent_id: None,
                         msg_type: "merge_forward".into(),
                         content: "{}".into(),
                         mentions: vec![],
@@ -615,6 +616,7 @@ mod tests {
                     crate::feishu::client::FetchedItem {
                         message_id: "om_c1".into(),
                         upper_message_id: Some("om_fwd".into()),
+                        parent_id: None,
                         msg_type: "text".into(),
                         content: serde_json::json!({ "text": "很".repeat(2500) }).to_string(),
                         mentions: vec![],
