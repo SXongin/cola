@@ -836,6 +836,25 @@ mod tests {
     /// tests never see it; it fires exactly when stdout is a real terminal,
     /// because only then does the mirror layer exist.
     #[test]
+    fn the_log_timer_stamps_local_rfc_3339() {
+        use tracing_subscriber::fmt::time::FormatTime;
+
+        let mut stamp = String::new();
+        let mut writer = tracing_subscriber::fmt::format::Writer::new(&mut stamp);
+        LocalRfc3339.format_time(&mut writer).unwrap();
+
+        stamp
+            .parse::<jiff::Timestamp>()
+            .unwrap_or_else(|e| panic!("the log timer must emit RFC 3339 ({e}): {stamp:?}"));
+        // The offset is part of the contract: without it the line clock and
+        // the local rotation date disagree.
+        assert!(
+            stamp.ends_with('Z') || stamp.rfind(['+', '-']).is_some_and(|i| i > 10),
+            "the stamp must carry a UTC offset: {stamp:?}"
+        );
+    }
+
+    #[test]
     fn a_mirror_layer_does_not_double_the_span_fields() {
         // A second, never-installed dispatcher keeps the callsite interest
         // cache from short-circuiting (the capture harness documents the same
