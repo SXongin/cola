@@ -492,6 +492,12 @@ pub(crate) fn push_lines(lines: &mut Vec<String>, indent: &str, stamp: &str, lab
             },
         }
     }
+    // A row is a unit: close whatever fence its own body left open before the
+    // next row starts, so the following `[stamp] 名字:` line is never read as
+    // code. The opener was hoisted to column 0, so the closer is too.
+    if let Some(open) = fence {
+        lines.push("`".repeat(open));
+    }
 }
 
 /// Who said each row. A sender that resolves a name keeps it; every other human
@@ -1170,6 +1176,33 @@ mod tests {
         let rendered = message(&items);
         assert_eq!(open_fence_at_end(&rendered), None, "{rendered}");
         assert!(rendered.ends_with("（共 2 条）"), "{rendered}");
+    }
+
+    /// A row that opens a fence and never closes it is closed before the next
+    /// row starts, so the sibling line is never read as code (the gate's input:
+    /// an unterminated fence in a non-final row).
+    #[test]
+    fn an_open_fence_in_a_row_closes_before_the_next_row() {
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            open_fenced_post("om_post", "om_root", "ou_a"),
+            text("om_next", "om_root", "后续", "ou_b"),
+        ];
+
+        let rendered = message(&items);
+        assert_eq!(
+            rendered,
+            concat!(
+                "[合并转发]\n",
+                "[01-02 03:04] 成员 1:\n",
+                "```\n",
+                "code\n",
+                "```\n",
+                "[01-02 03:04] 成员 2: 后续\n",
+                "（共 2 条）",
+            )
+        );
+        assert_eq!(open_fence_at_end(&rendered), None, "{rendered}");
     }
 
     /// The plain budget boundary: the rows fit it on paper, but the fenced
