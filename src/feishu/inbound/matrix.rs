@@ -833,6 +833,7 @@ fn interactive_view_row_hoists_its_leading_fence() {
 fn interactive_view_without_prose_keeps_the_placeholder() {
     let mut view = read_payload("interactive", r#"{"json_card":"{}"}"#);
     view.apply_card_view(QuotedView {
+        schema: None,
         text: None,
         image_keys: Vec::new(),
     });
@@ -889,6 +890,65 @@ fn a_real_1_0_card_with_its_own_prose_keeps_its_image() {
         "interactive",
         r#"{"elements":[[{"tag":"img","image_key":"img_real"},{"tag":"text","text":"请升级至最新版本客户端，以查看内容"},{"tag":"text","text":"作者自己的说明"}]]}"#,
     );
+    let keys: Vec<&str> = view.images.iter().map(|image| image.key.as_str()).collect();
+    assert_eq!(keys, ["img_real"]);
+}
+
+/// §5.2 (#1355): the fallback is a fixed sentence, not a prefix. A card text
+/// that continues past the sentence with the author's own prose keeps its
+/// image (the gate's input).
+#[test]
+fn the_fallback_sentence_with_authors_prose_keeps_the_image() {
+    let view = read_payload(
+        "interactive",
+        r#"{"elements":[[{"tag":"img","image_key":"img_real"},{"tag":"text","text":"请升级至最新版本客户端，以查看内容；请看附件"}]]}"#,
+    );
+    let keys: Vec<&str> = view.images.iter().map(|image| image.key.as_str()).collect();
+    assert_eq!(keys, ["img_real"]);
+}
+
+/// §5.2 (#1355): the comma-less variant is the same fixed fallback sentence and
+/// drops its illustration.
+#[test]
+fn the_comma_less_fallback_sentence_drops_the_image() {
+    let view = read_payload(
+        "interactive",
+        r#"{"elements":[[{"tag":"img","image_key":"img_placeholder"},{"tag":"text","text":"请升级至最新版本客户端以查看内容"},{"tag":"text","text":""}]]}"#,
+    );
+    assert!(
+        view.images.is_empty(),
+        "the comma-less fallback copy still filters its illustration"
+    );
+}
+
+/// §5.2: a served 2.0 view proves the raw payload was the fallback, so its raw
+/// key is decoration even when the text was not the fixed sentence.
+#[test]
+fn a_2_0_view_drops_the_raw_payload_image() {
+    let mut view = read_payload(
+        "interactive",
+        r#"{"elements":[[{"tag":"img","image_key":"img_placeholder"},{"tag":"text","text":"随便什么"}]]}"#,
+    );
+    assert_eq!(view.images.len(), 1);
+    view.apply_card_view(quoted_view(&json!({
+        "schema": "2.0",
+        "body": { "elements": [ { "tag": "markdown", "content": "卡片正文" } ] }
+    })));
+    assert!(
+        view.images.is_empty(),
+        "a 2.0 view's raw keys are the fallback's decoration"
+    );
+}
+
+/// §5.2: a served 1.0 view carries no schema, so the raw payload's own image is
+/// the card's and stays.
+#[test]
+fn a_1_0_view_keeps_the_raw_payload_image() {
+    let mut view = read_payload("interactive", LEGACY_CARD);
+    view.apply_card_view(quoted_view(&json!({
+        "config": {},
+        "elements": [ { "tag": "markdown", "content": "截图如下" } ]
+    })));
     let keys: Vec<&str> = view.images.iter().map(|image| image.key.as_str()).collect();
     assert_eq!(keys, ["img_real"]);
 }

@@ -13,6 +13,9 @@ use serde_json::Value;
 
 /// What a rendered card view contributes to a prompt.
 pub(crate) struct QuotedView {
+    /// The served card's `schema` string: `"2.0"` for a Card JSON 2.0 view,
+    /// `None` for a 1.0 card's view. The raw fallback rule keys on it (§5.2).
+    pub schema: Option<String>,
     pub text: Option<String>,
     pub image_keys: Vec<String>,
 }
@@ -35,6 +38,7 @@ pub(crate) fn quoted_view(view: &Value) -> QuotedView {
     let text = rendered.prose.join("\n");
     let text = text.trim();
     QuotedView {
+        schema: view.get("schema").and_then(Value::as_str).map(str::to_string),
         text: (!text.is_empty()).then(|| text.to_string()),
         image_keys: rendered.image_keys,
     }
