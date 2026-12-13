@@ -139,9 +139,8 @@ matched exhaustively:
     the user's typed text) reads as an inline body, `Origin::InlineCard`, **no**
     `[卡片]` label;
   - a CardKit wrapper (`{"json_card": …}`) or a raw 1.0 `elements` payload needs
-    the rendered view: `Origin::CardView`, body = the view's prose behind the
-    `[卡片]` label (§6), refs = the view's `img_key`s (plus the raw keys under
-    §5);
+    the rendered view: `Origin::CardView`, body = the view's prose prefixed
+    `[卡片] `, refs = the view's `img_key`s (plus the raw keys under §5);
   - a view that fails, times out or has no prose keeps `[其他消息]`, with no
     `[卡片]` label.
 - **`system`** — `Ignored`: the event is not delivered to the prompt at all (a
@@ -232,7 +231,8 @@ after `admit`, so a denied sender's bytes are never fetched (ADR-0035).
 A rendered card view whose prose itself opens a fenced block is the one
 exception: the label takes its own line (`[卡片]`, then the fence at column 0)
 because a mid-line opener stops being a fence and its closer would open a stray
-block (§4.3).
+block (§4.3). It governs §3's and §A's summaries of the label wherever their
+wording says the prose is prefixed.
 
 `text`, `post`, `audio` and inline cards carry no type prefix: their existing
 markers are the structure. No label is emitted for a message that contributes
@@ -317,7 +317,7 @@ names its fixture under `feishu::inbound::matrix`; the reader branch is the row'
 | `share_chat` | `[分享]` | none | yes |
 | `share_user` | `[分享]` | none | yes |
 | `merge_forward` | transcript (hydrated) | none (markers only) | yes |
-| `interactive` | inline body, or `[卡片]` + view prose (§6), or `[其他消息]` | inline/raw keys, or view keys | yes |
+| `interactive` | inline body, or `[卡片] ` + view prose, or `[其他消息]` | inline/raw keys, or view keys | yes |
 | `system` | — | none | **no** |
 | `Unknown` | `[其他消息]` | none | yes |
 
