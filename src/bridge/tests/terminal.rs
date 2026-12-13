@@ -890,13 +890,11 @@ async fn a_mention_stripped_or_indented_bang_still_qualifies() {
         }),
         name: Some("cola".into()),
     };
-    let stripped = crate::feishu::message::replace_mentions("@_user_1 !echo mentioned", &[mention], "ou_bot")
-        .trim_start()
-        .to_string();
+    let stripped = crate::feishu::message::replace_mentions("@_user_1 !echo mentioned", &[mention], "ou_bot");
 
     assert_eq!(
-        stripped, "!echo mentioned",
-        "the mention strip leaves the prefix first"
+        stripped, " !echo mentioned",
+        "the mention strip leaves the leading space; the command parser trims"
     );
 
     app.handle_message(incoming(

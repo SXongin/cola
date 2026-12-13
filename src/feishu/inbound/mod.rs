@@ -159,13 +159,11 @@ impl Block {
             // Code is literal: a `@_user_N` inside it is code, and the body's
             // indentation must survive (ADR-0131 §4.1).
             Self::Code { .. } => {}
-            // Leading whitespace at a block start is insignificant; a trailing
-            // run can be a CommonMark hard break (two spaces before the join
-            // separator) and must survive.
+            // A block's whitespace is significant: four leading spaces are an
+            // indented code block and two trailing spaces a hard break, so the
+            // stripper only replaces tokens and leaves both edges alone.
             Self::Prose(text) | Self::Marker(text) => {
-                *text = replace_mentions(text, mentions, bot_open_id)
-                    .trim_start()
-                    .to_string();
+                *text = replace_mentions(text, mentions, bot_open_id);
             }
             Self::Reply { stamp, name, excerpt } => {
                 *stamp = replace_mentions(stamp, mentions, bot_open_id);
@@ -370,7 +368,7 @@ impl InboundView {
         }
         // Every file keeps its marker on every path (§5.1), after the prose's
         // last line; the card view replaces only the body.
-        self.blocks.extend(content::file_markers(&self.files));
+        self.append_file_markers();
         for key in view.image_keys {
             if !self.images.iter().any(|image| image.key == key) {
                 self.images.push(ImageRef {
@@ -388,6 +386,13 @@ impl InboundView {
     /// no rendered string is compared (ADR-0131 §3).
     pub(crate) fn wants_card_view(&self) -> bool {
         self.kind == MessageKind::Interactive && self.origin == Origin::CardView
+    }
+
+    /// Append one `[文件: name]` marker per file after the body (§5.1). Called
+    /// once by a successful card fold or by a failed/timeout read, so the
+    /// marker is present either way and never duplicated.
+    fn append_file_markers(&mut self) {
+        self.blocks.extend(content::file_markers(&self.files));
     }
 
     /// Replace @mention placeholders in every block (ADR-0131 §3): the bot's
@@ -504,8 +509,14 @@ pub(crate) async fn hydrate_card(
             }
             view.apply_card_view(card);
         }
-        Ok(Err(e)) => tracing::debug!("card {} view fetch failed: {}", message_id, e),
-        Err(_) => tracing::debug!("card {} view read timed out", message_id),
+        Ok(Err(e)) => {
+            tracing::debug!("card {} view fetch failed: {}", message_id, e);
+            view.append_file_markers();
+        }
+        Err(_) => {
+            tracing::debug!("card {} view read timed out", message_id);
+            view.append_file_markers();
+        }
     }
 }
 
