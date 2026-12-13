@@ -383,24 +383,33 @@ fn collect_img_keys(value: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// The prose Feishu's legacy 1.0 fallback copy shows in place of a Card JSON
-/// 2.0 body, alongside an "upgrade your client" illustration (§5.2, #1355).
-const UPGRADE_PLACEHOLDER_TEXT: &str = "请升级至最新版本客户端";
+/// Feishu's legacy 1.0 fallback copy shows one fixed sentence beside an
+/// "upgrade your client" illustration (§5.2, #1355). It has shipped with and
+/// without the comma; a card's own prose that merely starts with it is not
+/// this sentence.
+const LEGACY_FALLBACK_SENTENCES: [&str; 2] = [
+    "请升级至最新版本客户端，以查看内容",
+    "请升级至最新版本客户端以查看内容",
+];
 
 /// Whether the payload is Feishu's legacy 1.0 fallback copy: it has the
-/// `elements` shape and the placeholder sentence is its **only** non-empty
-/// element-level text. A real 1.0 card that also carries its own prose is not
-/// the fallback and keeps its image. The filter never reads a `title`; an
-/// inline `content`/`content_v2` wrapper is not this shape. Pure, and it
-/// filters refs the message already carried rather than adding a read (§5.2,
-/// #1355).
+/// `elements` shape and its **only** non-empty element-level text is exactly
+/// one of [`LEGACY_FALLBACK_SENTENCES`] (after trimming). A real 1.0 card that
+/// also carries its own prose — in another element or as a continuation of the
+/// sentence — is not the fallback and keeps its image. The filter never reads a
+/// `title`; an inline `content`/`content_v2` wrapper is not this shape. Pure,
+/// and it filters refs the message already carried rather than adding a read
+/// (§5.2, #1355).
 fn is_legacy_fallback(payload: &Value) -> bool {
     let Some(elements) = payload.get("elements") else {
         return false;
     };
     let mut texts = Vec::new();
     element_texts(elements, &mut texts);
-    texts.len() == 1 && texts[0].contains(UPGRADE_PLACEHOLDER_TEXT)
+    texts.len() == 1
+        && LEGACY_FALLBACK_SENTENCES
+            .iter()
+            .any(|sentence| texts[0].trim() == *sentence)
 }
 
 /// Collect every non-empty element-level `text` value under `elements`, never a

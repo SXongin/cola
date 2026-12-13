@@ -3063,10 +3063,10 @@ mod transport_tests {
             "/open-apis/im/v1/messages/om_legacy",
             200,
             card_view_body(serde_json::json!({
-                "schema": "2.0",
-                "body": { "elements": [
+                "config": {},
+                "elements": [
                     { "tag": "markdown", "content": "截图如下" }
-                ] }
+                ]
             })),
         );
         rig.http.route_raw(

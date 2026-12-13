@@ -436,5 +436,12 @@ wording says the prose is prefixed.
 inline `content`/`content_v2` wrapper with no readable text and no `files[]` is
 `Origin::CardView`, preserving the earlier `needs_rendered_view` view request.
 
-§5.2's placeholder filter reads the legacy fallback's *only* non-empty element
-text: a payload that also carries the card's own prose keeps its image.
+§5.2's placeholder filter matches the legacy fallback's fixed sentence exactly
+against its *only* non-empty element text (the recorded copy and its comma-less
+variant); a text that continues into the card's own prose keeps its image.
+
+§5.2's raw-image rule is structural: a served view carrying `"schema": "2.0"`
+means the raw payload was the fallback, so its payload keys are decoration and
+are dropped before the view's `img_key`s fold in. A view without a schema is a
+1.0 card's view, so the payload's own keys are the card's images and stay. The
+fixed-sentence guard remains for a view that fails or times out.

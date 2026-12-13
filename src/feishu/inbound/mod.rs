@@ -370,9 +370,18 @@ impl InboundView {
     /// Fold in a rendered card view — the pure half of hydration (#1365 owns
     /// the bounded read): the view's prose replaces the body behind
     /// [`CARD_LABEL`], and its `img_key`s join the payload's, deduplicated by
-    /// key (§5.2). A view with no prose leaves the placeholder standing.
+    /// key (§5.2). A 2.0 view means the raw payload was the fallback, so its raw
+    /// keys are dropped; a 1.0 view leaves them as the card's own. A view with
+    /// no prose leaves the placeholder standing.
     pub(crate) fn apply_card_view(&mut self, view: QuotedView) {
         self.origin = Origin::CardView;
+        // A 2.0 view means the raw payload was Feishu's legacy fallback copy:
+        // its raw image keys are the upgrade illustration, so only the view's
+        // keys survive. A 1.0 view (no schema) leaves the payload's keys as the
+        // card's own and joins the view's, deduplicated below (§5.2).
+        if view.schema.as_deref() == Some("2.0") {
+            self.images.retain(|image| image.source != ImageSource::Payload);
+        }
         if let Some(text) = view.text {
             self.blocks = card_blocks(text);
         }
