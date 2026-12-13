@@ -5862,7 +5862,7 @@ async fn a_successor_wakes_entry_carries_the_output_tail() {
 
     // The task retires and its Wake resumes the successor in place; the tail is
     // scripted for the entry's own read.
-    let captured = chrono::Utc::now().timestamp_millis();
+    let captured = jiff::Timestamp::now().as_millisecond();
     backend.shell_outputs.lock().unwrap().insert(
         "sh_bg".into(),
         Some(crate::backend::ShellOutputWindow {
@@ -11212,7 +11212,7 @@ async fn a_restart_successor_carries_the_shell_output_window() {
     .with_background_tasks(vec![background_shell(2_100)]);
     let (app, platform, backend) =
         restarted_app_with_backend(&session_file, waiting, Some(SessionStatus::Idle)).await;
-    let captured = chrono::Utc::now().timestamp_millis();
+    let captured = jiff::Timestamp::now().as_millisecond();
     backend.shell_outputs.lock().unwrap().insert(
         "sh_bg".into(),
         Some(crate::backend::ShellOutputWindow {

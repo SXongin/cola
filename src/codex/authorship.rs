@@ -632,7 +632,7 @@ impl Authorship {
 /// Cola's clock in epoch milliseconds (this record is never ordered against a
 /// server time).
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 /// Whether a submission is still inside the thread-wide (id-less) fallback's

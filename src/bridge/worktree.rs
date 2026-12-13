@@ -199,8 +199,11 @@ pub(crate) async fn adjust(
 /// The deterministic fallback when neither a slug nor a usable ASCII title is
 /// given: a date plus a sequence, e.g. `20261103-1`. Collisions are settled by
 /// `create_worktree`'s `-2` suffix (ADR-0095).
-pub(crate) fn default_slug(now: chrono::DateTime<chrono::Utc>) -> String {
-    format!("{}-1", now.format("%Y%m%d"))
+pub(crate) fn default_slug(now: jiff::Timestamp) -> String {
+    format!(
+        "{}-1",
+        now.to_zoned_datetime(jiff::tz::TimeZone::UTC).strftime("%Y%m%d")
+    )
 }
 
 /// Resolve a worktree intent at command time (ADR-0095): preconditions (a
@@ -222,7 +225,7 @@ pub(crate) async fn intent(
         None => {
             let slug = name
                 .and_then(crate::git::derive_slug)
-                .unwrap_or_else(|| default_slug(chrono::Utc::now()));
+                .unwrap_or_else(|| default_slug(jiff::Timestamp::now()));
             (slug.clone(), slug)
         }
     };

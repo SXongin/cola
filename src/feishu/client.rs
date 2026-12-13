@@ -190,7 +190,9 @@ fn parse_json<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> crate::
 
 struct CachedToken {
     token: String,
-    expires_at: chrono::DateTime<chrono::Utc>,
+    /// Monotonic so an NTP correction or a manual clock change cannot make a
+    /// live token look expired (or an expired one live).
+    expires_at: std::time::Instant,
 }
 
 /// One response read in full by [`Client::send_with_token_raw`]: the status and
@@ -291,7 +293,7 @@ impl Client {
         {
             let cached = self.access_token.lock().unwrap();
             if let Some(ref token) = *cached
-                && token.expires_at > chrono::Utc::now()
+                && token.expires_at > std::time::Instant::now()
             {
                 return Ok(token.token.clone());
             }
@@ -327,7 +329,10 @@ impl Client {
         }
 
         let token = resp.tenant_access_token.clone();
-        let expires_at = chrono::Utc::now() + chrono::Duration::seconds(resp.expire as i64 - 60);
+        // Refresh a minute before Feishu's own expiry; an `expire` at or below
+        // 60 seconds means no cache lifetime, so the next call refetches.
+        let lifetime = resp.expire.saturating_sub(60) as u64;
+        let expires_at = std::time::Instant::now() + std::time::Duration::from_secs(lifetime);
 
         let mut cached = self.access_token.lock().unwrap();
         *cached = Some(CachedToken {

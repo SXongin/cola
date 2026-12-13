@@ -420,7 +420,7 @@ impl ExternalFlow {
         // compares the ledger's rendered elapsed at second granularity, and
         // the Wake decision and the yielded refresh of this same read must
         // stamp one moment, not two.
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         // The Wake steps serve any cola-held card chain (#568): a cola-authored
         // read as before, and an external one whose yielded card this newest
         // user message opened — a followed external Session's wait is served

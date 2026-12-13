@@ -175,7 +175,7 @@ async fn recorded_transcript_turns_decode_on_both_generations() {
             recorded.capture.command
         );
         assert!(
-            chrono::NaiveDate::parse_from_str(&recorded.capture.captured_at, "%Y-%m-%d").is_ok(),
+            recorded.capture.captured_at.parse::<jiff::civil::Date>().is_ok(),
             "{generation}: the capture date is a YYYY-MM-DD date: {:?}",
             recorded.capture.captured_at
         );
@@ -362,7 +362,7 @@ async fn recorded_v2_job_list_merges_as_background_tasks() {
         recorded.capture.command
     );
     assert!(
-        chrono::NaiveDate::parse_from_str(&recorded.capture.captured_at, "%Y-%m-%d").is_ok(),
+        recorded.capture.captured_at.parse::<jiff::civil::Date>().is_ok(),
         "the capture date is a YYYY-MM-DD date: {:?}",
         recorded.capture.captured_at
     );

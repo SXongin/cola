@@ -297,7 +297,7 @@ async fn update_plan_replaces_the_card_tail_todo_panel() {
     ));
 
     let directory = tempfile::tempdir().expect("tempdir");
-    let now = chrono::Utc::now().timestamp_millis() / 1_000 * 1_000;
+    let now = jiff::Timestamp::now().as_millisecond() / 1_000 * 1_000;
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), now - 60_000).await;
     let sync = spawn_sync(&app);
@@ -450,7 +450,7 @@ async fn a_terminal_error_notification_settles_the_card_with_its_text() {
     ));
 
     let directory = tempfile::tempdir().expect("tempdir");
-    let now = chrono::Utc::now().timestamp_millis() / 1_000 * 1_000;
+    let now = jiff::Timestamp::now().as_millisecond() / 1_000 * 1_000;
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), now - 60_000).await;
     let sync = spawn_sync(&app);
@@ -556,7 +556,7 @@ async fn a_retrying_error_keeps_the_card_live_and_off_the_error_ending() {
     ));
 
     let directory = tempfile::tempdir().expect("tempdir");
-    let now = chrono::Utc::now().timestamp_millis() / 1_000 * 1_000;
+    let now = jiff::Timestamp::now().as_millisecond() / 1_000 * 1_000;
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), now - 60_000).await;
     let sync = spawn_sync(&app);
@@ -678,7 +678,7 @@ async fn a_terminal_error_before_any_assistant_item_still_settles_with_its_text(
     ));
 
     let directory = tempfile::tempdir().expect("tempdir");
-    let now = chrono::Utc::now().timestamp_millis() / 1_000 * 1_000;
+    let now = jiff::Timestamp::now().as_millisecond() / 1_000 * 1_000;
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), now - 60_000).await;
     let sync = spawn_sync(&app);
@@ -751,7 +751,7 @@ async fn a_compaction_renders_once_and_survives_a_restart() {
 
     let directory = tempfile::tempdir().expect("tempdir");
     let session_file = directory.path().join("sessions.json");
-    let now = chrono::Utc::now().timestamp_millis() / 1_000 * 1_000;
+    let now = jiff::Timestamp::now().as_millisecond() / 1_000 * 1_000;
     let turn_one = now - 10_000;
 
     // The first cola process.
@@ -1041,7 +1041,7 @@ async fn a_feishu_prompt_becomes_a_user_message_and_completes() {
         "a real thread",
     ));
     server.echo_prompts(THREAD);
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     server.script_turn(
         THREAD,
         vec![
@@ -1128,7 +1128,7 @@ async fn a_collab_launch_keeps_its_panel_and_a_child_activity_updates_its_run() 
         "a real thread",
     ));
     server.echo_prompts(THREAD);
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let child = "0192f0aa-0000-7000-8000-000000000001";
     // The spawned child exists as a thread with no persisted turn yet: a live
     // child, not a deleted one, so its evidence is `Unfinished`.
@@ -1574,7 +1574,7 @@ async fn a_supplement_steers_the_live_turn_and_renders_once() {
     // echo with its own clock *after* answering `turn/steer`, so the answer is
     // stamped an hour ahead — a sentinel no independently-read wall clock can
     // overtake — rather than a second ahead, which a loaded runner could cross.
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let answer_at_ms = (now + 3_600) * 1000;
     server.push_to_thread(
         THREAD,
@@ -1825,7 +1825,7 @@ async fn a_model_pick_reaches_the_next_turn() {
 
     // End the turn so the spawned turn stops cleanly.
     let live = server.live_turn(THREAD).expect("the turn is running");
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     server.push_to_thread(
         THREAD,
         "turn/completed",
@@ -1959,7 +1959,7 @@ async fn a_pending_equal_to_the_current_pair_is_shown_then_consumed() {
 
     // End the turn so the spawned handler stops cleanly.
     let live = server.live_turn(THREAD).expect("the turn is running");
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     server.push_to_thread(
         THREAD,
         "turn/completed",
@@ -2081,7 +2081,7 @@ async fn an_effort_only_pending_is_shown_and_then_consumed() {
 
     // End the turn so the spawned handler stops cleanly.
     let live = server.live_turn(THREAD).expect("the turn is running");
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     server.push_to_thread(
         THREAD,
         "turn/completed",
@@ -2231,7 +2231,7 @@ async fn a_model_pick_that_clears_a_level_changes_current_only_after_acceptance(
 
     // End the turn so the spawned handler stops cleanly.
     let live = server.live_turn(THREAD).expect("the turn is running");
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     server.push_to_thread(
         THREAD,
         "turn/completed",
@@ -2394,7 +2394,7 @@ async fn a_reset_only_pending_keeps_current_until_acceptance() {
 
     // End the turn so the spawned handler stops cleanly.
     let live = server.live_turn(THREAD).expect("the turn is running");
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     server.push_to_thread(
         THREAD,
         "turn/completed",
@@ -2491,7 +2491,7 @@ async fn the_accepted_effort_commit_waits_for_the_session_gate() {
     }
 
     let live = server.live_turn(THREAD).expect("the turn is running");
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     server.push_to_thread(
         THREAD,
         "turn/completed",
@@ -2612,7 +2612,7 @@ async fn a_cancel_during_read_back_leaves_the_applied_effort_for_the_next_turn()
     );
 
     let live = server.live_turn(THREAD).expect("the turn is running");
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     server.push_to_thread(
         THREAD,
         "turn/completed",
@@ -2680,8 +2680,8 @@ async fn a_newer_think_before_acceptance_keeps_the_sent_level_current() {
                 "turn": {
                     "id": live_for_script,
                     "status": "completed",
-                    "startedAt": chrono::Utc::now().timestamp(),
-                    "completedAt": chrono::Utc::now().timestamp() + 1
+                    "startedAt": jiff::Timestamp::now().as_second(),
+                    "completedAt": jiff::Timestamp::now().as_second() + 1
                 }
             }
         })],
@@ -2755,7 +2755,7 @@ async fn a_newer_think_before_acceptance_keeps_the_sent_level_current() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     let live = server.live_turn(THREAD).expect("the low turn is running");
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     server.push_to_thread(
         THREAD,
         "turn/completed",
@@ -2812,7 +2812,7 @@ async fn a_skill_pick_reaches_the_next_turn() {
     let live = server.live_turn(THREAD).expect("the turn is running");
     // The completion push below reaches subscribers only; wait for the resume.
     server.wait_for_subscribers(THREAD, 1).await;
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     server.push_to_thread(
         THREAD,
         "turn/completed",
@@ -2839,7 +2839,7 @@ async fn compact_renders_through_the_existing_compaction_path_once() {
         "a real thread",
     ));
     server.echo_prompts(THREAD);
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     server.script_turn(
         THREAD,
         vec![
@@ -2967,7 +2967,7 @@ async fn a_steered_supplement_is_never_an_external_message() {
     let (app, platform, client) = build_bridge(
         &url,
         &directory.path().join("sessions.json"),
-        chrono::Utc::now().timestamp_millis() - 60_000,
+        jiff::Timestamp::now().as_millisecond() - 60_000,
     )
     .await;
     let sync = spawn_sync(&app);
@@ -3046,7 +3046,7 @@ async fn a_cola_turn_is_never_an_external_message_after_a_restart() {
         "a real thread",
     ));
     server.echo_prompts(THREAD);
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     server.script_turn(
         THREAD,
         vec![

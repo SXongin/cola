@@ -1264,7 +1264,7 @@ async fn a_wake_after_a_done_card_continues_on_a_new_card() {
 /// own entry, #659), and the same run answers it before going idle. Returns the
 /// scripted read and the task runtime's ended shell.
 fn absorbed_completion() -> (SessionTranscript, Vec<(String, ShellRuntime)>) {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // The shell this Wake completes, launched in the Turn's own run and still
     // listed live by the read (the runtime verdict is what ends it).
     let task = BackgroundTask {
@@ -5483,7 +5483,7 @@ async fn a_refused_resume_leaves_the_wake_unhanded_over() {
             "ses_test",
             Some("msg_wake_2900"),
             &read,
-            chrono::Utc::now().timestamp_millis(),
+            jiff::Timestamp::now().as_millisecond(),
         )
         .await,
         "a permanently refused resume write is not accepted"

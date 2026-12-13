@@ -1249,7 +1249,7 @@ impl GenerationStrategy for V2Strategy {
             return Ok(Some(crate::backend::ShellOutputWindow {
                 text: String::new(),
                 clipped: false,
-                captured_ms: chrono::Utc::now().timestamp_millis(),
+                captured_ms: jiff::Timestamp::now().as_millisecond(),
             }));
         }
         let start = probe
@@ -1737,7 +1737,7 @@ fn output_window(
     crate::backend::ShellOutputWindow {
         text: lines.join("\n"),
         clipped,
-        captured_ms: chrono::Utc::now().timestamp_millis(),
+        captured_ms: jiff::Timestamp::now().as_millisecond(),
     }
 }
 

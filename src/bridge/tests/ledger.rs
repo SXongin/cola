@@ -1483,7 +1483,7 @@ async fn script_quiet_true_end(backend: &Arc<MockBackend>) {
 #[tokio::test]
 async fn a_quiet_true_end_settles_the_host_card_in_place() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     // A group turn with a requester: the notice's opt-in default (test_config)
@@ -1555,7 +1555,7 @@ async fn a_quiet_true_end_settles_the_host_card_in_place() {
 #[tokio::test]
 async fn a_quiet_settle_defers_the_notice_until_the_retry_drains() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     let mut context = ctx("ses_test", "跑一下构建并审阅");
@@ -1607,7 +1607,7 @@ async fn a_quiet_settle_defers_the_notice_until_the_retry_drains() {
 #[tokio::test]
 async fn a_runtime_confirmed_end_settles_the_waiting_card() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     yield_one_task_card(&app, &platform, ctx("ses_test", "跑一下构建并审阅")).await;
@@ -1684,7 +1684,7 @@ async fn a_runtime_confirmed_end_settles_the_waiting_card() {
 #[tokio::test]
 async fn a_runtime_retirement_waits_for_a_card_that_can_render_it() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     backend.task_runtime.lock().unwrap().shells = vec![("sh_call_bg".into(), ShellRuntime::Missing)];
@@ -1753,7 +1753,7 @@ async fn a_runtime_retirement_renders_on_a_later_chain() {
 #[tokio::test]
 async fn a_runtime_lost_shell_settles_as_lost() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     yield_one_task_card(&app, &platform, ctx("ses_test", "跑一下构建并审阅")).await;
@@ -1787,7 +1787,7 @@ async fn a_runtime_lost_shell_settles_as_lost() {
 #[tokio::test]
 async fn a_task_ended_mid_turn_settles_the_turn_directly() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     // The runtime reports the shell killed while the Turn is still live; no
@@ -1854,7 +1854,7 @@ async fn a_task_ended_mid_turn_settles_the_turn_directly() {
 #[tokio::test]
 async fn a_permanently_refused_retirement_write_leaves_the_entry_owed() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     // The runtime confirms the shell ended mid-turn; no Wake will ever retire
@@ -2003,7 +2003,7 @@ fn run_of(call_id: &str) -> RunKey {
 #[tokio::test]
 async fn a_queued_retirement_write_still_records() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     backend.task_runtime.lock().unwrap().shells = vec![(
@@ -2048,7 +2048,7 @@ async fn a_queued_retirement_write_still_records() {
 #[tokio::test]
 async fn a_queued_entry_write_marks_rendered_only_once_it_delivers() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     backend.task_runtime.lock().unwrap().shells = vec![(
@@ -2098,7 +2098,7 @@ async fn a_queued_entry_write_marks_rendered_only_once_it_delivers() {
 #[tokio::test]
 async fn a_refused_yielded_refresh_recovers_on_settlement() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // A frozen row clock: no second-granular ledger churn can add a PATCH
     // while the assertion window is open.
     let live = waiting_shell(frozen_start(now));
@@ -2177,7 +2177,7 @@ async fn a_refused_yielded_refresh_recovers_on_settlement() {
 #[tokio::test]
 async fn the_shared_throttle_bounds_the_waiting_cards_reconcile() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // A start ahead of cola's clock: the row's elapsed clamps to 0m00s, so no
     // second-granular clock churn can add a PATCH while the throttle holds.
     let live = waiting_shell(frozen_start(now));
@@ -2247,7 +2247,7 @@ async fn the_shared_throttle_bounds_the_waiting_cards_reconcile() {
 #[tokio::test]
 async fn a_run_rendered_row_keeps_the_unconfirmed_marker() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let mut timeline = two_task_timeline(vec![]);
     // The launch declares its run, as the OpenCode adapter now does: the row is
     // built from the run instead of the Background Task's own fields.
@@ -2315,7 +2315,7 @@ async fn a_run_rendered_row_keeps_the_unconfirmed_marker() {
 #[tokio::test]
 async fn a_running_child_keeps_a_long_run_row_unmarked() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let mut timeline = two_task_timeline(vec![]);
     // The launch declares its run; NO Background Task represents it, so the
     // row renders from the run alone (the #1178 shape).
@@ -2408,7 +2408,7 @@ async fn a_running_child_keeps_a_long_run_row_unmarked() {
 #[tokio::test]
 async fn an_inactive_child_marks_its_row_unconfirmed_without_settling() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell_and_subagent(now - 5_000, now - 3_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     yield_waiting_card(&app, &platform, 2).await;
@@ -2467,7 +2467,7 @@ async fn an_inactive_child_marks_its_row_unconfirmed_without_settling() {
 #[tokio::test]
 async fn a_terminal_child_settles_the_waiting_card() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -2550,7 +2550,7 @@ async fn a_terminal_child_settles_the_waiting_card() {
 #[tokio::test]
 async fn a_child_only_run_retires_on_its_childs_terminal_evidence() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let launch = TranscriptMessage {
         id: MessageId::new("msg_launch_call_spawn"),
         role: MessageRole::Assistant,
@@ -2870,7 +2870,7 @@ async fn a_failed_child_only_run_evidence_offers_cleanup_and_cleans_it() {
 #[tokio::test]
 async fn a_multi_launch_retires_each_child_on_its_own_ending() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let launch = || {
         let mut spawn = ToolCall {
             identity: ToolIdentity {
@@ -3055,7 +3055,7 @@ async fn a_multi_launch_retires_each_child_on_its_own_ending() {
 #[tokio::test]
 async fn a_gone_child_retires_as_lost() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -3093,7 +3093,7 @@ async fn a_gone_child_retires_as_lost() {
 #[tokio::test]
 async fn a_failed_child_evidence_read_keeps_the_row_unconfirmed() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -3136,7 +3136,7 @@ async fn a_failed_child_evidence_read_keeps_the_row_unconfirmed() {
 #[tokio::test]
 async fn a_terminal_child_ends_the_turn_directly() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -3194,7 +3194,7 @@ async fn a_terminal_child_ends_the_turn_directly() {
 #[tokio::test]
 async fn one_evidence_read_is_spent_per_suspected_child_per_cycle() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![
@@ -3251,7 +3251,7 @@ async fn one_evidence_read_is_spent_per_suspected_child_per_cycle() {
 #[tokio::test]
 async fn a_cleanup_click_clears_the_unconfirmed_row_and_settles_in_place() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -3361,7 +3361,7 @@ async fn a_cleanup_click_clears_the_unconfirmed_row_and_settles_in_place() {
 #[tokio::test]
 async fn a_cleanup_click_clears_every_unconfirmed_row_at_once() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![
@@ -3428,7 +3428,7 @@ async fn a_cleanup_click_clears_every_unconfirmed_row_at_once() {
 #[tokio::test]
 async fn a_cleanup_click_keeps_a_running_task_and_the_wait() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // The running shell's start is frozen (future) so its rendered elapsed can
     // never tick: the PATCH count is the marker's and the cleanup's alone.
     let live = waiting_shell_and_subagent(frozen_start(now), now - 3_000);
@@ -3542,7 +3542,7 @@ async fn a_cleanup_click_keeps_a_running_task_and_the_wait() {
 #[tokio::test]
 async fn a_cleanup_click_that_finds_the_child_running_refreshes_the_card() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // The shell's start is frozen (future) so its rendered elapsed can never
     // tick: the PATCH count is the marker's and the click's alone.
     let live = waiting_shell_and_subagent(frozen_start(now), now - 3_000);
@@ -3640,7 +3640,7 @@ async fn a_cleanup_click_that_finds_the_child_running_refreshes_the_card() {
 #[tokio::test]
 async fn a_cleanup_click_is_not_throttled_by_a_recent_poll() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -3682,7 +3682,7 @@ async fn a_cleanup_click_is_not_throttled_by_a_recent_poll() {
 #[tokio::test]
 async fn a_cleanup_click_with_a_failed_verdict_read_clears_nothing() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -3751,7 +3751,7 @@ async fn a_cleanup_click_with_a_failed_verdict_read_clears_nothing() {
 #[tokio::test]
 async fn a_cleanup_click_whose_card_is_replaced_still_ends_the_tasks() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![
@@ -3998,7 +3998,7 @@ async fn a_cleanup_click_whose_card_is_replaced_still_ends_the_tasks() {
 #[tokio::test]
 async fn an_external_supersede_records_no_overlay_but_keeps_the_ending() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let (_dir, app, backend, platform) =
         scripted_app(vec![waiting_shell(now - 5_000)], Some(SessionStatus::Idle)).await;
     yield_one_task_card(&app, &platform, ctx("ses_test", "跑一下构建并审阅")).await;
@@ -4137,7 +4137,7 @@ async fn an_external_supersede_records_no_overlay_but_keeps_the_ending() {
 #[tokio::test]
 async fn a_throttled_read_keeps_the_unconfirmed_marker_and_its_button() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell_and_subagent(frozen_start(now), now - 3_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     script_child_without_activity(&backend).await;
@@ -4187,7 +4187,7 @@ async fn a_throttled_read_keeps_the_unconfirmed_marker_and_its_button() {
 #[tokio::test]
 async fn a_running_verdict_resolves_the_unconfirmed_marker_and_its_button() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell_and_subagent(frozen_start(now), now - 3_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     script_child_without_activity(&backend).await;
@@ -4222,7 +4222,7 @@ async fn a_running_verdict_resolves_the_unconfirmed_marker_and_its_button() {
 #[tokio::test]
 async fn a_failed_verdict_read_keeps_the_unconfirmed_marker() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell_and_subagent(frozen_start(now), now - 3_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     script_child_without_activity(&backend).await;
@@ -4268,7 +4268,7 @@ async fn a_failed_verdict_read_keeps_the_unconfirmed_marker() {
 #[tokio::test]
 async fn a_verdict_that_does_not_answer_for_the_child_keeps_its_marker() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell_and_subagent(frozen_start(now), now - 3_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     script_child_without_activity(&backend).await;
@@ -4316,7 +4316,7 @@ async fn a_verdict_that_does_not_answer_for_the_child_keeps_its_marker() {
 #[tokio::test]
 async fn a_late_wake_after_a_cleanup_still_resumes_the_chain() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(late_wake_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -4411,7 +4411,7 @@ async fn a_late_wake_after_a_cleanup_still_resumes_the_chain() {
 #[tokio::test]
 async fn a_cleanup_never_advances_the_durable_watermark_for_a_late_wake() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(late_wake_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -4494,7 +4494,7 @@ async fn a_cleanup_never_advances_the_durable_watermark_for_a_late_wake() {
 #[tokio::test]
 async fn a_cleanup_mark_never_gates_a_late_wakes_completion() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(late_wake_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -4593,7 +4593,7 @@ async fn restarted_app_with_transcript(
 #[tokio::test]
 async fn a_runtime_retirement_never_advances_the_durable_watermark_for_a_late_wake() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     yield_one_task_card(&app, &platform, ctx("ses_test", "跑一下构建并审阅")).await;
@@ -4703,7 +4703,7 @@ fn late_child_wake(created_ms: i64) -> Wake {
 #[tokio::test]
 async fn a_late_wake_never_doubles_a_child_evidences_completion_entry() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(late_wake_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![
@@ -4776,7 +4776,7 @@ async fn a_late_wake_never_doubles_a_child_evidences_completion_entry() {
 #[tokio::test]
 async fn a_late_wake_after_a_restart_joins_the_retirements_shown_bit() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(late_wake_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -4868,7 +4868,7 @@ async fn a_late_wake_after_a_restart_joins_the_retirements_shown_bit() {
 #[tokio::test]
 async fn a_confirmed_write_persists_the_wake_ending_and_a_restart_suppresses_it() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     yield_one_task_card(&app, &platform, ctx("ses_test", "跑一下构建并审阅")).await;
@@ -4938,7 +4938,7 @@ async fn a_confirmed_write_persists_the_wake_ending_and_a_restart_suppresses_it(
 #[tokio::test]
 async fn a_delivered_retirement_marks_shown_without_moving_the_wake_mark() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     yield_one_task_card(&app, &platform, ctx("ses_test", "跑一下构建并审阅")).await;
@@ -4979,7 +4979,7 @@ async fn a_delivered_retirement_marks_shown_without_moving_the_wake_mark() {
 #[tokio::test]
 async fn a_stop_during_the_wait_settles_the_card_as_stopped() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     let mut context = ctx("ses_test", "跑一下构建并审阅");
@@ -5031,7 +5031,7 @@ async fn a_stop_during_the_wait_settles_the_card_as_stopped() {
 #[tokio::test]
 async fn a_settled_failure_dominates_the_quiet_true_end() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     // A group turn with a requester: the notice's opt-in default notifies, so
@@ -5088,7 +5088,7 @@ async fn a_settled_failure_dominates_the_quiet_true_end() {
 #[tokio::test]
 async fn a_retirement_with_a_live_task_left_never_settles() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // The subagent stays live across the retirement, with a frozen clock: the
     // event's PATCH count below cannot be disturbed by a later rendered second.
     let sub_started = frozen_start(now);
@@ -5162,7 +5162,7 @@ async fn a_retirement_with_a_live_task_left_never_settles() {
 #[tokio::test]
 async fn a_terminal_card_is_never_restamped_by_a_retirement() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     // A group turn with a requester: if the ledger path stamped over the
@@ -5204,7 +5204,7 @@ async fn a_terminal_card_is_never_restamped_by_a_retirement() {
 #[tokio::test]
 async fn a_long_quiet_true_end_notifies_in_p2p() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app_with(vec![live], Some(SessionStatus::Idle), |cfg| {
         cfg.bridge.long_task_notice = true;
@@ -5242,7 +5242,7 @@ async fn a_long_quiet_true_end_notifies_in_p2p() {
 #[tokio::test]
 async fn a_short_quiet_true_end_stays_silent_in_p2p() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app_with(vec![live], Some(SessionStatus::Idle), |cfg| {
         cfg.bridge.long_task_notice = true;
@@ -5277,7 +5277,7 @@ async fn a_short_quiet_true_end_stays_silent_in_p2p() {
 #[tokio::test]
 async fn a_retirement_before_the_wakes_boundary_does_not_settle() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     yield_one_task_card(&app, &platform, ctx("ses_test", "跑一下构建并审阅")).await;
@@ -5337,7 +5337,7 @@ async fn a_retirement_before_the_wakes_boundary_does_not_settle() {
 #[tokio::test]
 async fn an_in_place_resumes_quiet_true_end_notifies_once() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let sub_started = now - 4_000;
     let (_dir, app, backend, platform) =
         scripted_app(vec![two_task_waiting()], Some(SessionStatus::Idle)).await;
@@ -5432,7 +5432,7 @@ async fn an_in_place_resumes_quiet_true_end_notifies_once() {
 #[tokio::test]
 async fn a_quiet_retirement_updates_the_waiting_card_in_place() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // The subagent stays live across the retirement, with a frozen clock: the
     // event's PATCH count below cannot be disturbed by a later rendered second.
     let sub_started = frozen_start(now);
@@ -5527,7 +5527,7 @@ async fn a_quiet_retirement_updates_the_waiting_card_in_place() {
 #[tokio::test]
 async fn repeated_reads_inside_the_same_rendered_second_patch_nothing() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let sub_started = now - 4_000;
     let live = waiting_shell_and_subagent(now - 5_000, sub_started);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
@@ -5609,7 +5609,7 @@ async fn repeated_reads_inside_the_same_rendered_second_patch_nothing() {
 #[tokio::test]
 async fn a_waiting_cards_elapsed_refreshes_on_the_rendered_second() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     yield_waiting_card(&app, &platform, 1).await;
@@ -5623,7 +5623,7 @@ async fn a_waiting_cards_elapsed_refreshes_on_the_rendered_second() {
 
     // The seconds inside the first rendered second do not owe a PATCH: give
     // the passes a moment short of a boundary and count.
-    let started = chrono::Utc::now().timestamp_millis() - 55_000;
+    let started = jiff::Timestamp::now().as_millisecond() - 55_000;
     let near_boundary = waiting_shell(started);
     script_transcript(&backend, vec![near_boundary]).await;
     spawn_sync(&app);
@@ -5679,7 +5679,7 @@ async fn a_waiting_cards_elapsed_refreshes_on_the_rendered_second() {
 #[tokio::test]
 async fn a_ledger_only_refresh_never_splits_the_waiting_card() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // The subagent stays live across the retirement, with a frozen clock, so
     // the event's PATCH count is deterministic.
     let sub_started = frozen_start(now);
@@ -5757,7 +5757,7 @@ async fn a_ledger_only_refresh_never_splits_the_waiting_card() {
 #[tokio::test]
 async fn a_quiet_retirement_survives_a_later_takeover() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // The subagent stays live across the retirement, with a frozen clock, so
     // the retirement and the collect are the card's only PATCHes.
     let sub_started = frozen_start(now);
@@ -5848,7 +5848,7 @@ async fn a_quiet_retirement_survives_a_later_takeover() {
 #[tokio::test]
 async fn a_future_start_time_renders_zero_elapsed() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let transcript = SessionTranscript::new(vec![
         user("msg_cola_anchor", 1_000, "跑一下"),
         background_launch(
@@ -6006,7 +6006,7 @@ fn activity_age_secs(activity: &str) -> u64 {
 #[tokio::test]
 async fn a_yielded_subagents_row_shows_its_childs_liveness() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell_and_subagent(now - 60_000, now - 30_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     let tool_started = now - 5_000;
@@ -6080,7 +6080,7 @@ async fn a_yielded_subagents_row_shows_its_childs_liveness() {
 #[tokio::test]
 async fn a_yielded_subagents_row_shows_its_childs_phase() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell_and_subagent(now - 60_000, now - 30_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     let replied_at = now - 5_000;
@@ -6112,7 +6112,7 @@ async fn a_yielded_subagents_row_shows_its_childs_phase() {
 #[tokio::test]
 async fn one_pass_reads_each_distinct_child_once() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let shared_child = |started_at: i64, call_id: &str| BackgroundTask {
         tool: ToolIdentity {
             name: "subagent".into(),
@@ -6181,7 +6181,7 @@ async fn one_pass_reads_each_distinct_child_once() {
 #[tokio::test]
 async fn a_session_without_background_subagents_spends_no_child_read() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 60_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     yield_one_task_card(&app, &platform, ctx("ses_test", "跑一下构建并审阅")).await;
@@ -6208,7 +6208,7 @@ async fn a_session_without_background_subagents_spends_no_child_read() {
 #[tokio::test]
 async fn a_failed_child_read_keeps_the_last_fragment_and_grows_its_age() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell_and_subagent(now - 120_000, now - 90_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     backend
@@ -6322,7 +6322,7 @@ async fn a_failed_child_read_keeps_the_last_fragment_and_grows_its_age() {
 #[tokio::test]
 async fn an_unconfirmed_row_renders_no_activity_and_recovers_it() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell_and_subagent(now - 60_000, now - 30_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     backend
@@ -6375,7 +6375,7 @@ async fn an_unconfirmed_row_renders_no_activity_and_recovers_it() {
 #[tokio::test]
 async fn a_typed_answer_freezes_the_live_task_panel_activity() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let transcript = SessionTranscript::new(vec![
         user("msg_cola_anchor", 1_000, "跑一下构建并审阅"),
         background_launch(
@@ -6452,7 +6452,7 @@ async fn a_typed_answer_freezes_the_live_task_panel_activity() {
 #[tokio::test]
 async fn a_retired_subagents_activity_leaves_with_its_row() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell_and_subagent(now - 60_000, now - 30_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     backend
@@ -6511,7 +6511,7 @@ async fn a_retired_subagents_activity_leaves_with_its_row() {
 #[tokio::test]
 async fn a_yielded_rows_activity_age_advances_on_the_rendered_second() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // The shell's clock is frozen; the child's activity age is the only
     // rendered number that moves (a subagent row renders no elapsed).
     let live = waiting_shell_and_subagent(frozen_start(now), now - 30_000);
@@ -6614,7 +6614,7 @@ async fn add_question_block(app: &Arc<App>, session_id: &str, directory: &str, t
 #[tokio::test]
 async fn a_typed_answer_freezes_the_yielded_ledger() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell_and_subagent(frozen_start(now), now - 30_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     backend
@@ -6669,7 +6669,7 @@ async fn a_typed_answer_freezes_the_yielded_ledger() {
 #[tokio::test]
 async fn a_typed_answer_freezes_the_live_ledger_rows() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // Both launches are already on the timeline (rendered, so the second read
     // adds no part); only the first shell is a live task at first.
     let timeline = vec![
@@ -6749,7 +6749,7 @@ async fn a_typed_answer_freezes_the_live_ledger_rows() {
 #[tokio::test]
 async fn a_click_only_question_leaves_the_yielded_ledger_clock_running() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell_and_subagent(frozen_start(now), now - 30_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     backend
@@ -6793,7 +6793,7 @@ async fn a_click_only_question_leaves_the_yielded_ledger_clock_running() {
 #[tokio::test]
 async fn a_live_subagents_row_shows_its_childs_liveness() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let transcript = SessionTranscript::new(vec![
         user("msg_cola_anchor", 1_000, "跑一下构建并审阅"),
         background_launch(
@@ -6881,7 +6881,7 @@ async fn a_live_subagents_row_shows_its_childs_liveness() {
 #[tokio::test]
 async fn a_live_subagents_row_refreshes_to_the_childs_new_activity() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let transcript = SessionTranscript::new(vec![
         user("msg_cola_anchor", 1_000, "跑一下审阅"),
         background_launch(
@@ -6932,7 +6932,7 @@ async fn a_live_subagents_row_refreshes_to_the_childs_new_activity() {
 #[tokio::test]
 async fn a_live_subagents_activity_age_advances_with_the_render_clock() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let transcript = SessionTranscript::new(vec![
         user("msg_cola_anchor", 1_000, "跑一下审阅"),
         background_launch(
@@ -6979,7 +6979,7 @@ async fn a_live_subagents_activity_age_advances_with_the_render_clock() {
 #[tokio::test]
 async fn a_live_session_without_background_subagents_spends_no_child_read() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let transcript = SessionTranscript::new(vec![
         user("msg_cola_anchor", 1_000, "跑一下构建"),
         background_launch(
@@ -7036,7 +7036,7 @@ fn given_shell_output(backend: &Arc<MockBackend>, text: &str, clipped: bool, cap
 #[tokio::test]
 async fn a_live_turns_shell_window_renders_on_the_shared_cadence() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![
@@ -7096,7 +7096,7 @@ async fn a_live_turns_shell_window_renders_on_the_shared_cadence() {
 #[tokio::test]
 async fn a_failed_window_read_omits_it_and_a_later_read_restores_it() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     given_shell_output(&backend, "build ok", false, now);
@@ -7230,7 +7230,7 @@ async fn a_v1_read_spends_no_output_window_request() {
 #[tokio::test]
 async fn a_retirement_cycle_stays_within_one_read_budget() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![
@@ -7298,7 +7298,7 @@ async fn a_retirement_cycle_stays_within_one_read_budget() {
 #[tokio::test]
 async fn hanging_evidence_reads_stay_within_one_read_budget() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![
@@ -7388,7 +7388,7 @@ fn given_shell_tail(backend: &Arc<MockBackend>, shell_id: &str, text: &str, clip
 #[tokio::test]
 async fn a_live_retirements_entry_carries_the_output_tail_once() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     given_shell_tail(&backend, "sh_call_bg", "step 1\nstep 2", true, now);
@@ -7441,7 +7441,7 @@ async fn a_live_retirements_entry_carries_the_output_tail_once() {
 #[tokio::test]
 async fn a_finalization_entry_carries_the_output_tail() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let settled = SessionTranscript::new(vec![
         user("msg_cola_anchor", 1_000, "跑一下 CI"),
         assistant(2_000, "已经交给后台了。"),
@@ -7523,7 +7523,7 @@ async fn a_finalization_entry_with_no_record_says_output_unavailable() {
 #[tokio::test]
 async fn a_waiting_cards_completion_entry_carries_the_output_tail() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     yield_one_task_card(&app, &platform, ctx("ses_test", "跑一下构建并审阅")).await;
@@ -7558,7 +7558,7 @@ async fn a_waiting_cards_completion_entry_carries_the_output_tail() {
 #[tokio::test]
 async fn an_unreadable_entry_record_says_output_unavailable() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
 
     // A failed read: every output read fails, so the entry's own read fails
     // whichever cycle reaches it first.
@@ -7607,7 +7607,7 @@ async fn an_unreadable_entry_record_says_output_unavailable() {
 #[tokio::test]
 async fn an_empty_capture_renders_no_window_and_no_output_section() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     // The record answers an empty capture — a successful read with nothing to
@@ -7654,7 +7654,7 @@ async fn an_empty_capture_renders_no_window_and_no_output_section() {
 #[tokio::test]
 async fn a_lost_entry_stays_identity_only_with_no_output_read() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (_dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     yield_one_task_card(&app, &platform, ctx("ses_test", "跑一下构建并审阅")).await;
@@ -7691,7 +7691,7 @@ async fn a_lost_entry_stays_identity_only_with_no_output_read() {
 #[tokio::test]
 async fn a_subagent_entry_spends_no_output_read() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -7736,7 +7736,7 @@ async fn a_subagent_entry_spends_no_output_read() {
 #[tokio::test]
 async fn a_cleaned_entry_spends_no_output_read() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -7789,7 +7789,7 @@ async fn a_cleaned_entry_spends_no_output_read() {
 #[tokio::test]
 async fn a_wake_less_retirement_renders_once_across_a_restart() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -7888,7 +7888,7 @@ async fn a_wake_less_retirement_renders_once_across_a_restart() {
 #[tokio::test]
 async fn a_restart_renders_the_owed_ending_the_read_no_longer_derives() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = waiting_shell(now - 5_000);
     let (dir, app, backend, platform) = scripted_app(vec![live], Some(SessionStatus::Idle)).await;
     // Life 1: the runtime confirms the shell ended, but the write is
@@ -7968,7 +7968,7 @@ async fn a_restart_renders_the_owed_ending_the_read_no_longer_derives() {
 #[tokio::test]
 async fn a_cleanup_survives_a_restart() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let live = SessionTranscript::new(two_task_timeline(vec![]))
         .with_executions(vec![execution(2_500)])
         .with_background_tasks(vec![live_subagent(now - 3_000, "call_sub")]);
@@ -8203,7 +8203,7 @@ async fn a_wake_naming_a_reused_child_resolves_the_newest_run_into_one_record() 
 #[tokio::test]
 async fn a_launchless_wake_first_prunes_the_later_launch_carrying_row() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     // Life 1: the read carries the Wake but not the launch that named it.
     let read = SessionTranscript::new(vec![
         user("msg_cola_anchor", 1_000, "跑一下构建并审阅"),
@@ -8360,7 +8360,7 @@ async fn a_durable_ending_prunes_a_row_named_by_a_different_call_id() {
 #[tokio::test]
 async fn the_alias_order_holds_when_a_launch_carrying_read_arrives_first() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let (_dir, app, backend, platform) = scripted_app(
         vec![launched_shell_read("msg_cola_anchor", now)],
         Some(SessionStatus::Idle),
@@ -8429,7 +8429,7 @@ async fn the_alias_order_holds_when_a_launch_carrying_read_arrives_first() {
 #[tokio::test]
 async fn a_surrendered_ending_is_never_re_offered_to_a_render() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let (_dir, app, backend, platform) =
         scripted_app(vec![waiting_shell(now)], Some(SessionStatus::Idle)).await;
     seed_ending(
@@ -8470,7 +8470,7 @@ async fn a_surrendered_ending_is_never_re_offered_to_a_render() {
 #[tokio::test]
 async fn a_legacy_mark_is_read_once_then_ages_out() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let dir = tempfile::tempdir().unwrap();
     let session_file = dir.path().join("sessions.json");
     std::fs::write(
@@ -8547,7 +8547,7 @@ async fn a_legacy_mark_is_read_once_then_ages_out() {
 #[tokio::test]
 async fn an_evicted_shown_ending_may_show_once_more_while_an_owed_one_is_never_evicted() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let (_dir, app, backend, platform) =
         scripted_app(vec![waiting_shell(now)], Some(SessionStatus::Idle)).await;
     let chains = app.cards_handle().chains.clone();
@@ -8611,7 +8611,7 @@ async fn an_evicted_shown_ending_may_show_once_more_while_an_owed_one_is_never_e
 #[tokio::test]
 async fn two_chains_planning_the_same_ending_concurrently_may_each_show_it_once() {
     let _wd = test_work_dir();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let dir = tempfile::tempdir().unwrap();
 
     /// One chain: an App over the shared sidecar (its own session store) whose

@@ -3634,7 +3634,7 @@ async fn late_rendered_command_lands_above_the_receipt() {
     .await;
 
     // The operator clicks Allow; the receipt is keyed at this moment.
-    let clicked_at = chrono::Utc::now().timestamp_millis();
+    let clicked_at = jiff::Timestamp::now().as_millisecond();
     let ack = click_perm(&app, "once", "per_1", "✅ 已允许一次").await;
     assert!(
         ack.contains("✅ 已允许一次：⚡ 执行 Shell 命令 `ls -la`"),

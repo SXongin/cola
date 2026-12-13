@@ -6265,7 +6265,7 @@ mod tests {
         let cfg = test_config(&dir.path().join("sessions.json"));
         let mut backend = MockBackend::new(realistic_parts());
         let sent_variants = backend.prompt_variants.clone();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let user = crate::bridge::test_support::typed_message(
             "msg_u",
             MessageRole::User,

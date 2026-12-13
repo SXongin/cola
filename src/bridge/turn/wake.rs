@@ -464,7 +464,7 @@ impl Turn {
                     transcript,
                     &std::collections::HashMap::new(),
                     &std::collections::HashSet::new(),
-                    chrono::Utc::now().timestamp_millis(),
+                    jiff::Timestamp::now().as_millisecond(),
                     state::LedgerCadence::Minute,
                     endings,
                     plans,

@@ -5046,7 +5046,7 @@ impl App {
         }
         // One clock for the click's whole write: the synthetic retirements'
         // own timestamps and the refresh's render clock are the same moment.
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         // The read's own cleanup rides the local transcript BEFORE the refresh
         // (review, PR #595), and the click's own Cleanup ending is recorded AT
         // DERIVATION (ADR-0080) by the owner's `retire` — OUTSIDE the refresh

@@ -84,7 +84,7 @@ impl App {
             &statuses,
             keyword,
             page,
-            chrono::Utc::now().timestamp_millis(),
+            jiff::Timestamp::now().as_millisecond(),
         )
     }
 }

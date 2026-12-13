@@ -2180,7 +2180,10 @@ async fn capture_fixture(name: &str, generation: &str, version: &str, command: &
             "generation": generation,
             "source": format!("opencode {}", version.trim_start_matches("opencode ")),
             "command": command,
-            "captured_at": chrono::Utc::now().format("%Y-%m-%d").to_string(),
+            "captured_at": jiff::Timestamp::now()
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                .strftime("%Y-%m-%d")
+                .to_string(),
         },
         "response": body,
     });

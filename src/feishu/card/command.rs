@@ -302,7 +302,7 @@ pub(crate) async fn send_child_card(
         &statuses,
         keyword,
         1,
-        chrono::Utc::now().timestamp_millis(),
+        jiff::Timestamp::now().as_millisecond(),
     );
     handles.flow.platform.reply_card(message_id, &card).await?;
     Ok(())

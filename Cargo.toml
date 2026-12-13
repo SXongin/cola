@@ -47,12 +47,11 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 toml = "1.1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 anyhow = "1"
 dirs = "7"
 url = "2"
-chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.23"
 async-trait = "0.1"
@@ -66,6 +65,7 @@ tempfile = "3"
 # the file name.
 infer = "0.22"
 libc = "0.2"
+jiff = "1"
 
 [dev-dependencies]
 # `start_paused` for timeout tests without wall-clock waits (`full` does not
