@@ -481,7 +481,7 @@ fn interactive_inline_direct() {
     expect_cell(
         &interactive_inline(),
         Path::Direct,
-        "帮我看看这个报错",
+        "帮我看看这个报错[图片]",
         &["img_inline"],
         &[],
     );
@@ -492,7 +492,7 @@ fn interactive_inline_quoted() {
     expect_cell(
         &interactive_inline(),
         Path::Quoted,
-        "[引用消息]:\n帮我看看这个报错",
+        "[引用消息]:\n帮我看看这个报错[图片]",
         &["img_inline"],
         &[],
     );
@@ -503,7 +503,7 @@ fn interactive_inline_row() {
     expect_cell(
         &interactive_inline(),
         Path::ForwardRow,
-        "[01-02 03:04] 成员 1: 帮我看看这个报错",
+        "[01-02 03:04] 成员 1: 帮我看看这个报错[图片]",
         &[],
         &[],
     );
@@ -893,6 +893,25 @@ fn an_inline_card_with_no_text_still_requests_the_view() {
     );
     assert_eq!(view.origin, Origin::InlineCard);
     assert!(!view.wants_card_view());
+}
+
+/// §5.1: the inline wrapper is the same row shape as `post`. An `img` keeps its
+/// `[图片]` position and its ref, an `a` renders as markdown, and a top-level
+/// `files[]` entry appends one `[文件: name]` line after the paragraphs.
+#[test]
+fn an_inline_card_keeps_image_link_and_file_markers() {
+    let view = read_payload(
+        "interactive",
+        r#"{"content_v2":[[{"tag":"text","text":"看这个 "},{"tag":"a","text":"日志","href":"https://example.test/log"},{"tag":"img","image_key":"img_inline"}]],"files":[{"file_key":"fk_notes","file_name":"notes.txt","is_folder":false}]}"#,
+    );
+    assert_eq!(view.origin, Origin::InlineCard);
+    assert_eq!(
+        view.body(),
+        "看这个 [日志](https://example.test/log)[图片]\n[文件: notes.txt]"
+    );
+    let keys: Vec<&str> = view.images.iter().map(|image| image.key.as_str()).collect();
+    assert_eq!(keys, ["img_inline"]);
+    assert_eq!(view.files.len(), 1);
 }
 
 /// ADR-0131 §7: a quote's own reads must finish inside the outer race, so the
