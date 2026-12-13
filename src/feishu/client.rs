@@ -330,8 +330,10 @@ impl Client {
 
         let token = resp.tenant_access_token.clone();
         // Refresh a minute before Feishu's own expiry; an `expire` at or below
-        // 60 seconds means no cache lifetime, so the next call refetches.
-        let lifetime = resp.expire.saturating_sub(60) as u64;
+        // 60 seconds (including a negative one) means no cache lifetime, so the
+        // next call refetches. Clamp before the cast: a negative `i64` would
+        // wrap to a huge `u64` and panic on the `Instant` addition.
+        let lifetime = resp.expire.saturating_sub(60).max(0) as u64;
         let expires_at = std::time::Instant::now() + std::time::Duration::from_secs(lifetime);
 
         let mut cached = self.access_token.lock().unwrap();
@@ -1859,6 +1861,28 @@ mod tests {
         for request in server.requests() {
             assert_eq!(request.path, TOKEN_PATH);
         }
+    }
+
+    #[tokio::test]
+    async fn get_access_token_refetches_on_a_negative_expiry() {
+        // A negative `expire` must mean "already expired", not wrap into a
+        // near-infinite cache lifetime (and an `Instant` overflow).
+        let server = token_server(serde_json::json!({
+            "code": 0,
+            "msg": "ok",
+            "tenant_access_token": "t-abc",
+            "expire": -1,
+        }))
+        .await;
+        let client = without_env_proxy(Client::with_base_url(test_config(), server.base_url()));
+
+        assert_eq!(client.get_access_token().await.unwrap(), "t-abc");
+        assert_eq!(client.get_access_token().await.unwrap(), "t-abc");
+        assert_eq!(
+            server.request_count(),
+            2,
+            "a negative lifetime must not be cached"
+        );
     }
 
     #[tokio::test]
