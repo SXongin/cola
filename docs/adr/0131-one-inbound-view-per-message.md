@@ -1,5 +1,8 @@
 # One Inbound View per message, and three paths that only shape it
 
+> **Amended 2026-12-13 (#1358)**: §6's `[卡片]` label takes its own line when a
+> card view's prose itself opens a fenced block.
+
 > **Amends ADR-0009** (Quoted Context's rendering, its placeholder vocabulary,
 > and the image-attachment rule) and **ADR-0076's 2026-10-13 inbound amendment**
 > (the per-path attachment policy). The merged-forward transcript's format is
@@ -228,12 +231,6 @@ after `admit`, so a denied sender's bytes are never fetched (ADR-0035).
 | Image / file / media | `[图片]`, `[文件: name]`, `[视频]`, `[语音]`, `[表情]` |
 | Unknown | `[其他消息]` |
 
-A rendered card view whose prose itself opens a fenced block is the one
-exception: the label takes its own line (`[卡片]`, then the fence at column 0)
-because a mid-line opener stops being a fence and its closer would open a stray
-block (§4.3). It governs §3's and §A's summaries of the label wherever their
-wording says the prose is prefixed.
-
 `text`, `post`, `audio` and inline cards carry no type prefix: their existing
 markers are the structure. No label is emitted for a message that contributes
 nothing.
@@ -426,3 +423,15 @@ true across paths.
 - Naming a card header title or a share name in the body (the latter is #1351
   item 1, deferred).
 - The compact Quoted Context and the inbound ledger it needs (§8).
+
+## Amendment
+
+A rendered card view whose prose itself opens a fenced block is the one
+exception: the label takes its own line (`[卡片]`, then the fence at column 0)
+because a mid-line opener stops being a fence and its closer would open a stray
+block (§4.3). It governs §3's and §A's summaries of the label wherever their
+wording says the prose is prefixed.
+
+§3's `interactive` bullet names three shapes; the reader has a fourth. An
+inline `content`/`content_v2` wrapper with no readable text and no `files[]` is
+`Origin::CardView`, preserving the earlier `needs_rendered_view` view request.
