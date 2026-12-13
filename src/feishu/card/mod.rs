@@ -570,7 +570,7 @@ pub fn clean_session_label(name: &str) -> String {
 
 /// `HH:MM` in the machine's local time for an epoch-millisecond instant — the
 /// panel header suffix (#183) and the permission receipt's clock (ADR-0038
-/// rule 4) read the same format. `None` for a value outside chrono's
+/// rule 4) read the same format. `None` for a value outside jiff's
 /// representable range (never a real part key), so callers can skip the suffix.
 pub(crate) fn fmt_local_time(epoch_ms: i64) -> Option<String> {
     format_local(epoch_ms, "%H:%M")
