@@ -879,6 +879,33 @@ fn the_upgrade_phrase_in_a_title_keeps_the_real_image() {
     );
 }
 
+/// §5.2 (#1355): an inline wrapper is the user's typed text, not the legacy
+/// fallback copy — a real image stays a ref even when the prose carries the
+/// upgrade sentence.
+#[test]
+fn an_inline_wrapper_with_the_upgrade_phrase_keeps_its_image() {
+    let view = read_payload(
+        "interactive",
+        r#"{"content_v2":[[{"tag":"text","text":"请升级至最新版本客户端，以查看内容"},{"tag":"img","image_key":"img_real"}]]}"#,
+    );
+    assert_eq!(view.origin, Origin::InlineCard);
+    let keys: Vec<&str> = view.images.iter().map(|image| image.key.as_str()).collect();
+    assert_eq!(keys, ["img_real"]);
+}
+
+/// §5.2: an inline wrapper without the phrase keeps its image too — the filter
+/// must not over-scope to every inline card.
+#[test]
+fn an_inline_wrapper_without_the_phrase_keeps_its_image() {
+    let view = read_payload(
+        "interactive",
+        r#"{"content_v2":[[{"tag":"text","text":"普通文本"},{"tag":"img","image_key":"img_plain"}]]}"#,
+    );
+    assert_eq!(view.origin, Origin::InlineCard);
+    let keys: Vec<&str> = view.images.iter().map(|image| image.key.as_str()).collect();
+    assert_eq!(keys, ["img_plain"]);
+}
+
 /// An `interactive` with no readable shape — a keyless payload or unparseable
 /// content — is still view-eligible: the reader marks the shape `Origin::CardView`
 /// (ADR-0131 §1, §3), never because of a rendered string.
