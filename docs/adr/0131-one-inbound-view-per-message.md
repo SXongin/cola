@@ -435,3 +435,6 @@ wording says the prose is prefixed.
 §3's `interactive` bullet names three shapes; the reader has a fourth. An
 inline `content`/`content_v2` wrapper with no readable text and no `files[]` is
 `Origin::CardView`, preserving the earlier `needs_rendered_view` view request.
+
+§5.2's placeholder filter reads the legacy fallback's *only* non-empty element
+text: a payload that also carries the card's own prose keeps its image.
