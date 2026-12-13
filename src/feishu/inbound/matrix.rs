@@ -10,6 +10,7 @@ use super::*;
 use crate::feishu::Platform;
 use crate::feishu::card::quote::{QuotedView, quoted_view};
 use crate::feishu::client::FetchedItem;
+use crate::feishu::event::{Mention, MentionId};
 use crate::feishu::forward::render_forward;
 use serde_json::json;
 use std::sync::Arc;
@@ -958,6 +959,77 @@ fn an_inline_card_keeps_image_link_and_file_markers() {
     let keys: Vec<&str> = view.images.iter().map(|image| image.key.as_str()).collect();
     assert_eq!(keys, ["img_inline"]);
     assert_eq!(view.files.len(), 1);
+}
+
+/// §5.1: a hydrated card view replaces the body, but its top-level `files[]`
+/// still contribute their markers after the prose. Direct and quoted attach
+/// the file; a forward row keeps the marker even though it attaches nothing.
+#[test]
+fn a_card_view_keeps_its_file_markers() {
+    let mut view = read_payload(
+        "interactive",
+        r#"{"json_card":"{}","files":[{"file_key":"fk_a","file_name":"a.txt","is_folder":false}]}"#,
+    );
+    view.apply_card_view(quoted_view(&json!({
+        "schema": "2.0",
+        "body": { "elements": [ { "tag": "markdown", "content": "卡片正文" } ] }
+    })));
+    expect_cell(
+        &view,
+        Path::Direct,
+        "[卡片] 卡片正文\n[文件: a.txt]",
+        &[],
+        &["a.txt"],
+    );
+    expect_cell(
+        &view,
+        Path::Quoted,
+        "[引用消息]:\n[卡片] 卡片正文\n[文件: a.txt]",
+        &[],
+        &["a.txt"],
+    );
+    expect_cell(
+        &view,
+        Path::ForwardRow,
+        "[01-02 03:04] 成员 1: [卡片] 卡片正文\n  [文件: a.txt]",
+        &[],
+        &[],
+    );
+}
+
+/// §3/§4.1: mention cleanup trims a block's leading edge but keeps a trailing
+/// run — two spaces before the join separator are a CommonMark hard break.
+#[test]
+fn an_md_hard_break_survives_mention_stripping() {
+    let mut view = read_payload(
+        "post",
+        r#"{"content_v2":[[{"tag":"text","text":"@_user_1 第一段"}],[{"tag":"md","text":"第二段  "}],[{"tag":"text","text":"第三段"}]]}"#,
+    );
+    let mentions = vec![Mention {
+        key: Some("@_user_1".into()),
+        id: Some(MentionId {
+            open_id: Some("ou_li".into()),
+        }),
+        name: Some("李明".into()),
+    }];
+    view.strip_mentions(&mentions, "ou_bot");
+    assert_eq!(view.body(), "@李明 第一段\n第二段  \n第三段");
+}
+
+/// A plain `text` body is verbatim after mention cleanup: leading whitespace
+/// is trimmed, a trailing run is kept.
+#[test]
+fn a_text_message_keeps_its_trailing_spaces() {
+    let mut view = read_payload("text", r#"{"text":"  @_user_1 你好  "}"#);
+    let mentions = vec![Mention {
+        key: Some("@_user_1".into()),
+        id: Some(MentionId {
+            open_id: Some("ou_li".into()),
+        }),
+        name: Some("李明".into()),
+    }];
+    view.strip_mentions(&mentions, "ou_bot");
+    assert_eq!(view.body(), "@李明 你好  ");
 }
 
 /// An inline wrapper with an empty `content_v2` and a top-level `files[]`

@@ -145,8 +145,10 @@ pub(crate) fn is_mentioned(mentions: &[Mention], bot_open_id: &str) -> bool {
 
 /// Replace @mention placeholders (`@_user_1`) in text with readable names:
 /// the bot's own mention is dropped, other mentions become `@名字`, so the
-/// AI sees who was referenced instead of opaque `@_user_N` tokens.
-pub(crate) fn strip_mentions(text: &str, mentions: &[Mention], bot_open_id: &str) -> String {
+/// AI sees who was referenced instead of opaque `@_user_N` tokens. This is the
+/// non-trimming core; a block's leading whitespace is insignificant, but a
+/// trailing run can be a CommonMark hard break and must survive.
+pub(crate) fn replace_mentions(text: &str, mentions: &[Mention], bot_open_id: &str) -> String {
     if mentions.is_empty() {
         return text.to_string();
     }
@@ -166,7 +168,7 @@ pub(crate) fn strip_mentions(text: &str, mentions: &[Mention], bot_open_id: &str
         };
         out = out.replace(key, replacement);
     }
-    out.trim().to_string()
+    out
 }
 
 /// Remove Feishu @mention placeholder tokens (`@_user_N`) from arbitrary text,
@@ -509,13 +511,16 @@ mod tests {
     }
 
     #[test]
-    fn strip_mentions_drops_bot_and_names_others() {
+    fn replace_mentions_drops_bot_and_names_others() {
         let text = "@_user_1 你好 @_user_2 请 review";
         let mentions = vec![
             mention("@_user_1", "ou_bot", "cola"),
             mention("@_user_2", "ou_li", "李明"),
         ];
-        assert_eq!(strip_mentions(text, &mentions, "ou_bot"), "你好 @李明 请 review");
+        assert_eq!(
+            replace_mentions(text, &mentions, "ou_bot").trim_start(),
+            "你好 @李明 请 review"
+        );
     }
 
     #[test]
@@ -528,26 +533,30 @@ mod tests {
     }
 
     #[test]
-    fn strip_mentions_handles_no_mentions() {
-        assert_eq!(strip_mentions("hello", &[], "ou_bot"), "hello");
+    fn replace_mentions_handles_no_mentions() {
+        assert_eq!(replace_mentions("hello", &[], "ou_bot"), "hello");
     }
 
     #[test]
-    fn strip_mentions_handles_bot_only_message() {
+    fn replace_mentions_handles_bot_only_message() {
         let text = "@_user_1 你能做什么？";
         let mentions = vec![mention("@_user_1", "ou_bot", "cola")];
-        assert_eq!(strip_mentions(text, &mentions, "ou_bot"), "你能做什么？");
+        assert_eq!(
+            replace_mentions(text, &mentions, "ou_bot").trim_start(),
+            "你能做什么？"
+        );
     }
 
     #[test]
-    fn strip_mentions_handles_mention_without_name() {
+    fn replace_mentions_handles_mention_without_name() {
         let text = "hi @_user_2";
         let mentions = vec![crate::feishu::event::Mention {
             key: Some("@_user_2".into()),
             id: None,
             name: None,
         }];
-        assert_eq!(strip_mentions(text, &mentions, "ou_bot"), "hi");
+        // No trimming: the removed token leaves the surrounding space intact.
+        assert_eq!(replace_mentions(text, &mentions, "ou_bot"), "hi ");
     }
 
     #[test]
