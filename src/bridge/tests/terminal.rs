@@ -881,8 +881,8 @@ async fn a_mention_stripped_or_indented_bang_still_qualifies() {
     let key = thread();
     seed_entry(&app, entry(&key, proj.path())).await;
 
-    // The production WS path strips the bot's own mention and trims; the test
-    // composes that same step instead of pretending the raw token arrives.
+    // The production WS path strips the bot's own mention; the test composes
+    // that same step instead of pretending the raw token arrives.
     let mention = crate::feishu::event::Mention {
         key: Some("@_user_1".into()),
         id: Some(crate::feishu::event::MentionId {
@@ -890,7 +890,10 @@ async fn a_mention_stripped_or_indented_bang_still_qualifies() {
         }),
         name: Some("cola".into()),
     };
-    let stripped = crate::feishu::message::strip_mentions("@_user_1 !echo mentioned", &[mention], "ou_bot");
+    let stripped = crate::feishu::message::replace_mentions("@_user_1 !echo mentioned", &[mention], "ou_bot")
+        .trim_start()
+        .to_string();
+
     assert_eq!(
         stripped, "!echo mentioned",
         "the mention strip leaves the prefix first"

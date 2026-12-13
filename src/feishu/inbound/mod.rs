@@ -18,7 +18,7 @@ use crate::feishu::card::quote::{QuotedView, quoted_view};
 use crate::feishu::card::sanitize::opens_fence;
 use crate::feishu::client::FetchedItem;
 use crate::feishu::event::Mention;
-use crate::feishu::message::{FileRef, strip_mentions};
+use crate::feishu::message::{FileRef, replace_mentions};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -159,13 +159,18 @@ impl Block {
             // Code is literal: a `@_user_N` inside it is code, and the body's
             // indentation must survive (ADR-0131 §4.1).
             Self::Code { .. } => {}
+            // Leading whitespace at a block start is insignificant; a trailing
+            // run can be a CommonMark hard break (two spaces before the join
+            // separator) and must survive.
             Self::Prose(text) | Self::Marker(text) => {
-                *text = strip_mentions(text, mentions, bot_open_id);
+                *text = replace_mentions(text, mentions, bot_open_id)
+                    .trim_start()
+                    .to_string();
             }
             Self::Reply { stamp, name, excerpt } => {
-                *stamp = strip_mentions(stamp, mentions, bot_open_id);
-                *name = strip_mentions(name, mentions, bot_open_id);
-                *excerpt = strip_mentions(excerpt, mentions, bot_open_id);
+                *stamp = replace_mentions(stamp, mentions, bot_open_id);
+                *name = replace_mentions(name, mentions, bot_open_id);
+                *excerpt = replace_mentions(excerpt, mentions, bot_open_id);
             }
             Self::Rule => {}
         }
@@ -277,6 +282,9 @@ impl InboundView {
         if let Some(text) = view.text {
             self.blocks = card_blocks(text);
         }
+        // Every file keeps its marker on every path (§5.1), after the prose's
+        // last line; the card view replaces only the body.
+        self.blocks.extend(content::file_markers(&self.files));
         for key in view.image_keys {
             if !self.images.iter().any(|image| image.key == key) {
                 self.images.push(ImageRef {

@@ -314,8 +314,9 @@ fn collect_text(value: &Value, out: &mut String) {
 }
 
 /// One `[文件: name]` marker per file — ADR-0131 §3's line per `files[]` entry,
-/// appended after a rich-text or inline body.
-fn file_markers(files: &[FileRef]) -> Vec<Block> {
+/// appended after a rich-text or inline body, and after a hydrated card view's
+/// prose.
+pub(super) fn file_markers(files: &[FileRef]) -> Vec<Block> {
     files
         .iter()
         .map(|file| Block::Marker(format!("[文件: {}]", file.name)))
