@@ -933,6 +933,19 @@ fn an_inline_card_keeps_image_link_and_file_markers() {
     assert_eq!(view.files.len(), 1);
 }
 
+/// An inline wrapper with an empty `content_v2` and a top-level `files[]`
+/// entry reads as its file marker alone — no leading blank line (the
+/// pre-batch reader's output).
+#[test]
+fn an_empty_inline_wrapper_with_files_has_no_leading_blank_line() {
+    let view = read_payload(
+        "interactive",
+        r#"{"content_v2":[],"files":[{"file_key":"fk_a","file_name":"a.txt","is_folder":false}]}"#,
+    );
+    assert_eq!(view.origin, Origin::InlineCard);
+    assert_eq!(view.body(), "[文件: a.txt]");
+}
+
 /// ADR-0131 §7: a quote's own reads must finish inside the outer race, so the
 /// renderer's budget is strictly smaller.
 #[test]

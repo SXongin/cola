@@ -111,7 +111,6 @@ fn row_blocks(row: &Value) -> Vec<Block> {
     blocks
 }
 
-/// Append a run's `text` field.
 fn push_text(line: &mut String, element: &Map<String, Value>) {
     push_text_field(line, element, "text");
 }
@@ -155,7 +154,7 @@ fn code_block(element: &Map<String, Value>) -> Block {
     }
 }
 
-/// Push the line a row has accumulated so far, unless it is blank.
+/// A row is one line: a blank run contributes no block.
 fn flush_line(blocks: &mut Vec<Block>, line: &mut String) {
     if !line.trim().is_empty() {
         blocks.push(Block::Prose(std::mem::take(line)));
@@ -216,9 +215,13 @@ pub(super) fn read_interactive(payload: Option<&Value>) -> InboundView {
         (Origin::CardView, vec![Block::Marker(UNREADABLE.to_string())])
     } else {
         let mut blocks = content_blocks(payload);
-        if blocks.is_empty() {
-            // A shape the row walker does not know still keeps its text.
-            blocks.push(Block::Prose(text.unwrap_or_default()));
+        if blocks.is_empty()
+            && let Some(text) = text.filter(|text| !text.is_empty())
+        {
+            // A shape the row walker does not know still keeps its text; a
+            // text-less wrapper never contributes an empty prose block before
+            // its `files[]` markers.
+            blocks.push(Block::Prose(text));
         }
         blocks.extend(file_markers(&files));
         (Origin::InlineCard, blocks)
