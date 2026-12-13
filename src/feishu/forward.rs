@@ -281,23 +281,31 @@ fn render_message(
     let rows = render_rows(root, items, views, names, cards, format_time)?;
     let header = FORWARD_HEADER.chars().count();
     let plain_footer = count_marker(rows.total);
-    // A row body may leave its own `md` fence open; the closer and a possible
-    // cut mark must still fit, so the plain footer only applies with the same
-    // reserve the assembler uses (ADR-0131 §4.1).
-    let closer = open_fence(&rows.lines).map_or(0, closer_room);
     // Two separators: header\nrows\nfooter.
     let fixed = header + 2;
     let plain_budget = FORWARD_TEXT_CAP.saturating_sub(fixed + plain_footer.chars().count());
-    let truncated = rows.truncated || joined_len(&rows.lines) + closer > plain_budget;
-    let footer = if truncated {
-        end_marker(rows.total)
+    // Assemble against the plain footer first: only the pass itself knows
+    // whether a row or a closer was dropped. A cut re-assembles once with the
+    // longer cut footer, whose budget is correspondingly smaller.
+    let plain = assemble(&rows.lines, plain_budget);
+    let (assembled, footer) = if rows.truncated || plain.cut {
+        let footer = end_marker(rows.total);
+        let budget = FORWARD_TEXT_CAP.saturating_sub(fixed + footer.chars().count());
+        (assemble(&rows.lines, budget), footer)
     } else {
-        plain_footer
+        (plain, plain_footer)
     };
-    let budget = FORWARD_TEXT_CAP.saturating_sub(fixed + footer.chars().count());
+    if let Some(run) = assembled.open {
+        let closer = "`".repeat(run);
+        debug_assert_eq!(
+            assembled.text.lines().last().map(str::trim),
+            Some(closer.as_str()),
+            "a reported open fence is closed on its own last line"
+        );
+    }
     Some(vec![
         Block::Marker(FORWARD_HEADER.to_string()),
-        Block::Prose(assemble(rows.lines, budget)),
+        Block::Prose(assembled.text),
         Block::Marker(footer),
     ])
 }
@@ -562,29 +570,16 @@ impl Roster {
     }
 }
 
-/// The character length of the joined rows, separators included.
-fn joined_len(lines: &[String]) -> usize {
-    lines.iter().map(|line| line.chars().count()).sum::<usize>() + lines.len().saturating_sub(1)
-}
-
-/// The fence left open after these rows, if any, using the same state machine
-/// [`assemble`] emits with. A row body may itself leave an `md` fence open.
-fn open_fence(lines: &[String]) -> Option<usize> {
-    let mut open = None;
-    for line in lines {
-        match open {
-            Some(run) if closes_fence(line, run) => open = None,
-            Some(_) => {}
-            None => {
-                if let Some(run) = opens_fence(line)
-                    && !closes_fence(line, run)
-                {
-                    open = Some(run);
-                }
-            }
-        }
-    }
-    open
+/// What the row assembler produced: the text, the fence it had to close
+/// synthetically (if any), and whether it dropped a line.
+struct Assembled {
+    text: String,
+    /// The fence the assembler closed on the rows' behalf. The returned text
+    /// always ends outside it; `None` means the rows ended balanced.
+    open: Option<usize>,
+    /// A line or part of one was dropped (`…`, a mid-fence close, or an opener
+    /// that never fit), so a plain footer would be misleading.
+    cut: bool,
 }
 
 /// The room a synthetic fence closer may need after the text so far: the
@@ -597,23 +592,24 @@ fn closer_room(run: usize) -> usize {
 }
 
 /// Join the rows under `budget`, the caller having already reserved the header
-/// and footer inside [`FORWARD_TEXT_CAP`]. Whatever path the cut takes — an
-/// untruncated tree, a row-cap cut, or a mid-row/mid-fence budget cut — the
-/// returned rows never end inside an open fenced block: outside a fence the
-/// cut stops mid-row with `…`, inside one it closes the opener's run first,
-/// and a row that leaves its own fence open is closed before returning
-/// (ADR-0131 §4.1, §4.3).
-fn assemble(lines: Vec<String>, budget: usize) -> String {
+/// and footer inside [`FORWARD_TEXT_CAP`]. Whatever path the cut takes — a
+/// row-cap cut, a reserve trip, or a mid-row/mid-fence budget cut — the rows
+/// never end inside an open fenced block: outside a fence the cut stops
+/// mid-row with `…`, inside one it closes the opener's run first, and a row
+/// that leaves its own fence open is closed before returning
+/// (ADR-0131 §4.1, §4.3). The returned state tells the caller what happened.
+fn assemble(lines: &[String], budget: usize) -> Assembled {
     let mut out = String::new();
     let mut used = 0usize;
     let mut open: Option<usize> = None;
+    let mut cut = false;
     for line in lines {
         let separator = usize::from(!out.is_empty());
-        let closes = open.is_some_and(|run| closes_fence(&line, run));
+        let closes = open.is_some_and(|run| closes_fence(line, run));
         // An opener we emit must keep room for the synthetic closer and cut
         // mark; a line already inside a fence reserves the same room.
         let opening = match open {
-            None => opens_fence(&line).filter(|run| !closes_fence(&line, *run)),
+            None => opens_fence(line).filter(|run| !closes_fence(line, *run)),
             Some(_) => None,
         };
         let reserve = match (open, closes) {
@@ -626,7 +622,7 @@ fn assemble(lines: Vec<String>, budget: usize) -> String {
             if separator == 1 {
                 out.push('\n');
             }
-            out.push_str(&line);
+            out.push_str(line);
             used += separator + line_len;
             if closes {
                 open = None;
@@ -638,6 +634,7 @@ fn assemble(lines: Vec<String>, budget: usize) -> String {
         let Some(run) = open else {
             // Never emit half an opener: stop at the line boundary instead.
             if opening.is_some() {
+                cut = true;
                 break;
             }
             // Outside a fence, stop mid-row with the cut mark.
@@ -649,6 +646,7 @@ fn assemble(lines: Vec<String>, budget: usize) -> String {
                 out.extend(line.chars().take(room));
                 out.push('…');
             }
+            cut = true;
             break;
         };
         // Inside a fence, close the opener's run before the cut mark.
@@ -661,18 +659,19 @@ fn assemble(lines: Vec<String>, budget: usize) -> String {
             out.push('…');
             open = None;
         }
+        cut = true;
         break;
     }
-    // A row whose own body left a fence open (or a row-cap cut right after it)
-    // still gets a closer, so the footer can never be read as code. The
-    // emission reserve keeps room for this on every path above.
+    // A row whose own body left a fence open still gets a closer, so the
+    // footer can never be read as code. The emission reserve keeps room for
+    // this on every path above.
     if let Some(run) = open {
         if !out.is_empty() {
             out.push('\n');
         }
         out.push_str(&"`".repeat(run));
     }
-    out
+    Assembled { text: out, open, cut }
 }
 
 #[cfg(test)]
@@ -1137,6 +1136,66 @@ mod tests {
         let rendered = message(&items);
         assert_eq!(open_fence_at_end(&rendered), None, "{rendered}");
         assert!(rendered.ends_with("（共 2 条）"), "{rendered}");
+    }
+
+    /// The plain budget boundary: the rows fit it on paper, but the fenced
+    /// row's content line cannot also reserve a closer, so the assembler cuts.
+    /// The footer must say `已截断`, the fence must close, and the cut mark must
+    /// be present.
+    #[test]
+    fn a_reserve_cut_inside_the_plain_budget_uses_the_cut_footer() {
+        let total = 1;
+        let plain_footer = format!("（共 {total} 条）");
+        let plain_budget = FORWARD_TEXT_CAP
+            .saturating_sub(FORWARD_HEADER.chars().count() + 2 + plain_footer.chars().count());
+        let header = "[01-02 03:04] 成员 1:";
+        let opener = "```text";
+        let closer = "```";
+        // header + opener + content + closer + three separators = the budget.
+        let content = "x".repeat(
+            plain_budget - (header.chars().count() + opener.chars().count() + closer.chars().count() + 3),
+        );
+        let post = serde_json::json!({
+            "content": [[{ "tag": "md", "text": format!("{opener}\n{content}\n{closer}") }]]
+        })
+        .to_string();
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            row("om_post", Some("om_root"), "post", &post, "ou_a"),
+        ];
+
+        let rendered = message(&items);
+        assert!(
+            rendered.ends_with(&format!("（已截断，共 {total} 条）")),
+            "a reserve cut must not keep the complete footer: {rendered}"
+        );
+        assert!(rendered.contains('…'), "the cut mark is present: {rendered}");
+        assert_eq!(open_fence_at_end(&rendered), None, "{rendered}");
+        assert!(rendered.chars().count() <= FORWARD_TEXT_CAP);
+    }
+
+    /// The same size with no fence reservation left to trip: the rows still fit
+    /// the plain budget, so the footer stays complete and no cut mark appears.
+    #[test]
+    fn a_balanced_tree_at_the_plain_budget_keeps_the_plain_footer() {
+        let total = 1;
+        let plain_footer = format!("（共 {total} 条）");
+        let plain_budget = FORWARD_TEXT_CAP
+            .saturating_sub(FORWARD_HEADER.chars().count() + 2 + plain_footer.chars().count());
+        let prefix = "[01-02 03:04] 成员 1: ";
+        let body = "x".repeat(plain_budget - prefix.chars().count());
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            text("om_a", "om_root", &body, "ou_a"),
+        ];
+
+        let rendered = message(&items);
+        assert!(
+            rendered.ends_with(&plain_footer),
+            "a balanced tree keeps the complete footer: {rendered}"
+        );
+        assert!(!rendered.contains('…'), "{rendered}");
+        assert_eq!(rendered.chars().count(), FORWARD_TEXT_CAP);
     }
 
     #[test]
