@@ -218,6 +218,16 @@ pub(crate) fn render(view: &InboundView, path: Path) -> Rendered {
                 _ => QUOTE_TEXT_CAP,
             };
             let body = cap_quoted(&view.body(), cap);
+            // A parent that contributes nothing gets no quote header and no
+            // refs (ADR-0131 §6); the caller's empty-source guard then skips
+            // injection entirely.
+            if body.is_empty() {
+                return Rendered {
+                    text: String::new(),
+                    images: Vec::new(),
+                    files: Vec::new(),
+                };
+            }
             format!("[引用消息]:\n{body}")
         }
     };

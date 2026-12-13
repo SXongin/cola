@@ -1129,6 +1129,22 @@ fn direct_keeps_text_past_the_quote_cap() {
     );
 }
 
+/// ADR-0131 §6: a parent that contributes nothing gets no quote header and no
+/// refs. A `system` notice takes the earlier `Origin::Ignored` guard; an empty
+/// text body reaches the same outcome through the quoted-body guard.
+#[test]
+fn an_empty_body_quote_renders_nothing() {
+    let view = read_payload("text", r#"{"text":""}"#);
+    assert_eq!(render(&view, Path::Direct).text, "");
+    let quoted = render(&view, Path::Quoted);
+    assert_eq!(quoted.text, "");
+    assert!(quoted.images.is_empty());
+    assert!(quoted.files.is_empty());
+
+    let system = read_payload("system", r#"{"content":"{}"}"#);
+    assert_eq!(render(&system, Path::Quoted).text, "");
+}
+
 /// §4.1/§4.3: a quote's 2000-character cap must not cut a generated
 /// `code_block` fence open. The closer lands before the cap, so the caller's
 /// `\n\n` and the reply are never swallowed into the block.

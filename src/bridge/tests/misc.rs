@@ -242,6 +242,50 @@ async fn reply_injects_quoted_parent_text() {
     assert!(platform.card_view_reads.lock().unwrap().is_empty());
 }
 
+/// A parent that contributes nothing adds no quote header at all: an empty text
+/// body renders empty, and the handler's empty-source guard skips injection.
+#[tokio::test]
+async fn an_empty_quoted_parent_adds_no_quote_header() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    let prompt_calls = backend.prompt_calls.clone();
+    let platform = RecordingPlatform::new();
+    platform.quoted_messages.lock().unwrap().insert(
+        "om_parent".into(),
+        crate::feishu::client::FeishuMessage {
+            msg_type: "text".into(),
+            content: r#"{"text":""}"#.into(),
+            mentions: vec![],
+            items: vec![],
+        },
+    );
+    let mode = Arc::new(platform);
+    let app = Arc::new(App::new(cfg, Arc::new(backend), mode.clone()).unwrap());
+
+    app.handle_message(crate::bridge::IncomingMessage {
+        message_id: "msg_reply".into(),
+        chat_id: "chat_1".into(),
+        chat_type: "p2p".into(),
+        thread_id: None,
+        parent_id: Some("om_parent".into()),
+        view: None,
+        text: "还是不行".into(),
+        images: vec![],
+        files: vec![],
+        omitted: vec![],
+        requester_open_id: Some(TEST_HOST.into()),
+    })
+    .await;
+
+    assert_eq!(
+        *prompt_calls.lock().await,
+        vec!["还是不行".to_string()],
+        "an empty parent contributes no quote header"
+    );
+}
+
 /// Quoting a Card JSON 2.0 message recovers its prose from the rendered view.
 /// `raw_card_content` returns the CardKit wrapper, which reads as
 /// `[其他消息]`; the quote fetch takes one follow-up `user_card_content` read
