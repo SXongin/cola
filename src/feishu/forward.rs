@@ -513,6 +513,14 @@ fn joined_len(lines: &[String]) -> usize {
     lines.iter().map(|line| line.chars().count()).sum::<usize>() + lines.len().saturating_sub(1)
 }
 
+/// What a synthetic fence closer plus the cut mark costs after the text so
+/// far: the separator newline, the opener's backtick run, a newline, and `…`.
+/// The emission reserve and the closer's fit check share this one expression,
+/// so they cannot drift at the exact boundary.
+fn closer_room(run: usize) -> usize {
+    run + 3
+}
+
 /// Join the rows under `budget`, the caller having already reserved the header
 /// and footer inside [`FORWARD_TEXT_CAP`]. When the tree was capped or the rows
 /// do not fit, the cut is construct-aware: outside a fence it stops mid-row
@@ -536,8 +544,8 @@ fn assemble(lines: Vec<String>, budget: usize, truncated: bool) -> String {
             Some(_) => None,
         };
         let reserve = match (open, closes) {
-            (Some(run), false) => run + 3,
-            (None, _) if opening.is_some() => opening.unwrap_or_default() + 3,
+            (Some(run), false) => closer_room(run),
+            (None, _) if opening.is_some() => closer_room(opening.unwrap_or_default()),
             _ => 0,
         };
         let line_len = line.chars().count();
@@ -571,8 +579,7 @@ fn assemble(lines: Vec<String>, budget: usize, truncated: bool) -> String {
             break;
         };
         // Inside a fence, close the opener's run before the cut mark.
-        let need = separator + run + 3;
-        if used + need <= budget {
+        if used + closer_room(run) <= budget {
             if separator == 1 {
                 out.push('\n');
             }
@@ -851,6 +858,77 @@ mod tests {
         assert!(open.is_none(), "the cut fence is closed: {rendered}");
         assert!(
             rendered.ends_with("（已截断，共 4 条）"),
+            "the footer is intact: {rendered}"
+        );
+    }
+
+    /// The exact boundary: the first in-fence line is emitted with `used`
+    /// landing on `budget - closer_room(run)`, so the next line overflows and
+    /// the closer's fit check is the only thing standing between the output and
+    /// an open fence. It must still emit the closer and the cut mark.
+    #[test]
+    fn a_cut_at_the_closer_reserve_boundary_still_closes_the_fence() {
+        use crate::feishu::card::sanitize::{closes_fence, opens_fence};
+
+        let total = 2;
+        let cut_footer = format!("（已截断，共 {total} 条）");
+        let plain_budget = FORWARD_TEXT_CAP.saturating_sub(
+            FORWARD_HEADER.chars().count() + 2 + format!("（共 {total} 条）").chars().count(),
+        );
+        let budget =
+            FORWARD_TEXT_CAP.saturating_sub(FORWARD_HEADER.chars().count() + 2 + cut_footer.chars().count());
+        let header_line = "[01-02 03:04] 成员 1:";
+        let opener = "```text";
+        let used = header_line.chars().count() + 1 + opener.chars().count();
+        let first = "x".repeat(budget - used - 1 - closer_room(3));
+        assert!(
+            used + 1 + first.chars().count() == budget - closer_room(3),
+            "the first content line lands exactly on the closer-reserve boundary"
+        );
+        let fenced = format!("{opener}\n{first}\n{}\n```", "y".repeat(100));
+        let rows_len = header_line.chars().count()
+            + opener.chars().count()
+            + first.chars().count()
+            + 100
+            + "```".chars().count()
+            + 4;
+        assert!(
+            rows_len > plain_budget,
+            "the tree is over the complete-footer budget, so the cut footer applies"
+        );
+        let post = serde_json::json!({
+            "content": [[{ "tag": "md", "text": fenced }]]
+        })
+        .to_string();
+        let items = vec![
+            row("om_root", None, "merge_forward", "{}", "ou_root"),
+            row("om_post", Some("om_root"), "post", &post, "ou_a"),
+            text("om_next", "om_root", "后续", "ou_b"),
+        ];
+        let rendered = message(&items);
+        assert!(
+            rendered.chars().count() <= FORWARD_TEXT_CAP,
+            "cap holds including header and footer: {}",
+            rendered.chars().count()
+        );
+        let mut open = None;
+        for line in rendered.lines() {
+            match open {
+                Some(run) if closes_fence(line, run) => open = None,
+                Some(_) => {}
+                None => {
+                    if let Some(run) = opens_fence(line)
+                        && !closes_fence(line, run)
+                    {
+                        open = Some(run);
+                    }
+                }
+            }
+        }
+        assert!(open.is_none(), "the boundary cut still closes the fence");
+        assert!(rendered.contains('…'), "the cut mark is kept: {rendered}");
+        assert!(
+            rendered.ends_with(&cut_footer),
             "the footer is intact: {rendered}"
         );
     }
