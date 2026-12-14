@@ -283,6 +283,7 @@ async fn a_turn_start_self_heals_a_possible_orphan_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(&dir.path().join("sessions.json"));
     cfg.bridge.instant_reminder = true;
+    cfg.bridge.work_dir = Some(fixture_work_dir());
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
 
     app.handle_message(incoming(

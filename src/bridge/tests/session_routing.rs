@@ -52,7 +52,7 @@ async fn group_root_guidance_shown_once_per_lobby() {
     let mut cfg = test_config(&dir.path().join("sessions.json"));
     // The first prompt creates the session at the default directory; pin it to
     // a real fixture path instead of the process-wide cwd.
-    cfg.bridge.work_dir = Some(std::path::PathBuf::from(fixture_dir("work")));
+    cfg.bridge.work_dir = Some(fixture_work_dir());
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
 
     app.handle_message(incoming(

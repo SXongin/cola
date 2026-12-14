@@ -625,7 +625,9 @@ async fn a_finished_tool_does_not_leak_into_the_continuation_header() {
 async fn supplement_during_the_loading_card_round_trip_still_splits() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut cfg = test_config(&dir.path().join("sessions.json"));
+    // The session is created at the default directory and then prompted.
+    cfg.bridge.work_dir = Some(fixture_work_dir());
     let backend = MockBackend::new(realistic_parts());
     let async_calls = backend.prompt_calls.clone();
     let (app, platform) = build_app(cfg, backend).await;
@@ -734,7 +736,9 @@ async fn supplement_during_the_loading_card_round_trip_still_splits() {
 async fn supplements_queued_in_the_startup_window_share_one_continuation() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut cfg = test_config(&dir.path().join("sessions.json"));
+    // The session is created at the default directory and then prompted.
+    cfg.bridge.work_dir = Some(fixture_work_dir());
     let backend = MockBackend::new(realistic_parts());
     let async_calls = backend.prompt_calls.clone();
     let async_ids = backend.prompt_message_ids.clone();

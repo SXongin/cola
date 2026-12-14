@@ -220,6 +220,7 @@ async fn new_pending_carries_the_default_into_the_session() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(&dir.path().join("sessions.json"));
     cfg.bridge.default_auto_accept = true;
+    cfg.bridge.work_dir = Some(fixture_work_dir());
     let (app, _platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
 
     send_command(&app, "/new", "msg_new").await;
@@ -258,6 +259,7 @@ async fn autoaccept_off_on_a_pending_wins_over_the_default() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(&dir.path().join("sessions.json"));
     cfg.bridge.default_auto_accept = true;
+    cfg.bridge.work_dir = Some(fixture_work_dir());
     let (app, _platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
 
     send_command(&app, "/new", "msg_new").await;
