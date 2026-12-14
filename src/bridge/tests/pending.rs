@@ -965,7 +965,7 @@ async fn materialisation_carries_the_pending_overrides() {
     let prompt_agents = backend.prompt_agents.clone();
     let (app, _platform) = build_app(cfg, backend).await;
 
-    let mut pending = PendingEntry::new(key(), "/work/proj");
+    let mut pending = PendingEntry::new(key(), fixture_dir("work/proj"));
     pending.agent = Some("build".into());
     pending.model = Some("p/test".into());
     pending.variant = Some("high".into());
@@ -1071,7 +1071,7 @@ async fn materialisation_drops_the_session_list_cache() {
     let warm = list_calls.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(warm, 1, "first read fetches");
 
-    seed_pending(&app, PendingEntry::new(key(), "/work/proj")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/proj"))).await;
     app.handle_message(incoming(
         "msg_1".into(),
         "chat_1".into(),
@@ -1199,7 +1199,7 @@ async fn settings_commands_write_the_pending_and_materialise() {
     let prompt_agents = backend.prompt_agents.clone();
     let prompt_variants = backend.prompt_variants.clone();
     let (app, _platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/proj")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/proj"))).await;
 
     for text in ["/agent build", "/model p/test", "/think high", "/autoaccept on"] {
         send_command_in(&app, text, key(), "msg_cfg", crate::config::ConversationKind::P2p).await;
@@ -1277,7 +1277,7 @@ async fn model_switch_on_a_pending_clears_an_undeclared_variant() {
         },
     ]);
     let (app, _platform) = build_app(cfg, backend).await;
-    let mut pending = PendingEntry::new(key(), "/work/proj");
+    let mut pending = PendingEntry::new(key(), fixture_dir("work/proj"));
     pending.model = Some("p/test".into());
     pending.variant = Some("high".into());
     seed_pending(&app, pending).await;
@@ -1328,7 +1328,7 @@ async fn think_on_a_pending_validates_against_the_pending_model() {
         models: vec![model_option("test", &["low", "high"])],
     }]);
     let (app, platform) = build_app(cfg, backend).await;
-    let mut pending = PendingEntry::new(key(), "/work/proj");
+    let mut pending = PendingEntry::new(key(), fixture_dir("work/proj"));
     pending.model = Some("p/test".into());
     seed_pending(&app, pending).await;
 
@@ -1392,7 +1392,7 @@ async fn settings_cards_render_and_configure_a_pending() {
         hidden: Some(false),
     }]);
     let (app, platform) = build_app(cfg, backend).await;
-    let mut pending = PendingEntry::new(key(), "/work/proj");
+    let mut pending = PendingEntry::new(key(), fixture_dir("work/proj"));
     pending.model = Some("p/test".into());
     pending.variant = Some("high".into());
     seed_pending(&app, pending).await;
@@ -1487,7 +1487,7 @@ async fn compact_and_stop_on_a_pending_do_not_reach_the_backend() {
     let compact_calls = backend.compact_calls.clone();
     let created = backend.created_session_dirs.clone();
     let (app, platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/proj")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/proj"))).await;
 
     for text in ["/compact", "/stop"] {
         send_command_in(
@@ -1528,7 +1528,7 @@ async fn switch_forget_clears_the_pending_too() {
         crate::config::SessionEntry::new(key(), "ses_old", "/work/a"),
     )
     .await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/proj")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/proj"))).await;
 
     send_command_in(
         &app,
@@ -1559,7 +1559,7 @@ async fn pending_picks_are_switched_when_the_session_materialises() {
     let switch_models = backend.switch_model_calls.clone();
     let switch_agents = backend.switch_agent_calls.clone();
     let (app, _platform) = build_app(cfg, backend).await;
-    let mut pending = PendingEntry::new(key(), "/work/proj");
+    let mut pending = PendingEntry::new(key(), fixture_dir("work/proj"));
     pending.model = Some("p/test".into());
     pending.variant = Some("high".into());
     pending.agent = Some("build".into());
@@ -1614,7 +1614,7 @@ async fn pending_variant_is_cleared_when_the_model_does_not_declare_it() {
     }]);
     let switch_calls = backend.switch_model_calls.clone();
     let (app, _platform) = build_app(cfg, backend).await;
-    let mut pending = PendingEntry::new(key(), "/work/proj");
+    let mut pending = PendingEntry::new(key(), fixture_dir("work/proj"));
     pending.model = Some("p/plain".into());
     pending.variant = Some("high".into());
     seed_pending(&app, pending).await;
@@ -1663,7 +1663,7 @@ async fn variant_only_pending_switches_the_creates_recorded_model() {
     });
     let switch_calls = backend.switch_model_calls.clone();
     let (app, _platform) = build_app(cfg, backend).await;
-    let mut pending = PendingEntry::new(key(), "/work/proj");
+    let mut pending = PendingEntry::new(key(), fixture_dir("work/proj"));
     pending.variant = Some("high".into());
     seed_pending(&app, pending).await;
 

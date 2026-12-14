@@ -2353,7 +2353,7 @@ async fn a_failed_actionable_stamp_keeps_the_error_card_current() {
     let mut backend = MockBackend::new(realistic_parts());
     backend.fail_prompts(1, "simulated failure");
     let (app, platform) = build_app(cfg, backend).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     platform.given_reply_id("om_error");
 
     app.handle_message(incoming(

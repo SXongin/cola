@@ -16,8 +16,8 @@ use crate::backend::Backend;
 use crate::bridge::App;
 use crate::bridge::test_support::{
     CardUpdates, HostCardAction, PlatformCall, RecordingPlatform, SETTLE_DEADLINE, card_buttons, card_header,
-    card_text, incoming, seed_entry, send_command_in, test_config, wait_for_card_update, wait_for_handler,
-    wait_for_recorded_card,
+    card_text, fixture_dir, incoming, seed_entry, send_command_in, test_config, wait_for_card_update,
+    wait_for_handler, wait_for_recorded_card,
 };
 use crate::bridge::turn::Turn;
 use crate::config::SessionEntry;
@@ -29,7 +29,12 @@ use super::transport::Endpoint;
 
 const THREAD: &str = "thread-1";
 const CHAT: &str = "chat-1";
-const WORK: &str = "/work/cola";
+/// The session's working directory: a real fixture directory, so the prompt
+/// path's gone-directory check (#450) passes in tests too (#1341).
+fn work() -> &'static str {
+    static WORK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    WORK.get_or_init(|| fixture_dir("work/cola"))
+}
 /// The Feishu question card's session-scope note, mirrored as text so this
 /// adapter test does not import the platform layer; the platform's own test
 /// pins the real constant.
@@ -87,7 +92,7 @@ async fn build_bridge_authored(
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new(CHAT.into(), CHAT.into()),
             session_id: THREAD.into(),
-            directory: WORK.into(),
+            directory: work().into(),
             agent: None,
             model: None,
             auto_accept: false,
@@ -178,7 +183,7 @@ async fn a_turn_started_on_another_connection_renders_on_the_feishu_card() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
 
@@ -292,7 +297,7 @@ async fn update_plan_replaces_the_card_tail_todo_panel() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
 
@@ -445,7 +450,7 @@ async fn a_terminal_error_notification_settles_the_card_with_its_text() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
 
@@ -551,7 +556,7 @@ async fn a_retrying_error_keeps_the_card_live_and_off_the_error_ending() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
 
@@ -673,7 +678,7 @@ async fn a_terminal_error_before_any_assistant_item_still_settles_with_its_text(
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
 
@@ -746,7 +751,7 @@ async fn a_terminal_error_before_any_assistant_item_still_settles_with_its_text(
 #[tokio::test]
 async fn a_compaction_renders_once_and_survives_a_restart() {
     let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
-    let mut thread = ScriptedThread::adopted(THREAD, "session-root", WORK, "a real thread");
+    let mut thread = ScriptedThread::adopted(THREAD, "session-root", work(), "a real thread");
     server.seed_thread(thread.clone());
 
     let directory = tempfile::tempdir().expect("tempdir");
@@ -828,7 +833,7 @@ async fn a_compaction_renders_once_and_survives_a_restart() {
         &original_card,
         &anchor,
         "sub",
-        WORK,
+        work(),
         None,
         None,
         flow.backend.capabilities(),
@@ -1037,7 +1042,7 @@ async fn a_feishu_prompt_becomes_a_user_message_and_completes() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     server.echo_prompts(THREAD);
@@ -1124,7 +1129,7 @@ async fn a_collab_launch_keeps_its_panel_and_a_child_activity_updates_its_run() 
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     server.echo_prompts(THREAD);
@@ -1135,7 +1140,7 @@ async fn a_collab_launch_keeps_its_panel_and_a_child_activity_updates_its_run() 
     server.seed_thread(ScriptedThread::adopted(
         child,
         "session-child",
-        WORK,
+        work(),
         "a child thread",
     ));
     server.script_turn(
@@ -1285,10 +1290,10 @@ async fn a_child_threads_terminal_turn_is_its_evidence() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "the parent",
     ));
-    let mut finished = ScriptedThread::adopted("thread-child-done", "session-root", WORK, "worker");
+    let mut finished = ScriptedThread::adopted("thread-child-done", "session-root", work(), "worker");
     finished.parent_thread_id = Some(THREAD.into());
     finished.turns = vec![json!({
         "id": "turn-child",
@@ -1298,7 +1303,7 @@ async fn a_child_threads_terminal_turn_is_its_evidence() {
         "items": []
     })];
     server.seed_thread(finished);
-    let mut running = ScriptedThread::adopted("thread-child-running", "session-root", WORK, "worker");
+    let mut running = ScriptedThread::adopted("thread-child-running", "session-root", work(), "worker");
     running.parent_thread_id = Some(THREAD.into());
     running.turns = vec![json!({
         "id": "turn-live",
@@ -1331,7 +1336,7 @@ async fn a_child_threads_terminal_turn_is_its_evidence() {
     // A freshly spawned child has no rollout yet: the recorded answer is
     // `-32600 no rollout found for thread id <id>`, and the list HOLDS it — so
     // it is a healthy first-turn child, never `Gone`.
-    let mut fresh = ScriptedThread::adopted("thread-child-fresh", "session-root", WORK, "worker");
+    let mut fresh = ScriptedThread::adopted("thread-child-fresh", "session-root", work(), "worker");
     fresh.parent_thread_id = Some(THREAD.into());
     server.seed_thread(fresh);
     server.answer_next_thread_read_no_rollout("thread-child-fresh");
@@ -1366,7 +1371,7 @@ async fn a_child_threads_terminal_turn_is_its_evidence() {
 
     // A transient read failure for a child the list DOES hold is no evidence:
     // the row must survive it.
-    let mut probing = ScriptedThread::adopted("thread-child-probe", "session-root", WORK, "worker");
+    let mut probing = ScriptedThread::adopted("thread-child-probe", "session-root", work(), "worker");
     probing.parent_thread_id = Some(THREAD.into());
     server.seed_thread(probing);
     server.reject_next_thread_read();
@@ -1387,10 +1392,10 @@ async fn a_truncated_thread_read_still_finds_the_newest_turn() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "the parent",
     ));
-    let mut child = ScriptedThread::adopted("thread-child-paged", "session-root", WORK, "worker");
+    let mut child = ScriptedThread::adopted("thread-child-paged", "session-root", work(), "worker");
     child.parent_thread_id = Some(THREAD.into());
     child.turns = vec![
         json!({
@@ -1432,7 +1437,7 @@ async fn a_truncated_thread_read_still_finds_the_newest_turn() {
 #[tokio::test]
 async fn a_retired_child_run_releases_its_liveness_subscription() {
     let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
-    let mut done = ScriptedThread::adopted("thread-child-done", "session-root", WORK, "done");
+    let mut done = ScriptedThread::adopted("thread-child-done", "session-root", work(), "done");
     done.parent_thread_id = Some(THREAD.into());
     done.turns = vec![json!({
         "id": "turn-done",
@@ -1442,7 +1447,7 @@ async fn a_retired_child_run_releases_its_liveness_subscription() {
         "items": []
     })];
     server.seed_thread(done);
-    let mut live = ScriptedThread::adopted("thread-child-live", "session-root", WORK, "live");
+    let mut live = ScriptedThread::adopted("thread-child-live", "session-root", work(), "live");
     live.parent_thread_id = Some(THREAD.into());
     live.turns = vec![json!({
         "id": "turn-live",
@@ -1529,7 +1534,7 @@ async fn a_supplement_steers_the_live_turn_and_renders_once() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     server.echo_prompts(THREAD);
@@ -1662,7 +1667,7 @@ async fn stop_interrupts_the_turn_and_settles_the_card_as_stopped() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     server.echo_prompts(THREAD);
@@ -1718,7 +1723,7 @@ async fn a_model_pick_reaches_the_next_turn() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     server.set_models(vec![json!({
@@ -1868,7 +1873,7 @@ async fn a_model_pick_reaches_the_next_turn() {
 #[tokio::test]
 async fn a_pending_equal_to_the_current_pair_is_shown_then_consumed() {
     let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
-    let mut thread = ScriptedThread::adopted(THREAD, "session-root", WORK, "a real thread");
+    let mut thread = ScriptedThread::adopted(THREAD, "session-root", work(), "a real thread");
     thread.model = Some("gpt-5.1".into());
     thread.model_provider = Some("openai".into());
     server.seed_thread(thread);
@@ -1977,7 +1982,7 @@ async fn a_pending_equal_to_the_current_pair_is_shown_then_consumed() {
 #[tokio::test]
 async fn an_effort_only_pending_is_shown_and_then_consumed() {
     let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
-    let mut thread = ScriptedThread::adopted(THREAD, "session-root", WORK, "a real thread");
+    let mut thread = ScriptedThread::adopted(THREAD, "session-root", work(), "a real thread");
     thread.model = Some("gpt-5.1-codex".into());
     thread.model_provider = Some("openai".into());
     server.seed_thread(thread);
@@ -2098,7 +2103,7 @@ async fn an_effort_only_pending_is_shown_and_then_consumed() {
 #[tokio::test]
 async fn a_model_pick_that_clears_a_level_changes_current_only_after_acceptance() {
     let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
-    let mut thread = ScriptedThread::adopted(THREAD, "session-root", WORK, "a real thread");
+    let mut thread = ScriptedThread::adopted(THREAD, "session-root", work(), "a real thread");
     thread.model = Some("gpt-5.1-codex".into());
     thread.model_provider = Some("openai".into());
     server.seed_thread(thread);
@@ -2249,7 +2254,7 @@ async fn a_model_pick_that_clears_a_level_changes_current_only_after_acceptance(
 #[tokio::test]
 async fn a_reset_only_pending_keeps_current_until_acceptance() {
     let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
-    let mut thread = ScriptedThread::adopted(THREAD, "session-root", WORK, "a real thread");
+    let mut thread = ScriptedThread::adopted(THREAD, "session-root", work(), "a real thread");
     thread.model = Some("gpt-5.1-codex".into());
     thread.model_provider = Some("openai".into());
     server.seed_thread(thread);
@@ -2412,7 +2417,7 @@ async fn a_reset_only_pending_keeps_current_until_acceptance() {
 #[tokio::test]
 async fn the_accepted_effort_commit_waits_for_the_session_gate() {
     let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
-    let mut thread = ScriptedThread::adopted(THREAD, "session-root", WORK, "a real thread");
+    let mut thread = ScriptedThread::adopted(THREAD, "session-root", work(), "a real thread");
     thread.model = Some("gpt-5.1-codex".into());
     thread.model_provider = Some("openai".into());
     server.seed_thread(thread);
@@ -2509,7 +2514,7 @@ async fn the_accepted_effort_commit_waits_for_the_session_gate() {
 #[tokio::test]
 async fn a_cancel_during_read_back_leaves_the_applied_effort_for_the_next_turn() {
     let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
-    let mut thread = ScriptedThread::adopted(THREAD, "session-root", WORK, "a real thread");
+    let mut thread = ScriptedThread::adopted(THREAD, "session-root", work(), "a real thread");
     thread.model = Some("gpt-5.1-codex".into());
     thread.model_provider = Some("openai".into());
     server.seed_thread(thread);
@@ -2630,7 +2635,7 @@ async fn a_cancel_during_read_back_leaves_the_applied_effort_for_the_next_turn()
 #[tokio::test]
 async fn a_newer_think_before_acceptance_keeps_the_sent_level_current() {
     let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
-    let mut thread = ScriptedThread::adopted(THREAD, "session-root", WORK, "a real thread");
+    let mut thread = ScriptedThread::adopted(THREAD, "session-root", work(), "a real thread");
     thread.model = Some("gpt-5.1-codex".into());
     thread.model_provider = Some("openai".into());
     server.seed_thread(thread);
@@ -2776,7 +2781,7 @@ async fn a_skill_pick_reaches_the_next_turn() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     server.echo_prompts(THREAD);
@@ -2835,7 +2840,7 @@ async fn compact_renders_through_the_existing_compaction_path_once() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     server.echo_prompts(THREAD);
@@ -2959,7 +2964,7 @@ async fn a_steered_supplement_is_never_an_external_message() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     server.echo_prompts(THREAD);
@@ -3042,7 +3047,7 @@ async fn a_cola_turn_is_never_an_external_message_after_a_restart() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     server.echo_prompts(THREAD);
@@ -3239,7 +3244,7 @@ async fn a_tui_command_approval_is_answered_from_the_feishu_card() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
 
@@ -3264,7 +3269,7 @@ async fn a_tui_command_approval_is_answered_from_the_feishu_card() {
             "turnId": "turn-tui",
             "itemId": "item-tui",
             "command": "rm -rf build",
-            "cwd": WORK,
+            "cwd": work(),
             "reason": "The build directory is stale",
             "startedAtMs": 1_700_000_000_000_i64,
         }),
@@ -3325,7 +3330,7 @@ async fn a_tui_command_approval_is_answered_from_the_feishu_card() {
     // no pending approval left — the answer unblocked it.
     let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
     while !tui
-        .list_permissions(Some(WORK))
+        .list_permissions(Some(work()))
         .await
         .expect("the TUI's pending list")
         .is_empty()
@@ -3352,7 +3357,7 @@ async fn an_approval_survives_a_notification_burst_larger_than_the_broadcast() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
 
@@ -3372,7 +3377,7 @@ async fn an_approval_survives_a_notification_burst_larger_than_the_broadcast() {
             "turnId": "turn-burst",
             "itemId": "item-burst",
             "command": "cargo test --workspace --locked",
-            "cwd": WORK,
+            "cwd": work(),
         }),
     );
     // More frames than the connection's 1024-entry broadcast holds, so a
@@ -3409,7 +3414,7 @@ async fn an_approval_for_a_cola_turn_is_answered_by_the_other_client_and_withdra
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
 
@@ -3446,7 +3451,7 @@ async fn an_approval_for_a_cola_turn_is_answered_by_the_other_client_and_withdra
             "turnId": "turn-cola",
             "itemId": "item-cola",
             "command": "make test",
-            "cwd": WORK,
+            "cwd": work(),
         }),
     );
     let poll = spawn_permission_poll(&app);
@@ -3457,7 +3462,7 @@ async fn an_approval_for_a_cola_turn_is_answered_by_the_other_client_and_withdra
         let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
         loop {
             if let Some(pending) = tui
-                .list_permissions(Some(WORK))
+                .list_permissions(Some(work()))
                 .await
                 .expect("the TUI's pending list")
                 .first()
@@ -3474,7 +3479,7 @@ async fn an_approval_for_a_cola_turn_is_answered_by_the_other_client_and_withdra
     };
     let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
     while client
-        .list_permissions(Some(WORK))
+        .list_permissions(Some(work()))
         .await
         .expect("cola's pending list")
         .is_empty()
@@ -3500,7 +3505,7 @@ async fn an_approval_for_a_cola_turn_is_answered_by_the_other_client_and_withdra
     }
 
     // The user's client answers first.
-    tui.reply_permission(THREAD, &request_id, "once", Some(WORK))
+    tui.reply_permission(THREAD, &request_id, "once", Some(work()))
         .await
         .expect("the TUI's answer");
     server.wait_for_server_request_replies(1).await;
@@ -3511,7 +3516,7 @@ async fn an_approval_for_a_cola_turn_is_answered_by_the_other_client_and_withdra
     // `serverRequest/resolved` withdraws cola's copy.
     let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
     while !client
-        .list_permissions(Some(WORK))
+        .list_permissions(Some(work()))
         .await
         .expect("cola's pending list")
         .is_empty()
@@ -3562,7 +3567,7 @@ async fn a_permission_grant_offers_only_what_cola_can_express() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
 
@@ -3579,10 +3584,10 @@ async fn a_permission_grant_offers_only_what_cola_can_express() {
             "threadId": THREAD,
             "turnId": "turn-1",
             "itemId": "item-1",
-            "cwd": WORK,
+            "cwd": work(),
             "reason": "needs to write the build directory",
             "permissions": {
-                "fileSystem": { "write": [WORK] },
+                "fileSystem": { "write": [work()] },
                 "network": { "enabled": false }
             },
             "startedAtMs": 1_700_000_000_000_i64,
@@ -3595,7 +3600,7 @@ async fn a_permission_grant_offers_only_what_cola_can_express() {
     })
     .await;
     let text = card_text(&card);
-    assert!(text.contains(WORK), "the requested path renders: {card}");
+    assert!(text.contains(work()), "the requested path renders: {card}");
     assert!(
         !text.contains("始终允许"),
         "the session decision was not advertised, so it is not offered: {card}"
@@ -3612,7 +3617,7 @@ async fn a_permission_grant_offers_only_what_cola_can_express() {
         server.server_request_replies()[0].result,
         Some(json!({
             "permissions": {
-                "fileSystem": { "write": [WORK] },
+                "fileSystem": { "write": [work()] },
                 "network": { "enabled": false }
             },
             "scope": "turn"
@@ -3633,10 +3638,10 @@ async fn a_child_session_approval_reaches_the_parents_chat() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "the parent thread",
     ));
-    let mut child = ScriptedThread::adopted(CHILD, "session-child", WORK, "a subagent");
+    let mut child = ScriptedThread::adopted(CHILD, "session-child", work(), "a subagent");
     child.parent_thread_id = Some(THREAD.to_string());
     server.seed_thread(child);
 
@@ -3657,7 +3662,7 @@ async fn a_child_session_approval_reaches_the_parents_chat() {
             "turnId": "turn-child",
             "itemId": "item-child",
             "command": "cargo test",
-            "cwd": WORK,
+            "cwd": work(),
         }),
     );
     let poll = spawn_permission_poll(&app);
@@ -3698,7 +3703,7 @@ async fn two_fast_clicks_send_one_decision() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     let directory = tempfile::tempdir().expect("tempdir");
@@ -3715,7 +3720,7 @@ async fn two_fast_clicks_send_one_decision() {
             "turnId": "turn-1",
             "itemId": "item-1",
             "command": "ls",
-            "cwd": WORK,
+            "cwd": work(),
         }),
     );
     let poll = spawn_permission_poll(&app);
@@ -3764,7 +3769,7 @@ async fn a_user_input_question_is_answered_from_the_feishu_card() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     let directory = tempfile::tempdir().expect("tempdir");
@@ -3822,7 +3827,7 @@ async fn a_form_elicitation_is_answered_with_typed_content() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     let directory = tempfile::tempdir().expect("tempdir");
@@ -3882,7 +3887,7 @@ async fn question_titles_and_refusals_render_inline() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     let directory = tempfile::tempdir().expect("tempdir");
@@ -3986,7 +3991,7 @@ async fn a_url_elicitation_is_declined_explicitly() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     let directory = tempfile::tempdir().expect("tempdir");
@@ -4063,7 +4068,7 @@ async fn a_secret_question_is_refused_at_the_card_not_collected() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     let directory = tempfile::tempdir().expect("tempdir");
@@ -4128,7 +4133,7 @@ async fn a_profile_with_a_hidden_grant_is_declined() {
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     let directory = tempfile::tempdir().expect("tempdir");
@@ -4144,10 +4149,10 @@ async fn a_profile_with_a_hidden_grant_is_declined() {
             "threadId": THREAD,
             "turnId": "turn-1",
             "itemId": "item-1",
-            "cwd": WORK,
+            "cwd": work(),
             "permissions": {
                 "fileSystem": {
-                    "write": [WORK],
+                    "write": [work()],
                     "globScanMaxDepth": 8
                 }
             }
@@ -4185,7 +4190,7 @@ async fn an_over_budget_profile_takes_the_companion_instead_of_a_silent_decline(
     server.seed_thread(ScriptedThread::adopted(
         THREAD,
         "session-root",
-        WORK,
+        work(),
         "a real thread",
     ));
     let directory = tempfile::tempdir().expect("tempdir");
@@ -4202,7 +4207,7 @@ async fn an_over_budget_profile_takes_the_companion_instead_of_a_silent_decline(
             "threadId": THREAD,
             "turnId": "turn-1",
             "itemId": "item-1",
-            "cwd": WORK,
+            "cwd": work(),
             "permissions": {
                 "fileSystem": { "write": ["a".repeat(2_000), "b".repeat(2_000)] }
             }
@@ -4254,7 +4259,12 @@ async fn an_over_budget_profile_takes_the_companion_instead_of_a_silent_decline(
 #[tokio::test]
 async fn a_silent_catalog_does_not_wedge_a_model_pick() {
     let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
-    server.seed_thread(ScriptedThread::adopted(THREAD, "session-root", WORK, "a thread"));
+    server.seed_thread(ScriptedThread::adopted(
+        THREAD,
+        "session-root",
+        work(),
+        "a thread",
+    ));
     server.silence_next_model_list();
     let dir = tempfile::tempdir().unwrap();
     let (app, _platform, client) = build_bridge(&url, &dir.path().join("sessions.json"), 0).await;

@@ -146,7 +146,7 @@ pub(crate) async fn scripted_app_prepared(
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     // Tiny cadences so the whole lifecycle runs in milliseconds; the timeouts
     // below assert the exits are state-driven, not the default 10 min bound.
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
@@ -1541,7 +1541,7 @@ async fn pending_permission_app() -> (
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
     app.turn_follow_grace_ms.store(30, Ordering::Relaxed);
     app.turn_follow_read_timeout_ms.store(20, Ordering::Relaxed);
@@ -1909,7 +1909,7 @@ async fn a_handler_started_turn_drains_the_new_turns_reply() {
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     // The prompt gate is held for a few ms; a cadence well above that keeps
     // the render poll out of the window and the drain the first renderer.
     app.turn_render_poll_ms.store(50, Ordering::Relaxed);
@@ -2222,7 +2222,7 @@ async fn pressing_resume_interrupts_then_resumes_and_renders_the_promoted_messag
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
     Turn::run(&app.turn_handles(), ctx("ses_test", "第一条消息"))
         .await
@@ -2340,7 +2340,7 @@ async fn resume_on_v1_resubmits_a_never_landed_message_into_a_new_turn() {
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
     Turn::run(&app.turn_handles(), ctx("ses_test", "第一条消息"))
         .await
@@ -2403,7 +2403,7 @@ async fn resume_on_v1_reuses_the_message_id_when_it_landed_in_between() {
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
     Turn::run(&app.turn_handles(), ctx("ses_test", "第一条消息"))
         .await
@@ -2498,7 +2498,7 @@ async fn a_resume_click_without_an_unreceived_card_answers_a_typed_refusal() {
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
     // The empty transcript leaves the submitted message Unreceived (#437).
     Turn::run(&app.turn_handles(), ctx("ses_test", "第一条消息"))
@@ -2570,7 +2570,7 @@ async fn a_failed_resume_leaves_the_unreceived_card_actionable() {
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
     Turn::run(&app.turn_handles(), ctx("ses_test", "第一条消息"))
         .await
@@ -2641,7 +2641,7 @@ async fn a_stale_live_submit_that_never_lands_ends_unreceived() {
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
     app.handle_message(incoming(
         "msg_1".into(),
@@ -3035,7 +3035,7 @@ async fn a_rejected_submit_does_not_wait_out_the_drain_bound() {
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
     // A bound the test would never wait out: only the submit-failure rule can
     // end the drain promptly.
@@ -5273,7 +5273,7 @@ async fn the_resume_click_pins_its_payload_keys_and_exact_result() {
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
     Turn::run(&app.turn_handles(), ctx("ses_test", "第一条消息"))
         .await

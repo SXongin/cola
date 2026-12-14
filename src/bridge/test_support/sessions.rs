@@ -145,12 +145,12 @@ impl crate::bridge::handles::CardsHandle {
 }
 
 /// Seed a LIVE card host for poll/click fixtures: map the Session to `chat_1`
-/// at `/work`, install its card (with `message_id`), mark it `Streaming`, and
-/// give it a reply target. A finished card is no inline host (ADR-0100), and
-/// `handle_message` runs its scripted prompt to the end, so a test that needs
-/// an in-flight card seeds one directly.
+/// at a real fixture directory, install its card (with `message_id`), mark it
+/// `Streaming`, and give it a reply target. A finished card is no inline host
+/// (ADR-0100), and `handle_message` runs its scripted prompt to the end, so a
+/// test that needs an in-flight card seeds one directly.
 pub(crate) async fn seed_live_card(app: &Arc<App>, session_id: &str, message_id: &str) {
-    seed_session(app, session_id, "/work").await;
+    seed_session(app, session_id, &fixture_dir("work")).await;
     let cards = app.cards_handle();
     Turn::seed_card(&cards, session_id, Some(message_id)).await;
     Turn::set_card_state(&cards, session_id, crate::feishu::card::CardState::Streaming).await;

@@ -80,7 +80,7 @@ async fn error_card_app() -> (
     let backend = Arc::new(mock);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
     app.turn_follow_read_timeout_ms.store(50, Ordering::Relaxed);
 
@@ -592,7 +592,7 @@ async fn the_continue_button_carries_action_session_anchor_and_directory() {
         button["value"]
     );
     assert_eq!(button["value"]["session_id"], "ses_test");
-    assert_eq!(button["value"]["directory"], "/work");
+    assert_eq!(button["value"]["directory"], fixture_dir("work"));
     assert_eq!(
         value_keys(&button["value"]["anchor"]),
         ["created_ms", "message_id"],

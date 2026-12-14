@@ -3786,7 +3786,7 @@ async fn a_message_in_the_waiting_window_starts_a_new_turn() {
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     app.turn_render_poll_ms.store(5, Ordering::Relaxed);
     // The first Turn: idle + a live Background Task yields 「等待后台任务」 and
     // hands the guard back.
@@ -5591,7 +5591,7 @@ async fn a_wake_replaces_a_bare_actionable_terminal_card() {
         let mut backend = MockBackend::new(realistic_parts());
         backend.fail_prompts(1, "simulated failure");
         let (app, _platform) = build_app(cfg, backend).await;
-        seed_session(&app, "ses_test", "/work").await;
+        seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
         // A real failed Turn records the prompt and ends on an actionable card;
         // the state loop below re-labels that same accumulator.

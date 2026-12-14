@@ -26,6 +26,7 @@ use crate::backend::{
 mod backend;
 mod card;
 mod config;
+mod dirs;
 mod fixtures;
 mod git;
 mod harness;
@@ -37,6 +38,7 @@ mod wait;
 pub(crate) use backend::*;
 pub(crate) use card::*;
 pub(crate) use config::*;
+pub(crate) use dirs::*;
 pub(crate) use fixtures::*;
 pub(crate) use git::*;
 pub(crate) use harness::*;

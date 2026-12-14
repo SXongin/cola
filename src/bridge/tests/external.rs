@@ -3992,7 +3992,7 @@ async fn a_waiting_message_retires_the_adopted_follow_and_is_submitted() {
     let backend = Arc::new(mock);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_ext", "/tmp/ext").await;
+    seed_session(&app, "ses_ext", &fixture_dir("ext")).await;
     app.external
         .render_poll_ms
         .store(20, std::sync::atomic::Ordering::Relaxed);

@@ -4814,7 +4814,7 @@ async fn a_live_turn_tracks_its_card_and_every_terminal_drops_the_record() {
     );
     assert_eq!(
         record.directory.as_deref(),
-        Some("/work"),
+        Some(fixture_dir("work").as_str()),
         "the record carries the session's route"
     );
 

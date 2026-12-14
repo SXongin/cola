@@ -131,7 +131,7 @@ async fn supplement_splits_the_chain_and_the_continuation_takes_over() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     seed_live_turn(&app, "ses_test", "第一段进度。").await;
 
     app.handle_message(incoming(
@@ -252,7 +252,7 @@ async fn a_stale_live_read_with_no_owned_chain_starts_a_turn_with_the_merge_line
         let backend = Arc::new(backend);
         let platform = Arc::new(RecordingPlatform::new());
         let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-        seed_session(&app, "ses_test", "/work").await;
+        seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
         let cards = app.cards_handle();
         if seed_terminal_card {
@@ -370,7 +370,7 @@ async fn a_non_live_advisory_read_starts_a_turn_with_an_ordinary_card() {
         let backend = Arc::new(backend);
         let platform = Arc::new(RecordingPlatform::new());
         let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-        seed_session(&app, "ses_test", "/work").await;
+        seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
         // The `unreadable` arm's status read fails for the whole turn, so a
         // Settled ending keeps observing until the lost-contact grace (spec
@@ -441,7 +441,7 @@ async fn a_split_continuation_takes_the_running_tool_panel_over() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     let bash = |status: ToolStatus| {
         crate::feishu::card::tool_render::ToolPanel::for_test(
@@ -499,7 +499,7 @@ async fn a_tool_completing_after_the_split_renders_on_the_continuation() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     let cards = app.cards_handle();
     Turn::seed_card(&cards, "ses_test", Some("om_live")).await;
@@ -578,7 +578,7 @@ async fn a_finished_tool_does_not_leak_into_the_continuation_header() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     let cards = app.cards_handle();
     Turn::seed_card(&cards, "ses_test", Some("om_live")).await;
@@ -910,7 +910,7 @@ async fn every_supplement_splits_the_chain() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     seed_live_turn(&app, "ses_test", "第一段进度。").await;
 
     app.handle_message(incoming(
@@ -988,7 +988,7 @@ async fn failed_supplement_send_splits_with_a_failure_receipt() {
     let mut backend = MockBackend::new(realistic_parts());
     backend.fail_prompts(1, "provider 503");
     let (app, platform) = build_app(cfg, backend).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     seed_live_turn(&app, "ses_test", "第一段进度。").await;
 
     app.handle_message(incoming(
@@ -1043,7 +1043,7 @@ async fn a_failed_continuation_send_retries_without_duplicating_receipts() {
         )
         .unwrap(),
     );
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     seed_live_turn(&app, "ses_test", "第一段进度。").await;
 
     // The first continuation send fails: its receipt was written and the split
@@ -1163,7 +1163,7 @@ async fn a_failed_full_continuation_send_retries_the_same_slice() {
         )
         .unwrap(),
     );
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     // Three uniquely marked slices: the supplement flush finalizes S00, builds
     // S01 as a FULL continuation (advancing `render_from` to S02) and fails
@@ -1243,7 +1243,7 @@ async fn command_mid_turn_does_not_split_the_chain() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     seed_live_turn(&app, "ses_test", "第一段进度。").await;
 
     app.handle_message(incoming(
@@ -1297,7 +1297,7 @@ async fn supplement_split_migrates_a_pending_permission() {
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     // The live card carries the inline permission (the poller path), so the
     // card handle records the block before the split.
@@ -1362,7 +1362,7 @@ async fn supplement_split_migrates_a_pending_permission() {
             "action": "perm",
             "reply": "once",
             "session_id": "ses_test",
-            "directory": "/work",
+            "directory": fixture_dir("work"),
             "request_id": "per_live",
             "open_message_id": "msg_reply",
             "perm_label": "✅ 已允许一次",
@@ -1397,7 +1397,7 @@ async fn supplement_split_migrates_a_pending_question() {
     let backend = Arc::new(MockBackend::new(realistic_parts()));
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     let cards = app.cards_handle();
     Turn::seed_card(&cards, "ses_test", Some("om_live")).await;
@@ -1408,7 +1408,7 @@ async fn supplement_split_migrates_a_pending_question() {
         &cards,
         "ses_test",
         &question_request("que_live", "ses_test"),
-        "/work",
+        &fixture_dir("work"),
         &crate::bridge::question::QuestionPaint::blank(2),
         None,
     )
@@ -1416,7 +1416,7 @@ async fn supplement_split_migrates_a_pending_question() {
     app.inflight.lock().await.insert("ses_test".to_string());
     Turn::flush_card(&app.cards_handle(), "ses_test").await;
     app.question
-        .remember_question(&question_request("que_live", "ses_test"), "/work")
+        .remember_question(&question_request("que_live", "ses_test"), &fixture_dir("work"))
         .await;
 
     app.handle_message(incoming(
@@ -1457,7 +1457,7 @@ async fn supplement_split_migrates_a_pending_question() {
             "reply": "answer",
             "request_id": "que_live",
             "session_id": "ses_test",
-            "directory": "/work",
+            "directory": fixture_dir("work"),
             "question_index": 0,
             "answer": "/a",
             "open_message_id": "msg_reply",
@@ -1486,7 +1486,7 @@ async fn size_and_supplement_split_collide_with_one_continuation() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     // A card far over the component budget (the card_handles split fixture):
     // a plain flush would already split it, and the supplement lands at the
@@ -1557,7 +1557,7 @@ async fn the_chain_bound_never_refuses_a_supplement_split() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     // Ten slices of text (60000 chars, each card holds 6000): more
     // continuations than the per-flush cap of 8.
@@ -1636,7 +1636,7 @@ async fn bound_exhaustion_does_not_overwrite_the_finalized_continuation() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     // Ten uniquely marked slices; each fills exactly one card.
     let long = marked_slices(10);
@@ -1741,7 +1741,7 @@ async fn a_stale_render_owned_chain_with_an_idle_backend_starts_a_new_turn() {
     let backend = Arc::new(MockBackend::new(realistic_parts()));
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     // The stale chain: a render-owned card and no guard — no Turn, follow or
     // external renderer is in this process.
@@ -1801,7 +1801,7 @@ async fn failed_supplement_without_a_guard_after_the_steer_keeps_the_chain() {
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     seed_live_turn(&app, "ses_test", "第一段进度。").await;
 
     let sup = {
@@ -1900,7 +1900,7 @@ async fn a_card_only_chain_with_a_stale_live_status_starts_a_new_turn() {
     // map (idle), so the Turn's own settle read can finish.
     backend.busy_then_idle_once();
     let (app, platform) = build_app(cfg, backend).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     let cards = app.cards_handle();
     Turn::seed_card(&cards, "ses_test", Some("om_live")).await;
@@ -1945,7 +1945,7 @@ async fn a_supplement_failed_split_refuses_an_ended_card() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     let cards = app.cards_handle();
     Turn::seed_card(&cards, "ses_test", Some("om_live")).await;
@@ -2044,7 +2044,7 @@ async fn a_submitted_supplement_with_no_card_to_continue_reports_it() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     // The guard is held but no card exists: the split finds nothing to
     // continue.
     app.inflight.lock().await.insert("ses_test".into());
@@ -2088,11 +2088,11 @@ async fn a_stale_card_is_collected_before_the_next_prompt_is_classified() {
         "om_live",
         crate::backend::MessageId::new("msg_cola_anchor"),
         Some(1_000),
-        Some("/work"),
+        Some(&fixture_dir("work")),
         None,
     );
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     let cards = app.cards_handle();
     Turn::seed_card(&cards, "ses_test", Some("om_live")).await;
@@ -2144,7 +2144,7 @@ async fn an_adapter_that_starts_a_turn_for_a_merge_only_steer_is_reported() {
     let mut backend = MockBackend::new(realistic_parts());
     backend.report_started_turn_once();
     let (app, platform) = build_app(cfg, backend).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     seed_live_turn(&app, "ses_test", "第一段进度。").await;
 
     app.handle_message(incoming(
@@ -2240,7 +2240,7 @@ async fn a_lease_taken_between_routing_and_admission_merges_as_a_supplement() {
     let backend = Arc::new(MockBackend::new(realistic_parts()));
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     // The renderer's live-looking chain card: the Supplement splits at it.
     let cards = app.cards_handle();
     Turn::seed_card(&cards, "ses_test", Some("om_live")).await;
@@ -2312,7 +2312,7 @@ async fn a_typed_steer_refusal_starts_the_turn_that_renders_the_message() {
     let (backend, refused) = backend_with_typed_refusal();
     let backend = Arc::new(backend);
     let (app, platform) = app_over(cfg, backend.clone());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     seed_leased_renderer(&app, CardState::Streaming).await;
 
     let handler = {
@@ -2378,7 +2378,7 @@ async fn a_retiring_renderer_with_a_terminal_card_still_starts_the_turn() {
     let (backend, refused) = backend_with_typed_refusal();
     let backend = Arc::new(backend);
     let (app, platform) = app_over(cfg, backend.clone());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     seed_leased_renderer(&app, CardState::Done).await;
 
     let handler = {
@@ -2444,7 +2444,7 @@ async fn a_refusal_asks_a_lease_to_yield_and_then_submits() {
     backend.refuse_steer_no_live_run_once();
     let backend = Arc::new(backend);
     let (app, platform) = app_over(cfg, backend.clone());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     seed_leased_renderer(&app, CardState::Streaming).await;
 
     let handler = {
@@ -2559,7 +2559,7 @@ async fn an_ambiguous_steer_failure_under_a_lease_keeps_the_chain() {
     backend.fail_prompts(1, "provider 503");
     let backend = Arc::new(backend);
     let (app, platform) = app_over(cfg, backend);
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
     seed_leased_renderer(&app, CardState::Streaming).await;
 
     app.handle_message(incoming(
@@ -2612,7 +2612,7 @@ async fn a_refusal_retries_the_merge_while_a_writer_holds_the_guard() {
     backend.refuse_steer_no_live_run_once();
     let backend = Arc::new(backend);
     let (app, platform) = app_over(cfg, backend.clone());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     // A Turn's own guard: no out-of-turn renderer OWNS a lease, so the guard
     // proves a writer the message can merge into (ADR-0113 §3a).
@@ -2691,7 +2691,7 @@ async fn a_retry_that_is_unconfirmed_still_records_the_absorbed_supplement() {
     backend.report_started_turn_once();
     let backend = Arc::new(backend);
     let (app, _platform) = app_over(cfg, backend.clone());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     let cards = app.cards_handle();
     Turn::seed_card(&cards, "ses_test", Some("om_live")).await;
