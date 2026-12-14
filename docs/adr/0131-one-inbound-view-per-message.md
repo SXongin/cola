@@ -133,8 +133,10 @@ matched exhaustively:
 - **`audio`** — `[语音]`; no ref (the server cannot read the bytes).
 - **`media` / `video`** — `[视频]`; no ref (a `media` cover is not the content).
 - **`sticker`** — `[表情]`.
-- **`share_chat` / `share_user`** — `[分享]`. A name lookup is deferred (#1366);
-  the vocabulary is `[分享: 名字]` when it lands, falling back to `[分享]`.
+- **`share_chat` / `share_user`** — `[分享]`, or `[分享: 名字]` when a bounded
+  name lookup answers (#1366): the payload's `chat_id` / `user_id` names the
+  chat or user, one 500 ms read, and a failed, slow or empty answer keeps the
+  bare marker. The id is never rendered.
 - **`merge_forward`** — no body of its own; `hydrate` renders the `data.items`
   tree. A failed, slow or empty tree keeps `[合并转发]`.
 - **`interactive`** — three shapes:
@@ -239,9 +241,9 @@ nothing.
 
 | Path | Text cap | Reads | Failure |
 |---|---|---|---|
-| Direct | none (platform body limit); a forward tree is 4000 chars / 30 rows / depth 2 | card view 500 ms; forward fetch 1500 ms; sender names 500 ms; downloads 10 s image / 30 s file, 20 MB each | per-type placeholder |
-| Quoted | 2000 chars (non-forward); a forward keeps 4000 | 1500 ms outer, 1400 ms inner, a card view 500 ms; downloads outside the outer budget | quote text omitted; placeholder stands |
-| ForwardRow | whole tree 4000 chars / 30 rows / depth 2 | sender names 500 ms total; one card view per unreadable child, 500 ms each, in parallel | `成员 N`; per-type placeholder |
+| Direct | none (platform body limit); a forward tree is 4000 chars / 30 rows / depth 2 | card view 500 ms; forward fetch 1500 ms; sender/share names 500 ms; downloads 10 s image / 30 s file, 20 MB each | per-type placeholder |
+| Quoted | 2000 chars (non-forward); a forward keeps 4000 | 1500 ms outer, 1400 ms inner (every read, a share name included), a card view 500 ms; downloads outside the outer budget | quote text omitted; placeholder stands |
+| ForwardRow | whole tree 4000 chars / 30 rows / depth 2 | sender/share names 500 ms total; one card view per unreadable child, 500 ms each, in parallel | `成员 N`; per-type placeholder |
 
 Each number has one symbol; the implementation ticket names the literals that
 are anonymous today:
@@ -253,7 +255,8 @@ are anonymous today:
 - `QUOTE_INNER_BUDGET` = 1400 ms (`QUOTED_SOURCE_BUDGET`);
 - `QUOTE_TOTAL_BUDGET` = 1500 ms (today a literal in `submit_prompt`);
 - `FORWARD_FETCH_BUDGET` = 1500 ms;
-- `NAME_LOOKUP_BUDGET` = 500 ms (`forward.rs`'s `NAME_BUDGET`);
+- `NAME_LOOKUP_BUDGET` = 500 ms (`feishu::inbound`, shared by the forward roster
+  and a share target);
 - `IMAGE_DOWNLOAD_TIMEOUT` = 10 s, `FILE_DOWNLOAD_TIMEOUT` = 30 s (today
   literals in the client);
 - `MAX_ATTACHMENT_BYTES` = 20 MB (`bridge::handler`).
@@ -311,8 +314,8 @@ names its fixture under `feishu::inbound::matrix`; the reader branch is the row'
 | `media` | `[视频]` | none | yes |
 | `video` | `[视频]` | none | yes |
 | `sticker` | `[表情]` | none | yes |
-| `share_chat` | `[分享]` | none | yes |
-| `share_user` | `[分享]` | none | yes |
+| `share_chat` | `[分享]` or `[分享: 名字]` (hydrated) | none | yes |
+| `share_user` | `[分享]` or `[分享: 名字]` (hydrated) | none | yes |
 | `merge_forward` | transcript (hydrated) | none (markers only) | yes |
 | `interactive` | inline body, or `[卡片] ` + view prose, or `[其他消息]` | inline/raw keys, or view keys | yes |
 | `system` | — | none | **no** |

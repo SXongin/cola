@@ -14,16 +14,18 @@
 //! (ADR-0009 amendment): `[图片]` / `[文件: name]`.
 //!
 //! Every read the renderer makes is best-effort inside the caller's deadline:
-//! sender names resolve in parallel (one lookup per distinct sender, 500ms
-//! total), an unreadable card child gets one rendered-view read, and a failed
-//! or slow read degrades to the stable `成员 N` label or the per-type
-//! placeholder — never to a dropped transcript and never to an open_id.
+//! sender and share-target names resolve in parallel (one lookup per distinct
+//! id, 500ms total), an unreadable card child gets one rendered-view read, and
+//! a failed or slow read degrades to the stable `成员 N` label, the bare
+//! `[分享]`, or the per-type placeholder — never to a dropped transcript and
+//! never to an open_id/chat_id.
 
 use crate::feishu::Platform;
 use crate::feishu::card::sanitize::{closes_fence, opens_fence};
 use crate::feishu::client::FetchedItem;
 use crate::feishu::inbound::{
-    self, Block, FORWARD_TEXT_CAP, InboundView, MessageKind, Origin, Path, read_payload,
+    self, Block, FORWARD_TEXT_CAP, InboundView, MessageKind, NAME_LOOKUP_BUDGET, Origin, Path, ShareTarget,
+    read_payload,
 };
 use futures_util::future::join_all;
 use std::collections::{HashMap, HashSet};
@@ -37,10 +39,6 @@ const FORWARD_MAX_ITEMS: usize = 30;
 
 /// How many nested-forward levels are expanded (root rows are depth 0).
 const FORWARD_MAX_DEPTH: usize = 2;
-
-/// The total a forward's sender-name lookups may spend, in parallel. Past it
-/// the stable `成员 N` labels stand.
-const NAME_LOOKUP_BUDGET: Duration = Duration::from_millis(500);
 
 /// What a nested forward past [`FORWARD_MAX_DEPTH`] renders in place of its
 /// children.
@@ -81,8 +79,16 @@ pub(crate) async fn render_forward(
     format_time: fn(i64) -> String,
 ) -> Option<Vec<Block>> {
     let views = read_rows(items);
-    let (names, cards) = prefetch(feishu, root_message_id, items, &views, deadline).await;
-    render_message(root_message_id, items, &views, &names, &cards, format_time)
+    let (names, cards, shares) = prefetch(feishu, root_message_id, items, &views, deadline).await;
+    render_message(
+        root_message_id,
+        items,
+        &views,
+        &names,
+        &cards,
+        &shares,
+        format_time,
+    )
 }
 
 /// Read every fetched row exactly once (ADR-0131 §1). The whole forward
@@ -113,10 +119,10 @@ pub(crate) fn local_stamp(epoch_ms: i64) -> String {
         .unwrap_or_default()
 }
 
-/// Resolve sender names and card prose for the rows that need them, both while
-/// the caller's deadline still holds. Name lookups run in parallel, one per
-/// distinct human sender; card reads run in parallel, one per unreadable card
-/// child, each capped at
+/// Resolve sender names, share names and card prose for the rows that need
+/// them, all while the caller's deadline still holds. Name lookups run in
+/// parallel, one per distinct human sender and one per distinct share target;
+/// card reads run in parallel, one per unreadable card child, each capped at
 /// [`CARD_VIEW_BUDGET`](crate::feishu::inbound::CARD_VIEW_BUDGET).
 async fn prefetch(
     feishu: &Arc<dyn Platform>,
@@ -124,11 +130,17 @@ async fn prefetch(
     items: &[FetchedItem],
     views: &HashMap<String, InboundView>,
     deadline: Instant,
-) -> (HashMap<String, String>, HashMap<String, String>) {
-    // First appearance decides both sets: the label order must be stable
+) -> (
+    HashMap<String, String>,
+    HashMap<String, String>,
+    HashMap<ShareTarget, String>,
+) {
+    // First appearance decides every set: the label order must be stable
     // across renders, and the lookups must dedupe.
     let mut seen = HashSet::new();
     let mut sender_ids = Vec::new();
+    let mut share_targets = HashSet::new();
+    let mut shares = Vec::new();
     let mut card_items = Vec::new();
     for item in items {
         if item.message_id == root {
@@ -148,13 +160,20 @@ async fn prefetch(
         {
             sender_ids.push(id.to_string());
         }
+        if let Some(target) = view.share.clone()
+            && share_targets.insert(target.clone())
+        {
+            shares.push(target);
+        }
         if view.wants_card_view() {
             card_items.push(item);
         }
     }
-    let names = resolve_names(feishu, &sender_ids, budget(deadline, NAME_LOOKUP_BUDGET));
+    let slice = budget(deadline, NAME_LOOKUP_BUDGET);
+    let names = resolve_names(feishu, &sender_ids, slice);
+    let shares = resolve_shares(feishu, &shares, slice);
     let cards = resolve_cards(feishu, &card_items, views, deadline);
-    tokio::join!(names, cards)
+    tokio::join!(names, cards, shares)
 }
 
 /// What is left of the caller's deadline, capped at `cap`.
@@ -183,6 +202,38 @@ async fn resolve_names(
             .collect(),
         Err(_) => {
             tracing::debug!("forward sender-name lookups exceeded their budget");
+            HashMap::new()
+        }
+    }
+}
+
+/// One chat/user lookup per distinct share target, all in flight together. A
+/// timeout or a failed lookup leaves that share on its bare `[分享]`; the id
+/// never reaches the prompt either way (#1366).
+async fn resolve_shares(
+    feishu: &Arc<dyn Platform>,
+    targets: &[ShareTarget],
+    slice: Duration,
+) -> HashMap<ShareTarget, String> {
+    // A spent deadline must not issue requests whose answers are discarded.
+    if targets.is_empty() || slice.is_zero() {
+        return HashMap::new();
+    }
+    let lookups = targets.iter().map(|target| async move {
+        match target {
+            ShareTarget::Chat(id) => feishu.chat_name(id).await,
+            ShareTarget::User(id) => feishu.user_name(id).await,
+        }
+    });
+    match tokio::time::timeout(slice, join_all(lookups)).await {
+        Ok(results) => targets
+            .iter()
+            .cloned()
+            .zip(results)
+            .filter_map(|(target, result)| result.ok().flatten().map(|name| (target, name)))
+            .collect(),
+        Err(_) => {
+            tracing::debug!("forward share-name lookups exceeded their budget");
             HashMap::new()
         }
     }
@@ -228,6 +279,7 @@ fn render_rows(
     views: &HashMap<String, InboundView>,
     names: &HashMap<String, String>,
     cards: &HashMap<String, String>,
+    shares: &HashMap<ShareTarget, String>,
     format_time: fn(i64) -> String,
 ) -> Option<Rows> {
     let children = tree(root, items);
@@ -255,6 +307,7 @@ fn render_rows(
         views,
         roster: &roster,
         cards,
+        shares,
         format_time,
         lines: Vec::new(),
         rendered: 0,
@@ -281,9 +334,10 @@ fn render_message(
     views: &HashMap<String, InboundView>,
     names: &HashMap<String, String>,
     cards: &HashMap<String, String>,
+    shares: &HashMap<ShareTarget, String>,
     format_time: fn(i64) -> String,
 ) -> Option<Vec<Block>> {
-    let rows = render_rows(root, items, views, names, cards, format_time)?;
+    let rows = render_rows(root, items, views, names, cards, shares, format_time)?;
     let header = FORWARD_HEADER.chars().count();
     let plain_footer = count_marker(rows.total);
     // Two separators: header\nrows\nfooter.
@@ -338,6 +392,9 @@ struct Writer<'a> {
     views: &'a HashMap<String, InboundView>,
     roster: &'a Roster,
     cards: &'a HashMap<String, String>,
+    /// Resolved share names by target: a share row's marker takes its name
+    /// here, and a failed lookup keeps the bare `[分享]` (#1366).
+    shares: &'a HashMap<ShareTarget, String>,
     format_time: fn(i64) -> String,
     lines: Vec<String>,
     rendered: usize,
@@ -379,9 +436,9 @@ impl Writer<'_> {
         }
     }
 
-    /// A row's payload view, cloned before the card prose and mention names are
-    /// folded in so the stored one stays untouched — everything its own line
-    /// shows except the reply marker.
+    /// A row's payload view, cloned before the card prose, share name and
+    /// mention names are folded in so the stored one stays untouched —
+    /// everything its own line shows except the reply marker.
     fn row_view(&self, item: &FetchedItem) -> InboundView {
         let mut view = self
             .views
@@ -390,6 +447,9 @@ impl Writer<'_> {
             .expect("every fetched row was read once");
         if let Some(prose) = self.cards.get(&item.message_id) {
             view.blocks = vec![Block::Prose(prose.clone())];
+        }
+        if let Some(name) = view.share.as_ref().and_then(|target| self.shares.get(target)) {
+            view.apply_share_name(Some(name));
         }
         view.strip_mentions(&item.mentions, "");
         view
@@ -732,6 +792,7 @@ mod tests {
             &read_rows(items),
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
             stamp,
         )
         .expect("the forward renders")
@@ -746,6 +807,7 @@ mod tests {
                 "om_root",
                 items,
                 &read_rows(items),
+                &HashMap::new(),
                 &HashMap::new(),
                 &HashMap::new(),
                 stamp,
@@ -1305,6 +1367,7 @@ mod tests {
             &read_rows(&items),
             &names,
             &HashMap::new(),
+            &HashMap::new(),
             stamp,
         )
         .unwrap();
@@ -1502,6 +1565,7 @@ mod tests {
                 "om_root",
                 &items,
                 &read_rows(&items),
+                &HashMap::new(),
                 &HashMap::new(),
                 &HashMap::new(),
                 stamp,
