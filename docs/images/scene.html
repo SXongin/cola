@@ -492,11 +492,6 @@
                 <div class="tui-prompt" id="tuiPrompt1">${esc(PROMPT1)}</div>
                 <div class="tui-stats" id="tuiStats1"><span>+</span><span id="tuiStatsText">1 edit, 2 thoughts, 1 read</span></div>
                 <div class="tui-tool" id="tuiTool1"><span>⚡</span><span>${TEST_CMD}</span></div>
-                <div class="tui-perm" id="tuiPerm1">
-                  <div class="title">⚠ Permission required</div>
-                  <div class="cmd">$ ${TEST_CMD}</div>
-                  <div class="opts"><span class="on">Allow once</span><span>Always allow</span><span>Reject</span></div>
-                </div>
                 <div class="tui-answer" id="tuiAnswer1"></div>
                 <div class="tui-build" id="tuiBuild1"><span class="b">Build</span><span>·</span><span class="m">DeepSeek V4.1 Flash 1214</span><span>· 40.6s · 289.6 tok/s</span></div>
               </div>
@@ -680,18 +675,11 @@
     $("tuiStats1").style.opacity = statsIn;
     $("tuiTool1").style.opacity = easeOut(seg(t, 4.35, 4.55));
     $("tuiTool1").style.transform = `translateX(${lerp(4, 0, easeOut(seg(t, 4.35, 4.55)))}px)`;
-    const tuiPermIn = easeOut(seg(t, 4.65, 4.95));
-    const tuiPermOut = 1 - seg(t, 7.45, 7.72);
-    const tuiPerm = $("tuiPerm1");
-    tuiPerm.style.opacity = tuiPermIn * tuiPermOut;
-    tuiPerm.style.maxHeight = (tuiPermIn * tuiPermOut > 0.01) ? "92px" : "0px";
-    tuiPerm.style.padding = (tuiPermIn * tuiPermOut > 0.01) ? "7px 8px" : "0";
-    tuiPerm.style.marginTop = (tuiPermIn * tuiPermOut > 0.01) ? "5px" : "0";
-    tuiPerm.style.borderWidth = (tuiPermIn * tuiPermOut > 0.01) ? "1px" : "0";
-    tuiPerm.style.overflow = "hidden";
     if (t >= 7.68) $("tuiStatsText").textContent = "1 command, 1 edit, 2 thoughts, 1 read";
     else $("tuiStatsText").textContent = "1 edit, 2 thoughts, 1 read";
     $("tuiStats1").style.color = (t >= 7.68 && t < 8.2) ? "#c9d1d9" : "#7d8590";
+    $("tuiTool1").style.background = (t >= 7.45 && t < 8.1) ? "#17261a" : "#14161a";
+    $("tuiTool1").style.color = (t >= 7.68) ? "#7ee787" : "#e3b341";
 
     // Feishu card1 rows
     const cardIn = easeOut(seg(t, 2.72, 2.98));

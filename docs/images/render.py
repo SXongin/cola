@@ -32,8 +32,19 @@ STILLS = {
 }
 
 
-def launch(pw, width: int, height: int, scale: int):
-    browser = pw.chromium.launch(channel="chrome", headless=True)
+def launch(pw, width: int, height: int, scale: int, channel: str = "auto"):
+    channels = ("chrome", "msedge") if channel == "auto" else (channel,)
+    last_error = None
+    for candidate in channels:
+        try:
+            browser = pw.chromium.launch(channel=candidate, headless=True)
+            break
+        except Exception as exc:  # try the other installed system browser
+            last_error = exc
+    else:
+        raise RuntimeError(
+            "could not launch system Chrome or Edge (tried: " + ", ".join(channels) + ")"
+        ) from last_error
     context = browser.new_context(
         viewport={"width": width, "height": height},
         device_scale_factor=scale,
@@ -47,24 +58,24 @@ def open_scene(page, scene: str) -> None:
     page.wait_for_function("window.sceneReady === true")
 
 
-def render_stills(out_dir: Path) -> None:
+def render_stills(out_dir: Path, channel: str = "auto") -> None:
     from playwright.sync_api import sync_playwright
 
     out_dir.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
         for filename, (scene, width, height, scale) in STILLS.items():
-            browser, page = launch(pw, width, height, scale)
+            browser, page = launch(pw, width, height, scale, channel)
             open_scene(page, scene)
             page.screenshot(path=str(out_dir / filename), type="png")
             browser.close()
             print(f"still: {filename} ({width}x{height} @ {scale}x)")
 
 
-def render_hero(out_file: Path, fps: int = 15) -> None:
+def render_hero(out_file: Path, fps: int = 15, channel: str = "auto") -> None:
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
-        browser, page = launch(pw, 880, 600, 2)
+        browser, page = launch(pw, 880, 600, 2, channel)
         open_scene(page, "hero")
         duration = page.evaluate("window.HERO_DURATION")
         frames = int(round(duration * fps))
@@ -99,11 +110,17 @@ def main(argv: list[str]) -> int:
     parser.add_argument("mode", choices=["stills", "hero", "all"])
     parser.add_argument("--out", type=Path, default=HERE)
     parser.add_argument("--fps", type=int, default=15)
+    parser.add_argument(
+        "--channel",
+        choices=["auto", "chrome", "msedge"],
+        default="auto",
+        help="browser channel; auto tries Chrome then Edge",
+    )
     args = parser.parse_args(argv)
     if args.mode in ("stills", "all"):
-        render_stills(args.out)
+        render_stills(args.out, channel=args.channel)
     if args.mode in ("hero", "all"):
-        render_hero(args.out / "turn-card.gif", fps=args.fps)
+        render_hero(args.out / "turn-card.gif", fps=args.fps, channel=args.channel)
     return 0
 
 
