@@ -759,7 +759,9 @@ async fn new_name_becomes_the_session_title_at_materialisation() {
 async fn command_first_message_does_not_materialise() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut cfg = test_config(&dir.path().join("sessions.json"));
+    // The pending is created at the default directory and then prompted.
+    cfg.bridge.work_dir = Some(fixture_work_dir());
     let backend = MockBackend::new(realistic_parts());
     let created = backend.created_session_dirs.clone();
     let (app, _platform) = build_app(cfg, backend).await;
@@ -813,7 +815,9 @@ async fn command_first_message_does_not_materialise() {
 async fn failed_materialisation_keeps_the_pending_and_retries() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut cfg = test_config(&dir.path().join("sessions.json"));
+    // The pending is created at the default directory and then prompted.
+    cfg.bridge.work_dir = Some(fixture_work_dir());
     let mut backend = MockBackend::new(realistic_parts());
     backend.fail_create_sessions(1);
     let created = backend.created_session_dirs.clone();
@@ -875,7 +879,9 @@ async fn failed_materialisation_keeps_the_pending_and_retries() {
 async fn group_lobby_guidance_skipped_for_explicit_new() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut cfg = test_config(&dir.path().join("sessions.json"));
+    // The pending is created at the default directory and then prompted.
+    cfg.bridge.work_dir = Some(fixture_work_dir());
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
     let group_key = crate::config::ThreadKey::new("oc_group_1".into(), "oc_group_1".into());
 
@@ -1097,7 +1103,9 @@ async fn materialisation_drops_the_session_list_cache() {
 async fn name_on_a_pending_sets_the_creation_title() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut cfg = test_config(&dir.path().join("sessions.json"));
+    // The pending is created at the default directory and then prompted.
+    cfg.bridge.work_dir = Some(fixture_work_dir());
     let backend = MockBackend::new(realistic_parts());
     let titles = backend.update_title_calls.clone();
     let (app, platform) = build_app(cfg, backend).await;

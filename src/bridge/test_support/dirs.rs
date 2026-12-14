@@ -22,3 +22,10 @@ pub(crate) fn fixture_dir(name: &str) -> String {
     std::fs::create_dir_all(&dir).expect("a fixture directory");
     dir.to_string_lossy().into_owned()
 }
+
+/// The `[bridge] work_dir` of a test that creates a session at the default
+/// directory and then prompts it again: a real fixture directory, never the
+/// process-wide cwd that parallel tests move with [`test_work_dir`].
+pub(crate) fn fixture_work_dir() -> PathBuf {
+    PathBuf::from(fixture_dir("work"))
+}
