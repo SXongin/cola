@@ -969,6 +969,10 @@ mod tests {
             assert_eq!(TOOL_PANEL.bare().cut, CutRule::Bare);
             assert_eq!(TOOL_PANEL_FENCED.cut, CutRule::FencedBytes);
             assert_eq!(TOOL_PANEL_FENCED_TAIL.cut, CutRule::FencedBytesTail);
+            // A fenced budget is already bare; `bare()` must keep its byte
+            // unit rather than turn it into a character take (#1375).
+            assert_eq!(TOOL_PANEL_FENCED.bare(), TOOL_PANEL_FENCED);
+            assert_eq!(TOOL_PANEL_FENCED_TAIL.bare(), TOOL_PANEL_FENCED_TAIL);
             assert_eq!(PLAIN_ELEMENT.split, SplitRule::Plain);
         }
     }
