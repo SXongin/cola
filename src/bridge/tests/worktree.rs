@@ -369,7 +369,10 @@ async fn a_failed_checkout_keeps_the_pending() {
     let (app, platform) = build_app(cfg, backend).await;
 
     send_command(&app, "/new --worktree --name gone", "msg_wt_gone").await;
-    std::fs::remove_dir_all(repo.path()).unwrap();
+    // Fail the checkout while the SOURCE stays live (the prompt path stats it
+    // now that #1341 has no test-only switch): a file where the worktree root
+    // belongs makes `create_worktree`'s root creation fail.
+    std::fs::write(repo.path().join(".worktrees"), "not a directory").unwrap();
     app.handle_message(incoming(
         "msg_wt_gone_after".into(),
         "chat_1".into(),
@@ -411,8 +414,6 @@ async fn a_prompt_in_a_removed_worktree_ends_before_dispatch() {
     let prompts = backend.prompt_calls.clone();
     let created = backend.created_session_dirs.clone();
     let (app, platform) = build_app(cfg, backend).await;
-    app.check_missing_directories
-        .store(true, std::sync::atomic::Ordering::Relaxed);
     seed_session(&app, "ses_gone", &gone.to_string_lossy()).await;
 
     app.handle_message(incoming(

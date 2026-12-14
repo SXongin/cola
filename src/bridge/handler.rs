@@ -619,12 +619,6 @@ pub struct App {
     /// the app alive — no reference cycle; `OnceLock` because it is written
     /// exactly once, before any event can arrive.
     self_weak: std::sync::OnceLock<std::sync::Weak<App>>,
-    /// Test-only (#450): whether a prompt stats its working directory before
-    /// dispatching. The harness seeds Sessions at abstract paths ("/work")
-    /// that no disk carries, so this defaults off and the two ending tests turn
-    /// it on; production has no switch and always stats.
-    #[cfg(test)]
-    pub(crate) check_missing_directories: std::sync::atomic::AtomicBool,
     /// Test seam that pauses a Pending Session after its final provider-fact
     /// normalization and before activation persists the new SessionEntry.
     #[cfg(test)]
@@ -1523,10 +1517,6 @@ fn gone_directory_text(directory: &str) -> String {
 /// directory would be wrong. One stat per prompt — cheap, and it runs before
 /// any quoted-context or attachment fetch. The check is valid because cola and
 /// its server share a host (ADR-0013's attach).
-///
-/// Test builds default the CALL off (see [`App::check_missing_directories`]):
-/// the harness seeds Sessions at abstract paths ("/work"), so a real stat
-/// would refuse every fixture. The tests that exercise the ending turn it on.
 async fn directory_missing(directory: &str) -> bool {
     let directory = directory.to_string();
     match tokio::task::spawn_blocking(move || crate::bridge::cleanup::is_gone(&directory)).await {
@@ -1637,8 +1627,6 @@ impl App {
             viewer_file_transfers_sent: Arc::new(std::sync::Mutex::new(indexmap::IndexMap::new())),
             turn_diff_sends: Arc::new(std::sync::Mutex::new(indexmap::IndexMap::new())),
             continue_claims: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            #[cfg(test)]
-            check_missing_directories: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             materialise_before_activation: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -2506,16 +2494,7 @@ impl App {
             let store = self.sessions.lock().await;
             store.current_directory(&thread_key)
         };
-        // Test builds default the check off: the harness seeds Sessions at
-        // abstract paths no disk carries, so the two ending tests opt in.
-        #[cfg(test)]
-        let check_missing = self
-            .check_missing_directories
-            .load(std::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(test))]
-        let check_missing = true;
-        if check_missing
-            && let Some(target_directory) = target_directory
+        if let Some(target_directory) = target_directory
             && directory_missing(&target_directory).await
         {
             self.feishu
