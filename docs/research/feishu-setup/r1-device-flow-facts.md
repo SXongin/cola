@@ -25,6 +25,13 @@ Evidence tags: **[doc]** official documentation, **[sdk]** official SDK source,
 **[changelog]** official changelog, **[issue]** maintainer statement on an
 official GitHub issue.
 
+> **Live corrections (R2, 2026-12-14):** `GET /applications/:app_id` does
+> return `callback_info.subscribed_callbacks`; the begin response on the wire
+> returns `expires_in=3600` (not `expire_in`), and pending/slow_down arrive as
+> HTTP 400 JSON; the launcher's internal `getAppVersion` enum
+> (`Audited=2`/`Rejected=3`) is **not** the OpenAPI `app_version.status` enum
+> (`1=审核通过`/`2=拒绝`/`3=审核中`) — do not mix the numbers across endpoints.
+
 ---
 
 ## Verdict (answers to the 5 blocking questions)
