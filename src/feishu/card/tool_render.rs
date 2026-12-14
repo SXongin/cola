@@ -1154,25 +1154,45 @@ pub(super) fn fenced_body_tail(text: &str, lang: Option<&str>, max_escaped_bytes
 /// the caller's own label: fenced outright when the body is `preformatted`
 /// machine output (a terminal log always is) — or, for free text, only when
 /// Feishu's markdown would wrap a long line or fold the lines above a Setext
-/// underline into one heading. Returns the block and whether `clip` cut the
-/// body, so a caller's own "it was truncated" line follows the same verdict.
+/// underline into one heading. Returns the block and whether the body RENDERED
+/// differs from the input, so a caller's own "it was truncated" line follows
+/// the same verdict.
 ///
 /// The fence decision reads the marked clip, so it sees exactly the body the
 /// unfenced path would render — including a `…` that tips the last line over
 /// the wrap threshold. A body that WILL be fenced is then clipped bare: a `…`
 /// immediately before the closing fence stops Feishu rendering the block as
-/// code at all (#788, #1375). A fenced body's clip signal is the caller's note
-/// ([`command_output_truncation_note`] for a Tool Panel, the Terminal Card's
-/// own lines for its log), which ADR-0083 requires of every fenced clip.
+/// code at all (#788, #1375). That bare clip is what defines `cut` — a body
+/// whose marked clip happens to equal itself (its 3,001st character is already
+/// `…`) still loses that character to the fence, so `clipped != body` would
+/// call it uncut and the caller would omit the note. A fenced body's clip
+/// signal is the caller's note ([`command_output_truncation_note`] for a Tool
+/// Panel, the Terminal Card's own lines for its log), which ADR-0083 requires
+/// of every fenced clip.
 pub(crate) fn command_output_block(body: &str, budget: SurfaceBudget, preformatted: bool) -> (String, bool) {
+    let (block, cut, _) = command_output_parts(body, budget, preformatted);
+    (block, cut)
+}
+
+/// The shared decision behind [`command_output_block`] and
+/// [`command_output_truncation_note`]: the rendered block, whether it differs
+/// from `body`, and whether it had to be fenced. One function so the note a
+/// panel writes and the block it writes cannot disagree (ADR-0083).
+fn command_output_parts(body: &str, budget: SurfaceBudget, preformatted: bool) -> (String, bool, bool) {
     let clipped = clip::clip(body).cut(budget);
-    let cut = clipped != body;
-    let block = if preformatted || needs_code_block(&clipped) {
-        fenced_code(&clip::clip(body).cut(budget.bare()), None)
+    let fenced = preformatted || needs_code_block(&clipped);
+    let rendered = if fenced {
+        clip::clip(body).cut(budget.bare())
     } else {
         clipped
     };
-    (block, cut)
+    let cut = rendered != body;
+    let block = if fenced {
+        fenced_code(&rendered, None)
+    } else {
+        rendered
+    };
+    (block, cut, fenced)
 }
 
 /// The `img` elements this panel renders (ADR-0076): one per embedded File
@@ -1393,14 +1413,14 @@ pub(super) fn diff_truncation_note(tool: &ToolPanel) -> Option<&'static str> {
 /// The note a `Command` panel appends under an output it had to clip and fence
 /// ([`COMMAND_OUTPUT_TRUNCATION_NOTE`]): the fenced body clips bare (#788), so
 /// this line is its only clip signal. Renders IFF the output the panel shows is
-/// over [`budget::TOOL_PANEL`] AND Feishu's markdown would fence it — a body
-/// that fits says nothing, and one that stays unfenced keeps its `…`. Decided
-/// from the same marked clip the render fences on (#1375), so the note and the
-/// block cannot disagree.
+/// cut AND fenced — a body that fits says nothing, and one that stays unfenced
+/// keeps its `…`. Decided by [`command_output_parts`], the same function the
+/// render builds its block from (#1375), so the note and the block cannot
+/// disagree.
 pub(super) fn command_output_truncation_note(tool: &ToolPanel) -> Option<&'static str> {
     let body = tool.output()?;
-    let clipped = clip::clip(&body).cut(budget::TOOL_PANEL);
-    (clipped != body && needs_code_block(&clipped)).then_some(COMMAND_OUTPUT_TRUNCATION_NOTE)
+    let (_, cut, fenced) = command_output_parts(&body, budget::TOOL_PANEL, false);
+    (cut && fenced).then_some(COMMAND_OUTPUT_TRUNCATION_NOTE)
 }
 
 /// The serialized byte length the truncation note appends to a clipped body
@@ -10379,6 +10399,40 @@ excerpt two";
             "the unfenced path gains no note"
         );
         assert_eq!(preview_truncation_note_estimate(&unfenced, None), 0);
+    }
+
+    /// The marked clip of a 3,001-character body whose last character is
+    /// already `…` equals the body itself, so a `clipped != body` verdict would
+    /// call it uncut while the bare fence drops that character. `cut` is
+    /// measured on what the block actually renders (#788, #1375).
+    #[test]
+    fn a_fenced_output_ending_on_the_marker_boundary_still_discloses_the_cut() {
+        let body = format!("{}\u{2026}", "x".repeat(3_000));
+        let (block, cut) = command_output_block(&body, budget::TOOL_PANEL, false);
+        assert!(cut, "the fenced body lost its last character");
+        assert!(block.ends_with("\n```"), "the block closes: {block}");
+        assert!(
+            !block.contains('\u{2026}'),
+            "the fenced body carries no marker: {block}"
+        );
+
+        let tool = command_panel(
+            "shell",
+            ToolStatus::Completed,
+            "make",
+            None,
+            Some(0),
+            false,
+            Some(&body),
+        );
+        assert!(
+            panel_md(tool.clone()).contains(COMMAND_OUTPUT_TRUNCATION_NOTE),
+            "the panel discloses the cut"
+        );
+        assert!(
+            preview_truncation_note_estimate(&tool, None) > 0,
+            "and the estimate charges the note"
+        );
     }
 
     /// One `Command` shape, three producers: `bash`, `shell` and
