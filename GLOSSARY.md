@@ -81,11 +81,11 @@ cola's persisted, machine-local record of admitted Principals, consulted for eve
 _Avoid_: Allowlist, whitelist (both imply names without roles), ACL (implementation jargon)
 
 **App Binding** (应用绑定):
-The act of supplying cola with the Feishu app credentials it runs as, performed by someone with the app's developer or admin rights. It names the bot, not the machine's Host — the same person may do both, but neither capability implies the other, and it is distinct from a **Claim**, which names the Host by machine-local authority (ADR-0132).
+The act of supplying cola with the Feishu app credentials it runs as — creating a new app, or updating an existing one as its app Owner or Admin. It names the bot, not the machine's Host — the same person may do both, but neither capability implies the other, and it is distinct from a **Claim**, which names the Host by machine-local authority (ADR-0132).
 _Avoid_: login, pairing, setup (the flow is not the fact)
 
 **Claim** (认领):
-The act that names the Host from a one-time code minted on the machine: the p2p sender of `/claim <code>` becomes the Host and is written to the Access List, and until claimed every other action is refused; a successful Claim survives upgrades. A later Claim may replace the Host from the machine and needs no ownership of the Feishu app, because machine access — not **App Binding** — is the authority.
+The act that names the Host from machine-local authority: either a one-time code minted on the machine and redeemed by the p2p sender of `/claim <code>`, or an explicit local-TTY confirmation of an **App Binding** scanner's Feishu identity on an unclaimed cola; until claimed every other action is refused, and a successful Claim survives upgrades. A later Claim may replace the Host from the machine and needs no ownership of the Feishu app, because machine access — not **App Binding** — is the authority.
 _Avoid_: Setup, login, pairing
 
 **Shared Store**:

@@ -1,10 +1,11 @@
 {
   "$schema": "https://opencode.ai/config.json",
   // ── Pipeline model switch ────────────────────────────────────────────
-  // The models the /implement-spec sub-agents run on. Keep both entries below
-  // together: authors and the merger share the main model, while the review
-  // pair runs on the cheaper reviewer. Change these values (one place) to move
-  // the pipeline to another provider/model — e.g. when a quota runs out.
+  // The models the /implement-spec sub-agents run on. Keep the implementer and
+  // merger entries below together: authors and the merger share the main model,
+  // while the review pair runs on the cheaper reviewer. Change these values
+  // (one place) to move the pipeline to another provider/model — e.g. when a
+  // quota runs out.
   //
   // `general` is also the background research agent (the `research` skill).
   // Pin it to DeepSeek flash: the global free default is not reliable enough
