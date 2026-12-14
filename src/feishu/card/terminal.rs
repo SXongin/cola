@@ -608,8 +608,10 @@ fn fenced_element(
     } else {
         budget::TOOL_PANEL_FENCED.under_prefix(prefix)
     };
-    // A Terminal Log and a command line are machine output: always fenced.
-    let (block, was_clipped) = command_output_block(body, budget, true);
+    // A Terminal Log and a command line are machine output: always fenced. The
+    // card's own truncation lines below the element carry the clip signal, so
+    // the shared block adds none.
+    let (block, was_clipped) = command_output_block(body, budget, true, None);
     let element = json!({
         "tag": "markdown",
         "content": markdown.clean(&format!("{prefix}\n{block}")),
@@ -1177,6 +1179,7 @@ mod tests {
             &body,
             budget::TOOL_PANEL_FENCED_TAIL.under_prefix(&format!("**{OUTPUT_LABEL}**")),
             true,
+            None,
         );
         assert!(!cut, "a body inside the per-element budget is not cut");
         assert!(block.starts_with("```\n"), "machine output is fenced: {block}");
