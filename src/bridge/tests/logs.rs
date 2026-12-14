@@ -678,7 +678,7 @@ async fn prompt_routing_logs_the_ownership_verdict_without_the_message() {
     backend.busy_then_idle_once();
     let platform = Arc::new(RecordingPlatform::new());
     let app = Arc::new(App::new(cfg, backend.clone(), platform).unwrap());
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     // No owned chain: the advisory read is recorded, and it routed nothing —
     // the message starts a Turn.
@@ -796,7 +796,7 @@ async fn a_pending_inbound_claim_alone_still_routes_a_new_turn() {
     let backend = MockBackend::new(realistic_parts());
     backend.busy_then_idle_once();
     let (app, _platform) = build_app(cfg, backend).await;
-    seed_session(&app, "ses_test", "/work").await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
 
     // The message is still being routed: the claim is set and no card exists.
     app.waits_handle().note_inbound("ses_test").await;

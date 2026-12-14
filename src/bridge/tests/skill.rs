@@ -599,7 +599,8 @@ async fn prose_hash_tokens_never_read_the_skill_list() {
 #[tokio::test]
 async fn a_skill_read_is_scoped_to_the_chat_or_topics_directory() {
     let fx = SkillFixture::build().await;
-    seed_session(&fx.app, "ses_test", "/work/custom").await;
+    let custom = fixture_dir("work/custom");
+    seed_session(&fx.app, "ses_test", &custom).await;
 
     // A bare `/skill` lists that directory's skills.
     fx.send("/skill").await;
@@ -612,7 +613,7 @@ async fn a_skill_read_is_scoped_to_the_chat_or_topics_directory() {
     fx.send("/skill implement-spec").await;
     assert_eq!(
         *fx.list_skills_directories.lock().await,
-        vec![Some("/work/custom".to_string()), Some("/work/custom".to_string())],
+        vec![Some(custom.clone()), Some(custom.clone())],
         "every skill read must be scoped to the session's directory"
     );
     assert_eq!(
@@ -1074,7 +1075,7 @@ async fn a_picker_row_with_a_whitespace_id_still_loads() {
 #[tokio::test]
 async fn a_skill_command_during_a_live_turn_carries_its_skills_to_the_supplement() {
     let fx = SkillFixture::build().await;
-    seed_session(&fx.app, "ses_test", "/work").await;
+    seed_session(&fx.app, "ses_test", &fixture_dir("work")).await;
     fx.app.inflight.lock().await.insert("ses_test".to_string());
     Turn::seed_card(&fx.app.cards_handle(), "ses_test", None).await;
 

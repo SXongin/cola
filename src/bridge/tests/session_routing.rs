@@ -49,7 +49,10 @@ async fn group_root_message_creates_lobby_session_and_shows_guidance() {
 async fn group_root_guidance_shown_once_per_lobby() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut cfg = test_config(&dir.path().join("sessions.json"));
+    // The first prompt creates the session at the default directory; pin it to
+    // a real fixture path instead of the process-wide cwd.
+    cfg.bridge.work_dir = Some(std::path::PathBuf::from(fixture_dir("work")));
     let (app, platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
 
     app.handle_message(incoming(
@@ -135,7 +138,7 @@ async fn topic_message_isolates_session_from_lobby() {
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("oc_group_1".into(), "oc_group_1".into()),
             session_id: "ses_lobby".into(),
-            directory: "/tmp/lobby".into(),
+            directory: fixture_dir("lobby"),
             agent: None,
             model: None,
             auto_accept: false,
@@ -153,7 +156,7 @@ async fn topic_message_isolates_session_from_lobby() {
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("oc_group_1".into(), "omt_topic_1".into()),
             session_id: "ses_topic".into(),
-            directory: "/tmp/topic".into(),
+            directory: fixture_dir("topic"),
             agent: None,
             model: None,
             auto_accept: false,
@@ -237,7 +240,7 @@ async fn p2p_topic_isolated_from_p2p_top_level() {
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("oc_p2p_1".into(), "oc_p2p_1".into()),
             session_id: "ses_top".into(),
-            directory: "/tmp/top".into(),
+            directory: fixture_dir("top"),
             agent: None,
             model: None,
             auto_accept: false,
@@ -255,7 +258,7 @@ async fn p2p_topic_isolated_from_p2p_top_level() {
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("oc_p2p_1".into(), "omt_p2p_1".into()),
             session_id: "ses_p2p_topic".into(),
-            directory: "/tmp/ptopic".into(),
+            directory: fixture_dir("ptopic"),
             agent: None,
             model: None,
             auto_accept: false,
@@ -327,7 +330,7 @@ async fn stale_session_mapping_is_recreated_on_404() {
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: thread.clone(),
             session_id: "ses_old2".into(),
-            directory: "/tmp/old2".into(),
+            directory: fixture_dir("old2"),
             agent: None,
             model: None,
             auto_accept: false,
@@ -345,7 +348,7 @@ async fn stale_session_mapping_is_recreated_on_404() {
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: thread.clone(),
             session_id: "ses_old".into(),
-            directory: "/tmp/old".into(),
+            directory: fixture_dir("old"),
             agent: None,
             model: None,
             auto_accept: false,
@@ -437,7 +440,7 @@ async fn stale_session_recreate_continue_button_names_the_fresh_session() {
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: thread,
             session_id: "ses_old".into(),
-            directory: "/tmp/old".into(),
+            directory: fixture_dir("old"),
             agent: None,
             model: None,
             auto_accept: false,
@@ -509,7 +512,7 @@ async fn stale_topic_recreate_preserves_creation_messages() {
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: topic_key.clone(),
             session_id: "ses_old".into(),
-            directory: "/work/topic".into(),
+            directory: fixture_dir("work/topic"),
             agent: None,
             model: None,
             auto_accept: false,
@@ -607,7 +610,7 @@ async fn message_during_inflight_goes_to_supplement_path() {
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: crate::config::ThreadKey::new("chat_1".into(), "chat_1".into()),
             session_id: "ses_test".into(),
-            directory: "/tmp/aa".into(),
+            directory: fixture_dir("aa"),
             agent: None,
             model: None,
             auto_accept: false,
@@ -687,7 +690,7 @@ async fn a_failed_recreate_settles_the_card_before_releasing_the_guard() {
             client_id: crate::config::DEFAULT_CLIENT_ID.into(),
             thread_key: thread,
             session_id: "ses_old".into(),
-            directory: "/tmp/old".into(),
+            directory: fixture_dir("old"),
             agent: None,
             model: None,
             auto_accept: false,

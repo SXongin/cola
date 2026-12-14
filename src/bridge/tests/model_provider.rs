@@ -18,7 +18,7 @@ fn key() -> crate::config::ThreadKey {
 }
 
 fn entry() -> crate::config::SessionEntry {
-    crate::config::SessionEntry::new(key(), "ses_test", "/work/cola")
+    crate::config::SessionEntry::new(key(), "ses_test", fixture_dir("work/cola"))
 }
 
 /// The callback a model row sends: one `provider/model` value (spec #930's
@@ -161,7 +161,7 @@ async fn a_pending_sessions_model_pick_rides_thread_creation() {
     let picks = backend.created_session_models.clone();
     let prompt_models = backend.prompt_models.clone();
     let (app, _platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     let step = app
         .host_action(model_pick(PROVIDER, MODEL))
@@ -218,7 +218,7 @@ async fn a_neutral_pending_pick_creates_the_thread_without_a_provider() {
     backend.with_codex_capabilities();
     let picks = backend.created_session_models.clone();
     let (app, _platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     send_command_in(
         &app,
@@ -263,9 +263,9 @@ async fn a_neutral_pending_pick_uses_the_known_config_provider_for_its_ref() {
     let mut backend = MockBackend::new(realistic_parts());
     backend
         .with_codex_capabilities()
-        .with_configured_provider("/work/cola", "openai");
+        .with_configured_provider(&fixture_dir("work/cola"), "openai");
     let (app, platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     send_command_in(
         &app,
@@ -475,7 +475,7 @@ async fn a_pending_model_pick_is_saved_to_disk() {
     let mut backend = MockBackend::new(realistic_parts());
     backend.with_codex_capabilities();
     let (app, _platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     app.host_action(model_pick(PROVIDER, MODEL))
         .await
@@ -499,11 +499,11 @@ async fn a_pending_text_pick_refuses_a_different_cached_provider() {
     let mut backend = MockBackend::new(realistic_parts());
     backend
         .with_codex_capabilities()
-        .with_configured_provider("/work/cola", "openai");
+        .with_configured_provider(&fixture_dir("work/cola"), "openai");
     let prompts = backend.prompt_calls.clone();
     let resumes = backend.resume_calls.clone();
     let (app, platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     send_command_in(
         &app,
@@ -543,9 +543,9 @@ async fn a_pending_text_pick_accepts_the_cached_provider() {
     let mut backend = MockBackend::new(realistic_parts());
     backend
         .with_codex_capabilities()
-        .with_configured_provider("/work/cola", "openai");
+        .with_configured_provider(&fixture_dir("work/cola"), "openai");
     let (app, platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     send_command_in(
         &app,
@@ -581,7 +581,7 @@ async fn a_pending_text_pick_without_a_cached_provider_records_model_only() {
     let mut backend = MockBackend::new(realistic_parts());
     backend.with_codex_capabilities();
     let (app, platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     send_command_in(
         &app,
@@ -621,10 +621,10 @@ async fn a_cached_provider_does_not_leak_to_another_directory() {
     backend
         .with_codex_capabilities()
         // Project A is on `openai`; project B has no cached fact.
-        .with_configured_provider("/work/a", "openai");
+        .with_configured_provider(&fixture_dir("work/a"), "openai");
     let prompts = backend.prompt_calls.clone();
     let (app, platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/b")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/b"))).await;
 
     send_command_in(
         &app,
@@ -664,9 +664,9 @@ async fn another_directorys_cached_provider_does_not_validate_a_pick() {
     let mut backend = MockBackend::new(realistic_parts());
     backend
         .with_codex_capabilities()
-        .with_configured_provider("/work/b", "deepseek");
+        .with_configured_provider(&fixture_dir("work/b"), "deepseek");
     let (app, platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/a")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/a"))).await;
 
     send_command_in(
         &app,
@@ -705,10 +705,10 @@ async fn a_pending_pick_becomes_neutral_if_its_provider_generation_changes() {
     let mut backend = MockBackend::new(realistic_parts());
     backend
         .with_codex_capabilities()
-        .with_configured_provider("/work/cola", "openai");
+        .with_configured_provider(&fixture_dir("work/cola"), "openai");
     let generation = backend.provider_fact_generation.clone();
     let (app, _platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     let decision = app
         .sessions_handle()
@@ -767,13 +767,13 @@ async fn a_pending_mirror_write_cas_corrects_a_generation_change_after_check() {
     let mut backend = MockBackend::new(realistic_parts());
     backend
         .with_codex_capabilities()
-        .with_configured_provider("/work/cola", "openai")
+        .with_configured_provider(&fixture_dir("work/cola"), "openai")
         // Read 1 is the decision snapshot, read 2 is the pre-write check.
         // Return generation N for read 2, then replace it before the mirror
         // mutation; read 3 (the post-write check) observes N+1.
         .change_provider_generation_after_snapshot(2);
     let (app, platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     send_command_in(
         &app,
@@ -821,7 +821,7 @@ async fn pending_materialisation_neutralizes_a_stale_provider_generation() {
     let created_models = backend.created_session_models.clone();
     let (app, _platform) = build_app(cfg, backend).await;
 
-    let mut pending = PendingEntry::new(key(), "/work/cola");
+    let mut pending = PendingEntry::new(key(), fixture_dir("work/cola"));
     pending.model = Some("openai/gpt-5.1".into());
     pending.validated_provider_fact_generation = Some(1);
     seed_pending(&app, pending).await;
@@ -868,7 +868,7 @@ async fn activation_cas_corrects_a_provider_generation_change() {
     let (app, _platform) = build_app(cfg, backend).await;
     let activation_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     *app.materialise_before_activation.lock().await = Some(activation_gate.clone());
-    let mut pending = PendingEntry::new(key(), "/work/cola");
+    let mut pending = PendingEntry::new(key(), fixture_dir("work/cola"));
     pending.model = Some("openai/gpt-5.1".into());
     pending.validated_provider_fact_generation = Some(1);
     seed_pending(&app, pending).await;
@@ -999,7 +999,7 @@ async fn a_pending_that_materialises_is_not_reported_saved() {
     let mut live = entry();
     live.model = Some("openai/gpt-5.1-codex".into());
     seed_entry(&app, live.clone()).await;
-    let mut pending = PendingEntry::new(key(), "/work/cola");
+    let mut pending = PendingEntry::new(key(), fixture_dir("work/cola"));
     pending.variant = Some("high".into());
     seed_pending(&app, pending).await;
 
@@ -1055,7 +1055,7 @@ async fn a_model_write_during_materialisation_fails_honestly() {
     let mut live = entry();
     live.model = Some("openai/gpt-5.1-codex".into());
     seed_entry(&app, live).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     prompt(&app, "msg_prompt", "hi");
     wait_for_creation_started(&entered).await;
@@ -1094,11 +1094,11 @@ async fn a_replacement_pending_survives_the_older_creation() {
     let gate = backend.hold_create_session();
     let entered = backend.create_session_gate_entered.clone();
     let (app, _platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/first")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/first"))).await;
 
     prompt(&app, "msg_prompt", "hi");
     wait_for_creation_started(&entered).await;
-    let mut replacement = PendingEntry::new(key(), "/work/second");
+    let mut replacement = PendingEntry::new(key(), fixture_dir("work/second"));
     replacement.model = Some("deepseek/deepseek-v4-pro".into());
     app.sessions
         .lock()
@@ -1115,7 +1115,7 @@ async fn a_replacement_pending_survives_the_older_creation() {
         .pending_for(&key())
         .cloned()
         .expect("the older creation must not resolve the replacement");
-    assert_eq!(pending.directory, "/work/second");
+    assert_eq!(pending.directory, fixture_dir("work/second"));
     assert_eq!(pending.model.as_deref(), Some("deepseek/deepseek-v4-pro"));
 }
 
@@ -1162,7 +1162,7 @@ async fn a_forget_during_a_parked_creation_is_not_undone() {
     let gate = backend.hold_create_session();
     let entered = backend.create_session_gate_entered.clone();
     let (app, _platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     prompt(&app, "msg_prompt", "hi");
     wait_for_creation_started(&entered).await;
@@ -1198,7 +1198,7 @@ async fn a_newer_selection_during_a_parked_creation_wins() {
     let gate = backend.hold_create_session();
     let entered = backend.create_session_gate_entered.clone();
     let (app, _platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     prompt(&app, "msg_prompt", "hi");
     wait_for_creation_started(&entered).await;
@@ -1207,7 +1207,7 @@ async fn a_newer_selection_during_a_parked_creation_wins() {
     app.activate_session(crate::config::SessionEntry::new(
         key(),
         "ses_new",
-        "/work/elsewhere",
+        fixture_dir("work/elsewhere"),
     ))
     .await
     .expect("the newer selection activates");
@@ -1297,7 +1297,7 @@ async fn a_pending_pick_stays_model_only_without_thread_creation() {
     let prompt_models = backend.prompt_models.clone();
     let (app, _platform) = build_app(cfg, backend).await;
     seed_entry(&app, entry()).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     send_command_in(
         &app,
@@ -1567,7 +1567,7 @@ async fn a_pending_session_has_no_next_turn_pending_on_the_model_card() {
     backend.with_codex_capabilities();
     let queries = backend.model_surface_queries.clone();
     let (app, platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     send_command_in(
         &app,
@@ -1931,7 +1931,7 @@ async fn a_pending_replaced_during_the_pick_is_not_overwritten() {
     let gate = backend.hold_model_surface();
     let entered = backend.model_surface_gate_entered.clone();
     let (app, platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
     {
         let mut store = app.sessions.lock().await;
         let pending = store.pending_for(&key()).cloned().expect("the pending is seeded");
@@ -1964,7 +1964,7 @@ async fn a_pending_replaced_during_the_pick_is_not_overwritten() {
     .await;
     // `/new` replaces the pending with one that carries the same model/variant:
     // only the identity tells them apart.
-    let mut replacement = PendingEntry::new(key(), "/work/cola");
+    let mut replacement = PendingEntry::new(key(), fixture_dir("work/cola"));
     replacement.variant = Some("high".into());
     seed_pending(&app, replacement).await;
     assert!(
@@ -2108,7 +2108,7 @@ async fn a_delayed_autoaccept_keeps_a_recorded_model() {
     let (app, _platform) = build_app(cfg, backend).await;
     let mut entry = entry();
     entry.model = Some("openai/gpt-5.1-codex".into());
-    entry.directory = "/work/cola".into();
+    entry.directory = fixture_dir("work/cola");
     seed_entry(&app, entry).await;
 
     let autoaccept = tokio::spawn({
@@ -2420,7 +2420,7 @@ async fn autoaccept_on_a_replaced_pending_is_refused() {
     let cfg = test_config(&dir.path().join("sessions.json"));
     let backend = MockBackend::new(realistic_parts());
     let (app, _platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     let (_, epoch) = app
         .sessions_handle()
@@ -2430,7 +2430,7 @@ async fn autoaccept_on_a_replaced_pending_is_refused() {
     let epoch = epoch.expect("a pending carries its epoch");
 
     // `/new` replaces the pending while the command's write is on its way.
-    seed_pending(&app, PendingEntry::new(key(), "/work/other")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/other"))).await;
     let applied = app
         .sessions_handle()
         .set_auto_accept(&key(), None, epoch, true)
@@ -2755,10 +2755,10 @@ async fn a_slashed_provider_id_round_trips_through_the_text_form() {
     let mut backend = MockBackend::new(realistic_parts());
     backend
         .with_codex_capabilities()
-        .with_configured_provider("/work/cola", "foo/bar");
+        .with_configured_provider(&fixture_dir("work/cola"), "foo/bar");
     let picks = backend.created_session_models.clone();
     let (app, _platform) = build_app(cfg, backend).await;
-    seed_pending(&app, PendingEntry::new(key(), "/work/cola")).await;
+    seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/cola"))).await;
 
     send_command_in(
         &app,
@@ -2977,7 +2977,7 @@ async fn status_shows_a_pending_sessions_creation_model_only() {
     let mut backend = MockBackend::new(realistic_parts());
     backend.with_codex_capabilities();
     let (app, platform) = build_app(cfg, backend).await;
-    let mut pending = PendingEntry::new(key(), "/work/cola");
+    let mut pending = PendingEntry::new(key(), fixture_dir("work/cola"));
     pending.model = Some("openai/gpt-creation".into());
     pending.variant = Some("high".into());
     seed_pending(&app, pending).await;
