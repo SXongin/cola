@@ -40,10 +40,10 @@ use super::clip;
 use super::tool_render::{
     BodyStyle, PREVIEW_TRUNCATION_NOTE, SEARCH_TRUNCATION_NOTE, ToolPanel, assembled_body_estimate,
     call_output_charge, codex_collab_output, codex_web_search_output, collab_agent_input, command_input,
-    delegation_input, delegation_output, diff_truncation_note, fetch_input, format_generic_input,
-    header_file_name, json_escaped_len, multi_file_detail, plan_input, plan_output, program_input,
-    program_output, question_input, read_input, read_output, search_input, skill_input, skill_output,
-    web_output,
+    command_output_truncation_note, delegation_input, delegation_output, diff_truncation_note, fetch_input,
+    format_generic_input, header_file_name, json_escaped_len, multi_file_detail, plan_input, plan_output,
+    program_input, program_output, question_input, read_input, read_output, search_input, skill_input,
+    skill_output, web_output,
 };
 
 pub(crate) use files::{file_edits_body, file_edits_input, file_edits_output};
@@ -381,6 +381,7 @@ impl<'a> ToolView<'a> {
     pub(super) fn note(&self, tool: &ToolPanel, session_id: Option<&str>) -> Option<&'static str> {
         match self {
             Self::Read(_) => self.preview_truncation_note(tool, session_id),
+            Self::Command(_) => command_output_truncation_note(tool),
             Self::FileEdits(_) => diff_truncation_note(tool),
             Self::Search(search) if search.scope == SearchScope::Web => codex_search_truncation_note(tool),
             _ => None,
