@@ -1,5 +1,7 @@
 # Host-only personal bot: a claim bootstrap and a one-entry Access List
 
+> **Amended by ADR-0132**: a Claim is issued by machine-local authority and may be reissued to replace the Host; **App Binding** is a separate act and its scanner is not automatically the Host.
+
 A Feishu bot is reachable by every member of its tenant — any of them can DM it, and group messages arrive from anyone who @-mentions it — yet cola treated every sender as the Host: they could `/restart` the bot, root sessions in any directory, list and steal sessions from the whole Shared Store, and answer permission cards that run tools on the host's machine. We make the personal-machine bot private: it must be *claimed* once by the person who runs it, and only that Host may act.
 
 ## Context

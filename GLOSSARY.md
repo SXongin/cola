@@ -80,8 +80,12 @@ _Avoid_: Actor, account, role (a role is a capability set assigned to a Principa
 cola's persisted, machine-local record of admitted Principals, consulted for every inbound message and card action before cola acts. In the personal-machine model it holds exactly one entry, the Host. Distinct from a Feishu chat's member list, which says who can read messages, not who may operate the machine.
 _Avoid_: Allowlist, whitelist (both imply names without roles), ACL (implementation jargon)
 
+**App Binding** (应用绑定):
+The act of supplying cola with the Feishu app credentials it runs as, performed by someone with the app's developer or admin rights. It names the bot, not the machine's Host — the same person may do both, but neither capability implies the other, and it is distinct from a **Claim**, which names the Host by machine-local authority (ADR-0132).
+_Avoid_: login, pairing, setup (the flow is not the fact)
+
 **Claim** (认领):
-The one-time act that names the Host on an unclaimed cola: the p2p sender of `/claim <code>` — where the code is printed at startup and never persisted — becomes the Host and is written to the Access List. Until claimed, every other action is refused; a successful Claim survives upgrades.
+The act that names the Host from a one-time code minted on the machine: the p2p sender of `/claim <code>` becomes the Host and is written to the Access List, and until claimed every other action is refused; a successful Claim survives upgrades. A later Claim may replace the Host from the machine and needs no ownership of the Feishu app, because machine access — not **App Binding** — is the authority.
 _Avoid_: Setup, login, pairing
 
 **Shared Store**:
@@ -714,7 +718,7 @@ _Avoid_: Notification, message, signal
 - A cola process has one active **Agent Client**: a supported client attaches to a runtime as a **Peer Attachment** (one **Session**, two faces, both able to answer the same pending **Permission**), while an **Owned Runtime** client is the only face on the agent it started (ADR-0090)
 - A **Backend** attachment speaks exactly one **Generation**; its **Generation Strategy** is the adapter-internal module that owns it, and the **Attached Generation** is a property of the attachment, never of a **Session** (ADR-0055)
 - Every inbound message or card action carries exactly one **Principal** (its sender or clicking user), which the **Access List** authorizes
-- The **Host** is the **Principal** the first successful **Claim** writes into the **Access List**
+- A **Claim** writes the **Host** into the **Access List**: the first admits the machine, and a later machine-local Claim replaces the Host; **App Binding** is a separate fact and never names the Host
 - A **Chat** contains many **Topics**; a **Chat** may hold several **Sessions** directly (lobby), while a **Topic** holds exactly one **Session** (or one **Pending Session**)
 - A **Chat** or **Topic** has one **Session Mapping**: the **Session**s it has activated, at most one **Active Session**, and at most one **Pending Session** stored beside it (ADR-0041)
 - A **Topic** is created around its **Topic Root**, and a cola-opened one is anchored on its **Topic Anchor**; a cola-created **Topic Root** is a **Topic Cover Card** (ADR-0023)

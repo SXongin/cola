@@ -5,7 +5,15 @@
   // together: authors and the merger share the main model, while the review
   // pair runs on the cheaper reviewer. Change these values (one place) to move
   // the pipeline to another provider/model — e.g. when a quota runs out.
+  //
+  // `general` is also the background research agent (the `research` skill).
+  // Pin it to DeepSeek flash: the global free default is not reliable enough
+  // for primary-source evidence work, and pinning prevents a long session from
+  // silently falling back to it.
   "agents": {
+    "general": {
+      "model": "deepseek/deepseek-flash"
+    },
     "implementer": {
       "model": "opencode-go/deepseek-v4.1-flash#high"
     },
