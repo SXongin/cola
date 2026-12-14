@@ -5,7 +5,7 @@
 //! `code_block` becomes a dynamic fence, and every marker keeps its paragraph
 //! position (ADR-0131 §3, §4.1, §5.1).
 
-use super::{Block, ImageRef, ImageSource, InboundView, MessageKind, Origin, UNREADABLE};
+use super::{Block, ImageRef, ImageSource, InboundView, MessageKind, Origin, ShareTarget, UNREADABLE};
 use crate::feishu::message::FileRef;
 use serde_json::{Map, Value};
 
@@ -182,10 +182,32 @@ pub(super) fn read_file(payload: Option<&Value>) -> InboundView {
     view.with_files(files)
 }
 
-/// A voice, video, sticker or share marker: its label is its whole body and
-/// nothing in it is downloadable (ADR-0131 §3).
+/// A voice, video or sticker marker: its label is its whole body and nothing in
+/// it is downloadable (ADR-0131 §3).
 pub(super) fn read_media(kind: MessageKind) -> InboundView {
     marker_view(kind, Origin::Media)
+}
+
+/// A chat/user card share (#1366): the marker is the whole body, and the
+/// payload's `chat_id` / `user_id` is kept as the target a bounded lookup names.
+/// A payload without an id, or with a blank one, keeps the bare `[分享]` and
+/// asks for no read.
+pub(super) fn read_share(kind: MessageKind, payload: Option<&Value>) -> InboundView {
+    let ids = |key: &str| {
+        payload
+            .and_then(|payload| payload.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    };
+    let mut view = marker_view(kind, Origin::Media);
+    view.share = match kind {
+        MessageKind::ShareChat => ids("chat_id").map(ShareTarget::Chat),
+        MessageKind::ShareUser => ids("user_id").map(ShareTarget::User),
+        _ => None,
+    };
+    view
 }
 
 pub(super) fn read_merge_forward() -> InboundView {
@@ -263,6 +285,7 @@ fn view(kind: MessageKind, origin: Origin, blocks: Vec<Block>) -> InboundView {
         blocks,
         images: Vec::new(),
         files: Vec::new(),
+        share: None,
     }
 }
 

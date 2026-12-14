@@ -3,10 +3,10 @@
 //!
 //! [`read_payload`] is pure — no platform, no clock — and every shape is the
 //! payload's own fact (`json_card`, `content_v2`, `elements`, `items`), never a
-//! comparison of rendered text. [`hydrate`] fills in the two reads that need
-//! the platform (a card view, a forward tree), and [`render`] applies one of
-//! the three path policies to the result. `matrix` is the executable form of
-//! ADR-0131's §C table.
+//! comparison of rendered text. [`hydrate`] fills in the three reads that need
+//! the platform (a card view, a forward tree, a share's name), and [`render`]
+//! applies one of the three path policies to the result. `matrix` is the
+//! executable form of ADR-0131's §C table.
 //!
 //! The view's fields are one model: a path reads the ones it needs, so a field
 //! no path reads yet (a ref's source, the block vocabulary #1359/#1360 emit) is
@@ -35,6 +35,11 @@ pub(crate) const CARD_VIEW_BUDGET: Duration = Duration::from_millis(500);
 pub(crate) const FORWARD_FETCH_BUDGET: Duration = Duration::from_millis(1500);
 pub(crate) const QUOTE_INNER_BUDGET: Duration = Duration::from_millis(1400);
 pub(crate) const QUOTE_TOTAL_BUDGET: Duration = Duration::from_millis(1500);
+
+/// The total a name lookup may spend — one sender in a forward's roster, or one
+/// share's chat/user target. Past it the stable label or `[分享]` stands
+/// (ADR-0131 §7).
+pub(crate) const NAME_LOOKUP_BUDGET: Duration = Duration::from_millis(500);
 
 /// The body a payload with nothing readable contributes, and the body that
 /// decides an `interactive` message still needs its rendered view (ADR-0131
@@ -90,6 +95,15 @@ impl MessageKind {
             _ => Self::Unknown,
         }
     }
+}
+
+/// What a `share_chat` / `share_user` payload points at: the chat or the user
+/// whose display name the body names (#1366). The id is cola's own read key
+/// only — no path renders it, because a failed lookup keeps `[分享]`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ShareTarget {
+    Chat(String),
+    User(String),
 }
 
 /// Where a view's body came from — the fact a path may branch on instead of
@@ -355,6 +369,9 @@ pub(crate) struct InboundView {
     pub blocks: Vec<Block>,
     pub images: Vec<ImageRef>,
     pub files: Vec<FileRef>,
+    /// A share message's target, kept out of the body until a bounded lookup
+    /// answers; every other kind leaves it empty (#1366).
+    pub share: Option<ShareTarget>,
 }
 
 impl InboundView {
@@ -407,6 +424,21 @@ impl InboundView {
         self.kind == MessageKind::Interactive && self.origin == Origin::CardView
     }
 
+    /// Fold a resolved share name into the body — the pure half of hydration
+    /// (#1366 owns the bounded read): a share's whole body is its marker, so
+    /// the label replaces it. No name, or a blank one, keeps `[分享]`. The
+    /// payload carries the id, never a display name, and the id is not rendered
+    /// even when the lookup fails.
+    pub(crate) fn apply_share_name(&mut self, name: Option<&str>) {
+        let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
+            return;
+        };
+        // A name is one line: a newline would break the row the marker sits on,
+        // and runs of whitespace are not the card's structure.
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.blocks = vec![Block::Marker(format!("[分享: {name}]"))];
+    }
+
     /// Append one `[文件: name]` marker per file after the body (§5.1). Called
     /// once by a successful card fold or by a failed/timeout read, so the
     /// marker is present either way and never duplicated.
@@ -455,10 +487,11 @@ fn card_blocks(text: String) -> Vec<Block> {
 }
 
 /// Fill in the read a view still needs (ADR-0131 §1): a merged forward's tree,
-/// or a card's rendered view. `items` is the quote's already-fetched tree, so a
-/// quoted forward pays one `get_message`, not two; `None` lets the direct path
-/// fetch its own. Every read is bounded by `deadline` and its type's budget,
-/// and a failed or slow read leaves the placeholder standing.
+/// a card's rendered view, or a share's display name. `items` is the quote's
+/// already-fetched tree, so a quoted forward pays one `get_message`, not two;
+/// `None` lets the direct path fetch its own. Every read is bounded by
+/// `deadline` and its type's budget, and a failed or slow read leaves the
+/// placeholder standing.
 pub(crate) async fn hydrate(
     feishu: &Arc<dyn Platform>,
     view: &mut InboundView,
@@ -466,6 +499,10 @@ pub(crate) async fn hydrate(
     items: Option<&[FetchedItem]>,
     deadline: Instant,
 ) {
+    if view.share.is_some() {
+        hydrate_share(feishu, view, deadline).await;
+        return;
+    }
     if view.origin != Origin::Forward {
         hydrate_card(feishu, view, message_id, deadline).await;
         return;
@@ -481,6 +518,32 @@ pub(crate) async fn hydrate(
         }
         Ok(Err(e)) => tracing::debug!("forwarded message {} fetch failed: {}", message_id, e),
         Err(_) => tracing::debug!("forwarded message {} fetch timed out", message_id),
+    }
+}
+
+/// One share-name read, capped at [`NAME_LOOKUP_BUDGET`] and the caller's
+/// deadline. The payload's id decides which lookup runs; a failed, slow or
+/// empty answer keeps `[分享]`, so the share never loses its slot in the prompt
+/// (#1366).
+async fn hydrate_share(feishu: &Arc<dyn Platform>, view: &mut InboundView, deadline: Instant) {
+    let Some(target) = view.share.clone() else {
+        return;
+    };
+    let slice = remaining(deadline).min(NAME_LOOKUP_BUDGET);
+    // A spent deadline must not issue a request whose answer is discarded.
+    if slice.is_zero() {
+        return;
+    }
+    let lookup = async {
+        match &target {
+            ShareTarget::Chat(id) => feishu.chat_name(id).await,
+            ShareTarget::User(id) => feishu.user_name(id).await,
+        }
+    };
+    match tokio::time::timeout(slice, lookup).await {
+        Ok(Ok(name)) => view.apply_share_name(name.as_deref()),
+        Ok(Err(e)) => tracing::debug!("share name lookup failed: {e}"),
+        Err(_) => tracing::debug!("share name lookup timed out"),
     }
 }
 
@@ -559,8 +622,8 @@ pub(crate) fn read_payload(msg_type: &str, content: &str) -> InboundView {
         MessageKind::Media => content::read_media(MessageKind::Media),
         MessageKind::Video => content::read_media(MessageKind::Video),
         MessageKind::Sticker => content::read_media(MessageKind::Sticker),
-        MessageKind::ShareChat => content::read_media(MessageKind::ShareChat),
-        MessageKind::ShareUser => content::read_media(MessageKind::ShareUser),
+        MessageKind::ShareChat => content::read_share(MessageKind::ShareChat, payload),
+        MessageKind::ShareUser => content::read_share(MessageKind::ShareUser, payload),
         MessageKind::MergeForward => content::read_merge_forward(),
         MessageKind::Interactive => content::read_interactive(payload),
         MessageKind::System => content::read_system(),

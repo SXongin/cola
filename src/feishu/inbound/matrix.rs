@@ -144,6 +144,20 @@ fn share_user() -> InboundView {
     read_payload("share_user", r#"{"user_id":"ou_shared"}"#)
 }
 
+/// The view a successful share-name lookup hands the path (#1366): the reader's
+/// marker, with the name folded in by the same pure step `hydrate` runs.
+fn named_share_chat() -> InboundView {
+    let mut view = share_chat();
+    view.apply_share_name(Some("产品群"));
+    view
+}
+
+fn named_share_user() -> InboundView {
+    let mut view = share_user();
+    view.apply_share_name(Some("李明"));
+    view
+}
+
 /// The message-level body before the tree answers; the transcript itself is
 /// `forward::render_forward`'s (its own suite), which #1365 calls from here.
 fn merge_forward() -> InboundView {
@@ -382,20 +396,26 @@ fn sticker_row() {
 
 #[test]
 fn share_chat_direct() {
-    expect_cell(&share_chat(), Path::Direct, "[分享]", &[], &[]);
+    expect_cell(&named_share_chat(), Path::Direct, "[分享: 产品群]", &[], &[]);
 }
 
 #[test]
 fn share_chat_quoted() {
-    expect_cell(&share_chat(), Path::Quoted, "[引用消息]:\n[分享]", &[], &[]);
+    expect_cell(
+        &named_share_chat(),
+        Path::Quoted,
+        "[引用消息]:\n[分享: 产品群]",
+        &[],
+        &[],
+    );
 }
 
 #[test]
 fn share_chat_row() {
     expect_cell(
-        &share_chat(),
+        &named_share_chat(),
         Path::ForwardRow,
-        "[01-02 03:04] 成员 1: [分享]",
+        "[01-02 03:04] 成员 1: [分享: 产品群]",
         &[],
         &[],
     );
@@ -403,23 +423,170 @@ fn share_chat_row() {
 
 #[test]
 fn share_user_direct() {
-    expect_cell(&share_user(), Path::Direct, "[分享]", &[], &[]);
+    expect_cell(&named_share_user(), Path::Direct, "[分享: 李明]", &[], &[]);
 }
 
 #[test]
 fn share_user_quoted() {
-    expect_cell(&share_user(), Path::Quoted, "[引用消息]:\n[分享]", &[], &[]);
+    expect_cell(
+        &named_share_user(),
+        Path::Quoted,
+        "[引用消息]:\n[分享: 李明]",
+        &[],
+        &[],
+    );
 }
 
 #[test]
 fn share_user_row() {
     expect_cell(
-        &share_user(),
+        &named_share_user(),
         Path::ForwardRow,
-        "[01-02 03:04] 成员 1: [分享]",
+        "[01-02 03:04] 成员 1: [分享: 李明]",
         &[],
         &[],
     );
+}
+
+/// §3/#1366: a share whose lookup fails, or whose payload carries no id, keeps
+/// the bare marker on every path — and no id ever reaches the text.
+#[test]
+fn an_unnamed_share_keeps_the_marker_on_every_path() {
+    for view in [
+        share_chat(),
+        share_user(),
+        read_payload("share_chat", r#"{"chat_id":""}"#),
+    ] {
+        assert_eq!(render(&view, Path::Direct).text, "[分享]");
+        assert_eq!(render(&view, Path::Quoted).text, "[引用消息]:\n[分享]");
+        assert_eq!(render(&view, Path::ForwardRow).text, "[分享]");
+        for path in [Path::Direct, Path::Quoted, Path::ForwardRow] {
+            let text = render(&view, path).text;
+            assert!(!text.contains("oc_shared"), "{text}");
+            assert!(!text.contains("ou_shared"), "{text}");
+        }
+    }
+}
+
+/// §3/#1366: the bounded lookup names both share kinds on the direct and quoted
+/// paths; the id stays cola's read key.
+#[tokio::test]
+async fn a_share_name_hydrates_on_the_direct_and_quoted_paths() {
+    use crate::bridge::test_support::RecordingPlatform;
+
+    let mut platform = RecordingPlatform::new();
+    platform.chat_names.insert("oc_shared".into(), "产品群".into());
+    platform.user_names.insert("ou_shared".into(), "李明".into());
+    let feishu: Arc<dyn Platform> = Arc::new(platform);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+
+    let mut chat = share_chat();
+    hydrate(&feishu, &mut chat, "om_share", None, deadline).await;
+    expect_cell(&chat, Path::Direct, "[分享: 产品群]", &[], &[]);
+    expect_cell(&chat, Path::Quoted, "[引用消息]:\n[分享: 产品群]", &[], &[]);
+
+    let mut user = share_user();
+    hydrate(&feishu, &mut user, "om_share", None, deadline).await;
+    expect_cell(&user, Path::Direct, "[分享: 李明]", &[], &[]);
+    expect_cell(&user, Path::Quoted, "[引用消息]:\n[分享: 李明]", &[], &[]);
+}
+
+/// §3/#1366: a spent deadline issues no lookup and still renders the share — the
+/// message is never dropped for a name.
+#[tokio::test]
+async fn a_spent_deadline_keeps_the_unnamed_share() {
+    use crate::bridge::test_support::RecordingPlatform;
+
+    let platform = Arc::new(RecordingPlatform::new());
+    let feishu: Arc<dyn Platform> = platform.clone();
+    let mut view = share_user();
+    hydrate(
+        &feishu,
+        &mut view,
+        "om_share",
+        None,
+        tokio::time::Instant::now() - std::time::Duration::from_secs(1),
+    )
+    .await;
+    expect_cell(&view, Path::Direct, "[分享]", &[], &[]);
+    assert!(
+        platform.user_name_calls.lock().unwrap().is_empty(),
+        "a spent deadline must not issue a request"
+    );
+}
+
+/// §3/#1366: a lookup that outlives the 500 ms budget keeps `[分享]` and the
+/// message — the share is never dropped for a name.
+#[tokio::test]
+async fn a_slow_share_lookup_keeps_the_unnamed_share() {
+    use crate::bridge::test_support::RecordingPlatform;
+
+    let mut platform = RecordingPlatform::new();
+    platform.user_names.insert("ou_shared".into(), "李明".into());
+    platform.user_name_delay = std::sync::Mutex::new(Some(std::time::Duration::from_secs(5)));
+    let feishu: Arc<dyn Platform> = Arc::new(platform);
+    let mut view = share_user();
+    let started = std::time::Instant::now();
+    hydrate(
+        &feishu,
+        &mut view,
+        "om_share",
+        None,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+    .await;
+    expect_cell(&view, Path::Direct, "[分享]", &[], &[]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the lookup is capped by NAME_LOOKUP_BUDGET, not the caller's deadline"
+    );
+}
+
+/// §3/#1366: a share row inside a forwarded transcript takes the same name; a
+/// lookup that answers nothing keeps `[分享]` without dropping the row.
+#[tokio::test]
+async fn a_share_row_hydrates_and_a_failed_lookup_keeps_the_row() {
+    use crate::bridge::test_support::RecordingPlatform;
+
+    let mut platform = RecordingPlatform::new();
+    platform.chat_names.insert("oc_shared".into(), "产品群".into());
+    let feishu: Arc<dyn Platform> = Arc::new(platform);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    let items = vec![
+        fetched("om_root", None, "merge_forward", "{}"),
+        fetched(
+            "om_a",
+            Some("om_root"),
+            "share_chat",
+            r#"{"chat_id":"oc_shared"}"#,
+        ),
+    ];
+    let rendered = transcript(
+        &render_forward(&feishu, "om_root", &items, deadline, |_| STAMP.to_string())
+            .await
+            .expect("the transcript renders"),
+    );
+    assert_eq!(
+        rendered,
+        "[合并转发]\n[01-02 03:04] 成员 1: [分享: 产品群]\n（共 1 条）"
+    );
+
+    let unresolved = vec![
+        fetched("om_root", None, "merge_forward", "{}"),
+        fetched(
+            "om_fail",
+            Some("om_root"),
+            "share_chat",
+            r#"{"chat_id":"oc_missing"}"#,
+        ),
+    ];
+    let rendered = transcript(
+        &render_forward(&feishu, "om_root", &unresolved, deadline, |_| STAMP.to_string())
+            .await
+            .expect("the transcript renders"),
+    );
+    assert_eq!(rendered, "[合并转发]\n[01-02 03:04] 成员 1: [分享]\n（共 1 条）");
+    assert!(!rendered.contains("oc_missing"));
 }
 
 #[test]
@@ -1434,6 +1601,7 @@ fn a_block_renders_as_its_markdown() {
         ],
         images: Vec::new(),
         files: Vec::new(),
+        share: None,
     };
     assert_eq!(
         view.body(),
