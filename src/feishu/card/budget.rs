@@ -115,10 +115,13 @@ impl SurfaceBudget {
     }
 
     /// The same budget, clipped bare (no `…`), for a fenced body whose own note
-    /// carries the truncation signal.
+    /// carries the truncation signal — a fenced budget's rule is already bare.
     pub(crate) const fn bare(self) -> Self {
         Self {
-            cut: CutRule::Bare,
+            cut: match self.cut {
+                CutRule::FencedBytes | CutRule::FencedBytesTail => self.cut,
+                CutRule::Marked | CutRule::Bare => CutRule::Bare,
+            },
             ..self
         }
     }

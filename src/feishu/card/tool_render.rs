@@ -1156,11 +1156,17 @@ pub(super) fn fenced_body_tail(text: &str, lang: Option<&str>, max_escaped_bytes
 /// Feishu's markdown would wrap a long line or fold the lines above a Setext
 /// underline into one heading. Returns the block and whether `clip` cut the
 /// body, so a caller's own "it was truncated" line follows the same verdict.
+///
+/// The fence decision reads the marked clip, so it sees exactly the body the
+/// unfenced path would render — including a `…` that tips the last line over
+/// the wrap threshold. A body that WILL be fenced is then clipped bare: a `…`
+/// immediately before the closing fence stops Feishu rendering the block as
+/// code at all (#788, #1375), and the caller's note is the clip signal there.
 pub(crate) fn command_output_block(body: &str, budget: SurfaceBudget, preformatted: bool) -> (String, bool) {
     let clipped = clip::clip(body).cut(budget);
     let cut = clipped != body;
     let block = if preformatted || needs_code_block(&clipped) {
-        fenced_code(&clipped, None)
+        fenced_code(&clip::clip(body).cut(budget.bare()), None)
     } else {
         clipped
     };
@@ -2787,6 +2793,11 @@ const COMMAND_TRUNCATION_NOTE: &str = "_（命令过长，已截断）_";
 /// Mode's runtime is JavaScript and its wire declares no language, so that stays
 /// the default; a client that declares one names the fence. Empty when the shape
 /// carries no source, for the same reason as [`command_input`].
+///
+/// The pre-clamp is BARE: the source is about to be fenced, and a `…`
+/// immediately before the closing fence stops Feishu rendering the block as
+/// code at all — the largest sources, the ones that need the fence most, are
+/// exactly the ones a marked cut would break (#788, #1375).
 pub(super) fn program_input(shape: &ProgramShape<'_>) -> String {
     if shape.source.is_empty() {
         return String::new();
@@ -2796,7 +2807,7 @@ pub(super) fn program_input(shape: &ProgramShape<'_>) -> String {
         .filter(|lang| !lang.is_empty())
         .unwrap_or("javascript");
     fenced_code(
-        &clip::clip(shape.source).cut(budget::TOOL_PANEL.less(64)),
+        &clip::clip(shape.source).cut(budget::TOOL_PANEL.less(64).bare()),
         Some(lang),
     )
 }
@@ -10264,6 +10275,35 @@ excerpt two";
         assert_eq!(block, fenced);
     }
 
+    /// A `Command` output that renders FENCED clips bare, so no `…` sits
+    /// immediately before the closing fence and Feishu keeps the block code
+    /// (#788, #1375); the unfenced Markdown path keeps the marked `…` as its
+    /// truncation signal, and the returned `cut` verdict is the same either way.
+    #[test]
+    fn a_fenced_command_output_clips_bare_and_an_unfenced_one_keeps_its_marker() {
+        let heading = format!("# Results\n{}", "x".repeat(3_100));
+        let (block, cut) = command_output_block(&heading, budget::TOOL_PANEL, false);
+        assert!(cut, "the body exceeds TOOL_PANEL");
+        assert!(block.starts_with("```\n"), "a heading line fences: {block}");
+        assert!(block.ends_with("\n```"), "the block closes: {block}");
+        assert!(
+            !block.contains("…\n```"),
+            "a marked cut before the closing fence stops Feishu rendering the block (#788): {block}"
+        );
+        assert!(
+            !block.contains('…'),
+            "the fenced body carries no marker at all: {block}"
+        );
+
+        // A body with no wrap/heading hazard stays unfenced, so it keeps the
+        // marker the fenced path gave up.
+        let plain = "ok\n".repeat(1_001);
+        let (block, cut) = command_output_block(&plain, budget::TOOL_PANEL, false);
+        assert!(cut, "the body exceeds TOOL_PANEL");
+        assert!(block.ends_with('…'), "unfenced output keeps the marker: {block}");
+        assert!(!block.contains("```"), "ordinary output is not fenced: {block}");
+    }
+
     /// One `Command` shape, three producers: `bash`, `shell` and
     /// `codex/command_execution` render the same command, cwd, status icon,
     /// failure verdict and output body for equivalent input. Only the folded
@@ -10458,6 +10498,36 @@ excerpt two";
             "no Code Mode input rendering for a foreign shape"
         );
         assert!(!panel_title(foreign).contains("工具调用"));
+    }
+
+    /// A program source over the panel budget is pre-clipped BARE inside its
+    /// fence: the largest sources are exactly the ones a `…` before the
+    /// closing fence would un-code, so the fence and the script's head both
+    /// survive (#788, #1375).
+    #[test]
+    fn a_long_program_source_keeps_its_closing_fence() {
+        let source = format!("// head\n{}", "const x = 1;\n".repeat(400));
+        let tool = program_panel(
+            "execute",
+            ToolStatus::Completed,
+            &source,
+            vec![nested("fetch", ToolStatus::Completed)],
+            false,
+            Some("ok"),
+        );
+        let md = panel_md(tool);
+        assert!(
+            md.contains("```javascript\n// head"),
+            "the source is kept and fenced: {md}"
+        );
+        assert!(
+            !md.contains("…\n```"),
+            "a marked cut before the closing fence stops Feishu rendering the block (#788): {md}"
+        );
+        assert!(
+            md.contains("\n```\n\n"),
+            "the closing fence survives the clamp: {md}"
+        );
     }
 
     /// A declared language names the source fence; Code Mode's wire declares
