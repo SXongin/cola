@@ -1161,25 +1161,14 @@ pub(super) fn fenced_body_tail(text: &str, lang: Option<&str>, max_escaped_bytes
 /// unfenced path would render — including a `…` that tips the last line over
 /// the wrap threshold. A body that WILL be fenced is then clipped bare: a `…`
 /// immediately before the closing fence stops Feishu rendering the block as
-/// code at all (#788, #1375). `clip_note` is that body's replacement signal —
-/// ADR-0083's "every fenced body that clips carries one" — appended under the
-/// fence, and only then; a caller whose own element already says so (the
-/// Terminal Card) passes `None`, and the unfenced path never gets one because
-/// its `…` is the signal.
-pub(crate) fn command_output_block(
-    body: &str,
-    budget: SurfaceBudget,
-    preformatted: bool,
-    clip_note: Option<&str>,
-) -> (String, bool) {
+/// code at all (#788, #1375). A fenced body's clip signal is the caller's note
+/// ([`command_output_truncation_note`] for a Tool Panel, the Terminal Card's
+/// own lines for its log), which ADR-0083 requires of every fenced clip.
+pub(crate) fn command_output_block(body: &str, budget: SurfaceBudget, preformatted: bool) -> (String, bool) {
     let clipped = clip::clip(body).cut(budget);
     let cut = clipped != body;
     let block = if preformatted || needs_code_block(&clipped) {
-        let mut block = fenced_code(&clip::clip(body).cut(budget.bare()), None);
-        if cut && let Some(note) = clip_note {
-            block.push_str(&format!("\n\n{note}"));
-        }
-        block
+        fenced_code(&clip::clip(body).cut(budget.bare()), None)
     } else {
         clipped
     };
@@ -1401,6 +1390,19 @@ pub(super) fn diff_truncation_note(tool: &ToolPanel) -> Option<&'static str> {
         .map(|_| DIFF_TRUNCATION_NOTE)
 }
 
+/// The note a `Command` panel appends under an output it had to clip and fence
+/// ([`COMMAND_OUTPUT_TRUNCATION_NOTE`]): the fenced body clips bare (#788), so
+/// this line is its only clip signal. Renders IFF the output the panel shows is
+/// over [`budget::TOOL_PANEL`] AND Feishu's markdown would fence it — a body
+/// that fits says nothing, and one that stays unfenced keeps its `…`. Decided
+/// from the same marked clip the render fences on (#1375), so the note and the
+/// block cannot disagree.
+pub(super) fn command_output_truncation_note(tool: &ToolPanel) -> Option<&'static str> {
+    let body = tool.output()?;
+    let clipped = clip::clip(&body).cut(budget::TOOL_PANEL);
+    (clipped != body && needs_code_block(&clipped)).then_some(COMMAND_OUTPUT_TRUNCATION_NOTE)
+}
+
 /// The serialized byte length the truncation note appends to a clipped body
 /// (ADR-0083 §8 amendment, #770/#788), for a card-size estimate that must
 /// charge exactly what the panel writes — a note the estimate missed would let
@@ -1617,18 +1619,10 @@ pub(super) fn tool_panel_element(
                 // A `Command`'s body is the shared command output block
                 // (ADR-0105, ADR-0086's "one render block, never a lifecycle"):
                 // the same clip and fence the Host Terminal Card puts its log
-                // through. No diff note belongs to a command; the block's own
-                // clip note does (ADR-0083), since this caller renders no
-                // other truncation line.
-                content.push_str(
-                    &command_output_block(
-                        &body,
-                        budget::TOOL_PANEL,
-                        false,
-                        Some(COMMAND_OUTPUT_TRUNCATION_NOTE),
-                    )
-                    .0,
-                );
+                // through. The body clips bare when fenced, so its clip note is
+                // `view.note`'s — appended below the block like every other
+                // identity's (ADR-0083).
+                content.push_str(&command_output_block(&body, budget::TOOL_PANEL, false).0);
             } else {
                 let body = if view.has_file_edits() && !view.failed(tool) {
                     // Already composed and clipped by `file_edits_body`.
@@ -1650,13 +1644,13 @@ pub(super) fn tool_panel_element(
                     }
                     BodyStyle::Auto => content.push_str(&body),
                 }
-                // A clipped `read` body says so, naming the button above it
-                // (ADR-0083 §8 amendment, #770). Only a read gets it: it is the
-                // panel whose clip hides a file the viewer can show whole, and
-                // the note appears exactly when that button does.
-                if let Some(note) = note {
-                    content.push_str(&format!("\n\n{note}"));
-                }
+            }
+            // A clipped body says so (`view.note`, ADR-0083): a read names the
+            // button above it, while a diff or a fenced command output only says
+            // it was cut — the `…` a marked clip would add before the closing
+            // fence stops Feishu rendering the block as code at all (#788).
+            if let Some(note) = note {
+                content.push_str(&format!("\n\n{note}"));
             }
         }
     }
@@ -2814,12 +2808,12 @@ const COMMAND_TRUNCATION_NOTE: &str = "_（命令过长，已截断）_";
 /// clips bare for the same reason as its input, so this line — outside the
 /// fence — is the reader's only signal that the output is partial (ADR-0083's
 /// "every fenced body that clips carries one", #1375).
-pub(super) const COMMAND_OUTPUT_TRUNCATION_NOTE: &str = "_（输出过长，已截断显示）_";
+const COMMAND_OUTPUT_TRUNCATION_NOTE: &str = "_（输出过长，已截断显示）_";
 
 /// What a clipped Code Mode program source says under its fence. A Program's
 /// Input section has no note path of its own, so this line is the only signal
 /// that the shown source is partial (#1375, ADR-0083).
-pub(super) const PROGRAM_TRUNCATION_NOTE: &str = "_（源码过长，已截断显示）_";
+const PROGRAM_TRUNCATION_NOTE: &str = "_（源码过长，已截断显示）_";
 
 /// The Input line a Code Mode `Program` renders: its source, fenced with the
 /// OUTPUT budget (`tool_panel_element` widens the input clamp for this shape),
@@ -10285,12 +10279,7 @@ excerpt two";
             false,
             Some(&raw),
         );
-        let (block, cut) = command_output_block(
-            &raw,
-            budget::TOOL_PANEL,
-            false,
-            Some(COMMAND_OUTPUT_TRUNCATION_NOTE),
-        );
+        let (block, cut) = command_output_block(&raw, budget::TOOL_PANEL, false);
         assert!(!cut, "a body inside the budget is not cut");
         assert!(block.starts_with("```\n"), "a long line fences: {block}");
         let md = panel_md(tool);
@@ -10305,21 +10294,11 @@ excerpt two";
     /// Host Terminal Card's log through the shared block.
     #[test]
     fn a_command_output_with_a_heading_line_fences() {
-        let (block, cut) = command_output_block(
-            "build ok\n# Results\nall green",
-            budget::TOOL_PANEL,
-            false,
-            Some(COMMAND_OUTPUT_TRUNCATION_NOTE),
-        );
+        let (block, cut) = command_output_block("build ok\n# Results\nall green", budget::TOOL_PANEL, false);
         assert!(!cut);
         assert!(block.starts_with("```\n"), "a heading line fences: {block}");
         assert!(block.ends_with("\n```"), "the block closes: {block}");
-        let (plain, _) = command_output_block(
-            "build ok\nall tests passed",
-            budget::TOOL_PANEL,
-            false,
-            Some(COMMAND_OUTPUT_TRUNCATION_NOTE),
-        );
+        let (plain, _) = command_output_block("build ok\nall tests passed", budget::TOOL_PANEL, false);
         assert_eq!(
             plain, "build ok\nall tests passed",
             "ordinary output is unchanged"
@@ -10331,35 +10310,25 @@ excerpt two";
     #[test]
     fn a_fenced_command_output_is_not_fenced_twice() {
         let fenced = "```text\n# Results\n```";
-        let (block, _) = command_output_block(
-            fenced,
-            budget::TOOL_PANEL,
-            false,
-            Some(COMMAND_OUTPUT_TRUNCATION_NOTE),
-        );
+        let (block, _) = command_output_block(fenced, budget::TOOL_PANEL, false);
         assert_eq!(block, fenced);
     }
 
     /// A `Command` output that renders FENCED clips bare, so no `…` sits
     /// immediately before the closing fence and Feishu keeps the block code
-    /// (#788, #1375); the fenced body then carries the caller's note — ADR-0083's
-    /// "every fenced body that clips carries one" — while the unfenced Markdown
-    /// path keeps the marked `…` as its signal. The returned `cut` verdict is
-    /// the same either way.
+    /// (#788, #1375); the panel then discloses the cut with the note ADR-0083
+    /// requires, charged by the size estimate through the same `note()` the
+    /// render reads. An unfenced clipped output keeps the marked `…` and takes
+    /// no note.
     #[test]
-    fn a_fenced_command_output_clips_bare_and_an_unfenced_one_keeps_its_marker() {
+    fn a_fenced_command_output_clips_bare_and_discloses_the_cut() {
         let heading = format!("# Results\n{}", "x".repeat(3_100));
-        let (block, cut) = command_output_block(
-            &heading,
-            budget::TOOL_PANEL,
-            false,
-            Some(COMMAND_OUTPUT_TRUNCATION_NOTE),
-        );
+        let (block, cut) = command_output_block(&heading, budget::TOOL_PANEL, false);
         assert!(cut, "the body exceeds TOOL_PANEL");
         assert!(block.starts_with("```\n"), "a heading line fences: {block}");
         assert!(
-            block.contains(&format!("\n```\n\n{COMMAND_OUTPUT_TRUNCATION_NOTE}")),
-            "the fence closes and the note below it says the body was clipped: {block}"
+            block.ends_with("\n```"),
+            "the fenced body closes with no marker: {block}"
         );
         assert!(
             !block.contains("…\n```"),
@@ -10370,22 +10339,46 @@ excerpt two";
             "the fenced body carries no marker at all: {block}"
         );
 
-        // A body with no wrap/heading hazard stays unfenced, so it keeps the
-        // marker the fenced path gave up — and gains no note.
-        let plain = "ok\n".repeat(1_001);
-        let (block, cut) = command_output_block(
-            &plain,
-            budget::TOOL_PANEL,
+        let fenced = command_panel(
+            "shell",
+            ToolStatus::Completed,
+            "make",
+            None,
+            Some(0),
             false,
-            Some(COMMAND_OUTPUT_TRUNCATION_NOTE),
+            Some(&heading),
         );
+        let md = panel_md(fenced.clone());
+        assert!(
+            md.contains(&format!("```\n\n{COMMAND_OUTPUT_TRUNCATION_NOTE}")),
+            "the note under the fence discloses the cut: {md}"
+        );
+        assert!(
+            preview_truncation_note_estimate(&fenced, None) > 0,
+            "the estimate charges the note the render writes"
+        );
+
+        // A body with no wrap/heading hazard stays unfenced: its `…` is the
+        // signal, so it takes no note and the estimate charges none.
+        let plain = "ok\n".repeat(1_001);
+        let (block, cut) = command_output_block(&plain, budget::TOOL_PANEL, false);
         assert!(cut, "the body exceeds TOOL_PANEL");
         assert!(block.ends_with('…'), "unfenced output keeps the marker: {block}");
         assert!(!block.contains("```"), "ordinary output is not fenced: {block}");
-        assert!(
-            !block.contains(COMMAND_OUTPUT_TRUNCATION_NOTE),
-            "the unfenced path's `…` is the signal, so it gains no note: {block}"
+        let unfenced = command_panel(
+            "shell",
+            ToolStatus::Completed,
+            "make",
+            None,
+            Some(0),
+            false,
+            Some(&plain),
         );
+        assert!(
+            !panel_md(unfenced.clone()).contains(COMMAND_OUTPUT_TRUNCATION_NOTE),
+            "the unfenced path gains no note"
+        );
+        assert_eq!(preview_truncation_note_estimate(&unfenced, None), 0);
     }
 
     /// One `Command` shape, three producers: `bash`, `shell` and
