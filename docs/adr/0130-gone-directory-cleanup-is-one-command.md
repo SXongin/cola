@@ -5,6 +5,10 @@
 > model. The unmerged branch is kept only as the source of the store, collect
 > and cover core. **Amends nothing**: ADR-0052's zero-I/O render rule stays as
 > written.
+>
+> **Amended 2026-12-14 (#1341)**: the prompt path's test-only
+> `check_missing_directories` gate is retired; fixtures that prompt now seed
+> real directories, so production and tests exercise the same check.
 
 ## Context
 
