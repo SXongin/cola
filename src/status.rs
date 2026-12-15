@@ -1240,11 +1240,14 @@ async fn feishu_app_checks(client: &crate::feishu::client::Client, app_id: &str)
         Ok(app) => app,
         Err(error) => return feishu_read_error_checks(error, app_id, "应用信息"),
     };
+    let mut checks = Vec::new();
     let grants = match client.tenant_scope_grants().await {
         Ok(grants) => grants,
-        Err(error) => return feishu_read_error_checks(error, app_id, "租户授权状态"),
+        Err(error) => {
+            checks.extend(feishu_read_error_checks(error, app_id, "租户授权状态"));
+            Vec::new()
+        }
     };
-    let mut checks = Vec::new();
     let online_version = match read_app_version(client, app_id, app.online_version_id.as_deref()).await {
         Ok(version) => version,
         Err(error) => {
@@ -3813,6 +3816,54 @@ generation = "v2"
         assert!(
             !doctor_ok(&checks),
             "the unreadable version still fails doctor: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_surfaces_pending_approval_when_scope_grants_read_fails() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        let scopes = manifest_scope_names();
+        route_feishu_token(&server);
+        server.route(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test",
+            200,
+            app_info_body(&scopes, manifest::CALLBACKS, "oav_online", "oav_review"),
+        );
+        server.route(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test/app_versions/oav_online",
+            200,
+            app_version_body(1, manifest::EVENTS),
+        );
+        server.route(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test/app_versions/oav_review",
+            200,
+            app_version_body(3, &[]),
+        );
+        server.route(
+            "GET",
+            "/open-apis/application/v6/scopes",
+            400,
+            r#"{"code":500,"msg":"grants unavailable"}"#,
+        );
+
+        let checks = feishu_checks_for(&server).await;
+        let text = render_doctor(&checks);
+        assert!(text.contains("❌ 飞书应用读取:"), "{text}");
+        assert!(text.contains("租户授权状态"), "{text}");
+        assert!(text.contains("⚠️ 飞书应用权限:"), "{text}");
+        assert!(text.contains("⚠️ 飞书应用审批:"), "{text}");
+        assert!(text.contains("待审批（版本 oav_review）"), "{text}");
+        assert!(!text.contains("❌ 飞书应用审批:"), "{text}");
+        assert!(text.contains("✅ 飞书应用发布:"), "{text}");
+        assert!(text.contains("✅ 飞书卡片回调:"), "{text}");
+        assert!(!text.contains("s3cr3t"), "{text}");
+        assert!(!text.contains("t-token"), "{text}");
+        assert!(
+            !doctor_ok(&checks),
+            "the grants read failure still fails doctor closed: {text}"
         );
     }
 }
