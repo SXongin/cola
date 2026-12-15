@@ -85,20 +85,22 @@ publish it yet — the event subscription in step 4 needs cola running first.
 
 1. Enable the **bot capability** (应用能力 → 机器人) — required before the app can
    join chats or send anything.
-2. Grant these four scopes (权限管理) to start — `cola doctor` checks the full
-   set below and points at any missing scope:
+2. Grant the required scopes (权限管理) — `cola doctor` checks every one and
+   points at any missing scope:
    - `im:message` — send, reply to and update cards; read quotes and images
    - `im:message:send_as_bot` — send as the bot
    - `im:message.p2p_msg:readonly` — receive DMs
+   - `im:message.group_at_msg:readonly` — receive group messages that @ the bot
+   - `im:chat:readonly` — chat display names (`/attach`, `/switch` cards)
+   - `contact:contact.base:readonly` — authorize the contact API call
+   - `contact:user.base:readonly` — return the user's `name` field
    - `application:application:self_manage` — let `cola doctor` read back the app's scopes, events, callbacks and publish state
 
-   Add `im:message.group_at_msg:readonly` only if the bot should answer in
-   group chats — Feishu pushes a group message only when it @-mentions the bot.
-   Real names and the optional Instant Reminder each need one more scope — see
-   below.
+   `im:datasync.feed_card.time_sensitive:write` is the only **optional** scope
+   (Instant Reminder, off by default) — see the table below.
 
 <details>
-<summary>Full scope list: group chats, names, doctor self-check and Instant Reminder</summary>
+<summary>Scope details and optional Instant Reminder</summary>
 
 | Scope | What cola uses it for | If missing |
 | --- | --- | --- |
@@ -112,8 +114,10 @@ publish it yet — the event subscription in step 4 needs cola running first.
 | `application:application:self_manage` | lets `cola doctor` read back the app's scopes, events, callbacks and publish state | doctor cannot self-check the app and points to `cola setup` |
 | `im:datasync.feed_card.time_sensitive:write` | *(optional)* Feishu Instant Reminder — pin a chat while a permission or question waits (`[bridge] instant_reminder`, off by default) | pinning is skipped, everything else works |
 
-Missing scopes degrade features instead of crashing cola. The [user
-guide](docs/user-guide.md#feishu-app-setup) maps every scope to what it unlocks.
+Missing required scopes are reported by `cola doctor` with their exact names
+and a pointer to `cola setup`; missing the optional Instant Reminder scope only
+disables pinning. The [user guide](docs/user-guide.md#feishu-app-setup) maps
+every scope to what it unlocks.
 
 </details>
 
