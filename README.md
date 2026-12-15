@@ -25,7 +25,7 @@ drive it.
 
 <p align="center">
   <img src="docs/images/turn-card.gif" width="880"
-       alt="One shared session seen from both sides: Feishu sends a request, the OpenCode TUI receives and streams, the 允许一次 permission click lets tests run, the change index settles, and a reply typed in the TUI appears there first before Feishu updates">
+       alt="One shared session seen from both sides: Feishu sends a request, the OpenCode TUI receives and streams, the pending permission appears in both panes, the 允许一次 click on Feishu clears the TUI prompt and lets tests run, the change index settles, and a reply typed in the TUI appears there first before Feishu updates">
 </p>
 
 One card per turn, buttons for decisions, and `/cat` / `/diff` / `/run` when you
