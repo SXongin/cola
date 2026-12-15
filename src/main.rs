@@ -872,20 +872,23 @@ struct ClaimResetOutcome {
 /// a daemon holds the lock, restart it through the existing restart mechanism
 /// so the replacement starts unclaimed and prints a fresh Claim Code. Without a
 /// running daemon the next normal start prints it. The running instance's
-/// config match and restart viability are preflighted BEFORE the Access List is
-/// touched, so a mismatched `--config` or an unspawnable replacement leaves the
-/// file byte-for-byte unchanged and the daemon still running.
+/// config match, working directory, and restart viability are preflighted
+/// BEFORE the Access List is touched, and that preflight supplies the access
+/// path resolved against the daemon's cwd rather than the CLI's.
 fn claim_reset_at<P>(
-    access_path: &std::path::Path,
+    configured_access_path: &std::path::Path,
     running_pid: Option<i32>,
-    prepare: impl FnOnce(i32) -> anyhow::Result<P>,
+    prepare: impl FnOnce(i32) -> anyhow::Result<(std::path::PathBuf, P)>,
     restart: impl FnOnce(P) -> anyhow::Result<()>,
 ) -> anyhow::Result<ClaimResetOutcome> {
-    let prepared = match running_pid {
-        Some(pid) => Some(prepare(pid)?),
-        None => None,
+    let (access_path, prepared) = match running_pid {
+        Some(pid) => {
+            let (path, plan) = prepare(pid)?;
+            (path, Some(plan))
+        }
+        None => (configured_access_path.to_path_buf(), None),
     };
-    let mut list = bridge::access::AccessList::load(access_path);
+    let mut list = bridge::access::AccessList::load(&access_path);
     let cleared = list.reset()?;
     let restarted = match prepared {
         Some(plan) => {
@@ -911,9 +914,11 @@ fn daemon_config_path(
             "无法读取运行中 cola (PID {pid}) 的启动参数，无法确认它使用的配置文件；请先 `cola stop` 再操作。"
         )
     })?;
-    let base = cwd
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+    let base = cwd.ok_or_else(|| {
+        anyhow::anyhow!(
+            "无法读取运行中 cola (PID {pid}) 的工作目录，无法确认它使用的配置文件；请先 `cola stop` 再操作。"
+        )
+    })?;
     if let Some(explicit) = config_flag_value(argv.get(1..).unwrap_or(&[]))? {
         let path = std::path::PathBuf::from(explicit);
         return Ok(if path.is_absolute() { path } else { base.join(path) });
@@ -926,7 +931,7 @@ fn daemon_config_path(
                 "无法确定运行中 cola (PID {pid}) 的用户目录，无法确认它使用的配置文件；请先 `cola stop` 再操作。"
             )
         })?;
-    config::resolve_config_path(None, &base, &home).ok_or_else(|| {
+    config::resolve_config_path(None, base, &home).ok_or_else(|| {
         anyhow::anyhow!("无法确定运行中 cola (PID {pid}) 使用的配置文件；请先 `cola stop` 再操作。")
     })
 }
@@ -1007,11 +1012,50 @@ fn ensure_daemon_uses_config(
     Ok(())
 }
 
-fn prepare_claim_reset_restart(pid: i32, cli_config: &std::path::Path) -> anyhow::Result<PreparedRestart> {
+fn require_daemon_cwd(pid: i32, target: &RestartTarget) -> anyhow::Result<std::path::PathBuf> {
+    target.cwd.clone().ok_or_else(|| {
+        anyhow::anyhow!(
+            "无法读取运行中 cola (PID {pid}) 的工作目录，无法确定相对路径的基准；请先 `cola stop` 再操作。"
+        )
+    })
+}
+
+/// Preflight a running daemon for `claim reset`: resolve the config identity,
+/// resolve a relative Access List against the daemon's OWN working directory
+/// (never the CLI's), and preflight the restart plan. Any failure returns
+/// before the Access List is touched.
+fn prepare_claim_reset_restart(
+    pid: i32,
+    cli_config: &std::path::Path,
+    configured_access_file: &std::path::Path,
+) -> anyhow::Result<(std::path::PathBuf, PreparedRestart)> {
     let target = read_restart_target(pid);
     let environ = process::environ(pid);
-    ensure_daemon_uses_config(pid, &target, environ.as_deref(), cli_config)?;
-    prepare_restart_for(pid, target)
+    prepare_claim_reset_restart_for(
+        pid,
+        target,
+        environ.as_deref(),
+        cli_config,
+        configured_access_file,
+    )
+}
+
+fn prepare_claim_reset_restart_for(
+    pid: i32,
+    target: RestartTarget,
+    environ: Option<&[String]>,
+    cli_config: &std::path::Path,
+    configured_access_file: &std::path::Path,
+) -> anyhow::Result<(std::path::PathBuf, PreparedRestart)> {
+    let daemon_cwd = require_daemon_cwd(pid, &target)?;
+    ensure_daemon_uses_config(pid, &target, environ, cli_config)?;
+    let access_path = if configured_access_file.is_absolute() {
+        configured_access_file.to_path_buf()
+    } else {
+        daemon_cwd.join(configured_access_file)
+    };
+    let restart = prepare_restart_for(pid, target)?;
+    Ok((access_path, restart))
 }
 
 fn confirm_claim_reset(running_pid: Option<i32>) -> anyhow::Result<bool> {
@@ -1034,7 +1078,7 @@ fn claim_cli(action: ClaimAction, explicit_config: &Option<String>) -> anyhow::R
 
 fn claim_reset_cli(
     config_path: &std::path::Path,
-    access_path: &std::path::Path,
+    configured_access_file: &std::path::Path,
     assume_yes: bool,
 ) -> anyhow::Result<()> {
     let running = running_daemon_pid();
@@ -1043,9 +1087,9 @@ fn claim_reset_cli(
         return Ok(());
     }
     let outcome = claim_reset_at(
-        access_path,
+        configured_access_file,
         running,
-        |pid| prepare_claim_reset_restart(pid, config_path),
+        |pid| prepare_claim_reset_restart(pid, config_path, configured_access_file),
         execute_prepared_restart,
     )?;
     if outcome.restarted {
@@ -1603,7 +1647,7 @@ mod tests {
             |pid| {
                 assert_eq!(pid, 4242);
                 prepared = true;
-                Ok(())
+                Ok((path.clone(), ()))
             },
             |()| {
                 restarted = true;
@@ -1636,9 +1680,9 @@ mod tests {
         let outcome = claim_reset_at(
             &path,
             None,
-            |_| -> anyhow::Result<()> {
+            |_| -> anyhow::Result<(std::path::PathBuf, ())> {
                 prepared = true;
-                Ok(())
+                Ok((path.clone(), ()))
             },
             |()| {
                 restarted = true;
@@ -1673,7 +1717,7 @@ mod tests {
         let error = claim_reset_at(
             &path,
             Some(4242),
-            |_| Ok(()),
+            |_| Ok((path.clone(), ())),
             |()| {
                 restarted = true;
                 Ok(())
@@ -1711,6 +1755,7 @@ mod tests {
                         supervisor_owns: false,
                     },
                 )
+                .map(|plan| (path.clone(), plan))
             },
             |_prepared| {
                 restarted = true;
@@ -1769,6 +1814,146 @@ mod tests {
         );
         ensure_daemon_uses_config(4242, &target, None, &config_a)
             .expect("the daemon's own config is accepted");
+    }
+
+    /// Critical finding: a relative `access_file` must resolve against the
+    /// running daemon's working directory, not the reset CLI's, so the daemon's
+    /// Access List is the one cleared and the successor reloads it unclaimed.
+    #[test]
+    fn claim_reset_resolves_a_relative_access_file_against_the_daemon_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon_cwd = root.path().join("srv/cola");
+        let cli_cwd = root.path().join("tmp");
+        for dir in [&daemon_cwd, &cli_cwd] {
+            std::fs::create_dir_all(dir.join("state")).unwrap();
+        }
+        let config_path = root.path().join("cola.toml");
+        std::fs::write(
+            &config_path,
+            "[feishu]\napp_id=\"a\"\napp_secret=\"s\"\n[bridge]\naccess_file=\"state/access.json\"\n",
+        )
+        .unwrap();
+        let daemon_access = daemon_cwd.join("state/access.json");
+        let cli_access = cli_cwd.join("state/access.json");
+        let mut daemon_list = crate::bridge::access::AccessList::load(&daemon_access);
+        assert!(daemon_list.claim("ou_daemon_host").unwrap());
+        let mut cli_list = crate::bridge::access::AccessList::load(&cli_access);
+        assert!(cli_list.claim("ou_cli_host").unwrap());
+
+        let exe = std::env::current_exe().unwrap();
+        let argv = vec![
+            exe.to_string_lossy().into_owned(),
+            "--config".to_string(),
+            config_path.to_string_lossy().into_owned(),
+        ];
+        let relative = std::path::PathBuf::from("state/access.json");
+        let mut restarted = false;
+        let outcome = claim_reset_at(
+            &cli_access,
+            Some(4242),
+            |pid| {
+                let (access_path, plan) = prepare_claim_reset_restart_for(
+                    pid,
+                    RestartTarget {
+                        argv: Some(argv.clone()),
+                        exe: Some(exe.clone()),
+                        cwd: Some(daemon_cwd.clone()),
+                        supervisor_command: None,
+                        supervisor_owns: false,
+                    },
+                    None,
+                    &config_path,
+                    &relative,
+                )?;
+                assert_eq!(
+                    access_path, daemon_access,
+                    "a relative access_file must resolve against the daemon cwd"
+                );
+                Ok((access_path, plan))
+            },
+            |_prepared| {
+                restarted = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            ClaimResetOutcome {
+                cleared: true,
+                restarted: true,
+            }
+        );
+        assert!(restarted);
+        assert_eq!(
+            crate::bridge::access::AccessList::load(&daemon_access).host(),
+            None,
+            "the daemon-side Access List must be the one reset"
+        );
+        assert_eq!(
+            crate::bridge::access::AccessList::load(&cli_access).host(),
+            Some("ou_cli_host"),
+            "the CLI-cwd-side Access List must be untouched"
+        );
+    }
+
+    #[test]
+    fn claim_reset_refuses_when_the_daemon_cwd_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("access.json");
+        let mut list = crate::bridge::access::AccessList::load(&path);
+        assert!(list.claim("ou_alice").unwrap());
+        let before = std::fs::read_to_string(&path).unwrap();
+        let config_path = root.path().join("cola.toml");
+        std::fs::write(
+            &config_path,
+            "[feishu]\napp_id=\"a\"\napp_secret=\"s\"\n[bridge]\naccess_file=\"state/access.json\"\n",
+        )
+        .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let argv = vec![
+            exe.to_string_lossy().into_owned(),
+            "--config".to_string(),
+            config_path.to_string_lossy().into_owned(),
+        ];
+
+        let mut restarted = false;
+        let error = claim_reset_at(
+            &path,
+            Some(4242),
+            |pid| {
+                prepare_claim_reset_restart_for(
+                    pid,
+                    RestartTarget {
+                        argv: Some(argv.clone()),
+                        exe: Some(exe.clone()),
+                        cwd: None,
+                        supervisor_command: None,
+                        supervisor_owns: false,
+                    },
+                    None,
+                    &config_path,
+                    std::path::Path::new("state/access.json"),
+                )
+            },
+            |_prepared| {
+                restarted = true;
+                Ok(())
+            },
+        )
+        .expect_err("an unknown daemon cwd must be refused before mutating");
+
+        assert!(
+            error.to_string().contains("工作目录"),
+            "the refusal names the missing working directory: {error}"
+        );
+        assert!(!restarted, "an unknown cwd must not restart the daemon");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(
+            crate::bridge::access::AccessList::load(&path).host(),
+            Some("ou_alice")
+        );
     }
 
     /// The named-active-client regression (#872/#875): `cola status`/`doctor`
