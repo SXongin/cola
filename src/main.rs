@@ -13,6 +13,7 @@ mod logging;
 mod opencode;
 mod process;
 mod review;
+mod setup;
 mod state;
 mod status;
 #[cfg(test)]
@@ -82,6 +83,11 @@ enum Subcommand {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+    /// Bind the Feishu app to this machine through Device Flow: create a new
+    /// app (or update an existing one with only the missing manifest items),
+    /// write its credentials into the config, and optionally confirm the
+    /// scanning user as the first Host (ADR-0132).
+    Setup,
     /// Reissue the Host Claim on this machine (ADR-0132).
     Claim {
         #[command(subcommand)]
@@ -1076,6 +1082,22 @@ impl Drop for SingletonLock {
     }
 }
 
+async fn doctor_cli(
+    config: Option<&str>,
+    log_file: Option<&std::path::Path>,
+    no_turn_check: bool,
+) -> anyhow::Result<()> {
+    let log_path = log_file
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(default_log_path);
+    let state = status::ConfigState::from_env(config);
+    let client = status_client(&state);
+    if !status::run_doctor(&state, &log_path, client.as_deref(), !no_turn_check).await? {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -1131,22 +1153,19 @@ async fn main() -> anyhow::Result<()> {
         let log_path = cli.log_file.clone().unwrap_or_else(default_log_path);
         return status_cli(json, cli.config.as_deref(), &log_path).await;
     }
+    if matches!(&cli.subcommand, Some(Subcommand::Setup)) {
+        return setup::run_cli_from_env(cli.config.as_deref()).await;
+    }
     if let Some(Subcommand::Doctor {
         no_turn_check,
         check_turn: _,
     }) = cli.subcommand
     {
-        let log_path = cli.log_file.clone().unwrap_or_else(default_log_path);
-        let state = status::ConfigState::from_env(cli.config.as_deref());
-        let client = status_client(&state);
-        if !status::run_doctor(&state, &log_path, client.as_deref(), !no_turn_check).await? {
-            std::process::exit(1);
-        }
-        return Ok(());
+        return doctor_cli(cli.config.as_deref(), cli.log_file.as_deref(), no_turn_check).await;
     }
-
-    // Config first: `[bridge] log_days` feeds the daily-rotating log writer.
-    let config_path = resolve_config_or_exit(&cli.config);
+    // `[bridge] log_days` feeds the daily-rotating log writer; an interactive
+    // first start with no valid config enters setup, while non-TTY fails fast.
+    let config_path = setup::ensure_startup_config_from_env(cli.config.as_deref()).await?;
     let mut cfg = config::load(&config_path)?;
     // ADR-0090 decision 5: one client is active per process. Resolve it once,
     // here — the resolved id is durable state (ticket #874), and folding its
@@ -1352,6 +1371,17 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Ticket #1387: `cola setup` is a top-level subcommand listed in help.
+    #[test]
+    fn setup_parses_and_is_listed_in_help() {
+        let parsed = Cli::try_parse_from(["cola", "setup"]).expect("setup parses");
+        assert!(matches!(parsed.subcommand, Some(Subcommand::Setup)));
+        let help = <Cli as clap::CommandFactory>::command()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("setup"), "top-level help lists setup: {help}");
     }
 
     /// Ticket #1386: `cola claim reset` parses as a subcommand (with `-y`) and
