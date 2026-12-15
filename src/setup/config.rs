@@ -102,7 +102,8 @@ pub(crate) fn malformed_message(path: &Path, detail: &str) -> String {
 }
 
 /// Write `app_id` / `app_secret` into `path`, preserving everything else.
-/// An existing malformed config is refused before any write.
+/// An existing malformed config is refused before any write, and the merged
+/// output is re-validated through the same parser/schema before it lands.
 pub(crate) fn write_credentials(path: &Path, app_id: &str, app_secret: &str) -> anyhow::Result<()> {
     if let ConfigState::Malformed(detail) = inspect(path) {
         anyhow::bail!("{}", malformed_message(path, &detail));
@@ -113,6 +114,14 @@ pub(crate) fn write_credentials(path: &Path, app_id: &str, app_secret: &str) -> 
         Err(error) => anyhow::bail!("读取配置 {} 失败：{error}", path.display()),
     };
     let merged = merge_credentials(content.as_deref(), app_id, app_secret);
+    match inspect_content(&merged) {
+        Ok(ConfigState::Existing(creds)) if creds.app_id == app_id && creds.app_secret == app_secret => {}
+        Ok(_) => anyhow::bail!("{}", malformed_message(path, "合并后的配置未包含预期的飞书凭证")),
+        Err(detail) => anyhow::bail!(
+            "{}",
+            malformed_message(path, &format!("合并后的配置无效：{detail}"))
+        ),
+    }
     write_0600_atomic(path, merged.as_bytes())
         .map_err(|error| anyhow::anyhow!("写入配置 {} 失败：{error}", path.display()))
 }
@@ -133,9 +142,8 @@ pub(crate) fn merge_credentials(content: Option<&str>, app_id: &str, app_secret:
             toml_string(app_secret)
         );
     }
-
     let lines: Vec<String> = existing.split_inclusive('\n').map(str::to_string).collect();
-    let Some((header_idx, section_end)) = find_feishu_section(&lines) else {
+    let Some(target) = locate_target(&lines) else {
         let mut out = existing.to_string();
         if !existing.ends_with('\n') {
             out.push_str(newline);
@@ -147,59 +155,139 @@ pub(crate) fn merge_credentials(content: Option<&str>, app_id: &str, app_secret:
         ));
         return out;
     };
+    merge_in_target(&lines, target, app_id, app_secret, newline)
+}
 
-    let mut app_id_idx = None;
-    let mut app_secret_idx = None;
-    for (idx, line) in lines.iter().enumerate().take(section_end).skip(header_idx + 1) {
-        let (body, _) = split_eol(line);
-        match assignment_key(body) {
-            Some("app_id") => app_id_idx = Some(idx),
-            Some("app_secret") => app_secret_idx = Some(idx),
+enum MergeTarget {
+    Section { header_idx: usize, section_end: usize },
+    Dotted { top_end: usize },
+}
+
+fn locate_target(lines: &[String]) -> Option<MergeTarget> {
+    if let Some((header_idx, section_end)) = find_feishu_section(lines) {
+        return Some(MergeTarget::Section {
+            header_idx,
+            section_end,
+        });
+    }
+    let top_end = lines
+        .iter()
+        .position(|line| {
+            let (body, _) = split_eol(line);
+            header_name(body).is_some()
+        })
+        .unwrap_or(lines.len());
+    let spans = assignment_spans(lines, 0, top_end);
+    spans
+        .iter()
+        .any(|span| dotted_key_name(&span.segments).is_some())
+        .then_some(MergeTarget::Dotted { top_end })
+}
+
+fn merge_in_target(
+    lines: &[String],
+    target: MergeTarget,
+    app_id: &str,
+    app_secret: &str,
+    newline: &str,
+) -> String {
+    let (scope_start, scope_end, insert_base, dotted) = match target {
+        MergeTarget::Section {
+            header_idx,
+            section_end,
+        } => (header_idx + 1, section_end, header_idx + 1, false),
+        MergeTarget::Dotted { top_end } => (0, top_end, top_end, true),
+    };
+    let spans = assignment_spans(lines, scope_start, scope_end);
+    let mut found_id = None;
+    let mut found_secret = None;
+    for span in spans {
+        let name = if dotted {
+            dotted_key_name(&span.segments)
+        } else {
+            section_key_name(&span.segments)
+        };
+        match name {
+            Some("app_id") => found_id = Some(span),
+            Some("app_secret") => found_secret = Some(span),
             _ => {}
         }
     }
-    let replacements = [
-        (app_id_idx, "app_id", app_id),
-        (app_secret_idx, "app_secret", app_secret),
-    ];
-    let missing: Vec<(&str, &str)> = replacements
-        .iter()
-        .filter(|(slot, _, _)| slot.is_none())
-        .map(|(_, key, value)| (*key, *value))
-        .collect();
+    let mut replacements = Vec::new();
+    let mut missing = Vec::new();
+    for (span, key, value) in [
+        (found_id, "app_id", app_id),
+        (found_secret, "app_secret", app_secret),
+    ] {
+        let output_key = if dotted {
+            format!("feishu.{key}")
+        } else {
+            key.to_string()
+        };
+        match span {
+            Some(span) => {
+                let line = replacement_line(lines, &span, &output_key, value);
+                let eol = split_eol(&lines[span.end]).1.to_string();
+                replacements.push(Replacement {
+                    start: span.start,
+                    end: span.end,
+                    line,
+                    eol,
+                });
+            }
+            None => missing.push((output_key, value)),
+        }
+    }
     let insert_at = if missing.is_empty() {
         None
     } else {
         Some(
-            [app_id_idx, app_secret_idx]
-                .into_iter()
-                .flatten()
+            replacements
+                .iter()
+                .map(|replacement| replacement.end + 1)
                 .max()
-                .map(|idx| idx + 1)
-                .unwrap_or(header_idx + 1),
+                .unwrap_or(insert_base),
         )
     };
+    render_merged(lines, &replacements, &missing, insert_at, newline)
+}
 
-    let mut out = String::with_capacity(existing.len() + 64);
-    for (idx, line) in lines.iter().enumerate() {
+struct Replacement {
+    start: usize,
+    end: usize,
+    line: String,
+    eol: String,
+}
+
+fn render_merged(
+    lines: &[String],
+    replacements: &[Replacement],
+    missing: &[(String, &str)],
+    insert_at: Option<usize>,
+    newline: &str,
+) -> String {
+    let mut out = String::new();
+    let mut idx = 0;
+    while idx < lines.len() {
         if insert_at == Some(idx) {
-            push_missing(&mut out, &missing, newline);
+            push_missing(&mut out, missing, newline);
         }
-        if let Some((_, key, value)) = replacements.iter().find(|(slot, _, _)| *slot == Some(idx)) {
-            let (body, eol) = split_eol(line);
-            out.push_str(&replace_assignment(body, key, value));
-            out.push_str(eol);
-        } else {
-            out.push_str(line);
+        if let Some(replacement) = replacements.iter().find(|replacement| replacement.start == idx) {
+            out.push_str(&replacement.line);
+            out.push_str(&replacement.eol);
+            idx = replacement.end + 1;
+            continue;
         }
+        out.push_str(&lines[idx]);
+        idx += 1;
     }
     if insert_at == Some(lines.len()) {
-        push_missing(&mut out, &missing, newline);
+        push_missing(&mut out, missing, newline);
     }
     out
 }
 
-fn push_missing(out: &mut String, missing: &[(&str, &str)], newline: &str) {
+fn push_missing(out: &mut String, missing: &[(String, &str)], newline: &str) {
     if missing.is_empty() {
         return;
     }
@@ -241,43 +329,277 @@ fn split_eol(line: &str) -> (&str, &str) {
 
 fn header_name(text: &str) -> Option<String> {
     let trimmed = text.trim_start();
-    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+    if !trimmed.starts_with('[') {
         return None;
     }
-    let end = trimmed.find(']')?;
-    let name = trimmed[1..end].trim();
-    let rest = trimmed[end + 1..].trim_start();
-    if !name.is_empty() && (rest.is_empty() || rest.starts_with('#')) {
-        Some(name.to_string())
-    } else {
-        None
+    if let Some(body) = trimmed.strip_prefix("[[") {
+        let end = body.find("]]")?;
+        let name = unquote_key(body[..end].trim())?;
+        let rest = body[end + 2..].trim_start();
+        return (!name.is_empty() && (rest.is_empty() || rest.starts_with('#'))).then_some(name);
     }
+    let body = &trimmed[1..];
+    let end = body.find(']')?;
+    let name = unquote_key(body[..end].trim())?;
+    let rest = body[end + 1..].trim_start();
+    (!name.is_empty() && (rest.is_empty() || rest.starts_with('#'))).then_some(name)
 }
 
-fn assignment_key(text: &str) -> Option<&str> {
-    let trimmed = text.trim_start();
-    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+fn unquote_key(text: &str) -> Option<String> {
+    if text.is_empty() {
         return None;
     }
-    let (key, _) = trimmed.split_once('=')?;
-    let key = key.trim();
-    match key {
-        "app_id" | "\"app_id\"" | "'app_id'" => Some("app_id"),
-        "app_secret" | "\"app_secret\"" | "'app_secret'" => Some("app_secret"),
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        return Some(text[1..text.len() - 1].to_string());
+    }
+    Some(text.to_string())
+}
+
+fn section_key_name(segments: &[String]) -> Option<&'static str> {
+    if segments.len() != 1 {
+        return None;
+    }
+    match segments[0].as_str() {
+        "app_id" => Some("app_id"),
+        "app_secret" => Some("app_secret"),
         _ => None,
     }
 }
 
-fn replace_assignment(body: &str, key: &str, value: &str) -> String {
+fn dotted_key_name(segments: &[String]) -> Option<&'static str> {
+    if segments.len() != 2 || segments[0] != "feishu" {
+        return None;
+    }
+    match segments[1].as_str() {
+        "app_id" => Some("app_id"),
+        "app_secret" => Some("app_secret"),
+        _ => None,
+    }
+}
+
+struct AssignmentSpan {
+    segments: Vec<String>,
+    start: usize,
+    end: usize,
+    value_start: usize,
+}
+
+fn assignment_spans(lines: &[String], region_start: usize, region_end: usize) -> Vec<AssignmentSpan> {
+    let mut spans = Vec::new();
+    let mut idx = region_start;
+    while idx < region_end {
+        let (body, _) = split_eol(&lines[idx]);
+        let trimmed = body.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            idx += 1;
+            continue;
+        }
+        let Some((segments, value_start)) = parse_assignment(body) else {
+            idx += 1;
+            continue;
+        };
+        let end = multiline_value_end(lines, idx, value_start).min(region_end.saturating_sub(1));
+        spans.push(AssignmentSpan {
+            segments,
+            start: idx,
+            end,
+            value_start,
+        });
+        idx = end + 1;
+    }
+    spans
+}
+
+fn parse_assignment(body: &str) -> Option<(Vec<String>, usize)> {
+    let eq = find_unquoted_eq(body)?;
+    let segments = split_dotted_key(&body[..eq])?;
+    Some((segments, eq + 1))
+}
+
+fn find_unquoted_eq(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escaped = false;
+    for (idx, byte) in bytes.iter().enumerate() {
+        if in_basic {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_basic = false;
+            }
+        } else if in_literal {
+            if *byte == b'\'' {
+                in_literal = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_basic = true,
+                b'\'' => in_literal = true,
+                b'=' => return Some(idx),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn split_dotted_key(text: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escaped = false;
+    while idx < bytes.len() {
+        let byte = bytes[idx];
+        if in_basic {
+            if escaped {
+                current.push(byte as char);
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_basic = false;
+                current.push('"');
+            } else {
+                current.push(byte as char);
+            }
+        } else if in_literal {
+            current.push(byte as char);
+            if byte == b'\'' {
+                in_literal = false;
+            }
+        } else {
+            match byte {
+                b'"' => {
+                    in_basic = true;
+                    current.push('"');
+                }
+                b'\'' => {
+                    in_literal = true;
+                    current.push('\'');
+                }
+                b'.' => {
+                    push_key_segment(&mut segments, &mut current)?;
+                }
+                b' ' | b'\t' => {}
+                _ => current.push(byte as char),
+            }
+        }
+        idx += 1;
+    }
+    push_key_segment(&mut segments, &mut current)?;
+    Some(segments)
+}
+
+fn push_key_segment(segments: &mut Vec<String>, current: &mut String) -> Option<()> {
+    let segment = unquote_key(current.trim())?;
+    if segment.is_empty() {
+        return None;
+    }
+    segments.push(segment);
+    current.clear();
+    Some(())
+}
+
+fn multiline_value_end(lines: &[String], start: usize, value_start: usize) -> usize {
+    let (body, _) = split_eol(&lines[start]);
+    let value = body[value_start..].trim_start();
+    if let Some(rest) = value.strip_prefix("\"\"\"") {
+        if find_triple_basic(rest).is_some() {
+            return start;
+        }
+        for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+            let (line, _) = split_eol(line);
+            if find_triple_basic(line).is_some() {
+                return idx;
+            }
+        }
+    } else if let Some(rest) = value.strip_prefix("'''") {
+        if rest.contains("'''") {
+            return start;
+        }
+        for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+            let (line, _) = split_eol(line);
+            if line.contains("'''") {
+                return idx;
+            }
+        }
+    }
+    start
+}
+
+/// Index of the first unescaped `"""` in `text`.
+fn find_triple_basic(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx + 3 <= bytes.len() {
+        if bytes[idx] == b'\\' {
+            idx += 2;
+            continue;
+        }
+        if bytes[idx] == b'"' && bytes[idx + 1] == b'"' && bytes[idx + 2] == b'"' {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn replacement_line(lines: &[String], span: &AssignmentSpan, key: &str, value: &str) -> String {
+    let (body, _) = split_eol(&lines[span.start]);
     let indent_len = body.len() - body.trim_start().len();
     let indent = &body[..indent_len];
-    let comment = trailing_comment(body);
+    let comment = assignment_comment(lines, span);
     let mut line = format!("{indent}{key} = {}", toml_string(value));
     if let Some(comment) = comment {
         line.push(' ');
-        line.push_str(comment);
+        line.push_str(&comment);
     }
     line
+}
+
+fn assignment_comment(lines: &[String], span: &AssignmentSpan) -> Option<String> {
+    let (start_body, _) = split_eol(&lines[span.start]);
+    let value = &start_body[span.value_start..];
+    let trimmed = value.trim_start();
+    if span.end != span.start {
+        let (end_body, _) = split_eol(&lines[span.end]);
+        return if trimmed.starts_with("\"\"\"") {
+            let close = find_triple_basic(end_body)?;
+            comment_after(end_body, close + 3)
+        } else if trimmed.starts_with("'''") {
+            let close = end_body.find("'''")?;
+            comment_after(end_body, close + 3)
+        } else {
+            trailing_comment(end_body).map(str::to_string)
+        };
+    }
+    let offset = span.value_start + (value.len() - trimmed.len());
+    for (delimiter, literal) in [("\"\"\"", false), ("'''", true)] {
+        if let Some(rest) = trimmed.strip_prefix(delimiter) {
+            let close = if literal {
+                rest.find(delimiter)
+            } else {
+                find_triple_basic(rest)
+            }?;
+            return comment_after(start_body, offset + 3 + close + 3);
+        }
+    }
+    trailing_comment(start_body).map(str::to_string)
+}
+
+fn comment_after(body: &str, index: usize) -> Option<String> {
+    let rest = body.get(index..)?.trim_start();
+    rest.starts_with('#').then(|| rest.trim().to_string())
 }
 
 /// The inline `# ...` comment after the value, when one exists outside a

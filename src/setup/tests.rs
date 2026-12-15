@@ -775,3 +775,105 @@ fn setup_paths_keep_the_home_layout_for_new_configs() {
     let paths = new_config_paths(&dir);
     assert_eq!(paths.config_path, dir.path().join("home").join(".cola/cola.toml"));
 }
+
+#[test]
+fn write_credentials_updates_a_quoted_feishu_section_header_without_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cola.toml");
+    let original =
+        "# keep\n[\"feishu\"]\napp_id = \"cli_old\"\napp_secret = \"old-secret\"\n\n[bridge]\nlog_days = 4\n";
+    std::fs::write(&path, original).unwrap();
+
+    config::write_credentials(&path, "cli_new", "new-secret").unwrap();
+
+    let updated = std::fs::read_to_string(&path).unwrap();
+    assert!(updated.contains("[\"feishu\"]"), "{updated}");
+    assert!(
+        !updated.contains("\n[feishu]\n"),
+        "no second table was added: {updated}"
+    );
+    assert!(updated.contains("# keep"), "{updated}");
+    assert!(updated.contains("[bridge]\nlog_days = 4"), "{updated}");
+    let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
+    assert_eq!(cfg.feishu.app_id, "cli_new");
+    assert_eq!(cfg.feishu.app_secret, "new-secret");
+}
+
+#[test]
+fn write_credentials_updates_and_completes_top_level_dotted_feishu_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cola.toml");
+    let original = "feishu.app_id = \"cli_old\"\nfeishu.app_secret = \"old-secret\"\n# keep\n[opencode]\nmodel = \"opencode/x\"\n";
+    std::fs::write(&path, original).unwrap();
+
+    config::write_credentials(&path, "cli_new", "new-secret").unwrap();
+    let updated = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !updated.contains("[feishu]"),
+        "no duplicate [feishu] table: {updated}"
+    );
+    assert!(updated.contains("feishu.app_id = \"cli_new\""), "{updated}");
+    assert!(
+        updated.contains("feishu.app_secret = \"new-secret\""),
+        "{updated}"
+    );
+    assert!(updated.contains("# keep"), "{updated}");
+    let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
+    assert_eq!(cfg.feishu.app_id, "cli_new");
+    assert_eq!(cfg.feishu.app_secret, "new-secret");
+    assert_eq!(cfg.opencode.model.as_deref(), Some("opencode/x"));
+
+    let partial = dir.path().join("partial.toml");
+    std::fs::write(&partial, "feishu.app_id = \"cli_old\"\n[bridge]\nlog_days = 6\n").unwrap();
+    config::write_credentials(&partial, "cli_new", "new-secret").unwrap();
+    let updated = std::fs::read_to_string(&partial).unwrap();
+    assert!(!updated.contains("[feishu]"), "{updated}");
+    let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
+    assert_eq!(cfg.feishu.app_id, "cli_new");
+    assert_eq!(cfg.feishu.app_secret, "new-secret");
+    assert_eq!(cfg.bridge.log_days, 6);
+}
+
+#[test]
+fn write_credentials_replaces_multiline_string_values_without_orphaning_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cola.toml");
+    let original = "[feishu]\napp_id = \"\"\"\ncli_old\"\"\" # keep id\napp_secret = '''\nold-secret'''\n\n# keep\n[bridge]\nlog_days = 5\n";
+    std::fs::write(&path, original).unwrap();
+
+    config::write_credentials(&path, "cli_new", "new-secret").unwrap();
+
+    let updated = std::fs::read_to_string(&path).unwrap();
+    assert!(updated.contains("# keep id"), "{updated}");
+    assert!(updated.contains("# keep"), "{updated}");
+    assert!(updated.contains("[bridge]\nlog_days = 5"), "{updated}");
+    assert!(!updated.contains("cli_old"), "{updated}");
+    assert!(!updated.contains("old-secret"), "{updated}");
+    let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
+    assert_eq!(cfg.feishu.app_id, "cli_new");
+    assert_eq!(cfg.feishu.app_secret, "new-secret");
+}
+
+#[test]
+fn write_credentials_refuses_an_unmergeable_valid_config_and_leaves_it_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cola.toml");
+    let original =
+        "feishu = { app_id = \"cli_old\", app_secret = \"old-secret\" }\n\n[bridge]\nlog_days = 7\n";
+    std::fs::write(&path, original).unwrap();
+
+    let error = config::write_credentials(&path, "cli_new", "new-secret").unwrap_err();
+
+    assert!(error.to_string().contains("cola config validate"), "{error}");
+    assert!(error.to_string().contains("未改写该文件"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["cola.toml".to_string()],
+        "no temp file left: {names:?}"
+    );
+}
