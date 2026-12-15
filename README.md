@@ -85,10 +85,12 @@ publish it yet — the event subscription in step 4 needs cola running first.
 
 1. Enable the **bot capability** (应用能力 → 机器人) — required before the app can
    join chats or send anything.
-2. Grant these three scopes (权限管理) and you are done:
+2. Grant these four scopes (权限管理) to start — `cola doctor` checks the full
+   set below and points at any missing scope:
    - `im:message` — send, reply to and update cards; read quotes and images
    - `im:message:send_as_bot` — send as the bot
    - `im:message.p2p_msg:readonly` — receive DMs
+   - `application:application:self_manage` — let `cola doctor` read back the app's scopes, events, callbacks and publish state
 
    Add `im:message.group_at_msg:readonly` only if the bot should answer in
    group chats — Feishu pushes a group message only when it @-mentions the bot.
@@ -96,7 +98,7 @@ publish it yet — the event subscription in step 4 needs cola running first.
    below.
 
 <details>
-<summary>Optional extras: group chats, names and Instant Reminder</summary>
+<summary>Full scope list: group chats, names, doctor self-check and Instant Reminder</summary>
 
 | Scope | What cola uses it for | If missing |
 | --- | --- | --- |
@@ -107,6 +109,7 @@ publish it yet — the event subscription in step 4 needs cola running first.
 | `im:chat:readonly` | chat display names (`/attach` rejection card, `/switch` cards) | raw chat ids instead of names |
 | `contact:contact.base:readonly` | authorizes the contact API call | user names unavailable |
 | `contact:user.base:readonly` | returns the user's `name` field | completion notices lose the @name |
+| `application:application:self_manage` | lets `cola doctor` read back the app's scopes, events, callbacks and publish state | doctor cannot self-check the app and points to `cola setup` |
 | `im:datasync.feed_card.time_sensitive:write` | *(optional)* Feishu Instant Reminder — pin a chat while a permission or question waits (`[bridge] instant_reminder`, off by default) | pinning is skipped, everything else works |
 
 Missing scopes degrade features instead of crashing cola. The [user

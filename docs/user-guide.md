@@ -132,6 +132,7 @@ precondition for the message and resource APIs.
 | `im:chat:readonly` | 获取群组信息 | chat display names (`/attach` rejection card, `/switch` cards) | raw chat ids instead of names |
 | `contact:contact.base:readonly` | 获取通讯录基本信息 | authorizes the contact API call | user names unavailable |
 | `contact:user.base:readonly` | 获取用户基本信息 | returns the user's `name` field | completion notices lose the @name |
+| `application:application:self_manage` | 管理应用自身资源 | lets `cola doctor` read back the app's scopes, events, callbacks and publish state | doctor cannot self-check the app state and points to `cola setup` |
 | `im:datasync.feed_card.time_sensitive:write` | 设置即时提醒 (`time_sensitive`) — optional | Instant Reminder: pin the Chat or Topic while a permission/question waits (`[bridge] instant_reminder`, off by default) | pinning is skipped (one log line); everything else keeps working |
 
 Notes:
@@ -859,7 +860,10 @@ object carries the client-scoped rows and the existing keys are unchanged.
 `cola doctor` runs the checks a support request needs — config parse, Feishu
 credentials, the client binary and runtime, the singleton lock, the log path,
 and the autostart binary path — each with a ✅/⚠️/❌ mark and a summary, and exits
-non-zero when a check fails. For an OpenCode client it probes the shared server
+non-zero when a check fails. For Feishu it also reads back the app's scopes,
+tenant grants, event subscription, callbacks and publish/approval state, naming
+each missing item and pointing to `cola setup`; a pending admin approval is a
+warning (待审批), not a failure. For an OpenCode client it probes the shared server
 as before; for a Codex client it reports the app-server daemon, whether your own
 client is attached to it, and whether the runtime advertises the expected
 surface. Attachment is proven from the client process's socket evidence where
