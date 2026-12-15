@@ -67,6 +67,7 @@ infer = "0.22"
 libc = "0.2"
 jiff = "1"
 flate2 = "1"
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # `start_paused` for timeout tests without wall-clock waits (`full` does not

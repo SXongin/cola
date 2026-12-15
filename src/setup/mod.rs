@@ -310,7 +310,8 @@ async fn plan_existing(readback: &dyn SetupReadback, creds: &FeishuConfig) -> an
             };
             let missing = missing_items(&info, version.as_ref());
             if !missing.is_empty() {
-                let options = DeviceFlowOptions::update(app_id).with_addons(Some(missing.to_addons()));
+                let options =
+                    DeviceFlowOptions::update(app_id).with_addons(Some(update_addons(&info, &missing)));
                 return Ok(ExistingPlan::Update(options));
             }
             let readiness = match fetch_snapshot(readback, creds, &app_id).await {
@@ -342,10 +343,22 @@ impl MissingItems {
     fn is_empty(&self) -> bool {
         self.scopes.is_empty() && self.events.is_empty() && self.callbacks.is_empty()
     }
+}
 
-    fn to_addons(&self) -> serde_json::Value {
-        manifest::addons_for(&self.scopes, &self.events, &self.callbacks)
-    }
+/// Update-mode `addons`: the required items the app lacks plus any optional
+/// scope it lacks. Optional scopes join only an update already under way, so a
+/// complete app still reports ready while `cola doctor`'s optional-scope hint
+/// has a repair path.
+fn update_addons(app: &AppInfo, missing: &MissingItems) -> serde_json::Value {
+    let mut scopes = missing.scopes.clone();
+    scopes.extend(
+        manifest::SCOPES
+            .iter()
+            .filter(|scope| scope.optional)
+            .map(|scope| scope.name)
+            .filter(|scope| !app.scopes.iter().any(|actual| actual == scope)),
+    );
+    manifest::addons_for(&scopes, &missing.events, &missing.callbacks)
 }
 
 fn missing_items(app: &AppInfo, version: Option<&AppVersionInfo>) -> MissingItems {
@@ -504,6 +517,35 @@ pub(crate) fn render_readiness(readiness: &Readiness, app_id: &str) -> String {
     }
 }
 
+/// Render `url` as a terminal QR symbol. A construction failure stays the
+/// caller's to report: the link remains the authoritative instruction.
+fn render_terminal_qr(url: &str) -> Result<String, qrcode::types::QrError> {
+    use qrcode::QrCode;
+    use qrcode::render::unicode;
+
+    let code = QrCode::new(url.as_bytes())?;
+    Ok(code
+        .render::<unicode::Dense1x2>()
+        .dark_color(unicode::Dense1x2::Light)
+        .light_color(unicode::Dense1x2::Dark)
+        .build())
+}
+
+/// The verification prompt: an interactive terminal gets a scannable QR block,
+/// a non-interactive one only the link, so redirected output never carries a
+/// drawn code.
+fn verification_display(url: &str, interactive: bool) -> String {
+    if !interactive {
+        return format!("请在浏览器打开以下验证链接，并在飞书中确认：\n{url}");
+    }
+    let mut display = format!("请在浏览器打开以下链接，并在飞书中确认应用配置：\n{url}");
+    match render_terminal_qr(url) {
+        Ok(qr) => display.push_str(&format!("\n\n{qr}")),
+        Err(error) => display.push_str(&format!("\n⚠️ 无法生成二维码（{error}），请直接使用上方链接。")),
+    }
+    display
+}
+
 async fn bind_and_persist(
     paths: SetupPaths,
     options: DeviceFlowOptions,
@@ -519,12 +561,7 @@ async fn bind_and_persist(
         );
     }
     let mut flow = DeviceFlow::begin(transport, options).await?;
-    if interactive {
-        println!("请在浏览器打开以下链接，并在飞书中确认应用配置：");
-    } else {
-        println!("请在浏览器打开以下验证链接，并在飞书中确认：");
-    }
-    println!("{}", flow.verification_url());
+    println!("{}", verification_display(flow.verification_url(), interactive));
     let creds = flow.wait(transport).await?;
 
     let access_path = config::access_file_path(&paths.config_path, &paths.home);
