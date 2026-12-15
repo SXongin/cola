@@ -82,6 +82,11 @@ enum Subcommand {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+    /// Reissue the Host Claim on this machine (ADR-0132).
+    Claim {
+        #[command(subcommand)]
+        action: ClaimAction,
+    },
     /// Print a one-shot snapshot of the cola installation: run state, autostart,
     /// claim, config/log paths, and the shared OpenCode server (ADR-0081).
     Status {
@@ -144,6 +149,19 @@ enum Subcommand {
     },
     /// Print cola's version and build provenance (same as `--version`).
     Version,
+}
+
+/// Machine-local Host Claim administration (ADR-0132).
+#[derive(clap::Subcommand)]
+enum ClaimAction {
+    /// Return the Access List to unclaimed and make a fresh Claim Code
+    /// available. A running instance is restarted through `cola restart` so it
+    /// starts unclaimed and prints the new code; otherwise the next start does.
+    Reset {
+        /// Skip the confirmation prompt. A non-TTY run never prompts.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 /// The default append log file, used when `--log-file` is not given.
@@ -794,6 +812,71 @@ fn report_restart(confirmed: bool) -> anyhow::Result<()> {
     }
 }
 
+/// Result of one `cola claim reset` attempt. Kept separate from the CLI so the
+/// running/not-running branch is testable without a live daemon.
+#[derive(Debug, PartialEq, Eq)]
+struct ClaimResetOutcome {
+    cleared: bool,
+    restarted: bool,
+}
+
+/// `cola claim reset` (ADR-0132): clear the Host from the Access List and, when
+/// a daemon holds the lock, restart it through the existing restart mechanism
+/// so the replacement starts unclaimed and prints a fresh Claim Code. Without a
+/// running daemon the next normal start prints it. The reset happens before any
+/// restart so an unsupported-version refusal can never disturb a running
+/// instance.
+fn claim_reset_at(
+    access_path: &std::path::Path,
+    running_pid: Option<i32>,
+    restart: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<ClaimResetOutcome> {
+    let mut list = bridge::access::AccessList::load(access_path);
+    let cleared = list.reset()?;
+    let restarted = if running_pid.is_some() {
+        restart()?;
+        true
+    } else {
+        false
+    };
+    Ok(ClaimResetOutcome { cleared, restarted })
+}
+
+fn confirm_claim_reset(running_pid: Option<i32>) -> anyhow::Result<bool> {
+    let prompt = match running_pid {
+        Some(pid) => format!(
+            "⚠️ 重置机主认领并重启运行中的 cola (PID {pid})？旧机主将失去访问，新认领码写入启动日志。[y/N] "
+        ),
+        None => "⚠️ 重置机主认领？旧机主将失去访问，下次启动时打印新的认领码。[y/N] ".to_string(),
+    };
+    confirm(&prompt)
+}
+
+fn claim_cli(action: ClaimAction, explicit_config: &Option<String>) -> anyhow::Result<()> {
+    let config_path = resolve_config_or_exit(explicit_config);
+    let cfg = config::load(&config_path)?;
+    match action {
+        ClaimAction::Reset { yes } => claim_reset_cli(&cfg.bridge.access_file, yes),
+    }
+}
+
+fn claim_reset_cli(access_path: &std::path::Path, assume_yes: bool) -> anyhow::Result<()> {
+    let running = running_daemon_pid();
+    if !assume_yes && std::io::stdin().is_terminal() && !confirm_claim_reset(running)? {
+        println!("已取消。");
+        return Ok(());
+    }
+    let outcome = claim_reset_at(access_path, running, || restart_cli(true))?;
+    if outcome.restarted {
+        println!("机主认领已重置并重启 cola；新的认领码已写入启动日志（用 `cola logs -n 100` 查看）。");
+    } else if outcome.cleared {
+        println!("机主认领已重置；下次启动 cola 时会打印新的认领码。");
+    } else {
+        println!("机主认领已是未认领状态；下次启动 cola 时会打印认领码。");
+    }
+    Ok(())
+}
+
 /// Whether `program` can be spawned: an existing file, or a bare name (no path
 /// separator) that some `PATH` entry resolves. A path with a separator that does
 /// not exist is not spawnable — the guard that keeps `cola restart` from
@@ -999,7 +1082,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Print the version before any config/log/lock machinery (ADR-0027): a
     // version query must work even for a bot whose config is broken.
-    if cli.version {
+    if cli.version || matches!(cli.subcommand.as_ref(), Some(Subcommand::Version)) {
         println!("{}", version::display_version());
         return Ok(());
     }
@@ -1018,11 +1101,6 @@ async fn main() -> anyhow::Result<()> {
     // must work on a bot whose config is broken (ADR-0039).
     if let Some(Subcommand::Stop { yes }) = cli.subcommand {
         return stop_cli(yes);
-    }
-    // `cola version` mirrors `--version` as a subcommand for symmetry.
-    if let Some(Subcommand::Version) = cli.subcommand {
-        println!("{}", version::display_version());
-        return Ok(());
     }
     // Shell completions are pure when printed; `--install` writes only into the
     // invoking user's own completion directory. Either way: no config, no lock.
@@ -1045,6 +1123,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(Subcommand::Restart { yes }) = cli.subcommand {
         return restart_cli(yes);
+    }
+    if let Some(Subcommand::Claim { action }) = cli.subcommand {
+        return claim_cli(action, &cli.config);
     }
     if let Some(Subcommand::Status { json }) = cli.subcommand {
         let log_path = cli.log_file.clone().unwrap_or_else(default_log_path);
@@ -1271,6 +1352,104 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Ticket #1386: `cola claim reset` parses as a subcommand (with `-y`) and
+    /// the `claim` group is discoverable in `cola --help`.
+    #[test]
+    fn claim_reset_parses_and_is_listed_in_help() {
+        let plain = Cli::try_parse_from(["cola", "claim", "reset"]).expect("claim reset parses");
+        assert!(matches!(
+            plain.subcommand,
+            Some(Subcommand::Claim {
+                action: ClaimAction::Reset { yes: false },
+            })
+        ));
+
+        let yes = Cli::try_parse_from(["cola", "claim", "reset", "-y"]).expect("-y parses");
+        assert!(matches!(
+            yes.subcommand,
+            Some(Subcommand::Claim {
+                action: ClaimAction::Reset { yes: true },
+            })
+        ));
+
+        let help = <Cli as clap::CommandFactory>::command()
+            .render_long_help()
+            .to_string();
+        assert!(
+            help.contains("claim"),
+            "top-level help lists the claim group: {help}"
+        );
+    }
+
+    #[test]
+    fn claim_reset_restarts_when_a_daemon_is_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.json");
+        let mut list = crate::bridge::access::AccessList::load(&path);
+        assert!(list.claim("ou_alice").unwrap());
+
+        let mut restarted = false;
+        let outcome = claim_reset_at(&path, Some(4242), || {
+            restarted = true;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            ClaimResetOutcome {
+                cleared: true,
+                restarted: true,
+            }
+        );
+        assert!(restarted, "a running daemon must be restarted");
+        assert_eq!(crate::bridge::access::AccessList::load(&path).host(), None);
+    }
+
+    #[test]
+    fn claim_reset_does_not_restart_when_no_daemon_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.json");
+        let mut list = crate::bridge::access::AccessList::load(&path);
+        assert!(list.claim("ou_alice").unwrap());
+
+        let mut restarted = false;
+        let outcome = claim_reset_at(&path, None, || {
+            restarted = true;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            ClaimResetOutcome {
+                cleared: true,
+                restarted: false,
+            }
+        );
+        assert!(!restarted, "without a running daemon restart must not be invoked");
+        assert_eq!(crate::bridge::access::AccessList::load(&path).host(), None);
+    }
+
+    #[test]
+    fn claim_reset_refusal_does_not_restart_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.json");
+        let raw = r#"{"version":3,"host":"ou_alice"}"#;
+        std::fs::write(&path, raw).unwrap();
+
+        let mut restarted = false;
+        let error = claim_reset_at(&path, Some(4242), || {
+            restarted = true;
+            Ok(())
+        })
+        .expect_err("an unsupported version must be refused");
+
+        assert!(error.to_string().contains("unsupported"), "got: {error}");
+        assert!(!restarted, "a refused reset must not touch the running daemon");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
     }
 
     /// The named-active-client regression (#872/#875): `cola status`/`doctor`

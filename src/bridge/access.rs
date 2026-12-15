@@ -121,18 +121,37 @@ impl AccessList {
     /// before the in-memory state flips, so a failed write leaves the list
     /// unclaimed rather than in-memory-claimed with nothing on disk.
     pub fn claim(&mut self, open_id: &str) -> crate::error::Result<bool> {
-        if let Some(declared) = self.unsupported.as_deref() {
-            return Err(crate::error::BridgeError::State(format!(
-                "{} declares unsupported format version {declared}; refusing to overwrite it with a claim",
-                self.path.display()
-            )));
-        }
+        self.ensure_supported("a claim")?;
         if self.host.is_some() {
             return Ok(false);
         }
         self.persist(Some(open_id))?;
         self.host = Some(open_id.to_string());
         Ok(true)
+    }
+
+    /// Return the list to unclaimed and persist it atomically (ADR-0132).
+    /// Returns whether a Host was cleared. An unsupported declared version is
+    /// refused untouched, and the write precedes clearing memory so a failed
+    /// persist leaves the claimed state intact.
+    pub fn reset(&mut self) -> crate::error::Result<bool> {
+        self.ensure_supported("a reset")?;
+        if self.host.is_none() {
+            return Ok(false);
+        }
+        self.persist(None)?;
+        self.host = None;
+        Ok(true)
+    }
+
+    fn ensure_supported(&self, action: &str) -> crate::error::Result<()> {
+        if let Some(declared) = self.unsupported.as_deref() {
+            return Err(crate::error::BridgeError::State(format!(
+                "{} declares unsupported format version {declared}; refusing to overwrite it with {action}",
+                self.path.display()
+            )));
+        }
+        Ok(())
     }
 
     fn persist(&self, host: Option<&str>) -> crate::error::Result<()> {
@@ -352,6 +371,116 @@ mod tests {
         assert_eq!(claim_code_of("hello"), None);
     }
 
+    #[test]
+    fn reset_from_claimed_clears_the_host_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.json");
+        let mut list = AccessList::load(&path);
+        assert!(list.claim("ou_alice").unwrap());
+
+        assert!(list.reset().unwrap(), "a claimed list reports the clear");
+        assert_eq!(list.host(), None);
+        assert!(!list.is_claimed());
+        let reloaded = AccessList::load(&path);
+        assert_eq!(reloaded.host(), None, "the old Host must not survive a reload");
+        assert!(
+            !std::fs::read_to_string(&path).unwrap().contains("ou_alice"),
+            "the on-disk record must carry no stale Host entry"
+        );
+    }
+
+    #[test]
+    fn reset_from_unclaimed_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.json");
+        let mut list = AccessList::load(&path);
+        assert!(!list.reset().unwrap());
+        assert!(!path.exists(), "an absent unclaimed file stays absent");
+    }
+
+    #[test]
+    fn failed_reset_persist_preserves_the_claimed_state() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state");
+        let path = dir.join("access.json");
+        let mut list = AccessList::load(&path);
+        assert!(list.claim("ou_alice").unwrap());
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        // Make creating the sibling temp file fail: move the directory aside
+        // and leave a regular file where the parent directory was.
+        let moved = root.path().join("moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::write(&dir, "not a directory").unwrap();
+
+        assert!(list.reset().is_err(), "the persist must fail");
+        assert_eq!(
+            list.host(),
+            Some("ou_alice"),
+            "a failed write must leave the in-memory Host unchanged"
+        );
+        assert_eq!(
+            std::fs::read_to_string(moved.join("access.json")).unwrap(),
+            before,
+            "the on-disk record must be unchanged"
+        );
+    }
+
+    #[test]
+    fn after_reset_the_old_host_is_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.json");
+        let mut list = AccessList::load(&path);
+        assert!(list.claim("ou_alice").unwrap());
+        assert!(list.reset().unwrap());
+
+        let mut access = Access::new(path);
+        assert_eq!(
+            access.decide(Some("ou_alice"), true, "hi"),
+            Decision::Deny(DenyReason::Unclaimed),
+            "the old Host must be denied by the new unclaimed instance"
+        );
+        let code = access.claim_code().expect("reset mints a fresh code").to_string();
+        assert_eq!(
+            access.decide(Some("ou_bob"), true, &format!("/claim {code}")),
+            Decision::Claim
+        );
+        assert!(access.claim("ou_bob").unwrap());
+        assert_eq!(
+            access.decide(Some("ou_alice"), true, "hi"),
+            Decision::Deny(DenyReason::NotHost),
+            "the old Host stays denied after the replacement claims"
+        );
+    }
+
+    #[test]
+    fn after_reset_a_new_principal_can_claim_and_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.json");
+        let mut list = AccessList::load(&path);
+        assert!(list.claim("ou_alice").unwrap());
+        assert!(list.reset().unwrap());
+
+        let mut access = Access::new(path);
+        let code = access.claim_code().unwrap().to_string();
+        assert_eq!(
+            access.decide(Some("ou_bob"), false, &format!("/claim {code}")),
+            Decision::Deny(DenyReason::Unclaimed),
+            "a group chat still cannot claim"
+        );
+        assert_eq!(
+            access.decide(Some("ou_bob"), true, &format!("/claim {code}")),
+            Decision::Claim
+        );
+        assert!(access.claim("ou_bob").unwrap());
+        assert_eq!(access.claim_code(), None, "a successful Claim retires the code");
+        assert_eq!(access.decide(Some("ou_bob"), true, "hi"), Decision::Allow);
+        assert_eq!(
+            AccessList::load(&dir.path().join("access.json")).host(),
+            Some("ou_bob")
+        );
+    }
+
     /// ADR-0091: an unsupported declared version is sticky. The process offers
     /// no claim code, a claim refuses, and the file's bytes are never replaced.
     #[test]
@@ -369,6 +498,32 @@ mod tests {
             let error = access
                 .claim("ou_alice")
                 .expect_err("a claim must refuse the unsupported file");
+            assert!(
+                error.to_string().contains("unsupported"),
+                "the refusal names the reason: {error}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                raw,
+                "the refused file is untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_refuses_an_unsupported_version_untouched() {
+        for raw in [
+            r#"{"version":3,"host":"ou_alice"}"#,
+            r#"{"version":2,"version":1,"host":"ou_alice"}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("access.json");
+            std::fs::write(&path, raw).unwrap();
+
+            let mut list = AccessList::load(&path);
+            let error = list
+                .reset()
+                .expect_err("a reset must refuse the unsupported file");
             assert!(
                 error.to_string().contains("unsupported"),
                 "the refusal names the reason: {error}"
