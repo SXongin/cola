@@ -1005,6 +1005,16 @@ fn ensure_daemon_uses_config(
     environ: Option<&[String]>,
     cli_config: &std::path::Path,
 ) -> anyhow::Result<()> {
+    ensure_daemon_uses_config_for(pid, target, environ, cli_config, "cola claim reset")
+}
+
+fn ensure_daemon_uses_config_for(
+    pid: i32,
+    target: &RestartTarget,
+    environ: Option<&[String]>,
+    cli_config: &std::path::Path,
+    action: &str,
+) -> anyhow::Result<()> {
     let fallback_home = dirs::home_dir();
     let daemon_path = daemon_config_path(
         pid,
@@ -1016,13 +1026,27 @@ fn ensure_daemon_uses_config(
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     if normalize_config_path(cli_config, &cwd) != normalize_config_path(&daemon_path, &cwd) {
         anyhow::bail!(
-            "`cola claim reset` 使用配置文件 {}，但运行中的 cola (PID {pid}) 使用 {}；\
+            "`{action}` 使用配置文件 {}，但运行中的 cola (PID {pid}) 使用 {}；\
              请使用与该实例相同的 `--config`/工作目录再试，或先 `cola stop` 再操作。",
             cli_config.display(),
             daemon_path.display()
         );
     }
     Ok(())
+}
+
+/// Resolve a running daemon's working directory for a command that must agree
+/// with that daemon about a relative path, after proving it loaded `cli_config`.
+pub(crate) fn daemon_cwd_using_config(
+    pid: i32,
+    cli_config: &std::path::Path,
+    action: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    let target = read_restart_target(pid);
+    let cwd = require_daemon_cwd(pid, &target)?;
+    let environ = process::environ(pid);
+    ensure_daemon_uses_config_for(pid, &target, environ.as_deref(), cli_config, action)?;
+    Ok(cwd)
 }
 
 fn require_daemon_cwd(pid: i32, target: &RestartTarget) -> anyhow::Result<std::path::PathBuf> {

@@ -398,7 +398,7 @@ async fn setup_plans_update_with_client_id_and_only_the_missing_manifest_items()
         grants: Ok(all_grants()),
     };
 
-    let SetupPlan::Update(options) = plan_setup(&paths, &readback).await.unwrap() else {
+    let SetupPlan::Update { options, .. } = plan_setup(&paths, &readback).await.unwrap() else {
         panic!("a config missing manifest items must plan an update");
     };
     assert_eq!(
@@ -445,7 +445,7 @@ async fn setup_does_not_re_add_an_optional_scope_the_app_already_has() {
         grants: Ok(all_grants()),
     };
 
-    let SetupPlan::Update(options) = plan_setup(&paths, &readback).await.unwrap() else {
+    let SetupPlan::Update { options, .. } = plan_setup(&paths, &readback).await.unwrap() else {
         panic!("a config missing a required scope must plan an update");
     };
     let addons = options.addons.expect("update addons");
@@ -525,7 +525,7 @@ async fn setup_requests_only_the_known_missing_self_manage_scope_without_readbac
         message: "no permission".to_string(),
     });
 
-    let SetupPlan::Update(options) = plan_setup(&paths, &readback).await.unwrap() else {
+    let SetupPlan::Update { options, .. } = plan_setup(&paths, &readback).await.unwrap() else {
         panic!("a missing self-read permission still needs an update link");
     };
     let addons = options.addons.as_ref().expect("update addons");
@@ -572,7 +572,7 @@ async fn setup_does_not_fabricate_events_when_version_readback_fails() {
         grants: Ok(all_grants()),
     };
 
-    let SetupPlan::Update(options) = plan_setup(&paths, &readback).await.unwrap() else {
+    let SetupPlan::Update { options, .. } = plan_setup(&paths, &readback).await.unwrap() else {
         panic!("known missing scopes still produce an incremental update");
     };
     let addons = options.addons.as_ref().expect("update addons");
@@ -1108,7 +1108,7 @@ async fn setup_update_with_inline_table_config_persists_credentials_without_dead
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     let path = dir.path().join("cola.toml");
-    let original = "# head\nfeishu = { app_id = \"cli_existing\", app_secret = \"old-secret\", note = \"keep\" }\n\n[bridge]\nlog_days = 5\n";
+    let original = "# head\nfeishu = { app_id = \"cli_existing\", app_secret = \"stable-secret\", note = \"keep\" }\n\n[bridge]\nlog_days = 5\n";
     std::fs::write(&path, original).unwrap();
     let mut info = full_app_info();
     info.scopes.retain(|scope| scope != "im:chat:readonly");
@@ -1120,7 +1120,7 @@ async fn setup_update_with_inline_table_config_persists_credentials_without_dead
     };
     let transport = FakeTransport::new(vec![
         reply(200, begin_body(r#","interval":5"#)),
-        reply(200, success_body("cli_existing", "new-secret", "ou_scan")),
+        reply(200, success_body("cli_existing", "stable-secret", "ou_scan")),
     ]);
     let mut confirm = |_prompt: &str| panic!("non-interactive setup must never prompt");
 
@@ -1140,10 +1140,9 @@ async fn setup_update_with_inline_table_config_persists_credentials_without_dead
     assert!(updated.contains("# head"), "{updated}");
     assert!(updated.contains("note = \"keep\""), "{updated}");
     assert!(updated.contains("[bridge]\nlog_days = 5"), "{updated}");
-    assert!(!updated.contains("old-secret"), "{updated}");
     let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
     assert_eq!(cfg.feishu.app_id, "cli_existing");
-    assert_eq!(cfg.feishu.app_secret, "new-secret");
+    assert_eq!(cfg.feishu.app_secret, "stable-secret");
 }
 
 #[tokio::test]
@@ -1176,4 +1175,120 @@ async fn setup_refuses_ready_when_snapshot_readback_fails_and_leaves_config_and_
     );
     let access = crate::bridge::access::AccessList::load_read_only(&access_path);
     assert_eq!(access.host(), Some("ou_old"), "host must be untouched");
+}
+
+fn update_readback() -> FakeReadback {
+    let mut info = full_app_info();
+    info.scopes.retain(|scope| scope != "im:chat:readonly");
+    info.online_version_id = Some("oav_missing".to_string());
+    FakeReadback {
+        info: Ok(info),
+        versions: HashMap::from([("oav_missing".to_string(), Ok(version(1, manifest::EVENTS)))]),
+        grants: Ok(all_grants()),
+    }
+}
+
+#[tokio::test]
+async fn setup_update_accepts_an_unchanged_secret_and_writes_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_existing", "stable-secret");
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_existing", "stable-secret", "ou_scan")),
+    ]);
+    let readback = update_readback();
+    let mut confirm = |_prompt: &str| panic!("non-interactive update must not prompt");
+
+    let outcome = perform_setup(paths.clone(), false, &transport, &readback, &mut confirm)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.config_path, paths.config_path);
+    assert_eq!(transport.calls().len(), 2, "begin then poll");
+    let updated = std::fs::read_to_string(&paths.config_path).unwrap();
+    let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
+    assert_eq!(cfg.feishu.app_id, "cli_existing");
+    assert_eq!(cfg.feishu.app_secret, "stable-secret");
+}
+
+#[tokio::test]
+async fn setup_update_refuses_a_rotated_secret_without_mutating_config_or_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_existing", "original-secret");
+    let original = std::fs::read_to_string(&paths.config_path).unwrap();
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_existing", "rotated-secret", "ou_scan")),
+    ]);
+    let readback = update_readback();
+    let mut confirm = |_prompt: &str| panic!("a rotated secret must be refused before the host prompt");
+
+    let error = perform_setup(paths.clone(), true, &transport, &readback, &mut confirm)
+        .await
+        .unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains("轮换"), "{message}");
+    assert!(message.contains("client_secret"), "{message}");
+    assert!(message.contains("未改写"), "{message}");
+    assert!(!message.contains("original-secret"), "{message}");
+    assert!(!message.contains("rotated-secret"), "{message}");
+    assert_eq!(transport.calls().len(), 2, "begin then poll");
+    assert_eq!(
+        std::fs::read_to_string(&paths.config_path).unwrap(),
+        original,
+        "a rotated secret must leave the config byte-identical"
+    );
+    let access_path = crate::state::StateLayout::for_home(&paths.home).access_file();
+    assert!(
+        !access_path.exists(),
+        "a rotated secret must not write a Host Claim"
+    );
+}
+
+#[test]
+fn setup_claim_resolves_a_relative_access_file_against_the_daemon_cwd() {
+    use crate::feishu::device_flow::UserInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon_cwd = dir.path().join("daemon");
+    let cli_cwd = dir.path().join("cli");
+    for cwd in [&daemon_cwd, &cli_cwd] {
+        std::fs::create_dir_all(cwd.join("state")).unwrap();
+    }
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let config_path = dir.path().join("shared-cola.toml");
+    std::fs::write(
+        &config_path,
+        "[feishu]\napp_id = \"cli_existing\"\napp_secret = \"s\"\n[bridge]\naccess_file = \"state/access.json\"\n",
+    )
+    .unwrap();
+    let paths = SetupPaths::new(config_path, home);
+    let configured = config::access_file_path(&paths.config_path, &paths.home);
+    assert_eq!(configured, std::path::PathBuf::from("state/access.json"));
+    let resolved = super::resolve_claim_access_path_for(&configured, Some(&daemon_cwd));
+    assert_eq!(resolved, daemon_cwd.join("state/access.json"));
+
+    let cli_access = cli_cwd.join("state/access.json");
+    let mut cli_list = crate::bridge::access::AccessList::load(&cli_access);
+    assert!(cli_list.claim("ou_cli").unwrap());
+
+    let scanner = UserInfo {
+        open_id: Some("ou_scan".to_string()),
+        tenant_brand: Some("feishu".to_string()),
+    };
+    let mut confirm = |_prompt: &str| Ok(true);
+    let plan = super::plan_host_claim(&resolved, Some(&scanner), true, &mut confirm).unwrap();
+    let outcome = super::apply_host_claim(&resolved, plan).unwrap();
+
+    assert_eq!(outcome, HostClaimOutcome::Claimed("ou_scan".to_string()));
+    let daemon_list = crate::bridge::access::AccessList::load_read_only(&resolved);
+    assert_eq!(daemon_list.host(), Some("ou_scan"));
+    let cli_list = crate::bridge::access::AccessList::load_read_only(&cli_access);
+    assert_eq!(
+        cli_list.host(),
+        Some("ou_cli"),
+        "the CLI-side Access List must stay untouched"
+    );
 }

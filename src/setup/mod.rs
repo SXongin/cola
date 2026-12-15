@@ -223,8 +223,14 @@ fn require_ready_or_report(outcome: SetupOutcome) -> anyhow::Result<SetupOutcome
 #[derive(Debug, Clone)]
 enum SetupPlan {
     Create(DeviceFlowOptions),
-    Update(DeviceFlowOptions),
-    Ready { app_id: String, readiness: Readiness },
+    Update {
+        options: DeviceFlowOptions,
+        configured_secret: String,
+    },
+    Ready {
+        app_id: String,
+        readiness: Readiness,
+    },
 }
 
 async fn plan_setup(paths: &SetupPaths, readback: &dyn SetupReadback) -> anyhow::Result<SetupPlan> {
@@ -233,7 +239,10 @@ async fn plan_setup(paths: &SetupPaths, readback: &dyn SetupReadback) -> anyhow:
             anyhow::bail!("{}", config::malformed_message(&paths.config_path, &detail))
         }
         ConfigState::Existing(creds) => match plan_existing(readback, &creds).await? {
-            ExistingPlan::Update(options) => Ok(SetupPlan::Update(options)),
+            ExistingPlan::Update(options) => Ok(SetupPlan::Update {
+                options,
+                configured_secret: creds.app_secret,
+            }),
             ExistingPlan::Ready { readiness } => Ok(SetupPlan::Ready {
                 app_id: creds.app_id,
                 readiness,
@@ -257,7 +266,7 @@ pub(crate) async fn perform_setup(
             bind_and_persist(
                 paths,
                 options,
-                false,
+                None,
                 interactive,
                 transport,
                 readback,
@@ -265,11 +274,14 @@ pub(crate) async fn perform_setup(
             )
             .await
         }
-        SetupPlan::Update(options) => {
+        SetupPlan::Update {
+            options,
+            configured_secret,
+        } => {
             bind_and_persist(
                 paths,
                 options,
-                true,
+                Some(&configured_secret),
                 interactive,
                 transport,
                 readback,
@@ -279,7 +291,7 @@ pub(crate) async fn perform_setup(
         }
         SetupPlan::Ready { app_id, readiness } => {
             println!("{}", render_readiness(&readiness, &app_id));
-            let access_path = config::access_file_path(&paths.config_path, &paths.home);
+            let access_path = resolve_claim_access_path(&paths)?;
             let plan = plan_host_claim(&access_path, None, interactive, confirm_host)?;
             let host = apply_host_claim(&access_path, plan)?;
             print_host_outcome(&host);
@@ -567,22 +579,29 @@ fn verification_display(url: &str, interactive: bool) -> String {
 async fn bind_and_persist(
     paths: SetupPaths,
     options: DeviceFlowOptions,
-    update_mode: bool,
+    prior_secret: Option<&str>,
     interactive: bool,
     transport: &dyn DeviceFlowTransport,
     readback: &dyn SetupReadback,
     confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<SetupOutcome> {
-    if update_mode {
+    if prior_secret.is_some() {
         println!(
             "⚠️ 更新现有应用：只有飞书应用的所有者（Owner）或应用管理员（Admin）可以扫码；开发者/运营身份权限不足。"
         );
     }
+    let access_path = resolve_claim_access_path(&paths)?;
     let mut flow = DeviceFlow::begin(transport, options).await?;
     println!("{}", verification_display(flow.verification_url(), interactive));
     let creds = flow.wait(transport).await?;
+    if let Some(prior) = prior_secret
+        && creds.client_secret != prior
+    {
+        anyhow::bail!(
+            "⚠️ 更新模式检测到飞书返回的 client_secret 与现有配置中的 app_secret 不一致（应用密钥可能已轮换）。为避免静默覆盖，未改写配置文件与机主记录；请核对开发者后台后手动更新 `[feishu] app_secret` 并运行 `cola config validate`。"
+        );
+    }
 
-    let access_path = config::access_file_path(&paths.config_path, &paths.home);
     let host_plan = plan_host_claim(&access_path, creds.user_info.as_ref(), interactive, confirm_host)?;
     config::write_credentials(&paths.config_path, &creds.client_id, &creds.client_secret)?;
     println!("已写入飞书应用凭证：{}", paths.config_path.display());
@@ -610,6 +629,25 @@ async fn bind_and_persist(
         readiness,
         host,
     })
+}
+
+fn resolve_claim_access_path(paths: &SetupPaths) -> anyhow::Result<std::path::PathBuf> {
+    let configured = config::access_file_path(&paths.config_path, &paths.home);
+    if configured.is_absolute() {
+        return Ok(configured);
+    }
+    let Some(pid) = crate::running_daemon_pid() else {
+        return Ok(configured);
+    };
+    let daemon_cwd = crate::daemon_cwd_using_config(pid, &paths.config_path, "cola setup")?;
+    Ok(resolve_claim_access_path_for(&configured, Some(&daemon_cwd)))
+}
+
+fn resolve_claim_access_path_for(configured: &Path, daemon_cwd: Option<&Path>) -> std::path::PathBuf {
+    match (configured.is_absolute(), daemon_cwd) {
+        (false, Some(cwd)) => cwd.join(configured),
+        _ => configured.to_path_buf(),
+    }
 }
 
 fn plan_host_claim(
