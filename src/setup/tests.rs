@@ -401,7 +401,7 @@ async fn setup_plans_update_with_client_id_and_only_the_missing_manifest_items()
     let addons = options.addons.clone().expect("update addons");
     assert_eq!(
         value_list(&addons, &["scopes", "tenant"]),
-        vec!["im:chat:readonly"]
+        vec!["im:chat:readonly", manifest::INSTANT_REMINDER_SCOPE]
     );
     assert_eq!(
         value_list(&addons, &["events", "items", "tenant"]),
@@ -410,10 +410,6 @@ async fn setup_plans_update_with_client_id_and_only_the_missing_manifest_items()
     assert_eq!(
         value_list(&addons, &["callbacks", "items"]),
         manifest::CALLBACKS.to_vec()
-    );
-    assert!(
-        !value_list(&addons, &["scopes", "tenant"]).contains(&manifest::INSTANT_REMINDER_SCOPE.to_string()),
-        "optional scope is not required"
     );
 
     let transport = FakeTransport::new(vec![reply(200, begin_body(r#","interval":5"#))]);
@@ -424,6 +420,30 @@ async fn setup_plans_update_with_client_id_and_only_the_missing_manifest_items()
     assert_eq!(
         query_value(url, "addons").as_deref(),
         Some(encode_addons(&addons).unwrap().as_str())
+    );
+}
+
+#[tokio::test]
+async fn setup_does_not_re_add_an_optional_scope_the_app_already_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_existing", "top-secret");
+    let mut info = full_app_info();
+    info.scopes.push(manifest::INSTANT_REMINDER_SCOPE.to_string());
+    info.scopes.retain(|scope| scope != "im:chat:readonly");
+    let readback = FakeReadback {
+        info: Ok(info),
+        versions: HashMap::from([("oav_1".to_string(), Ok(version(1, manifest::EVENTS)))]),
+        grants: Ok(all_grants()),
+    };
+
+    let SetupPlan::Update(options) = plan_setup(&paths, &readback).await.unwrap() else {
+        panic!("a config missing a required scope must plan an update");
+    };
+    let addons = options.addons.expect("update addons");
+    assert_eq!(
+        value_list(&addons, &["scopes", "tenant"]),
+        vec!["im:chat:readonly"],
+        "an already-present optional scope is not re-added"
     );
 }
 
@@ -482,6 +502,47 @@ async fn setup_falls_back_to_full_manifest_when_app_readback_is_unavailable() {
 }
 
 // ---- TTY / non-TTY entry and setup behavior ----
+
+#[test]
+fn terminal_qr_renders_a_block_image_for_a_verification_url() {
+    let url = "https://open.feishu.cn/page/launcher?user_code=abc&addons=xyz";
+    let qr = super::render_terminal_qr(url).unwrap();
+    assert!(qr.lines().count() > 4, "a QR block spans many rows: {qr}");
+    assert!(
+        qr.contains(['█', '▀', '▄']),
+        "the terminal renderer draws block pixels: {qr}"
+    );
+}
+
+#[test]
+fn verification_display_shows_the_qr_only_on_an_interactive_terminal() {
+    let url = "https://open.feishu.cn/page/launcher?user_code=abc";
+
+    let interactive = super::verification_display(url, true);
+    assert!(interactive.contains(url), "{interactive}");
+    assert!(
+        interactive.contains(['█', '▀', '▄']),
+        "a TTY display draws the QR block: {interactive}"
+    );
+
+    let piped = super::verification_display(url, false);
+    assert!(piped.contains(url), "{piped}");
+    assert!(
+        !piped.contains(['█', '▀', '▄']),
+        "a non-TTY display must not draw a QR block: {piped}"
+    );
+}
+
+#[test]
+fn an_unrenderable_verification_url_still_prints_the_link() {
+    let url = format!("https://open.feishu.cn/page/launcher?addons={}", "a".repeat(4000));
+    let display = super::verification_display(&url, true);
+    assert!(display.contains(&url), "the link remains: {display}");
+    assert!(
+        display.contains("无法生成二维码"),
+        "the QR failure is a warning, not a setup failure: {display}"
+    );
+}
 
 #[test]
 fn bare_entry_fails_fast_without_a_tty_and_enters_setup_on_a_tty() {
