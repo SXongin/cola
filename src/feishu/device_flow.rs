@@ -28,6 +28,7 @@ const DEFAULT_SOURCE: &str = "cola";
 const DEFAULT_APP_NAME: &str = "cola";
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
 const MANAGED_QUERY_KEYS: &[&str] = &["from", "tp", "source", "name", "addons", "createOnly", "clientID"];
+const REDACTED: &str = "<redacted>";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeviceFlowError {
@@ -196,6 +197,7 @@ pub(crate) struct DeviceFlow {
     poll_domain: String,
     lark_domain: String,
     switched_to_lark: bool,
+    redacted_secrets: Vec<String>,
 }
 
 impl fmt::Debug for DeviceFlow {
@@ -219,6 +221,8 @@ struct BeginResponseJson {
     error_description: String,
     #[serde(default)]
     device_code: String,
+    #[serde(default)]
+    client_secret: Option<String>,
     #[serde(default)]
     verification_uri_complete: String,
     #[serde(default)]
@@ -266,8 +270,23 @@ impl DeviceFlow {
         ];
         let reply = transport.post_form(&begin_url, &form).await?;
         let parsed: BeginResponseJson = parse_json(&reply, "begin")?;
+        let begin_secrets = |parsed: &BeginResponseJson| {
+            let mut secrets = Vec::new();
+            if !parsed.device_code.is_empty() {
+                secrets.push(parsed.device_code.clone());
+            }
+            if let Some(secret) = parsed
+                .client_secret
+                .as_deref()
+                .filter(|secret| !secret.is_empty())
+            {
+                secrets.push(secret.to_string());
+            }
+            secrets
+        };
         if !parsed.error.is_empty() {
-            return Err(classify_error(&parsed.error, &parsed.error_description));
+            let secrets = begin_secrets(&parsed);
+            return Err(classify_error(&parsed.error, &parsed.error_description, &secrets));
         }
         if parsed.device_code.is_empty() {
             return Err(DeviceFlowError::InvalidResponse(
@@ -284,6 +303,7 @@ impl DeviceFlow {
             .or_else(|| positive_secs(parsed.expire_in))
             .unwrap_or(DEFAULT_EXPIRES_IN);
         let verification_url = build_verification_url(&parsed.verification_uri_complete, &options)?;
+        let redacted_secrets = begin_secrets(&parsed);
         Ok(Self {
             device_code: parsed.device_code,
             verification_url,
@@ -292,6 +312,7 @@ impl DeviceFlow {
             poll_domain: options.accounts_domain.trim_end_matches('/').to_string(),
             lark_domain: options.lark_accounts_domain.trim_end_matches('/').to_string(),
             switched_to_lark: false,
+            redacted_secrets,
         })
     }
 
@@ -332,17 +353,32 @@ impl DeviceFlow {
             }
             let poll_url = endpoint_url(&self.poll_domain);
             let form = [("action", "poll"), ("device_code", self.device_code.as_str())];
-            let reply = tokio::time::timeout(remaining, transport.post_form(&poll_url, &form))
-                .await
-                .map_err(|_| DeviceFlowError::ExpiredToken {
-                    description: "registration expired".to_string(),
-                })??;
+            let reply = match tokio::time::timeout(remaining, transport.post_form(&poll_url, &form)).await {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(error)) => {
+                    let secrets = self.redaction_values();
+                    return Err(sanitize_error(error, &secrets));
+                }
+                Err(_) => {
+                    return Err(DeviceFlowError::ExpiredToken {
+                        description: "registration expired".to_string(),
+                    });
+                }
+            };
             let parsed: PollResponseJson = parse_json(&reply, "poll")?;
+            let observed_secret = parsed
+                .client_secret
+                .as_deref()
+                .filter(|secret| !secret.is_empty())
+                .map(str::to_string);
             let user_info = parsed.user_info.as_ref().map(|info| UserInfo {
                 open_id: info.open_id.clone(),
                 tenant_brand: info.tenant_brand.clone(),
             });
             if self.should_switch_to_lark(user_info.as_ref()) {
+                if let Some(secret) = observed_secret {
+                    self.remember_secret(&secret);
+                }
                 self.poll_domain = self.lark_domain.clone();
                 self.switched_to_lark = true;
                 wait_before_poll = Duration::ZERO;
@@ -357,6 +393,9 @@ impl DeviceFlow {
                     user_info,
                 });
             }
+            if let Some(secret) = observed_secret {
+                self.remember_secret(&secret);
+            }
             wait_before_poll = self.next_wait(&parsed)?;
         }
     }
@@ -365,20 +404,32 @@ impl DeviceFlow {
         !self.switched_to_lark && user_info.and_then(|info| info.tenant_brand.as_deref()) == Some("lark")
     }
 
+    fn remember_secret(&mut self, secret: &str) {
+        if !secret.is_empty() && !self.redacted_secrets.iter().any(|known| known == secret) {
+            self.redacted_secrets.push(secret.to_string());
+        }
+    }
+
+    fn redaction_values(&self) -> Vec<String> {
+        self.redacted_secrets.clone()
+    }
+
     fn next_wait(&mut self, parsed: &PollResponseJson) -> Result<Duration, DeviceFlowError> {
-        let description = parsed.error_description.clone().unwrap_or_default();
-        match parsed.error.as_deref().unwrap_or("") {
+        let code = parsed.error.as_deref().unwrap_or("");
+        match code {
             "authorization_pending" | "" => Ok(self.interval),
             "slow_down" => {
                 self.interval += SLOW_DOWN_STEP;
                 Ok(self.interval)
             }
-            "access_denied" => Err(DeviceFlowError::AccessDenied { description }),
-            "expired_token" => Err(DeviceFlowError::ExpiredToken { description }),
-            code => Err(DeviceFlowError::Unknown {
-                code: code.to_string(),
-                description,
-            }),
+            _ => {
+                let secrets = self.redaction_values();
+                Err(classify_error(
+                    code,
+                    parsed.error_description.as_deref().unwrap_or(""),
+                    &secrets,
+                ))
+            }
         }
     }
 }
@@ -516,14 +567,48 @@ fn parse_json<T: DeserializeOwned>(reply: &FormReply, what: &str) -> Result<T, D
     })
 }
 
-fn classify_error(code: &str, description: &str) -> DeviceFlowError {
-    let description = description.to_string();
-    match code {
+fn classify_error(code: &str, description: &str, secrets: &[String]) -> DeviceFlowError {
+    let code = redact_secrets(code, secrets);
+    let description = redact_secrets(description, secrets);
+    match code.as_str() {
         "access_denied" => DeviceFlowError::AccessDenied { description },
         "expired_token" => DeviceFlowError::ExpiredToken { description },
-        _ => DeviceFlowError::Unknown {
-            code: code.to_string(),
-            description,
+        _ => DeviceFlowError::Unknown { code, description },
+    }
+}
+
+fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut redacted = text.to_string();
+    let mut ordered: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    for secret in ordered {
+        redacted = redacted.replace(secret, REDACTED);
+    }
+    redacted
+}
+
+fn sanitize_error(error: DeviceFlowError, secrets: &[String]) -> DeviceFlowError {
+    match error {
+        DeviceFlowError::InvalidRequest(detail) => {
+            DeviceFlowError::InvalidRequest(redact_secrets(&detail, secrets))
+        }
+        DeviceFlowError::InvalidResponse(detail) => {
+            DeviceFlowError::InvalidResponse(redact_secrets(&detail, secrets))
+        }
+        DeviceFlowError::Transport(detail) => DeviceFlowError::Transport(redact_secrets(&detail, secrets)),
+        DeviceFlowError::AccessDenied { description } => DeviceFlowError::AccessDenied {
+            description: redact_secrets(&description, secrets),
+        },
+        DeviceFlowError::ExpiredToken { description } => DeviceFlowError::ExpiredToken {
+            description: redact_secrets(&description, secrets),
+        },
+        DeviceFlowError::Unknown { code, description } => DeviceFlowError::Unknown {
+            code: redact_secrets(&code, secrets),
+            description: redact_secrets(&description, secrets),
         },
     }
 }
