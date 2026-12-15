@@ -195,6 +195,20 @@ struct CachedToken {
     expires_at: std::time::Instant,
 }
 
+/// A read-back transport failure, typing a request timeout so doctor can name
+/// it instead of reading as a generic network error.
+fn readback_error(error: crate::error::BridgeError) -> crate::feishu::readback::ApiReadError {
+    let timed_out = matches!(
+        &error,
+        crate::error::BridgeError::Http(source) if source.is_timeout()
+    );
+    if timed_out {
+        crate::feishu::readback::ApiReadError::Timeout(error.to_string())
+    } else {
+        crate::feishu::readback::ApiReadError::Transport(error.to_string())
+    }
+}
+
 /// One response read in full by [`Client::send_with_token_raw`]: the status and
 /// headers a caller must inspect, plus the body bytes it owns.
 struct RawResponse {
@@ -501,15 +515,19 @@ impl Client {
         path: &str,
         what: &str,
     ) -> Result<serde_json::Value, crate::feishu::readback::ApiReadError> {
-        use crate::feishu::readback::ApiReadError;
         let raw = self
             .send_with_token_raw(
-                |token| self.http.get(self.endpoint(path)).bearer_auth(token),
+                |token| {
+                    self.http
+                        .get(self.endpoint(path))
+                        .bearer_auth(token)
+                        .timeout(crate::feishu::readback::READBACK_TIMEOUT)
+                },
                 what,
                 BodyKind::Text,
             )
             .await
-            .map_err(|error| ApiReadError::Transport(error.to_string()))?;
+            .map_err(readback_error)?;
         let body = String::from_utf8_lossy(&raw.body);
         crate::feishu::readback::parse_api_response(raw.status.as_u16(), &body, what)
     }

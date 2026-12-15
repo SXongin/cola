@@ -3,6 +3,10 @@
 
 use serde_json::Value;
 
+/// Bound every read-only app-state GET so doctor and setup cannot hang on a
+/// Feishu endpoint that accepts the connection but never completes.
+pub(crate) const READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub(crate) const MISSING_SELF_MANAGE_CODE: i64 = 99991672;
 pub(crate) const APP_UNAVAILABLE_CODE: i64 = 212100;
 
@@ -16,6 +20,7 @@ pub(crate) enum ApiReadError {
     Api { code: i64, message: String },
     Http { status: u16, message: String },
     Parse(String),
+    Timeout(String),
     Transport(String),
 }
 
@@ -31,6 +36,7 @@ impl std::fmt::Display for ApiReadError {
             Self::Api { code, message } => write!(f, "飞书 API 错误（code={code}）：{message}"),
             Self::Http { status, message } => write!(f, "HTTP {status}：{message}"),
             Self::Parse(detail) => write!(f, "响应解析失败：{detail}"),
+            Self::Timeout(detail) => write!(f, "请求超时：{detail}"),
             Self::Transport(detail) => write!(f, "网络错误：{detail}"),
         }
     }
