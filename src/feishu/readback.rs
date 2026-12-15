@@ -114,6 +114,8 @@ impl AppInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AppVersionInfo {
     pub status: i64,
+    /// `ability.bot` is `{}` on a bot-capable version; absent or null is not.
+    pub bot_capability: bool,
     pub events: Vec<String>,
 }
 
@@ -124,6 +126,10 @@ impl AppVersionInfo {
             .and_then(|data| data.get("app_version"))
             .ok_or_else(|| "missing data.app_version".to_string())?;
         let status = version.get("status").and_then(Value::as_i64).unwrap_or(0);
+        let bot_capability = version
+            .get("ability")
+            .and_then(|ability| ability.get("bot"))
+            .is_some_and(|bot| !matches!(bot, Value::Null | Value::Bool(false)));
         let mut events: Vec<String> = version
             .get("events")
             .and_then(Value::as_array)
@@ -145,7 +151,11 @@ impl AppVersionInfo {
         }
         events.sort();
         events.dedup();
-        Ok(Self { status, events })
+        Ok(Self {
+            status,
+            bot_capability,
+            events,
+        })
     }
 }
 
