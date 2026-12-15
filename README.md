@@ -158,8 +158,11 @@ cola is **private by default**: a fresh (or upgraded) instance starts
 account to become its Host. After that only you can use it.
 
 The code rotates on every restart, is never written to disk, and the claim
-itself is one-time — restarts and upgrades never ask again. DM the bot `/help`
-to see every command.
+itself is one-time — restarts and upgrades never ask again. To replace the Host
+from the machine, run `cola claim reset`: it returns the Access List to
+unclaimed, restarts a running instance (or lets the next start) print a fresh
+claim code, and the old Host loses access. DM the bot `/help` to see every
+command.
 
 Inspect and control it from the shell: `cola status` (run state, autostart,
 claim, the active Agent Client — its endpoint, whether it is attached and what
@@ -167,8 +170,9 @@ it advertises — the attached OpenCode server and its generation; `--json` for
 scripts), `cola doctor` (the environment checks a support request needs —
 including a real turn on a Codex app-server daemon, which may cost provider
 tokens and is skipped with `--no-turn-check`), `cola logs [-f]`, `cola restart`,
-`cola config path|show|validate`, and `cola completions <shell>` (add `--install`
-to write the script into your shell's completion directory).
+`cola claim reset`, `cola config path|show|validate`, and `cola completions
+<shell>` (add `--install` to write the script into your shell's completion
+directory).
 
 ### 6. Keep it running
 

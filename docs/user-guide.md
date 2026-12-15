@@ -783,6 +783,11 @@ glyphs); name the Host（机主）by sending it from a **private chat** with the
 - After a successful claim only the Host may use the bot; everyone else gets a
   short refusal. The Host's `open_id` is stored in the Access List
   (`[bridge] access_file`), so restarts and upgrades never re-claim.
+- To replace the Host from the machine, run `cola claim reset`. It returns the
+  Access List to unclaimed and, when a daemon is running, restarts it through
+  `cola restart` so the replacement prints a fresh claim code; with no daemon
+  the next start prints it. The old Host is denied and any Feishu user who
+  redeems the new code in a private chat becomes Host — no app ownership needed.
 - Rebuilding the Feishu app changes every user's `open_id`: delete the Access
   List file and claim again with the new code.
 
