@@ -521,8 +521,11 @@ fn evaluate_readiness(snapshot: &AppSnapshot) -> Readiness {
         })
         .collect();
     if !ungranted.is_empty() {
-        return Readiness::PendingApproval {
-            detail: format!("权限等待管理员审批：{}；通过后生效", ungranted.join("、")),
+        return Readiness::Incomplete {
+            detail: format!(
+                "必需权限未获租户授权（grant_status != 1）：{}；请在开发者后台完成授权并重新发布",
+                ungranted.join("、")
+            ),
         };
     }
     let published = app.online_version_id.is_some()
@@ -603,10 +606,21 @@ async fn bind_and_persist(
     }
 
     let host_plan = plan_host_claim(&access_path, creds.user_info.as_ref(), interactive, confirm_host)?;
+    let config_backup = config::backup(&paths.config_path)
+        .map_err(|error| anyhow::anyhow!("备份配置 {} 失败：{error}", paths.config_path.display()))?;
     config::write_credentials(&paths.config_path, &creds.client_id, &creds.client_secret)?;
+    let host = match apply_host_claim(&access_path, host_plan) {
+        Ok(host) => host,
+        Err(error) => {
+            let context = format!("未能持久化机主认领（{error}）");
+            return Err(restore_config_after_failure(
+                &config_backup,
+                &paths.config_path,
+                &context,
+            ));
+        }
+    };
     println!("已写入飞书应用凭证：{}", paths.config_path.display());
-
-    let host = apply_host_claim(&access_path, host_plan)?;
     print_host_outcome(&host);
 
     let new_creds = FeishuConfig {
@@ -629,6 +643,16 @@ async fn bind_and_persist(
         readiness,
         host,
     })
+}
+
+fn restore_config_after_failure(backup: &config::ConfigBackup, path: &Path, context: &str) -> anyhow::Error {
+    match backup.restore() {
+        Ok(()) => anyhow::anyhow!("{context}；已回滚配置改动，未更改机主记录。"),
+        Err(error) => anyhow::anyhow!(
+            "{context}；回滚配置 {} 失败（{error}），请手动检查该文件。",
+            path.display()
+        ),
+    }
 }
 
 fn resolve_claim_access_path(paths: &SetupPaths) -> anyhow::Result<std::path::PathBuf> {

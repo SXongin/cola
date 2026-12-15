@@ -136,6 +136,64 @@ pub(crate) fn write_credentials(path: &Path, app_id: &str, app_secret: &str) -> 
         .map_err(|error| anyhow::anyhow!("写入配置 {} 失败：{error}", path.display()))
 }
 
+/// A snapshot of the config file before setup writes credentials, so a later
+/// Host Claim failure can leave the prior config byte-for-byte intact (or
+/// remove a newly created file).
+pub(crate) struct ConfigBackup {
+    path: PathBuf,
+    prior: Option<ConfigSnapshot>,
+}
+
+struct ConfigSnapshot {
+    bytes: Vec<u8>,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+pub(crate) fn backup(path: &Path) -> std::io::Result<ConfigBackup> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(path)?.permissions().mode() & 0o777
+            };
+            Ok(ConfigBackup {
+                path: path.to_path_buf(),
+                prior: Some(ConfigSnapshot {
+                    bytes,
+                    #[cfg(unix)]
+                    mode,
+                }),
+            })
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(ConfigBackup {
+            path: path.to_path_buf(),
+            prior: None,
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+impl ConfigBackup {
+    pub(crate) fn restore(&self) -> std::io::Result<()> {
+        match &self.prior {
+            Some(snapshot) => {
+                #[cfg(unix)]
+                let mode = Some(snapshot.mode);
+                #[cfg(not(unix))]
+                let mode = None;
+                write_atomic(&self.path, &snapshot.bytes, mode)
+            }
+            None => match std::fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            },
+        }
+    }
+}
+
 /// Merge the two credential keys into existing TOML text without rewriting
 /// unrelated tables, comments or formatting.
 pub(crate) fn merge_credentials(content: Option<&str>, app_id: &str, app_secret: &str) -> String {
@@ -942,6 +1000,10 @@ fn toml_string(value: &str) -> String {
 }
 
 fn write_0600_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic(path, data, Some(0o600))
+}
+
+fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     let target = replace_target(path);
     let parent = target
         .parent()
@@ -957,8 +1019,10 @@ fn write_0600_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         temp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            .set_permissions(std::fs::Permissions::from_mode(mode.unwrap_or(0o600)))?;
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     temp.persist(&target).map_err(|error| error.error)?;
     Ok(())
 }

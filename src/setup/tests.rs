@@ -900,7 +900,7 @@ async fn setup_output_and_outcome_never_carry_the_app_secret() {
 }
 
 #[test]
-fn readiness_evaluation_handles_missing_items_and_pending_grants() {
+fn readiness_fails_ungranted_scopes_without_a_pending_review_version() {
     let mut info = full_app_info();
     info.scopes.retain(|scope| scope != "im:chat:readonly");
     let snapshot = super::AppSnapshot {
@@ -927,12 +927,69 @@ fn readiness_evaluation_handles_missing_items_and_pending_grants() {
         grants: ungranted,
     };
     let readiness = evaluate_readiness(&snapshot);
+    assert!(matches!(readiness, Readiness::Incomplete { .. }), "{readiness:?}");
+    assert!(readiness.is_failure(), "{readiness:?}");
+    let text = render_readiness(&readiness, "cli_test");
+    assert!(text.contains("im:chat:readonly"), "{text}");
+    assert!(text.contains("grant_status != 1"), "{text}");
+    assert!(!text.contains("待审批"), "{text}");
+}
+
+#[test]
+fn readiness_keeps_ungranted_scopes_pending_when_a_review_version_is_pending() {
+    let mut grants = all_grants();
+    for grant in &mut grants {
+        if grant.scope_name == "im:chat:readonly" {
+            grant.grant_status = 2;
+        }
+    }
+    let mut info = full_app_info();
+    info.online_version_id = Some("oav_online".to_string());
+    info.unaudit_version_id = Some("oav_review".to_string());
+    let snapshot = super::AppSnapshot {
+        info,
+        online_version: Some(version(1, manifest::EVENTS)),
+        unaudit_version: Some(version(3, manifest::EVENTS)),
+        grants,
+    };
+    let readiness = evaluate_readiness(&snapshot);
     assert!(
         matches!(readiness, Readiness::PendingApproval { .. }),
         "{readiness:?}"
     );
-    assert!(render_readiness(&readiness, "cli_test").contains("待审批"));
     assert!(!readiness.is_failure());
+    let text = render_readiness(&readiness, "cli_test");
+    assert!(text.contains("待审批"), "{text}");
+}
+
+#[tokio::test]
+async fn setup_refuses_no_review_ungranted_scopes_at_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_ready", "secret");
+    let original = std::fs::read_to_string(&paths.config_path).unwrap();
+    let mut grants = all_grants();
+    for grant in &mut grants {
+        if grant.scope_name == "im:chat:readonly" {
+            grant.grant_status = 2;
+        }
+    }
+    let readback = FakeReadback {
+        info: Ok(full_app_info()),
+        versions: HashMap::from([("oav_1".to_string(), Ok(version(1, manifest::EVENTS)))]),
+        grants: Ok(grants),
+    };
+    let transport = FakeTransport::new(vec![]);
+    let mut confirm = |_prompt: &str| panic!("ungranted readiness refusal must not prompt");
+
+    let outcome = perform_setup(paths.clone(), false, &transport, &readback, &mut confirm)
+        .await
+        .unwrap();
+    let readiness = outcome.readiness.clone().expect("readiness");
+    assert!(matches!(readiness, Readiness::Incomplete { .. }), "{readiness:?}");
+    assert!(readiness.is_failure());
+    let error = super::require_ready_or_report(outcome).unwrap_err();
+    assert!(error.to_string().contains("cola doctor"), "{error}");
+    assert_eq!(std::fs::read_to_string(&paths.config_path).unwrap(), original);
 }
 
 #[test]
@@ -1291,4 +1348,72 @@ fn setup_claim_resolves_a_relative_access_file_against_the_daemon_cwd() {
         Some("ou_cli"),
         "the CLI-side Access List must stay untouched"
     );
+}
+
+#[tokio::test]
+async fn failed_host_persist_restores_the_existing_config_byte_for_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let blocker = dir.path().join("not-a-dir");
+    std::fs::write(&blocker, "x").unwrap();
+    let access_file = blocker.join("access.json");
+    let access_file_toml = access_file.to_string_lossy().replace('\\', "\\\\");
+    let config_path = dir.path().join("cola.toml");
+    let original = format!(
+        "# keep\n[feishu]\napp_id = \"cli_existing\"\napp_secret = \"stable-secret\"\n\n[bridge]\naccess_file = \"{access_file_toml}\"\nlog_days = 5\n"
+    );
+    std::fs::write(&config_path, &original).unwrap();
+    let paths = SetupPaths::new(config_path.clone(), home);
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_existing", "stable-secret", "ou_scan")),
+    ]);
+    let readback = update_readback();
+    let mut confirm = |prompt: &str| {
+        assert!(prompt.contains("ou_scan"), "{prompt}");
+        Ok(true)
+    };
+
+    let error = perform_setup(paths, true, &transport, &readback, &mut confirm)
+        .await
+        .unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains("未能持久化机主认领"), "{message}");
+    assert!(message.contains("已回滚配置改动"), "{message}");
+    assert!(!message.contains("stable-secret"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        original,
+        "config must be restored byte-for-byte"
+    );
+    assert!(!access_file.exists(), "no Host file was created");
+    assert_eq!(std::fs::read_to_string(&blocker).unwrap(), "x");
+}
+
+#[tokio::test]
+async fn failed_host_persist_removes_a_newly_created_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let access_path = crate::state::StateLayout::for_home(&home).access_file();
+    std::fs::create_dir_all(&access_path).unwrap();
+    let config_path = dir.path().join("cola.toml");
+    let paths = SetupPaths::new(config_path.clone(), home);
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_new", "secret-new", "ou_scan")),
+    ]);
+    let readback = FakeReadback::ready();
+    let mut confirm = |_prompt: &str| Ok(true);
+
+    let error = perform_setup(paths, true, &transport, &readback, &mut confirm)
+        .await
+        .unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains("未能持久化机主认领"), "{message}");
+    assert!(message.contains("已回滚配置改动"), "{message}");
+    assert!(!config_path.exists(), "a newly created config must be removed");
+    assert!(access_path.is_dir(), "the Host path stays untouched");
 }
