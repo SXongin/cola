@@ -1,6 +1,7 @@
 pub mod card;
 pub mod client;
 pub(crate) mod delivery;
+pub(crate) mod device_flow;
 pub mod event;
 pub(crate) mod file;
 pub(crate) mod forward;
@@ -10,6 +11,7 @@ pub(crate) mod manifest;
 pub(crate) mod message;
 pub(crate) mod pbbp2;
 pub(crate) mod readback;
+mod tests;
 pub mod ws;
 
 use crate::backend::FileContent;
