@@ -110,18 +110,59 @@ enabling autostart.
 
 ## Feishu app setup
 
-cola talks to Feishu as a custom app (企业自建应用). Setup is one-time, in the
-[developer console](https://open.feishu.cn/app); the
-[README](../README.md#try-it) has the condensed checklist — this section is the
-full map.
+cola talks to Feishu as a custom app (企业自建应用). The primary path is
+`cola setup` (App Binding); manual console setup and `/claim` remain the
+**advanced / headless fallback**.
 
-### 1. Enable the bot capability
+### Automatic setup with `cola setup`
+
+```bash
+cola setup
+```
+
+On an interactive terminal with no valid config, bare `cola` also enters setup
+and continues into normal startup after success. `cola setup` runs Feishu's
+Device Flow: open the verification link (or scan the QR code on a TTY) and
+confirm the app in Feishu. It auto-routes: no valid `[feishu]` config creates a
+new app (`createOnly=true`); an existing `[feishu]` app is updated with only the
+manifest items it is missing (`clientID=<app_id>`), and an app with all required
+items reports ready. Update mode warns before showing the link that only an app
+Owner or Admin can scan; Developer/Operator identities are insufficient. The
+launcher page prefills cola's required scopes, the `im.message.receive_v1` event
+and the `card.action.trigger` callback.
+
+Credentials are written only after the scan succeeds, to `~/.cola/cola.toml`
+(or the `--config <path>` you passed) with mode 0600. The write updates only the
+`[feishu]` `app_id` / `app_secret` keys, preserving other tables, comments and
+formatting; a malformed config is refused untouched with a pointer to
+`cola config validate`. Non-TTY runs print the link without a QR and poll within
+the device-code expiry (Ctrl-C cancels); non-TTY bare `cola` fails fast with a
+`cola setup` hint and never waits.
+
+On an interactive terminal an unclaimed instance shows the scanning Feishu user
+and asks whether to make that user the Host. Confirming writes the Host; saying
+no leaves it unclaimed and prints the `/claim` guidance. Non-TTY setup never
+claims, and an already claimed instance keeps its Host unchanged. After binding,
+pending enterprise approval is reported as 待审批 rather than failure, and
+`cola doctor` reads back the app's scopes, grants, events, callbacks and publish
+state, pointing any missing item at `cola setup`.
+
+### Manual console setup (advanced / headless fallback)
+
+Use the [developer console](https://open.feishu.cn/app) when you cannot run the
+Device Flow (for example a headless host, or an existing app you cannot update as
+Owner or Admin), or prefer to configure the app by hand. The
+[README](../README.md#try-it) shows the short path — this section is the full
+map. Then write the `[feishu]` credentials from [Configuration](#configuration)
+and claim the bot with `/claim <code>` from [Claim](#claim-private-by-default).
+
+#### 1. Enable the bot capability
 
 The app must have the **机器人** capability (应用能力 → 机器人). Without it the app
 cannot be added to chats, receive messages, or send as a bot — and it is a hard
 precondition for the message and resource APIs.
 
-### 2. Grant scopes
+#### 2. Grant scopes
 
 | Scope | Feishu permission | What cola uses it for | If missing |
 | --- | --- | --- | --- |
@@ -151,7 +192,7 @@ Notes:
 - Reading a message by id and downloading its images both work with `im:message`
   alone — no extra scope is needed for media.
 
-### 3. Event subscription
+#### 3. Event subscription
 
 - **事件与回调 → 回调配置**: choose **使用长连接接收事件** (long-connection mode).
   cola connects as a WebSocket client when it starts, so **run cola before saving
@@ -163,7 +204,7 @@ Notes:
 - Long-connection mode only works for 企业自建应用 (not store apps), and each app
   allows up to 50 connections — cola holds one.
 
-### 4. Publish
+#### 4. Publish
 
 Scope grants and event subscriptions only take effect after you **publish a new
 version** (版本管理与发布). Self-built apps can publish for themselves without a
@@ -772,7 +813,10 @@ then attaches a running server, or falls back to its Owned `serve --port`.
 
 ## Claim (private by default)
 
-A fresh or upgraded cola starts **unclaimed**: it refuses every message. The
+This is the **advanced / headless fallback** for naming the Host when
+`cola setup` cannot confirm it (non-TTY, declined confirmation, or an existing
+configured-but-unclaimed instance). A fresh or upgraded cola starts
+**unclaimed**: it refuses every message. The
 startup log prints a one-time **claim code** (8 characters, no ambiguous
 glyphs); name the Host（机主）by sending it from a **private chat** with the bot:
 

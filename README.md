@@ -18,8 +18,8 @@ cola bridges [Feishu](https://www.feishu.cn) and the coding agent on your machin
 session on that runtime, each turn streams onto one live card, and every
 permission request becomes a button.
 
-It is a bot for one person: you create the app, you claim it, and only you can
-drive it.
+It is a bot for one person: you bind the Feishu app, you confirm the Host, and
+only you can drive it.
 
 *The name: **Co**de with **La**rk — Lark's China brand is Feishu.*
 
@@ -45,10 +45,11 @@ configured with). You need:
   starting one when none is running, and detects which protocol it speaks (the
   log records the choice) — **or** the Codex CLI (`codex-cli 0.166.0`) on
   `PATH`, signed in with `codex login`, plus a `[clients.<id>]` table with
-  `kind = "codex"` (step 3). See [Connect a Codex
+  `kind = "codex"`. See [Connect a Codex
   client](docs/user-guide.md#connect-a-codex-client) for the app-server daemon
   and the platform notes.
-- a Feishu account where you can create an app
+- a Feishu account that can create a self-built app — or is its Owner or
+  Admin if updating an existing app
 
 ### 1. Install
 
@@ -78,110 +79,60 @@ cargo (`/update` prints the command), an archive install uses cola's own
 updater. Building from source is `cargo build --release`. The [user
 guide](docs/user-guide.md#install) explains each choice in detail.
 
-### 2. Create the Feishu app
-
-One-time setup at <https://open.feishu.cn/app> (create a custom app). Do **not**
-publish it yet — the event subscription in step 4 needs cola running first.
-
-1. Enable the **bot capability** (应用能力 → 机器人) — required before the app can
-   join chats or send anything.
-2. Grant the required scopes (权限管理) — `cola doctor` checks every one and
-   points at any missing scope:
-   - `im:message` — send, reply to and update cards; read quotes and images
-   - `im:message:send_as_bot` — send as the bot
-   - `im:message.p2p_msg:readonly` — receive DMs
-   - `im:message.group_at_msg:readonly` — receive group messages that @ the bot
-   - `im:chat:readonly` — chat display names (`/attach`, `/switch` cards)
-   - `contact:contact.base:readonly` — authorize the contact API call
-   - `contact:user.base:readonly` — return the user's `name` field
-   - `application:application:self_manage` — let `cola doctor` read back the app's scopes, events, callbacks and publish state
-
-   `im:datasync.feed_card.time_sensitive:write` is the only **optional** scope
-   (Instant Reminder, off by default) — see the table below.
-
-<details>
-<summary>Scope details and optional Instant Reminder</summary>
-
-| Scope | What cola uses it for | If missing |
-| --- | --- | --- |
-| `im:message` | send/reply to and update cards; read a message by id (quote context); download message images | cola cannot reply or update cards — unusable |
-| `im:message:send_as_bot` | send and reply to messages as the bot | card sending fails |
-| `im:message.p2p_msg:readonly` | receive DMs | DMs never reach cola |
-| `im:message.group_at_msg:readonly` | receive group messages that @ the bot | group messages never reach cola |
-| `im:chat:readonly` | chat display names (`/attach` rejection card, `/switch` cards) | raw chat ids instead of names |
-| `contact:contact.base:readonly` | authorizes the contact API call | user names unavailable |
-| `contact:user.base:readonly` | returns the user's `name` field | completion notices lose the @name |
-| `application:application:self_manage` | lets `cola doctor` read back the app's scopes, events, callbacks and publish state | doctor cannot self-check the app and points to `cola setup` |
-| `im:datasync.feed_card.time_sensitive:write` | *(optional)* Feishu Instant Reminder — pin a chat while a permission or question waits (`[bridge] instant_reminder`, off by default) | pinning is skipped, everything else works |
-
-Missing required scopes are reported by `cola doctor` with their exact names
-and a pointer to `cola setup`; missing the optional Instant Reminder scope only
-disables pinning. The [user guide](docs/user-guide.md#feishu-app-setup) maps
-every scope to what it unlocks.
-
-</details>
-
-### 3. Configure
-
-Write `~/.cola/cola.toml` (or `./cola.toml` in the directory you run from, or
-point explicitly with `cola --config <path>`):
-
-```toml
-[feishu]
-app_id = "cli_xxxxxxxxxxxx"
-app_secret = "your-app-secret"
-```
-
-That is the minimum. Everything else is optional — for example
-`[bridge] instant_reminder = true` pins a chat while a permission waits, and
-`[bridge] long_task_notice = true` announces a p2p turn that ran 5+ minutes with
-a reply message (the card patch itself pushes no notification). A second Agent
-Client is a `[clients.<id>]` table plus `[bridge] default_client`, never a second
-config file — the guide's [Connect a Codex
-client](docs/user-guide.md#connect-a-codex-client) has the exact shape. See the
-[user guide](docs/user-guide.md#configuration) for every key.
-
-### 4. Start cola, then finish the app
+### 2. Run cola and scan
 
 ```bash
-cola
+cola setup
 ```
 
-Leave it running (Ctrl-C stops it). Now, back in the developer console:
+On an interactive terminal, running bare `cola` with no valid config also
+starts setup and continues into normal startup after it succeeds. `cola setup`
+runs Feishu's Device Flow:
 
-1. **事件与回调**: choose **使用长连接接收事件** (long-connection mode) and
-   subscribe to `im.message.receive_v1`. This is why cola is running already —
-   Feishu only accepts long-connection mode while a client is connected. Card
-   buttons (`card.action.trigger`) arrive over the same connection; there is no
-   webhook URL to configure.
-2. **Publish** the version (版本管理与发布) so the scopes and events take effect.
-3. DM the bot — that is the whole setup.
+1. Open the verification link (or scan the QR code on a TTY) and confirm in
+   Feishu. The launcher page prefills cola's required scopes, the
+   `im.message.receive_v1` event and the `card.action.trigger` callback. A
+   first run creates the app; an existing `[feishu]` config updates only the
+   manifest items it is missing (only an app Owner or Admin can scan an update).
+2. `cola setup` writes the app's `app_id` / `app_secret` into `~/.cola/cola.toml`
+   (or the `--config <path>` you passed) with mode 0600, preserving the rest of
+   the file — other tables, comments and formatting. Credentials never appear
+   in logs, `cola status --json` or error messages.
+3. On an interactive terminal with an unclaimed instance, it shows the scanning
+   Feishu user and asks whether to make that user the Host; confirm to record
+   the Host, or decline to stay unclaimed and use `/claim <code>` later. Non-TTY
+   setup never claims a Host, and an already claimed bot keeps its Host.
+   Pending enterprise approval is reported as 待审批, not failure; `cola doctor`
+   reads back the app and points any missing scope, event, callback or publish
+   state at `cola setup`.
 
-### 5. Claim the bot
+Non-TTY: explicit `cola setup` prints the link without a QR and polls within
+the device-code expiry (Ctrl-C cancels); bare `cola` with no valid config fails
+fast and tells you to run `cola setup`, never waiting for a scan.
 
-cola is **private by default**: a fresh (or upgraded) instance starts
-*unclaimed* and refuses everyone. On startup it prints a one-time **claim code**
-(also in `~/.cola/cola.log`); DM the bot `/claim <code>` from your own Feishu
-account to become its Host. After that only you can use it.
+**Advanced / headless / fallback.** To create the app by hand in the
+[developer console](https://open.feishu.cn/app), or when the host cannot run
+Device Flow, follow the [user guide's manual app
+setup](docs/user-guide.md#feishu-app-setup) — it maps every required scope (only
+Instant Reminder's `im:datasync.feed_card.time_sensitive:write` is optional),
+the long-connection event subscription and the publish step — then write the
+`[feishu]` credentials from
+[Configuration](docs/user-guide.md#configuration). An existing configured but
+unclaimed instance can skip Device Flow and claim with `/claim <code>` from the
+startup log; see [Claim](docs/user-guide.md#claim-private-by-default) and
+`cola claim reset` to replace the Host.
 
-The code rotates on every restart, is never written to disk, and the claim
-itself is one-time — restarts and upgrades never ask again. To replace the Host
-from the machine, run `cola claim reset`: it returns the Access List to
-unclaimed, restarts a running instance (or lets the next start) print a fresh
-claim code, and the old Host loses access. DM the bot `/help` to see every
-command.
+Inspect and control it from the shell: `cola setup`, `cola status` (run state,
+autostart, claim, the active Agent Client — its endpoint, whether it is attached
+and what it advertises — the attached OpenCode server and its generation;
+`--json` for scripts), `cola doctor` (the environment checks a support request
+needs — including a real turn on a Codex app-server daemon, which may cost
+provider tokens and is skipped with `--no-turn-check`), `cola logs [-f]`,
+`cola restart`, `cola claim reset`, `cola config path|show|validate`, and
+`cola completions <shell>` (add `--install` to write the script into your
+shell's completion directory).
 
-Inspect and control it from the shell: `cola status` (run state, autostart,
-claim, the active Agent Client — its endpoint, whether it is attached and what
-it advertises — the attached OpenCode server and its generation; `--json` for
-scripts), `cola doctor` (the environment checks a support request needs —
-including a real turn on a Codex app-server daemon, which may cost provider
-tokens and is skipped with `--no-turn-check`), `cola logs [-f]`, `cola restart`,
-`cola claim reset`, `cola config path|show|validate`, and `cola completions
-<shell>` (add `--install` to write the script into your shell's completion
-directory).
-
-### 6. Keep it running
+### 3. Keep it running
 
 Stop the foreground instance (Ctrl-C) and register cola to start at boot:
 
