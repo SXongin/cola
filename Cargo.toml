@@ -66,6 +66,7 @@ tempfile = "3"
 infer = "0.22"
 libc = "0.2"
 jiff = "1"
+flate2 = "1"
 
 [dev-dependencies]
 # `start_paused` for timeout tests without wall-clock waits (`full` does not
@@ -79,7 +80,6 @@ tokio = { version = "1", features = ["test-util"] }
 rustix = { version = "1", features = ["fs", "alloc", "process"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
-flate2 = "1"
 tar = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]

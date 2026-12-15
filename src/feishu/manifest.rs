@@ -69,7 +69,6 @@ pub(crate) fn required_scopes() -> impl Iterator<Item = &'static str> {
 
 /// The minimal `addons` document for Device Flow (`preset=false` plus the
 /// manifest's required tenant scopes, events and callbacks).
-#[allow(dead_code)] // consumed by the Device Flow setup adapter (#1387)
 pub(crate) fn addons_json() -> serde_json::Value {
     serde_json::json!({
         "preset": false,
