@@ -35,21 +35,26 @@ STILLS = {
 def launch(pw, width: int, height: int, scale: int, channel: str = "auto"):
     channels = ("chrome", "msedge") if channel == "auto" else (channel,)
     last_error = None
+    browser = None
     for candidate in channels:
         try:
             browser = pw.chromium.launch(channel=candidate, headless=True)
             break
         except Exception as exc:  # try the other installed system browser
             last_error = exc
-    else:
+    if browser is None:
         raise RuntimeError(
             "could not launch system Chrome or Edge (tried: " + ", ".join(channels) + ")"
         ) from last_error
-    context = browser.new_context(
-        viewport={"width": width, "height": height},
-        device_scale_factor=scale,
-    )
-    page = context.new_page()
+    try:
+        context = browser.new_context(
+            viewport={"width": width, "height": height},
+            device_scale_factor=scale,
+        )
+        page = context.new_page()
+    except Exception:
+        browser.close()
+        raise
     return browser, page
 
 
