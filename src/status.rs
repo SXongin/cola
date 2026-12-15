@@ -32,7 +32,7 @@ use crate::backend::lifecycle::{ClientReport, ClientState, TurnProbe, UserClient
 use crate::codex::preconditions::{Breakaway, Elevation, Preconditions, SocketBudget};
 use crate::config::{self, Config};
 use crate::feishu::manifest;
-use crate::feishu::readback::{ApiReadError, AppInfo, AppVersionInfo, ScopeGrant};
+use crate::feishu::readback::{ApiReadError, AppInfo, AppVersionInfo, READBACK_TIMEOUT, ScopeGrant};
 use crate::update::InstallChannel;
 
 /// Everything `cola status` prints, gathered from the machine. The pure
@@ -1195,10 +1195,11 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// How long either Feishu probe may take before `doctor` calls the check a
-/// failure. Without this, a service that accepts the connection but never
-/// responds would hang the command instead of reporting (ADR-0081).
-const FEISHU_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a Feishu credential probe or app-state read-back GET may take
+/// before `doctor` calls the check a failure. Without this, a service that
+/// accepts the connection but never responds would hang the command instead of
+/// reporting (ADR-0081).
+const FEISHU_CHECK_TIMEOUT: std::time::Duration = READBACK_TIMEOUT;
 
 /// Verify the Feishu credentials by exchanging them for a tenant access token
 /// and reading the bot's identity, each bounded by [`FEISHU_CHECK_TIMEOUT`].
@@ -1291,6 +1292,13 @@ fn feishu_read_error_checks(error: ApiReadError, app_id: &str, what: &str) -> Ve
             "飞书应用安装状态",
             format!(
                 "应用 {app_id} 未安装或当前租户不可见（code={code}），无法读取{what}——运行 `cola setup` 重新绑定应用"
+            ),
+        )],
+        ApiReadError::Timeout(_) => vec![Check::fail(
+            "飞书应用读取超时",
+            format!(
+                "读取{what}超时（{} 秒）——检查网络或代理后重试",
+                READBACK_TIMEOUT.as_secs()
             ),
         )],
         other => vec![Check::fail(
@@ -3663,5 +3671,27 @@ generation = "v2"
         assert!(text.contains("cola setup"), "the repair hint names setup: {text}");
         assert!(!text.contains("待审批（版本 oav_online）"), "{text}");
         assert!(!doctor_ok(&checks), "rejected update exits non-zero: {text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn doctor_reports_a_stalled_readback_as_a_named_timeout() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        route_feishu_token(&server);
+        let scopes = manifest_scope_names();
+        server.route_delayed(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test",
+            200,
+            app_info_body(&scopes, manifest::CALLBACKS, "oav_online", ""),
+            std::time::Duration::from_secs(60),
+        );
+        let checks = feishu_checks_for(&server).await;
+        let text = render_doctor(&checks);
+        assert!(text.contains("❌ 飞书应用读取超时:"), "{text}");
+        assert!(text.contains("应用信息"), "{text}");
+        assert!(text.contains("10 秒"), "{text}");
+        assert!(!text.contains("s3cr3t"), "secret must not be printed: {text}");
+        assert!(!text.contains("t-token"), "token must not be printed: {text}");
+        assert!(!doctor_ok(&checks), "a stalled read-back exits non-zero: {text}");
     }
 }
