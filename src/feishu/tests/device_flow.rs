@@ -102,6 +102,17 @@ fn success_body(client_id: &str, client_secret: &str, user_info: &str) -> String
     format!(r#"{{"client_id":"{client_id}","client_secret":"{client_secret}","user_info":{user_info}}}"#)
 }
 
+fn assert_error_redacted(error: &DeviceFlowError, forbidden: &[&str]) {
+    for rendered in [format!("{error}"), error.to_string(), format!("{error:?}")] {
+        for secret in forbidden {
+            assert!(
+                !rendered.contains(secret),
+                "error output leaked {secret}: {rendered}"
+            );
+        }
+    }
+}
+
 #[test]
 fn addons_encoding_is_byte_identical_to_the_recorded_go_sdk_fixture() {
     let fixture_json = include_str!("../fixtures/device_flow_addons.json");
@@ -449,6 +460,76 @@ async fn debug_output_redacts_device_code_and_client_secret() {
     let credentials_debug = format!("{credentials:?}");
     assert!(!credentials_debug.contains("super-secret"), "{credentials_debug}");
     assert!(credentials_debug.contains("<redacted>"));
+}
+
+#[tokio::test]
+async fn poll_error_display_redacts_echoed_device_code_and_client_secret() {
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":1"#)),
+        reply(
+            400,
+            r#"{"error":"access_denied","error_description":"denied device-secret and secret-echo","client_secret":"secret-echo"}"#,
+        ),
+    ]);
+    let mut flow = DeviceFlow::begin(&transport, test_options()).await.unwrap();
+
+    let error = flow.wait(&transport).await.unwrap_err();
+
+    assert!(matches!(error, DeviceFlowError::AccessDenied { .. }));
+    assert_error_redacted(&error, &["device-secret", "secret-echo"]);
+    assert!(error.to_string().contains("<redacted>"));
+}
+
+#[tokio::test]
+async fn unknown_poll_error_redacts_echoed_code_and_description() {
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":1"#)),
+        reply(
+            400,
+            r#"{"error":"weird-device-secret","error_description":"unexpected secret-echo","client_secret":"secret-echo"}"#,
+        ),
+    ]);
+    let mut flow = DeviceFlow::begin(&transport, test_options()).await.unwrap();
+
+    let error = flow.wait(&transport).await.unwrap_err();
+
+    assert!(matches!(error, DeviceFlowError::Unknown { .. }));
+    assert_error_redacted(&error, &["device-secret", "secret-echo"]);
+}
+
+#[tokio::test]
+async fn begin_error_display_redacts_echoed_device_code_and_client_secret() {
+    let transport = FakeTransport::new(vec![reply(
+        400,
+        r#"{"error":"invalid_request","error_description":"bad device-secret and secret-begin","device_code":"device-secret","client_secret":"secret-begin"}"#,
+    )]);
+
+    let error = DeviceFlow::begin(&transport, test_options()).await.unwrap_err();
+
+    assert!(matches!(error, DeviceFlowError::Unknown { .. }));
+    assert_error_redacted(&error, &["device-secret", "secret-begin"]);
+    assert!(error.to_string().contains("<redacted>"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn poll_transport_error_display_redacts_known_flow_secrets() {
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5,"expires_in":3600"#)),
+        reply(
+            400,
+            r#"{"error":"authorization_pending","client_secret":"secret-tracked"}"#,
+        ),
+        Err(DeviceFlowError::Transport(
+            "poll failed for device-secret and secret-tracked".to_string(),
+        )),
+    ]);
+    let mut flow = DeviceFlow::begin(&transport, test_options()).await.unwrap();
+
+    let error = flow.wait(&transport).await.unwrap_err();
+
+    assert!(matches!(error, DeviceFlowError::Transport(_)));
+    assert_error_redacted(&error, &["device-secret", "secret-tracked"]);
+    assert!(error.to_string().contains("<redacted>"));
 }
 
 #[tokio::test]
