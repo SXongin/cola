@@ -4,9 +4,9 @@ use serde::Deserialize;
 /// The Feishu open platform host used in production.
 const DEFAULT_BASE_URL: &str = "https://open.feishu.cn";
 
-/// The scope [`Client::set_instant_reminder`] needs. Named in the bridge's
-/// warn-once failure line so a missing grant is actionable (ADR-0048).
-pub(crate) const INSTANT_REMINDER_SCOPE: &str = "im:datasync.feed_card.time_sensitive:write";
+/// The scope [`Client::set_instant_reminder`] needs. Re-exported from the
+/// permission manifest so the bridge and setup/doctor share one spelling.
+pub(crate) use crate::feishu::manifest::INSTANT_REMINDER_SCOPE;
 
 /// The scope [`Client::pin_message`] / [`Client::unpin_message`] need, named
 /// for the same reason.
@@ -494,6 +494,59 @@ impl Client {
             .ok_or_else(|| {
                 crate::error::BridgeError::Feishu(format!("bot info missing bot.open_id — body: {text}"))
             })
+    }
+
+    async fn get_application_json(
+        &self,
+        path: &str,
+        what: &str,
+    ) -> Result<serde_json::Value, crate::feishu::readback::ApiReadError> {
+        use crate::feishu::readback::ApiReadError;
+        let raw = self
+            .send_with_token_raw(
+                |token| self.http.get(self.endpoint(path)).bearer_auth(token),
+                what,
+                BodyKind::Text,
+            )
+            .await
+            .map_err(|error| ApiReadError::Transport(error.to_string()))?;
+        let body = String::from_utf8_lossy(&raw.body);
+        crate::feishu::readback::parse_api_response(raw.status.as_u16(), &body, what)
+    }
+
+    /// Read the app's configured scopes and callbacks plus its version ids.
+    pub(crate) async fn app_info(
+        &self,
+        app_id: &str,
+    ) -> Result<crate::feishu::readback::AppInfo, crate::feishu::readback::ApiReadError> {
+        let path = format!("/open-apis/application/v6/applications/{app_id}?lang=zh_cn");
+        let value = self.get_application_json(&path, "app info").await?;
+        crate::feishu::readback::AppInfo::from_response(&value)
+            .map_err(crate::feishu::readback::ApiReadError::Parse)
+    }
+
+    /// Read one app version's publish status and subscribed events.
+    pub(crate) async fn app_version_info(
+        &self,
+        app_id: &str,
+        version_id: &str,
+    ) -> Result<crate::feishu::readback::AppVersionInfo, crate::feishu::readback::ApiReadError> {
+        let path =
+            format!("/open-apis/application/v6/applications/{app_id}/app_versions/{version_id}?lang=zh_cn");
+        let value = self.get_application_json(&path, "app version info").await?;
+        crate::feishu::readback::AppVersionInfo::from_response(&value)
+            .map_err(crate::feishu::readback::ApiReadError::Parse)
+    }
+
+    /// Read the tenant's grant status for every scope the app requires.
+    pub(crate) async fn tenant_scope_grants(
+        &self,
+    ) -> Result<Vec<crate::feishu::readback::ScopeGrant>, crate::feishu::readback::ApiReadError> {
+        let value = self
+            .get_application_json("/open-apis/application/v6/scopes", "tenant scope grants")
+            .await?;
+        crate::feishu::readback::ScopeGrant::list_from_response(&value)
+            .map_err(crate::feishu::readback::ApiReadError::Parse)
     }
 
     /// Send an interactive card to a user (by open_id) or chat.

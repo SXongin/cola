@@ -77,6 +77,7 @@ cola 以企业自建应用的身份与飞书通信。配置是一次性的，在
 | `im:chat:readonly` | 获取群组信息 | 聊天显示名（`/attach` 拒绝卡片、`/switch` 卡片） | 只能显示原始 chat id 而不是名称 |
 | `contact:contact.base:readonly` | 获取通讯录基本信息 | 授权通讯录 API 调用 | 无法获取用户名称 |
 | `contact:user.base:readonly` | 获取用户基本信息 | 返回用户的 `name` 字段 | 完成通知失去 @名字 |
+| `application:application:self_manage` | 管理应用自身资源 | 让 `cola doctor` 读回应用的权限、租户授权、事件订阅、回调与发布/审批状态 | doctor 无法自检应用状态，会提示运行 `cola setup` 补全权限 |
 | `im:datasync.feed_card.time_sensitive:write` | 设置即时提醒 (`time_sensitive`) — 可选 | 即时提醒：在权限/提问等待期间置顶聊天或话题（`[bridge] instant_reminder`，默认关闭） | 跳过置顶（只记一行日志）；其他一切照常 |
 
 说明：
@@ -694,7 +695,9 @@ cola 总是追加写入日志文件——默认 `~/.cola/cola.log`（不含 ANSI
 
 `cola doctor` 运行支持排查所需的检查——配置解析、飞书凭证、客户端二进制与
 运行时、单实例锁、日志路径、自启动二进制路径——每项带 ✅/⚠️/❌ 标记并给出
-汇总，任一检查失败时以非零码退出。OpenCode 客户端仍探测共享服务器；Codex
+汇总，任一检查失败时以非零码退出。飞书方面还会读回应用的权限、租户授权、
+事件订阅、回调与发布/审批状态，逐项点名缺失内容并提示运行 `cola setup`；
+企业管理员待审批以警告（待审批）呈现，不算失败。OpenCode 客户端仍探测共享服务器；Codex
 客户端则报告 app-server daemon、你自己的客户端是否连接到它，以及运行时是否
 公布了预期的能力。连接与否由平台提供的套接字证据证明——Linux 上是客户端进程
 打开的套接字描述符（`/proc`、`ss`），macOS 上是 `lsof` 的 peer 地址配对——

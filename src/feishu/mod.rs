@@ -6,8 +6,10 @@ pub(crate) mod file;
 pub(crate) mod forward;
 pub(crate) mod image;
 pub(crate) mod inbound;
+pub(crate) mod manifest;
 pub(crate) mod message;
 pub(crate) mod pbbp2;
+pub(crate) mod readback;
 pub mod ws;
 
 use crate::backend::FileContent;
