@@ -487,7 +487,7 @@ async fn setup_reports_pending_admin_approval_as_pending_not_failure() {
 }
 
 #[tokio::test]
-async fn setup_falls_back_to_full_manifest_when_app_readback_is_unavailable() {
+async fn setup_requests_only_the_known_missing_self_manage_scope_without_readback() {
     let dir = tempfile::tempdir().unwrap();
     let paths = existing_config(&dir, "cli_old", "secret");
     let readback = FakeReadback::ready().with_info_error(ApiReadError::MissingSelfManage {
@@ -498,7 +498,82 @@ async fn setup_falls_back_to_full_manifest_when_app_readback_is_unavailable() {
     let SetupPlan::Update(options) = plan_setup(&paths, &readback).await.unwrap() else {
         panic!("a missing self-read permission still needs an update link");
     };
-    assert_eq!(options.addons, Some(manifest::addons_json()));
+    let addons = options.addons.as_ref().expect("update addons");
+    assert_eq!(
+        value_list(addons, &["scopes", "tenant"]),
+        vec![manifest::SELF_MANAGE_SCOPE]
+    );
+    assert!(value_list(addons, &["events", "items", "tenant"]).is_empty());
+    assert!(value_list(addons, &["callbacks", "items"]).is_empty());
+    assert_ne!(
+        options.addons,
+        Some(manifest::addons_json()),
+        "unreadable state must not request the full manifest"
+    );
+}
+
+#[tokio::test]
+async fn setup_refuses_update_when_app_readback_is_unavailable_for_other_reasons() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_old", "secret");
+    let readback = FakeReadback::ready().with_info_error(ApiReadError::Transport("boom".to_string()));
+
+    let error = plan_setup(&paths, &readback).await.unwrap_err();
+
+    assert!(error.to_string().contains("cli_old"), "{error}");
+    assert!(error.to_string().contains("cola doctor"), "{error}");
+}
+
+#[tokio::test]
+async fn setup_does_not_fabricate_events_when_version_readback_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_old", "secret");
+    let mut info = full_app_info();
+    info.scopes.retain(|scope| scope != "im:chat:readonly");
+    let readback = FakeReadback {
+        info: Ok(info),
+        versions: HashMap::from([(
+            "oav_1".to_string(),
+            Err(ApiReadError::MissingSelfManage {
+                code: 99991672,
+                message: "no permission".to_string(),
+            }),
+        )]),
+        grants: Ok(all_grants()),
+    };
+
+    let SetupPlan::Update(options) = plan_setup(&paths, &readback).await.unwrap() else {
+        panic!("known missing scopes still produce an incremental update");
+    };
+    let addons = options.addons.as_ref().expect("update addons");
+    assert!(
+        value_list(addons, &["scopes", "tenant"]).contains(&"im:chat:readonly".to_string()),
+        "{addons}"
+    );
+    assert!(
+        value_list(addons, &["events", "items", "tenant"]).is_empty(),
+        "an unreadable version must not fabricate missing events: {addons}"
+    );
+    assert!(value_list(addons, &["callbacks", "items"]).is_empty(), "{addons}");
+}
+
+#[tokio::test]
+async fn setup_refuses_ready_when_version_readback_fails_with_nothing_else_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_old", "secret");
+    let readback = FakeReadback {
+        info: Ok(full_app_info()),
+        versions: HashMap::from([(
+            "oav_1".to_string(),
+            Err(ApiReadError::Transport("boom".to_string())),
+        )]),
+        grants: Ok(all_grants()),
+    };
+
+    let error = plan_setup(&paths, &readback).await.unwrap_err();
+
+    assert!(error.to_string().contains("事件订阅"), "{error}");
+    assert!(error.to_string().contains("cola doctor"), "{error}");
 }
 
 // ---- TTY / non-TTY entry and setup behavior ----
