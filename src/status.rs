@@ -1244,9 +1244,13 @@ async fn feishu_app_checks(client: &crate::feishu::client::Client, app_id: &str)
         Ok(grants) => grants,
         Err(error) => return feishu_read_error_checks(error, app_id, "租户授权状态"),
     };
+    let mut checks = Vec::new();
     let online_version = match read_app_version(client, app_id, app.online_version_id.as_deref()).await {
         Ok(version) => version,
-        Err(error) => return feishu_read_error_checks(error, app_id, "应用版本信息"),
+        Err(error) => {
+            checks.extend(feishu_read_error_checks(error, app_id, "应用版本信息"));
+            None
+        }
     };
     let unaudit_version =
         if app.unaudit_version_id.is_some() && app.unaudit_version_id == app.online_version_id {
@@ -1254,18 +1258,20 @@ async fn feishu_app_checks(client: &crate::feishu::client::Client, app_id: &str)
         } else {
             match read_app_version(client, app_id, app.unaudit_version_id.as_deref()).await {
                 Ok(version) => version,
-                Err(error) => return feishu_read_error_checks(error, app_id, "应用版本信息"),
+                Err(error) => {
+                    checks.extend(feishu_read_error_checks(error, app_id, "应用版本信息"));
+                    None
+                }
             }
         };
     let review = review_state(&app, online_version.as_ref(), unaudit_version.as_ref());
     let event_version = online_version.as_ref().or(unaudit_version.as_ref());
-    vec![
-        feishu_scope_check(&app, &grants),
-        feishu_event_check(event_version),
-        feishu_callback_check(&app),
-        feishu_publish_check(&app, online_version.as_ref(), &review),
-        feishu_approval_check(&review),
-    ]
+    checks.push(feishu_scope_check(&app, &grants, &review));
+    checks.push(feishu_event_check(event_version));
+    checks.push(feishu_callback_check(&app));
+    checks.push(feishu_publish_check(&app, online_version.as_ref(), &review));
+    checks.push(feishu_approval_check(&review));
+    checks
 }
 
 async fn read_app_version(
@@ -1321,8 +1327,10 @@ fn scope_missing_reason(app: &AppInfo, grants: &[ScopeGrant], scope: &str) -> Op
     }
 }
 
-fn feishu_scope_check(app: &AppInfo, grants: &[ScopeGrant]) -> Check {
+fn feishu_scope_check(app: &AppInfo, grants: &[ScopeGrant], review: &ReviewState) -> Check {
+    let pending = matches!(review, ReviewState::Pending { .. });
     let mut missing_required = Vec::new();
+    let mut pending_required = Vec::new();
     let mut missing_optional = Vec::new();
     for scope in manifest::SCOPES {
         let Some(reason) = scope_missing_reason(app, grants, scope.name) else {
@@ -1331,18 +1339,34 @@ fn feishu_scope_check(app: &AppInfo, grants: &[ScopeGrant]) -> Check {
         let entry = format!("`{}`（{reason}）", scope.name);
         if scope.optional {
             missing_optional.push(entry);
+        } else if pending && reason == "未授权" {
+            pending_required.push(entry);
         } else {
             missing_required.push(entry);
         }
     }
     if !missing_required.is_empty() {
-        return Check::fail(
-            "飞书应用权限",
-            format!(
-                "缺少必需权限：{}——运行 `cola setup` 补全",
-                missing_required.join("、")
-            ),
+        let mut detail = format!(
+            "缺少必需权限：{}——运行 `cola setup` 补全",
+            missing_required.join("、")
         );
+        if !pending_required.is_empty() {
+            detail.push_str(&format!("；必需权限待审批：{}", pending_required.join("、")));
+        }
+        return Check::fail("飞书应用权限", detail);
+    }
+    if !pending_required.is_empty() {
+        let mut detail = format!(
+            "必需权限待审批：{}——企业管理员通过后生效",
+            pending_required.join("、")
+        );
+        if !missing_optional.is_empty() {
+            detail.push_str(&format!(
+                "；可选权限未授予：{}（不影响其余功能）——运行 `cola setup` 可补全",
+                missing_optional.join("、")
+            ));
+        }
+        return Check::warn("飞书应用权限", detail);
     }
     if !missing_optional.is_empty() {
         return Check::warn(
@@ -1419,12 +1443,16 @@ fn review_state(
     online_version: Option<&AppVersionInfo>,
     unaudit_version: Option<&AppVersionInfo>,
 ) -> ReviewState {
-    if let Some(info) = unaudit_version {
-        let version_id = app.unaudit_version_id.clone().unwrap_or_else(|| "?".to_string());
-        return if info.status == 2 {
-            ReviewState::Rejected { version_id }
+    if let Some(version_id) = &app.unaudit_version_id {
+        let rejected = unaudit_version.is_some_and(|info| info.status == 2);
+        return if rejected {
+            ReviewState::Rejected {
+                version_id: version_id.clone(),
+            }
         } else {
-            ReviewState::Pending { version_id }
+            ReviewState::Pending {
+                version_id: version_id.clone(),
+            }
         };
     }
     if let Some(info) = online_version {
@@ -3250,6 +3278,24 @@ generation = "v2"
         .to_string()
     }
 
+    fn scope_grants_with_denied(granted: &[&str], denied: &[&str]) -> String {
+        let items = granted
+            .iter()
+            .map(|scope| serde_json::json!({"scope_name": scope, "grant_status": 1}))
+            .chain(
+                denied
+                    .iter()
+                    .map(|scope| serde_json::json!({"scope_name": scope, "grant_status": 2})),
+            )
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "code": 0,
+            "msg": "ok",
+            "data": {"scopes": items}
+        })
+        .to_string()
+    }
+
     fn app_version_body(status: i64, events: &[&str]) -> String {
         serde_json::json!({
             "code": 0,
@@ -3693,5 +3739,80 @@ generation = "v2"
         assert!(!text.contains("s3cr3t"), "secret must not be printed: {text}");
         assert!(!text.contains("t-token"), "token must not be printed: {text}");
         assert!(!doctor_ok(&checks), "a stalled read-back exits non-zero: {text}");
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_pending_approval_scope_grants_as_warnings_not_failures() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        let scopes = manifest_scope_names();
+        let denied = "im:message";
+        let granted: Vec<&str> = scopes.iter().copied().filter(|scope| *scope != denied).collect();
+        route_feishu_state(
+            &server,
+            app_info_body(&scopes, manifest::CALLBACKS, "", "oav_review"),
+            app_version_body(3, manifest::EVENTS),
+            scope_grants_with_denied(&granted, &[denied]),
+        );
+        let checks = feishu_checks_for(&server).await;
+        let text = render_doctor(&checks);
+        assert!(text.contains("⚠️ 飞书应用权限:"), "{text}");
+        assert!(text.contains("待审批"), "{text}");
+        assert!(text.contains("`im:message`"), "{text}");
+        assert!(!text.contains("❌ 飞书应用权限:"), "{text}");
+        assert!(text.contains("⚠️ 飞书应用审批:"), "{text}");
+        assert!(text.contains("待审批（版本 oav_review）"), "{text}");
+        assert!(
+            doctor_ok(&checks),
+            "pending approval with an ungranted configured scope exits 0: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_still_reports_pending_when_the_unaudit_version_is_unreadable() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        let scopes = manifest_scope_names();
+        route_feishu_token(&server);
+        server.route(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test",
+            200,
+            app_info_body(&scopes, manifest::CALLBACKS, "oav_online", "oav_broken"),
+        );
+        server.route(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test/app_versions/oav_online",
+            200,
+            app_version_body(1, manifest::EVENTS),
+        );
+        server.route(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test/app_versions/oav_broken",
+            400,
+            r#"{"code":211002,"msg":"no such version"}"#,
+        );
+        server.route(
+            "GET",
+            "/open-apis/application/v6/scopes",
+            200,
+            scope_grants_body(&scopes),
+        );
+
+        let checks = feishu_checks_for(&server).await;
+        let text = render_doctor(&checks);
+        assert!(text.contains("❌ 飞书应用读取:"), "{text}");
+        assert!(text.contains("应用版本信息"), "{text}");
+        assert!(text.contains("211002"), "{text}");
+        assert!(text.contains("⚠️ 飞书应用审批:"), "{text}");
+        assert!(text.contains("待审批（版本 oav_broken）"), "{text}");
+        assert!(!text.contains("❌ 飞书应用审批:"), "{text}");
+        assert!(text.contains("✅ 飞书应用发布:"), "{text}");
+        assert!(text.contains("✅ 飞书事件订阅:"), "{text}");
+        assert!(text.contains("✅ 飞书卡片回调:"), "{text}");
+        assert!(!text.contains("s3cr3t"), "{text}");
+        assert!(!text.contains("t-token"), "{text}");
+        assert!(
+            !doctor_ok(&checks),
+            "the unreadable version still fails doctor: {text}"
+        );
     }
 }
