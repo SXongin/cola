@@ -58,6 +58,7 @@
   .flow-caption .arrow { font-family: var(--mono); font-size: 11px; }
   .flow-caption.to-left { color: #1d4ed8; border-color: #b9ccff; background: #f5f8ff; }
   .flow-caption.to-right { color: #047857; border-color: #a7ebcd; background: #f1fdf8; }
+  .flow-caption.to-both { color: #6d28d9; border-color: #d8c7ff; background: #faf7ff; }
 
   .pane {
     position: absolute; top: 40px; height: 536px; border-radius: 13px; overflow: hidden;
@@ -141,6 +142,7 @@
   .tui-perm .cmd { color: #d6d9e0; margin-bottom: 6px; }
   .tui-perm .opts { display: flex; gap: 10px; color: #9aa4b2; }
   .tui-perm .opts .on { color: #c9d1d9; background: #2b323d; padding: 1px 5px; border-radius: 3px; }
+  .tui-perm .hint { color: #6e7681; font-size: 8.5px; margin-top: 6px; }
   .tui-answer {
     color: #d6d9e0; font-size: 10.2px; line-height: 1.55; margin-top: 5px;
     font-family: var(--ui); word-break: break-word; min-height: 46px;
@@ -497,6 +499,12 @@
                 <div class="tui-prompt" id="tuiPrompt1">${esc(PROMPT1)}</div>
                 <div class="tui-stats" id="tuiStats1"><span>+</span><span id="tuiStatsText">1 edit, 2 thoughts, 1 read</span></div>
                 <div class="tui-tool" id="tuiTool1"><span>⚡</span><span>${TEST_CMD}</span></div>
+                <div class="tui-perm" id="tuiPerm1">
+                  <div class="title">⚠ Permission required</div>
+                  <div class="cmd">$ ${TEST_CMD}</div>
+                  <div class="opts"><span class="on">Allow once</span><span>Always allow</span><span>Reject</span></div>
+                  <div class="hint">ctrl+f fullscreen  ⏎ select  enter confirm</div>
+                </div>
                 <div class="tui-answer" id="tuiAnswer1"></div>
                 <div class="tui-build" id="tuiBuild1"><span class="b">Build</span><span>·</span><span class="m">DeepSeek V4.1 Flash 1214</span><span>· 40.6s · 289.6 tok/s</span></div>
               </div>
@@ -604,6 +612,8 @@
     // caption
     let capText = "同一个会话 · 实时同步", capCls = "";
     if (t >= 2.35 && t < 4.45) { capText = "Feishu → Terminal"; capCls = "to-left"; }
+    else if (t >= 4.7 && t < 6.98) { capText = "权限同步 · 任一侧允许即可"; capCls = "to-both"; }
+    else if (t >= 6.98 && t < 7.95) { capText = "Feishu → Terminal"; capCls = "to-left"; }
     else if (t >= 13.0 && t < 15.75) { capText = "Terminal → Feishu"; capCls = "to-right"; }
     const cap = $("flowCaption");
     cap.className = "flow-caption " + capCls;
@@ -682,6 +692,16 @@
     $("tuiStats1").style.opacity = statsIn;
     $("tuiTool1").style.opacity = easeOut(seg(t, 4.35, 4.55));
     $("tuiTool1").style.transform = `translateX(${lerp(4, 0, easeOut(seg(t, 4.35, 4.55)))}px)`;
+    const tuiPermIn = easeOut(seg(t, 4.82, 5.12));
+    const tuiPermOut = 1 - easeInOut(seg(t, 7.42, 7.7));
+    const tuiPermVis = tuiPermIn * tuiPermOut;
+    const tuiPerm = $("tuiPerm1");
+    tuiPerm.style.opacity = tuiPermVis;
+    tuiPerm.style.maxHeight = tuiPermVis > 0.01 ? (window.__tuiPermH * tuiPermVis) + "px" : "0px";
+    tuiPerm.style.padding = tuiPermVis > 0.01 ? "7px 8px" : "0";
+    tuiPerm.style.marginTop = tuiPermVis > 0.01 ? "5px" : "0";
+    tuiPerm.style.borderWidth = tuiPermVis > 0.01 ? "1px" : "0";
+    tuiPerm.style.overflow = "hidden";
     if (t >= 7.68) $("tuiStatsText").textContent = "1 command, 1 edit, 2 thoughts, 1 read";
     else $("tuiStatsText").textContent = "1 edit, 2 thoughts, 1 read";
     $("tuiStats1").style.color = (t >= 7.68 && t < 8.2) ? "#c9d1d9" : "#7d8590";
@@ -963,7 +983,13 @@
   // ------------------------------------------------------------ boot / API
   const params = new URLSearchParams(location.search);
   const scene = params.get("scene") || "hero";
-  if (scene === "hero") { buildHero(); window.renderAt = renderHero; window.HERO_DURATION = HERO_END; window.renderAt(0); }
+  if (scene === "hero") {
+    buildHero();
+    window.__tuiPermH = document.getElementById("tuiPerm1").scrollHeight;
+    window.renderAt = renderHero;
+    window.HERO_DURATION = HERO_END;
+    window.renderAt(0);
+  }
   else if (scene === "permission") { buildPermissionStill(); window.renderAt = () => {}; }
   else if (scene === "question") { buildQuestionStill(); window.renderAt = () => {}; }
   else if (scene === "file-viewer") { buildFileStill(); window.renderAt = () => {}; }
