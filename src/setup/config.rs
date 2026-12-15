@@ -96,7 +96,14 @@ fn placeholder_feishu() -> toml::Table {
 
 pub(crate) fn malformed_message(path: &Path, detail: &str) -> String {
     format!(
-        "配置文件 {} 无法解析：{detail}\n未改写该文件；请运行 `cola config validate` 检查并修复。",
+        "配置文件 {} 无效：{detail}\n未改写该文件；请运行 `cola config validate` 检查并修复。",
+        path.display()
+    )
+}
+
+fn merge_refusal_message(path: &Path, detail: &str) -> String {
+    format!(
+        "无法安全更新配置文件 {}：{detail}\n未改写该文件；请运行 `cola config validate` 检查并修复。",
         path.display()
     )
 }
@@ -116,10 +123,13 @@ pub(crate) fn write_credentials(path: &Path, app_id: &str, app_secret: &str) -> 
     let merged = merge_credentials(content.as_deref(), app_id, app_secret);
     match inspect_content(&merged) {
         Ok(ConfigState::Existing(creds)) if creds.app_id == app_id && creds.app_secret == app_secret => {}
-        Ok(_) => anyhow::bail!("{}", malformed_message(path, "合并后的配置未包含预期的飞书凭证")),
+        Ok(_) => anyhow::bail!(
+            "{}",
+            merge_refusal_message(path, "合并后的配置未包含预期的飞书凭证")
+        ),
         Err(detail) => anyhow::bail!(
             "{}",
-            malformed_message(path, &format!("合并后的配置无效：{detail}"))
+            merge_refusal_message(path, &format!("合并后的配置校验失败：{detail}"))
         ),
     }
     write_0600_atomic(path, merged.as_bytes())
@@ -143,19 +153,298 @@ pub(crate) fn merge_credentials(content: Option<&str>, app_id: &str, app_secret:
         );
     }
     let lines: Vec<String> = existing.split_inclusive('\n').map(str::to_string).collect();
-    let Some(target) = locate_target(&lines) else {
-        let mut out = existing.to_string();
-        if !existing.ends_with('\n') {
-            out.push_str(newline);
+    if let Some(target) = locate_target(&lines) {
+        return merge_in_target(&lines, target, app_id, app_secret, newline);
+    }
+    if let Some((open, close)) = find_inline_feishu_table(existing, &lines)
+        && let Some(merged) = merge_inline_table(existing, open, close, app_id, app_secret)
+    {
+        return merged;
+    }
+    let mut out = existing.to_string();
+    if !existing.ends_with('\n') {
+        out.push_str(newline);
+    }
+    out.push_str(&format!(
+        "[feishu]{newline}app_id = {}{newline}app_secret = {}{newline}",
+        toml_string(app_id),
+        toml_string(app_secret)
+    ));
+    out
+}
+
+struct InlineEntry {
+    segments: Vec<String>,
+    value_start: usize,
+    value_end: usize,
+}
+
+fn find_inline_feishu_table(content: &str, lines: &[String]) -> Option<(usize, usize)> {
+    let top_end = lines
+        .iter()
+        .position(|line| {
+            let (body, _) = split_eol(line);
+            header_name(body).is_some()
+        })
+        .unwrap_or(lines.len());
+    let mut offset = 0usize;
+    let starts: Vec<usize> = lines
+        .iter()
+        .map(|line| {
+            let start = offset;
+            offset += line.len();
+            start
+        })
+        .collect();
+    for span in assignment_spans(lines, 0, top_end) {
+        if span.segments.len() != 1 || span.segments[0] != "feishu" {
+            continue;
         }
-        out.push_str(&format!(
-            "[feishu]{newline}app_id = {}{newline}app_secret = {}{newline}",
-            toml_string(app_id),
-            toml_string(app_secret)
-        ));
-        return out;
+        let value_start = *starts.get(span.start)? + span.value_start;
+        let open = skip_ws_and_comments(content, value_start, content.len());
+        if content.as_bytes().get(open) != Some(&b'{') {
+            continue;
+        }
+        return matching_brace(content, open).map(|close| (open, close));
+    }
+    None
+}
+
+fn matching_brace(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut idx = open;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'"' | b'\'' => idx = skip_string(text, idx)?,
+            b'#' => {
+                while idx < bytes.len() && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+            }
+            b'{' => {
+                depth += 1;
+                idx += 1;
+            }
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(idx);
+                }
+                idx += 1;
+            }
+            _ => idx += 1,
+        }
+    }
+    None
+}
+
+fn skip_ws_and_comments(text: &str, mut pos: usize, limit: usize) -> usize {
+    let bytes = text.as_bytes();
+    while pos < limit {
+        match bytes[pos] {
+            b' ' | b'\t' | b'\r' | b'\n' => pos += 1,
+            b'#' => {
+                while pos < limit && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    pos
+}
+
+fn skip_string(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let quote = *bytes.get(start)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let triple = if quote == b'"' {
+        b"\"\"\"".as_slice()
+    } else {
+        b"'''".as_slice()
     };
-    merge_in_target(&lines, target, app_id, app_secret, newline)
+    if bytes[start..].starts_with(triple) {
+        let mut idx = start + 3;
+        while idx + 3 <= bytes.len() {
+            if quote == b'"' && bytes[idx] == b'\\' {
+                idx += 2;
+                continue;
+            }
+            if bytes[idx..].starts_with(triple) {
+                return Some(idx + 3);
+            }
+            idx += 1;
+        }
+        return None;
+    }
+    let mut idx = start + 1;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'\\' if quote == b'"' => idx += 2,
+            byte if byte == quote => return Some(idx + 1),
+            b'\n' | b'\r' => return None,
+            _ => idx += 1,
+        }
+    }
+    None
+}
+
+fn scan_value_end(text: &str, start: usize, limit: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut idx = start;
+    let mut braces = 0usize;
+    let mut brackets = 0usize;
+    while idx < limit {
+        match bytes[idx] {
+            b'"' | b'\'' => {
+                idx = skip_string(text, idx)?;
+                if idx > limit {
+                    return None;
+                }
+            }
+            b'#' => {
+                if braces == 0 && brackets == 0 {
+                    return Some(trim_end_ws(text, start, idx));
+                }
+                while idx < limit && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+            }
+            b'{' => {
+                braces += 1;
+                idx += 1;
+            }
+            b'}' => {
+                if braces == 0 && brackets == 0 {
+                    return Some(trim_end_ws(text, start, idx));
+                }
+                braces = braces.saturating_sub(1);
+                idx += 1;
+            }
+            b'[' => {
+                brackets += 1;
+                idx += 1;
+            }
+            b']' => {
+                brackets = brackets.saturating_sub(1);
+                idx += 1;
+            }
+            b',' if braces == 0 && brackets == 0 => {
+                return Some(trim_end_ws(text, start, idx));
+            }
+            b'\n' | b'\r' if braces == 0 && brackets == 0 => {
+                return Some(trim_end_ws(text, start, idx));
+            }
+            _ => idx += 1,
+        }
+    }
+    None
+}
+
+fn trim_end_ws(text: &str, start: usize, mut end: usize) -> usize {
+    let bytes = text.as_bytes();
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
+        end -= 1;
+    }
+    end
+}
+
+fn parse_inline_entries(text: &str, start: usize, close: usize) -> Option<Vec<InlineEntry>> {
+    let bytes = text.as_bytes();
+    let mut entries = Vec::new();
+    let mut pos = start;
+    loop {
+        pos = skip_ws_and_comments(text, pos, close);
+        if pos >= close {
+            return Some(entries);
+        }
+        if bytes[pos] == b',' {
+            pos += 1;
+            continue;
+        }
+        let eq = pos + find_unquoted_eq(&text[pos..close])?;
+        let segments = split_dotted_key(text[pos..eq].trim())?;
+        let value_start = skip_ws_and_comments(text, eq + 1, close);
+        if value_start >= close {
+            return None;
+        }
+        let value_end = scan_value_end(text, value_start, close + 1)?;
+        if value_end <= value_start {
+            return None;
+        }
+        entries.push(InlineEntry {
+            segments,
+            value_start,
+            value_end,
+        });
+        pos = value_end;
+    }
+}
+
+fn merge_inline_table(
+    content: &str,
+    open: usize,
+    close: usize,
+    app_id: &str,
+    app_secret: &str,
+) -> Option<String> {
+    let entries = parse_inline_entries(content, open + 1, close)?;
+    let mut edits = Vec::new();
+    let mut seen_id = false;
+    let mut seen_secret = false;
+    let mut last_value_end = None;
+    for entry in &entries {
+        last_value_end = Some(entry.value_end);
+        if entry.segments.len() != 1 {
+            continue;
+        }
+        match entry.segments[0].as_str() {
+            "app_id" => {
+                seen_id = true;
+                edits.push((entry.value_start, entry.value_end, toml_string(app_id)));
+            }
+            "app_secret" => {
+                seen_secret = true;
+                edits.push((entry.value_start, entry.value_end, toml_string(app_secret)));
+            }
+            _ => {}
+        }
+    }
+    let mut missing = Vec::new();
+    if !seen_id {
+        missing.push(format!("app_id = {}", toml_string(app_id)));
+    }
+    if !seen_secret {
+        missing.push(format!("app_secret = {}", toml_string(app_secret)));
+    }
+    if !missing.is_empty() {
+        let body = missing.join(", ");
+        if let Some(last_end) = last_value_end {
+            edits.push((last_end, last_end, format!(", {body}")));
+        } else {
+            edits.push((close, close, body));
+        }
+    }
+    apply_edits(content, edits)
+}
+
+fn apply_edits(text: &str, mut edits: Vec<(usize, usize, String)>) -> Option<String> {
+    edits.sort_by_key(|(start, end, _)| (*start, *end));
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut cursor = 0usize;
+    for (start, end, replacement) in edits {
+        if start < cursor || end < start || end > text.len() {
+            return None;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
 }
 
 enum MergeTarget {

@@ -855,25 +855,127 @@ fn write_credentials_replaces_multiline_string_values_without_orphaning_lines() 
 }
 
 #[test]
-fn write_credentials_refuses_an_unmergeable_valid_config_and_leaves_it_untouched() {
+fn write_credentials_updates_complete_inline_feishu_table_preserving_other_fields_and_comments() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cola.toml");
-    let original =
-        "feishu = { app_id = \"cli_old\", app_secret = \"old-secret\" }\n\n[bridge]\nlog_days = 7\n";
+    let original = "# head\nfeishu = { app_id = \"cli_old\", app_secret = \"old-secret\", note = \"keep me\" } # inline\n\n[bridge]\nlog_days = 7\n";
     std::fs::write(&path, original).unwrap();
 
-    let error = config::write_credentials(&path, "cli_new", "new-secret").unwrap_err();
+    config::write_credentials(&path, "cli_new", "new-secret").unwrap();
 
-    assert!(error.to_string().contains("cola config validate"), "{error}");
-    assert!(error.to_string().contains("未改写该文件"), "{error}");
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-    let names: Vec<String> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(
-        names,
-        vec!["cola.toml".to_string()],
-        "no temp file left: {names:?}"
+    let updated = std::fs::read_to_string(&path).unwrap();
+    assert!(updated.contains("# head"), "{updated}");
+    assert!(updated.contains("# inline"), "{updated}");
+    assert!(updated.contains("note = \"keep me\""), "{updated}");
+    assert!(updated.contains("[bridge]\nlog_days = 7"), "{updated}");
+    assert!(!updated.contains("cli_old"), "{updated}");
+    assert!(!updated.contains("old-secret"), "{updated}");
+    assert!(!updated.contains("\n[feishu]\n"), "{updated}");
+    let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
+    assert_eq!(cfg.feishu.app_id, "cli_new");
+    assert_eq!(cfg.feishu.app_secret, "new-secret");
+    assert_eq!(cfg.bridge.log_days, 7);
+}
+
+#[test]
+fn write_credentials_adds_missing_keys_to_inline_feishu_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "missing-secret.toml",
+            "feishu = { app_id = \"cli_old\" } # keep\n\n[bridge]\nlog_days = 3\n",
+        ),
+        (
+            "missing-id.toml",
+            "# keep\nfeishu = { app_secret = \"old-secret\", extra = true }\n",
+        ),
+        ("empty.toml", "feishu = {}\n"),
+    ];
+    for (name, original) in cases {
+        let path = dir.path().join(name);
+        std::fs::write(&path, original).unwrap();
+        config::write_credentials(&path, "cli_new", "new-secret").unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
+        assert_eq!(cfg.feishu.app_id, "cli_new", "{name}: {updated}");
+        assert_eq!(cfg.feishu.app_secret, "new-secret", "{name}: {updated}");
+    }
+    let missing_secret = std::fs::read_to_string(dir.path().join("missing-secret.toml")).unwrap();
+    assert!(missing_secret.contains("# keep"), "{missing_secret}");
+    assert!(
+        missing_secret.contains("[bridge]\nlog_days = 3"),
+        "{missing_secret}"
     );
+    let missing_id = std::fs::read_to_string(dir.path().join("missing-id.toml")).unwrap();
+    assert!(missing_id.contains("# keep"), "{missing_id}");
+    assert!(missing_id.contains("extra = true"), "{missing_id}");
+}
+
+#[tokio::test]
+async fn setup_refuses_a_parseable_invalid_config_without_calling_device_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let path = dir.path().join("cola.toml");
+    let raw = "[feishu]\napp_id = 123\napp_secret = \"s\"\n";
+    std::fs::write(&path, raw).unwrap();
+
+    let paths = SetupPaths::new(path.clone(), home);
+    let transport = FakeTransport::new(vec![]);
+    let readback = FakeReadback::ready();
+    let mut confirm = |_prompt: &str| panic!("an invalid config must not reach the host prompt");
+    let error = perform_setup(paths, true, &transport, &readback, &mut confirm)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(!message.contains("无法解析"), "{message}");
+    assert!(message.contains("无效"), "{message}");
+    assert!(message.contains("cola config validate"), "{message}");
+    assert!(message.contains("未改写该文件"), "{message}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    assert!(transport.calls().is_empty());
+}
+
+#[tokio::test]
+async fn setup_update_with_inline_table_config_persists_credentials_without_dead_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let path = dir.path().join("cola.toml");
+    let original = "# head\nfeishu = { app_id = \"cli_existing\", app_secret = \"old-secret\", note = \"keep\" }\n\n[bridge]\nlog_days = 5\n";
+    std::fs::write(&path, original).unwrap();
+    let mut info = full_app_info();
+    info.scopes.retain(|scope| scope != "im:chat:readonly");
+    info.online_version_id = Some("oav_missing".to_string());
+    let readback = FakeReadback {
+        info: Ok(info),
+        versions: HashMap::from([("oav_missing".to_string(), Ok(version(1, manifest::EVENTS)))]),
+        grants: Ok(all_grants()),
+    };
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_existing", "new-secret", "ou_scan")),
+    ]);
+    let mut confirm = |_prompt: &str| panic!("non-interactive setup must never prompt");
+
+    let outcome = perform_setup(
+        SetupPaths::new(path.clone(), home),
+        false,
+        &transport,
+        &readback,
+        &mut confirm,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome.config_path, path);
+    assert_eq!(transport.calls().len(), 2, "begin then poll");
+    let updated = std::fs::read_to_string(&path).unwrap();
+    assert!(updated.contains("# head"), "{updated}");
+    assert!(updated.contains("note = \"keep\""), "{updated}");
+    assert!(updated.contains("[bridge]\nlog_days = 5"), "{updated}");
+    assert!(!updated.contains("old-secret"), "{updated}");
+    let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
+    assert_eq!(cfg.feishu.app_id, "cli_existing");
+    assert_eq!(cfg.feishu.app_secret, "new-secret");
 }
