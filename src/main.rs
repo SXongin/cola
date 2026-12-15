@@ -703,6 +703,45 @@ struct DirectRestart {
     cwd: Option<std::path::PathBuf>,
 }
 
+/// The running instance's identity read once from the OS plus its preflighted
+/// restart plan. Keeping preflight separate from execution lets a caller like
+/// `claim reset` refuse before mutating the Access List.
+struct PreparedRestart {
+    pid: i32,
+    plan: RestartPlan,
+    /// The direct fallback if the Supervisor command fails, preflighted too.
+    direct_fallback: Option<DirectRestart>,
+}
+
+fn read_restart_target(pid: i32) -> RestartTarget {
+    RestartTarget {
+        argv: process::cmd(pid),
+        exe: process::exe(pid),
+        cwd: process::cwd(pid),
+        supervisor_command: autostart::supervisor_restart_command(),
+        supervisor_owns: autostart::supervisor_owns(pid),
+    }
+}
+
+fn prepare_restart(pid: i32) -> anyhow::Result<PreparedRestart> {
+    prepare_restart_for(pid, read_restart_target(pid))
+}
+
+fn prepare_restart_for(pid: i32, target: RestartTarget) -> anyhow::Result<PreparedRestart> {
+    match plan_restart(&target)? {
+        RestartPlan::Direct(direct) => Ok(PreparedRestart {
+            pid,
+            plan: RestartPlan::Direct(direct),
+            direct_fallback: None,
+        }),
+        RestartPlan::Supervisor(cmd) => Ok(PreparedRestart {
+            pid,
+            plan: RestartPlan::Supervisor(cmd),
+            direct_fallback: plan_direct(&target).ok(),
+        }),
+    }
+}
+
 /// Choose the restart path from the instance's identity: the supervisor only
 /// when it both exists and OWNS the running process (ADR-0021) — restarting the
 /// unit while an unrelated manual instance holds the lock starts a process that
@@ -772,27 +811,30 @@ fn restart_cli(assume_yes: bool) -> anyhow::Result<()> {
         println!("已取消。");
         return Ok(());
     }
-    // Read the instance's identity BEFORE stopping it: without a supervisor its
-    // command line, executable and working directory are the only record of how
-    // it was started.
-    let target = RestartTarget {
-        argv: process::cmd(pid),
-        exe: process::exe(pid),
-        cwd: process::cwd(pid),
-        supervisor_command: autostart::supervisor_restart_command(),
-        supervisor_owns: autostart::supervisor_owns(pid),
-    };
-    match plan_restart(&target)? {
+    // Preflight the identity and plan BEFORE stopping anything: without a
+    // supervisor its command line, executable and working directory are the
+    // only record of how it was started.
+    execute_prepared_restart(prepare_restart(pid)?)
+}
+
+/// Execute a preflighted restart. A failing Supervisor command falls back to
+/// the preflighted direct plan instead of leaving cola down.
+fn execute_prepared_restart(prepared: PreparedRestart) -> anyhow::Result<()> {
+    let pid = prepared.pid;
+    match prepared.plan {
+        RestartPlan::Direct(direct) => finish_direct_restart(pid, direct),
         RestartPlan::Supervisor(cmd) => {
-            // A command that FAILS falls back to the direct path below instead
-            // of leaving cola down.
             if run_supervisor_command(&cmd).is_ok() {
                 return report_restart(wait_for_new_daemon(Some(pid)));
             }
+            let direct = prepared.direct_fallback.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "supervisor 重启失败，且无法直接重启运行中的 cola；请先 `cola stop` 再手动启动。"
+                )
+            })?;
+            finish_direct_restart(pid, direct)
         }
-        RestartPlan::Direct(direct) => return finish_direct_restart(pid, direct),
     }
-    finish_direct_restart(pid, plan_direct(&target)?)
 }
 
 /// Spawn the direct replacement and wait for it to take the lock.
@@ -829,23 +871,147 @@ struct ClaimResetOutcome {
 /// `cola claim reset` (ADR-0132): clear the Host from the Access List and, when
 /// a daemon holds the lock, restart it through the existing restart mechanism
 /// so the replacement starts unclaimed and prints a fresh Claim Code. Without a
-/// running daemon the next normal start prints it. The reset happens before any
-/// restart so an unsupported-version refusal can never disturb a running
-/// instance.
-fn claim_reset_at(
+/// running daemon the next normal start prints it. The running instance's
+/// config match and restart viability are preflighted BEFORE the Access List is
+/// touched, so a mismatched `--config` or an unspawnable replacement leaves the
+/// file byte-for-byte unchanged and the daemon still running.
+fn claim_reset_at<P>(
     access_path: &std::path::Path,
     running_pid: Option<i32>,
-    restart: impl FnOnce() -> anyhow::Result<()>,
+    prepare: impl FnOnce(i32) -> anyhow::Result<P>,
+    restart: impl FnOnce(P) -> anyhow::Result<()>,
 ) -> anyhow::Result<ClaimResetOutcome> {
+    let prepared = match running_pid {
+        Some(pid) => Some(prepare(pid)?),
+        None => None,
+    };
     let mut list = bridge::access::AccessList::load(access_path);
     let cleared = list.reset()?;
-    let restarted = if running_pid.is_some() {
-        restart()?;
-        true
-    } else {
-        false
+    let restarted = match prepared {
+        Some(plan) => {
+            restart(plan)?;
+            true
+        }
+        None => false,
     };
     Ok(ClaimResetOutcome { cleared, restarted })
+}
+
+/// The config file a running daemon loaded, resolved from its own argv, cwd,
+/// and environment — the same fallback chain boot uses.
+fn daemon_config_path(
+    pid: i32,
+    argv: Option<&[String]>,
+    cwd: Option<&std::path::Path>,
+    environ: Option<&[String]>,
+    fallback_home: Option<&std::path::Path>,
+) -> anyhow::Result<std::path::PathBuf> {
+    let argv = argv.ok_or_else(|| {
+        anyhow::anyhow!(
+            "无法读取运行中 cola (PID {pid}) 的启动参数，无法确认它使用的配置文件；请先 `cola stop` 再操作。"
+        )
+    })?;
+    let base = cwd
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+    if let Some(explicit) = config_flag_value(argv.get(1..).unwrap_or(&[]))? {
+        let path = std::path::PathBuf::from(explicit);
+        return Ok(if path.is_absolute() { path } else { base.join(path) });
+    }
+    let home = environ
+        .and_then(home_from_environ)
+        .or_else(|| fallback_home.map(std::path::Path::to_path_buf))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "无法确定运行中 cola (PID {pid}) 的用户目录，无法确认它使用的配置文件；请先 `cola stop` 再操作。"
+            )
+        })?;
+    config::resolve_config_path(None, &base, &home).ok_or_else(|| {
+        anyhow::anyhow!("无法确定运行中 cola (PID {pid}) 使用的配置文件；请先 `cola stop` 再操作。")
+    })
+}
+
+/// The `--config`/`-c` value in a daemon's own argv, if it was given one.
+fn config_flag_value(args: &[String]) -> anyhow::Result<Option<String>> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--config" || arg == "-c" {
+            let value = iter
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("运行中 cola 的 `{arg}` 缺少路径"))?;
+            return Ok(Some(value.clone()));
+        }
+        if let Some(value) = arg.strip_prefix("--config=") {
+            anyhow::ensure!(!value.is_empty(), "运行中 cola 的 `--config=` 缺少路径");
+            return Ok(Some(value.to_string()));
+        }
+        if let Some(rest) = arg.strip_prefix("-c")
+            && !rest.is_empty()
+        {
+            let value = rest.strip_prefix('=').unwrap_or(rest);
+            anyhow::ensure!(!value.is_empty(), "运行中 cola 的 `-c` 缺少路径");
+            return Ok(Some(value.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn home_from_environ(environ: &[String]) -> Option<std::path::PathBuf> {
+    let find = |key: &str| {
+        environ.iter().find_map(|entry| {
+            let (name, value) = entry.split_once('=')?;
+            (name == key && !value.is_empty()).then(|| std::path::PathBuf::from(value))
+        })
+    };
+    find("HOME").or_else(|| find("USERPROFILE"))
+}
+
+fn normalize_config_path(path: &std::path::Path, base: &std::path::Path) -> std::path::PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    std::fs::canonicalize(&absolute).unwrap_or(absolute)
+}
+
+/// Refuse a reset aimed at a different config than the running daemon loaded:
+/// restarting the daemon from its own argv would otherwise reload the other
+/// Access List and keep the old Host authorized.
+fn ensure_daemon_uses_config(
+    pid: i32,
+    target: &RestartTarget,
+    environ: Option<&[String]>,
+    cli_config: &std::path::Path,
+) -> anyhow::Result<()> {
+    let fallback_home = dirs::home_dir();
+    let daemon_path = daemon_config_path(
+        pid,
+        target.argv.as_deref(),
+        target.cwd.as_deref(),
+        environ,
+        fallback_home.as_deref(),
+    )?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    if normalize_config_path(cli_config, &cwd) != normalize_config_path(&daemon_path, &cwd) {
+        anyhow::bail!(
+            "`cola claim reset` 使用配置文件 {}，但运行中的 cola (PID {pid}) 使用 {}；\
+             请使用与该实例相同的 `--config`/工作目录再试，或先 `cola stop` 再操作。",
+            cli_config.display(),
+            daemon_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn prepare_claim_reset_restart(pid: i32, cli_config: &std::path::Path) -> anyhow::Result<PreparedRestart> {
+    let target = read_restart_target(pid);
+    let environ = process::environ(pid);
+    ensure_daemon_uses_config(pid, &target, environ.as_deref(), cli_config)?;
+    prepare_restart_for(pid, target)
 }
 
 fn confirm_claim_reset(running_pid: Option<i32>) -> anyhow::Result<bool> {
@@ -862,17 +1028,26 @@ fn claim_cli(action: ClaimAction, explicit_config: &Option<String>) -> anyhow::R
     let config_path = resolve_config_or_exit(explicit_config);
     let cfg = config::load(&config_path)?;
     match action {
-        ClaimAction::Reset { yes } => claim_reset_cli(&cfg.bridge.access_file, yes),
+        ClaimAction::Reset { yes } => claim_reset_cli(&config_path, &cfg.bridge.access_file, yes),
     }
 }
 
-fn claim_reset_cli(access_path: &std::path::Path, assume_yes: bool) -> anyhow::Result<()> {
+fn claim_reset_cli(
+    config_path: &std::path::Path,
+    access_path: &std::path::Path,
+    assume_yes: bool,
+) -> anyhow::Result<()> {
     let running = running_daemon_pid();
     if !assume_yes && std::io::stdin().is_terminal() && !confirm_claim_reset(running)? {
         println!("已取消。");
         return Ok(());
     }
-    let outcome = claim_reset_at(access_path, running, || restart_cli(true))?;
+    let outcome = claim_reset_at(
+        access_path,
+        running,
+        |pid| prepare_claim_reset_restart(pid, config_path),
+        execute_prepared_restart,
+    )?;
     if outcome.restarted {
         println!("机主认领已重置并重启 cola；新的认领码已写入启动日志（用 `cola logs -n 100` 查看）。");
     } else if outcome.cleared {
@@ -1420,11 +1595,21 @@ mod tests {
         let mut list = crate::bridge::access::AccessList::load(&path);
         assert!(list.claim("ou_alice").unwrap());
 
+        let mut prepared = false;
         let mut restarted = false;
-        let outcome = claim_reset_at(&path, Some(4242), || {
-            restarted = true;
-            Ok(())
-        })
+        let outcome = claim_reset_at(
+            &path,
+            Some(4242),
+            |pid| {
+                assert_eq!(pid, 4242);
+                prepared = true;
+                Ok(())
+            },
+            |()| {
+                restarted = true;
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert_eq!(
@@ -1434,6 +1619,7 @@ mod tests {
                 restarted: true,
             }
         );
+        assert!(prepared, "a running daemon must be preflighted before the reset");
         assert!(restarted, "a running daemon must be restarted");
         assert_eq!(crate::bridge::access::AccessList::load(&path).host(), None);
     }
@@ -1445,11 +1631,20 @@ mod tests {
         let mut list = crate::bridge::access::AccessList::load(&path);
         assert!(list.claim("ou_alice").unwrap());
 
+        let mut prepared = false;
         let mut restarted = false;
-        let outcome = claim_reset_at(&path, None, || {
-            restarted = true;
-            Ok(())
-        })
+        let outcome = claim_reset_at(
+            &path,
+            None,
+            |_| -> anyhow::Result<()> {
+                prepared = true;
+                Ok(())
+            },
+            |()| {
+                restarted = true;
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert_eq!(
@@ -1458,6 +1653,10 @@ mod tests {
                 cleared: true,
                 restarted: false,
             }
+        );
+        assert!(
+            !prepared,
+            "without a running daemon there is no restart to preflight"
         );
         assert!(!restarted, "without a running daemon restart must not be invoked");
         assert_eq!(crate::bridge::access::AccessList::load(&path).host(), None);
@@ -1471,15 +1670,105 @@ mod tests {
         std::fs::write(&path, raw).unwrap();
 
         let mut restarted = false;
-        let error = claim_reset_at(&path, Some(4242), || {
-            restarted = true;
-            Ok(())
-        })
+        let error = claim_reset_at(
+            &path,
+            Some(4242),
+            |_| Ok(()),
+            |()| {
+                restarted = true;
+                Ok(())
+            },
+        )
         .expect_err("an unsupported version must be refused");
 
         assert!(error.to_string().contains("unsupported"), "got: {error}");
         assert!(!restarted, "a refused reset must not touch the running daemon");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    /// Finding 2: a failed restart preflight must abort before touching the
+    /// Access List, leaving the claimed file byte-for-byte intact.
+    #[test]
+    fn claim_reset_preflight_failure_leaves_the_claimed_list_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.json");
+        let mut list = crate::bridge::access::AccessList::load(&path);
+        assert!(list.claim("ou_alice").unwrap());
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        let mut restarted = false;
+        let error = claim_reset_at(
+            &path,
+            Some(4242),
+            |pid| {
+                prepare_restart_for(
+                    pid,
+                    RestartTarget {
+                        argv: Some(vec!["/nonexistent/cola".to_string()]),
+                        exe: None,
+                        cwd: None,
+                        supervisor_command: None,
+                        supervisor_owns: false,
+                    },
+                )
+            },
+            |_prepared| {
+                restarted = true;
+                Ok(())
+            },
+        )
+        .expect_err("an unspawnable replacement must fail preflight");
+
+        assert!(
+            error.to_string().contains("无法定位"),
+            "the preflight error names the missing executable: {error}"
+        );
+        assert!(!restarted, "a failed preflight must not restart the daemon");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "a failed preflight must leave the claimed Access List byte-for-byte unchanged"
+        );
+        assert_eq!(
+            crate::bridge::access::AccessList::load(&path).host(),
+            Some("ou_alice")
+        );
+    }
+
+    /// Finding 1: a reset aimed at a different config than the running daemon
+    /// loaded must be refused before mutating anything.
+    #[test]
+    fn claim_reset_refuses_a_config_mismatch_with_the_running_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_a = dir.path().join("a.toml");
+        let config_b = dir.path().join("b.toml");
+        std::fs::write(&config_a, "[feishu]\napp_id=\"a\"\napp_secret=\"s\"\n").unwrap();
+        std::fs::write(&config_b, "[feishu]\napp_id=\"b\"\napp_secret=\"s\"\n").unwrap();
+        let target = RestartTarget {
+            argv: Some(vec![
+                "cola".to_string(),
+                "--config".to_string(),
+                config_a.to_string_lossy().into_owned(),
+            ]),
+            exe: None,
+            cwd: Some(dir.path().to_path_buf()),
+            supervisor_command: None,
+            supervisor_owns: false,
+        };
+
+        let error = ensure_daemon_uses_config(4242, &target, None, &config_b)
+            .expect_err("a different --config must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("a.toml") && message.contains("b.toml"),
+            "the refusal names both configs: {message}"
+        );
+        assert!(
+            message.contains("cola stop"),
+            "the refusal tells the user how to recover: {message}"
+        );
+        ensure_daemon_uses_config(4242, &target, None, &config_a)
+            .expect("the daemon's own config is accepted");
     }
 
     /// The named-active-client regression (#872/#875): `cola status`/`doctor`
