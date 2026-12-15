@@ -28,22 +28,11 @@ drive it.
        alt="One shared session seen from both sides: Feishu sends a request, the OpenCode TUI receives and streams, the 允许一次 permission click lets tests run, the change index settles, and a reply typed in the TUI appears there first before Feishu updates">
 </p>
 
-**中文文档**: [用户使用手册（简体中文）](docs/user-guide.zh-CN.md)。
-
-## What it feels like
-
-> **You** · 把 pollers 里那张卡的 chat 映射修一下
->
-> **cola** · ⏳ 思考中 · `read pollers.rs` · `edit pollers.rs` · 14s
-> ⚠️ 要运行 `cargo test` 吗？　**［允许］［总是允许］［拒绝］**
->
-> **You** · （点「允许」）
->
-> **cola** · ✅ 改完了 · 2 个文件 · **+18 −6**　**［🔍 查看完整改动］**
-
 One card per turn, buttons for decisions, and `/cat` / `/diff` / `/run` when you
 want to read the code, the diff or the shell's output yourself. That is the
 whole surface.
+
+**中文文档**: [用户使用手册（简体中文）](docs/user-guide.zh-CN.md)。
 
 ## Try it
 
