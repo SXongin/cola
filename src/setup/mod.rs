@@ -299,37 +299,52 @@ enum ExistingPlan {
 
 async fn plan_existing(readback: &dyn SetupReadback, creds: &FeishuConfig) -> anyhow::Result<ExistingPlan> {
     let app_id = creds.app_id.clone();
-    match readback.app_info(creds, &app_id).await {
-        Ok(info) => {
-            let version = match read_event_version(readback, creds, &info).await {
-                Ok(version) => version,
-                Err(error) => {
-                    println!("⚠️ 无法读取应用版本信息（{error}），将把事件订阅视为缺失。");
-                    None
-                }
-            };
-            let missing = missing_items(&info, version.as_ref());
-            if !missing.is_empty() {
-                let options =
-                    DeviceFlowOptions::update(app_id).with_addons(Some(update_addons(&info, &missing)));
-                return Ok(ExistingPlan::Update(options));
-            }
-            let readiness = match fetch_snapshot(readback, creds, &app_id).await {
-                Ok(snapshot) => evaluate_readiness(&snapshot),
-                Err(error) => {
-                    println!("⚠️ 无法读回完整应用状态（{error}），但权限清单中的必需项已配置齐全。");
-                    Readiness::Ready
-                }
-            };
-            Ok(ExistingPlan::Ready { readiness })
+    let info = match readback.app_info(creds, &app_id).await {
+        Ok(info) => info,
+        Err(ApiReadError::MissingSelfManage { code, .. }) => {
+            println!(
+                "⚠️ 应用 {app_id} 缺少 `{}`（code={code}），无法读回其余现状；本次更新只请求这项已知缺失的权限，不发送其他 scope/事件/回调。授权后请再次运行 `cola setup` 补全其余项。",
+                manifest::SELF_MANAGE_SCOPE
+            );
+            let addons = manifest::addons_for(&[manifest::SELF_MANAGE_SCOPE], &[], &[]);
+            let options = DeviceFlowOptions::update(app_id).with_addons(Some(addons));
+            return Ok(ExistingPlan::Update(options));
         }
         Err(error) => {
-            println!("⚠️ 无法读回应用 {app_id} 的现状（{error}），将按权限清单补全全部必需项。");
-            let addons = manifest::addons_json();
-            let options = DeviceFlowOptions::update(app_id).with_addons(Some(addons));
-            Ok(ExistingPlan::Update(options))
+            anyhow::bail!(
+                "无法读回应用 {app_id} 的现状（{error}）；为避免请求无关权限，未生成更新链接。请运行 `cola doctor` 检查应用安装、凭证与自检权限，修复后重试 `cola setup`。"
+            )
         }
+    };
+    let version_read = read_event_version(readback, creds, &info).await;
+    let version = version_read.as_ref().ok().and_then(Option::as_ref);
+    let version_unreadable = version_read.is_err();
+    if let Err(error) = &version_read {
+        println!(
+            "⚠️ 无法读取应用版本信息（{error}），本次更新不会请求任何事件订阅；运行 `cola doctor` 检查版本信息读取权限。"
+        );
     }
+    let mut missing = missing_items(&info, version);
+    if version_unreadable {
+        missing.events.clear();
+    }
+    if !missing.is_empty() {
+        let options = DeviceFlowOptions::update(app_id).with_addons(Some(update_addons(&info, &missing)));
+        return Ok(ExistingPlan::Update(options));
+    }
+    if version_unreadable {
+        anyhow::bail!(
+            "无法确认应用 {app_id} 的事件订阅（应用版本信息不可读）；为避免误报已就绪，请运行 `cola doctor` 检查后重试 `cola setup`。"
+        )
+    }
+    let readiness = match fetch_snapshot(readback, creds, &app_id).await {
+        Ok(snapshot) => evaluate_readiness(&snapshot),
+        Err(error) => {
+            println!("⚠️ 无法读回完整应用状态（{error}），但权限清单中的必需项已配置齐全。");
+            Readiness::Ready
+        }
+    };
+    Ok(ExistingPlan::Ready { readiness })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
