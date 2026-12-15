@@ -474,14 +474,13 @@ fn evaluate_readiness(snapshot: &AppSnapshot) -> Readiness {
             detail: format!("版本 {id} 等待企业管理员审批；通过后生效"),
         };
     }
-    let missing = missing_items(
-        app,
-        snapshot
-            .online_version
-            .as_ref()
-            .or(snapshot.unaudit_version.as_ref()),
-    );
-    if !missing.is_empty() {
+    let active_version = snapshot
+        .online_version
+        .as_ref()
+        .or(snapshot.unaudit_version.as_ref());
+    let missing = missing_items(app, active_version);
+    let bot_missing = active_version.is_some_and(|version| !version.bot_capability);
+    if !missing.is_empty() || bot_missing {
         let mut parts = Vec::new();
         if !missing.scopes.is_empty() {
             parts.push(format!("缺少权限 {}", missing.scopes.join("、")));
@@ -491,6 +490,11 @@ fn evaluate_readiness(snapshot: &AppSnapshot) -> Readiness {
         }
         if !missing.callbacks.is_empty() {
             parts.push(format!("缺少卡片回调 {}", missing.callbacks.join("、")));
+        }
+        if bot_missing {
+            parts.push(
+                "缺少机器人能力（ability.bot）：请在飞书开发者后台开启「机器人」能力后重新发布".to_string(),
+            );
         }
         return Readiness::Incomplete {
             detail: parts.join("；"),

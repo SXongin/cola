@@ -1268,9 +1268,10 @@ async fn feishu_app_checks(client: &crate::feishu::client::Client, app_id: &str)
             }
         };
     let review = review_state(&app, online_version.as_ref(), unaudit_version.as_ref());
-    let event_version = online_version.as_ref().or(unaudit_version.as_ref());
+    let active_version = online_version.as_ref().or(unaudit_version.as_ref());
     checks.push(feishu_scope_check(&app, &grants, &review));
-    checks.push(feishu_event_check(event_version));
+    checks.push(feishu_event_check(active_version));
+    checks.push(feishu_bot_capability_check(active_version));
     checks.push(feishu_callback_check(&app));
     checks.push(feishu_publish_check(&app, online_version.as_ref(), &review));
     checks.push(feishu_approval_check(&review));
@@ -1412,6 +1413,23 @@ fn feishu_event_check(version: Option<&AppVersionInfo>) -> Check {
         Check::fail(
             "飞书事件订阅",
             format!("缺少事件订阅：{}——运行 `cola setup` 补全", quote_names(&missing)),
+        )
+    }
+}
+
+fn feishu_bot_capability_check(version: Option<&AppVersionInfo>) -> Check {
+    let Some(version) = version else {
+        return Check::fail(
+            "飞书机器人能力",
+            "未找到应用版本，无法确认机器人能力——运行 `cola setup` 补全并发布应用",
+        );
+    };
+    if version.bot_capability {
+        Check::pass("飞书机器人能力", "已开启机器人能力")
+    } else {
+        Check::fail(
+            "飞书机器人能力",
+            "应用版本未开启机器人能力（ability.bot 缺失）——请在飞书开发者后台开启「机器人」能力后重新发布",
         )
     }
 }
@@ -3300,12 +3318,21 @@ generation = "v2"
     }
 
     fn app_version_body(status: i64, events: &[&str]) -> String {
+        app_version_body_with_ability(status, events, serde_json::json!({"bot": {}}))
+    }
+
+    fn app_version_body_without_bot(status: i64, events: &[&str]) -> String {
+        app_version_body_with_ability(status, events, serde_json::json!({}))
+    }
+
+    fn app_version_body_with_ability(status: i64, events: &[&str], ability: serde_json::Value) -> String {
         serde_json::json!({
             "code": 0,
             "msg": "ok",
             "data": {
                 "app_version": {
                     "status": status,
+                    "ability": ability,
                     "events": events,
                     "event_infos": [],
                 }
@@ -3380,6 +3407,7 @@ generation = "v2"
         for row in [
             "✅ 飞书应用权限:",
             "✅ 飞书事件订阅:",
+            "✅ 飞书机器人能力:",
             "✅ 飞书卡片回调:",
             "✅ 飞书应用发布:",
             "✅ 飞书应用审批:",
@@ -3443,6 +3471,24 @@ generation = "v2"
         assert!(text.contains("❌ 飞书事件订阅:"), "{text}");
         assert!(text.contains("`im.message.receive_v1`"), "{text}");
         assert!(!doctor_ok(&checks), "missing event exits non-zero");
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_missing_bot_capability_as_a_named_failure() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        let scopes = manifest_scope_names();
+        route_feishu_state(
+            &server,
+            app_info_body(&scopes, manifest::CALLBACKS, "oav_online", ""),
+            app_version_body_without_bot(1, manifest::EVENTS),
+            scope_grants_body(&scopes),
+        );
+        let checks = feishu_checks_for(&server).await;
+        let text = render_doctor(&checks);
+        assert!(text.contains("❌ 飞书机器人能力:"), "{text}");
+        assert!(text.contains("ability.bot"), "{text}");
+        assert!(text.contains("开发者后台"), "console guidance: {text}");
+        assert!(!doctor_ok(&checks), "missing bot capability exits non-zero");
     }
 
     #[tokio::test]
@@ -3626,13 +3672,28 @@ generation = "v2"
             "data": {
                 "app_version": {
                     "status": 1,
+                    "ability": {"bot": {}},
                     "events": ["a"],
                     "event_infos": [{"event_type": "b", "event_name": "B"}]
                 }
             }
         });
         let info = AppVersionInfo::from_response(&value).unwrap();
+        assert!(info.bot_capability);
         assert_eq!(info.events, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn readback_version_treats_missing_or_null_bot_capability_as_absent() {
+        for value in [
+            serde_json::json!({"data": {"app_version": {"status": 1}}}),
+            serde_json::json!({"data": {"app_version": {"status": 1, "ability": {}}}}),
+            serde_json::json!({"data": {"app_version": {"status": 1, "ability": {"bot": null}}}}),
+            serde_json::json!({"data": {"app_version": {"status": 1, "ability": {"bot": false}}}}),
+        ] {
+            let info = AppVersionInfo::from_response(&value).unwrap();
+            assert!(!info.bot_capability, "{value}");
+        }
     }
 
     #[test]

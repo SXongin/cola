@@ -96,8 +96,17 @@ fn full_app_info() -> AppInfo {
 }
 
 fn version(status: i64, events: &[&str]) -> AppVersionInfo {
+    version_with_bot(status, events, true)
+}
+
+fn version_without_bot(status: i64, events: &[&str]) -> AppVersionInfo {
+    version_with_bot(status, events, false)
+}
+
+fn version_with_bot(status: i64, events: &[&str], bot_capability: bool) -> AppVersionInfo {
     AppVersionInfo {
         status,
+        bot_capability,
         events: events.iter().map(|value| value.to_string()).collect(),
     }
 }
@@ -458,6 +467,27 @@ async fn setup_reports_ready_without_device_flow_when_required_items_are_present
     };
     assert_eq!(app_id, "cli_ready");
     assert_eq!(readiness, Readiness::Ready);
+}
+
+#[tokio::test]
+async fn setup_reports_incomplete_with_console_guidance_when_version_lacks_bot_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_no_bot", "secret");
+    let readback = FakeReadback {
+        info: Ok(full_app_info()),
+        versions: HashMap::from([("oav_1".to_string(), Ok(version_without_bot(1, manifest::EVENTS)))]),
+        grants: Ok(all_grants()),
+    };
+
+    let SetupPlan::Ready { readiness, .. } = plan_setup(&paths, &readback).await.unwrap() else {
+        panic!("all manifest items are present; readiness is reported, not re-created");
+    };
+    assert!(matches!(readiness, Readiness::Incomplete { .. }), "{readiness:?}");
+    assert!(readiness.is_failure(), "missing bot capability is a failure");
+    let text = render_readiness(&readiness, "cli_no_bot");
+    assert!(!text.contains("已就绪"), "{text}");
+    assert!(text.contains("机器人"), "{text}");
+    assert!(text.contains("开发者后台"), "console guidance: {text}");
 }
 
 #[tokio::test]
