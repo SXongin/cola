@@ -64,45 +64,53 @@ def render_stills(out_dir: Path, channel: str = "auto") -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
         for filename, (scene, width, height, scale) in STILLS.items():
-            browser, page = launch(pw, width, height, scale, channel)
-            open_scene(page, scene)
-            page.screenshot(path=str(out_dir / filename), type="png")
-            browser.close()
+            browser = None
+            try:
+                browser, page = launch(pw, width, height, scale, channel)
+                open_scene(page, scene)
+                page.screenshot(path=str(out_dir / filename), type="png")
+            finally:
+                if browser is not None:
+                    browser.close()
             print(f"still: {filename} ({width}x{height} @ {scale}x)")
 
 
 def render_hero(out_file: Path, fps: int = 15, channel: str = "auto") -> None:
     from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as pw:
-        browser, page = launch(pw, 880, 600, 2, channel)
-        open_scene(page, "hero")
-        duration = page.evaluate("window.HERO_DURATION")
-        frames = int(round(duration * fps))
-        tmp = Path(tempfile.mkdtemp(prefix="cola-hero-"))
-        try:
-            for i in range(frames):
-                t = i / fps
-                page.evaluate("(t) => window.renderAt(t)", t)
-                page.screenshot(path=str(tmp / f"f{i:04d}.png"), type="png")
-            browser.close()
-            print(f"hero: {frames} frames ({duration:.1f}s @ {fps} fps) rendered")
-            out_file.parent.mkdir(parents=True, exist_ok=True)
-            vf = (
-                f"scale=880:-2:flags=lanczos,split[a][b];"
-                f"[a]palettegen=max_colors=128:stats_mode=diff[p];"
-                f"[b][p]paletteuse=dither=none:diff_mode=rectangle"
-            )
-            cmd = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-framerate", str(fps), "-i", str(tmp / "f%04d.png"),
-                "-filter_complex", vf,
-                "-loop", "0", str(out_file),
-            ]
-            subprocess.run(cmd, check=True)
-            print(f"hero: wrote {out_file}")
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+    tmp = Path(tempfile.mkdtemp(prefix="cola-hero-"))
+    try:
+        with sync_playwright() as pw:
+            browser = None
+            try:
+                browser, page = launch(pw, 880, 600, 2, channel)
+                open_scene(page, "hero")
+                duration = page.evaluate("window.HERO_DURATION")
+                frames = int(round(duration * fps))
+                for i in range(frames):
+                    t = i / fps
+                    page.evaluate("(t) => window.renderAt(t)", t)
+                    page.screenshot(path=str(tmp / f"f{i:04d}.png"), type="png")
+            finally:
+                if browser is not None:
+                    browser.close()
+        print(f"hero: {frames} frames ({duration:.1f}s @ {fps} fps) rendered")
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        vf = (
+            f"scale=880:-2:flags=lanczos,split[a][b];"
+            f"[a]palettegen=max_colors=128:stats_mode=diff[p];"
+            f"[b][p]paletteuse=dither=none:diff_mode=rectangle"
+        )
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-framerate", str(fps), "-i", str(tmp / "f%04d.png"),
+            "-filter_complex", vf,
+            "-loop", "0", str(out_file),
+        ]
+        subprocess.run(cmd, check=True)
+        print(f"hero: wrote {out_file}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main(argv: list[str]) -> int:
