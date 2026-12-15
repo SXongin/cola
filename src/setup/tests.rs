@@ -1115,3 +1115,35 @@ async fn setup_update_with_inline_table_config_persists_credentials_without_dead
     assert_eq!(cfg.feishu.app_id, "cli_existing");
     assert_eq!(cfg.feishu.app_secret, "new-secret");
 }
+
+#[tokio::test]
+async fn setup_refuses_ready_when_snapshot_readback_fails_and_leaves_config_and_host_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_old", "secret");
+    let original_config = std::fs::read_to_string(&paths.config_path).unwrap();
+    let access_path = crate::state::StateLayout::for_home(&paths.home).access_file();
+    let mut access = crate::bridge::access::AccessList::load(&access_path);
+    assert!(access.claim("ou_old").unwrap());
+    let mut readback = FakeReadback::ready();
+    readback.grants = Err(ApiReadError::Transport("grants timeout".to_string()));
+    let transport = FakeTransport::new(vec![]);
+    let mut confirm = |_prompt: &str| panic!("snapshot refusal must not reach the host prompt");
+
+    let error = perform_setup(paths.clone(), true, &transport, &readback, &mut confirm)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("cola doctor"), "{error}");
+    assert!(error.to_string().contains("完整状态"), "{error}");
+    assert!(
+        transport.calls().is_empty(),
+        "no Device Flow request on snapshot refusal"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&paths.config_path).unwrap(),
+        original_config,
+        "config must be untouched"
+    );
+    let access = crate::bridge::access::AccessList::load_read_only(&access_path);
+    assert_eq!(access.host(), Some("ou_old"), "host must be untouched");
+}

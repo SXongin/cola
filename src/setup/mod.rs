@@ -339,10 +339,9 @@ async fn plan_existing(readback: &dyn SetupReadback, creds: &FeishuConfig) -> an
     }
     let readiness = match fetch_snapshot(readback, creds, &app_id).await {
         Ok(snapshot) => evaluate_readiness(&snapshot),
-        Err(error) => {
-            println!("⚠️ 无法读回完整应用状态（{error}），但权限清单中的必需项已配置齐全。");
-            Readiness::Ready
-        }
+        Err(error) => anyhow::bail!(
+            "无法读回应用 {app_id} 的完整状态（{error}）；为避免误报已就绪，未修改配置或机主记录。请运行 `cola doctor` 检查应用授权与安装状态后重试 `cola setup`。"
+        ),
     };
     Ok(ExistingPlan::Ready { readiness })
 }
