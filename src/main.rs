@@ -876,41 +876,91 @@ struct ClaimResetOutcome {
 /// BEFORE the Access List is touched, and that preflight supplies the access
 /// path resolved against the daemon's cwd rather than the CLI's. If the restart
 /// fails AFTER the disk reset, the old daemon is terminated so it cannot keep
-/// serving the old in-memory Host against an unclaimed disk.
+/// serving the old in-memory Host against an unclaimed disk. A daemon that
+/// appears concurrently with the reset is observed after the write and
+/// restarted or stopped, closing the startup race.
 fn claim_reset_at<P>(
     configured_access_path: &std::path::Path,
-    running_pid: Option<i32>,
+    mut observe_running: impl FnMut() -> Option<i32>,
     prepare: impl FnOnce(i32) -> anyhow::Result<(std::path::PathBuf, P)>,
     restart: impl FnOnce(P) -> anyhow::Result<()>,
     stop_old: impl FnOnce(i32) -> anyhow::Result<()>,
 ) -> anyhow::Result<ClaimResetOutcome> {
-    let (access_path, prepared) = match running_pid {
-        Some(pid) => {
-            let (path, plan) = prepare(pid)?;
-            (path, Some((pid, plan)))
+    if let Some(pid) = observe_running() {
+        let (access_path, plan) = prepare(pid)?;
+        let cleared = reset_access_list(&access_path)?;
+        return match restart(plan) {
+            Ok(()) => Ok(ClaimResetOutcome {
+                cleared,
+                restarted: true,
+            }),
+            Err(error) => Err(stop_after_reset_failure(pid, "重启失败", &error, stop_old(pid))),
+        };
+    }
+
+    let cleared = reset_access_list(configured_access_path)?;
+    // The persisted write above is the ordering point: a daemon that could
+    // have loaded the old Host acquired the lock before its load, so it is
+    // visible here and is restarted or stopped; a daemon acquiring the lock
+    // after this observation loads the unclaimed file written above.
+    let Some(pid) = observe_running() else {
+        return Ok(ClaimResetOutcome {
+            cleared,
+            restarted: false,
+        });
+    };
+    let (daemon_access_path, plan) = match prepare(pid) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return Err(stop_after_reset_failure(
+                pid,
+                "并发启动的 cola 校验失败",
+                &error,
+                stop_old(pid),
+            ));
         }
-        None => (configured_access_path.to_path_buf(), None),
     };
-    let mut list = bridge::access::AccessList::load(&access_path);
-    let cleared = list.reset()?;
-    let restarted = match prepared {
-        Some((pid, plan)) => match restart(plan) {
-            Ok(()) => true,
-            Err(restart_error) => match stop_old(pid) {
-                Ok(()) => anyhow::bail!(
-                    "认领已重置，但重启失败（{restart_error}）；已停止旧 cola 实例 (PID {pid})，\
-                         旧机主不再被授权。请手动启动 cola 以打印新的认领码。"
-                ),
-                Err(stop_error) => anyhow::bail!(
-                    "认领已重置，但重启失败（{restart_error}），且停止旧 cola 实例 (PID {pid}) \
-                         失败（{stop_error}）；旧机主可能仍被旧实例授权，请立即运行 `cola stop` 或\
-                         手动终止该进程。"
-                ),
-            },
-        },
-        None => false,
+    let cleared = match reset_access_list(&daemon_access_path) {
+        Ok(extra) => cleared || extra,
+        Err(error) => {
+            return Err(stop_after_reset_failure(
+                pid,
+                "并发实例的访问名单重置失败",
+                &error,
+                stop_old(pid),
+            ));
+        }
     };
-    Ok(ClaimResetOutcome { cleared, restarted })
+    match restart(plan) {
+        Ok(()) => Ok(ClaimResetOutcome {
+            cleared,
+            restarted: true,
+        }),
+        Err(error) => Err(stop_after_reset_failure(pid, "重启失败", &error, stop_old(pid))),
+    }
+}
+
+fn reset_access_list(path: &std::path::Path) -> anyhow::Result<bool> {
+    let mut list = bridge::access::AccessList::load(path);
+    Ok(list.reset()?)
+}
+
+fn stop_after_reset_failure(
+    pid: i32,
+    what: &str,
+    cause: &anyhow::Error,
+    stop: anyhow::Result<()>,
+) -> anyhow::Error {
+    match stop {
+        Ok(()) => anyhow::anyhow!(
+            "认领已重置，但{what}（{cause}）；已停止旧 cola 实例 (PID {pid})，\
+             旧机主不再被授权。请手动启动 cola 以打印新的认领码。"
+        ),
+        Err(stop_error) => anyhow::anyhow!(
+            "认领已重置，但{what}（{cause}），且停止旧 cola 实例 (PID {pid}) 失败（{stop_error}）；\
+             旧机主可能仍被旧实例授权，请立即运行 `cola stop` 或手动终止该进程。"
+        ),
+    }
 }
 
 /// The config file a running daemon loaded, resolved from its own argv, cwd,
@@ -1125,7 +1175,7 @@ fn claim_reset_cli(
     }
     let outcome = claim_reset_at(
         configured_access_file,
-        running,
+        running_daemon_pid,
         |pid| prepare_claim_reset_restart(pid, config_path, configured_access_file),
         execute_prepared_restart,
         replace_instance,
@@ -1682,7 +1732,7 @@ mod tests {
         let mut stopped = false;
         let outcome = claim_reset_at(
             &path,
-            Some(4242),
+            || Some(4242),
             |pid| {
                 assert_eq!(pid, 4242);
                 prepared = true;
@@ -1724,7 +1774,7 @@ mod tests {
         let mut stopped = false;
         let outcome = claim_reset_at(
             &path,
-            None,
+            || None,
             |_| -> anyhow::Result<(std::path::PathBuf, ())> {
                 prepared = true;
                 Ok((path.clone(), ()))
@@ -1770,7 +1820,7 @@ mod tests {
         let mut stopped = false;
         let error = claim_reset_at(
             &path,
-            Some(4242),
+            || Some(4242),
             |_| Ok((path.clone(), ())),
             |()| {
                 restarted = true;
@@ -1803,7 +1853,7 @@ mod tests {
         let mut stopped = false;
         let error = claim_reset_at(
             &path,
-            Some(4242),
+            || Some(4242),
             |pid| {
                 prepare_restart_for(
                     pid,
@@ -1915,7 +1965,7 @@ mod tests {
         let mut restarted = false;
         let outcome = claim_reset_at(
             &cli_access,
-            Some(4242),
+            || Some(4242),
             |pid| {
                 let (access_path, plan) = prepare_claim_reset_restart_for(
                     pid,
@@ -1988,7 +2038,7 @@ mod tests {
         let mut stopped = false;
         let error = claim_reset_at(
             &path,
-            Some(4242),
+            || Some(4242),
             |pid| {
                 prepare_claim_reset_restart_for(
                     pid,
@@ -2041,7 +2091,7 @@ mod tests {
         let mut stopped_pid = None;
         let error = claim_reset_at(
             &path,
-            Some(4242),
+            || Some(4242),
             |_| Ok((path.clone(), ())),
             |()| Err(anyhow::anyhow!("supervisor restart and spawn failed")),
             |pid| {
@@ -2088,7 +2138,7 @@ mod tests {
         let mut stopped_pid = None;
         let error = claim_reset_at(
             &path,
-            Some(4242),
+            || Some(4242),
             |_| Ok((path.clone(), ())),
             |()| Err(anyhow::anyhow!("restart exploded")),
             |pid| {
@@ -2107,6 +2157,98 @@ mod tests {
             crate::bridge::access::AccessList::load(&path).host(),
             None,
             "the disk reset stays in place"
+        );
+    }
+
+    /// Critical finding: a daemon that starts between the initial no-daemon
+    /// check and the reset write must be observed after the write and
+    /// restarted so it reloads unclaimed instead of serving the old Host.
+    #[test]
+    fn claim_reset_handles_a_daemon_that_appears_during_the_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.json");
+        let mut list = crate::bridge::access::AccessList::load(&path);
+        assert!(list.claim("ou_alice").unwrap());
+
+        let mut observations = [None, Some(4242)].into_iter();
+        let mut prepared = false;
+        let mut restarted = false;
+        let mut stopped = false;
+        let outcome = claim_reset_at(
+            &path,
+            || observations.next().flatten(),
+            |pid| {
+                assert_eq!(pid, 4242);
+                prepared = true;
+                Ok((path.clone(), ()))
+            },
+            |()| {
+                restarted = true;
+                Ok(())
+            },
+            |_| {
+                stopped = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            ClaimResetOutcome {
+                cleared: true,
+                restarted: true,
+            }
+        );
+        assert!(
+            prepared,
+            "the appeared daemon must be preflighted after the reset"
+        );
+        assert!(
+            restarted,
+            "the appeared daemon must be restarted to reload unclaimed"
+        );
+        assert!(!stopped, "a successful restart must not stop it");
+        assert_eq!(crate::bridge::access::AccessList::load(&path).host(), None);
+        let access = crate::bridge::access::Access::new(path);
+        assert_eq!(
+            access.decide(Some("ou_alice"), true, "hi"),
+            crate::bridge::access::Decision::Deny(crate::bridge::access::DenyReason::Unclaimed)
+        );
+    }
+
+    #[test]
+    fn claim_reset_stops_a_daemon_that_appears_when_restart_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.json");
+        let mut list = crate::bridge::access::AccessList::load(&path);
+        assert!(list.claim("ou_alice").unwrap());
+
+        let mut observations = [None, Some(4242)].into_iter();
+        let mut stopped_pid = None;
+        let error = claim_reset_at(
+            &path,
+            || observations.next().flatten(),
+            |_| Ok((path.clone(), ())),
+            |()| Err(anyhow::anyhow!("late restart failed")),
+            |pid| {
+                stopped_pid = Some(pid);
+                Ok(())
+            },
+        )
+        .expect_err("a failed restart must not report success");
+
+        assert_eq!(
+            stopped_pid,
+            Some(4242),
+            "the appeared daemon must be stopped when its restart fails"
+        );
+        assert!(error.to_string().contains("late restart failed"), "got: {error}");
+        assert_eq!(crate::bridge::access::AccessList::load(&path).host(), None);
+        let access = crate::bridge::access::Access::new(path);
+        assert_eq!(
+            access.decide(Some("ou_alice"), true, "hi"),
+            crate::bridge::access::Decision::Deny(crate::bridge::access::DenyReason::Unclaimed)
         );
     }
 
