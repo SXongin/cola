@@ -1243,24 +1243,39 @@ async fn feishu_app_checks(client: &crate::feishu::client::Client, app_id: &str)
         Ok(grants) => grants,
         Err(error) => return feishu_read_error_checks(error, app_id, "租户授权状态"),
     };
-    let version_id = app
-        .online_version_id
-        .clone()
-        .or_else(|| app.unaudit_version_id.clone());
-    let version = match version_id {
-        Some(id) => match client.app_version_info(app_id, &id).await {
-            Ok(version) => Some(version),
-            Err(error) => return feishu_read_error_checks(error, app_id, "应用版本信息"),
-        },
-        None => None,
+    let online_version = match read_app_version(client, app_id, app.online_version_id.as_deref()).await {
+        Ok(version) => version,
+        Err(error) => return feishu_read_error_checks(error, app_id, "应用版本信息"),
     };
+    let unaudit_version =
+        if app.unaudit_version_id.is_some() && app.unaudit_version_id == app.online_version_id {
+            online_version.clone()
+        } else {
+            match read_app_version(client, app_id, app.unaudit_version_id.as_deref()).await {
+                Ok(version) => version,
+                Err(error) => return feishu_read_error_checks(error, app_id, "应用版本信息"),
+            }
+        };
+    let review = review_state(&app, online_version.as_ref(), unaudit_version.as_ref());
+    let event_version = online_version.as_ref().or(unaudit_version.as_ref());
     vec![
         feishu_scope_check(&app, &grants),
-        feishu_event_check(version.as_ref()),
+        feishu_event_check(event_version),
         feishu_callback_check(&app),
-        feishu_publish_check(&app, version.as_ref()),
-        feishu_approval_check(&app, version.as_ref()),
+        feishu_publish_check(&app, online_version.as_ref(), &review),
+        feishu_approval_check(&review),
     ]
+}
+
+async fn read_app_version(
+    client: &crate::feishu::client::Client,
+    app_id: &str,
+    version_id: Option<&str>,
+) -> Result<Option<AppVersionInfo>, ApiReadError> {
+    let Some(version_id) = version_id else {
+        return Ok(None);
+    };
+    client.app_version_info(app_id, version_id).await.map(Some)
 }
 
 fn feishu_read_error_checks(error: ApiReadError, app_id: &str, what: &str) -> Vec<Check> {
@@ -1385,72 +1400,79 @@ fn feishu_callback_check(app: &AppInfo) -> Check {
     }
 }
 
-struct ReleaseState {
-    pending: bool,
-    rejected: bool,
-    published: bool,
+enum ReviewState {
+    None,
+    Pending { version_id: String },
+    Rejected { version_id: String },
 }
 
-fn release_state(app: &AppInfo, version: Option<&AppVersionInfo>) -> ReleaseState {
-    let rejected = version.is_some_and(|info| info.status == 2);
-    let pending =
-        !rejected && (app.unaudit_version_id.is_some() || version.is_some_and(|info| info.status == 3));
-    let published = app.online_version_id.is_some() && version.is_some_and(|info| info.status == 1);
-    ReleaseState {
-        pending,
-        rejected,
-        published,
+fn review_state(
+    app: &AppInfo,
+    online_version: Option<&AppVersionInfo>,
+    unaudit_version: Option<&AppVersionInfo>,
+) -> ReviewState {
+    if let Some(info) = unaudit_version {
+        let version_id = app.unaudit_version_id.clone().unwrap_or_else(|| "?".to_string());
+        return if info.status == 2 {
+            ReviewState::Rejected { version_id }
+        } else {
+            ReviewState::Pending { version_id }
+        };
     }
+    if let Some(info) = online_version {
+        let version_id = app.online_version_id.clone().unwrap_or_else(|| "?".to_string());
+        if info.status == 2 {
+            return ReviewState::Rejected { version_id };
+        }
+        if info.status == 3 {
+            return ReviewState::Pending { version_id };
+        }
+    }
+    ReviewState::None
 }
 
-fn release_version_id(app: &AppInfo) -> &str {
-    app.online_version_id
-        .as_deref()
-        .or(app.unaudit_version_id.as_deref())
-        .unwrap_or("?")
-}
-
-fn feishu_publish_check(app: &AppInfo, version: Option<&AppVersionInfo>) -> Check {
-    let state = release_state(app, version);
-    let version_id = release_version_id(app);
-    if state.rejected {
-        return Check::fail(
+fn feishu_publish_check(
+    app: &AppInfo,
+    online_version: Option<&AppVersionInfo>,
+    review: &ReviewState,
+) -> Check {
+    let published = app.online_version_id.is_some() && online_version.is_some_and(|info| info.status == 1);
+    if published {
+        let version_id = app.online_version_id.as_deref().unwrap_or("?");
+        return Check::pass("飞书应用发布", format!("已发布（online 版本 {version_id}）"));
+    }
+    match review {
+        ReviewState::Rejected { version_id } => Check::fail(
             "飞书应用发布",
             format!(
                 "应用版本 {version_id} 审核被拒绝（status=2）——请在开发者后台修改后重新提交，或运行 `cola setup`"
             ),
-        );
+        ),
+        ReviewState::Pending { version_id } => Check::warn(
+            "飞书应用发布",
+            format!("尚无已发布版本（待审批，版本 {version_id}）——企业管理员通过后生效"),
+        ),
+        ReviewState::None => Check::fail(
+            "飞书应用发布",
+            "应用未发布（online_version_id 为空或版本 status != 1）——运行 `cola setup` 补全并发布",
+        ),
     }
-    if state.published {
-        return Check::pass("飞书应用发布", format!("已发布（online 版本 {version_id}）"));
-    }
-    if state.pending {
-        return Check::warn("飞书应用发布", "尚无已发布版本（待审批）——企业管理员通过后生效");
-    }
-    Check::fail(
-        "飞书应用发布",
-        "应用未发布（online_version_id 为空或版本 status != 1）——运行 `cola setup` 补全并发布",
-    )
 }
 
-fn feishu_approval_check(app: &AppInfo, version: Option<&AppVersionInfo>) -> Check {
-    let state = release_state(app, version);
-    let version_id = release_version_id(app);
-    if state.rejected {
-        return Check::fail(
+fn feishu_approval_check(review: &ReviewState) -> Check {
+    match review {
+        ReviewState::Rejected { version_id } => Check::fail(
             "飞书应用审批",
             format!(
                 "版本 {version_id} 审核被拒绝（status=2）——请在开发者后台修改后重新提交，或运行 `cola setup`"
             ),
-        );
-    }
-    if state.pending {
-        return Check::warn(
+        ),
+        ReviewState::Pending { version_id } => Check::warn(
             "飞书应用审批",
             format!("待审批（版本 {version_id}）——企业管理员通过后生效"),
-        );
+        ),
+        ReviewState::None => Check::pass("飞书应用审批", "无待审批版本"),
     }
-    Check::pass("飞书应用审批", "无待审批版本")
 }
 
 /// Report whether more than one eligible default-store server is running.
@@ -3257,6 +3279,26 @@ generation = "v2"
         server.route("GET", "/open-apis/application/v6/scopes", 200, grants);
     }
 
+    fn route_feishu_versioned_state(
+        server: &crate::test_http::TestHttpServer,
+        app_info: String,
+        versions: &[(&str, String)],
+        grants: String,
+    ) {
+        route_feishu_token(server);
+        server.route(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test",
+            200,
+            app_info,
+        );
+        for (version_id, body) in versions {
+            let path = format!("/open-apis/application/v6/applications/cli_test/app_versions/{version_id}");
+            server.route("GET", &path, 200, body.clone());
+        }
+        server.route("GET", "/open-apis/application/v6/scopes", 200, grants);
+    }
+
     fn route_healthy_feishu_state(server: &crate::test_http::TestHttpServer) {
         let scopes = manifest_scope_names();
         route_feishu_state(
@@ -3553,5 +3595,73 @@ generation = "v2"
         assert_eq!(info.unaudit_version_id.as_deref(), Some("oav_review"));
         assert_eq!(info.scopes, vec!["im:message".to_string()]);
         assert_eq!(info.callbacks, vec!["card.action.trigger".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_online_app_with_a_newer_pending_version() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        let scopes = manifest_scope_names();
+        route_feishu_versioned_state(
+            &server,
+            app_info_body(&scopes, manifest::CALLBACKS, "oav_online", "oav_new"),
+            &[
+                ("oav_online", app_version_body(1, manifest::EVENTS)),
+                ("oav_new", app_version_body(3, &[])),
+            ],
+            scope_grants_body(&scopes),
+        );
+        let checks = feishu_checks_for(&server).await;
+        let text = render_doctor(&checks);
+        assert!(text.contains("✅ 飞书应用发布:"), "{text}");
+        assert!(text.contains("✅ 飞书事件订阅:"), "{text}");
+        assert!(text.contains("⚠️ 飞书应用审批:"), "{text}");
+        assert!(text.contains("待审批（版本 oav_new）"), "{text}");
+        assert!(!text.contains("待审批（版本 oav_online）"), "{text}");
+        assert!(
+            doctor_ok(&checks),
+            "pending update of an online app exits 0: {text}"
+        );
+        let paths: Vec<_> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.path)
+            .collect();
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == "/open-apis/application/v6/applications/cli_test/app_versions/oav_online"),
+            "{paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == "/open-apis/application/v6/applications/cli_test/app_versions/oav_new"),
+            "{paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_online_app_with_a_newer_rejected_version() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        let scopes = manifest_scope_names();
+        route_feishu_versioned_state(
+            &server,
+            app_info_body(&scopes, manifest::CALLBACKS, "oav_online", "oav_new"),
+            &[
+                ("oav_online", app_version_body(1, manifest::EVENTS)),
+                ("oav_new", app_version_body(2, &[])),
+            ],
+            scope_grants_body(&scopes),
+        );
+        let checks = feishu_checks_for(&server).await;
+        let text = render_doctor(&checks);
+        assert!(text.contains("✅ 飞书应用发布:"), "{text}");
+        assert!(text.contains("✅ 飞书事件订阅:"), "{text}");
+        assert!(text.contains("❌ 飞书应用审批:"), "{text}");
+        assert!(text.contains("被拒绝"), "{text}");
+        assert!(text.contains("oav_new"), "{text}");
+        assert!(text.contains("cola setup"), "the repair hint names setup: {text}");
+        assert!(!text.contains("待审批（版本 oav_online）"), "{text}");
+        assert!(!doctor_ok(&checks), "rejected update exits non-zero: {text}");
     }
 }
