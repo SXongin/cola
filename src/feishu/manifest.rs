@@ -67,23 +67,31 @@ pub(crate) fn required_scopes() -> impl Iterator<Item = &'static str> {
         .map(|scope| scope.name)
 }
 
-/// The minimal `addons` document for Device Flow (`preset=false` plus the
-/// manifest's required tenant scopes, events and callbacks).
-pub(crate) fn addons_json() -> serde_json::Value {
+/// Build a minimal `addons` document (`preset=false`) from the exact scopes,
+/// events and callbacks given — the full manifest for creation, or only the
+/// missing items for an update.
+pub(crate) fn addons_for(scopes: &[&str], events: &[&str], callbacks: &[&str]) -> serde_json::Value {
     serde_json::json!({
         "preset": false,
         "scopes": {
-            "tenant": required_scopes().collect::<Vec<_>>(),
+            "tenant": scopes,
             "user": Vec::<&str>::new(),
         },
         "events": {
             "items": {
-                "tenant": EVENTS,
+                "tenant": events,
                 "user": Vec::<&str>::new(),
             },
         },
         "callbacks": {
-            "items": CALLBACKS,
+            "items": callbacks,
         },
     })
+}
+
+/// The minimal `addons` document for a new app: the manifest's required tenant
+/// scopes, events and callbacks.
+pub(crate) fn addons_json() -> serde_json::Value {
+    let scopes: Vec<&str> = required_scopes().collect();
+    addons_for(&scopes, EVENTS, CALLBACKS)
 }

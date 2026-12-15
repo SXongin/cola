@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 pub fn load(path: &Path) -> anyhow::Result<Config> {
     let content = std::fs::read_to_string(path)?;
-    Ok(toml::from_str(&content)?)
+    // Report only the parser's message, never its source-line snippet: a
+    // malformed line may contain `app_secret`, and an error message must not
+    // echo it.
+    toml::from_str::<Config>(&content).map_err(|error| anyhow::anyhow!("TOML 解析失败：{}", error.message()))
 }
 
 /// Resolve the config file path using the fallback lookup.
@@ -466,7 +469,7 @@ pub(crate) fn port_from_url(url: &str) -> Option<u16> {
     url.rsplit(':').next()?.trim_end_matches('/').parse().ok()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeishuConfig {
     pub app_id: String,
     pub app_secret: String,

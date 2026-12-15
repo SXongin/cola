@@ -1,0 +1,777 @@
+#![cfg(test)]
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use url::Url;
+
+use super::config::{self, ConfigState};
+use super::{
+    BareDecision, HostClaimOutcome, Readiness, SetupPaths, SetupPlan, SetupReadback, decide_bare_entry,
+    evaluate_readiness, host_outcome_message, perform_setup, plan_setup, render_readiness,
+};
+use crate::config::FeishuConfig;
+use crate::feishu::device_flow::{
+    DeviceFlow, DeviceFlowError, DeviceFlowMode, DeviceFlowTransport, FormReply, encode_addons,
+};
+use crate::feishu::manifest;
+use crate::feishu::readback::{ApiReadError, AppInfo, AppVersionInfo, ScopeGrant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedCall {
+    url: String,
+    form: Vec<(String, String)>,
+}
+
+struct FakeTransport {
+    calls: Mutex<Vec<RecordedCall>>,
+    replies: Mutex<VecDeque<Result<FormReply, DeviceFlowError>>>,
+}
+
+impl FakeTransport {
+    fn new(replies: Vec<Result<FormReply, DeviceFlowError>>) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            replies: Mutex::new(VecDeque::from(replies)),
+        }
+    }
+
+    fn calls(&self) -> Vec<RecordedCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl DeviceFlowTransport for FakeTransport {
+    async fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<FormReply, DeviceFlowError> {
+        self.calls.lock().unwrap().push(RecordedCall {
+            url: url.to_string(),
+            form: form
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        });
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("fake transport received an unexpected request")
+    }
+}
+
+fn reply(status: u16, body: impl Into<String>) -> Result<FormReply, DeviceFlowError> {
+    Ok(FormReply {
+        status,
+        body: body.into(),
+    })
+}
+
+fn begin_body(extra: &str) -> String {
+    format!(
+        r#"{{"device_code":"device-secret","verification_uri_complete":"https://open.feishu.cn/page/launcher?user_code=abc"{extra}}}"#
+    )
+}
+
+fn success_body(client_id: &str, client_secret: &str, open_id: &str) -> String {
+    format!(
+        r#"{{"client_id":"{client_id}","client_secret":"{client_secret}","user_info":{{"open_id":"{open_id}","tenant_brand":"feishu"}}}}"#
+    )
+}
+
+fn required_scopes() -> Vec<String> {
+    manifest::required_scopes().map(str::to_string).collect()
+}
+
+fn full_app_info() -> AppInfo {
+    AppInfo {
+        online_version_id: Some("oav_1".to_string()),
+        unaudit_version_id: None,
+        scopes: required_scopes(),
+        callbacks: manifest::CALLBACKS
+            .iter()
+            .map(|value| value.to_string())
+            .collect(),
+    }
+}
+
+fn version(status: i64, events: &[&str]) -> AppVersionInfo {
+    AppVersionInfo {
+        status,
+        events: events.iter().map(|value| value.to_string()).collect(),
+    }
+}
+
+fn all_grants() -> Vec<ScopeGrant> {
+    manifest::required_scopes()
+        .map(|scope| ScopeGrant {
+            scope_name: scope.to_string(),
+            grant_status: 1,
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct FakeReadback {
+    info: Result<AppInfo, ApiReadError>,
+    versions: HashMap<String, Result<AppVersionInfo, ApiReadError>>,
+    grants: Result<Vec<ScopeGrant>, ApiReadError>,
+}
+
+impl FakeReadback {
+    fn ready() -> Self {
+        let mut versions = HashMap::new();
+        versions.insert("oav_1".to_string(), Ok(version(1, manifest::EVENTS)));
+        Self {
+            info: Ok(full_app_info()),
+            versions,
+            grants: Ok(all_grants()),
+        }
+    }
+
+    fn with_info_error(mut self, error: ApiReadError) -> Self {
+        self.info = Err(error);
+        self
+    }
+}
+
+#[async_trait]
+impl SetupReadback for FakeReadback {
+    async fn app_info(&self, _creds: &FeishuConfig, _app_id: &str) -> Result<AppInfo, ApiReadError> {
+        self.info.clone()
+    }
+
+    async fn app_version(
+        &self,
+        _creds: &FeishuConfig,
+        _app_id: &str,
+        version_id: &str,
+    ) -> Result<AppVersionInfo, ApiReadError> {
+        self.versions
+            .get(version_id)
+            .cloned()
+            .unwrap_or_else(|| Err(ApiReadError::Parse("missing version fixture".to_string())))
+    }
+
+    async fn scope_grants(&self, _creds: &FeishuConfig) -> Result<Vec<ScopeGrant>, ApiReadError> {
+        self.grants.clone()
+    }
+}
+
+fn query_value(url: &str, key: &str) -> Option<String> {
+    Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.into_owned())
+}
+
+fn existing_config(dir: &tempfile::TempDir, app_id: &str, secret: &str) -> SetupPaths {
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let config_path = dir.path().join("cola.toml");
+    std::fs::write(
+        &config_path,
+        format!("[feishu]\napp_id = \"{app_id}\"\napp_secret = \"{secret}\"\n"),
+    )
+    .unwrap();
+    SetupPaths::new(config_path, home)
+}
+
+fn new_config_paths(dir: &tempfile::TempDir) -> SetupPaths {
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    SetupPaths::new(crate::state::StateLayout::for_home(&home).config_file(), home)
+}
+
+fn value_list(value: &serde_json::Value, keys: &[&str]) -> Vec<String> {
+    keys.iter()
+        .fold(value, |value, key| &value[*key])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item.as_str().unwrap().to_string())
+        .collect()
+}
+
+// ---- Config merge / atomic write / malformed refusal ----
+
+#[test]
+fn merge_updates_feishu_keys_preserving_tables_comments_and_formatting() {
+    let original = "\
+# top comment
+[feishu]
+app_id = \"cli_old\" # old id
+app_secret = 'old-secret' # old secret
+
+# keep this table exactly
+[opencode]
+model = \"opencode/x\"    # keep spacing
+
+[bridge]
+log_days = 7
+";
+    let merged = config::merge_credentials(Some(original), "cli_new", "new-secret");
+
+    assert!(merged.contains("# top comment"), "{merged}");
+    assert!(merged.contains("app_id = \"cli_new\" # old id"), "{merged}");
+    assert!(
+        merged.contains("app_secret = \"new-secret\" # old secret"),
+        "{merged}"
+    );
+    assert!(merged.contains("# keep this table exactly"), "{merged}");
+    assert!(
+        merged.contains("[opencode]\nmodel = \"opencode/x\"    # keep spacing\n\n[bridge]\nlog_days = 7\n"),
+        "{merged}"
+    );
+    assert!(!merged.contains("cli_old"), "{merged}");
+    assert!(!merged.contains("old-secret"), "{merged}");
+    let cfg: crate::config::Config = toml::from_str(&merged).unwrap();
+    assert_eq!(cfg.feishu.app_id, "cli_new");
+    assert_eq!(cfg.feishu.app_secret, "new-secret");
+    assert_eq!(cfg.bridge.log_days, 7);
+}
+
+#[test]
+fn merge_inserts_missing_keys_and_appends_a_missing_feishu_table() {
+    let partial = "[feishu]\napp_id = \"cli_old\"\n# keep comment\n[bridge]\nlog_days = 3\n";
+    let merged = config::merge_credentials(Some(partial), "cli_new", "new-secret");
+    assert!(merged.contains("app_secret = \"new-secret\""), "{merged}");
+    assert!(merged.contains("# keep comment"), "{merged}");
+    let cfg: crate::config::Config = toml::from_str(&merged).unwrap();
+    assert_eq!(cfg.feishu.app_secret, "new-secret");
+    assert_eq!(cfg.bridge.log_days, 3);
+
+    let no_feishu = "[opencode]\nmodel = \"opencode/x\" # keep\n[bridge]\nlog_days = 2\n";
+    let merged = config::merge_credentials(Some(no_feishu), "cli_new", "new-secret");
+    assert!(merged.starts_with(no_feishu), "{merged}");
+    assert!(
+        merged.contains("[feishu]\napp_id = \"cli_new\"\napp_secret = \"new-secret\"\n"),
+        "{merged}"
+    );
+    let cfg: crate::config::Config = toml::from_str(&merged).unwrap();
+    assert_eq!(cfg.feishu.app_id, "cli_new");
+    assert_eq!(cfg.opencode.model.as_deref(), Some("opencode/x"));
+}
+
+#[cfg(unix)]
+#[test]
+fn write_credentials_creates_0600_via_temp_rename_and_leaves_no_temp_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+
+    config::write_credentials(&paths.config_path, "cli_new", "secret-value").unwrap();
+
+    let mode = std::fs::metadata(&paths.config_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "a new config must be 0600");
+    let parent = paths.config_path.parent().unwrap();
+    let names: Vec<String> = std::fs::read_dir(parent)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["cola.toml".to_string()],
+        "no temp file left: {names:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn write_credentials_updates_existing_config_atomically_with_0600_and_preserves_rest() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let path = dir.path().join("cola.toml");
+    let original = "# head\n[feishu]\napp_id = \"cli_old\"\napp_secret = \"old\"\n\n[bridge]\nlog_days = 9\n";
+    std::fs::write(&path, original).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    config::write_credentials(&path, "cli_new", "new-secret").unwrap();
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let updated = std::fs::read_to_string(&path).unwrap();
+    assert!(updated.contains("# head"), "{updated}");
+    assert!(updated.contains("[bridge]\nlog_days = 9"), "{updated}");
+    assert!(updated.contains("app_id = \"cli_new\""), "{updated}");
+    assert!(updated.contains("app_secret = \"new-secret\""), "{updated}");
+    assert!(!updated.contains("old"), "{updated}");
+}
+
+#[test]
+fn malformed_config_error_never_echoes_the_app_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cola.toml");
+    std::fs::write(&path, "[feishu]\napp_secret = \"super-secret-leak\"\n[bridge\n").unwrap();
+
+    let ConfigState::Malformed(detail) = config::inspect(&path) else {
+        panic!("expected a malformed diagnosis");
+    };
+    assert!(!detail.contains("super-secret-leak"), "{detail}");
+    let error = crate::config::load(&path).unwrap_err().to_string();
+    assert!(!error.contains("super-secret-leak"), "{error}");
+}
+
+#[test]
+fn malformed_config_is_refused_untouched_with_a_config_validate_pointer() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let path = dir.path().join("cola.toml");
+    let raw = "[feishu\napp_id = ???\n";
+    std::fs::write(&path, raw).unwrap();
+
+    assert!(matches!(config::inspect(&path), ConfigState::Malformed(_)));
+    let error = config::write_credentials(&path, "cli_new", "secret").unwrap_err();
+    assert!(error.to_string().contains("cola config validate"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+
+    let paths = SetupPaths::new(path.clone(), home);
+    let transport = FakeTransport::new(vec![]);
+    let readback = FakeReadback::ready();
+    let mut confirm = |_prompt: &str| panic!("malformed config must not reach the host prompt");
+    let error = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(perform_setup(paths, true, &transport, &readback, &mut confirm))
+        .unwrap_err();
+    assert!(error.to_string().contains("cola config validate"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    assert!(
+        transport.calls().is_empty(),
+        "no Device Flow request for malformed config"
+    );
+}
+
+// ---- Auto-routing and create/update link parameters ----
+
+#[tokio::test]
+async fn setup_plans_creation_with_create_only_and_manifest_addons_for_no_valid_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+    let readback = FakeReadback::ready();
+
+    let SetupPlan::Create(options) = plan_setup(&paths, &readback).await.unwrap() else {
+        panic!("a missing config must plan creation");
+    };
+    assert_eq!(options.mode, DeviceFlowMode::Create);
+    assert_eq!(options.addons, Some(manifest::addons_json()));
+    assert!(!paths.config_path.exists(), "planning must not write config");
+
+    let transport = FakeTransport::new(vec![reply(200, begin_body(r#","interval":5"#))]);
+    let flow = DeviceFlow::begin(&transport, options).await.unwrap();
+    let url = flow.verification_url();
+    assert_eq!(query_value(url, "createOnly").as_deref(), Some("true"));
+    assert_eq!(query_value(url, "clientID"), None);
+    assert_eq!(
+        query_value(url, "addons").as_deref(),
+        Some(encode_addons(&manifest::addons_json()).unwrap().as_str())
+    );
+}
+
+#[tokio::test]
+async fn setup_plans_update_with_client_id_and_only_the_missing_manifest_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_existing", "top-secret");
+    let mut info = full_app_info();
+    info.scopes.retain(|scope| scope != "im:chat:readonly");
+    info.online_version_id = Some("oav_missing".to_string());
+    info.callbacks.clear();
+    let readback = FakeReadback {
+        info: Ok(info),
+        versions: HashMap::from([("oav_missing".to_string(), Ok(version(1, &[])))]),
+        grants: Ok(all_grants()),
+    };
+
+    let SetupPlan::Update(options) = plan_setup(&paths, &readback).await.unwrap() else {
+        panic!("a config missing manifest items must plan an update");
+    };
+    assert_eq!(
+        options.mode,
+        DeviceFlowMode::Update {
+            app_id: "cli_existing".to_string()
+        }
+    );
+    let addons = options.addons.clone().expect("update addons");
+    assert_eq!(
+        value_list(&addons, &["scopes", "tenant"]),
+        vec!["im:chat:readonly"]
+    );
+    assert_eq!(
+        value_list(&addons, &["events", "items", "tenant"]),
+        manifest::EVENTS.to_vec()
+    );
+    assert_eq!(
+        value_list(&addons, &["callbacks", "items"]),
+        manifest::CALLBACKS.to_vec()
+    );
+    assert!(
+        !value_list(&addons, &["scopes", "tenant"]).contains(&manifest::INSTANT_REMINDER_SCOPE.to_string()),
+        "optional scope is not required"
+    );
+
+    let transport = FakeTransport::new(vec![reply(200, begin_body(r#","interval":5"#))]);
+    let flow = DeviceFlow::begin(&transport, options).await.unwrap();
+    let url = flow.verification_url();
+    assert_eq!(query_value(url, "clientID").as_deref(), Some("cli_existing"));
+    assert_eq!(query_value(url, "createOnly"), None);
+    assert_eq!(
+        query_value(url, "addons").as_deref(),
+        Some(encode_addons(&addons).unwrap().as_str())
+    );
+}
+
+#[tokio::test]
+async fn setup_reports_ready_without_device_flow_when_required_items_are_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_ready", "secret");
+    let readback = FakeReadback::ready();
+
+    let SetupPlan::Ready { app_id, readiness } = plan_setup(&paths, &readback).await.unwrap() else {
+        panic!("a complete app must report ready");
+    };
+    assert_eq!(app_id, "cli_ready");
+    assert_eq!(readiness, Readiness::Ready);
+}
+
+#[tokio::test]
+async fn setup_reports_pending_admin_approval_as_pending_not_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_pending", "secret");
+    let mut info = full_app_info();
+    info.online_version_id = None;
+    info.unaudit_version_id = Some("oav_review".to_string());
+    let readback = FakeReadback {
+        info: Ok(info),
+        versions: HashMap::from([("oav_review".to_string(), Ok(version(3, manifest::EVENTS)))]),
+        grants: Ok(all_grants()),
+    };
+
+    let SetupPlan::Ready { readiness, .. } = plan_setup(&paths, &readback).await.unwrap() else {
+        panic!("configured items are present; readiness is reported, not re-created");
+    };
+    assert!(
+        matches!(readiness, Readiness::PendingApproval { .. }),
+        "{readiness:?}"
+    );
+    assert!(!readiness.is_failure(), "pending approval must not be a failure");
+    let text = render_readiness(&readiness, "cli_pending");
+    assert!(text.contains("待审批"), "{text}");
+    assert!(!text.contains("❌"), "{text}");
+}
+
+#[tokio::test]
+async fn setup_falls_back_to_full_manifest_when_app_readback_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_old", "secret");
+    let readback = FakeReadback::ready().with_info_error(ApiReadError::MissingSelfManage {
+        code: 99991672,
+        message: "no permission".to_string(),
+    });
+
+    let SetupPlan::Update(options) = plan_setup(&paths, &readback).await.unwrap() else {
+        panic!("a missing self-read permission still needs an update link");
+    };
+    assert_eq!(options.addons, Some(manifest::addons_json()));
+}
+
+// ---- TTY / non-TTY entry and setup behavior ----
+
+#[test]
+fn bare_entry_fails_fast_without_a_tty_and_enters_setup_on_a_tty() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("cwd");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    assert_eq!(
+        decide_bare_entry(None, &cwd, &home, false),
+        BareDecision::FailFast
+    );
+    let expected_path = crate::state::StateLayout::for_home(&home).config_file();
+    assert_eq!(
+        decide_bare_entry(None, &cwd, &home, true),
+        BareDecision::EnterSetup(SetupPaths::new(expected_path, home.clone()))
+    );
+}
+
+#[test]
+fn bare_entry_refuses_malformed_and_accepts_a_valid_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("cwd");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let path = cwd.join("cola.toml");
+    std::fs::write(&path, "[feishu]\napp_id = \"cli_1\"\napp_secret = \"s\"\n").unwrap();
+    assert_eq!(
+        decide_bare_entry(None, &cwd, &home, false),
+        BareDecision::Ready(path.clone())
+    );
+
+    let malformed = "[feishu\n";
+    std::fs::write(&path, malformed).unwrap();
+    assert!(matches!(
+        decide_bare_entry(None, &cwd, &home, true),
+        BareDecision::RefuseMalformed { .. }
+    ));
+
+    std::fs::write(cwd.join("cola.toml"), "[opencode]\nmodel = \"opencode/x\"\n").unwrap();
+    assert_eq!(
+        decide_bare_entry(None, &cwd, &home, false),
+        BareDecision::FailFast
+    );
+    assert!(matches!(
+        decide_bare_entry(None, &cwd, &home, true),
+        BareDecision::EnterSetup(_)
+    ));
+}
+
+#[tokio::test]
+async fn non_interactive_setup_writes_config_without_asking_or_claiming_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_new", "secret-new", "ou_scan")),
+    ]);
+    let readback = FakeReadback::ready();
+    let mut confirm = |_prompt: &str| panic!("non-interactive setup must never prompt");
+
+    let outcome = perform_setup(paths.clone(), false, &transport, &readback, &mut confirm)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.host, HostClaimOutcome::NonInteractive);
+    assert_eq!(outcome.readiness, Some(Readiness::Ready));
+    let content = std::fs::read_to_string(&paths.config_path).unwrap();
+    let cfg: crate::config::Config = toml::from_str(&content).unwrap();
+    assert_eq!(cfg.feishu.app_id, "cli_new");
+    assert_eq!(cfg.feishu.app_secret, "secret-new");
+    let access = crate::bridge::access::AccessList::load_read_only(
+        &crate::state::StateLayout::for_home(&paths.home).access_file(),
+    );
+    assert!(
+        !access.is_claimed(),
+        "non-interactive setup must not claim a host"
+    );
+    assert!(host_outcome_message(&outcome.host).contains("/claim"));
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 2, "begin then poll");
+    assert_eq!(
+        calls[1].form[1],
+        ("device_code".to_string(), "device-secret".to_string())
+    );
+}
+
+#[tokio::test]
+async fn interactive_setup_claims_the_scanner_only_on_explicit_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_new", "secret-new", "ou_scan")),
+    ]);
+    let readback = FakeReadback::ready();
+    let prompts = std::cell::RefCell::new(Vec::new());
+    let mut confirm = |prompt: &str| {
+        prompts.borrow_mut().push(prompt.to_string());
+        Ok(true)
+    };
+
+    let outcome = perform_setup(paths.clone(), true, &transport, &readback, &mut confirm)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.host, HostClaimOutcome::Claimed("ou_scan".to_string()));
+    let prompts = prompts.into_inner();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("ou_scan"), "{prompts:?}");
+    let access = crate::bridge::access::AccessList::load_read_only(
+        &crate::state::StateLayout::for_home(&paths.home).access_file(),
+    );
+    assert_eq!(access.host(), Some("ou_scan"));
+}
+
+#[tokio::test]
+async fn interactive_setup_decline_leaves_host_unchanged_and_shows_claim_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_new", "secret-new", "ou_scan")),
+    ]);
+    let readback = FakeReadback::ready();
+    let mut confirm = |_prompt: &str| Ok(false);
+
+    let outcome = perform_setup(paths.clone(), true, &transport, &readback, &mut confirm)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.host, HostClaimOutcome::Declined);
+    let access_path = crate::state::StateLayout::for_home(&paths.home).access_file();
+    assert!(!access_path.exists(), "declining writes no Access List");
+    let guidance = host_outcome_message(&outcome.host);
+    assert!(guidance.contains("/claim"), "{guidance}");
+}
+
+#[tokio::test]
+async fn already_claimed_bot_keeps_its_existing_host_without_prompting() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+    let access_path = crate::state::StateLayout::for_home(&paths.home).access_file();
+    let mut existing = crate::bridge::access::AccessList::load(&access_path);
+    assert!(existing.claim("ou_old").unwrap());
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_new", "secret-new", "ou_scan")),
+    ]);
+    let readback = FakeReadback::ready();
+    let mut confirm = |_prompt: &str| panic!("a claimed bot must not ask about the Host");
+
+    let outcome = perform_setup(paths, true, &transport, &readback, &mut confirm)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.host, HostClaimOutcome::AlreadyClaimed);
+    let access = crate::bridge::access::AccessList::load_read_only(&access_path);
+    assert_eq!(access.host(), Some("ou_old"));
+}
+
+#[tokio::test]
+async fn failed_setup_writes_neither_config_nor_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_existing", "original-secret");
+    let original = std::fs::read_to_string(&paths.config_path).unwrap();
+    let mut info = full_app_info();
+    info.scopes.retain(|scope| scope != "im:chat:readonly");
+    let readback = FakeReadback {
+        info: Ok(info),
+        versions: HashMap::from([("oav_1".to_string(), Ok(version(1, manifest::EVENTS)))]),
+        grants: Ok(all_grants()),
+    };
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(400, r#"{"error":"access_denied","error_description":"denied"}"#),
+    ]);
+    let mut confirm = |_prompt: &str| panic!("a failed poll must not reach the host prompt");
+
+    let error = perform_setup(paths.clone(), true, &transport, &readback, &mut confirm)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error.downcast_ref::<DeviceFlowError>(),
+        Some(DeviceFlowError::AccessDenied { .. })
+    ));
+    assert_eq!(std::fs::read_to_string(&paths.config_path).unwrap(), original);
+    let access_path = crate::state::StateLayout::for_home(&paths.home).access_file();
+    assert!(
+        !access_path.exists(),
+        "a failed binding never writes the Access List"
+    );
+}
+
+#[tokio::test]
+async fn post_bind_readback_reports_pending_approval_as_pending_not_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_new", "secret-new", "ou_scan")),
+    ]);
+    let mut info = full_app_info();
+    info.online_version_id = None;
+    info.unaudit_version_id = Some("oav_review".to_string());
+    let readback = FakeReadback {
+        info: Ok(info),
+        versions: HashMap::from([("oav_review".to_string(), Ok(version(3, manifest::EVENTS)))]),
+        grants: Ok(all_grants()),
+    };
+    let mut confirm = |_prompt: &str| Ok(false);
+
+    let outcome = perform_setup(paths.clone(), true, &transport, &readback, &mut confirm)
+        .await
+        .unwrap();
+
+    let readiness = outcome.readiness.expect("readback readiness");
+    assert!(
+        matches!(readiness, Readiness::PendingApproval { .. }),
+        "{readiness:?}"
+    );
+    assert!(!readiness.is_failure());
+    let text = render_readiness(&readiness, "cli_new");
+    assert!(text.contains("待审批"), "{text}");
+    assert!(paths.config_path.exists(), "credentials stay persisted");
+    assert!(!text.contains("secret-new"), "{text}");
+}
+
+#[tokio::test]
+async fn setup_output_and_outcome_never_carry_the_app_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_new", "super-secret-value", "ou_scan")),
+    ]);
+    let readback = FakeReadback::ready();
+    let mut confirm = |_prompt: &str| Ok(false);
+
+    let outcome = perform_setup(paths, false, &transport, &readback, &mut confirm)
+        .await
+        .unwrap();
+
+    let debug = format!("{outcome:?}");
+    assert!(!debug.contains("super-secret-value"), "{debug}");
+    assert!(!render_readiness(&outcome.readiness.unwrap(), "cli_new").contains("super-secret-value"));
+}
+
+#[test]
+fn readiness_evaluation_handles_missing_items_and_pending_grants() {
+    let mut info = full_app_info();
+    info.scopes.retain(|scope| scope != "im:chat:readonly");
+    let snapshot = super::AppSnapshot {
+        info,
+        online_version: Some(version(1, manifest::EVENTS)),
+        unaudit_version: None,
+        grants: all_grants(),
+    };
+    let readiness = evaluate_readiness(&snapshot);
+    assert!(matches!(readiness, Readiness::Incomplete { .. }), "{readiness:?}");
+    let text = render_readiness(&readiness, "cli_test");
+    assert!(text.contains("im:chat:readonly"), "{text}");
+
+    let mut ungranted = all_grants();
+    for grant in &mut ungranted {
+        if grant.scope_name == "im:chat:readonly" {
+            grant.grant_status = 2;
+        }
+    }
+    let snapshot = super::AppSnapshot {
+        info: full_app_info(),
+        online_version: Some(version(1, manifest::EVENTS)),
+        unaudit_version: None,
+        grants: ungranted,
+    };
+    let readiness = evaluate_readiness(&snapshot);
+    assert!(
+        matches!(readiness, Readiness::PendingApproval { .. }),
+        "{readiness:?}"
+    );
+    assert!(render_readiness(&readiness, "cli_test").contains("待审批"));
+    assert!(!readiness.is_failure());
+}
+
+#[test]
+fn setup_paths_keep_the_home_layout_for_new_configs() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+    assert_eq!(paths.config_path, dir.path().join("home").join(".cola/cola.toml"));
+}

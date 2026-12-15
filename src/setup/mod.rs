@@ -1,0 +1,628 @@
+//! `cola setup`: App Binding through Feishu Device Flow, config persistence,
+//! read-back readiness reporting, and the optional first Host Claim (ADR-0132).
+//!
+//! App Binding writes only `[feishu]` credentials. The Access List changes only
+//! after an explicit local-TTY confirmation of the scanner's identity, and never
+//! on a non-interactive or failed flow.
+
+mod config;
+
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+
+use crate::bridge::access::AccessList;
+use crate::config::FeishuConfig;
+use crate::feishu::client::Client;
+use crate::feishu::device_flow::{
+    DeviceFlow, DeviceFlowOptions, DeviceFlowTransport, ReqwestTransport, UserInfo,
+};
+use crate::feishu::manifest;
+use crate::feishu::readback::{ApiReadError, AppInfo, AppVersionInfo, ScopeGrant};
+
+pub(crate) use config::ConfigState;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SetupPaths {
+    pub config_path: PathBuf,
+    pub home: PathBuf,
+}
+
+impl SetupPaths {
+    pub(crate) fn from_env(explicit: Option<&str>) -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        Self {
+            config_path: config::resolve_write_path(explicit, &cwd, &home),
+            home,
+        }
+    }
+
+    pub(crate) fn new(config_path: PathBuf, home: PathBuf) -> Self {
+        Self { config_path, home }
+    }
+}
+
+/// What a bare `cola` start should do given the config it found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BareDecision {
+    Ready(PathBuf),
+    EnterSetup(SetupPaths),
+    RefuseMalformed { path: PathBuf, detail: String },
+    FailFast,
+}
+
+pub(crate) fn decide_bare_entry(
+    explicit: Option<&str>,
+    cwd: &Path,
+    home: &Path,
+    interactive: bool,
+) -> BareDecision {
+    let resolved = crate::config::resolve_config_path(explicit, cwd, home);
+    let Some(path) = resolved else {
+        if !interactive {
+            return BareDecision::FailFast;
+        }
+        return BareDecision::EnterSetup(SetupPaths::new(
+            crate::state::StateLayout::for_home(home).config_file(),
+            home.to_path_buf(),
+        ));
+    };
+    match config::inspect(&path) {
+        ConfigState::Existing(_) => BareDecision::Ready(path),
+        ConfigState::Malformed(detail) => BareDecision::RefuseMalformed { path, detail },
+        ConfigState::Missing | ConfigState::NoCredentials => {
+            if interactive {
+                BareDecision::EnterSetup(SetupPaths::new(path, home.to_path_buf()))
+            } else {
+                BareDecision::FailFast
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostClaimOutcome {
+    Claimed(String),
+    Declined,
+    NonInteractive,
+    AlreadyClaimed,
+    NoIdentity,
+    UnsupportedVersion,
+}
+
+enum HostClaimPlan {
+    Claim(String),
+    Leave(HostClaimOutcome),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Readiness {
+    Ready,
+    PendingApproval { detail: String },
+    Rejected { detail: String },
+    Incomplete { detail: String },
+}
+
+impl Readiness {
+    pub(crate) fn is_failure(&self) -> bool {
+        matches!(self, Self::Rejected { .. } | Self::Incomplete { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SetupOutcome {
+    pub config_path: PathBuf,
+    pub readiness: Option<Readiness>,
+    pub host: HostClaimOutcome,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AppSnapshot {
+    pub info: AppInfo,
+    pub online_version: Option<AppVersionInfo>,
+    pub unaudit_version: Option<AppVersionInfo>,
+    pub grants: Vec<ScopeGrant>,
+}
+
+#[async_trait]
+pub(crate) trait SetupReadback: Send + Sync {
+    async fn app_info(&self, creds: &FeishuConfig, app_id: &str) -> Result<AppInfo, ApiReadError>;
+    async fn app_version(
+        &self,
+        creds: &FeishuConfig,
+        app_id: &str,
+        version_id: &str,
+    ) -> Result<AppVersionInfo, ApiReadError>;
+    async fn scope_grants(&self, creds: &FeishuConfig) -> Result<Vec<ScopeGrant>, ApiReadError>;
+}
+
+struct LiveReadback;
+
+#[async_trait]
+impl SetupReadback for LiveReadback {
+    async fn app_info(&self, creds: &FeishuConfig, app_id: &str) -> Result<AppInfo, ApiReadError> {
+        Client::new(creds.clone()).app_info(app_id).await
+    }
+
+    async fn app_version(
+        &self,
+        creds: &FeishuConfig,
+        app_id: &str,
+        version_id: &str,
+    ) -> Result<AppVersionInfo, ApiReadError> {
+        Client::new(creds.clone())
+            .app_version_info(app_id, version_id)
+            .await
+    }
+
+    async fn scope_grants(&self, creds: &FeishuConfig) -> Result<Vec<ScopeGrant>, ApiReadError> {
+        Client::new(creds.clone()).tenant_scope_grants().await
+    }
+}
+
+pub(crate) async fn run_cli_from_env(explicit: Option<&str>) -> anyhow::Result<()> {
+    run_cli(explicit, interactive_terminal()).await
+}
+
+pub(crate) async fn ensure_startup_config_from_env(explicit: Option<&str>) -> anyhow::Result<PathBuf> {
+    ensure_startup_config(explicit, interactive_terminal()).await
+}
+
+fn interactive_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+pub(crate) async fn run_cli(explicit: Option<&str>, interactive: bool) -> anyhow::Result<()> {
+    let paths = SetupPaths::from_env(explicit);
+    let transport = ReqwestTransport::new()?;
+    let readback = LiveReadback;
+    let mut confirm_host = |prompt: &str| crate::confirm(prompt);
+    let outcome = perform_setup(paths, interactive, &transport, &readback, &mut confirm_host).await?;
+    require_ready_or_report(outcome).map(|_| ())
+}
+
+/// Bare `cola` startup: use a valid config, or enter setup on an interactive
+/// terminal and continue startup with the newly written config.
+pub(crate) async fn ensure_startup_config(
+    explicit: Option<&str>,
+    interactive: bool,
+) -> anyhow::Result<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    match decide_bare_entry(explicit, &cwd, &home, interactive) {
+        BareDecision::Ready(path) => Ok(path),
+        BareDecision::RefuseMalformed { path, detail } => {
+            anyhow::bail!("{}", config::malformed_message(&path, &detail))
+        }
+        BareDecision::FailFast => anyhow::bail!(
+            "未找到有效的飞书配置：非交互环境不会等待扫码。\n请运行 `cola setup` 绑定飞书应用并写入配置。"
+        ),
+        BareDecision::EnterSetup(paths) => {
+            let transport = ReqwestTransport::new()?;
+            let readback = LiveReadback;
+            let mut confirm_host = |prompt: &str| crate::confirm(prompt);
+            let outcome = perform_setup(paths, interactive, &transport, &readback, &mut confirm_host).await?;
+            let outcome = require_ready_or_report(outcome)?;
+            Ok(outcome.config_path)
+        }
+    }
+}
+
+fn require_ready_or_report(outcome: SetupOutcome) -> anyhow::Result<SetupOutcome> {
+    if outcome.readiness.as_ref().is_some_and(Readiness::is_failure) {
+        anyhow::bail!(
+            "应用凭证已写入 {}，但应用尚未就绪；请运行 `cola doctor` 查看详情。",
+            outcome.config_path.display()
+        );
+    }
+    Ok(outcome)
+}
+
+#[derive(Debug, Clone)]
+enum SetupPlan {
+    Create(DeviceFlowOptions),
+    Update(DeviceFlowOptions),
+    Ready { app_id: String, readiness: Readiness },
+}
+
+async fn plan_setup(paths: &SetupPaths, readback: &dyn SetupReadback) -> anyhow::Result<SetupPlan> {
+    match config::inspect(&paths.config_path) {
+        ConfigState::Malformed(detail) => {
+            anyhow::bail!("{}", config::malformed_message(&paths.config_path, &detail))
+        }
+        ConfigState::Existing(creds) => match plan_existing(readback, &creds).await? {
+            ExistingPlan::Update(options) => Ok(SetupPlan::Update(options)),
+            ExistingPlan::Ready { readiness } => Ok(SetupPlan::Ready {
+                app_id: creds.app_id,
+                readiness,
+            }),
+        },
+        ConfigState::Missing | ConfigState::NoCredentials => {
+            Ok(SetupPlan::Create(DeviceFlowOptions::create()))
+        }
+    }
+}
+
+pub(crate) async fn perform_setup(
+    paths: SetupPaths,
+    interactive: bool,
+    transport: &dyn DeviceFlowTransport,
+    readback: &dyn SetupReadback,
+    confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<SetupOutcome> {
+    match plan_setup(&paths, readback).await? {
+        SetupPlan::Create(options) => {
+            bind_and_persist(
+                paths,
+                options,
+                false,
+                interactive,
+                transport,
+                readback,
+                confirm_host,
+            )
+            .await
+        }
+        SetupPlan::Update(options) => {
+            bind_and_persist(
+                paths,
+                options,
+                true,
+                interactive,
+                transport,
+                readback,
+                confirm_host,
+            )
+            .await
+        }
+        SetupPlan::Ready { app_id, readiness } => {
+            println!("{}", render_readiness(&readiness, &app_id));
+            let access_path = config::access_file_path(&paths.config_path, &paths.home);
+            let plan = plan_host_claim(&access_path, None, interactive, confirm_host)?;
+            let host = apply_host_claim(&access_path, plan)?;
+            print_host_outcome(&host);
+            Ok(SetupOutcome {
+                config_path: paths.config_path,
+                readiness: Some(readiness),
+                host,
+            })
+        }
+    }
+}
+
+enum ExistingPlan {
+    Update(DeviceFlowOptions),
+    Ready { readiness: Readiness },
+}
+
+async fn plan_existing(readback: &dyn SetupReadback, creds: &FeishuConfig) -> anyhow::Result<ExistingPlan> {
+    let app_id = creds.app_id.clone();
+    match readback.app_info(creds, &app_id).await {
+        Ok(info) => {
+            let version = match read_event_version(readback, creds, &info).await {
+                Ok(version) => version,
+                Err(error) => {
+                    println!("⚠️ 无法读取应用版本信息（{error}），将把事件订阅视为缺失。");
+                    None
+                }
+            };
+            let missing = missing_items(&info, version.as_ref());
+            if !missing.is_empty() {
+                let options = DeviceFlowOptions::update(app_id).with_addons(Some(missing.to_addons()));
+                return Ok(ExistingPlan::Update(options));
+            }
+            let readiness = match fetch_snapshot(readback, creds, &app_id).await {
+                Ok(snapshot) => evaluate_readiness(&snapshot),
+                Err(error) => {
+                    println!("⚠️ 无法读回完整应用状态（{error}），但权限清单中的必需项已配置齐全。");
+                    Readiness::Ready
+                }
+            };
+            Ok(ExistingPlan::Ready { readiness })
+        }
+        Err(error) => {
+            println!("⚠️ 无法读回应用 {app_id} 的现状（{error}），将按权限清单补全全部必需项。");
+            let addons = manifest::addons_json();
+            let options = DeviceFlowOptions::update(app_id).with_addons(Some(addons));
+            Ok(ExistingPlan::Update(options))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MissingItems {
+    scopes: Vec<&'static str>,
+    events: Vec<&'static str>,
+    callbacks: Vec<&'static str>,
+}
+
+impl MissingItems {
+    fn is_empty(&self) -> bool {
+        self.scopes.is_empty() && self.events.is_empty() && self.callbacks.is_empty()
+    }
+
+    fn to_addons(&self) -> serde_json::Value {
+        manifest::addons_for(&self.scopes, &self.events, &self.callbacks)
+    }
+}
+
+fn missing_items(app: &AppInfo, version: Option<&AppVersionInfo>) -> MissingItems {
+    let scopes = manifest::required_scopes()
+        .filter(|scope| !app.scopes.iter().any(|actual| actual == scope))
+        .collect();
+    let events = manifest::EVENTS
+        .iter()
+        .copied()
+        .filter(|event| !version.is_some_and(|info| info.events.iter().any(|actual| actual == event)))
+        .collect();
+    let callbacks = manifest::CALLBACKS
+        .iter()
+        .copied()
+        .filter(|callback| !app.callbacks.iter().any(|actual| actual == callback))
+        .collect();
+    MissingItems {
+        scopes,
+        events,
+        callbacks,
+    }
+}
+
+async fn read_event_version(
+    readback: &dyn SetupReadback,
+    creds: &FeishuConfig,
+    app: &AppInfo,
+) -> Result<Option<AppVersionInfo>, ApiReadError> {
+    let Some(version_id) = app
+        .online_version_id
+        .as_deref()
+        .or(app.unaudit_version_id.as_deref())
+    else {
+        return Ok(None);
+    };
+    readback
+        .app_version(creds, &creds.app_id, version_id)
+        .await
+        .map(Some)
+}
+
+async fn fetch_snapshot(
+    readback: &dyn SetupReadback,
+    creds: &FeishuConfig,
+    app_id: &str,
+) -> Result<AppSnapshot, ApiReadError> {
+    let info = readback.app_info(creds, app_id).await?;
+    let online_version = match info.online_version_id.as_deref() {
+        Some(version_id) => Some(readback.app_version(creds, app_id, version_id).await?),
+        None => None,
+    };
+    let unaudit_version = match info.unaudit_version_id.as_deref() {
+        Some(version_id) if Some(version_id) == info.online_version_id.as_deref() => online_version.clone(),
+        Some(version_id) => Some(readback.app_version(creds, app_id, version_id).await?),
+        None => None,
+    };
+    let grants = readback.scope_grants(creds).await?;
+    Ok(AppSnapshot {
+        info,
+        online_version,
+        unaudit_version,
+        grants,
+    })
+}
+
+fn evaluate_readiness(snapshot: &AppSnapshot) -> Readiness {
+    let app = &snapshot.info;
+    if let Some((version_id, _)) = snapshot
+        .unaudit_version
+        .as_ref()
+        .filter(|version| version.status == 2)
+        .map(|version| (app.unaudit_version_id.clone(), version))
+    {
+        let id = version_id.unwrap_or_else(|| "?".to_string());
+        return Readiness::Rejected {
+            detail: format!("版本 {id} 审核被拒绝，请在开发者后台修改后重新提交"),
+        };
+    }
+    if let Some(version) = snapshot.online_version.as_ref()
+        && version.status == 2
+    {
+        let id = app.online_version_id.clone().unwrap_or_else(|| "?".to_string());
+        return Readiness::Rejected {
+            detail: format!("版本 {id} 审核被拒绝，请在开发者后台修改后重新提交"),
+        };
+    }
+    if app.unaudit_version_id.is_some()
+        || snapshot
+            .online_version
+            .as_ref()
+            .is_some_and(|version| version.status == 3)
+    {
+        let id = app
+            .unaudit_version_id
+            .clone()
+            .or_else(|| app.online_version_id.clone())
+            .unwrap_or_else(|| "?".to_string());
+        return Readiness::PendingApproval {
+            detail: format!("版本 {id} 等待企业管理员审批；通过后生效"),
+        };
+    }
+    let missing = missing_items(
+        app,
+        snapshot
+            .online_version
+            .as_ref()
+            .or(snapshot.unaudit_version.as_ref()),
+    );
+    if !missing.is_empty() {
+        let mut parts = Vec::new();
+        if !missing.scopes.is_empty() {
+            parts.push(format!("缺少权限 {}", missing.scopes.join("、")));
+        }
+        if !missing.events.is_empty() {
+            parts.push(format!("缺少事件订阅 {}", missing.events.join("、")));
+        }
+        if !missing.callbacks.is_empty() {
+            parts.push(format!("缺少卡片回调 {}", missing.callbacks.join("、")));
+        }
+        return Readiness::Incomplete {
+            detail: parts.join("；"),
+        };
+    }
+    let ungranted: Vec<&str> = manifest::required_scopes()
+        .filter(|scope| {
+            !snapshot
+                .grants
+                .iter()
+                .any(|grant| grant.scope_name == *scope && grant.grant_status == 1)
+        })
+        .collect();
+    if !ungranted.is_empty() {
+        return Readiness::PendingApproval {
+            detail: format!("权限等待管理员审批：{}；通过后生效", ungranted.join("、")),
+        };
+    }
+    let published = app.online_version_id.is_some()
+        && snapshot
+            .online_version
+            .as_ref()
+            .is_some_and(|version| version.status == 1);
+    if !published {
+        return Readiness::Incomplete {
+            detail: "应用尚未发布（online_version_id 为空或版本 status != 1）".to_string(),
+        };
+    }
+    Readiness::Ready
+}
+
+pub(crate) fn render_readiness(readiness: &Readiness, app_id: &str) -> String {
+    match readiness {
+        Readiness::Ready => format!("✅ 应用 {app_id} 已就绪"),
+        Readiness::PendingApproval { detail } => format!("⚠️ 应用 {app_id} 待审批：{detail}"),
+        Readiness::Rejected { detail } => format!("❌ 应用 {app_id} 审核被拒绝：{detail}"),
+        Readiness::Incomplete { detail } => format!("❌ 应用 {app_id} 尚未就绪：{detail}"),
+    }
+}
+
+async fn bind_and_persist(
+    paths: SetupPaths,
+    options: DeviceFlowOptions,
+    update_mode: bool,
+    interactive: bool,
+    transport: &dyn DeviceFlowTransport,
+    readback: &dyn SetupReadback,
+    confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<SetupOutcome> {
+    if update_mode {
+        println!(
+            "⚠️ 更新现有应用：只有飞书应用的所有者（Owner）或应用管理员（Admin）可以扫码；开发者/运营身份权限不足。"
+        );
+    }
+    let mut flow = DeviceFlow::begin(transport, options).await?;
+    if interactive {
+        println!("请在浏览器打开以下链接，并在飞书中确认应用配置：");
+    } else {
+        println!("请在浏览器打开以下验证链接，并在飞书中确认：");
+    }
+    println!("{}", flow.verification_url());
+    let creds = flow.wait(transport).await?;
+
+    let access_path = config::access_file_path(&paths.config_path, &paths.home);
+    let host_plan = plan_host_claim(&access_path, creds.user_info.as_ref(), interactive, confirm_host)?;
+    config::write_credentials(&paths.config_path, &creds.client_id, &creds.client_secret)?;
+    println!("已写入飞书应用凭证：{}", paths.config_path.display());
+
+    let host = apply_host_claim(&access_path, host_plan)?;
+    print_host_outcome(&host);
+
+    let new_creds = FeishuConfig {
+        app_id: creds.client_id.clone(),
+        app_secret: creds.client_secret,
+    };
+    let readiness = match fetch_snapshot(readback, &new_creds, &new_creds.app_id).await {
+        Ok(snapshot) => {
+            let readiness = evaluate_readiness(&snapshot);
+            println!("{}", render_readiness(&readiness, &new_creds.app_id));
+            Some(readiness)
+        }
+        Err(error) => {
+            println!("⚠️ 无法读回应用状态（{error}）；可运行 `cola doctor` 稍后检查。");
+            None
+        }
+    };
+    Ok(SetupOutcome {
+        config_path: paths.config_path,
+        readiness,
+        host,
+    })
+}
+
+fn plan_host_claim(
+    access_path: &Path,
+    scanner: Option<&UserInfo>,
+    interactive: bool,
+    confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<HostClaimPlan> {
+    let list = AccessList::load_read_only(access_path);
+    if list.unsupported_version().is_some() {
+        return Ok(HostClaimPlan::Leave(HostClaimOutcome::UnsupportedVersion));
+    }
+    if list.is_claimed() {
+        return Ok(HostClaimPlan::Leave(HostClaimOutcome::AlreadyClaimed));
+    }
+    let Some(open_id) = scanner
+        .and_then(|info| info.open_id.as_deref())
+        .filter(|open_id| !open_id.trim().is_empty())
+    else {
+        return Ok(HostClaimPlan::Leave(HostClaimOutcome::NoIdentity));
+    };
+    if !interactive {
+        return Ok(HostClaimPlan::Leave(HostClaimOutcome::NonInteractive));
+    }
+    println!("扫码用户：{open_id}");
+    let prompt = format!("是否将扫码用户 {open_id} 设为这台机器的机主（Host）？[y/N] ");
+    if confirm_host(&prompt)? {
+        Ok(HostClaimPlan::Claim(open_id.to_string()))
+    } else {
+        Ok(HostClaimPlan::Leave(HostClaimOutcome::Declined))
+    }
+}
+
+fn apply_host_claim(access_path: &Path, plan: HostClaimPlan) -> anyhow::Result<HostClaimOutcome> {
+    match plan {
+        HostClaimPlan::Claim(open_id) => {
+            let mut list = AccessList::load(access_path);
+            if list.claim(&open_id)? {
+                Ok(HostClaimOutcome::Claimed(open_id))
+            } else {
+                Ok(HostClaimOutcome::AlreadyClaimed)
+            }
+        }
+        HostClaimPlan::Leave(outcome) => Ok(outcome),
+    }
+}
+
+fn host_outcome_message(outcome: &HostClaimOutcome) -> String {
+    match outcome {
+        HostClaimOutcome::Claimed(open_id) => format!("✅ 已将 {open_id} 设为机主（Host）。"),
+        HostClaimOutcome::AlreadyClaimed => "机主已认领，保持原机主不变。".to_string(),
+        HostClaimOutcome::Declined => claim_guidance("未设置机主。"),
+        HostClaimOutcome::NonInteractive => claim_guidance("非交互环境不会自动认领机主。"),
+        HostClaimOutcome::NoIdentity => claim_guidance("飞书未返回扫码用户身份，未设置机主。"),
+        HostClaimOutcome::UnsupportedVersion => {
+            "⚠️ Access List 声明了不支持的格式版本，未改写机主记录。".to_string()
+        }
+    }
+}
+
+fn print_host_outcome(outcome: &HostClaimOutcome) {
+    println!("{}", host_outcome_message(outcome));
+}
+
+fn claim_guidance(prefix: &str) -> String {
+    format!(
+        "{prefix}cola 仍未认领：启动 cola 后从日志查看一次性认领码，并在飞书私聊中发送 `/claim <code>` 成为机主。"
+    )
+}
+
+mod tests;

@@ -162,3 +162,62 @@ fn config_and_completions_run_without_a_config() {
         "a bash completion script is printed: {stdout}"
     );
 }
+
+/// Ticket #1387: a non-TTY bare `cola` with no valid config fails fast and
+/// points at `cola setup` without waiting for a scan (no network/lock).
+#[cfg(unix)]
+#[test]
+fn bare_cola_without_config_fails_fast_with_setup_hint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("cwd");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cola"))
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .output()
+        .expect("run the cola binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "bare cola must exit non-zero: {stdout}\n{stderr}"
+    );
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("cola setup"),
+        "the hint names setup: {combined}"
+    );
+    assert!(!home.join(".cola/cola.toml").exists(), "no config is written");
+}
+
+/// Ticket #1387: an existing malformed config is refused untouched with a
+/// `cola config validate` pointer.
+#[cfg(unix)]
+#[test]
+fn bare_cola_refuses_a_malformed_config_without_rewriting_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("cwd");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let config = cwd.join("cola.toml");
+    let raw = "[feishu\napp_id = ???\n";
+    std::fs::write(&config, raw).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cola"))
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .output()
+        .expect("run the cola binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "malformed config must exit non-zero");
+    let combined = format!("{stdout}{stderr}");
+    assert!(combined.contains("cola config validate"), "{combined}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), raw);
+}
