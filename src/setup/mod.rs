@@ -261,13 +261,18 @@ pub(crate) async fn perform_setup(
     readback: &dyn SetupReadback,
     confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<SetupOutcome> {
+    let config_baseline = config::backup(&paths.config_path)
+        .map_err(|error| anyhow::anyhow!("读取配置基线 {} 失败：{error}", paths.config_path.display()))?;
     match plan_setup(&paths, readback).await? {
         SetupPlan::Create(options) => {
             bind_and_persist(
-                paths,
-                options,
-                None,
-                interactive,
+                BindRequest {
+                    paths,
+                    options,
+                    prior_secret: None,
+                    config_baseline,
+                    interactive,
+                },
                 transport,
                 readback,
                 confirm_host,
@@ -279,10 +284,13 @@ pub(crate) async fn perform_setup(
             configured_secret,
         } => {
             bind_and_persist(
-                paths,
-                options,
-                Some(&configured_secret),
-                interactive,
+                BindRequest {
+                    paths,
+                    options,
+                    prior_secret: Some(configured_secret),
+                    config_baseline,
+                    interactive,
+                },
                 transport,
                 readback,
                 confirm_host,
@@ -579,15 +587,27 @@ fn verification_display(url: &str, interactive: bool) -> String {
     display
 }
 
-async fn bind_and_persist(
+struct BindRequest {
     paths: SetupPaths,
     options: DeviceFlowOptions,
-    prior_secret: Option<&str>,
+    prior_secret: Option<String>,
+    config_baseline: config::ConfigBackup,
     interactive: bool,
+}
+
+async fn bind_and_persist(
+    request: BindRequest,
     transport: &dyn DeviceFlowTransport,
     readback: &dyn SetupReadback,
     confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<SetupOutcome> {
+    let BindRequest {
+        paths,
+        options,
+        prior_secret,
+        config_baseline,
+        interactive,
+    } = request;
     if prior_secret.is_some() {
         println!(
             "⚠️ 更新现有应用：只有飞书应用的所有者（Owner）或应用管理员（Admin）可以扫码；开发者/运营身份权限不足。"
@@ -597,7 +617,7 @@ async fn bind_and_persist(
     let mut flow = DeviceFlow::begin(transport, options).await?;
     println!("{}", verification_display(flow.verification_url(), interactive));
     let creds = flow.wait(transport).await?;
-    if let Some(prior) = prior_secret
+    if let Some(prior) = prior_secret.as_deref()
         && creds.client_secret != prior
     {
         anyhow::bail!(
@@ -605,16 +625,24 @@ async fn bind_and_persist(
         );
     }
 
+    let _setup_lock = config::SetupLock::acquire(&paths.config_path)?;
+    if !config_baseline
+        .unchanged()
+        .map_err(|error| anyhow::anyhow!("检查配置文件 {} 状态失败：{error}", paths.config_path.display()))?
+    {
+        anyhow::bail!(
+            "检测到配置文件 {} 已被另一个 `cola setup` 修改；为避免覆盖，本次未改写配置或机主记录。请重新运行 `cola setup`。",
+            paths.config_path.display()
+        );
+    }
     let host_plan = plan_host_claim(&access_path, creds.user_info.as_ref(), interactive, confirm_host)?;
-    let config_backup = config::backup(&paths.config_path)
-        .map_err(|error| anyhow::anyhow!("备份配置 {} 失败：{error}", paths.config_path.display()))?;
     config::write_credentials(&paths.config_path, &creds.client_id, &creds.client_secret)?;
     let host = match apply_host_claim(&access_path, host_plan) {
         Ok(host) => host,
         Err(error) => {
             let context = format!("未能持久化机主认领（{error}）");
             return Err(restore_config_after_failure(
-                &config_backup,
+                &config_baseline,
                 &paths.config_path,
                 &context,
             ));

@@ -1429,3 +1429,138 @@ async fn failed_host_persist_removes_a_newly_created_config() {
     assert!(!config_path.exists(), "a newly created config must be removed");
     assert!(access_path.is_dir(), "the Host path stays untouched");
 }
+
+fn setup_lock_path(config_path: &std::path::Path) -> std::path::PathBuf {
+    let mut path = config_path.as_os_str().to_os_string();
+    path.push(".setup.lock");
+    std::path::PathBuf::from(path)
+}
+
+#[tokio::test]
+async fn interleaved_setup_from_missing_refuses_the_loser_without_overwriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+
+    // The second flow plans from the same Missing state before the first commits.
+    let baseline_second = config::backup(&paths.config_path).unwrap();
+    let SetupPlan::Create(options_second) = plan_setup(&paths, &FakeReadback::ready()).await.unwrap() else {
+        panic!("the second flow must plan creation from the missing config");
+    };
+
+    let transport_first = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_first", "secret-first", "ou_first")),
+    ]);
+    let readback_first = FakeReadback::ready();
+    let mut confirm_first = |_prompt: &str| Ok(true);
+    let outcome_first = perform_setup(
+        paths.clone(),
+        true,
+        &transport_first,
+        &readback_first,
+        &mut confirm_first,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome_first.host,
+        HostClaimOutcome::Claimed("ou_first".to_string())
+    );
+    let committed = std::fs::read_to_string(&paths.config_path).unwrap();
+    let cfg: crate::config::Config = toml::from_str(&committed).unwrap();
+    assert_eq!(cfg.feishu.app_id, "cli_first");
+    assert_eq!(cfg.feishu.app_secret, "secret-first");
+    let access_path = crate::state::StateLayout::for_home(&paths.home).access_file();
+    assert_eq!(
+        crate::bridge::access::AccessList::load_read_only(&access_path).host(),
+        Some("ou_first")
+    );
+
+    let transport_second = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_second", "secret-second", "ou_second")),
+    ]);
+    let readback_second = FakeReadback::ready();
+    let mut confirm_second = |_prompt: &str| panic!("the losing flow must refuse before the Host prompt");
+
+    let error = super::bind_and_persist(
+        super::BindRequest {
+            paths: paths.clone(),
+            options: options_second,
+            prior_secret: None,
+            config_baseline: baseline_second,
+            interactive: true,
+        },
+        &transport_second,
+        &readback_second,
+        &mut confirm_second,
+    )
+    .await
+    .unwrap_err();
+
+    let message = error.to_string();
+    assert!(message.contains("已被另一个 `cola setup` 修改"), "{message}");
+    assert!(message.contains("未改写配置或机主记录"), "{message}");
+    assert_eq!(transport_second.calls().len(), 2, "begin then poll before commit");
+    assert_eq!(
+        std::fs::read_to_string(&paths.config_path).unwrap(),
+        committed,
+        "the first app's credentials must remain on disk"
+    );
+    assert!(
+        !committed.contains("cli_second") && !committed.contains("secret-second"),
+        "{committed}"
+    );
+    assert_eq!(
+        crate::bridge::access::AccessList::load_read_only(&access_path).host(),
+        Some("ou_first"),
+        "the loser must leave the Host unchanged"
+    );
+    assert!(!setup_lock_path(&paths.config_path).exists());
+}
+
+#[tokio::test]
+async fn setup_refuses_when_another_setup_holds_the_commit_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+    let held_lock = config::SetupLock::acquire(&paths.config_path).unwrap();
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_new", "secret-new", "ou_scan")),
+    ]);
+    let readback = FakeReadback::ready();
+    let mut confirm = |_prompt: &str| panic!("a locked-out setup must not reach the Host prompt");
+
+    let error = perform_setup(paths.clone(), true, &transport, &readback, &mut confirm)
+        .await
+        .unwrap_err();
+
+    let message = error.to_string();
+    assert!(
+        message.contains("另一个 `cola setup` 正在写入配置文件"),
+        "{message}"
+    );
+    assert!(
+        !paths.config_path.exists(),
+        "no config is written while locked out"
+    );
+    assert!(
+        setup_lock_path(&paths.config_path).exists(),
+        "the holder's lock stays"
+    );
+    drop(held_lock);
+    assert!(!setup_lock_path(&paths.config_path).exists());
+}
+
+#[test]
+fn setup_lock_reclaims_a_stale_holder_pid() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("cola.toml");
+    let lock_path = setup_lock_path(&config_path);
+    std::fs::write(&lock_path, format!("{}\n", i32::MAX - 1)).unwrap();
+
+    let lock = config::SetupLock::acquire(&config_path).expect("a dead lock owner is stale");
+    assert!(lock_path.exists());
+    drop(lock);
+    assert!(!lock_path.exists());
+}
