@@ -6,10 +6,13 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use url::Url;
 
+mod choose;
+
 use super::config::{self, ConfigState};
 use super::{
-    BareDecision, HostClaimOutcome, Readiness, SetupPaths, SetupPlan, SetupReadback, decide_bare_entry,
-    evaluate_readiness, host_outcome_message, perform_setup, plan_setup, render_readiness,
+    BareDecision, HostClaimOutcome, Readiness, SetupChoice, SetupPaths, SetupPlan, SetupReadback,
+    decide_bare_entry, evaluate_readiness, host_outcome_message, perform_setup, plan_setup_with_choice,
+    render_readiness,
 };
 use crate::config::FeishuConfig;
 use crate::feishu::device_flow::{
@@ -191,6 +194,10 @@ fn new_config_paths(dir: &tempfile::TempDir) -> SetupPaths {
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     SetupPaths::new(crate::state::StateLayout::for_home(&home).config_file(), home)
+}
+
+async fn plan_setup(paths: &SetupPaths, readback: &dyn SetupReadback) -> anyhow::Result<SetupPlan> {
+    plan_setup_with_choice(paths, readback, SetupChoice::Auto).await
 }
 
 fn value_list(value: &serde_json::Value, keys: &[&str]) -> Vec<String> {
@@ -1744,7 +1751,7 @@ async fn interleaved_setup_from_missing_refuses_the_loser_without_overwriting() 
         super::BindRequest {
             paths: paths.clone(),
             options: options_second,
-            prior_secret: None,
+            flow: super::BindFlow::Create,
             config_baseline: baseline_second,
             interactive: true,
         },

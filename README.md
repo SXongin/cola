@@ -95,6 +95,10 @@ non-interactive shell, run `cola setup` instead. Both use Feishu's Device Flow:
    `im.message.receive_v1` event and the `card.action.trigger` callback. A
    first run creates the app; an existing `[feishu]` config updates only the
    manifest items it is missing (only an app Owner or Admin can scan an update).
+   To choose between creating a new app and selecting an existing one on the
+   landing page instead, run `cola setup --choose-app` (selecting an existing
+   app also requires an Owner or Admin scan; switching apps requires `cola
+   claim reset` to re-claim an already claimed Host).
 2. `cola setup` writes the app's `app_id` / `app_secret` into `~/.cola/cola.toml`
    (or the `--config <path>` you passed) with mode 0600, preserving the rest of
    the file — other tables, comments and formatting. Credentials never appear

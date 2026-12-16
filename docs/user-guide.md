@@ -131,6 +131,19 @@ Owner or Admin can scan; Developer/Operator identities are insufficient. The
 launcher page prefills cola's required scopes, the `im.message.receive_v1` event
 and the `card.action.trigger` callback.
 
+To choose on the Feishu landing page between creating a new app and selecting an
+existing app you own or administer, run `cola setup --choose-app`. That link
+omits `createOnly` and `clientID`, so with no local credentials you can bind an
+existing app directly; with an existing config you can also switch to another
+app. Choosing an existing app still requires an Owner or Admin scan and only
+adds the manifest items it lacks, and setup warns about that before showing the
+link. If the chosen app is the one already configured and Feishu returns a
+different `app_secret`, setup refuses the rotated secret as in update mode.
+Switching to a different app replaces the local binding; because Feishu
+`open_id` values are app-scoped, an already claimed Host must be re-claimed with
+`cola claim reset` (setup warns when that applies). Without the flag, setup
+keeps the automatic config-based route.
+
 Credentials are written only after the scan succeeds, to `~/.cola/cola.toml`
 (or the `--config <path>` you passed) with mode 0600. The write updates only the
 `[feishu]` `app_id` / `app_secret` keys, preserving other tables, comments and

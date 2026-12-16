@@ -58,7 +58,12 @@ impl std::error::Error for DeviceFlowError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeviceFlowMode {
     Create,
-    Update { app_id: String },
+    Update {
+        app_id: String,
+    },
+    /// Neither `createOnly` nor `clientID`: the landing page offers both
+    /// creating a new app and selecting an existing app the user can manage.
+    Choose,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,6 +93,13 @@ impl DeviceFlowOptions {
             mode: DeviceFlowMode::Update {
                 app_id: app_id.into(),
             },
+            ..Self::create()
+        }
+    }
+
+    pub(crate) fn choose() -> Self {
+        Self {
+            mode: DeviceFlowMode::Choose,
             ..Self::create()
         }
     }
@@ -564,6 +576,7 @@ fn build_verification_url(raw: &str, options: &DeviceFlowOptions) -> Result<Stri
             DeviceFlowMode::Update { app_id } => {
                 query.append_pair("clientID", app_id);
             }
+            DeviceFlowMode::Choose => {}
         }
     }
     Ok(url.into())
