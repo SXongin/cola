@@ -245,10 +245,132 @@ fn replace_if_source_unchanged(
     )))
 }
 
-/// Fallback for platforms without an exchange primitive: validate the source,
-/// then atomically rename the finished temp file over the target so the
-/// config path is never missing.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+/// Windows has no rename-exchange in std, but ReplaceFileW atomically swaps
+/// target and replacement while preserving the old target under a backup name.
+/// That gives the same "never lose a concurrent edit" loop as RENAME_EXCHANGE.
+#[cfg(windows)]
+fn replace_if_source_unchanged(
+    path: &Path,
+    source: &[u8],
+    merged: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<bool> {
+    fn replace_file(replaced: &Path, replacement: &Path, backup: &Path) -> std::io::Result<()> {
+        let replaced = replaced.to_str().ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidInput, "config path is not valid Unicode")
+        })?;
+        let replacement = replacement
+            .to_str()
+            .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "temp path is not valid Unicode"))?;
+        let backup = backup.to_str().ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidInput, "backup path is not valid Unicode")
+        })?;
+        winsafe::ReplaceFile(
+            replaced,
+            replacement,
+            Some(backup),
+            winsafe::co::REPLACEFILE::default(),
+        )
+        .map_err(|error| std::io::Error::from_raw_os_error(error.raw() as i32))
+    }
+
+    let target = replace_target(path);
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp = prepare_temp(&target, merged, mode)?;
+    let mut merged_slot = temp.into_temp_path();
+    let backup_placeholder = tempfile::Builder::new()
+        .prefix(".cola.toml.old.")
+        .tempfile_in(parent)?;
+    let mut backup_slot = backup_placeholder.into_temp_path();
+    std::fs::remove_file(&backup_slot)?;
+    match replace_file(&target, &merged_slot, &backup_slot) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let previous = match std::fs::read(&backup_slot) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            backup_slot.disable_cleanup(true);
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "读取配置失败（{error}）；原内容暂存于 {}。",
+                    backup_slot.display()
+                ),
+            ));
+        }
+    };
+    if previous == source {
+        return match std::fs::read(&target) {
+            Ok(current) if current == merged => Ok(true),
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        };
+    }
+    let mut placed = merged.to_vec();
+    let mut candidate_path = backup_slot.to_path_buf();
+    let mut spare_path = merged_slot.to_path_buf();
+    for _ in 0..16 {
+        let candidate = match std::fs::read(&candidate_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let path = candidate_path.clone();
+                keep_windows_path(&path, &mut merged_slot, &mut backup_slot);
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("读取配置失败（{error}）；原内容暂存于 {}。", path.display()),
+                ));
+            }
+        };
+        replace_file(&target, &candidate_path, &spare_path)?;
+        let actual_previous = match std::fs::read(&spare_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let path = spare_path.clone();
+                keep_windows_path(&path, &mut merged_slot, &mut backup_slot);
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("读取配置失败（{error}）；原内容暂存于 {}。", path.display()),
+                ));
+            }
+        };
+        if actual_previous == placed {
+            return Ok(false);
+        }
+        placed = candidate;
+        std::mem::swap(&mut candidate_path, &mut spare_path);
+    }
+    keep_windows_path(&spare_path, &mut merged_slot, &mut backup_slot);
+    Err(std::io::Error::other(format!(
+        "配置文件 {} 在写入期间持续被其他进程修改；更新的内容暂存于 {}，请先手动合并。",
+        target.display(),
+        spare_path.display()
+    )))
+}
+
+#[cfg(windows)]
+fn keep_windows_path(
+    path: &Path,
+    merged_slot: &mut tempfile::TempPath,
+    backup_slot: &mut tempfile::TempPath,
+) {
+    let merged_path: &Path = merged_slot.as_ref();
+    if merged_path == path {
+        merged_slot.disable_cleanup(true);
+    }
+    let backup_path: &Path = backup_slot.as_ref();
+    if backup_path == path {
+        backup_slot.disable_cleanup(true);
+    }
+}
+
+/// Fallback for remaining platforms without an exchange primitive.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
 fn replace_if_source_unchanged(
     path: &Path,
     source: &[u8],

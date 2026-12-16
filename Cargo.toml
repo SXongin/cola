@@ -92,6 +92,10 @@ check_elevation = "0.3.0"
 # Safe handle-identity comparison (`opened_stays_beneath`): the stable
 # `MetadataExt` volume/file-index accessors are still nightly-only.
 same-file = "1"
+# Safe wrapper around ReplaceFileW: setup's config replacement exchanges the
+# target and temp files atomically with a backup name, so concurrent readers
+# never see the config missing.
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
 # The Codex control socket's identity is the same `(volume serial number, file
 # index)` pair; `winapi-util` reads it through a safe wrapper so `discovery.rs`
 # needs no `unsafe` block.
