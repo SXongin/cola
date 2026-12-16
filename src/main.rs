@@ -913,13 +913,31 @@ fn claim_reset_at<P>(
     let (daemon_access_path, plan) = match prepare(pid) {
         Ok(resolved) => resolved,
         Err(error) if error.downcast_ref::<DaemonConfigMismatch>().is_some() => {
-            // A different config proves this is an unrelated instance: leave
-            // it running and its own Access List untouched, and report this
-            // config's reset as succeeded.
-            return Ok(ClaimResetOutcome {
-                cleared,
-                restarted: false,
-            });
+            let mismatch = error
+                .downcast_ref::<DaemonConfigMismatch>()
+                .expect("matched above");
+            if !mismatch.shares_access_file(configured_access_path) {
+                // A different config with its own Access List proves this is
+                // an unrelated instance: leave it running and report this
+                // config's reset as succeeded.
+                return Ok(ClaimResetOutcome {
+                    cleared,
+                    restarted: false,
+                });
+            }
+            // The concurrent daemon may have loaded the old Host from the same
+            // Access List before the reset write above. It cannot be restarted
+            // under this config, so stop it to revoke that in-memory Host.
+            return match stop_old(pid) {
+                Ok(()) => Ok(ClaimResetOutcome {
+                    cleared,
+                    restarted: false,
+                }),
+                Err(stop_error) => Err(anyhow::anyhow!(
+                    "认领已重置，但并发启动的 cola (PID {pid}) 使用同一访问名单且配置不同（{mismatch}）；\
+                     停止该实例失败（{stop_error}），旧机主可能仍被它授权；请立即运行 `cola stop` 或手动终止该进程。"
+                )),
+            };
         }
         Err(error) => {
             return Err(stop_after_reset_failure(
@@ -1061,6 +1079,20 @@ fn normalize_config_path(path: &std::path::Path, base: &std::path::Path) -> std:
 #[derive(Debug)]
 struct DaemonConfigMismatch {
     message: String,
+    /// The Access List the daemon's own config resolves to, when that config
+    /// could be read. `None` means its scope is unknown and must be treated as
+    /// potentially shared.
+    daemon_access_file: Option<std::path::PathBuf>,
+}
+
+impl DaemonConfigMismatch {
+    fn shares_access_file(&self, configured_access_path: &std::path::Path) -> bool {
+        let Some(daemon_access_file) = &self.daemon_access_file else {
+            return true;
+        };
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        normalize_config_path(daemon_access_file, &cwd) == normalize_config_path(configured_access_path, &cwd)
+    }
 }
 
 impl std::fmt::Display for DaemonConfigMismatch {
@@ -1100,6 +1132,10 @@ fn ensure_daemon_uses_config_for(
     )?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     if normalize_config_path(cli_config, &cwd) != normalize_config_path(&daemon_path, &cwd) {
+        let daemon_home = environ.and_then(home_from_environ).or_else(dirs::home_dir);
+        let daemon_access_file = config::load_with_home(&daemon_path, daemon_home.as_deref())
+            .ok()
+            .map(|cfg| cfg.bridge.access_file);
         return Err(DaemonConfigMismatch {
             message: format!(
                 "`{action}` 使用配置文件 {}，但运行中的 cola (PID {pid}) 使用 {}；\
@@ -1107,6 +1143,7 @@ fn ensure_daemon_uses_config_for(
                 cli_config.display(),
                 daemon_path.display()
             ),
+            daemon_access_file,
         }
         .into());
     }
@@ -2380,6 +2417,86 @@ mod tests {
             "config B's Access List is untouched"
         );
         let access = crate::bridge::access::Access::new(access_a);
+        assert_eq!(
+            access.decide(Some("ou_alice"), true, "hi"),
+            crate::bridge::access::Decision::Deny(crate::bridge::access::DenyReason::Unclaimed)
+        );
+    }
+
+    #[test]
+    fn claim_reset_stops_a_config_mismatch_daemon_that_shares_the_access_file() {
+        let root = tempfile::tempdir().unwrap();
+        let config_a = root.path().join("a.toml");
+        let config_b = root.path().join("b.toml");
+        let shared = root.path().join("shared.json");
+        let access = shared.to_string_lossy();
+        std::fs::write(
+            &config_a,
+            format!("[feishu]\napp_id=\"a\"\napp_secret=\"s\"\n[bridge]\naccess_file={access:?}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &config_b,
+            format!("[feishu]\napp_id=\"b\"\napp_secret=\"s\"\n[bridge]\naccess_file={access:?}\n"),
+        )
+        .unwrap();
+        let mut list = crate::bridge::access::AccessList::load(&shared);
+        assert!(list.claim("ou_alice").unwrap());
+
+        let mut observations = [None, Some(4242)].into_iter();
+        let mut restarted = false;
+        let mut stopped_pid = None;
+        let outcome = claim_reset_at(
+            &shared,
+            || observations.next().flatten(),
+            |pid| {
+                prepare_claim_reset_restart_for(
+                    pid,
+                    RestartTarget {
+                        argv: Some(vec![
+                            "cola".to_string(),
+                            "--config".to_string(),
+                            config_b.to_string_lossy().into_owned(),
+                        ]),
+                        exe: None,
+                        cwd: Some(root.path().to_path_buf()),
+                        supervisor_command: None,
+                        supervisor_owns: false,
+                    },
+                    None,
+                    &config_a,
+                    &shared,
+                )
+            },
+            |_prepared| {
+                restarted = true;
+                Ok(())
+            },
+            |pid| {
+                stopped_pid = Some(pid);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            ClaimResetOutcome {
+                cleared: true,
+                restarted: false,
+            }
+        );
+        assert!(
+            !restarted,
+            "a config-mismatch daemon must not be restarted under this config"
+        );
+        assert_eq!(
+            stopped_pid,
+            Some(4242),
+            "a daemon sharing the Access List must be stopped after the reset"
+        );
+        assert_eq!(crate::bridge::access::AccessList::load(&shared).host(), None);
+        let access = crate::bridge::access::Access::new(shared);
         assert_eq!(
             access.decide(Some("ou_alice"), true, "hi"),
             crate::bridge::access::Decision::Deny(crate::bridge::access::DenyReason::Unclaimed)
