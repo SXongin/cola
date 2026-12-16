@@ -149,13 +149,8 @@ impl AccessList {
     /// Return the list to unclaimed and persist it atomically (ADR-0132).
     /// Returns whether a Host was cleared. An unsupported declared version is
     /// refused untouched, and the write precedes clearing memory so a failed
-    /// persist leaves the claimed state intact.
-    #[cfg(test)]
-    pub fn reset(&mut self) -> crate::error::Result<bool> {
-        let _lock = AccessLock::acquire(&self.path)?;
-        self.reset_locked()
-    }
-
+    /// persist leaves the claimed state intact. The caller must hold the
+    /// Access List's update lock across this write.
     pub(crate) fn reset_locked(&mut self) -> crate::error::Result<bool> {
         self.ensure_supported("a reset")?;
         let fresh = Self::load_read_only(&self.path);
@@ -371,6 +366,11 @@ fn generate_claim_code() -> String {
 mod tests {
     use super::*;
 
+    fn reset_list(list: &mut AccessList) -> crate::error::Result<bool> {
+        let _lock = AccessLock::acquire(&list.path)?;
+        list.reset_locked()
+    }
+
     #[test]
     fn absent_file_is_unclaimed() {
         let dir = tempfile::tempdir().unwrap();
@@ -458,7 +458,7 @@ mod tests {
         let mut list = AccessList::load(&path);
         assert!(list.claim("ou_alice").unwrap());
 
-        assert!(list.reset().unwrap(), "a claimed list reports the clear");
+        assert!(reset_list(&mut list).unwrap(), "a claimed list reports the clear");
         assert_eq!(list.host(), None);
         assert!(!list.is_claimed());
         let reloaded = AccessList::load(&path);
@@ -474,7 +474,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("access.json");
         let mut list = AccessList::load(&path);
-        assert!(!list.reset().unwrap());
+        assert!(!reset_list(&mut list).unwrap());
         assert!(!path.exists(), "an absent unclaimed file stays absent");
     }
 
@@ -493,7 +493,7 @@ mod tests {
         std::fs::rename(&dir, &moved).unwrap();
         std::fs::write(&dir, "not a directory").unwrap();
 
-        assert!(list.reset().is_err(), "the persist must fail");
+        assert!(reset_list(&mut list).is_err(), "the persist must fail");
         assert_eq!(
             list.host(),
             Some("ou_alice"),
@@ -512,7 +512,7 @@ mod tests {
         let path = dir.path().join("access.json");
         let mut list = AccessList::load(&path);
         assert!(list.claim("ou_alice").unwrap());
-        assert!(list.reset().unwrap());
+        assert!(reset_list(&mut list).unwrap());
 
         let mut access = Access::new(path);
         assert_eq!(
@@ -539,7 +539,7 @@ mod tests {
         let path = dir.path().join("access.json");
         let mut list = AccessList::load(&path);
         assert!(list.claim("ou_alice").unwrap());
-        assert!(list.reset().unwrap());
+        assert!(reset_list(&mut list).unwrap());
 
         let mut access = Access::new(path);
         let code = access.claim_code().unwrap().to_string();
@@ -599,7 +599,7 @@ mod tests {
         let raw = r#"{"version":3,"host":"ou_alice"}"#;
         std::fs::write(&path, raw).unwrap();
 
-        let error = list.reset().expect_err("a reset must refuse the newer format");
+        let error = reset_list(&mut list).expect_err("a reset must refuse the newer format");
         assert!(error.to_string().contains("unsupported"), "{error}");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -618,7 +618,7 @@ mod tests {
         assert!(daemon.claim("ou_alice").unwrap());
 
         assert!(
-            stale.reset().unwrap(),
+            reset_list(&mut stale).unwrap(),
             "reset must clear a Host claimed after it loaded the unclaimed list"
         );
         assert_eq!(
@@ -639,9 +639,7 @@ mod tests {
             std::fs::write(&path, raw).unwrap();
 
             let mut list = AccessList::load(&path);
-            let error = list
-                .reset()
-                .expect_err("a reset must refuse the unsupported file");
+            let error = reset_list(&mut list).expect_err("a reset must refuse the unsupported file");
             assert!(
                 error.to_string().contains("unsupported"),
                 "the refusal names the reason: {error}"
