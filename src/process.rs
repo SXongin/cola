@@ -9,6 +9,16 @@
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+/// Every visible process id, from sysinfo. Used to locate a daemon when its
+/// HOME differs from the CLI's so the CLI cannot know its singleton-lock path.
+pub fn pids() -> Vec<i32> {
+    let Ok(mut system) = System::new() else {
+        return Vec::new();
+    };
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    system.processes().keys().map(|pid| pid.as_u32() as i32).collect()
+}
+
 /// The command-line args of a process, from sysinfo (None if not visible).
 pub fn cmd(pid: i32) -> Option<Vec<String>> {
     let mut system = System::new().ok()?;
