@@ -1254,19 +1254,20 @@ mod tests {
     fn access_file_keeps_absolute_expands_tilde_and_keeps_the_default() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("cola.toml");
-        let home = Path::new("/home/tester");
+        let home = dir.path().join("home");
+        let absolute = dir.path().join("access.json");
 
         assert_eq!(
-            resolve_access_file_path(&config_path, Path::new("/var/lib/cola/access.json"), Some(home)),
-            PathBuf::from("/var/lib/cola/access.json"),
+            resolve_access_file_path(&config_path, &absolute, Some(&home)),
+            absolute,
         );
         assert_eq!(
-            resolve_access_file_path(&config_path, Path::new("~/.cola/access.json"), Some(home)),
-            PathBuf::from("/home/tester/.cola/access.json"),
+            resolve_access_file_path(&config_path, Path::new("~/.cola/access.json"), Some(&home)),
+            home.join(".cola/access.json"),
         );
-        let default = crate::state::StateLayout::for_home(home).access_file();
+        let default = crate::state::StateLayout::for_home(&home).access_file();
         assert_eq!(
-            resolve_access_file_path(&config_path, &default, Some(home)),
+            resolve_access_file_path(&config_path, &default, Some(&home)),
             default,
         );
     }
