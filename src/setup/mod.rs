@@ -358,7 +358,7 @@ async fn plan_existing(readback: &dyn SetupReadback, creds: &FeishuConfig) -> an
         )
     }
     let readiness = match fetch_snapshot(readback, creds, &app_id).await {
-        Ok(snapshot) => evaluate_readiness(&snapshot),
+        Ok(snapshot) => evaluate_readiness(&snapshot, &app_id),
         Err(error) => anyhow::bail!(
             "无法读回应用 {app_id} 的完整状态（{error}）；为避免误报已就绪，未修改配置或机主记录。请运行 `cola doctor` 检查应用授权与安装状态后重试 `cola setup`。"
         ),
@@ -458,7 +458,7 @@ async fn fetch_snapshot(
     })
 }
 
-fn evaluate_readiness(snapshot: &AppSnapshot) -> Readiness {
+fn evaluate_readiness(snapshot: &AppSnapshot, app_id: &str) -> Readiness {
     let app = &snapshot.info;
     if let Some((version_id, _)) = snapshot
         .unaudit_version
@@ -500,6 +500,7 @@ fn evaluate_readiness(snapshot: &AppSnapshot) -> Readiness {
         .or(snapshot.unaudit_version.as_ref());
     let missing = missing_items(app, active_version);
     let bot_missing = active_version.is_some_and(|version| !version.bot_capability);
+    let console = manifest::console_app_url(app_id);
     if !missing.is_empty() || bot_missing {
         let mut parts = Vec::new();
         if !missing.scopes.is_empty() {
@@ -512,12 +513,12 @@ fn evaluate_readiness(snapshot: &AppSnapshot) -> Readiness {
             parts.push(format!("缺少卡片回调 {}", missing.callbacks.join("、")));
         }
         if bot_missing {
-            parts.push(
-                "缺少机器人能力（ability.bot）：请在飞书开发者后台开启「机器人」能力后重新发布".to_string(),
-            );
+            parts.push(format!(
+                "缺少机器人能力（ability.bot）：请在飞书开发者后台开启「机器人」能力后重新发布（{console}）"
+            ));
         }
         return Readiness::Incomplete {
-            detail: parts.join("；"),
+            detail: format!("{}；控制台：{console}", parts.join("；")),
         };
     }
     let ungranted: Vec<&str> = manifest::required_scopes()
@@ -531,7 +532,7 @@ fn evaluate_readiness(snapshot: &AppSnapshot) -> Readiness {
     if !ungranted.is_empty() {
         return Readiness::Incomplete {
             detail: format!(
-                "必需权限未获租户授权（grant_status != 1）：{}；请在开发者后台完成授权并重新发布",
+                "必需权限未获租户授权（grant_status != 1）：{}；请在开发者后台完成授权并重新发布（{console}）",
                 ungranted.join("、")
             ),
         };
@@ -543,7 +544,9 @@ fn evaluate_readiness(snapshot: &AppSnapshot) -> Readiness {
             .is_some_and(|version| version.status == 1);
     if !published {
         return Readiness::Incomplete {
-            detail: "应用尚未发布（online_version_id 为空或版本 status != 1）".to_string(),
+            detail: format!(
+                "应用尚未发布（online_version_id 为空或版本 status != 1）；请在开发者后台发布（{console}）"
+            ),
         };
     }
     Readiness::Ready
@@ -657,7 +660,7 @@ async fn bind_and_persist(
     };
     let readiness = match fetch_snapshot(readback, &new_creds, &new_creds.app_id).await {
         Ok(snapshot) => {
-            let readiness = evaluate_readiness(&snapshot);
+            let readiness = evaluate_readiness(&snapshot, &new_creds.app_id);
             println!("{}", render_readiness(&readiness, &new_creds.app_id));
             Some(readiness)
         }

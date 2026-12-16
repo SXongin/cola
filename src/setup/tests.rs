@@ -488,6 +488,10 @@ async fn setup_reports_incomplete_with_console_guidance_when_version_lacks_bot_c
     assert!(!text.contains("已就绪"), "{text}");
     assert!(text.contains("机器人"), "{text}");
     assert!(text.contains("开发者后台"), "console guidance: {text}");
+    assert!(
+        text.contains("https://open.feishu.cn/app/cli_no_bot/auth"),
+        "console deep link: {text}"
+    );
 }
 
 #[tokio::test]
@@ -909,7 +913,7 @@ fn readiness_fails_ungranted_scopes_without_a_pending_review_version() {
         unaudit_version: None,
         grants: all_grants(),
     };
-    let readiness = evaluate_readiness(&snapshot);
+    let readiness = evaluate_readiness(&snapshot, "cli_test");
     assert!(matches!(readiness, Readiness::Incomplete { .. }), "{readiness:?}");
     let text = render_readiness(&readiness, "cli_test");
     assert!(text.contains("im:chat:readonly"), "{text}");
@@ -926,12 +930,16 @@ fn readiness_fails_ungranted_scopes_without_a_pending_review_version() {
         unaudit_version: None,
         grants: ungranted,
     };
-    let readiness = evaluate_readiness(&snapshot);
+    let readiness = evaluate_readiness(&snapshot, "cli_test");
     assert!(matches!(readiness, Readiness::Incomplete { .. }), "{readiness:?}");
     assert!(readiness.is_failure(), "{readiness:?}");
     let text = render_readiness(&readiness, "cli_test");
     assert!(text.contains("im:chat:readonly"), "{text}");
     assert!(text.contains("grant_status != 1"), "{text}");
+    assert!(
+        text.contains("https://open.feishu.cn/app/cli_test/auth"),
+        "ungranted scope row carries the console deep link: {text}"
+    );
     assert!(!text.contains("待审批"), "{text}");
 }
 
@@ -952,7 +960,7 @@ fn readiness_keeps_ungranted_scopes_pending_when_a_review_version_is_pending() {
         unaudit_version: Some(version(3, manifest::EVENTS)),
         grants,
     };
-    let readiness = evaluate_readiness(&snapshot);
+    let readiness = evaluate_readiness(&snapshot, "cli_test");
     assert!(
         matches!(readiness, Readiness::PendingApproval { .. }),
         "{readiness:?}"
@@ -987,6 +995,12 @@ async fn setup_refuses_no_review_ungranted_scopes_at_exit() {
     let readiness = outcome.readiness.clone().expect("readiness");
     assert!(matches!(readiness, Readiness::Incomplete { .. }), "{readiness:?}");
     assert!(readiness.is_failure());
+    let text = render_readiness(&readiness, "cli_ready");
+    assert!(text.contains("im:chat:readonly"), "{text}");
+    assert!(
+        text.contains("https://open.feishu.cn/app/cli_ready/auth"),
+        "setup output names the console deep link: {text}"
+    );
     let error = super::require_ready_or_report(outcome).unwrap_err();
     assert!(error.to_string().contains("cola doctor"), "{error}");
     assert_eq!(std::fs::read_to_string(&paths.config_path).unwrap(), original);
@@ -1436,6 +1450,12 @@ fn setup_lock_path(config_path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(path)
 }
 
+fn setup_lock_owner_path(config_path: &std::path::Path) -> std::path::PathBuf {
+    let mut path = config_path.as_os_str().to_os_string();
+    path.push(".setup.lock.owner");
+    std::path::PathBuf::from(path)
+}
+
 #[tokio::test]
 async fn interleaved_setup_from_missing_refuses_the_loser_without_overwriting() {
     let dir = tempfile::tempdir().unwrap();
@@ -1570,12 +1590,13 @@ fn setup_lock_treats_stale_pid_bytes_as_unlocked_and_excludes_a_second_taker() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("cola.toml");
     let lock_path = setup_lock_path(&config_path);
-    std::fs::write(&lock_path, format!("{}\n", i32::MAX - 1)).unwrap();
+    let owner_path = setup_lock_owner_path(&config_path);
+    std::fs::write(&owner_path, format!("{}\n", i32::MAX - 1)).unwrap();
 
     let first =
         config::SetupLock::acquire(&config_path).expect("unlocked stale PID bytes do not hold the lock");
     assert_eq!(
-        std::fs::read_to_string(&lock_path).unwrap().trim(),
+        std::fs::read_to_string(&owner_path).unwrap().trim(),
         std::process::id().to_string()
     );
     let error = config::SetupLock::acquire(&config_path).expect_err("only one taker can hold the OS lock");
@@ -1589,6 +1610,10 @@ fn setup_lock_treats_stale_pid_bytes_as_unlocked_and_excludes_a_second_taker() {
         "{message}"
     );
     assert!(lock_path.exists(), "a refused taker must not remove the lock");
+    assert!(
+        owner_path.exists(),
+        "the owner companion is not removed by a refused taker"
+    );
     drop(first);
     let released = config::SetupLock::acquire(&config_path).expect("the holder's drop releases the OS lock");
     drop(released);
@@ -1602,13 +1627,14 @@ fn setup_lock_pid_write_failure_does_not_strand_or_block_later_runs() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("cola.toml");
     let lock_path = setup_lock_path(&config_path);
+    let owner_path = setup_lock_owner_path(&config_path);
     let lock = config::SetupLock::acquire_with_writer(&config_path, |file| {
         file.write_all(b"partial-not-a-pid")?;
         Err(std::io::Error::other("simulated PID write failure"))
     })
     .expect("a diagnostic PID write failure must not fail setup acquisition");
     assert_eq!(
-        std::fs::read_to_string(&lock_path).unwrap(),
+        std::fs::read_to_string(&owner_path).unwrap(),
         "",
         "partial unparseable bytes are cleaned instead of stranded"
     );
@@ -1623,7 +1649,7 @@ fn setup_lock_pid_write_failure_does_not_strand_or_block_later_runs() {
     let next = config::SetupLock::acquire(&config_path)
         .expect("an earlier PID write failure must not block later acquisition");
     assert_eq!(
-        std::fs::read_to_string(&lock_path).unwrap().trim(),
+        std::fs::read_to_string(&owner_path).unwrap().trim(),
         std::process::id().to_string()
     );
     drop(next);

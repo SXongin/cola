@@ -1203,32 +1203,44 @@ const FEISHU_CHECK_TIMEOUT: std::time::Duration = READBACK_TIMEOUT;
 
 /// Verify the Feishu credentials by exchanging them for a tenant access token
 /// and reading the bot's identity, each bounded by [`FEISHU_CHECK_TIMEOUT`].
-/// Never reports the secret.
-async fn feishu_check(client: &crate::feishu::client::Client, app_id: &str) -> Check {
+/// Never reports the secret. Returns whether the token exchange succeeded so
+/// read-back still runs when only the bot identity fails (an app version
+/// without `ability.bot` is exactly such a case).
+async fn feishu_check(client: &crate::feishu::client::Client, app_id: &str) -> (Check, bool) {
     match tokio::time::timeout(FEISHU_CHECK_TIMEOUT, client.get_access_token()).await {
-        Err(_) => Check::fail("飞书凭证", format!("app {app_id} 认证超时")),
-        Ok(Err(e)) => Check::fail("飞书凭证", format!("app {app_id} 认证失败：{e}")),
+        Err(_) => (Check::fail("飞书凭证", format!("app {app_id} 认证超时")), false),
+        Ok(Err(e)) => (
+            Check::fail("飞书凭证", format!("app {app_id} 认证失败：{e}")),
+            false,
+        ),
         Ok(Ok(_)) => match tokio::time::timeout(FEISHU_CHECK_TIMEOUT, client.bot_open_id()).await {
-            Err(_) => Check::fail("飞书凭证", format!("app {app_id} 读取 bot 信息超时")),
-            Ok(Ok(bot)) => Check::pass("飞书凭证", format!("app {app_id}，bot {bot}")),
+            Err(_) => (
+                Check::fail("飞书凭证", format!("app {app_id} 读取 bot 信息超时")),
+                true,
+            ),
+            Ok(Ok(bot)) => (Check::pass("飞书凭证", format!("app {app_id}，bot {bot}")), true),
             // Both halves are the credential check (ADR-0081): a token that
             // works but a bot identity that does not means the app cannot read
             // its own bot — a failure, not a warning.
-            Ok(Err(e)) => Check::fail(
-                "飞书凭证",
-                format!("app {app_id} 可取 token，但读取 bot 信息失败：{e}"),
+            Ok(Err(e)) => (
+                Check::fail(
+                    "飞书凭证",
+                    format!("app {app_id} 可取 token，但读取 bot 信息失败：{e}"),
+                ),
+                true,
             ),
         },
     }
 }
 
-/// Verify Feishu credentials first; only a working app reads back its
-/// capability state, so a bad secret does not also produce read-back failures.
+/// Verify Feishu credentials first; only a working token reads back capability
+/// state, so a bad secret does not also produce read-back failures. A token
+/// that works still reads back app state even when bot info fails, so the
+/// console guidance for a missing bot capability is shown.
 async fn feishu_checks(client: &crate::feishu::client::Client, app_id: &str) -> Vec<Check> {
-    let credential = feishu_check(client, app_id).await;
-    let authenticated = credential.status == CheckStatus::Pass;
+    let (credential, token_ok) = feishu_check(client, app_id).await;
     let mut checks = vec![credential];
-    if authenticated {
+    if token_ok {
         checks.extend(feishu_app_checks(client, app_id).await);
     }
     checks
@@ -1272,9 +1284,13 @@ async fn feishu_app_checks(client: &crate::feishu::client::Client, app_id: &str)
         };
     let review = review_state(&app, online_version.as_ref(), unaudit_version.as_ref());
     let active_version = online_version.as_ref().or(unaudit_version.as_ref());
-    checks.push(feishu_scope_check(&app, grants.as_deref(), &review));
+    checks.push(feishu_scope_check(&app, grants.as_deref(), &review, app_id));
     checks.push(feishu_event_check(active_version, version_read_failed));
-    checks.push(feishu_bot_capability_check(active_version, version_read_failed));
+    checks.push(feishu_bot_capability_check(
+        active_version,
+        version_read_failed,
+        app_id,
+    ));
     checks.push(feishu_callback_check(&app));
     checks.push(feishu_publish_check(&app, online_version.as_ref(), &review));
     checks.push(feishu_approval_check(&review));
@@ -1334,9 +1350,14 @@ fn scope_missing_reason(app: &AppInfo, grants: &[ScopeGrant], scope: &str) -> Op
     }
 }
 
-fn feishu_scope_check(app: &AppInfo, grants: Option<&[ScopeGrant]>, review: &ReviewState) -> Check {
+fn feishu_scope_check(
+    app: &AppInfo,
+    grants: Option<&[ScopeGrant]>,
+    review: &ReviewState,
+    app_id: &str,
+) -> Check {
     let Some(grants) = grants else {
-        return feishu_scope_config_only_check(app);
+        return feishu_scope_config_only_check(app, app_id);
     };
     let pending = matches!(review, ReviewState::Pending { .. });
     let mut missing_required = Vec::new();
@@ -1355,9 +1376,10 @@ fn feishu_scope_check(app: &AppInfo, grants: Option<&[ScopeGrant]>, review: &Rev
             missing_required.push(entry);
         }
     }
+    let console = manifest::console_app_url(app_id);
     if !missing_required.is_empty() {
         let mut detail = format!(
-            "缺少必需权限：{}——运行 `cola setup` 补全",
+            "缺少必需权限：{}——运行 `cola setup` 补全（控制台：{console}）",
             missing_required.join("、")
         );
         if !pending_required.is_empty() {
@@ -1367,7 +1389,7 @@ fn feishu_scope_check(app: &AppInfo, grants: Option<&[ScopeGrant]>, review: &Rev
     }
     if !pending_required.is_empty() {
         let mut detail = format!(
-            "必需权限待审批：{}——企业管理员通过后生效",
+            "必需权限待审批：{}——企业管理员通过后生效（控制台：{console}）",
             pending_required.join("、")
         );
         if !missing_optional.is_empty() {
@@ -1393,7 +1415,7 @@ fn feishu_scope_check(app: &AppInfo, grants: Option<&[ScopeGrant]>, review: &Rev
     )
 }
 
-fn feishu_scope_config_only_check(app: &AppInfo) -> Check {
+fn feishu_scope_config_only_check(app: &AppInfo, app_id: &str) -> Check {
     let missing_required: Vec<String> = manifest::SCOPES
         .iter()
         .filter(|scope| !scope.optional)
@@ -1408,8 +1430,9 @@ fn feishu_scope_config_only_check(app: &AppInfo) -> Check {
         return Check::fail(
             "飞书应用权限",
             format!(
-                "缺少必需权限（未配置）：{}——运行 `cola setup` 补全",
-                missing_required.join("、")
+                "缺少必需权限（未配置）：{}——运行 `cola setup` 补全（控制台：{}）",
+                missing_required.join("、"),
+                manifest::console_app_url(app_id)
             ),
         );
     }
@@ -1455,14 +1478,21 @@ fn feishu_event_check(version: Option<&AppVersionInfo>, version_read_failed: boo
     }
 }
 
-fn feishu_bot_capability_check(version: Option<&AppVersionInfo>, version_read_failed: bool) -> Check {
+fn feishu_bot_capability_check(
+    version: Option<&AppVersionInfo>,
+    version_read_failed: bool,
+    app_id: &str,
+) -> Check {
     let Some(version) = version else {
         if version_read_failed {
             return Check::warn("飞书机器人能力", "应用版本信息读取失败，机器人能力状态未知");
         }
         return Check::fail(
             "飞书机器人能力",
-            "未找到应用版本，无法确认机器人能力——运行 `cola setup` 补全并发布应用",
+            format!(
+                "未找到应用版本，无法确认机器人能力——运行 `cola setup` 补全并发布应用（控制台：{}）",
+                manifest::console_app_url(app_id)
+            ),
         );
     };
     if version.bot_capability {
@@ -1470,7 +1500,10 @@ fn feishu_bot_capability_check(version: Option<&AppVersionInfo>, version_read_fa
     } else {
         Check::fail(
             "飞书机器人能力",
-            "应用版本未开启机器人能力（ability.bot 缺失）——请在飞书开发者后台开启「机器人」能力后重新发布",
+            format!(
+                "应用版本未开启机器人能力（ability.bot 缺失）——请在飞书开发者后台开启「机器人」能力后重新发布（控制台：{}）",
+                manifest::console_app_url(app_id)
+            ),
         )
     }
 }
@@ -3501,6 +3534,10 @@ generation = "v2"
         assert!(text.contains("❌ 飞书应用权限:"), "{text}");
         assert!(text.contains("`im:chat:readonly`"), "{text}");
         assert!(text.contains("`contact:user.base:readonly`"), "{text}");
+        assert!(
+            text.contains("https://open.feishu.cn/app/cli_test/auth"),
+            "missing scope row carries the console deep link: {text}"
+        );
         assert!(!doctor_ok(&checks), "missing required scopes exit non-zero");
     }
 
@@ -3536,7 +3573,101 @@ generation = "v2"
         assert!(text.contains("❌ 飞书机器人能力:"), "{text}");
         assert!(text.contains("ability.bot"), "{text}");
         assert!(text.contains("开发者后台"), "console guidance: {text}");
+        assert!(
+            text.contains("https://open.feishu.cn/app/cli_test/auth"),
+            "missing bot capability row carries the console deep link: {text}"
+        );
         assert!(!doctor_ok(&checks), "missing bot capability exits non-zero");
+    }
+
+    #[tokio::test]
+    async fn doctor_reads_back_app_checks_when_bot_info_fails_after_token_exchange() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        let scopes = manifest_scope_names();
+        server.route(
+            "POST",
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            200,
+            r#"{"code":0,"msg":"ok","tenant_access_token":"t-token","expire":7200}"#,
+        );
+        server.route(
+            "GET",
+            "/open-apis/bot/v3/info",
+            200,
+            r#"{"code":10003,"msg":"bot unavailable"}"#,
+        );
+        server.route(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test",
+            200,
+            app_info_body(&scopes, manifest::CALLBACKS, "oav_online", ""),
+        );
+        server.route(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test/app_versions/",
+            200,
+            app_version_body_without_bot(1, manifest::EVENTS),
+        );
+        server.route(
+            "GET",
+            "/open-apis/application/v6/scopes",
+            200,
+            scope_grants_body(&scopes),
+        );
+        let checks = feishu_checks_for(&server).await;
+        let text = render_doctor(&checks);
+        assert!(text.contains("❌ 飞书凭证:"), "{text}");
+        assert!(text.contains("读取 bot 信息失败"), "{text}");
+        assert!(text.contains("❌ 飞书机器人能力:"), "{text}");
+        assert!(text.contains("ability.bot"), "{text}");
+        assert!(text.contains("开发者后台"), "console guidance: {text}");
+        assert!(
+            text.contains("https://open.feishu.cn/app/cli_test/auth"),
+            "console deep link: {text}"
+        );
+        assert!(text.contains("✅ 飞书应用权限:"), "{text}");
+        assert!(text.contains("✅ 飞书卡片回调:"), "{text}");
+        assert!(!text.contains("s3cr3t"), "secret must not be printed: {text}");
+        assert!(!text.contains("t-token"), "token must not be printed: {text}");
+        assert!(!doctor_ok(&checks), "bot info failure exits non-zero: {text}");
+    }
+
+    #[tokio::test]
+    async fn doctor_skips_app_readback_when_token_exchange_fails() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        let scopes = manifest_scope_names();
+        server.route(
+            "POST",
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            200,
+            r#"{"code":10003,"msg":"invalid app credentials"}"#,
+        );
+        server.route(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test",
+            200,
+            app_info_body(&scopes, manifest::CALLBACKS, "oav_online", ""),
+        );
+        let checks = feishu_checks_for(&server).await;
+        let text = render_doctor(&checks);
+        assert!(text.contains("❌ 飞书凭证:"), "{text}");
+        assert!(text.contains("认证失败"), "{text}");
+        assert!(
+            !text.contains("飞书应用权限:"),
+            "failed token exchange must skip read-back: {text}"
+        );
+        assert!(!text.contains("s3cr3t"), "secret must not be printed: {text}");
+        assert!(!doctor_ok(&checks), "credential failure exits non-zero: {text}");
+        let requests = server.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "only the token exchange is attempted: {requests:?}"
+        );
+        assert_eq!(
+            requests[0].path,
+            "/open-apis/auth/v3/tenant_access_token/internal"
+        );
     }
 
     #[tokio::test]
