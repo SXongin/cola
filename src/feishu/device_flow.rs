@@ -194,6 +194,7 @@ pub(crate) struct DeviceFlow {
     verification_url: String,
     interval: Duration,
     expires_in: Duration,
+    deadline: tokio::time::Instant,
     poll_domain: String,
     lark_domain: String,
     switched_to_lark: bool,
@@ -304,11 +305,13 @@ impl DeviceFlow {
             .unwrap_or(DEFAULT_EXPIRES_IN);
         let verification_url = build_verification_url(&parsed.verification_uri_complete, &options)?;
         let redacted_secrets = begin_secrets(&parsed);
+        let deadline = tokio::time::Instant::now() + expires_in;
         Ok(Self {
             device_code: parsed.device_code,
             verification_url,
             interval,
             expires_in,
+            deadline,
             poll_domain: options.accounts_domain.trim_end_matches('/').to_string(),
             lark_domain: options.lark_accounts_domain.trim_end_matches('/').to_string(),
             switched_to_lark: false,
@@ -332,7 +335,7 @@ impl DeviceFlow {
         &mut self,
         transport: &dyn DeviceFlowTransport,
     ) -> Result<AppCredentials, DeviceFlowError> {
-        let deadline = tokio::time::Instant::now() + self.expires_in;
+        let deadline = self.deadline;
         let mut wait_before_poll = Duration::ZERO;
         loop {
             if !wait_before_poll.is_zero() {
