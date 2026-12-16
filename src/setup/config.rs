@@ -219,14 +219,63 @@ fn replace_if_source_unchanged(path: &Path, source: &[u8], merged: &[u8]) -> std
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 fn replace_if_source_unchanged(path: &Path, source: &[u8], merged: &[u8]) -> std::io::Result<bool> {
-    match std::fs::read(path) {
-        Ok(current) if current == source => {}
-        Ok(_) => return Ok(false),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
+    let target = replace_target(path);
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp = prepare_temp(&target, merged)?;
+    let temp_path = temp.into_temp_path();
+    let temp_ref: &Path = temp_path.as_ref();
+    let displaced_placeholder = tempfile::Builder::new()
+        .prefix(".cola.toml.old.")
+        .tempfile_in(parent)?;
+    let mut displaced = displaced_placeholder.into_temp_path();
+    if let Err(error) = std::fs::rename(&target, &displaced) {
+        return if error.kind() == ErrorKind::NotFound {
+            Ok(false)
+        } else {
+            Err(error)
+        };
     }
-    write_atomic(path, merged, Some(0o600))?;
-    Ok(true)
+    let previous = std::fs::read(&displaced)?;
+    if previous != source {
+        return match std::fs::hard_link(&displaced, &target) {
+            Ok(()) => Ok(false),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                displaced.disable_cleanup(true);
+                let kept = displaced.to_path_buf();
+                Err(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "配置文件 {} 同时被其他进程改写；原内容暂存于 {}，请先手动合并。",
+                        target.display(),
+                        kept.display()
+                    ),
+                ))
+            }
+            Err(error) => Err(error),
+        };
+    }
+    match std::fs::hard_link(temp_ref, &target) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => match std::fs::hard_link(&displaced, &target) {
+            Ok(()) => Err(error),
+            Err(restore_error) => {
+                displaced.disable_cleanup(true);
+                let kept = displaced.to_path_buf();
+                Err(std::io::Error::new(
+                    restore_error.kind(),
+                    format!(
+                        "写入 {} 失败（{error}），且恢复原配置失败（{restore_error}）；原配置暂存于 {}。",
+                        target.display(),
+                        kept.display()
+                    ),
+                ))
+            }
+        },
+    }
 }
 
 /// A snapshot of the config file before setup writes credentials, so a later
