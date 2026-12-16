@@ -150,12 +150,12 @@ pub(crate) fn write_if_source_unchanged(
 ) -> anyhow::Result<bool> {
     let result = match source {
         None => write_if_absent(path, merged),
-        Some(source) => replace_if_source_unchanged(path, source.as_bytes(), merged),
+        Some(source) => replace_if_source_unchanged(path, source.as_bytes(), merged, Some(0o600)),
     };
     result.map_err(|error| anyhow::anyhow!("写入配置 {} 失败：{error}", path.display()))
 }
 
-fn prepare_temp(target: &Path, data: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
+fn prepare_temp(target: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<tempfile::NamedTempFile> {
     let parent = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -170,14 +170,16 @@ fn prepare_temp(target: &Path, data: &[u8]) -> std::io::Result<tempfile::NamedTe
     {
         use std::os::unix::fs::PermissionsExt;
         temp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            .set_permissions(std::fs::Permissions::from_mode(mode.unwrap_or(0o600)))?;
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     Ok(temp)
 }
 
 fn write_if_absent(path: &Path, merged: &[u8]) -> std::io::Result<bool> {
     let target = replace_target(path);
-    let temp = prepare_temp(&target, merged)?;
+    let temp = prepare_temp(&target, merged, Some(0o600))?;
     match temp.persist_noclobber(&target) {
         Ok(_) => Ok(true),
         Err(error) if error.error.kind() == ErrorKind::AlreadyExists => Ok(false),
@@ -186,11 +188,16 @@ fn write_if_absent(path: &Path, merged: &[u8]) -> std::io::Result<bool> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-fn replace_if_source_unchanged(path: &Path, source: &[u8], merged: &[u8]) -> std::io::Result<bool> {
+fn replace_if_source_unchanged(
+    path: &Path,
+    source: &[u8],
+    merged: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<bool> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
 
     let target = replace_target(path);
-    let temp = prepare_temp(&target, merged)?;
+    let temp = prepare_temp(&target, merged, mode)?;
     let temp_path = temp.into_temp_path();
     let temp_ref: &Path = temp_path.as_ref();
     let exchange = || {
@@ -218,13 +225,18 @@ fn replace_if_source_unchanged(path: &Path, source: &[u8], merged: &[u8]) -> std
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-fn replace_if_source_unchanged(path: &Path, source: &[u8], merged: &[u8]) -> std::io::Result<bool> {
+fn replace_if_source_unchanged(
+    path: &Path,
+    source: &[u8],
+    merged: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<bool> {
     let target = replace_target(path);
     let parent = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let temp = prepare_temp(&target, merged)?;
+    let temp = prepare_temp(&target, merged, mode)?;
     let temp_path = temp.into_temp_path();
     let temp_ref: &Path = temp_path.as_ref();
     let displaced_placeholder = tempfile::Builder::new()
@@ -338,29 +350,56 @@ impl ConfigBackup {
     /// setup wrote. An external writer that replaced the file in the meantime
     /// must not have its file deleted or overwritten.
     pub(crate) fn restore_if_matches(&self, written: &[u8]) -> std::io::Result<bool> {
-        let current = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        if current != written {
-            return Ok(false);
-        }
         match &self.prior {
             Some(snapshot) => {
                 #[cfg(unix)]
                 let mode = Some(snapshot.mode);
                 #[cfg(not(unix))]
                 let mode = None;
-                write_atomic(&self.path, &snapshot.bytes, mode)?;
+                replace_if_source_unchanged(&self.path, written, &snapshot.bytes, mode)
             }
-            None => match std::fs::remove_file(&self.path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            },
+            None => remove_if_source_matches(&self.path, written),
         }
-        Ok(true)
+    }
+}
+
+/// Remove `path` only if its content matches `source`. The target is moved to
+/// a private sibling first so an edit landing after the check cannot be
+/// deleted, and a concurrent replacement survives at its own path.
+fn remove_if_source_matches(path: &Path, source: &[u8]) -> std::io::Result<bool> {
+    let target = replace_target(path);
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let placeholder = tempfile::Builder::new()
+        .prefix(".cola.toml.removed.")
+        .tempfile_in(parent)?;
+    let mut quarantined = placeholder.into_temp_path();
+    match std::fs::rename(&target, &quarantined) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let moved = std::fs::read(&quarantined)?;
+    if moved == source {
+        return Ok(true);
+    }
+    match std::fs::hard_link(&quarantined, &target) {
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            quarantined.disable_cleanup(true);
+            let kept = quarantined.to_path_buf();
+            Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "配置文件 {} 同时被其他进程改写；原内容暂存于 {}，请先手动合并。",
+                    target.display(),
+                    kept.display()
+                ),
+            ))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1260,30 +1299,6 @@ fn toml_string(value: &str) -> String {
     }
     out.push('"');
     out
-}
-
-fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<()> {
-    let target = replace_target(path);
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".cola.toml.")
-        .tempfile_in(parent)?;
-    temp.write_all(data)?;
-    temp.as_file().sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode.unwrap_or(0o600)))?;
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    temp.persist(&target).map_err(|error| error.error)?;
-    Ok(())
 }
 
 fn replace_target(path: &Path) -> PathBuf {
