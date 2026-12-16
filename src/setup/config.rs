@@ -806,14 +806,13 @@ fn unquote_key(text: &str) -> Option<String> {
     if text.is_empty() {
         return None;
     }
-    let bytes = text.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        return Some(text[1..text.len() - 1].to_string());
+    let table: toml::Table = format!("{text} = 0").parse().ok()?;
+    if table.len() != 1 {
+        return None;
     }
-    Some(text.to_string())
+    let (key, value) = table.iter().next()?;
+    value.as_integer().filter(|value| *value == 0)?;
+    Some(key.clone())
 }
 
 fn section_key_name(segments: &[String]) -> Option<&'static str> {

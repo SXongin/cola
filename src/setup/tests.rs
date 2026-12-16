@@ -1037,6 +1037,26 @@ fn write_credentials_updates_a_quoted_feishu_section_header_without_corruption()
 }
 
 #[test]
+fn write_credentials_updates_an_escaped_quoted_feishu_section_header_without_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cola.toml");
+    let original = "# keep\n[\"fe\\u0069shu\"]\napp_id = \"cli_old\"\napp_secret = \"old-secret\"\n";
+    std::fs::write(&path, original).unwrap();
+
+    config::write_credentials(&path, "cli_new", "new-secret").unwrap();
+
+    let updated = std::fs::read_to_string(&path).unwrap();
+    assert!(updated.contains("# keep"), "{updated}");
+    assert!(
+        !updated.contains("\n[feishu]\n"),
+        "no duplicate table was added: {updated}"
+    );
+    let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
+    assert_eq!(cfg.feishu.app_id, "cli_new");
+    assert_eq!(cfg.feishu.app_secret, "new-secret");
+}
+
+#[test]
 fn write_credentials_updates_and_completes_top_level_dotted_feishu_keys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cola.toml");
