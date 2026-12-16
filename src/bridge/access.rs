@@ -147,7 +147,14 @@ impl AccessList {
     /// persist leaves the claimed state intact.
     pub fn reset(&mut self) -> crate::error::Result<bool> {
         self.ensure_supported("a reset")?;
-        if self.host.is_none() {
+        let fresh = Self::load_read_only(&self.path);
+        if let Some(declared) = fresh.unsupported_version() {
+            return Err(crate::error::BridgeError::State(format!(
+                "{} declares unsupported format version {declared}; refusing to overwrite it with a reset",
+                self.path.display()
+            )));
+        }
+        if self.host.is_none() && fresh.host().is_none() {
             return Ok(false);
         }
         self.persist(None, "a reset")?;
@@ -550,6 +557,26 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             raw,
             "the unsupported file must stay byte-for-byte untouched"
+        );
+    }
+
+    #[test]
+    fn reset_clears_a_host_claimed_after_the_list_was_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.json");
+        let mut stale = AccessList::load(&path);
+        assert!(stale.host().is_none());
+        let mut daemon = AccessList::load(&path);
+        assert!(daemon.claim("ou_alice").unwrap());
+
+        assert!(
+            stale.reset().unwrap(),
+            "reset must clear a Host claimed after it loaded the unclaimed list"
+        );
+        assert_eq!(
+            AccessList::load(&path).host(),
+            None,
+            "the concurrently claimed Host must not survive the reset"
         );
     }
 
