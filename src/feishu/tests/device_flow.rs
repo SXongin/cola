@@ -252,6 +252,16 @@ async fn timing_honors_a_zero_expiry_instead_of_defaulting() {
 }
 
 #[tokio::test]
+async fn huge_expiry_is_a_typed_error_instead_of_panicking() {
+    let transport = FakeTransport::new(vec![reply(
+        200,
+        begin_body(r#","interval":5,"expires_in":9223372036854775807"#),
+    )]);
+    let error = DeviceFlow::begin(&transport, test_options()).await.unwrap_err();
+    assert!(matches!(error, DeviceFlowError::InvalidResponse(_)), "{error:?}");
+}
+
+#[tokio::test]
 async fn zero_expiry_expires_before_polling() {
     let transport = FakeTransport::new(vec![reply(200, begin_body(r#","interval":5,"expires_in":0"#))]);
     let mut flow = DeviceFlow::begin(&transport, test_options()).await.unwrap();
