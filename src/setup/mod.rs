@@ -639,7 +639,7 @@ async fn bind_and_persist(
         );
     }
     let host_plan = plan_host_claim(&access_path, creds.user_info.as_ref(), interactive, confirm_host)?;
-    config::write_credentials(&paths.config_path, &creds.client_id, &creds.client_secret)?;
+    let written = config::write_credentials(&paths.config_path, &creds.client_id, &creds.client_secret)?;
     let host = match apply_host_claim(&access_path, host_plan) {
         Ok(host) => host,
         Err(error) => {
@@ -647,6 +647,7 @@ async fn bind_and_persist(
             return Err(restore_config_after_failure(
                 &config_baseline,
                 &paths.config_path,
+                &written,
                 &context,
             ));
         }
@@ -676,9 +677,18 @@ async fn bind_and_persist(
     })
 }
 
-fn restore_config_after_failure(backup: &config::ConfigBackup, path: &Path, context: &str) -> anyhow::Error {
-    match backup.restore() {
-        Ok(()) => anyhow::anyhow!("{context}；已回滚配置改动，未更改机主记录。"),
+fn restore_config_after_failure(
+    backup: &config::ConfigBackup,
+    path: &Path,
+    written: &str,
+    context: &str,
+) -> anyhow::Error {
+    match backup.restore_if_matches(written.as_bytes()) {
+        Ok(true) => anyhow::anyhow!("{context}；已回滚配置改动，未更改机主记录。"),
+        Ok(false) => anyhow::anyhow!(
+            "{context}；检测到配置 {} 已被其他进程修改，未回滚该文件，请手动检查。",
+            path.display()
+        ),
         Err(error) => anyhow::anyhow!(
             "{context}；回滚配置 {} 失败（{error}），请手动检查该文件。",
             path.display()
