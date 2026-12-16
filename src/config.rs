@@ -7,7 +7,48 @@ pub fn load(path: &Path) -> anyhow::Result<Config> {
     // Report only the parser's message, never its source-line snippet: a
     // malformed line may contain `app_secret`, and an error message must not
     // echo it.
-    toml::from_str::<Config>(&content).map_err(|error| anyhow::anyhow!("TOML 解析失败：{}", error.message()))
+    let mut cfg = toml::from_str::<Config>(&content)
+        .map_err(|error| anyhow::anyhow!("TOML 解析失败：{}", error.message()))?;
+    let home = dirs::home_dir();
+    cfg.bridge.access_file = resolve_access_file_path(path, &cfg.bridge.access_file, home.as_deref());
+    Ok(cfg)
+}
+
+/// Anchor a relative `[bridge] access_file` at the directory containing its
+/// config file (made absolute against the current directory when the config
+/// path's parent is relative), so the daemon, `claim reset`, `setup` and
+/// `status` all target the same file from any process cwd. Absolute paths pass
+/// through, and a leading `~` expands against the home directory.
+pub(crate) fn resolve_access_file_path(
+    config_path: &Path,
+    configured: &Path,
+    home: Option<&Path>,
+) -> PathBuf {
+    if let Ok(rest) = configured.strip_prefix("~")
+        && let Some(home) = home
+    {
+        return if rest.as_os_str().is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rest)
+        };
+    }
+    if configured.is_absolute() {
+        return configured.to_path_buf();
+    }
+    let parent = match config_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let absolute = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(parent)
+    };
+    let directory = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+    directory.join(configured)
 }
 
 /// Resolve the config file path using the fallback lookup.
@@ -1186,6 +1227,48 @@ mod tests {
         let masked = mask_secret("super-secret-value");
         assert!(!masked.contains("super"), "the value must not leak: {masked}");
         assert!(masked.contains("18"), "the length is reported: {masked}");
+    }
+
+    #[test]
+    fn load_anchors_a_relative_access_file_at_the_config_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let path = config_dir.join("cola.toml");
+        std::fs::write(
+            &path,
+            "[feishu]\napp_id = \"cli_abc\"\napp_secret = \"s3cr3t\"\n[bridge]\naccess_file = \"state/access.json\"\n",
+        )
+        .unwrap();
+
+        let cfg = load(&path).unwrap();
+
+        let expected = std::fs::canonicalize(&config_dir)
+            .unwrap()
+            .join("state/access.json");
+        assert_eq!(cfg.bridge.access_file, expected);
+        assert!(cfg.bridge.access_file.is_absolute());
+    }
+
+    #[test]
+    fn access_file_keeps_absolute_expands_tilde_and_keeps_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("cola.toml");
+        let home = Path::new("/home/tester");
+
+        assert_eq!(
+            resolve_access_file_path(&config_path, Path::new("/var/lib/cola/access.json"), Some(home)),
+            PathBuf::from("/var/lib/cola/access.json"),
+        );
+        assert_eq!(
+            resolve_access_file_path(&config_path, Path::new("~/.cola/access.json"), Some(home)),
+            PathBuf::from("/home/tester/.cola/access.json"),
+        );
+        let default = crate::state::StateLayout::for_home(home).access_file();
+        assert_eq!(
+            resolve_access_file_path(&config_path, &default, Some(home)),
+            default,
+        );
     }
 
     #[test]

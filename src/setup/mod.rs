@@ -291,7 +291,7 @@ pub(crate) async fn perform_setup(
         }
         SetupPlan::Ready { app_id, readiness } => {
             println!("{}", render_readiness(&readiness, &app_id));
-            let access_path = resolve_claim_access_path(&paths)?;
+            let access_path = config::access_file_path(&paths.config_path, &paths.home);
             let plan = plan_host_claim(&access_path, None, interactive, confirm_host)?;
             let host = apply_host_claim(&access_path, plan)?;
             print_host_outcome(&host);
@@ -593,7 +593,7 @@ async fn bind_and_persist(
             "⚠️ 更新现有应用：只有飞书应用的所有者（Owner）或应用管理员（Admin）可以扫码；开发者/运营身份权限不足。"
         );
     }
-    let access_path = resolve_claim_access_path(&paths)?;
+    let access_path = config::access_file_path(&paths.config_path, &paths.home);
     let mut flow = DeviceFlow::begin(transport, options).await?;
     println!("{}", verification_display(flow.verification_url(), interactive));
     let creds = flow.wait(transport).await?;
@@ -652,25 +652,6 @@ fn restore_config_after_failure(backup: &config::ConfigBackup, path: &Path, cont
             "{context}；回滚配置 {} 失败（{error}），请手动检查该文件。",
             path.display()
         ),
-    }
-}
-
-fn resolve_claim_access_path(paths: &SetupPaths) -> anyhow::Result<std::path::PathBuf> {
-    let configured = config::access_file_path(&paths.config_path, &paths.home);
-    if configured.is_absolute() {
-        return Ok(configured);
-    }
-    let Some(pid) = crate::running_daemon_pid() else {
-        return Ok(configured);
-    };
-    let daemon_cwd = crate::daemon_cwd_using_config(pid, &paths.config_path, "cola setup")?;
-    Ok(resolve_claim_access_path_for(&configured, Some(&daemon_cwd)))
-}
-
-fn resolve_claim_access_path_for(configured: &Path, daemon_cwd: Option<&Path>) -> std::path::PathBuf {
-    match (configured.is_absolute(), daemon_cwd) {
-        (false, Some(cwd)) => cwd.join(configured),
-        _ => configured.to_path_buf(),
     }
 }
 
