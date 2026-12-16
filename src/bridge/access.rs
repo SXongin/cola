@@ -122,6 +122,17 @@ impl AccessList {
     /// unclaimed rather than in-memory-claimed with nothing on disk.
     pub fn claim(&mut self, open_id: &str) -> crate::error::Result<bool> {
         self.ensure_supported("a claim")?;
+        let fresh = Self::load_read_only(&self.path);
+        if let Some(declared) = fresh.unsupported_version() {
+            return Err(crate::error::BridgeError::State(format!(
+                "{} declares unsupported format version {declared}; refusing to overwrite it with a claim",
+                self.path.display()
+            )));
+        }
+        if let Some(host) = fresh.host() {
+            self.host = Some(host.to_string());
+            return Ok(false);
+        }
         if self.host.is_some() {
             return Ok(false);
         }
@@ -231,8 +242,15 @@ impl Access {
     /// Authorize one inbound action — its Principal: the message's sender or
     /// the card click's user. `is_p2p` restricts the Claim to a private chat.
     pub fn decide(&self, principal: Option<&str>, is_p2p: bool, text: &str) -> Decision {
+        // Re-read the Access List so a Host written out-of-process (for
+        // example by `cola setup`) is honored immediately: a stale unclaimed
+        // snapshot must neither accept its old Claim Code nor deny that Host.
+        let fresh = AccessList::load_read_only(&self.list.path);
+        if fresh.unsupported_version().is_some() {
+            return Decision::Deny(DenyReason::Unclaimed);
+        }
         if let Some(code) = claim_code_of(text) {
-            if self.list.is_claimed() {
+            if fresh.is_claimed() {
                 return Decision::AlreadyClaimed;
             }
             return if is_p2p && principal.is_some() && self.claim_code.as_deref() == Some(code) {
@@ -241,10 +259,10 @@ impl Access {
                 Decision::Deny(DenyReason::Unclaimed)
             };
         }
-        if !self.list.is_claimed() {
+        if !fresh.is_claimed() {
             return Decision::Deny(DenyReason::Unclaimed);
         }
-        if principal == self.list.host() {
+        if principal == fresh.host() {
             Decision::Allow
         } else {
             Decision::Deny(DenyReason::NotHost)
@@ -255,7 +273,7 @@ impl Access {
     /// `false` means the list already had a Host.
     pub fn claim(&mut self, open_id: &str) -> crate::error::Result<bool> {
         let claimed = self.list.claim(open_id)?;
-        if claimed {
+        if claimed || self.list.is_claimed() {
             self.claim_code = None;
         }
         Ok(claimed)

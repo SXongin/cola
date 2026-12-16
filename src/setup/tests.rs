@@ -771,6 +771,49 @@ async fn interactive_setup_claims_the_scanner_only_on_explicit_yes() {
 }
 
 #[tokio::test]
+async fn interactive_setup_retires_a_running_daemons_claim_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+    let access_path = crate::state::StateLayout::for_home(&paths.home).access_file();
+    let mut running_daemon = crate::bridge::access::Access::new(access_path.clone());
+    let stale_code = running_daemon
+        .claim_code()
+        .expect("an unclaimed daemon has a claim code")
+        .to_string();
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5"#)),
+        reply(200, success_body("cli_new", "secret-new", "ou_scan")),
+    ]);
+    let readback = FakeReadback::ready();
+    let mut confirm = |_prompt: &str| Ok(true);
+
+    let outcome = perform_setup(paths, true, &transport, &readback, &mut confirm)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.host, HostClaimOutcome::Claimed("ou_scan".to_string()));
+    let claim_text = format!("/claim {stale_code}");
+    assert_eq!(
+        running_daemon.decide(Some("ou_intruder"), true, &claim_text),
+        crate::bridge::access::Decision::AlreadyClaimed,
+        "the old claim code must not be accepted after setup claimed a Host"
+    );
+    assert!(
+        !running_daemon.claim("ou_intruder").unwrap(),
+        "a stale daemon must not overwrite the confirmed Host"
+    );
+    assert_eq!(
+        running_daemon.decide(Some("ou_scan"), true, "hi"),
+        crate::bridge::access::Decision::Allow,
+        "the running daemon must immediately honor the confirmed Host"
+    );
+    assert_eq!(
+        crate::bridge::access::AccessList::load_read_only(&access_path).host(),
+        Some("ou_scan")
+    );
+}
+
+#[tokio::test]
 async fn interactive_setup_decline_leaves_host_unchanged_and_shows_claim_guidance() {
     let dir = tempfile::tempdir().unwrap();
     let paths = new_config_paths(&dir);
