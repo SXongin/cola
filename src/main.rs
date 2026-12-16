@@ -898,6 +898,14 @@ fn claim_reset_at<P>(
         };
     }
 
+    if !configured_access_path.is_absolute() {
+        anyhow::bail!(
+            "`cola claim reset` 需要 `[bridge] access_file` 为绝对路径（当前为 {}）：\
+             没有运行中的 cola 可以确定相对路径的基准目录，拒绝按 CLI 工作目录修改访问名单。\
+             请改用绝对路径的 `access_file`，或先启动 cola 再运行重置。",
+            configured_access_path.display()
+        );
+    }
     let cleared = reset_access_list(configured_access_path)?;
     // The persisted write above is the ordering point: a daemon that could
     // have loaded the old Host acquired the lock before its load, so it is
@@ -1766,6 +1774,10 @@ mod tests {
     fn claim_reset_does_not_restart_when_no_daemon_runs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("access.json");
+        assert!(
+            path.is_absolute(),
+            "the no-daemon fixture uses an absolute access_file"
+        );
         let mut list = crate::bridge::access::AccessList::load(&path);
         assert!(list.claim("ou_alice").unwrap());
 
@@ -1807,6 +1819,52 @@ mod tests {
             "without a running daemon there is no old instance to stop"
         );
         assert_eq!(crate::bridge::access::AccessList::load(&path).host(), None);
+    }
+
+    #[test]
+    fn claim_reset_refuses_a_relative_access_file_without_a_running_daemon() {
+        let relative = std::path::PathBuf::from(format!(
+            "claim-reset-relative-{}/state/access.json",
+            std::process::id()
+        ));
+        let cli_path = std::env::current_dir().unwrap().join(&relative);
+        let mut prepared = false;
+        let mut restarted = false;
+        let mut stopped = false;
+        let error = claim_reset_at(
+            &relative,
+            || None,
+            |_| -> anyhow::Result<(std::path::PathBuf, ())> {
+                prepared = true;
+                Ok((relative.clone(), ()))
+            },
+            |()| {
+                restarted = true;
+                Ok(())
+            },
+            |_| {
+                stopped = true;
+                Ok(())
+            },
+        )
+        .expect_err("a relative access_file without a daemon must be refused");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("绝对路径"),
+            "the refusal asks for an absolute access_file: {message}"
+        );
+        assert!(
+            message.contains("state/access.json"),
+            "the refusal names the configured path: {message}"
+        );
+        assert!(!prepared, "refusal must happen before preflight");
+        assert!(!restarted, "a refused reset must not restart");
+        assert!(!stopped, "a refused reset must not stop anything");
+        assert!(
+            !cli_path.exists(),
+            "the CLI-cwd-relative path must not be created or modified"
+        );
     }
 
     #[test]
