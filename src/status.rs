@@ -1242,15 +1242,17 @@ async fn feishu_app_checks(client: &crate::feishu::client::Client, app_id: &str)
     };
     let mut checks = Vec::new();
     let grants = match client.tenant_scope_grants().await {
-        Ok(grants) => grants,
+        Ok(grants) => Some(grants),
         Err(error) => {
             checks.extend(feishu_read_error_checks(error, app_id, "租户授权状态"));
-            Vec::new()
+            None
         }
     };
+    let mut version_read_failed = false;
     let online_version = match read_app_version(client, app_id, app.online_version_id.as_deref()).await {
         Ok(version) => version,
         Err(error) => {
+            version_read_failed = true;
             checks.extend(feishu_read_error_checks(error, app_id, "应用版本信息"));
             None
         }
@@ -1262,6 +1264,7 @@ async fn feishu_app_checks(client: &crate::feishu::client::Client, app_id: &str)
             match read_app_version(client, app_id, app.unaudit_version_id.as_deref()).await {
                 Ok(version) => version,
                 Err(error) => {
+                    version_read_failed = true;
                     checks.extend(feishu_read_error_checks(error, app_id, "应用版本信息"));
                     None
                 }
@@ -1269,9 +1272,9 @@ async fn feishu_app_checks(client: &crate::feishu::client::Client, app_id: &str)
         };
     let review = review_state(&app, online_version.as_ref(), unaudit_version.as_ref());
     let active_version = online_version.as_ref().or(unaudit_version.as_ref());
-    checks.push(feishu_scope_check(&app, &grants, &review));
-    checks.push(feishu_event_check(active_version));
-    checks.push(feishu_bot_capability_check(active_version));
+    checks.push(feishu_scope_check(&app, grants.as_deref(), &review));
+    checks.push(feishu_event_check(active_version, version_read_failed));
+    checks.push(feishu_bot_capability_check(active_version, version_read_failed));
     checks.push(feishu_callback_check(&app));
     checks.push(feishu_publish_check(&app, online_version.as_ref(), &review));
     checks.push(feishu_approval_check(&review));
@@ -1331,7 +1334,10 @@ fn scope_missing_reason(app: &AppInfo, grants: &[ScopeGrant], scope: &str) -> Op
     }
 }
 
-fn feishu_scope_check(app: &AppInfo, grants: &[ScopeGrant], review: &ReviewState) -> Check {
+fn feishu_scope_check(app: &AppInfo, grants: Option<&[ScopeGrant]>, review: &ReviewState) -> Check {
+    let Some(grants) = grants else {
+        return feishu_scope_config_only_check(app);
+    };
     let pending = matches!(review, ReviewState::Pending { .. });
     let mut missing_required = Vec::new();
     let mut pending_required = Vec::new();
@@ -1387,6 +1393,35 @@ fn feishu_scope_check(app: &AppInfo, grants: &[ScopeGrant], review: &ReviewState
     )
 }
 
+fn feishu_scope_config_only_check(app: &AppInfo) -> Check {
+    let missing_required: Vec<String> = manifest::SCOPES
+        .iter()
+        .filter(|scope| !scope.optional)
+        .filter(|scope| {
+            !app.scopes
+                .iter()
+                .any(|configured| configured.as_str() == scope.name)
+        })
+        .map(|scope| format!("`{}`（未配置）", scope.name))
+        .collect();
+    if !missing_required.is_empty() {
+        return Check::fail(
+            "飞书应用权限",
+            format!(
+                "缺少必需权限（未配置）：{}——运行 `cola setup` 补全",
+                missing_required.join("、")
+            ),
+        );
+    }
+    Check::warn(
+        "飞书应用权限",
+        format!(
+            "必需权限 {} 项已配置；租户授权状态未知，无法确认授权结果",
+            manifest::required_scopes().count()
+        ),
+    )
+}
+
 fn quote_names(names: &[&str]) -> String {
     names
         .iter()
@@ -1395,8 +1430,11 @@ fn quote_names(names: &[&str]) -> String {
         .join("、")
 }
 
-fn feishu_event_check(version: Option<&AppVersionInfo>) -> Check {
+fn feishu_event_check(version: Option<&AppVersionInfo>, version_read_failed: bool) -> Check {
     let Some(version) = version else {
+        if version_read_failed {
+            return Check::warn("飞书事件订阅", "应用版本信息读取失败，事件订阅状态未知");
+        }
         return Check::fail(
             "飞书事件订阅",
             "未找到应用版本，无法读取事件订阅——运行 `cola setup` 补全并发布应用",
@@ -1417,8 +1455,11 @@ fn feishu_event_check(version: Option<&AppVersionInfo>) -> Check {
     }
 }
 
-fn feishu_bot_capability_check(version: Option<&AppVersionInfo>) -> Check {
+fn feishu_bot_capability_check(version: Option<&AppVersionInfo>, version_read_failed: bool) -> Check {
     let Some(version) = version else {
+        if version_read_failed {
+            return Check::warn("飞书机器人能力", "应用版本信息读取失败，机器人能力状态未知");
+        }
         return Check::fail(
             "飞书机器人能力",
             "未找到应用版本，无法确认机器人能力——运行 `cola setup` 补全并发布应用",
@@ -1493,6 +1534,13 @@ fn feishu_publish_check(
     online_version: Option<&AppVersionInfo>,
     review: &ReviewState,
 ) -> Check {
+    if app.online_version_id.is_some() && online_version.is_none() {
+        let version_id = app.online_version_id.as_deref().unwrap_or("?");
+        return Check::warn(
+            "飞书应用发布",
+            format!("online 版本 {version_id} 状态未知（版本信息读取失败）——无法确认是否已发布"),
+        );
+    }
     let published = app.online_version_id.is_some() && online_version.is_some_and(|info| info.status == 1);
     if published {
         let version_id = app.online_version_id.as_deref().unwrap_or("?");
@@ -3914,7 +3962,16 @@ generation = "v2"
         let text = render_doctor(&checks);
         assert!(text.contains("❌ 飞书应用读取:"), "{text}");
         assert!(text.contains("租户授权状态"), "{text}");
+        assert!(text.contains("租户授权状态未知"), "{text}");
         assert!(text.contains("⚠️ 飞书应用权限:"), "{text}");
+        assert!(
+            !text.contains("未授权"),
+            "a failed grants read must not fabricate ungranted scopes: {text}"
+        );
+        assert!(
+            !text.contains("缺少必需权限"),
+            "a failed grants read must not claim configured scopes are missing: {text}"
+        );
         assert!(text.contains("⚠️ 飞书应用审批:"), "{text}");
         assert!(text.contains("待审批（版本 oav_review）"), "{text}");
         assert!(!text.contains("❌ 飞书应用审批:"), "{text}");
@@ -3925,6 +3982,65 @@ generation = "v2"
         assert!(
             !doctor_ok(&checks),
             "the grants read failure still fails doctor closed: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_does_not_report_missing_items_when_the_online_version_read_fails() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        let scopes = manifest_scope_names();
+        route_feishu_token(&server);
+        server.route(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test",
+            200,
+            app_info_body(&scopes, manifest::CALLBACKS, "oav_online", ""),
+        );
+        server.route(
+            "GET",
+            "/open-apis/application/v6/applications/cli_test/app_versions/oav_online",
+            500,
+            r#"{"code":500,"msg":"version unavailable"}"#,
+        );
+        server.route(
+            "GET",
+            "/open-apis/application/v6/scopes",
+            200,
+            scope_grants_body(&scopes),
+        );
+
+        let checks = feishu_checks_for(&server).await;
+        let text = render_doctor(&checks);
+        assert!(text.contains("❌ 飞书应用读取:"), "{text}");
+        assert!(text.contains("应用版本信息"), "{text}");
+        assert!(text.contains("⚠️ 飞书事件订阅:"), "{text}");
+        assert!(text.contains("⚠️ 飞书机器人能力:"), "{text}");
+        assert!(text.contains("⚠️ 飞书应用发布:"), "{text}");
+        assert!(text.contains("无法确认是否已发布"), "{text}");
+        assert!(text.contains("状态未知"), "{text}");
+        assert!(text.contains("✅ 飞书应用权限:"), "{text}");
+        assert!(text.contains("✅ 飞书卡片回调:"), "{text}");
+        assert!(
+            !text.contains("缺少事件订阅"),
+            "an unreadable version must not fabricate missing events: {text}"
+        );
+        assert!(
+            !text.contains("未找到应用版本"),
+            "an unreadable version must not read as absent: {text}"
+        );
+        assert!(
+            !text.contains("缺少机器人能力") && !text.contains("未开启机器人能力"),
+            "an unreadable version must not fabricate missing bot capability: {text}"
+        );
+        assert!(
+            !text.contains("未发布"),
+            "an unreadable online version must not fabricate a not-published conclusion: {text}"
+        );
+        assert!(!text.contains("s3cr3t"), "{text}");
+        assert!(!text.contains("t-token"), "{text}");
+        assert!(
+            !doctor_ok(&checks),
+            "the unreadable version still fails doctor closed: {text}"
         );
     }
 }
