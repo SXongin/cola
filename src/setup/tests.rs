@@ -1456,6 +1456,112 @@ fn setup_lock_owner_path(config_path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(path)
 }
 
+fn relative_path(from_dir: &std::path::Path, target: &std::path::Path) -> std::path::PathBuf {
+    let from: Vec<_> = from_dir.components().collect();
+    let target_parts: Vec<_> = target.components().collect();
+    let common = from
+        .iter()
+        .zip(target_parts.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut relative = std::path::PathBuf::new();
+    for _ in common..from.len() {
+        relative.push("..");
+    }
+    for component in &target_parts[common..] {
+        relative.push(component.as_os_str());
+    }
+    relative
+}
+
+#[test]
+fn setup_lock_aliases_relative_and_absolute_config_paths_to_one_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("cola.toml");
+    std::fs::write(&config_path, "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n").unwrap();
+    let absolute = std::fs::canonicalize(&config_path).unwrap();
+    let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+    let relative = relative_path(&cwd, &absolute);
+    assert!(relative.is_relative(), "{relative:?}");
+    let relative_alias = std::path::Path::new(".").join(&relative);
+
+    let first = config::SetupLock::acquire(&absolute).unwrap();
+    let error = config::SetupLock::acquire(&relative_alias)
+        .expect_err("a relative alias must contend with the absolute lock");
+    let message = error.to_string();
+    assert!(
+        message.contains("另一个 `cola setup` 正在写入配置文件"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("PID {}", std::process::id())),
+        "{message}"
+    );
+    let lock_path = setup_lock_path(&absolute);
+    let owner_path = setup_lock_owner_path(&absolute);
+    assert!(lock_path.exists(), "the lock lives at the canonical identity");
+    assert_eq!(
+        std::fs::read_to_string(&owner_path).unwrap().trim(),
+        std::process::id().to_string()
+    );
+    drop(first);
+    let released = config::SetupLock::acquire(&relative_alias)
+        .expect("the canonical identity releases through any alias");
+    drop(released);
+}
+
+#[test]
+fn setup_lock_aliases_missing_config_paths_through_their_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let canonical_dir = std::fs::canonicalize(dir.path()).unwrap();
+    let absolute = canonical_dir.join("cola.toml");
+    let alias = canonical_dir.join(".").join("cola.toml");
+
+    let first = config::SetupLock::acquire(&absolute).unwrap();
+    let error = config::SetupLock::acquire(&alias)
+        .expect_err("a not-yet-existing config alias must contend through its parent");
+    assert!(
+        error.to_string().contains("另一个 `cola setup` 正在写入配置文件"),
+        "{error}"
+    );
+    assert!(
+        setup_lock_path(&absolute).exists(),
+        "the new config's lock sits beside its canonical parent identity"
+    );
+    drop(first);
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_lock_aliases_symlinked_config_paths_to_one_lock() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_path = dir.path().join("real.toml");
+    std::fs::write(&real_path, "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n").unwrap();
+    let link_path = dir.path().join("link.toml");
+    symlink(&real_path, &link_path).unwrap();
+
+    let first = config::SetupLock::acquire(&real_path).unwrap();
+    let error = config::SetupLock::acquire(&link_path)
+        .expect_err("a symlink alias must contend with the real config's lock");
+    let message = error.to_string();
+    assert!(
+        message.contains("另一个 `cola setup` 正在写入配置文件"),
+        "{message}"
+    );
+    let identity = std::fs::canonicalize(&real_path).unwrap();
+    assert!(setup_lock_path(&identity).exists());
+    assert!(
+        !setup_lock_path(&link_path).exists(),
+        "no separate lock is created beside the symlink"
+    );
+    drop(first);
+    let released =
+        config::SetupLock::acquire(&link_path).expect("the symlink alias releases the canonical lock");
+    drop(released);
+}
+
 #[tokio::test]
 async fn interleaved_setup_from_missing_refuses_the_loser_without_overwriting() {
     let dir = tempfile::tempdir().unwrap();

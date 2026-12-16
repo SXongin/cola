@@ -231,8 +231,9 @@ impl SetupLock {
         config_path: &Path,
         write_owner: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
     ) -> anyhow::Result<Self> {
-        let lock_path = companion_path(config_path, ".setup.lock");
-        let owner_path = companion_path(config_path, ".setup.lock.owner");
+        let identity = canonical_config_target(config_path);
+        let lock_path = companion_path(&identity, ".setup.lock");
+        let owner_path = companion_path(&identity, ".setup.lock.owner");
         if let Some(parent) = lock_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1137,13 +1138,65 @@ fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<
 }
 
 fn replace_target(path: &Path) -> PathBuf {
-    #[cfg(unix)]
-    {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    canonical_config_target(path)
+}
+
+/// The config file's canonical identity, used by both credential writes and
+/// setup locks so `./cola.toml`, an absolute path, or a symlink to the same
+/// file share one lock and one write target. An existing file canonicalizes
+/// itself (resolving symlinks); a not-yet-existing file canonicalizes its
+/// parent (or nearest existing ancestor) and re-attaches the remaining path.
+fn canonical_config_target(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
     }
-    #[cfg(not(unix))]
-    {
+    let absolute = lexical_absolute(path);
+    canonicalize_with_missing_tail(&absolute)
+}
+
+fn lexical_absolute(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let joined = if path.is_absolute() {
         path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+        }
+    }
+    normalized
+}
+
+fn canonicalize_with_missing_tail(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(mut canonical) = std::fs::canonicalize(current) {
+            for part in missing.iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+        let Some(name) = current.file_name() else {
+            return path.to_path_buf();
+        };
+        missing.push(name.to_os_string());
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent,
+            _ => return path.to_path_buf(),
+        }
     }
 }
 
