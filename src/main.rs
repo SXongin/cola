@@ -303,7 +303,67 @@ fn is_cola_process(pid: i32) -> bool {
     if exe.as_ref().is_some_and(|e| e.to_string_lossy().contains("cola")) {
         return true;
     }
-    argv0.is_some_and(|a| a.contains("cola"))
+    if argv0.is_some_and(|a| a.contains("cola")) {
+        return true;
+    }
+    exe.as_deref().is_some_and(executable_matches_own_binary)
+}
+
+/// A copied/renamed cola binary (`assistant`, for example) has neither "cola"
+/// in its executable path nor argv0, so compare its bytes with the running
+/// CLI's own executable as the fallback identity.
+fn executable_matches_own_binary(exe: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(current) = std::env::current_exe() else {
+        return false;
+    };
+    if exe == current {
+        return true;
+    }
+    if let (Ok(left), Ok(right)) = (std::fs::canonicalize(exe), std::fs::canonicalize(&current))
+        && left == right
+    {
+        return true;
+    }
+    let (Ok(left_meta), Ok(right_meta)) = (std::fs::metadata(exe), std::fs::metadata(&current)) else {
+        return false;
+    };
+    if left_meta.len() != right_meta.len() {
+        return false;
+    }
+    let (Ok(mut left), Ok(mut right)) = (std::fs::File::open(exe), std::fs::File::open(&current)) else {
+        return false;
+    };
+    let mut left_buf = [0u8; 8192];
+    let mut right_buf = [0u8; 8192];
+    loop {
+        let (left_n, right_n) = match (left.read(&mut left_buf), right.read(&mut right_buf)) {
+            (Ok(left_n), Ok(right_n)) => (left_n, right_n),
+            _ => return false,
+        };
+        if left_n != right_n || left_buf[..left_n] != right_buf[..right_n] {
+            return false;
+        }
+        if left_n == 0 {
+            return true;
+        }
+    }
+}
+
+/// Whether `pid` owns the singleton lock under its own HOME's state dir. This
+/// finds a daemon even when its executable was copied under another name.
+fn process_holds_cola_lock(pid: i32) -> bool {
+    let Some(environ) = process::environ(pid) else {
+        return false;
+    };
+    let Some(home) = home_from_environ(&environ).or_else(dirs::home_dir) else {
+        return false;
+    };
+    let lock = state::StateLayout::for_home(&home).lock();
+    std::fs::read_to_string(lock)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i32>().ok())
+        == Some(pid)
 }
 
 /// Whether a PID refers to a live process. A zombie ('Z') is treated as DEAD:
@@ -533,7 +593,7 @@ fn running_daemon_pid_for_config(config_path: &std::path::Path) -> Option<i32> {
     let self_pid = std::process::id() as i32;
     let candidates: Vec<i32> = process::pids()
         .into_iter()
-        .filter(|pid| *pid != self_pid && is_cola_process(*pid))
+        .filter(|pid| *pid != self_pid)
         .collect();
     select_matching_daemon(
         running_daemon_pid(),
@@ -565,9 +625,6 @@ fn daemon_process_matches_config(
     cwd: &std::path::Path,
     fallback_home: Option<&std::path::Path>,
 ) -> Option<bool> {
-    if !is_cola_process(pid) {
-        return Some(false);
-    }
     let argv = process::cmd(pid)?;
     if argv_subcommand(&argv).is_some() {
         return Some(false);
@@ -582,7 +639,10 @@ fn daemon_process_matches_config(
         fallback_home,
     )
     .ok()?;
-    Some(normalize_config_path(&daemon_config, cwd) == target)
+    if normalize_config_path(&daemon_config, cwd) != target {
+        return Some(false);
+    }
+    Some(is_cola_process(pid) || process_holds_cola_lock(pid))
 }
 
 /// The first positional token (a subcommand) after the global options, if any.
@@ -3224,6 +3284,17 @@ start_server = "never"
         // cola — the guard must recognise it (the takeover path depends on it).
         assert!(is_cola_process(std::process::id() as i32));
         assert!(!is_cola_process(i32::MAX - 1));
+    }
+
+    #[test]
+    fn renamed_copy_of_own_binary_is_recognized_as_cola() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("assistant");
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        assert!(executable_matches_own_binary(&copy));
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"not the cola binary").unwrap();
+        assert!(!executable_matches_own_binary(&other));
     }
 
     #[test]
