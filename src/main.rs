@@ -527,39 +527,62 @@ pub(crate) fn running_daemon_pid() -> Option<i32> {
 /// with a different HOME and therefore uses a singleton lock in that HOME's
 /// `~/.cola`.
 fn running_daemon_pid_for_config(config_path: &std::path::Path) -> Option<i32> {
-    if let Some(pid) = running_daemon_pid() {
-        return Some(pid);
-    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let target = normalize_config_path(config_path, &cwd);
     let fallback_home = dirs::home_dir();
     let self_pid = std::process::id() as i32;
-    for pid in process::pids() {
-        if pid == self_pid || !is_cola_process(pid) {
-            continue;
-        }
-        let Some(argv) = process::cmd(pid) else {
-            continue;
-        };
-        if argv_subcommand(&argv).is_some() {
-            continue;
-        }
-        let daemon_cwd = process::cwd(pid);
-        let environ = process::environ(pid);
-        let Ok(daemon_config) = daemon_config_path(
-            pid,
-            Some(&argv),
-            daemon_cwd.as_deref(),
-            environ.as_deref(),
-            fallback_home.as_deref(),
-        ) else {
-            continue;
-        };
-        if normalize_config_path(&daemon_config, &cwd) == target {
-            return Some(pid);
+    let candidates: Vec<i32> = process::pids()
+        .into_iter()
+        .filter(|pid| *pid != self_pid && is_cola_process(*pid))
+        .collect();
+    select_matching_daemon(
+        running_daemon_pid(),
+        |pid| daemon_process_matches_config(pid, &target, &cwd, fallback_home.as_deref()),
+        candidates,
+    )
+}
+
+/// Choose the daemon that actually owns `target`'s config: a lock holder is
+/// used when it matches or cannot be classified, otherwise scan candidates for
+/// a daemon started under another HOME with the same explicit config.
+fn select_matching_daemon(
+    lock_pid: Option<i32>,
+    mut matches: impl FnMut(i32) -> Option<bool>,
+    candidates: impl IntoIterator<Item = i32>,
+) -> Option<i32> {
+    if let Some(pid) = lock_pid {
+        match matches(pid) {
+            Some(false) => {}
+            _ => return Some(pid),
         }
     }
-    None
+    candidates.into_iter().find(|pid| matches(*pid) == Some(true))
+}
+
+fn daemon_process_matches_config(
+    pid: i32,
+    target: &std::path::Path,
+    cwd: &std::path::Path,
+    fallback_home: Option<&std::path::Path>,
+) -> Option<bool> {
+    if !is_cola_process(pid) {
+        return Some(false);
+    }
+    let argv = process::cmd(pid)?;
+    if argv_subcommand(&argv).is_some() {
+        return Some(false);
+    }
+    let daemon_cwd = process::cwd(pid)?;
+    let environ = process::environ(pid);
+    let daemon_config = daemon_config_path(
+        pid,
+        Some(&argv),
+        Some(&daemon_cwd),
+        environ.as_deref(),
+        fallback_home,
+    )
+    .ok()?;
+    Some(normalize_config_path(&daemon_config, cwd) == target)
 }
 
 /// The first positional token (a subcommand) after the global options, if any.
@@ -2308,6 +2331,33 @@ mod tests {
             crate::bridge::access::AccessList::load(&cli_access).host(),
             Some("ou_cli_host"),
             "the CLI-home Access List is a different store and stays untouched"
+        );
+    }
+
+    #[test]
+    fn daemon_selection_finds_the_matching_daemon_when_the_lock_holder_differs() {
+        let mut matches = |pid: i32| match pid {
+            100 => Some(false),
+            200 => Some(true),
+            _ => None,
+        };
+        assert_eq!(
+            select_matching_daemon(Some(100), &mut matches, [300, 200]),
+            Some(200),
+            "a mismatched lock holder must not hide the daemon that owns this config"
+        );
+        assert_eq!(
+            select_matching_daemon(Some(100), |_| Some(true), [200]),
+            Some(100)
+        );
+        assert_eq!(
+            select_matching_daemon(Some(100), |_| None, [200]),
+            Some(100),
+            "an unclassifiable lock holder is kept for preflight refusal"
+        );
+        assert_eq!(
+            select_matching_daemon(None, |pid| (pid == 300).then_some(true), [200, 300]),
+            Some(300)
         );
     }
 
