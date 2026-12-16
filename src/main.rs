@@ -523,6 +523,71 @@ pub(crate) fn running_daemon_pid() -> Option<i32> {
     running_daemon_pid_at(&lock_file_path())
 }
 
+/// Find the running daemon that owns `config_path`, even when it was started
+/// with a different HOME and therefore uses a singleton lock in that HOME's
+/// `~/.cola`.
+fn running_daemon_pid_for_config(config_path: &std::path::Path) -> Option<i32> {
+    if let Some(pid) = running_daemon_pid() {
+        return Some(pid);
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let target = normalize_config_path(config_path, &cwd);
+    let fallback_home = dirs::home_dir();
+    let self_pid = std::process::id() as i32;
+    for pid in process::pids() {
+        if pid == self_pid || !is_cola_process(pid) {
+            continue;
+        }
+        let Some(argv) = process::cmd(pid) else {
+            continue;
+        };
+        if argv_subcommand(&argv).is_some() {
+            continue;
+        }
+        let daemon_cwd = process::cwd(pid);
+        let environ = process::environ(pid);
+        let Ok(daemon_config) = daemon_config_path(
+            pid,
+            Some(&argv),
+            daemon_cwd.as_deref(),
+            environ.as_deref(),
+            fallback_home.as_deref(),
+        ) else {
+            continue;
+        };
+        if normalize_config_path(&daemon_config, &cwd) == target {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// The first positional token (a subcommand) after the global options, if any.
+fn argv_subcommand(argv: &[String]) -> Option<&str> {
+    let mut index = 1;
+    while index < argv.len() {
+        let arg = &argv[index];
+        if arg == "--" {
+            return argv.get(index + 1).map(String::as_str);
+        }
+        if matches!(arg.as_str(), "--config" | "-c" | "--log-file" | "-l") {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("--config=")
+            || (arg.starts_with("-c") && arg.len() > 2)
+            || arg.starts_with("--log-file=")
+            || (arg.starts_with("-l") && arg.len() > 2)
+            || arg.starts_with('-')
+        {
+            index += 1;
+            continue;
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
 /// [`running_daemon_pid`] against an explicit lock path, so the stop decision
 /// can be tested without touching the real `~/.cola/cola.lock`.
 fn running_daemon_pid_at(lock_path: &std::path::Path) -> Option<i32> {
@@ -889,7 +954,7 @@ fn claim_reset_at<P>(
 ) -> anyhow::Result<ClaimResetOutcome> {
     if let Some(pid) = observe_running() {
         let (access_path, plan) = prepare(pid)?;
-        let cleared = reset_access_list(&access_path)?;
+        let (cleared, _guard) = reset_access_list(&access_path)?;
         return match restart(plan) {
             Ok(()) => Ok(ClaimResetOutcome {
                 cleared,
@@ -899,7 +964,7 @@ fn claim_reset_at<P>(
         };
     }
 
-    let cleared = reset_access_list(configured_access_path)?;
+    let (cleared, _initial_guard) = reset_access_list(configured_access_path)?;
     // The persisted write above is the ordering point: a daemon that could
     // have loaded the old Host acquired the lock before its load, so it is
     // visible here and is restarted or stopped; a daemon acquiring the lock
@@ -948,15 +1013,33 @@ fn claim_reset_at<P>(
             ));
         }
     };
-    let cleared = match reset_access_list(&daemon_access_path) {
-        Ok(extra) => cleared || extra,
-        Err(error) => {
-            return Err(stop_after_reset_failure(
-                pid,
-                "并发实例的访问名单重置失败",
-                &error,
-                stop_old(pid),
-            ));
+    let mut _daemon_guard = None;
+    let cleared = if same_access_path(&daemon_access_path, configured_access_path) {
+        match reset_access_list_locked(&daemon_access_path) {
+            Ok(extra) => cleared || extra,
+            Err(error) => {
+                return Err(stop_after_reset_failure(
+                    pid,
+                    "并发实例的访问名单重置失败",
+                    &error,
+                    stop_old(pid),
+                ));
+            }
+        }
+    } else {
+        match reset_access_list(&daemon_access_path) {
+            Ok((extra, guard)) => {
+                _daemon_guard = Some(guard);
+                cleared || extra
+            }
+            Err(error) => {
+                return Err(stop_after_reset_failure(
+                    pid,
+                    "并发实例的访问名单重置失败",
+                    &error,
+                    stop_old(pid),
+                ));
+            }
         }
     };
     match restart(plan) {
@@ -968,9 +1051,20 @@ fn claim_reset_at<P>(
     }
 }
 
-fn reset_access_list(path: &std::path::Path) -> anyhow::Result<bool> {
+fn same_access_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    normalize_config_path(left, &cwd) == normalize_config_path(right, &cwd)
+}
+
+fn reset_access_list(path: &std::path::Path) -> anyhow::Result<(bool, bridge::access::AccessLock)> {
+    let guard = bridge::access::AccessLock::acquire(path)?;
+    let cleared = reset_access_list_locked(path)?;
+    Ok((cleared, guard))
+}
+
+fn reset_access_list_locked(path: &std::path::Path) -> anyhow::Result<bool> {
     let mut list = bridge::access::AccessList::load(path);
-    Ok(list.reset()?)
+    Ok(list.reset_locked()?)
 }
 
 fn stop_after_reset_failure(
@@ -1177,8 +1271,12 @@ fn prepare_claim_reset_restart_for(
     configured_access_file: &std::path::Path,
 ) -> anyhow::Result<(std::path::PathBuf, PreparedRestart)> {
     ensure_daemon_uses_config(pid, &target, environ, cli_config)?;
-    let home = dirs::home_dir();
-    let access_path = config::resolve_access_file_path(cli_config, configured_access_file, home.as_deref());
+    let daemon_home = environ.and_then(home_from_environ).or_else(dirs::home_dir);
+    let access_path = config::load_with_home(cli_config, daemon_home.as_deref())
+        .map(|cfg| cfg.bridge.access_file)
+        .unwrap_or_else(|_| {
+            config::resolve_access_file_path(cli_config, configured_access_file, daemon_home.as_deref())
+        });
     let restart = prepare_restart_for(pid, target)?;
     Ok((access_path, restart))
 }
@@ -1206,14 +1304,14 @@ fn claim_reset_cli(
     configured_access_file: &std::path::Path,
     assume_yes: bool,
 ) -> anyhow::Result<()> {
-    let running = running_daemon_pid();
+    let running = running_daemon_pid_for_config(config_path);
     if !assume_yes && std::io::stdin().is_terminal() && !confirm_claim_reset(running)? {
         println!("已取消。");
         return Ok(());
     }
     let outcome = claim_reset_at(
         configured_access_file,
-        running_daemon_pid,
+        || running_daemon_pid_for_config(config_path),
         |pid| prepare_claim_reset_restart(pid, config_path, configured_access_file),
         execute_prepared_restart,
         replace_instance,
@@ -2141,6 +2239,93 @@ mod tests {
             crate::bridge::access::AccessList::load(&cli_access).host(),
             Some("ou_cli_host"),
             "the CLI-cwd Access List must be untouched"
+        );
+    }
+
+    #[test]
+    fn claim_reset_uses_the_daemons_home_for_a_default_access_file() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("cola.toml");
+        std::fs::write(&config_path, "[feishu]\napp_id=\"a\"\napp_secret=\"s\"\n").unwrap();
+        let daemon_home = root.path().join("daemon-home");
+        let cli_home = root.path().join("cli-home");
+        std::fs::create_dir_all(&daemon_home).unwrap();
+        std::fs::create_dir_all(&cli_home).unwrap();
+        let daemon_access = crate::state::StateLayout::for_home(&daemon_home).access_file();
+        let cli_access = crate::state::StateLayout::for_home(&cli_home).access_file();
+        let mut daemon_list = crate::bridge::access::AccessList::load(&daemon_access);
+        assert!(daemon_list.claim("ou_daemon_host").unwrap());
+        let mut cli_list = crate::bridge::access::AccessList::load(&cli_access);
+        assert!(cli_list.claim("ou_cli_host").unwrap());
+        let exe = std::env::current_exe().unwrap();
+        let argv = vec![
+            exe.to_string_lossy().into_owned(),
+            "--config".to_string(),
+            config_path.to_string_lossy().into_owned(),
+        ];
+        let environ = vec![format!("HOME={}", daemon_home.display())];
+        let mut restarted = false;
+        let outcome = claim_reset_at(
+            &cli_access,
+            || Some(4242),
+            |pid| {
+                prepare_claim_reset_restart_for(
+                    pid,
+                    RestartTarget {
+                        argv: Some(argv.clone()),
+                        exe: Some(exe.clone()),
+                        cwd: Some(root.path().to_path_buf()),
+                        supervisor_command: None,
+                        supervisor_owns: false,
+                    },
+                    Some(&environ),
+                    &config_path,
+                    &cli_access,
+                )
+            },
+            |_plan| {
+                restarted = true;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            ClaimResetOutcome {
+                cleared: true,
+                restarted: true,
+            }
+        );
+        assert!(restarted);
+        assert_eq!(
+            crate::bridge::access::AccessList::load(&daemon_access).host(),
+            None,
+            "the daemon-home Access List must be cleared"
+        );
+        assert_eq!(
+            crate::bridge::access::AccessList::load(&cli_access).host(),
+            Some("ou_cli_host"),
+            "the CLI-home Access List is a different store and stays untouched"
+        );
+    }
+
+    #[test]
+    fn daemon_scan_skips_cli_subcommands() {
+        let argv = |parts: &[&str]| parts.iter().map(|part| part.to_string()).collect::<Vec<_>>();
+        assert_eq!(argv_subcommand(&argv(&["cola", "claim", "reset"])), Some("claim"));
+        assert_eq!(
+            argv_subcommand(&argv(&["cola", "--config", "x.toml", "status"])),
+            Some("status")
+        );
+        assert_eq!(
+            argv_subcommand(&argv(&["cola", "--config=x.toml", "--replace"])),
+            None
+        );
+        assert_eq!(
+            argv_subcommand(&argv(&["cola", "-l", "x.log", "--replace"])),
+            None
         );
     }
 

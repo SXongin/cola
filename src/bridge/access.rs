@@ -121,6 +121,11 @@ impl AccessList {
     /// before the in-memory state flips, so a failed write leaves the list
     /// unclaimed rather than in-memory-claimed with nothing on disk.
     pub fn claim(&mut self, open_id: &str) -> crate::error::Result<bool> {
+        let _lock = AccessLock::acquire(&self.path)?;
+        self.claim_locked(open_id)
+    }
+
+    fn claim_locked(&mut self, open_id: &str) -> crate::error::Result<bool> {
         self.ensure_supported("a claim")?;
         let fresh = Self::load_read_only(&self.path);
         if let Some(declared) = fresh.unsupported_version() {
@@ -145,7 +150,13 @@ impl AccessList {
     /// Returns whether a Host was cleared. An unsupported declared version is
     /// refused untouched, and the write precedes clearing memory so a failed
     /// persist leaves the claimed state intact.
+    #[cfg(test)]
     pub fn reset(&mut self) -> crate::error::Result<bool> {
+        let _lock = AccessLock::acquire(&self.path)?;
+        self.reset_locked()
+    }
+
+    pub(crate) fn reset_locked(&mut self) -> crate::error::Result<bool> {
         self.ensure_supported("a reset")?;
         let fresh = Self::load_read_only(&self.path);
         if let Some(declared) = fresh.unsupported_version() {
@@ -183,6 +194,43 @@ impl AccessList {
         write_access_file(&self.path, host)?;
         Ok(())
     }
+}
+
+/// An exclusive OS file lock for one Access List, shared by Claim and Reset
+/// across processes. The lock file is a persistent sibling; the OS releases
+/// the lock when the process exits.
+pub(crate) struct AccessLock {
+    _file: std::fs::File,
+}
+
+impl AccessLock {
+    pub(crate) fn acquire(path: &Path) -> crate::error::Result<Self> {
+        let lock_path = access_lock_path(path);
+        if let Some(parent) = lock_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                crate::error::BridgeError::State(format!("无法锁定访问名单 {}：{error}", path.display()))
+            })?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|error| {
+                crate::error::BridgeError::State(format!("无法锁定访问名单 {}：{error}", path.display()))
+            })?;
+        file.lock().map_err(|error| {
+            crate::error::BridgeError::State(format!("无法锁定访问名单 {}：{error}", path.display()))
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
+fn access_lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    PathBuf::from(lock)
 }
 
 /// Write the current on-disk shape (ADR-0091), atomically enough for a
