@@ -912,6 +912,15 @@ fn claim_reset_at<P>(
     };
     let (daemon_access_path, plan) = match prepare(pid) {
         Ok(resolved) => resolved,
+        Err(error) if error.downcast_ref::<DaemonConfigMismatch>().is_some() => {
+            // A different config proves this is an unrelated instance: leave
+            // it running and its own Access List untouched, and report this
+            // config's reset as succeeded.
+            return Ok(ClaimResetOutcome {
+                cleared,
+                restarted: false,
+            });
+        }
         Err(error) => {
             return Err(stop_after_reset_failure(
                 pid,
@@ -1047,6 +1056,21 @@ fn normalize_config_path(path: &std::path::Path, base: &std::path::Path) -> std:
     std::fs::canonicalize(&absolute).unwrap_or(absolute)
 }
 
+/// The observed daemon is proven to load a different config file: an
+/// unrelated instance a concurrent-start path must leave running untouched.
+#[derive(Debug)]
+struct DaemonConfigMismatch {
+    message: String,
+}
+
+impl std::fmt::Display for DaemonConfigMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DaemonConfigMismatch {}
+
 /// Refuse a reset aimed at a different config than the running daemon loaded:
 /// restarting the daemon from its own argv would otherwise reload the other
 /// Access List and keep the old Host authorized.
@@ -1076,12 +1100,15 @@ fn ensure_daemon_uses_config_for(
     )?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     if normalize_config_path(cli_config, &cwd) != normalize_config_path(&daemon_path, &cwd) {
-        anyhow::bail!(
-            "`{action}` 使用配置文件 {}，但运行中的 cola (PID {pid}) 使用 {}；\
-             请使用与该实例相同的 `--config`/工作目录再试，或先 `cola stop` 再操作。",
-            cli_config.display(),
-            daemon_path.display()
-        );
+        return Err(DaemonConfigMismatch {
+            message: format!(
+                "`{action}` 使用配置文件 {}，但运行中的 cola (PID {pid}) 使用 {}；\
+                 请使用与该实例相同的 `--config`/工作目录再试，或先 `cola stop` 再操作。",
+                cli_config.display(),
+                daemon_path.display()
+            ),
+        }
+        .into());
     }
     Ok(())
 }
@@ -2277,6 +2304,82 @@ mod tests {
         assert!(!stopped, "a successful restart must not stop it");
         assert_eq!(crate::bridge::access::AccessList::load(&path).host(), None);
         let access = crate::bridge::access::Access::new(path);
+        assert_eq!(
+            access.decide(Some("ou_alice"), true, "hi"),
+            crate::bridge::access::Decision::Deny(crate::bridge::access::DenyReason::Unclaimed)
+        );
+    }
+
+    #[test]
+    fn claim_reset_leaves_an_unrelated_daemon_that_appears_during_the_reset_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let config_a = root.path().join("a.toml");
+        let config_b = root.path().join("b.toml");
+        std::fs::write(&config_a, "[feishu]\napp_id=\"a\"\napp_secret=\"s\"\n").unwrap();
+        std::fs::write(&config_b, "[feishu]\napp_id=\"b\"\napp_secret=\"s\"\n").unwrap();
+        let access_a = root.path().join("access_a.json");
+        let access_b = root.path().join("access_b.json");
+        let mut list_a = crate::bridge::access::AccessList::load(&access_a);
+        assert!(list_a.claim("ou_alice").unwrap());
+        let mut list_b = crate::bridge::access::AccessList::load(&access_b);
+        assert!(list_b.claim("ou_bob").unwrap());
+
+        let mut observations = [None, Some(4242)].into_iter();
+        let mut restarted = false;
+        let mut stopped = false;
+        let outcome = claim_reset_at(
+            &access_a,
+            || observations.next().flatten(),
+            |pid| {
+                prepare_claim_reset_restart_for(
+                    pid,
+                    RestartTarget {
+                        argv: Some(vec![
+                            "cola".to_string(),
+                            "--config".to_string(),
+                            config_b.to_string_lossy().into_owned(),
+                        ]),
+                        exe: None,
+                        cwd: Some(root.path().to_path_buf()),
+                        supervisor_command: None,
+                        supervisor_owns: false,
+                    },
+                    None,
+                    &config_a,
+                    &access_a,
+                )
+            },
+            |_prepared| {
+                restarted = true;
+                Ok(())
+            },
+            |_| {
+                stopped = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            ClaimResetOutcome {
+                cleared: true,
+                restarted: false,
+            }
+        );
+        assert!(!restarted, "an unrelated daemon must not be restarted");
+        assert!(!stopped, "an unrelated daemon must not be stopped");
+        assert_eq!(
+            crate::bridge::access::AccessList::load(&access_a).host(),
+            None,
+            "config A's Access List is reset"
+        );
+        assert_eq!(
+            crate::bridge::access::AccessList::load(&access_b).host(),
+            Some("ou_bob"),
+            "config B's Access List is untouched"
+        );
+        let access = crate::bridge::access::Access::new(access_a);
         assert_eq!(
             access.decide(Some("ou_alice"), true, "hi"),
             crate::bridge::access::Decision::Deny(crate::bridge::access::DenyReason::Unclaimed)
