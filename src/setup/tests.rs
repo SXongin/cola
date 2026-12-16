@@ -1541,7 +1541,7 @@ fn failed_restore_keeps_the_displaced_config() {
 
     assert!(error.to_string().contains("暂存"), "{error}");
     assert_eq!(
-        std::fs::read_to_string(displaced.to_path_buf()).unwrap(),
+        std::fs::read_to_string(&displaced).unwrap(),
         "concurrent edit",
         "a failed restore must preserve the moved config bytes"
     );
