@@ -148,21 +148,84 @@ pub(crate) fn write_if_source_unchanged(
     source: Option<&str>,
     merged: &[u8],
 ) -> anyhow::Result<bool> {
-    let current = match std::fs::read(path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => anyhow::bail!("读取配置 {} 失败：{error}", path.display()),
+    let result = match source {
+        None => write_if_absent(path, merged),
+        Some(source) => replace_if_source_unchanged(path, source.as_bytes(), merged),
     };
-    let unchanged = match (source, current.as_deref()) {
-        (Some(source), Some(current)) => source.as_bytes() == current,
-        (None, None) => true,
-        _ => false,
+    result.map_err(|error| anyhow::anyhow!("写入配置 {} 失败：{error}", path.display()))
+}
+
+fn prepare_temp(target: &Path, data: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".cola.toml.")
+        .tempfile_in(parent)?;
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(temp)
+}
+
+fn write_if_absent(path: &Path, merged: &[u8]) -> std::io::Result<bool> {
+    let target = replace_target(path);
+    let temp = prepare_temp(&target, merged)?;
+    match temp.persist_noclobber(&target) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.error),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn replace_if_source_unchanged(path: &Path, source: &[u8], merged: &[u8]) -> std::io::Result<bool> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    let target = replace_target(path);
+    let temp = prepare_temp(&target, merged)?;
+    let temp_path = temp.into_temp_path();
+    let temp_ref: &Path = temp_path.as_ref();
+    let exchange = || {
+        renameat_with(CWD, temp_ref, CWD, &target, RenameFlags::EXCHANGE)
+            .map_err(|error| std::io::Error::from_raw_os_error(error.raw_os_error()))
     };
-    if !unchanged {
+    match exchange() {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let previous = std::fs::read(&temp_path)?;
+    if previous != source {
+        if std::fs::read(&target).ok().as_deref() == Some(merged) {
+            exchange()?;
+        }
         return Ok(false);
     }
-    write_0600_atomic(path, merged)
-        .map_err(|error| anyhow::anyhow!("写入配置 {} 失败：{error}", path.display()))?;
+    match std::fs::read(&target) {
+        Ok(current) if current == merged => Ok(true),
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn replace_if_source_unchanged(path: &Path, source: &[u8], merged: &[u8]) -> std::io::Result<bool> {
+    match std::fs::read(path) {
+        Ok(current) if current == source => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    write_atomic(path, merged, Some(0o600))?;
     Ok(true)
 }
 
@@ -1148,10 +1211,6 @@ fn toml_string(value: &str) -> String {
     }
     out.push('"');
     out
-}
-
-fn write_0600_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    write_atomic(path, data, Some(0o600))
 }
 
 fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<()> {
