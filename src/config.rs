@@ -3,14 +3,27 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub fn load(path: &Path) -> anyhow::Result<Config> {
+    let home = dirs::home_dir();
+    load_with_home(path, home.as_deref())
+}
+
+/// Load `path` resolving a `~` Access List path against an explicit home, so
+/// a daemon's own environment can be matched to what it actually loaded.
+pub(crate) fn load_with_home(path: &Path, home: Option<&Path>) -> anyhow::Result<Config> {
     let content = std::fs::read_to_string(path)?;
     // Report only the parser's message, never its source-line snippet: a
     // malformed line may contain `app_secret`, and an error message must not
     // echo it.
     let mut cfg = toml::from_str::<Config>(&content)
         .map_err(|error| anyhow::anyhow!("TOML 解析失败：{}", error.message()))?;
-    let home = dirs::home_dir();
-    cfg.bridge.access_file = resolve_access_file_path(path, &cfg.bridge.access_file, home.as_deref());
+    let has_explicit_access_file = toml::from_str::<toml::Value>(&content)
+        .ok()
+        .and_then(|value| value.get("bridge")?.get("access_file").map(|_| ()))
+        .is_some();
+    if !has_explicit_access_file && let Some(home) = home {
+        cfg.bridge.access_file = crate::state::StateLayout::for_home(home).access_file();
+    }
+    cfg.bridge.access_file = resolve_access_file_path(path, &cfg.bridge.access_file, home);
     Ok(cfg)
 }
 
@@ -1248,6 +1261,21 @@ mod tests {
             .join("state/access.json");
         assert_eq!(cfg.bridge.access_file, expected);
         assert!(cfg.bridge.access_file.is_absolute());
+    }
+
+    #[test]
+    fn load_with_home_uses_that_homes_default_access_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cola.toml");
+        let home = dir.path().join("other-home");
+        std::fs::write(&path, "[feishu]\napp_id = \"cli_abc\"\napp_secret = \"s3cr3t\"\n").unwrap();
+
+        let cfg = load_with_home(&path, Some(&home)).unwrap();
+
+        assert_eq!(
+            cfg.bridge.access_file,
+            crate::state::StateLayout::for_home(&home).access_file()
+        );
     }
 
     #[test]
