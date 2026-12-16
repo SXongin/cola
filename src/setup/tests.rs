@@ -1465,6 +1465,26 @@ async fn failed_host_persist_removes_a_newly_created_config() {
 }
 
 #[test]
+fn write_if_source_unchanged_refuses_a_concurrently_edited_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cola.toml");
+    let source = "[feishu]\napp_id = \"cli_old\"\napp_secret = \"old-secret\"\n";
+    std::fs::write(&path, source).unwrap();
+    let external = "[feishu]\napp_id = \"cli_old\"\napp_secret = \"old-secret\"\n# external edit\n";
+    std::fs::write(&path, external).unwrap();
+
+    let wrote = config::write_if_source_unchanged(
+        &path,
+        Some(source),
+        b"[feishu]\napp_id = \"cli_new\"\napp_secret = \"new-secret\"\n",
+    )
+    .unwrap();
+
+    assert!(!wrote, "a changed source must not be overwritten");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+}
+
+#[test]
 fn rollback_leaves_an_externally_replaced_config_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cola.toml");

@@ -115,26 +115,55 @@ pub(crate) fn write_credentials(path: &Path, app_id: &str, app_secret: &str) -> 
     if let ConfigState::Malformed(detail) = inspect(path) {
         anyhow::bail!("{}", malformed_message(path, &detail));
     }
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => Some(content),
+    for _ in 0..4 {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => Some(content),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => anyhow::bail!("读取配置 {} 失败：{error}", path.display()),
+        };
+        let merged = merge_credentials(content.as_deref(), app_id, app_secret);
+        match inspect_content(&merged) {
+            Ok(ConfigState::Existing(creds)) if creds.app_id == app_id && creds.app_secret == app_secret => {}
+            Ok(_) => anyhow::bail!(
+                "{}",
+                merge_refusal_message(path, "合并后的配置未包含预期的飞书凭证")
+            ),
+            Err(detail) => anyhow::bail!(
+                "{}",
+                merge_refusal_message(path, &format!("合并后的配置校验失败：{detail}"))
+            ),
+        }
+        if write_if_source_unchanged(path, content.as_deref(), merged.as_bytes())? {
+            return Ok(merged);
+        }
+    }
+    anyhow::bail!(
+        "配置文件 {} 在写入期间被其他进程持续修改；为避免覆盖，本次未改写配置，请稍后重试。",
+        path.display()
+    )
+}
+
+pub(crate) fn write_if_source_unchanged(
+    path: &Path,
+    source: Option<&str>,
+    merged: &[u8],
+) -> anyhow::Result<bool> {
+    let current = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => anyhow::bail!("读取配置 {} 失败：{error}", path.display()),
     };
-    let merged = merge_credentials(content.as_deref(), app_id, app_secret);
-    match inspect_content(&merged) {
-        Ok(ConfigState::Existing(creds)) if creds.app_id == app_id && creds.app_secret == app_secret => {}
-        Ok(_) => anyhow::bail!(
-            "{}",
-            merge_refusal_message(path, "合并后的配置未包含预期的飞书凭证")
-        ),
-        Err(detail) => anyhow::bail!(
-            "{}",
-            merge_refusal_message(path, &format!("合并后的配置校验失败：{detail}"))
-        ),
+    let unchanged = match (source, current.as_deref()) {
+        (Some(source), Some(current)) => source.as_bytes() == current,
+        (None, None) => true,
+        _ => false,
+    };
+    if !unchanged {
+        return Ok(false);
     }
-    write_0600_atomic(path, merged.as_bytes())
+    write_0600_atomic(path, merged)
         .map_err(|error| anyhow::anyhow!("写入配置 {} 失败：{error}", path.display()))?;
-    Ok(merged)
+    Ok(true)
 }
 
 /// A snapshot of the config file before setup writes credentials, so a later
