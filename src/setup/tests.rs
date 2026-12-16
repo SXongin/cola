@@ -1304,18 +1304,19 @@ async fn setup_update_refuses_a_rotated_secret_without_mutating_config_or_host()
 }
 
 #[test]
-fn setup_claim_resolves_a_relative_access_file_against_the_daemon_cwd() {
+fn setup_claim_anchors_a_relative_access_file_at_the_config_dir() {
     use crate::feishu::device_flow::UserInfo;
 
     let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().join("config");
     let daemon_cwd = dir.path().join("daemon");
     let cli_cwd = dir.path().join("cli");
-    for cwd in [&daemon_cwd, &cli_cwd] {
+    for cwd in [&config_dir, &daemon_cwd, &cli_cwd] {
         std::fs::create_dir_all(cwd.join("state")).unwrap();
     }
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let config_path = dir.path().join("shared-cola.toml");
+    let config_path = config_dir.join("shared-cola.toml");
     std::fs::write(
         &config_path,
         "[feishu]\napp_id = \"cli_existing\"\napp_secret = \"s\"\n[bridge]\naccess_file = \"state/access.json\"\n",
@@ -1323,11 +1324,16 @@ fn setup_claim_resolves_a_relative_access_file_against_the_daemon_cwd() {
     .unwrap();
     let paths = SetupPaths::new(config_path, home);
     let configured = config::access_file_path(&paths.config_path, &paths.home);
-    assert_eq!(configured, std::path::PathBuf::from("state/access.json"));
-    let resolved = super::resolve_claim_access_path_for(&configured, Some(&daemon_cwd));
-    assert_eq!(resolved, daemon_cwd.join("state/access.json"));
+    let config_access = std::fs::canonicalize(&config_dir)
+        .unwrap()
+        .join("state/access.json");
+    assert_eq!(configured, config_access);
+    assert!(configured.is_absolute());
 
+    let daemon_access = daemon_cwd.join("state/access.json");
     let cli_access = cli_cwd.join("state/access.json");
+    let mut daemon_list = crate::bridge::access::AccessList::load(&daemon_access);
+    assert!(daemon_list.claim("ou_daemon").unwrap());
     let mut cli_list = crate::bridge::access::AccessList::load(&cli_access);
     assert!(cli_list.claim("ou_cli").unwrap());
 
@@ -1336,17 +1342,23 @@ fn setup_claim_resolves_a_relative_access_file_against_the_daemon_cwd() {
         tenant_brand: Some("feishu".to_string()),
     };
     let mut confirm = |_prompt: &str| Ok(true);
-    let plan = super::plan_host_claim(&resolved, Some(&scanner), true, &mut confirm).unwrap();
-    let outcome = super::apply_host_claim(&resolved, plan).unwrap();
+    let plan = super::plan_host_claim(&configured, Some(&scanner), true, &mut confirm).unwrap();
+    let outcome = super::apply_host_claim(&configured, plan).unwrap();
 
     assert_eq!(outcome, HostClaimOutcome::Claimed("ou_scan".to_string()));
-    let daemon_list = crate::bridge::access::AccessList::load_read_only(&resolved);
-    assert_eq!(daemon_list.host(), Some("ou_scan"));
+    let config_list = crate::bridge::access::AccessList::load_read_only(&configured);
+    assert_eq!(config_list.host(), Some("ou_scan"));
+    let daemon_list = crate::bridge::access::AccessList::load_read_only(&daemon_access);
+    assert_eq!(
+        daemon_list.host(),
+        Some("ou_daemon"),
+        "the daemon-cwd Access List must stay untouched"
+    );
     let cli_list = crate::bridge::access::AccessList::load_read_only(&cli_access);
     assert_eq!(
         cli_list.host(),
         Some("ou_cli"),
-        "the CLI-side Access List must stay untouched"
+        "the CLI-cwd Access List must stay untouched"
     );
 }
 

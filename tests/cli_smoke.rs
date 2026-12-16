@@ -221,3 +221,70 @@ fn bare_cola_refuses_a_malformed_config_without_rewriting_it() {
     assert!(combined.contains("cola config validate"), "{combined}");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), raw);
 }
+
+/// Ticket #1386: with no daemon running, `cola claim reset` resolves a
+/// relative `[bridge] access_file` against the config file's directory from
+/// any process cwd, so a later normal start from another cwd sees it unclaimed.
+#[cfg(unix)]
+#[test]
+fn claim_reset_anchors_a_relative_access_file_at_the_config_dir_from_any_cwd() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config_dir = tmp.path().join("config");
+    let reset_cwd = tmp.path().join("reset-cwd");
+    let later_cwd = tmp.path().join("later-cwd");
+    let home = tmp.path().join("home");
+    for dir in [&config_dir, &reset_cwd, &later_cwd, &home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let config = config_dir.join("cola.toml");
+    std::fs::write(
+        &config,
+        "[feishu]\napp_id = \"cli_a\"\napp_secret = \"s\"\n[bridge]\naccess_file = \"state/access.json\"\n",
+    )
+    .unwrap();
+    let config_access = config_dir.join("state/access.json");
+    std::fs::create_dir_all(config_access.parent().unwrap()).unwrap();
+    std::fs::write(&config_access, r#"{"version":1,"host":"ou_host"}"#).unwrap();
+    let old_cwd_access = reset_cwd.join("state/access.json");
+    std::fs::create_dir_all(old_cwd_access.parent().unwrap()).unwrap();
+    std::fs::write(&old_cwd_access, r#"{"version":1,"host":"ou_old_cwd"}"#).unwrap();
+
+    let run_reset = |cwd: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_cola"))
+            .current_dir(cwd)
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .args(["--config", config.to_str().unwrap(), "claim", "reset", "-y"])
+            .output()
+            .expect("run the cola binary")
+    };
+
+    let first = run_reset(&reset_cwd);
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "reset must succeed: {stdout}\n{stderr}");
+    assert!(stdout.contains("已重置"), "the reset is reported: {stdout}");
+    let after_reset = std::fs::read_to_string(&config_access).unwrap();
+    assert!(
+        after_reset.contains("\"host\": null"),
+        "the config-dir Access List is unclaimed: {after_reset}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&old_cwd_access).unwrap(),
+        r#"{"version":1,"host":"ou_old_cwd"}"#,
+        "the old CLI-cwd Access List is untouched"
+    );
+
+    let later = run_reset(&later_cwd);
+    let stdout = String::from_utf8_lossy(&later.stdout);
+    let stderr = String::from_utf8_lossy(&later.stderr);
+    assert!(
+        later.status.success(),
+        "second reset must succeed: {stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("已是未认领"),
+        "the later cwd sees the same config-dir file unclaimed: {stdout}"
+    );
+}

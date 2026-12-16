@@ -1039,20 +1039,21 @@ fn replace_target(path: &Path) -> PathBuf {
 }
 
 /// Resolve the Access List path from the config file's `[bridge] access_file`,
-/// falling back to the home layout's default when the key is absent.
+/// falling back to the home layout's default when the key is absent, and
+/// anchoring a relative value at the config file's directory.
 pub(crate) fn access_file_path(config_path: &Path, home: &Path) -> PathBuf {
     let fallback = crate::state::StateLayout::for_home(home).access_file();
-    let Ok(content) = std::fs::read_to_string(config_path) else {
-        return fallback;
-    };
-    let Ok(table) = content.parse::<toml::Table>() else {
-        return fallback;
-    };
-    table
-        .get("bridge")
-        .and_then(|bridge| bridge.get("access_file"))
-        .and_then(|value| value.as_str())
-        .filter(|path| !path.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or(fallback)
+    let configured = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|content| content.parse::<toml::Table>().ok())
+        .and_then(|table| {
+            table
+                .get("bridge")
+                .and_then(|bridge| bridge.get("access_file"))
+                .and_then(|value| value.as_str())
+                .filter(|path| !path.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or(fallback);
+    crate::config::resolve_access_file_path(config_path, &configured, Some(home))
 }

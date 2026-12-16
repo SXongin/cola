@@ -872,13 +872,14 @@ struct ClaimResetOutcome {
 /// a daemon holds the lock, restart it through the existing restart mechanism
 /// so the replacement starts unclaimed and prints a fresh Claim Code. Without a
 /// running daemon the next normal start prints it. The running instance's
-/// config match, working directory, and restart viability are preflighted
-/// BEFORE the Access List is touched, and that preflight supplies the access
-/// path resolved against the daemon's cwd rather than the CLI's. If the restart
-/// fails AFTER the disk reset, the old daemon is terminated so it cannot keep
-/// serving the old in-memory Host against an unclaimed disk. A daemon that
-/// appears concurrently with the reset is observed after the write and
-/// restarted or stopped, closing the startup race.
+/// config match and restart viability are preflighted BEFORE the Access List is
+/// touched. A relative `access_file` is already anchored at the config file's
+/// directory by [`config::load`] / [`config::resolve_access_file_path`], so no
+/// process cwd is consulted. If the restart fails AFTER the disk reset, the old
+/// daemon is terminated so it cannot keep serving the old in-memory Host
+/// against an unclaimed disk. A daemon that appears concurrently with the reset
+/// is observed after the write and restarted or stopped, closing the startup
+/// race.
 fn claim_reset_at<P>(
     configured_access_path: &std::path::Path,
     mut observe_running: impl FnMut() -> Option<i32>,
@@ -898,14 +899,6 @@ fn claim_reset_at<P>(
         };
     }
 
-    if !configured_access_path.is_absolute() {
-        anyhow::bail!(
-            "`cola claim reset` 需要 `[bridge] access_file` 为绝对路径（当前为 {}）：\
-             没有运行中的 cola 可以确定相对路径的基准目录，拒绝按 CLI 工作目录修改访问名单。\
-             请改用绝对路径的 `access_file`，或先启动 cola 再运行重置。",
-            configured_access_path.display()
-        );
-    }
     let cleared = reset_access_list(configured_access_path)?;
     // The persisted write above is the ordering point: a daemon that could
     // have loaded the old Host acquired the lock before its load, so it is
@@ -1093,32 +1086,9 @@ fn ensure_daemon_uses_config_for(
     Ok(())
 }
 
-/// Resolve a running daemon's working directory for a command that must agree
-/// with that daemon about a relative path, after proving it loaded `cli_config`.
-pub(crate) fn daemon_cwd_using_config(
-    pid: i32,
-    cli_config: &std::path::Path,
-    action: &str,
-) -> anyhow::Result<std::path::PathBuf> {
-    let target = read_restart_target(pid);
-    let cwd = require_daemon_cwd(pid, &target)?;
-    let environ = process::environ(pid);
-    ensure_daemon_uses_config_for(pid, &target, environ.as_deref(), cli_config, action)?;
-    Ok(cwd)
-}
-
-fn require_daemon_cwd(pid: i32, target: &RestartTarget) -> anyhow::Result<std::path::PathBuf> {
-    target.cwd.clone().ok_or_else(|| {
-        anyhow::anyhow!(
-            "无法读取运行中 cola (PID {pid}) 的工作目录，无法确定相对路径的基准；请先 `cola stop` 再操作。"
-        )
-    })
-}
-
-/// Preflight a running daemon for `claim reset`: resolve the config identity,
-/// resolve a relative Access List against the daemon's OWN working directory
-/// (never the CLI's), and preflight the restart plan. Any failure returns
-/// before the Access List is touched.
+/// Preflight a running daemon for `claim reset`: prove the config identity and
+/// resolve the config-dir-anchored Access List path, then preflight the restart
+/// plan. Any failure returns before the Access List is touched.
 fn prepare_claim_reset_restart(
     pid: i32,
     cli_config: &std::path::Path,
@@ -1142,13 +1112,9 @@ fn prepare_claim_reset_restart_for(
     cli_config: &std::path::Path,
     configured_access_file: &std::path::Path,
 ) -> anyhow::Result<(std::path::PathBuf, PreparedRestart)> {
-    let daemon_cwd = require_daemon_cwd(pid, &target)?;
     ensure_daemon_uses_config(pid, &target, environ, cli_config)?;
-    let access_path = if configured_access_file.is_absolute() {
-        configured_access_file.to_path_buf()
-    } else {
-        daemon_cwd.join(configured_access_file)
-    };
+    let home = dirs::home_dir();
+    let access_path = config::resolve_access_file_path(cli_config, configured_access_file, home.as_deref());
     let restart = prepare_restart_for(pid, target)?;
     Ok((access_path, restart))
 }
@@ -1774,10 +1740,6 @@ mod tests {
     fn claim_reset_does_not_restart_when_no_daemon_runs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("access.json");
-        assert!(
-            path.is_absolute(),
-            "the no-daemon fixture uses an absolute access_file"
-        );
         let mut list = crate::bridge::access::AccessList::load(&path);
         assert!(list.claim("ou_alice").unwrap());
 
@@ -1822,21 +1784,44 @@ mod tests {
     }
 
     #[test]
-    fn claim_reset_refuses_a_relative_access_file_without_a_running_daemon() {
-        let relative = std::path::PathBuf::from(format!(
-            "claim-reset-relative-{}/state/access.json",
-            std::process::id()
-        ));
-        let cli_path = relative.clone();
+    fn claim_reset_resets_a_config_dir_relative_access_file_without_a_daemon() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let old_cli_cwd = root.path().join("cli");
+        for dir in [&config_dir, &old_cli_cwd] {
+            std::fs::create_dir_all(dir.join("state")).unwrap();
+        }
+        let config_path = config_dir.join("cola.toml");
+        std::fs::write(
+            &config_path,
+            "[feishu]\napp_id=\"a\"\napp_secret=\"s\"\n[bridge]\naccess_file=\"state/access.json\"\n",
+        )
+        .unwrap();
+        let config_access = std::fs::canonicalize(&config_dir)
+            .unwrap()
+            .join("state/access.json");
+        let mut config_list = crate::bridge::access::AccessList::load(&config_access);
+        assert!(config_list.claim("ou_config_host").unwrap());
+        let old_cli_access = old_cli_cwd.join("state/access.json");
+        let mut old_cli_list = crate::bridge::access::AccessList::load(&old_cli_access);
+        assert!(old_cli_list.claim("ou_cli_host").unwrap());
+
+        let configured = config::load(&config_path).unwrap().bridge.access_file;
+        assert_eq!(configured, config_access);
+        assert!(
+            configured.is_absolute(),
+            "a relative access_file must be anchored to an absolute config-dir path"
+        );
+
         let mut prepared = false;
         let mut restarted = false;
         let mut stopped = false;
-        let error = claim_reset_at(
-            &relative,
+        let outcome = claim_reset_at(
+            &configured,
             || None,
             |_| -> anyhow::Result<(std::path::PathBuf, ())> {
                 prepared = true;
-                Ok((relative.clone(), ()))
+                Ok((configured.clone(), ()))
             },
             |()| {
                 restarted = true;
@@ -1847,23 +1832,32 @@ mod tests {
                 Ok(())
             },
         )
-        .expect_err("a relative access_file without a daemon must be refused");
+        .unwrap();
 
-        let message = error.to_string();
-        assert!(
-            message.contains("绝对路径"),
-            "the refusal asks for an absolute access_file: {message}"
+        assert_eq!(
+            outcome,
+            ClaimResetOutcome {
+                cleared: true,
+                restarted: false,
+            }
         );
-        assert!(
-            message.contains("state/access.json"),
-            "the refusal names the configured path: {message}"
+        assert!(!prepared, "without a daemon there is no preflight");
+        assert!(!restarted, "without a daemon there is no restart");
+        assert!(!stopped, "without a daemon there is no old instance to stop");
+        let reloaded = config::load(&config_path).unwrap().bridge.access_file;
+        assert_eq!(
+            reloaded, config_access,
+            "a later load from any cwd sees the same config-dir anchored path"
         );
-        assert!(!prepared, "refusal must happen before preflight");
-        assert!(!restarted, "a refused reset must not restart");
-        assert!(!stopped, "a refused reset must not stop anything");
-        assert!(
-            !cli_path.exists(),
-            "the CLI-cwd-relative path must not be created or modified"
+        assert_eq!(
+            crate::bridge::access::AccessList::load(&reloaded).host(),
+            None,
+            "the next start from any cwd loads the unclaimed Access List"
+        );
+        assert_eq!(
+            crate::bridge::access::AccessList::load(&old_cli_access).host(),
+            Some("ou_cli_host"),
+            "the old CLI-cwd Access List must be untouched"
         );
     }
 
@@ -1989,29 +1983,38 @@ mod tests {
             .expect("the daemon's own config is accepted");
     }
 
-    /// Critical finding: a relative `access_file` must resolve against the
-    /// running daemon's working directory, not the reset CLI's, so the daemon's
-    /// Access List is the one cleared and the successor reloads it unclaimed.
+    /// A relative `access_file` resolves against the config file's directory,
+    /// not the running daemon's cwd nor the reset CLI's: all consumers target
+    /// the same config-dir file from any process cwd.
     #[test]
-    fn claim_reset_resolves_a_relative_access_file_against_the_daemon_cwd() {
+    fn claim_reset_resolves_a_relative_access_file_against_the_config_dir() {
         let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
         let daemon_cwd = root.path().join("srv/cola");
         let cli_cwd = root.path().join("tmp");
-        for dir in [&daemon_cwd, &cli_cwd] {
+        for dir in [&config_dir, &daemon_cwd, &cli_cwd] {
             std::fs::create_dir_all(dir.join("state")).unwrap();
         }
-        let config_path = root.path().join("cola.toml");
+        let config_path = config_dir.join("cola.toml");
         std::fs::write(
             &config_path,
             "[feishu]\napp_id=\"a\"\napp_secret=\"s\"\n[bridge]\naccess_file=\"state/access.json\"\n",
         )
         .unwrap();
+        let config_access = std::fs::canonicalize(&config_dir)
+            .unwrap()
+            .join("state/access.json");
         let daemon_access = daemon_cwd.join("state/access.json");
         let cli_access = cli_cwd.join("state/access.json");
+        let mut config_list = crate::bridge::access::AccessList::load(&config_access);
+        assert!(config_list.claim("ou_config_host").unwrap());
         let mut daemon_list = crate::bridge::access::AccessList::load(&daemon_access);
         assert!(daemon_list.claim("ou_daemon_host").unwrap());
         let mut cli_list = crate::bridge::access::AccessList::load(&cli_access);
         assert!(cli_list.claim("ou_cli_host").unwrap());
+
+        let configured = config::load(&config_path).unwrap().bridge.access_file;
+        assert_eq!(configured, config_access);
 
         let exe = std::env::current_exe().unwrap();
         let argv = vec![
@@ -2039,8 +2042,8 @@ mod tests {
                     &relative,
                 )?;
                 assert_eq!(
-                    access_path, daemon_access,
-                    "a relative access_file must resolve against the daemon cwd"
+                    access_path, config_access,
+                    "a relative access_file must resolve against the config directory"
                 );
                 Ok((access_path, plan))
             },
@@ -2061,14 +2064,19 @@ mod tests {
         );
         assert!(restarted);
         assert_eq!(
-            crate::bridge::access::AccessList::load(&daemon_access).host(),
+            crate::bridge::access::AccessList::load(&config_access).host(),
             None,
-            "the daemon-side Access List must be the one reset"
+            "the config-dir Access List must be the one reset"
+        );
+        assert_eq!(
+            crate::bridge::access::AccessList::load(&daemon_access).host(),
+            Some("ou_daemon_host"),
+            "the daemon-cwd Access List must be untouched"
         );
         assert_eq!(
             crate::bridge::access::AccessList::load(&cli_access).host(),
             Some("ou_cli_host"),
-            "the CLI-cwd-side Access List must be untouched"
+            "the CLI-cwd Access List must be untouched"
         );
     }
 
