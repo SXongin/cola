@@ -1063,7 +1063,7 @@ fn reset_access_list(path: &std::path::Path) -> anyhow::Result<(bool, bridge::ac
 }
 
 fn reset_access_list_locked(path: &std::path::Path) -> anyhow::Result<bool> {
-    let mut list = bridge::access::AccessList::load(path);
+    let mut list = bridge::access::AccessList::load_read_only(path);
     Ok(list.reset_locked()?)
 }
 

@@ -92,9 +92,42 @@ impl AccessList {
         };
         if legacy && migrate {
             // The one eager rewrite (ADR-0091), atomic so a crash cannot
-            // truncate the Host entry to an unclaimed file.
-            if let Err(error) = write_access_file(&list.path, list.host.as_deref()) {
-                tracing::warn!("access list: could not migrate {}: {error}", list.path.display());
+            // truncate the Host entry to an unclaimed file. Re-read under the
+            // update lock: a reset or claim that completed after our first
+            // read must not be overwritten by this stale snapshot.
+            match AccessLock::acquire(path) {
+                Ok(_lock) => {
+                    let current_raw = std::fs::read_to_string(path).ok();
+                    let current_value = current_raw
+                        .as_deref()
+                        .and_then(|data| serde_json::from_str::<serde_json::Value>(data).ok());
+                    let still_legacy =
+                        current_raw
+                            .as_deref()
+                            .zip(current_value.as_ref())
+                            .is_some_and(|(raw, value)| {
+                                matches!(
+                                    crate::bridge::sidecar::classify_raw_version(raw, value),
+                                    crate::bridge::sidecar::DeclaredVersion::Legacy
+                                        | crate::bridge::sidecar::DeclaredVersion::Previous
+                                )
+                            });
+                    if still_legacy {
+                        let current_host = current_value
+                            .as_ref()
+                            .and_then(|value| serde_json::from_value::<AccessFile>(value.clone()).ok())
+                            .and_then(|file| file.host);
+                        if let Err(error) = write_access_file(&list.path, current_host.as_deref()) {
+                            tracing::warn!("access list: could not migrate {}: {error}", list.path.display());
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "access list: could not lock {} for migration: {error}",
+                        path.display()
+                    );
+                }
             }
         }
         list
