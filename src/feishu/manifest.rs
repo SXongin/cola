@@ -60,6 +60,14 @@ pub(crate) const EVENTS: &[&str] = &[RECEIVE_MESSAGE_EVENT];
 
 pub(crate) const CALLBACKS: &[&str] = &[CARD_ACTION_CALLBACK];
 
+/// Deep link to the app's permission/console page, where a tenant admin can
+/// grant scopes or enable the bot capability. Lark international tenants use
+/// `https://open.larksuite.com/app/{app_id}/auth`; the read-back APIs do not
+/// carry a tenant brand, so callers link to the Feishu console.
+pub(crate) fn console_app_url(app_id: &str) -> String {
+    format!("https://open.feishu.cn/app/{app_id}/auth")
+}
+
 pub(crate) fn required_scopes() -> impl Iterator<Item = &'static str> {
     SCOPES
         .iter()

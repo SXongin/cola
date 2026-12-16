@@ -213,8 +213,10 @@ impl ConfigBackup {
 /// An exclusive OS advisory lock around the final setup config commit so two
 /// `cola setup` invocations cannot race their baseline check and write. The
 /// lock file is persistent: the OS releases the lock on process death, so
-/// stale PID bytes never grant or block a takeover, and the PID is only a
-/// diagnostic while another live holder answers `WouldBlock`.
+/// stale bytes never grant or block a takeover. The holder PID lives in an
+/// unlocked companion file (`<config>.setup.lock.owner`) because Windows
+/// byte-range locks prevent a contending process from reading the locked file;
+/// the PID is only a diagnostic while another live holder answers `WouldBlock`.
 #[derive(Debug)]
 pub(crate) struct SetupLock {
     file: std::fs::File,
@@ -229,15 +231,14 @@ impl SetupLock {
         config_path: &Path,
         write_owner: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
     ) -> anyhow::Result<Self> {
-        let mut lock_name = config_path.as_os_str().to_os_string();
-        lock_name.push(".setup.lock");
-        let lock_path = PathBuf::from(lock_name);
+        let lock_path = companion_path(config_path, ".setup.lock");
+        let owner_path = companion_path(config_path, ".setup.lock.owner");
         if let Some(parent) = lock_path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -246,7 +247,7 @@ impl SetupLock {
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
-                let owner = std::fs::read_to_string(&lock_path)
+                let owner = std::fs::read_to_string(&owner_path)
                     .ok()
                     .and_then(|text| text.trim().parse::<i32>().ok());
                 let holder = owner.map(|pid| format!("（PID {pid}）")).unwrap_or_default();
@@ -260,9 +261,7 @@ impl SetupLock {
         // The OS lock is the authority; PID bytes are best-effort diagnostics.
         // Clear partial or unparseable bytes on failure instead of treating a
         // write error as a setup failure that would strand the lock.
-        if write_owner(&mut file).is_err() {
-            let _ = file.set_len(0);
-        }
+        write_owner_best_effort(&owner_path, write_owner);
         Ok(Self { file })
     }
 }
@@ -270,6 +269,29 @@ impl SetupLock {
 impl Drop for SetupLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
+    }
+}
+
+fn companion_path(config_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = config_path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn write_owner_best_effort(
+    owner_path: &Path,
+    write_owner: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) {
+    let Ok(mut owner) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(owner_path)
+    else {
+        return;
+    };
+    if write_owner(&mut owner).is_err() {
+        let _ = owner.set_len(0);
     }
 }
 
