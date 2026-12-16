@@ -111,7 +111,7 @@ fn merge_refusal_message(path: &Path, detail: &str) -> String {
 /// Write `app_id` / `app_secret` into `path`, preserving everything else.
 /// An existing malformed config is refused before any write, and the merged
 /// output is re-validated through the same parser/schema before it lands.
-pub(crate) fn write_credentials(path: &Path, app_id: &str, app_secret: &str) -> anyhow::Result<()> {
+pub(crate) fn write_credentials(path: &Path, app_id: &str, app_secret: &str) -> anyhow::Result<String> {
     if let ConfigState::Malformed(detail) = inspect(path) {
         anyhow::bail!("{}", malformed_message(path, &detail));
     }
@@ -133,7 +133,8 @@ pub(crate) fn write_credentials(path: &Path, app_id: &str, app_secret: &str) -> 
         ),
     }
     write_0600_atomic(path, merged.as_bytes())
-        .map_err(|error| anyhow::anyhow!("写入配置 {} 失败：{error}", path.display()))
+        .map_err(|error| anyhow::anyhow!("写入配置 {} 失败：{error}", path.display()))?;
+    Ok(merged)
 }
 
 /// A snapshot of the config file before setup writes credentials, so a later
@@ -192,21 +193,33 @@ impl ConfigBackup {
         }
     }
 
-    pub(crate) fn restore(&self) -> std::io::Result<()> {
+    /// Restore the prior config only if the current file is exactly what this
+    /// setup wrote. An external writer that replaced the file in the meantime
+    /// must not have its file deleted or overwritten.
+    pub(crate) fn restore_if_matches(&self, written: &[u8]) -> std::io::Result<bool> {
+        let current = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if current != written {
+            return Ok(false);
+        }
         match &self.prior {
             Some(snapshot) => {
                 #[cfg(unix)]
                 let mode = Some(snapshot.mode);
                 #[cfg(not(unix))]
                 let mode = None;
-                write_atomic(&self.path, &snapshot.bytes, mode)
+                write_atomic(&self.path, &snapshot.bytes, mode)?;
             }
             None => match std::fs::remove_file(&self.path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             },
         }
+        Ok(true)
     }
 }
 

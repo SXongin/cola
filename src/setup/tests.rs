@@ -1464,6 +1464,22 @@ async fn failed_host_persist_removes_a_newly_created_config() {
     assert!(access_path.is_dir(), "the Host path stays untouched");
 }
 
+#[test]
+fn rollback_leaves_an_externally_replaced_config_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cola.toml");
+    let backup = config::backup(&path).unwrap();
+    let written = config::write_credentials(&path, "cli_new", "secret-new").unwrap();
+    let external = "[feishu]\napp_id = \"cli_external\"\napp_secret = \"external-secret\"\n";
+    std::fs::write(&path, external).unwrap();
+
+    let error =
+        super::restore_config_after_failure(&backup, &path, &written, "未能持久化机主认领（模拟失败）");
+
+    assert!(error.to_string().contains("已被其他进程修改"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+}
+
 fn setup_lock_path(config_path: &std::path::Path) -> std::path::PathBuf {
     let mut path = config_path.as_os_str().to_os_string();
     path.push(".setup.lock");
