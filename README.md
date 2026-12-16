@@ -82,12 +82,13 @@ guide](docs/user-guide.md#install) explains each choice in detail.
 ### 2. Run cola and scan
 
 ```bash
-cola setup
+cola
 ```
 
-On an interactive terminal, running bare `cola` with no valid config also
-starts setup and continues into normal startup after it succeeds. `cola setup`
-runs Feishu's Device Flow:
+On an interactive terminal, running `cola` with no valid config starts setup
+and, after it succeeds, continues into normal startup — scan once and the bot
+is running. To bind or update an app without starting the bot, or in a
+non-interactive shell, run `cola setup` instead. Both use Feishu's Device Flow:
 
 1. Open the verification link (or scan the QR code on a TTY) and confirm in
    Feishu. The launcher page prefills cola's required scopes, the
