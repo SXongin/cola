@@ -252,6 +252,125 @@ pub(crate) fn read_doc(path: &Path) -> Result<String, String> {
         .map_err(|e| format!("error: cannot read docs-drift candidate {}: {e}", path.display()))
 }
 
+/// The code spans in one Markdown line (between pairs of backticks).
+fn backtick_tokens(line: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut parts = line.split('`');
+    let _ = parts.next();
+    while let Some(token) = parts.next() {
+        tokens.push(token);
+        let _ = parts.next();
+    }
+    tokens
+}
+
+/// Lines under the first heading whose text contains any of `needles`.
+fn section_lines<'a>(content: &'a str, needles: &[&str]) -> Option<Vec<&'a str>> {
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.iter().position(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with('#') && needles.iter().any(|needle| trimmed.contains(needle))
+    })?;
+    let mut section = Vec::new();
+    for line in lines.iter().skip(start + 1) {
+        if line.trim_start().starts_with('#') {
+            break;
+        }
+        section.push(*line);
+    }
+    Some(section)
+}
+
+fn scope_table_names(section: &[&str]) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in section.iter().filter(|line| line.starts_with('|')) {
+        let first = line.split('|').nth(1).unwrap_or("").trim();
+        if let Some(token) = backtick_tokens(first).into_iter().next() {
+            names.push(token.to_string());
+        }
+    }
+    names
+}
+
+fn manifest_tokens(section: &[&str]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for line in section {
+        for token in backtick_tokens(line) {
+            if token.contains('.') && token.starts_with(|c: char| c.is_ascii_lowercase()) {
+                tokens.push(token.to_string());
+            }
+        }
+    }
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+/// Check a user guide's permission table and event/callback section against
+/// the single manifest shared with Device Flow and doctor.
+pub(crate) fn manifest_doc_findings(
+    content: &str,
+    guide: &str,
+    scope_heading: &str,
+    event_heading: &str,
+    optional_marker: &str,
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    let expected_scopes: Vec<String> = crate::feishu_manifest::SCOPES
+        .iter()
+        .map(|scope| scope.name.to_string())
+        .collect();
+    match section_lines(content, &[scope_heading]) {
+        Some(section) => {
+            let actual = scope_table_names(&section);
+            if actual != expected_scopes {
+                findings.push(format!(
+                    "{guide}: scope table {actual:?} does not match src/feishu/manifest.rs {expected_scopes:?}"
+                ));
+            }
+            for scope in crate::feishu_manifest::SCOPES {
+                if !scope.optional {
+                    continue;
+                }
+                let row = section
+                    .iter()
+                    .find(|line| line.starts_with('|') && line.contains(scope.name))
+                    .copied()
+                    .unwrap_or("");
+                if !row.to_ascii_lowercase().contains(optional_marker) {
+                    findings.push(format!(
+                        "{guide}: optional scope {} must be marked `{optional_marker}` in the permission table",
+                        scope.name
+                    ));
+                }
+            }
+        }
+        None => findings.push(format!(
+            "{guide}: cannot find the `{scope_heading}` section for manifest verification"
+        )),
+    }
+    let mut expected_wire: Vec<String> = crate::feishu_manifest::EVENTS
+        .iter()
+        .chain(crate::feishu_manifest::CALLBACKS.iter())
+        .map(|item| (*item).to_string())
+        .collect();
+    expected_wire.sort();
+    match section_lines(content, &[event_heading]) {
+        Some(section) => {
+            let actual = manifest_tokens(&section);
+            if actual != expected_wire {
+                findings.push(format!(
+                    "{guide}: event/callback list {actual:?} does not match src/feishu/manifest.rs {expected_wire:?}"
+                ));
+            }
+        }
+        None => findings.push(format!(
+            "{guide}: cannot find the `{event_heading}` section for manifest verification"
+        )),
+    }
+    findings
+}
+
 /// `cargo xtask check-doc-drift`: fail when a translation's structure no longer
 /// matches its source, or when either document cannot be read.
 pub(crate) fn run() {
@@ -287,6 +406,37 @@ pub(crate) fn run() {
         eprintln!(
             "  update {translation} so its structure matches {source}, then re-run \
              `cargo xtask check-doc-drift`"
+        );
+    }
+    let guides = [
+        (
+            "docs/user-guide.md",
+            "Grant scopes",
+            "Event subscription",
+            "optional",
+        ),
+        ("docs/user-guide.zh-CN.md", "申请权限", "订阅事件", "可选"),
+    ];
+    for (guide, scope_heading, event_heading, optional_marker) in guides {
+        let path = root.join(guide);
+        let content = match read_doc(&path) {
+            Ok(content) => content,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        };
+        let findings = manifest_doc_findings(&content, guide, scope_heading, event_heading, optional_marker);
+        if findings.is_empty() {
+            continue;
+        }
+        drifted += 1;
+        eprintln!("{guide} does not match the Feishu app manifest:");
+        for finding in findings {
+            eprintln!("  - {finding}");
+        }
+        eprintln!(
+            "  update the guide to match src/feishu/manifest.rs, then re-run `cargo xtask check-doc-drift`"
         );
     }
     if drifted > 0 {
@@ -458,6 +608,53 @@ echo hi
             "the error must name the failure: {error}"
         );
         assert!(error.contains(&missing.to_string_lossy().to_string()), "{error}");
+    }
+
+    #[test]
+    fn the_repository_guides_match_the_manifest() {
+        let root = crate::repo_root();
+        let guides = [
+            (
+                "docs/user-guide.md",
+                "Grant scopes",
+                "Event subscription",
+                "optional",
+            ),
+            ("docs/user-guide.zh-CN.md", "申请权限", "订阅事件", "可选"),
+        ];
+        for (guide, scope_heading, event_heading, optional_marker) in guides {
+            let content = read_doc(&root.join(guide)).expect("the guide must be readable");
+            let findings =
+                manifest_doc_findings(&content, guide, scope_heading, event_heading, optional_marker);
+            assert!(
+                findings.is_empty(),
+                "{guide} does not match the manifest:\n{}",
+                findings.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn a_scope_table_bullet_or_row_drift_is_reported() {
+        let content = "#### Grant scopes\n| Scope | Use |\n| --- | --- |\n| `im:message` | x |\n\
+                       #### Event subscription\n- `im.message.receive_v1`\n";
+        let findings = manifest_doc_findings(
+            content,
+            "guide.md",
+            "Grant scopes",
+            "Event subscription",
+            "optional",
+        );
+        assert!(
+            findings.iter().any(|finding| finding.contains("scope table")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains("event/callback list")),
+            "{findings:?}"
+        );
     }
 
     /// The acceptance criterion's "passes on the tree": the repository's own
