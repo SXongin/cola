@@ -136,7 +136,7 @@ impl AccessList {
         if self.host.is_some() {
             return Ok(false);
         }
-        self.persist(Some(open_id))?;
+        self.persist(Some(open_id), "a claim")?;
         self.host = Some(open_id.to_string());
         Ok(true)
     }
@@ -150,7 +150,7 @@ impl AccessList {
         if self.host.is_none() {
             return Ok(false);
         }
-        self.persist(None)?;
+        self.persist(None, "a reset")?;
         self.host = None;
         Ok(true)
     }
@@ -165,7 +165,14 @@ impl AccessList {
         Ok(())
     }
 
-    fn persist(&self, host: Option<&str>) -> crate::error::Result<()> {
+    fn persist(&self, host: Option<&str>, action: &str) -> crate::error::Result<()> {
+        let fresh = Self::load_read_only(&self.path);
+        if let Some(declared) = fresh.unsupported_version() {
+            return Err(crate::error::BridgeError::State(format!(
+                "{} declares unsupported format version {declared}; refusing to overwrite it with {action}",
+                self.path.display()
+            )));
+        }
         write_access_file(&self.path, host)?;
         Ok(())
     }
@@ -526,6 +533,24 @@ mod tests {
                 "the refused file is untouched"
             );
         }
+    }
+
+    #[test]
+    fn reset_refuses_an_unsupported_version_written_after_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.json");
+        let mut list = AccessList::load(&path);
+        assert!(list.claim("ou_alice").unwrap());
+        let raw = r#"{"version":3,"host":"ou_alice"}"#;
+        std::fs::write(&path, raw).unwrap();
+
+        let error = list.reset().expect_err("a reset must refuse the newer format");
+        assert!(error.to_string().contains("unsupported"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            raw,
+            "the unsupported file must stay byte-for-byte untouched"
+        );
     }
 
     #[test]
