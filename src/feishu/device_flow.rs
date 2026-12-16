@@ -299,10 +299,17 @@ impl DeviceFlow {
                 "verification_uri_complete is empty".to_string(),
             ));
         }
-        let interval = positive_secs(parsed.interval).unwrap_or(DEFAULT_POLL_INTERVAL);
-        let expires_in = positive_secs(parsed.expires_in)
-            .or_else(|| positive_secs(parsed.expire_in))
-            .unwrap_or(DEFAULT_EXPIRES_IN);
+        let interval = match parsed.interval {
+            None => DEFAULT_POLL_INTERVAL,
+            Some(seconds) => timing_secs(seconds, "interval")?,
+        };
+        let expires_in = match parsed.expires_in {
+            Some(seconds) => timing_secs(seconds, "expires_in")?,
+            None => match parsed.expire_in {
+                Some(seconds) => timing_secs(seconds, "expire_in")?,
+                None => DEFAULT_EXPIRES_IN,
+            },
+        };
         let verification_url = build_verification_url(&parsed.verification_uri_complete, &options)?;
         let redacted_secrets = begin_secrets(&parsed);
         let deadline = tokio::time::Instant::now() + expires_in;
@@ -616,8 +623,11 @@ fn sanitize_error(error: DeviceFlowError, secrets: &[String]) -> DeviceFlowError
     }
 }
 
-fn positive_secs(value: Option<i64>) -> Option<Duration> {
-    value
-        .filter(|seconds| *seconds > 0)
-        .map(|seconds| Duration::from_secs(seconds as u64))
+fn timing_secs(seconds: i64, field: &str) -> Result<Duration, DeviceFlowError> {
+    if seconds < 0 {
+        return Err(DeviceFlowError::InvalidResponse(format!(
+            "{field} must not be negative"
+        )));
+    }
+    Ok(Duration::from_secs(seconds as u64))
 }

@@ -244,6 +244,22 @@ async fn timing_defaults_when_the_server_omits_interval_and_expiry() {
     assert_eq!(flow.expires_in(), Duration::from_secs(600));
 }
 
+#[tokio::test]
+async fn timing_honors_a_zero_expiry_instead_of_defaulting() {
+    let transport = FakeTransport::new(vec![reply(200, begin_body(r#","interval":5,"expires_in":0"#))]);
+    let flow = DeviceFlow::begin(&transport, test_options()).await.unwrap();
+    assert_eq!(flow.expires_in(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn zero_expiry_expires_before_polling() {
+    let transport = FakeTransport::new(vec![reply(200, begin_body(r#","interval":5,"expires_in":0"#))]);
+    let mut flow = DeviceFlow::begin(&transport, test_options()).await.unwrap();
+    let error = flow.wait(&transport).await.unwrap_err();
+    assert!(matches!(error, DeviceFlowError::ExpiredToken { .. }), "{error:?}");
+    assert_eq!(transport.calls().len(), 1, "only the begin request may be sent");
+}
+
 #[tokio::test(start_paused = true)]
 async fn authorization_pending_on_http_400_then_success_and_first_poll_is_immediate() {
     let transport = FakeTransport::new(vec![
