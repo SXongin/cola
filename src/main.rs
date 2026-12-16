@@ -789,6 +789,8 @@ struct DirectRestart {
     program: String,
     argv: Vec<String>,
     cwd: Option<std::path::PathBuf>,
+    /// The daemon's own home when it differs from the CLI's environment.
+    home: Option<std::path::PathBuf>,
 }
 
 /// The running instance's identity read once from the OS plus its preflighted
@@ -799,6 +801,19 @@ struct PreparedRestart {
     plan: RestartPlan,
     /// The direct fallback if the Supervisor command fails, preflighted too.
     direct_fallback: Option<DirectRestart>,
+}
+
+impl PreparedRestart {
+    fn with_daemon_home(mut self, home: Option<&std::path::Path>) -> Self {
+        let home = home.map(std::path::Path::to_path_buf);
+        if let RestartPlan::Direct(direct) = &mut self.plan {
+            direct.home = home.clone();
+        }
+        if let Some(direct) = &mut self.direct_fallback {
+            direct.home = home;
+        }
+        self
+    }
 }
 
 fn read_restart_target(pid: i32) -> RestartTarget {
@@ -876,6 +891,7 @@ fn plan_direct(target: &RestartTarget) -> anyhow::Result<DirectRestart> {
         program,
         argv: args.to_vec(),
         cwd: target.cwd.clone(),
+        home: None,
     })
 }
 
@@ -931,7 +947,12 @@ fn finish_direct_restart(pid: i32, direct: DirectRestart) -> anyhow::Result<()> 
     // the old holder itself (the same takeover `/restart` uses), so there is no
     // window where cola is down. Re-exec in the instance's own working directory
     // so a relative `--config`/`./cola.toml` resolves as before.
-    spawn_detached(&direct.program, &direct.argv, direct.cwd.as_deref())?;
+    spawn_detached(
+        &direct.program,
+        &direct.argv,
+        direct.cwd.as_deref(),
+        direct.home.as_deref(),
+    )?;
     report_restart(wait_for_new_daemon(Some(pid)))
 }
 
@@ -1294,13 +1315,14 @@ fn prepare_claim_reset_restart_for(
     configured_access_file: &std::path::Path,
 ) -> anyhow::Result<(std::path::PathBuf, PreparedRestart)> {
     ensure_daemon_uses_config(pid, &target, environ, cli_config)?;
-    let daemon_home = environ.and_then(home_from_environ).or_else(dirs::home_dir);
+    let daemon_home_override = environ.and_then(home_from_environ);
+    let daemon_home = daemon_home_override.clone().or_else(dirs::home_dir);
     let access_path = config::load_with_home(cli_config, daemon_home.as_deref())
         .map(|cfg| cfg.bridge.access_file)
         .unwrap_or_else(|_| {
             config::resolve_access_file_path(cli_config, configured_access_file, daemon_home.as_deref())
         });
-    let restart = prepare_restart_for(pid, target)?;
+    let restart = prepare_restart_for(pid, target)?.with_daemon_home(daemon_home_override.as_deref());
     Ok((access_path, restart))
 }
 
@@ -1381,7 +1403,12 @@ fn restart_args(args: &[String]) -> Vec<String> {
 /// Spawn a detached cola from `exe` + `args`, appending `--replace` so it may
 /// take the singleton lock left by the instance just terminated. `cwd` is the
 /// instance's own working directory, when known.
-fn spawn_detached(exe: &str, args: &[String], cwd: Option<&std::path::Path>) -> anyhow::Result<()> {
+fn spawn_detached(
+    exe: &str,
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
     use std::process::{Command, Stdio};
     let mut command = Command::new(exe);
     command
@@ -1391,6 +1418,11 @@ fn spawn_detached(exe: &str, args: &[String], cwd: Option<&std::path::Path>) -> 
         .stderr(Stdio::null());
     if let Some(dir) = cwd {
         command.current_dir(dir);
+    }
+    if let Some(home) = home {
+        command.env("HOME", home);
+        #[cfg(windows)]
+        command.env("USERPROFILE", home);
     }
     // Unix: put the child in its OWN process group, so a Ctrl-C in the caller's
     // terminal (SIGINT to the foreground process group) does not also hit the
@@ -2306,7 +2338,15 @@ mod tests {
                     &cli_access,
                 )
             },
-            |_plan| {
+            |plan| {
+                let RestartPlan::Direct(direct) = &plan.plan else {
+                    panic!("a target without a supervisor must restart directly");
+                };
+                assert_eq!(
+                    direct.home.as_deref(),
+                    Some(daemon_home.as_path()),
+                    "the replacement must inherit the daemon's HOME"
+                );
                 restarted = true;
                 Ok(())
             },
@@ -3266,7 +3306,7 @@ start_server = "never"
             pid.display(),
             pgrp.display()
         );
-        spawn_detached("sh", &["-c".to_string(), script], Some(dir.path())).unwrap();
+        spawn_detached("sh", &["-c".to_string(), script], Some(dir.path()), None).unwrap();
         let all = [&marker, &arg0, &pgrp, &pid];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline && !all.iter().all(|p| p.exists()) {
@@ -3288,6 +3328,29 @@ start_server = "never"
         assert_eq!(
             group, child,
             "the replacement must lead its own process group (child {child}, pgrp {group})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_detached_applies_the_daemons_home_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("home");
+        let script = format!("printf '%s' \"$HOME\" > {}", out.display());
+        spawn_detached(
+            "sh",
+            &["-c".to_string(), script],
+            Some(dir.path()),
+            Some(std::path::Path::new("/daemon/home")),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !out.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&out).expect("child wrote its HOME"),
+            "/daemon/home"
         );
     }
 
