@@ -11,6 +11,10 @@ mod release;
 mod source_scan;
 mod structure_guard;
 
+#[path = "../../src/feishu/manifest.rs"]
+#[allow(dead_code)]
+pub(crate) mod feishu_manifest;
+
 fn main() {
     let task = std::env::args().nth(1).unwrap_or_else(|| {
         eprintln!("Usage: cargo xtask <task>");
