@@ -433,6 +433,37 @@ async fn setup_plans_update_with_client_id_and_only_the_missing_manifest_items()
 }
 
 #[tokio::test]
+async fn setup_update_does_not_rerequest_an_event_present_only_on_the_pending_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_existing", "top-secret");
+    let mut info = full_app_info();
+    info.online_version_id = Some("oav_online".to_string());
+    info.unaudit_version_id = Some("oav_pending".to_string());
+    info.callbacks.clear();
+    let readback = FakeReadback {
+        info: Ok(info),
+        versions: HashMap::from([
+            ("oav_online".to_string(), Ok(version(1, &[]))),
+            ("oav_pending".to_string(), Ok(version(3, manifest::EVENTS))),
+        ]),
+        grants: Ok(all_grants()),
+    };
+
+    let SetupPlan::Update { options, .. } = plan_setup(&paths, &readback).await.unwrap() else {
+        panic!("a missing callback must plan an update");
+    };
+    let addons = options.addons.expect("update addons");
+    assert!(
+        value_list(&addons, &["events", "items", "tenant"]).is_empty(),
+        "an event already present on the pending version is not re-requested"
+    );
+    assert_eq!(
+        value_list(&addons, &["callbacks", "items"]),
+        manifest::CALLBACKS.to_vec()
+    );
+}
+
+#[tokio::test]
 async fn setup_does_not_re_add_an_optional_scope_the_app_already_has() {
     let dir = tempfile::tempdir().unwrap();
     let paths = existing_config(&dir, "cli_existing", "top-secret");

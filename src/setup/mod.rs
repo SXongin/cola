@@ -336,15 +336,19 @@ async fn plan_existing(readback: &dyn SetupReadback, creds: &FeishuConfig) -> an
             )
         }
     };
-    let version_read = read_event_version(readback, creds, &info).await;
-    let version = version_read.as_ref().ok().and_then(Option::as_ref);
+    let version_read = read_version_events(readback, creds, &info).await;
+    let version_events = version_read
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(Vec::as_slice);
     let version_unreadable = version_read.is_err();
     if let Err(error) = &version_read {
         println!(
             "⚠️ 无法读取应用版本信息（{error}），本次更新不会请求任何事件订阅；运行 `cola doctor` 检查版本信息读取权限。"
         );
     }
-    let mut missing = missing_items(&info, version);
+    let mut missing = missing_items(&info, version_events);
     if version_unreadable {
         missing.events.clear();
     }
@@ -395,14 +399,14 @@ fn update_addons(app: &AppInfo, missing: &MissingItems) -> serde_json::Value {
     manifest::addons_for(&scopes, &missing.events, &missing.callbacks)
 }
 
-fn missing_items(app: &AppInfo, version: Option<&AppVersionInfo>) -> MissingItems {
+fn missing_items(app: &AppInfo, version_events: Option<&[String]>) -> MissingItems {
     let scopes = manifest::required_scopes()
         .filter(|scope| !app.scopes.iter().any(|actual| actual == scope))
         .collect();
     let events = manifest::EVENTS
         .iter()
         .copied()
-        .filter(|event| !version.is_some_and(|info| info.events.iter().any(|actual| actual == event)))
+        .filter(|event| !version_events.is_some_and(|events| events.iter().any(|actual| actual == event)))
         .collect();
     let callbacks = manifest::CALLBACKS
         .iter()
@@ -416,22 +420,39 @@ fn missing_items(app: &AppInfo, version: Option<&AppVersionInfo>) -> MissingItem
     }
 }
 
-async fn read_event_version(
+/// Read the events already present on every known app version (online and
+/// pending), so update mode does not re-request an event that a newer version
+/// already contains when the older online version predates it.
+async fn read_version_events(
     readback: &dyn SetupReadback,
     creds: &FeishuConfig,
     app: &AppInfo,
-) -> Result<Option<AppVersionInfo>, ApiReadError> {
-    let Some(version_id) = app
-        .online_version_id
-        .as_deref()
-        .or(app.unaudit_version_id.as_deref())
-    else {
+) -> Result<Option<Vec<String>>, ApiReadError> {
+    let mut version_ids = Vec::new();
+    for version_id in [
+        app.online_version_id.as_deref(),
+        app.unaudit_version_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !version_ids.contains(&version_id) {
+            version_ids.push(version_id);
+        }
+    }
+    if version_ids.is_empty() {
         return Ok(None);
-    };
-    readback
-        .app_version(creds, &creds.app_id, version_id)
-        .await
-        .map(Some)
+    }
+    let mut events = Vec::new();
+    for version_id in version_ids {
+        let version = readback.app_version(creds, &creds.app_id, version_id).await?;
+        for event in version.events {
+            if !events.contains(&event) {
+                events.push(event);
+            }
+        }
+    }
+    Ok(Some(events))
 }
 
 async fn fetch_snapshot(
@@ -498,7 +519,7 @@ fn evaluate_readiness(snapshot: &AppSnapshot, app_id: &str) -> Readiness {
         .online_version
         .as_ref()
         .or(snapshot.unaudit_version.as_ref());
-    let missing = missing_items(app, active_version);
+    let missing = missing_items(app, active_version.map(|version| version.events.as_slice()));
     let bot_missing = active_version.is_some_and(|version| !version.bot_capability);
     let console = manifest::console_app_url(app_id);
     if !missing.is_empty() || bot_missing {
