@@ -445,6 +445,28 @@ async fn polling_is_bounded_by_the_server_expiry() {
     assert_eq!(transport.calls().len(), 4);
 }
 
+#[tokio::test(start_paused = true)]
+async fn expiry_deadline_starts_at_begin_not_at_wait() {
+    let transport = FakeTransport::new(vec![
+        reply(200, begin_body(r#","interval":5,"expires_in":12"#)),
+        reply(400, r#"{"error":"authorization_pending"}"#),
+        reply(400, r#"{"error":"authorization_pending"}"#),
+    ]);
+    let mut flow = DeviceFlow::begin(&transport, test_options()).await.unwrap();
+    tokio::time::advance(Duration::from_secs(3)).await;
+
+    let error = flow.wait(&transport).await.unwrap_err();
+
+    assert!(matches!(error, DeviceFlowError::ExpiredToken { .. }));
+    let calls = transport.calls();
+    assert_eq!(
+        calls.len(),
+        3,
+        "begin + polls at 3s and 8s; the 12s expiry from begin stops a 13s poll"
+    );
+    assert_eq!(calls[2].at - calls[0].at, Duration::from_secs(8));
+}
+
 #[tokio::test]
 async fn debug_output_redacts_device_code_and_client_secret() {
     let transport = FakeTransport::new(vec![
