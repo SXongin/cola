@@ -1827,7 +1827,7 @@ mod tests {
             "claim-reset-relative-{}/state/access.json",
             std::process::id()
         ));
-        let cli_path = std::env::current_dir().unwrap().join(&relative);
+        let cli_path = relative.clone();
         let mut prepared = false;
         let mut restarted = false;
         let mut stopped = false;
