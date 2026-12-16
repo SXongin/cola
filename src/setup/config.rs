@@ -245,8 +245,9 @@ fn replace_if_source_unchanged(
     )))
 }
 
-/// Non-exchange fallback: move the target aside, validate it, then install
-/// `merged` with a no-clobber hard link.
+/// Fallback for platforms without an exchange primitive: validate the source,
+/// then atomically rename the finished temp file over the target so the
+/// config path is never missing.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 fn replace_if_source_unchanged(
     path: &Path,
@@ -255,54 +256,15 @@ fn replace_if_source_unchanged(
     mode: Option<u32>,
 ) -> std::io::Result<bool> {
     let target = replace_target(path);
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    match std::fs::read(&target) {
+        Ok(current) if current == source => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
     let temp = prepare_temp(&target, merged, mode)?;
-    let temp_path = temp.into_temp_path();
-    let temp_ref: &Path = temp_path.as_ref();
-    let displaced_placeholder = tempfile::Builder::new()
-        .prefix(".cola.toml.old.")
-        .tempfile_in(parent)?;
-    let mut displaced = displaced_placeholder.into_temp_path();
-    if let Err(error) = std::fs::rename(&target, &displaced) {
-        return if error.kind() == ErrorKind::NotFound {
-            Ok(false)
-        } else {
-            Err(error)
-        };
-    }
-    let previous = match std::fs::read(&displaced) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let restore = restore_displaced(&mut displaced, &target);
-            return Err(match restore {
-                Ok(()) => error,
-                Err(restore_error) => std::io::Error::new(
-                    restore_error.kind(),
-                    format!("读取配置失败（{error}），且{restore_error}"),
-                ),
-            });
-        }
-    };
-    if previous != source {
-        return match restore_displaced(&mut displaced, &target) {
-            Ok(()) => Ok(false),
-            Err(error) => Err(error),
-        };
-    }
-    match std::fs::hard_link(temp_ref, &target) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => match restore_displaced(&mut displaced, &target) {
-            Ok(()) => Err(error),
-            Err(restore_error) => Err(std::io::Error::new(
-                restore_error.kind(),
-                format!("写入 {} 失败（{error}），且{restore_error}", target.display()),
-            )),
-        },
-    }
+    temp.persist(&target).map_err(|error| error.error)?;
+    Ok(true)
 }
 
 /// Restore the displaced config to `target` without overwriting a newer file.
