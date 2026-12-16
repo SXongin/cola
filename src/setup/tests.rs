@@ -1456,38 +1456,19 @@ fn setup_lock_owner_path(config_path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(path)
 }
 
-fn relative_path(from_dir: &std::path::Path, target: &std::path::Path) -> std::path::PathBuf {
-    let from: Vec<_> = from_dir.components().collect();
-    let target_parts: Vec<_> = target.components().collect();
-    let common = from
-        .iter()
-        .zip(target_parts.iter())
-        .take_while(|(left, right)| left == right)
-        .count();
-    let mut relative = std::path::PathBuf::new();
-    for _ in common..from.len() {
-        relative.push("..");
-    }
-    for component in &target_parts[common..] {
-        relative.push(component.as_os_str());
-    }
-    relative
-}
-
 #[test]
-fn setup_lock_aliases_relative_and_absolute_config_paths_to_one_lock() {
+fn setup_lock_aliases_dotdot_and_absolute_config_paths_to_one_lock() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("cola.toml");
     std::fs::write(&config_path, "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n").unwrap();
     let absolute = std::fs::canonicalize(&config_path).unwrap();
-    let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
-    let relative = relative_path(&cwd, &absolute);
-    assert!(relative.is_relative(), "{relative:?}");
-    let relative_alias = std::path::Path::new(".").join(&relative);
+    let nested = absolute.parent().unwrap().join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let dotdot_alias = nested.join("..").join("cola.toml");
 
     let first = config::SetupLock::acquire(&absolute).unwrap();
-    let error = config::SetupLock::acquire(&relative_alias)
-        .expect_err("a relative alias must contend with the absolute lock");
+    let error = config::SetupLock::acquire(&dotdot_alias)
+        .expect_err("a `..` alias must contend with the absolute lock");
     let message = error.to_string();
     assert!(
         message.contains("另一个 `cola setup` 正在写入配置文件"),
@@ -1505,8 +1486,8 @@ fn setup_lock_aliases_relative_and_absolute_config_paths_to_one_lock() {
         std::process::id().to_string()
     );
     drop(first);
-    let released = config::SetupLock::acquire(&relative_alias)
-        .expect("the canonical identity releases through any alias");
+    let released =
+        config::SetupLock::acquire(&dotdot_alias).expect("the canonical identity releases through any alias");
     drop(released);
 }
 
