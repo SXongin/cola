@@ -1528,6 +1528,26 @@ fn write_if_source_unchanged_refuses_a_concurrently_edited_config() {
 }
 
 #[test]
+fn failed_restore_keeps_the_displaced_config() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("cola.toml");
+    std::fs::create_dir(&target).unwrap();
+    let mut displaced_file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    displaced_file.write_all(b"concurrent edit").unwrap();
+    let mut displaced = displaced_file.into_temp_path();
+
+    let error = config::restore_displaced(&mut displaced, &target).unwrap_err();
+
+    assert!(error.to_string().contains("暂存"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(displaced.to_path_buf()).unwrap(),
+        "concurrent edit",
+        "a failed restore must preserve the moved config bytes"
+    );
+}
+
+#[test]
 fn rollback_leaves_an_externally_replaced_config_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cola.toml");

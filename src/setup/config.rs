@@ -216,43 +216,56 @@ fn replace_if_source_unchanged(
             Err(error)
         };
     }
-    let previous = std::fs::read(&displaced)?;
+    let previous = match std::fs::read(&displaced) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let restore = restore_displaced(&mut displaced, &target);
+            return Err(match restore {
+                Ok(()) => error,
+                Err(restore_error) => std::io::Error::new(
+                    restore_error.kind(),
+                    format!("读取配置失败（{error}），且{restore_error}"),
+                ),
+            });
+        }
+    };
     if previous != source {
-        return match std::fs::hard_link(&displaced, &target) {
+        return match restore_displaced(&mut displaced, &target) {
             Ok(()) => Ok(false),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                displaced.disable_cleanup(true);
-                let kept = displaced.to_path_buf();
-                Err(std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    format!(
-                        "配置文件 {} 同时被其他进程改写；原内容暂存于 {}，请先手动合并。",
-                        target.display(),
-                        kept.display()
-                    ),
-                ))
-            }
             Err(error) => Err(error),
         };
     }
     match std::fs::hard_link(temp_ref, &target) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => match std::fs::hard_link(&displaced, &target) {
+        Err(error) => match restore_displaced(&mut displaced, &target) {
             Ok(()) => Err(error),
-            Err(restore_error) => {
-                displaced.disable_cleanup(true);
-                let kept = displaced.to_path_buf();
-                Err(std::io::Error::new(
-                    restore_error.kind(),
-                    format!(
-                        "写入 {} 失败（{error}），且恢复原配置失败（{restore_error}）；原配置暂存于 {}。",
-                        target.display(),
-                        kept.display()
-                    ),
-                ))
-            }
+            Err(restore_error) => Err(std::io::Error::new(
+                restore_error.kind(),
+                format!("写入 {} 失败（{error}），且{restore_error}", target.display()),
+            )),
         },
+    }
+}
+
+/// Restore the displaced config to `target` without overwriting a newer file.
+/// If the no-clobber link fails for any reason, keep the displaced bytes under
+/// their private name instead of letting the temp-path guard delete them.
+pub(crate) fn restore_displaced(displaced: &mut tempfile::TempPath, target: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(&*displaced, target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            displaced.disable_cleanup(true);
+            let kept = displaced.to_path_buf();
+            Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "无法恢复配置文件 {}（{error}）；原内容暂存于 {}，请先手动合并。",
+                    target.display(),
+                    kept.display()
+                ),
+            ))
+        }
     }
 }
 
@@ -347,24 +360,24 @@ fn remove_if_source_matches(path: &Path, source: &[u8]) -> std::io::Result<bool>
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     }
-    let moved = std::fs::read(&quarantined)?;
+    let moved = match std::fs::read(&quarantined) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let restore = restore_displaced(&mut quarantined, &target);
+            return Err(match restore {
+                Ok(()) => error,
+                Err(restore_error) => std::io::Error::new(
+                    restore_error.kind(),
+                    format!("读取配置失败（{error}），且{restore_error}"),
+                ),
+            });
+        }
+    };
     if moved == source {
         return Ok(true);
     }
-    match std::fs::hard_link(&quarantined, &target) {
+    match restore_displaced(&mut quarantined, &target) {
         Ok(()) => Ok(false),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            quarantined.disable_cleanup(true);
-            let kept = quarantined.to_path_buf();
-            Err(std::io::Error::new(
-                ErrorKind::AlreadyExists,
-                format!(
-                    "配置文件 {} 同时被其他进程改写；原内容暂存于 {}，请先手动合并。",
-                    target.display(),
-                    kept.display()
-                ),
-            ))
-        }
         Err(error) => Err(error),
     }
 }
