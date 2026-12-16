@@ -210,15 +210,25 @@ impl ConfigBackup {
     }
 }
 
-/// An exclusive, pid-aware lock around the final setup config commit so two
-/// `cola setup` invocations cannot race their baseline check and write. A
-/// lock left by a dead process is reclaimed; a live holder is refused.
+/// An exclusive OS advisory lock around the final setup config commit so two
+/// `cola setup` invocations cannot race their baseline check and write. The
+/// lock file is persistent: the OS releases the lock on process death, so
+/// stale PID bytes never grant or block a takeover, and the PID is only a
+/// diagnostic while another live holder answers `WouldBlock`.
+#[derive(Debug)]
 pub(crate) struct SetupLock {
-    path: PathBuf,
+    file: std::fs::File,
 }
 
 impl SetupLock {
     pub(crate) fn acquire(config_path: &Path) -> anyhow::Result<Self> {
+        Self::acquire_with_writer(config_path, write_lock_owner)
+    }
+
+    pub(crate) fn acquire_with_writer(
+        config_path: &Path,
+        write_owner: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> anyhow::Result<Self> {
         let mut lock_name = config_path.as_os_str().to_os_string();
         lock_name.push(".setup.lock");
         let lock_path = PathBuf::from(lock_name);
@@ -227,46 +237,48 @@ impl SetupLock {
         {
             std::fs::create_dir_all(parent)?;
         }
-        for _ in 0..3 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut file) => {
-                    writeln!(file, "{}", std::process::id())?;
-                    return Ok(Self { path: lock_path });
-                }
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    let content = std::fs::read_to_string(&lock_path).ok();
-                    let owner = content
-                        .as_deref()
-                        .and_then(|text| text.trim().parse::<i32>().ok());
-                    match owner {
-                        Some(pid) if crate::process::alive(pid) => anyhow::bail!(
-                            "另一个 `cola setup` 正在写入配置文件 {}（PID {pid}）；请等待其完成后重试，或先结束该进程。",
-                            config_path.display()
-                        ),
-                        Some(_) => {
-                            let _ = std::fs::remove_file(&lock_path);
-                        }
-                        None => anyhow::bail!(
-                            "无法解析 setup 锁文件 {}；确认没有 `cola setup` 正在运行后删除该文件再重试。",
-                            lock_path.display()
-                        ),
-                    }
-                }
-                Err(error) => return Err(error.into()),
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let owner = std::fs::read_to_string(&lock_path)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok());
+                let holder = owner.map(|pid| format!("（PID {pid}）")).unwrap_or_default();
+                anyhow::bail!(
+                    "另一个 `cola setup` 正在写入配置文件 {}{holder}；请等待其完成后重试，或先结束该进程。",
+                    config_path.display()
+                );
             }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
-        anyhow::bail!("无法获取 setup 锁文件 {}", lock_path.display())
+        // The OS lock is the authority; PID bytes are best-effort diagnostics.
+        // Clear partial or unparseable bytes on failure instead of treating a
+        // write error as a setup failure that would strand the lock.
+        if write_owner(&mut file).is_err() {
+            let _ = file.set_len(0);
+        }
+        Ok(Self { file })
     }
 }
 
 impl Drop for SetupLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = self.file.unlock();
     }
+}
+
+fn write_lock_owner(file: &mut std::fs::File) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    writeln!(file, "{}", std::process::id())?;
+    file.flush()
 }
 
 /// Merge the two credential keys into existing TOML text without rewriting

@@ -1516,7 +1516,10 @@ async fn interleaved_setup_from_missing_refuses_the_loser_without_overwriting() 
         Some("ou_first"),
         "the loser must leave the Host unchanged"
     );
-    assert!(!setup_lock_path(&paths.config_path).exists());
+    assert!(
+        setup_lock_path(&paths.config_path).exists(),
+        "the setup lock file is persistent"
+    );
 }
 
 #[tokio::test]
@@ -1541,6 +1544,10 @@ async fn setup_refuses_when_another_setup_holds_the_commit_lock() {
         "{message}"
     );
     assert!(
+        message.contains(&format!("PID {}", std::process::id())),
+        "the live holder PID is shown when readable: {message}"
+    );
+    assert!(
         !paths.config_path.exists(),
         "no config is written while locked out"
     );
@@ -1549,18 +1556,76 @@ async fn setup_refuses_when_another_setup_holds_the_commit_lock() {
         "the holder's lock stays"
     );
     drop(held_lock);
-    assert!(!setup_lock_path(&paths.config_path).exists());
+    assert!(
+        setup_lock_path(&paths.config_path).exists(),
+        "the lock file is persistent"
+    );
+    let next =
+        config::SetupLock::acquire(&paths.config_path).expect("dropping the lock releases the OS lock");
+    drop(next);
 }
 
 #[test]
-fn setup_lock_reclaims_a_stale_holder_pid() {
+fn setup_lock_treats_stale_pid_bytes_as_unlocked_and_excludes_a_second_taker() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("cola.toml");
     let lock_path = setup_lock_path(&config_path);
     std::fs::write(&lock_path, format!("{}\n", i32::MAX - 1)).unwrap();
 
-    let lock = config::SetupLock::acquire(&config_path).expect("a dead lock owner is stale");
-    assert!(lock_path.exists());
+    let first =
+        config::SetupLock::acquire(&config_path).expect("unlocked stale PID bytes do not hold the lock");
+    assert_eq!(
+        std::fs::read_to_string(&lock_path).unwrap().trim(),
+        std::process::id().to_string()
+    );
+    let error = config::SetupLock::acquire(&config_path).expect_err("only one taker can hold the OS lock");
+    let message = error.to_string();
+    assert!(
+        message.contains("另一个 `cola setup` 正在写入配置文件"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("PID {}", std::process::id())),
+        "{message}"
+    );
+    assert!(lock_path.exists(), "a refused taker must not remove the lock");
+    drop(first);
+    let released = config::SetupLock::acquire(&config_path).expect("the holder's drop releases the OS lock");
+    drop(released);
+    assert!(lock_path.exists(), "the lock file stays persistent");
+}
+
+#[test]
+fn setup_lock_pid_write_failure_does_not_strand_or_block_later_runs() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("cola.toml");
+    let lock_path = setup_lock_path(&config_path);
+    let lock = config::SetupLock::acquire_with_writer(&config_path, |file| {
+        file.write_all(b"partial-not-a-pid")?;
+        Err(std::io::Error::other("simulated PID write failure"))
+    })
+    .expect("a diagnostic PID write failure must not fail setup acquisition");
+    assert_eq!(
+        std::fs::read_to_string(&lock_path).unwrap(),
+        "",
+        "partial unparseable bytes are cleaned instead of stranded"
+    );
+    let blocked = config::SetupLock::acquire(&config_path).unwrap_err();
+    let blocked = blocked.to_string();
+    assert!(
+        blocked.contains("另一个 `cola setup` 正在写入配置文件"),
+        "{blocked}"
+    );
+    assert!(!blocked.contains("无法解析"), "{blocked}");
     drop(lock);
-    assert!(!lock_path.exists());
+    let next = config::SetupLock::acquire(&config_path)
+        .expect("an earlier PID write failure must not block later acquisition");
+    assert_eq!(
+        std::fs::read_to_string(&lock_path).unwrap().trim(),
+        std::process::id().to_string()
+    );
+    drop(next);
+    assert!(lock_path.exists());
 }
