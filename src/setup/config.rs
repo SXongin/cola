@@ -187,44 +187,10 @@ fn write_if_absent(path: &Path, merged: &[u8]) -> std::io::Result<bool> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-fn replace_if_source_unchanged(
-    path: &Path,
-    source: &[u8],
-    merged: &[u8],
-    mode: Option<u32>,
-) -> std::io::Result<bool> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-
-    let target = replace_target(path);
-    let temp = prepare_temp(&target, merged, mode)?;
-    let temp_path = temp.into_temp_path();
-    let temp_ref: &Path = temp_path.as_ref();
-    let exchange = || {
-        renameat_with(CWD, temp_ref, CWD, &target, RenameFlags::EXCHANGE)
-            .map_err(|error| std::io::Error::from_raw_os_error(error.raw_os_error()))
-    };
-    match exchange() {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    }
-    let previous = std::fs::read(&temp_path)?;
-    if previous != source {
-        if std::fs::read(&target).ok().as_deref() == Some(merged) {
-            exchange()?;
-        }
-        return Ok(false);
-    }
-    match std::fs::read(&target) {
-        Ok(current) if current == merged => Ok(true),
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+/// Move whatever is at `target` into a private sibling, check that it is still
+/// `source`, then install `merged` with a no-clobber hard link. Every path
+/// either restores an external edit or leaves it in place; no step overwrites
+/// a concurrent writer with an older snapshot.
 fn replace_if_source_unchanged(
     path: &Path,
     source: &[u8],
