@@ -79,6 +79,15 @@ cola setup
 / 运营（Operator）身份权限不足。落地页会预置 cola 所需的权限、
 `im.message.receive_v1` 事件与 `card.action.trigger` 回调。
 
+如果需要直接在飞书落地页选择“新建应用”或“选择已有应用”，运行
+`cola setup --choose-app`。该链接不携带 `createOnly` 与 `clientID`：本地没有
+有效凭证时也能直接绑定已有应用，已有配置时也可以切换到其他应用。选择已有
+应用仍需要 Owner/Admin 扫码，且只补齐清单中缺失的项；展示链接前会先给出同样
+的提醒。若所选应用就是当前已配置的应用、但飞书返回了不同的 `app_secret`，
+setup 会像更新模式一样拒绝已轮换的密钥。切换到其他应用会替换本地绑定；由于
+飞书 `open_id` 按应用区分，已认领的机主需要运行 `cola claim reset` 重新认领
+（setup 会在适用时提醒）。不带该参数时保持按本地配置自动分流。
+
 只有扫码成功后才会写入凭证，写入 `~/.cola/cola.toml`（或你传入的
 `--config <path>`），权限 0600。写入只更新 `[feishu]` 下的 `app_id` /
 `app_secret` 键，保留其他表、注释与排版；配置文件格式错误时原样拒绝不改写，

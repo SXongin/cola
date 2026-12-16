@@ -87,7 +87,13 @@ enum Subcommand {
     /// app (or update an existing one with only the missing manifest items),
     /// write its credentials into the config, and optionally confirm the
     /// scanning user as the first Host (ADR-0132).
-    Setup,
+    Setup {
+        /// Let the Feishu landing page offer both creating a new app and
+        /// choosing an existing app (Owner/Admin). Without this flag, setup
+        /// routes automatically from the local config.
+        #[arg(long)]
+        choose_app: bool,
+    },
     /// Reissue the Host Claim on this machine (ADR-0132).
     Claim {
         #[command(subcommand)]
@@ -1711,8 +1717,9 @@ async fn main() -> anyhow::Result<()> {
         let log_path = cli.log_file.clone().unwrap_or_else(default_log_path);
         return status_cli(json, cli.config.as_deref(), &log_path).await;
     }
-    if matches!(&cli.subcommand, Some(Subcommand::Setup)) {
-        return setup::run_cli_from_env(cli.config.as_deref()).await;
+    if let Some(Subcommand::Setup { choose_app }) = &cli.subcommand {
+        let choice = setup::SetupChoice::from_flag(*choose_app);
+        return setup::run_cli_from_env(cli.config.as_deref(), choice).await;
     }
     if let Some(Subcommand::Doctor {
         no_turn_check,
@@ -1935,11 +1942,23 @@ mod tests {
     #[test]
     fn setup_parses_and_is_listed_in_help() {
         let parsed = Cli::try_parse_from(["cola", "setup"]).expect("setup parses");
-        assert!(matches!(parsed.subcommand, Some(Subcommand::Setup)));
+        assert!(matches!(
+            parsed.subcommand,
+            Some(Subcommand::Setup { choose_app: false })
+        ));
         let help = <Cli as clap::CommandFactory>::command()
             .render_long_help()
             .to_string();
         assert!(help.contains("setup"), "top-level help lists setup: {help}");
+    }
+
+    #[test]
+    fn setup_choose_app_flag_parses() {
+        let parsed = Cli::try_parse_from(["cola", "setup", "--choose-app"]).expect("choose flag parses");
+        assert!(matches!(
+            parsed.subcommand,
+            Some(Subcommand::Setup { choose_app: true })
+        ));
     }
 
     /// Ticket #1386: `cola claim reset` parses as a subcommand (with `-y`) and

@@ -16,7 +16,7 @@ use crate::bridge::access::AccessList;
 use crate::config::FeishuConfig;
 use crate::feishu::client::Client;
 use crate::feishu::device_flow::{
-    DeviceFlow, DeviceFlowOptions, DeviceFlowTransport, ReqwestTransport, UserInfo,
+    AppCredentials, DeviceFlow, DeviceFlowOptions, DeviceFlowTransport, ReqwestTransport, UserInfo,
 };
 use crate::feishu::manifest;
 use crate::feishu::readback::{ApiReadError, AppInfo, AppVersionInfo, ScopeGrant};
@@ -162,8 +162,22 @@ impl SetupReadback for LiveReadback {
     }
 }
 
-pub(crate) async fn run_cli_from_env(explicit: Option<&str>) -> anyhow::Result<()> {
-    run_cli(explicit, interactive_terminal()).await
+/// How setup picks the app to bind. `Auto` routes from local config; `Choose`
+/// leaves the decision to the Feishu landing page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupChoice {
+    Auto,
+    Choose,
+}
+
+impl SetupChoice {
+    pub(crate) fn from_flag(choose_app: bool) -> Self {
+        if choose_app { Self::Choose } else { Self::Auto }
+    }
+}
+
+pub(crate) async fn run_cli_from_env(explicit: Option<&str>, choice: SetupChoice) -> anyhow::Result<()> {
+    run_cli(explicit, interactive_terminal(), choice).await
 }
 
 pub(crate) async fn ensure_startup_config_from_env(explicit: Option<&str>) -> anyhow::Result<PathBuf> {
@@ -174,12 +188,24 @@ fn interactive_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-pub(crate) async fn run_cli(explicit: Option<&str>, interactive: bool) -> anyhow::Result<()> {
+pub(crate) async fn run_cli(
+    explicit: Option<&str>,
+    interactive: bool,
+    choice: SetupChoice,
+) -> anyhow::Result<()> {
     let paths = SetupPaths::from_env(explicit);
     let transport = ReqwestTransport::new()?;
     let readback = LiveReadback;
     let mut confirm_host = |prompt: &str| crate::confirm(prompt);
-    let outcome = perform_setup(paths, interactive, &transport, &readback, &mut confirm_host).await?;
+    let outcome = perform_setup_with_choice(
+        paths,
+        interactive,
+        choice,
+        &transport,
+        &readback,
+        &mut confirm_host,
+    )
+    .await?;
     require_ready_or_report(outcome).map(|_| ())
 }
 
@@ -225,7 +251,11 @@ enum SetupPlan {
     Create(DeviceFlowOptions),
     Update {
         options: DeviceFlowOptions,
-        configured_secret: String,
+        configured: FeishuConfig,
+    },
+    Choose {
+        options: DeviceFlowOptions,
+        previous: Option<FeishuConfig>,
     },
     Ready {
         app_id: String,
@@ -233,24 +263,36 @@ enum SetupPlan {
     },
 }
 
-async fn plan_setup(paths: &SetupPaths, readback: &dyn SetupReadback) -> anyhow::Result<SetupPlan> {
-    match config::inspect(&paths.config_path) {
+async fn plan_setup_with_choice(
+    paths: &SetupPaths,
+    readback: &dyn SetupReadback,
+    choice: SetupChoice,
+) -> anyhow::Result<SetupPlan> {
+    let existing = match config::inspect(&paths.config_path) {
         ConfigState::Malformed(detail) => {
-            anyhow::bail!("{}", config::malformed_message(&paths.config_path, &detail))
+            anyhow::bail!("{}", config::malformed_message(&paths.config_path, &detail));
         }
-        ConfigState::Existing(creds) => match plan_existing(readback, &creds).await? {
-            ExistingPlan::Update(options) => Ok(SetupPlan::Update {
-                options,
-                configured_secret: creds.app_secret,
-            }),
-            ExistingPlan::Ready { readiness } => Ok(SetupPlan::Ready {
-                app_id: creds.app_id,
-                readiness,
-            }),
-        },
-        ConfigState::Missing | ConfigState::NoCredentials => {
-            Ok(SetupPlan::Create(DeviceFlowOptions::create()))
-        }
+        ConfigState::Existing(creds) => Some(creds),
+        ConfigState::Missing | ConfigState::NoCredentials => None,
+    };
+    if choice == SetupChoice::Choose {
+        return Ok(SetupPlan::Choose {
+            options: DeviceFlowOptions::choose(),
+            previous: existing,
+        });
+    }
+    let Some(creds) = existing else {
+        return Ok(SetupPlan::Create(DeviceFlowOptions::create()));
+    };
+    match plan_existing(readback, &creds).await? {
+        ExistingPlan::Update(options) => Ok(SetupPlan::Update {
+            options,
+            configured: creds,
+        }),
+        ExistingPlan::Ready { readiness } => Ok(SetupPlan::Ready {
+            app_id: creds.app_id,
+            readiness,
+        }),
     }
 }
 
@@ -261,15 +303,34 @@ pub(crate) async fn perform_setup(
     readback: &dyn SetupReadback,
     confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<SetupOutcome> {
+    perform_setup_with_choice(
+        paths,
+        interactive,
+        SetupChoice::Auto,
+        transport,
+        readback,
+        confirm_host,
+    )
+    .await
+}
+
+pub(crate) async fn perform_setup_with_choice(
+    paths: SetupPaths,
+    interactive: bool,
+    choice: SetupChoice,
+    transport: &dyn DeviceFlowTransport,
+    readback: &dyn SetupReadback,
+    confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<SetupOutcome> {
     let config_baseline = config::backup(&paths.config_path)
         .map_err(|error| anyhow::anyhow!("读取配置基线 {} 失败：{error}", paths.config_path.display()))?;
-    match plan_setup(&paths, readback).await? {
+    match plan_setup_with_choice(&paths, readback, choice).await? {
         SetupPlan::Create(options) => {
             bind_and_persist(
                 BindRequest {
                     paths,
                     options,
-                    prior_secret: None,
+                    flow: BindFlow::Create,
                     config_baseline,
                     interactive,
                 },
@@ -279,15 +340,27 @@ pub(crate) async fn perform_setup(
             )
             .await
         }
-        SetupPlan::Update {
-            options,
-            configured_secret,
-        } => {
+        SetupPlan::Update { options, configured } => {
             bind_and_persist(
                 BindRequest {
                     paths,
                     options,
-                    prior_secret: Some(configured_secret),
+                    flow: BindFlow::Update(configured),
+                    config_baseline,
+                    interactive,
+                },
+                transport,
+                readback,
+                confirm_host,
+            )
+            .await
+        }
+        SetupPlan::Choose { options, previous } => {
+            bind_and_persist(
+                BindRequest {
+                    paths,
+                    options,
+                    flow: BindFlow::Choose(previous),
                     config_baseline,
                     interactive,
                 },
@@ -611,10 +684,62 @@ fn verification_display(url: &str, interactive: bool) -> String {
     display
 }
 
+enum BindFlow {
+    Create,
+    Update(FeishuConfig),
+    Choose(Option<FeishuConfig>),
+}
+
+impl BindFlow {
+    fn announce(&self) {
+        match self {
+            Self::Create => {}
+            Self::Update(_) => println!(
+                "⚠️ 更新现有应用：只有飞书应用的所有者（Owner）或应用管理员（Admin）可以扫码；开发者/运营身份权限不足。"
+            ),
+            Self::Choose(None) => println!(
+                "⚠️ 在飞书页面新建应用，或选择一个现有应用（仅应用所有者/管理员可确认；现有应用只补齐缺失的权限、事件与回调）。"
+            ),
+            Self::Choose(Some(_)) => println!(
+                "⚠️ 在飞书页面新建应用，或选择一个现有应用（仅应用所有者/管理员可确认；现有应用只补齐缺失项）。选择不同于当前配置的应用会替换本地凭证；若本机已认领机主，切换后需运行 `cola claim reset` 重新认领（open_id 按应用区分）。"
+            ),
+        }
+    }
+
+    fn prior(&self) -> Option<&FeishuConfig> {
+        match self {
+            Self::Create => None,
+            Self::Update(prior) => Some(prior),
+            Self::Choose(previous) => previous.as_ref(),
+        }
+    }
+
+    fn rejects(&self, creds: &AppCredentials) -> bool {
+        let Some(prior) = self.prior() else {
+            return false;
+        };
+        let same_app = match self {
+            Self::Update(_) => true,
+            Self::Choose(_) => creds.client_id.trim() == prior.app_id.trim(),
+            Self::Create => false,
+        };
+        same_app && creds.client_secret != prior.app_secret
+    }
+
+    fn switched_from<'a>(&'a self, creds: &AppCredentials) -> Option<&'a str> {
+        match self {
+            Self::Choose(Some(previous)) if previous.app_id.trim() != creds.client_id.trim() => {
+                Some(previous.app_id.as_str())
+            }
+            _ => None,
+        }
+    }
+}
+
 struct BindRequest {
     paths: SetupPaths,
     options: DeviceFlowOptions,
-    prior_secret: Option<String>,
+    flow: BindFlow,
     config_baseline: config::ConfigBackup,
     interactive: bool,
 }
@@ -628,24 +753,21 @@ async fn bind_and_persist(
     let BindRequest {
         paths,
         options,
-        prior_secret,
+        flow,
         config_baseline,
         interactive,
     } = request;
-    if prior_secret.is_some() {
-        println!(
-            "⚠️ 更新现有应用：只有飞书应用的所有者（Owner）或应用管理员（Admin）可以扫码；开发者/运营身份权限不足。"
-        );
-    }
+    flow.announce();
     let access_path = config::access_file_path(&paths.config_path, &paths.home);
-    let mut flow = DeviceFlow::begin(transport, options).await?;
-    println!("{}", verification_display(flow.verification_url(), interactive));
-    let creds = flow.wait(transport).await?;
-    if let Some(prior) = prior_secret.as_deref()
-        && creds.client_secret != prior
-    {
+    let mut flow_state = DeviceFlow::begin(transport, options).await?;
+    println!(
+        "{}",
+        verification_display(flow_state.verification_url(), interactive)
+    );
+    let creds = flow_state.wait(transport).await?;
+    if flow.rejects(&creds) {
         anyhow::bail!(
-            "⚠️ 更新模式检测到飞书返回的 client_secret 与现有配置中的 app_secret 不一致（应用密钥可能已轮换）。为避免静默覆盖，未改写配置文件与机主记录；请核对开发者后台后手动更新 `[feishu] app_secret` 并运行 `cola config validate`。"
+            "⚠️ 飞书返回的 client_secret 与现有配置中的 app_secret 不一致（所选应用与当前配置相同，应用密钥可能已轮换）。为避免静默覆盖，未改写配置文件与机主记录；请核对开发者后台后手动更新 `[feishu] app_secret` 并运行 `cola config validate`。"
         );
     }
 
@@ -675,6 +797,14 @@ async fn bind_and_persist(
     };
     println!("已写入飞书应用凭证：{}", paths.config_path.display());
     print_host_outcome(&host);
+    if let Some(previous) = flow.switched_from(&creds)
+        && matches!(&host, HostClaimOutcome::AlreadyClaimed)
+    {
+        println!(
+            "⚠️ 已将绑定的飞书应用从 {previous} 切换为 {}；当前机主 open_id 属于旧应用，请运行 `cola claim reset` 重新认领。",
+            creds.client_id
+        );
+    }
 
     let new_creds = FeishuConfig {
         app_id: creds.client_id.clone(),

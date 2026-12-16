@@ -220,6 +220,24 @@ async fn update_mode_uses_client_id_without_create_only() {
 }
 
 #[tokio::test]
+async fn choose_mode_omits_create_only_and_client_id() {
+    let transport = FakeTransport::new(vec![reply(200, begin_body(r#","interval":5"#))]);
+    let options = DeviceFlowOptions::choose()
+        .with_addons(Some(manifest::addons_json()))
+        .with_domains("https://feishu.test", "https://lark.test");
+
+    let flow = DeviceFlow::begin(&transport, options).await.unwrap();
+
+    let url = flow.verification_url();
+    assert_eq!(query_value(url, "createOnly"), None);
+    assert_eq!(query_value(url, "clientID"), None);
+    assert_eq!(
+        query_value(url, "addons").as_deref(),
+        Some(encode_addons(&manifest::addons_json()).unwrap().as_str())
+    );
+}
+
+#[tokio::test]
 async fn timing_uses_live_expires_in_over_expire_in() {
     let transport = FakeTransport::new(vec![reply(
         200,
