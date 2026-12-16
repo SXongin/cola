@@ -312,7 +312,9 @@ impl DeviceFlow {
         };
         let verification_url = build_verification_url(&parsed.verification_uri_complete, &options)?;
         let redacted_secrets = begin_secrets(&parsed);
-        let deadline = tokio::time::Instant::now() + expires_in;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(expires_in)
+            .ok_or_else(|| DeviceFlowError::InvalidResponse("expiry is too large".to_string()))?;
         Ok(Self {
             device_code: parsed.device_code,
             verification_url,
