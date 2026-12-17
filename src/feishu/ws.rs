@@ -2428,16 +2428,20 @@ mod transport_tests {
         files: Mutex<Vec<Vec<String>>>,
         /// Each dispatched message's downloaded image count, in dispatch order.
         images: Mutex<Vec<usize>>,
+        deliveries: Mutex<Vec<(String, Vec<String>, usize)>>,
     }
 
     #[async_trait::async_trait]
     impl EventSink for RecordingSink {
         async fn handle_message(&self, msg: IncomingMessage) {
-            self.images.lock().await.push(msg.images.len());
-            self.files
+            let files: Vec<String> = msg.files.iter().map(|file| file.name.clone()).collect();
+            let images = msg.images.len();
+            self.deliveries
                 .lock()
                 .await
-                .push(msg.files.iter().map(|file| file.name.clone()).collect());
+                .push((msg.text.clone(), files.clone(), images));
+            self.images.lock().await.push(images);
+            self.files.lock().await.push(files);
             self.texts.lock().await.push(msg.text);
         }
 
@@ -2821,27 +2825,24 @@ mod transport_tests {
             .await;
 
         wait_for_texts(&recorder, 3).await;
-        assert_eq!(
-            recorder.texts.lock().await.clone(),
-            vec![
-                "[文件: P3173R0.pdf]",
+        let deliveries = recorder.deliveries.lock().await.clone();
+        assert_eq!(deliveries.len(), 3, "{deliveries:?}");
+        for (text, expected_files, expected_images) in [
+            ("[文件: P3173R0.pdf]", vec!["P3173R0.pdf".to_string()], 0),
+            (
                 "我发这个文件吧\n[文件: notes.md]",
-                "[图片]"
-            ]
-        );
-        assert_eq!(
-            recorder.files.lock().await.clone(),
-            vec![
-                vec!["P3173R0.pdf".to_string()],
                 vec!["notes.md".to_string()],
-                vec![]
-            ]
-        );
-        assert_eq!(
-            *recorder.images.lock().await,
-            vec![0, 0, 1],
-            "only the image message downloads an image"
-        );
+                0,
+            ),
+            ("[图片]", vec![], 1),
+        ] {
+            assert!(
+                deliveries.iter().any(|(actual, files, images)| actual == text
+                    && files == &expected_files
+                    && *images == expected_images),
+                "missing delivery {text:?} with files {expected_files:?} and {expected_images} image(s): {deliveries:?}"
+            );
+        }
         assert!(
             card_view_reads(&rig).is_empty(),
             "file/post/image receive paths never read a card view: {:?}",

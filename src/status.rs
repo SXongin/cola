@@ -3962,7 +3962,7 @@ generation = "v2"
         assert!(!doctor_ok(&checks), "rejected update exits non-zero: {text}");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn doctor_reports_a_stalled_readback_as_a_named_timeout() {
         let server = crate::test_http::TestHttpServer::start().await;
         route_feishu_token(&server);
@@ -3974,7 +3974,23 @@ generation = "v2"
             app_info_body(&scopes, manifest::CALLBACKS, "oav_online", ""),
             std::time::Duration::from_secs(60),
         );
-        let checks = feishu_checks_for(&server).await;
+        let mut checks = Box::pin(feishu_checks_for(&server));
+        loop {
+            if server
+                .requests()
+                .iter()
+                .any(|request| request.path == "/open-apis/application/v6/applications/cli_test")
+            {
+                break;
+            }
+            tokio::select! {
+                _ = &mut checks => panic!("checks finished before the stalled read-back started"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+        }
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        let checks = checks.await;
         let text = render_doctor(&checks);
         assert!(text.contains("❌ 飞书应用读取超时:"), "{text}");
         assert!(text.contains("应用信息"), "{text}");
