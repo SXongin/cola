@@ -107,13 +107,19 @@ impl Environment {
             std::env::var_os("CODEX_HOME").map(PathBuf::from),
             dirs::home_dir(),
         )?;
-        Ok(Self {
+        Ok(Self::at_home(home))
+    }
+
+    /// Build from an already-resolved home without reading the process
+    /// environment, so callers and tests can inject a Codex home explicitly.
+    pub(crate) fn at_home(home: PathBuf) -> Self {
+        Self {
             home,
             cli: PathBuf::from("codex"),
             version_timeout: VERSION_TIMEOUT,
             start_timeout: START_TIMEOUT,
             socket_ready_timeout: SOCKET_READY_TIMEOUT,
-        })
+        }
     }
 
     /// The daemon's control socket under this home.
