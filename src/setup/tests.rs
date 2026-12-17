@@ -189,6 +189,7 @@ impl FakeProbe {
                 clients: vec![ConfiguredClient {
                     id: "default".to_string(),
                     kind: "opencode".to_string(),
+                    endpoint: "http://localhost:4096".to_string(),
                     active: true,
                 }],
                 checks: Vec::new(),

@@ -163,7 +163,8 @@ the device-code expiry (Ctrl-C cancels); non-TTY bare `cola` fails fast with a
 
 After binding, or when the app is already ready, `cola setup` also runs a
 read-only local Agent Client preflight alongside the Feishu result. It lists
-every configured client and marks the active one, reports **Feishu app ready**
+every configured client with its kind and endpoint and marks the active one,
+reports **Feishu app ready**
 and **local Agent ready** as separate verdicts, and never starts a
 server/daemon or spends model tokens. A startable-but-absent service is only a
 hint when the client's `start_server` policy and binary allow starting it; an

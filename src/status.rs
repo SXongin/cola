@@ -666,6 +666,14 @@ pub struct DoctorReport {
 /// and it runs by default because a provider that cannot complete a turn is
 /// exactly the failure a login-shaped check would miss (ADR-0090 decision 3,
 /// ticket #883).
+fn doctor_json_value(report: &DoctorReport) -> serde_json::Value {
+    serde_json::json!({
+        "ready": doctor_ok(&report.checks),
+        "local_agent": report.local_agent,
+        "checks": report.checks,
+    })
+}
+
 pub async fn run_doctor(
     state: &ConfigState,
     log_path: &Path,
@@ -676,12 +684,7 @@ pub async fn run_doctor(
     let report = doctor_checks(state, log_path, client, check_turn).await;
     let ready = doctor_ok(&report.checks);
     if json {
-        let value = serde_json::json!({
-            "ready": ready,
-            "local_agent": report.local_agent,
-            "checks": report.checks,
-        });
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        println!("{}", serde_json::to_string_pretty(&doctor_json_value(&report))?);
     } else {
         print!("{}", render_doctor(&report.checks));
     }
@@ -3895,9 +3898,17 @@ generation = "v2"
             .unwrap();
         assert!(default.active, "the implicit default is the active client");
         assert_eq!(default.kind, "opencode");
+        assert_eq!(default.endpoint, "http://localhost:4096");
         let ada = report.clients.iter().find(|client| client.id == "ada").unwrap();
         assert!(!ada.active, "the inactive configured client stays listed");
         assert_eq!(ada.kind, "codex");
+        assert!(
+            ada.endpoint.contains("app-server-control"),
+            "the configured endpoint is listed: {}",
+            ada.endpoint
+        );
+        let rendered = crate::preflight::render_preflight(&report);
+        assert!(rendered.contains("http://localhost:4096"), "{rendered}");
         assert!(
             report.checks.iter().all(|check| !check.label.contains("Codex")),
             "inactive client details are not probed: {:?}",
@@ -3936,7 +3947,11 @@ generation = "v2"
     async fn local_preflight_setup_mode_never_calls_probe_turn() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cola.toml");
-        std::fs::write(&path, "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n").unwrap();
+        std::fs::write(
+            &path,
+            "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n[bridge]\ndefault_client = \"ada\"\n[clients.ada]\nkind = \"codex\"\n",
+        )
+        .unwrap();
         let state = ConfigState::from_path(&path);
         let mut mock = crate::bridge::test_support::MockBackend::new(Vec::new());
         mock.client_report = Some(codex_report(ClientState::Attached, vec![attached_user(77)]));
@@ -3958,5 +3973,31 @@ generation = "v2"
             report.checks.iter().all(|check| check.label != "Codex 回合"),
             "setup omits the turn row: {report:?}"
         );
+    }
+
+    #[test]
+    fn doctor_json_carries_ready_local_agent_and_checks() {
+        let report = DoctorReport {
+            checks: vec![Check::pass("配置文件", "ok")],
+            local_agent: crate::preflight::PreflightReport {
+                ready: true,
+                active_client: Some("default".into()),
+                clients: vec![crate::preflight::ConfiguredClient {
+                    id: "default".into(),
+                    kind: "opencode".into(),
+                    endpoint: "http://localhost:4096".into(),
+                    active: true,
+                }],
+                checks: vec![Check::pass("Agent 客户端", "ok")],
+            },
+        };
+        let value = doctor_json_value(&report);
+        assert_eq!(value["ready"], true);
+        assert_eq!(value["local_agent"]["ready"], true);
+        assert_eq!(
+            value["local_agent"]["clients"][0]["endpoint"],
+            "http://localhost:4096"
+        );
+        assert_eq!(value["checks"][0]["label"], "配置文件");
     }
 }

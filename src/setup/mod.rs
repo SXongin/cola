@@ -214,7 +214,7 @@ pub(crate) async fn run_cli_from_env(
 ) -> anyhow::Result<()> {
     run_cli(
         explicit,
-        interactive_terminal(),
+        interactive_terminal(json),
         choice,
         include_optional,
         json,
@@ -227,11 +227,20 @@ pub(crate) async fn ensure_startup_config_from_env(
     explicit: Option<&str>,
     probe: &dyn SetupProbe,
 ) -> anyhow::Result<PathBuf> {
-    ensure_startup_config(explicit, interactive_terminal(), probe).await
+    ensure_startup_config(explicit, interactive_terminal(false), probe).await
 }
 
-fn interactive_terminal() -> bool {
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+fn interactive_terminal(json: bool) -> bool {
+    interactive_streams(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+        json,
+    )
+}
+
+fn interactive_streams(stdin: bool, stdout: bool, stderr: bool, json: bool) -> bool {
+    stdin && if json { stderr } else { stdout }
 }
 
 pub(crate) struct SetupRuntime<'a> {
