@@ -272,6 +272,7 @@ pub(crate) async fn run_cli(
         readback: &readback,
         probe,
     };
+    let config_path = paths.config_path.clone();
     let outcome = perform_setup_with_choice(
         paths,
         interactive,
@@ -280,7 +281,19 @@ pub(crate) async fn run_cli(
         &runtime,
         &mut confirm_host,
     )
-    .await?;
+    .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&setup_error_json(&error.to_string(), &config_path))?
+                );
+            }
+            return Err(error);
+        }
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&setup_json(&outcome))?);
     }
@@ -374,6 +387,22 @@ fn setup_json(outcome: &SetupOutcome) -> serde_json::Value {
             "client": scaffold.client,
         })),
         "host": host_outcome_json(&outcome.host),
+    })
+}
+
+fn setup_error_json(error: &str, config_path: &std::path::Path) -> serde_json::Value {
+    serde_json::json!({
+        "config_path": config_path.display().to_string(),
+        "error": error,
+        "feishu_app": {
+            "ready": false,
+            "blocking": true,
+            "status": "error",
+            "detail": error,
+        },
+        "local_agent": null,
+        "scaffold": null,
+        "host": null,
     })
 }
 

@@ -1325,6 +1325,8 @@ impl crate::backend::ServerLifecycle for MockBackend {
     }
 
     async fn probe_turn(&self) -> crate::backend::lifecycle::TurnProbe {
+        self.turn_probe_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.turn_probe
             .clone()
             .unwrap_or(crate::backend::lifecycle::TurnProbe::NotAttempted {

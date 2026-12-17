@@ -209,6 +209,19 @@ fn minimal_scaffold_leaves_explicit_or_broken_client_config_untouched() {
 }
 
 #[test]
+fn setup_error_json_keeps_the_actionable_refusal_without_secrets() {
+    let value = super::super::setup_error_json(
+        "配置文件 /tmp/cola.toml 无效：TOML 解析失败；请运行 `cola config validate`",
+        std::path::Path::new("/tmp/cola.toml"),
+    );
+    assert_eq!(value["config_path"], "/tmp/cola.toml");
+    assert_eq!(value["feishu_app"]["ready"], false);
+    assert_eq!(value["feishu_app"]["status"], "error");
+    assert!(value["error"].as_str().unwrap().contains("cola config validate"));
+    assert!(value["local_agent"].is_null());
+}
+
+#[test]
 fn json_mode_interactivity_follows_stderr_not_redirected_stdout() {
     assert!(super::super::interactive_streams(true, false, true, true));
     assert!(!super::super::interactive_streams(true, true, false, true));

@@ -408,6 +408,8 @@ pub struct MockBackend {
     pub client_report: Option<crate::backend::lifecycle::ClientReport>,
     /// The answer `probe_turn` gives (`cola doctor`'s turn probe).
     pub turn_probe: Option<crate::backend::lifecycle::TurnProbe>,
+    /// Counts `probe_turn` calls so a test can prove the probe did not run.
+    pub turn_probe_calls: Arc<std::sync::atomic::AtomicUsize>,
     /// Counts `ensure_attached` passes, so a poll-loop test can prove the
     /// client-owned pass actually ran.
     pub ensure_attached_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -775,6 +777,7 @@ impl MockBackend {
             attachment: None,
             client_report: None,
             turn_probe: None,
+            turn_probe_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             ensure_attached_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             provider_models: Vec::new(),
             model_surface_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
