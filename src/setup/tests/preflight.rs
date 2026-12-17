@@ -99,6 +99,37 @@ fn minimal_scaffold_writes_codex_when_only_codex_is_on_path_and_merges_bridge() 
 }
 
 #[test]
+fn minimal_scaffold_overwrites_an_implicit_default_client_when_only_codex_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cola.toml");
+    let original = "[feishu]\napp_id = \"cli_1\"\napp_secret = \"s\"\n[bridge]\ndefault_client = \"default\" # keep\nlog_days = 5\n";
+    std::fs::write(&path, original).unwrap();
+
+    let outcome = config::ensure_minimal_client_scaffold(&path, false, true).unwrap();
+
+    assert!(outcome.written, "{outcome:?}");
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("default_client = \"codex\" # keep"), "{written}");
+    assert!(written.contains("log_days = 5"), "{written}");
+    let cfg: crate::config::Config = toml::from_str(&written).unwrap();
+    assert_eq!(cfg.bridge.default_client.as_deref(), Some("codex"));
+    assert_eq!(cfg.active_client().unwrap().id, "codex");
+
+    let inline = dir.path().join("inline.toml");
+    std::fs::write(
+        &inline,
+        "bridge = { default_client = \"default\", log_days = 4 } # keep\n[feishu]\napp_id = \"cli_1\"\napp_secret = \"s\"\n",
+    )
+    .unwrap();
+    let outcome = config::ensure_minimal_client_scaffold(&inline, false, true).unwrap();
+    assert!(outcome.written, "{outcome:?}");
+    let cfg: crate::config::Config = toml::from_str(&std::fs::read_to_string(&inline).unwrap()).unwrap();
+    assert_eq!(cfg.bridge.default_client.as_deref(), Some("codex"));
+    assert_eq!(cfg.bridge.log_days, 4);
+    assert_eq!(cfg.active_client().unwrap().id, "codex");
+}
+
+#[test]
 fn minimal_scaffold_treats_an_empty_clients_table_as_missing() {
     for raw in [
         "# head\n[feishu]\napp_id = \"cli_1\"\napp_secret = \"s\"\n[clients]\n",

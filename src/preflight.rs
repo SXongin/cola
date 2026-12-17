@@ -53,9 +53,30 @@ pub(crate) fn command_on_path(command: &str, path: Option<&OsStr>) -> bool {
 }
 
 fn opencode_endpoint(url: Option<&str>) -> String {
-    url.filter(|url| !url.trim().is_empty())
-        .unwrap_or("http://localhost:4096")
-        .to_string()
+    match url.filter(|url| !url.trim().is_empty()) {
+        Some(raw) => redact_endpoint(raw),
+        None => "http://localhost:4096".to_string(),
+    }
+}
+
+fn redact_endpoint(raw: &str) -> String {
+    if let Ok(mut url) = url::Url::parse(raw) {
+        if !url.username().is_empty() || url.password().is_some() {
+            let _ = url.set_username("redacted");
+            let _ = url.set_password(None);
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        return url.to_string();
+    }
+    let without_query = raw.split(['?', '#']).next().unwrap_or(raw);
+    if let Some(scheme_end) = without_query.find("://") {
+        let authority = &without_query[scheme_end + 3..];
+        if let Some(at) = authority.rfind('@') {
+            return format!("{}{}", &without_query[..scheme_end + 3], &authority[at + 1..]);
+        }
+    }
+    without_query.to_string()
 }
 
 fn codex_endpoint() -> String {
