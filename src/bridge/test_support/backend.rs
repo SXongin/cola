@@ -403,6 +403,8 @@ pub struct MockBackend {
     /// The attachment `attachment_status` reports (`cola status`/`doctor`'s
     /// read). `None` means "nothing to report", the default.
     pub attachment: Option<crate::backend::lifecycle::AttachmentStatus>,
+    /// When set, `attachment_status` fails with this discovery error.
+    pub attachment_error: Option<String>,
     /// The client-scoped diagnosis `client_report` reports (`cola status`/
     /// `doctor`, ticket #883). `None` means "nothing to report", the default.
     pub client_report: Option<crate::backend::lifecycle::ClientReport>,
@@ -775,6 +777,7 @@ impl MockBackend {
             list_skills_directories: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             serverless: false,
             attachment: None,
+            attachment_error: None,
             client_report: None,
             turn_probe: None,
             turn_probe_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),

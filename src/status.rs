@@ -349,10 +349,22 @@ fn client_process(client: &UserClient) -> ClientProcess {
     }
 }
 
-/// Read the client's attachment for the report. `None` when there is nothing
-/// to report or no client could be built (no config, another kind).
-pub(crate) async fn probe_server(client: Option<&dyn Backend>) -> Option<ServerStatus> {
-    let status = client?.attachment_status().await?;
+/// Read the client's attachment for the report. `Ok(None)` when there is
+/// nothing to report or no client could be built (no config, another kind);
+/// `Err` when discovery failed rather than found no server.
+pub(crate) async fn probe_server_result(
+    client: Option<&dyn Backend>,
+) -> Result<Option<ServerStatus>, String> {
+    let Some(client) = client else {
+        return Ok(None);
+    };
+    let Some(status) = client
+        .attachment_status()
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
     let other_servers = status
         .other_servers
         .into_iter()
@@ -361,13 +373,19 @@ pub(crate) async fn probe_server(client: Option<&dyn Backend>) -> Option<ServerS
             pid: c.pid,
         })
         .collect();
-    Some(ServerStatus {
+    Ok(Some(ServerStatus {
         url: status.url,
         pid: status.pid,
         generation: status.generation,
         evidence: status.evidence,
         other_servers,
-    })
+    }))
+}
+
+/// Lenient attachment read for `cola status` and the shared preflight when a
+/// discovery failure is expected to narrow the report rather than fail it.
+pub(crate) async fn probe_server(client: Option<&dyn Backend>) -> Option<ServerStatus> {
+    probe_server_result(client).await.ok().flatten()
 }
 
 /// The generation label `cola status` prints (`auto`/`v1`/`v2`) for the
@@ -3944,6 +3962,42 @@ generation = "v2"
             active.detail
         );
         assert!(active.detail.contains("本地引导技能"), "{}", active.detail);
+    }
+
+    #[tokio::test]
+    async fn opencode_discovery_failure_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cola.toml");
+        std::fs::write(&path, "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n").unwrap();
+        let state = ConfigState::from_path(&path);
+        let mut mock = crate::bridge::test_support::MockBackend::new(Vec::new());
+        mock.attachment_error = Some("process table unavailable".into());
+
+        let report = crate::preflight::local_preflight(&state, Some(&mock), false, false).await;
+
+        assert!(
+            !report.ready,
+            "a process discovery failure must not read as an absent, startable server: {report:?}"
+        );
+        let server = report
+            .checks
+            .iter()
+            .find(|check| check.label == "共享 OpenCode 服务器")
+            .expect("the server row");
+        assert_eq!(server.status, CheckStatus::Fail, "{server:?}");
+        assert!(server.detail.contains("进程表"), "{}", server.detail);
+        assert!(
+            server.detail.contains("process table unavailable"),
+            "{}",
+            server.detail
+        );
+        let multi = report
+            .checks
+            .iter()
+            .find(|check| check.label == "多个默认存储服务器")
+            .expect("the multi-server row");
+        assert_eq!(multi.status, CheckStatus::Warn, "{multi:?}");
+        assert!(multi.detail.contains("无法确认"), "{}", multi.detail);
     }
 
     #[tokio::test]
