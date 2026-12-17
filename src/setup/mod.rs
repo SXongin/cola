@@ -806,7 +806,11 @@ async fn plan_existing(
         missing.events.clear();
     }
     if !missing.is_empty() {
-        let options = DeviceFlowOptions::update(app_id).with_addons(Some(update_addons(&info, &missing)));
+        let options = DeviceFlowOptions::update(app_id).with_addons(Some(update_addons(
+            &info,
+            &missing,
+            include_optional,
+        )));
         return Ok(ExistingPlan::Update(options));
     }
     if version_unreadable {
@@ -822,7 +826,11 @@ async fn plan_existing(
     };
     let optional_missing = missing_optional_scopes(&info);
     if include_optional && !optional_missing.is_empty() && matches!(readiness, Readiness::Ready) {
-        let options = DeviceFlowOptions::update(app_id).with_addons(Some(update_addons(&info, &missing)));
+        let options = DeviceFlowOptions::update(app_id).with_addons(Some(update_addons(
+            &info,
+            &missing,
+            include_optional,
+        )));
         return Ok(ExistingPlan::Update(options));
     }
     Ok(ExistingPlan::Ready {
@@ -844,13 +852,15 @@ impl MissingItems {
     }
 }
 
-/// Update-mode `addons`: the required items the app lacks plus any optional
-/// scope it lacks. Optional scopes join an update already under way, and an
-/// explicit `cola setup --include-optional` starts one when only optional
-/// scopes are missing; a complete app still reports ready by default.
-fn update_addons(app: &AppInfo, missing: &MissingItems) -> serde_json::Value {
+/// Update-mode `addons`: the required items the app lacks, plus any optional
+/// scope it lacks only when `cola setup --include-optional` asked for them.
+/// Optional scopes never join an update by default, and an app missing only
+/// optional scopes still reports ready.
+fn update_addons(app: &AppInfo, missing: &MissingItems, include_optional: bool) -> serde_json::Value {
     let mut scopes = missing.scopes.clone();
-    scopes.extend(missing_optional_scopes(app));
+    if include_optional {
+        scopes.extend(missing_optional_scopes(app));
+    }
     manifest::addons_for(&scopes, &missing.events, &missing.callbacks)
 }
 

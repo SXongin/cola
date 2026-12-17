@@ -128,10 +128,11 @@ terminal opens a landing page that offers both creating a new app and selecting
 an existing app you own or administer; a non-interactive/scripted run creates a
 new app (`createOnly=true`) so scripts stay deterministic. An existing
 `[feishu]` app is updated with only the manifest items it is missing
-(`clientID=<app_id>`), and an app with all required items reports ready. When
-only optional scopes are missing, setup still reports ready by default; pass
-`cola setup --include-optional` to start an update that requests just the
-missing optional scopes (or add them in the developer console). Update mode
+(`clientID=<app_id>`), and an app with all required items reports ready. Optional
+scopes are never added implicitly by create or update requests. When only
+optional scopes are missing, setup still reports ready by default; pass
+`cola setup --include-optional` to include the missing optional scopes in the
+create or update request (or add them in the developer console). Update mode
 warns before showing the link that only an app Owner or Admin can scan;
 Developer/Operator identities are insufficient. The launcher page prefills
 cola's required scopes, the `im.message.receive_v1` event and the
@@ -227,9 +228,9 @@ Notes:
   (`[bridge] instant_reminder = true`, off by default). The waiting-card
   message pins under the same opt-in need no extra scope — `im:message`
   covers them. Grant this one only if you want the conversation pin;
-  without it cola logs the failed call and continues. To request it through
-  Device Flow, run `cola setup --include-optional`; you can also add and
-  authorize it in the developer console.
+  without it cola logs the failed call and continues. Device Flow never
+  requests it unless you pass `cola setup --include-optional`; you can also
+  add and authorize it in the developer console.
 - `im:chat` (获取与更新群组信息) is a superset of `im:chat:readonly` — cola only
   reads chat info, so the read-only scope is the minimum.
 - The contact API needs two scopes: one to authorize the call

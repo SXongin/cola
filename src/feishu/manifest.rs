@@ -112,7 +112,7 @@ pub(crate) fn addons_json() -> serde_json::Value {
 }
 
 /// The full manifest `addons` document, including optional scopes, for an
-/// explicit `cola setup --include-optional` run.
+/// explicit `cola setup --include-optional` create or choose run.
 pub(crate) fn addons_json_with_optional() -> serde_json::Value {
     let scopes: Vec<&str> = SCOPES.iter().map(|scope| scope.name).collect();
     addons_for(&scopes, EVENTS, CALLBACKS)

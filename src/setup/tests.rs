@@ -487,7 +487,8 @@ async fn setup_plans_update_with_client_id_and_only_the_missing_manifest_items()
     let addons = options.addons.clone().expect("update addons");
     assert_eq!(
         value_list(&addons, &["scopes", "tenant"]),
-        vec!["im:chat:readonly", manifest::INSTANT_REMINDER_SCOPE]
+        vec!["im:chat:readonly"],
+        "optional scopes join an update only when --include-optional is passed"
     );
     assert_eq!(
         value_list(&addons, &["events", "items", "tenant"]),

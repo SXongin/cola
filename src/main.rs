@@ -95,9 +95,10 @@ enum Subcommand {
         /// config; this flag skips the question and works without a TTY.
         #[arg(long)]
         choose_app: bool,
-        /// Also request the manifest's optional scopes (Instant Reminder).
-        /// With an existing app whose required items are complete, starts an
-        /// update for only the missing optional scopes.
+        /// Also request the manifest's optional scopes (Instant Reminder) in
+        /// any create or update flow. Without it, updates request only
+        /// missing required items, and an app missing only optional scopes
+        /// reports ready.
         #[arg(long)]
         include_optional: bool,
         /// Emit the readiness and local Agent Client preflight as JSON on
