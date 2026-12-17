@@ -140,6 +140,24 @@ pub(crate) struct SetupOutcome {
     pub scaffold: Option<ScaffoldOutcome>,
 }
 
+#[derive(Debug)]
+struct SetupRefusal {
+    error: anyhow::Error,
+    config_path: PathBuf,
+    readiness: Option<Readiness>,
+    host: Option<HostClaimOutcome>,
+    local_agent: Option<PreflightReport>,
+    scaffold: Option<ScaffoldOutcome>,
+}
+
+impl std::fmt::Display for SetupRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for SetupRefusal {}
+
 #[async_trait]
 pub(crate) trait SetupProbe: Send + Sync {
     fn command_on_path(&self, command: &str) -> bool;
@@ -286,9 +304,14 @@ pub(crate) async fn run_cli(
         Ok(outcome) => outcome,
         Err(error) => {
             if json {
+                let refusal = error.downcast_ref::<SetupRefusal>();
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&setup_error_json(&error.to_string(), &config_path))?
+                    serde_json::to_string_pretty(&setup_error_json(
+                        &error.to_string(),
+                        &config_path,
+                        refusal
+                    ))?
                 );
             }
             return Err(error);
@@ -390,19 +413,36 @@ fn setup_json(outcome: &SetupOutcome) -> serde_json::Value {
     })
 }
 
-fn setup_error_json(error: &str, config_path: &std::path::Path) -> serde_json::Value {
-    serde_json::json!({
-        "config_path": config_path.display().to_string(),
-        "error": error,
-        "feishu_app": {
+fn setup_error_json(
+    error: &str,
+    config_path: &std::path::Path,
+    refusal: Option<&SetupRefusal>,
+) -> serde_json::Value {
+    let config_path = refusal
+        .map(|refusal| refusal.config_path.as_path())
+        .unwrap_or(config_path);
+    let feishu_app = match refusal.and_then(|refusal| refusal.readiness.as_ref()) {
+        Some(readiness) => readiness_json(readiness),
+        None => serde_json::json!({
             "ready": false,
             "blocking": true,
             "status": "error",
             "detail": error,
-        },
-        "local_agent": null,
-        "scaffold": null,
-        "host": null,
+        }),
+    };
+    serde_json::json!({
+        "config_path": config_path.display().to_string(),
+        "error": error,
+        "feishu_app": feishu_app,
+        "local_agent": refusal.and_then(|refusal| refusal.local_agent.as_ref()),
+        "scaffold": refusal.and_then(|refusal| refusal.scaffold.as_ref()).map(|scaffold| serde_json::json!({
+            "path": scaffold.path.display().to_string(),
+            "written": scaffold.written,
+            "client": scaffold.client,
+        })),
+        "host": refusal
+            .and_then(|refusal| refusal.host.as_ref())
+            .map(host_outcome_json),
     })
 }
 
@@ -420,13 +460,25 @@ fn host_outcome_json(outcome: &HostClaimOutcome) -> serde_json::Value {
 async fn configure_and_preflight(
     paths: &SetupPaths,
     probe: &dyn SetupProbe,
-) -> anyhow::Result<(ScaffoldOutcome, PreflightReport)> {
-    let scaffold = config::ensure_minimal_client_scaffold(
+) -> (Option<ScaffoldOutcome>, PreflightReport) {
+    let mut scaffold_checks = Vec::new();
+    let scaffold = match config::ensure_minimal_client_scaffold(
         &paths.config_path,
         probe.command_on_path("opencode"),
         probe.command_on_path("codex"),
-    )?;
-    if scaffold.written {
+    ) {
+        Ok(scaffold) => Some(scaffold),
+        Err(error) => {
+            scaffold_checks.push(crate::status::Check::fail(
+                "Agent 客户端配置",
+                format!("无法写入最小 Agent 客户端配置：{error}"),
+            ));
+            None
+        }
+    };
+    if let Some(scaffold) = &scaffold
+        && scaffold.written
+    {
         let client = scaffold.client.as_deref().unwrap_or("unknown");
         paths.out(format!(
             "已写入最小 Agent 客户端配置（{client}）：{}",
@@ -434,9 +486,14 @@ async fn configure_and_preflight(
         ));
     }
     let state = crate::status::ConfigState::from_path(&paths.config_path);
-    let report = probe.run(&state).await;
+    let mut report = probe.run(&state).await;
+    if !scaffold_checks.is_empty() {
+        scaffold_checks.extend(report.checks);
+        report.checks = scaffold_checks;
+        report.ready = false;
+    }
     paths.out(render_preflight(&report));
-    Ok((scaffold, report))
+    (scaffold, report)
 }
 
 #[derive(Debug, Clone)]
@@ -621,27 +678,68 @@ pub(crate) async fn perform_setup_with_choice(
             readiness,
             optional_missing,
         } => {
-            paths.out(render_readiness(&readiness, &app_id));
-            if interactive
-                && !include_optional
-                && let Some(notice) = optional_missing_notice(&app_id, &optional_missing)
-            {
-                paths.out(notice);
-            }
-            let access_path = config::access_file_path(&paths.config_path, &paths.home);
-            let plan = plan_host_claim(&paths, &access_path, None, interactive, confirm_host)?;
-            let host = apply_host_claim(&access_path, plan)?;
-            print_host_outcome(&host, &paths);
-            let (scaffold, local_agent) = configure_and_preflight(&paths, runtime.probe).await?;
-            Ok(SetupOutcome {
-                config_path: paths.config_path,
-                readiness: Some(readiness),
-                host,
-                local_agent: Some(local_agent),
-                scaffold: Some(scaffold),
-            })
+            let ready = ReadySetup {
+                app_id,
+                readiness,
+                optional_missing,
+            };
+            complete_ready_setup(paths, ready, interactive, include_optional, runtime, confirm_host).await
         }
     }
+}
+
+struct ReadySetup {
+    app_id: String,
+    readiness: Readiness,
+    optional_missing: Vec<&'static str>,
+}
+
+async fn complete_ready_setup(
+    paths: SetupPaths,
+    ready: ReadySetup,
+    interactive: bool,
+    include_optional: bool,
+    runtime: &SetupRuntime<'_>,
+    confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<SetupOutcome> {
+    let ReadySetup {
+        app_id,
+        readiness,
+        optional_missing,
+    } = ready;
+    paths.out(render_readiness(&readiness, &app_id));
+    if interactive
+        && !include_optional
+        && let Some(notice) = optional_missing_notice(&app_id, &optional_missing)
+    {
+        paths.out(notice);
+    }
+    let access_path = config::access_file_path(&paths.config_path, &paths.home);
+    let host = match plan_host_claim(&paths, &access_path, None, interactive, confirm_host)
+        .and_then(|plan| apply_host_claim(&access_path, plan))
+    {
+        Ok(host) => host,
+        Err(error) => {
+            return Err(SetupRefusal {
+                error,
+                config_path: paths.config_path.clone(),
+                readiness: Some(readiness),
+                host: None,
+                local_agent: None,
+                scaffold: None,
+            }
+            .into());
+        }
+    };
+    print_host_outcome(&host, &paths);
+    let (scaffold, local_agent) = configure_and_preflight(&paths, runtime.probe).await;
+    Ok(SetupOutcome {
+        config_path: paths.config_path,
+        readiness: Some(readiness),
+        host,
+        local_agent: Some(local_agent),
+        scaffold,
+    })
 }
 
 enum ExistingPlan {
@@ -1117,13 +1215,13 @@ async fn bind_and_persist(
             None
         }
     };
-    let (scaffold, local_agent) = configure_and_preflight(&paths, probe).await?;
+    let (scaffold, local_agent) = configure_and_preflight(&paths, probe).await;
     Ok(SetupOutcome {
         config_path: paths.config_path,
         readiness,
         host,
         local_agent: Some(local_agent),
-        scaffold: Some(scaffold),
+        scaffold,
     })
 }
 

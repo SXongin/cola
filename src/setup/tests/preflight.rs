@@ -213,12 +213,54 @@ fn setup_error_json_keeps_the_actionable_refusal_without_secrets() {
     let value = super::super::setup_error_json(
         "配置文件 /tmp/cola.toml 无效：TOML 解析失败；请运行 `cola config validate`",
         std::path::Path::new("/tmp/cola.toml"),
+        None,
     );
     assert_eq!(value["config_path"], "/tmp/cola.toml");
     assert_eq!(value["feishu_app"]["ready"], false);
     assert_eq!(value["feishu_app"]["status"], "error");
     assert!(value["error"].as_str().unwrap().contains("cola config validate"));
     assert!(value["local_agent"].is_null());
+}
+
+#[test]
+fn setup_error_json_preserves_a_known_feishu_verdict() {
+    let refusal = super::super::SetupRefusal {
+        error: anyhow::anyhow!("未能写入配置"),
+        config_path: std::path::PathBuf::from("/tmp/cola.toml"),
+        readiness: Some(Readiness::Ready),
+        host: None,
+        local_agent: None,
+        scaffold: None,
+    };
+    let value = super::super::setup_error_json(
+        &refusal.to_string(),
+        std::path::Path::new("/unused"),
+        Some(&refusal),
+    );
+    assert_eq!(value["config_path"], "/tmp/cola.toml");
+    assert_eq!(value["feishu_app"]["ready"], true);
+    assert_eq!(value["feishu_app"]["status"], "ready");
+    assert!(value["error"].as_str().unwrap().contains("未能写入配置"));
+}
+
+#[tokio::test]
+async fn scaffold_write_failure_becomes_a_local_preflight_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cola.toml");
+    std::fs::write(&path, "[feishu\n").unwrap();
+    let paths = SetupPaths::new(path, dir.path().to_path_buf());
+    let probe = FakeProbe::ready();
+
+    let (scaffold, report) = super::super::configure_and_preflight(&paths, &probe).await;
+
+    assert!(scaffold.is_none(), "{scaffold:?}");
+    assert!(!report.ready, "{report:?}");
+    assert!(
+        report.checks.iter().any(
+            |check| check.label == "Agent 客户端配置" && check.status == crate::status::CheckStatus::Fail
+        ),
+        "{report:?}"
+    );
 }
 
 #[test]
