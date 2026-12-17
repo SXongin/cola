@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 
 use crate::backend::Backend;
 use crate::backend::lifecycle::{ClientReport, ClientState, TurnProbe, UserClient, UserClientState};
+use crate::codex::discovery::{CONTROL_DIR, CONTROL_SOCKET, Environment};
 use crate::codex::preconditions::{Breakaway, Elevation, Preconditions, SocketBudget};
 use crate::config::{self, ActiveClient, DEFAULT_CLIENT_ID, ServerStartPolicy};
 use crate::status::{Check, CheckStatus, ConfigState, ServerStatus, probe_server};
@@ -14,6 +15,7 @@ use crate::status::{Check, CheckStatus, ConfigState, ServerStatus, probe_server}
 pub(crate) struct ConfiguredClient {
     pub id: String,
     pub kind: String,
+    pub endpoint: String,
     pub active: bool,
 }
 
@@ -50,21 +52,45 @@ pub(crate) fn command_on_path(command: &str, path: Option<&OsStr>) -> bool {
     std::env::split_paths(path).any(|dir| crate::update::is_executable_file(&dir.join(&name)))
 }
 
+fn opencode_endpoint(url: Option<&str>) -> String {
+    url.filter(|url| !url.trim().is_empty())
+        .unwrap_or("http://localhost:4096")
+        .to_string()
+}
+
+fn codex_endpoint() -> String {
+    Environment::from_env()
+        .map(|environment| format!("unix://{}", environment.socket().display()))
+        .unwrap_or_else(|_| format!("unix://<CODEX_HOME>/{CONTROL_DIR}/{CONTROL_SOCKET}"))
+}
+
 fn configured_clients(cfg: &config::Config) -> (Option<String>, Vec<ConfiguredClient>) {
     let selected = cfg
         .bridge
         .default_client
         .clone()
         .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string());
+    let codex_endpoint = codex_endpoint();
     let mut clients = vec![ConfiguredClient {
         id: DEFAULT_CLIENT_ID.to_string(),
         kind: config::ClientKind::Opencode.as_str().to_string(),
+        endpoint: opencode_endpoint(cfg.opencode.url.as_deref()),
         active: selected == DEFAULT_CLIENT_ID,
     }];
     for (id, entry) in &cfg.clients {
+        let (kind, endpoint) = match entry.kind.as_deref() {
+            Some("opencode") => (
+                "opencode".to_string(),
+                opencode_endpoint(entry.opencode.url.as_deref()),
+            ),
+            Some("codex") => ("codex".to_string(), codex_endpoint.clone()),
+            Some(other) => (other.to_string(), "unknown".to_string()),
+            None => ("unknown".to_string(), "unknown".to_string()),
+        };
         clients.push(ConfiguredClient {
             id: id.clone(),
-            kind: entry.kind.clone().unwrap_or_else(|| "unknown".to_string()),
+            kind,
+            endpoint,
             active: selected == *id,
         });
     }
@@ -125,7 +151,10 @@ pub(crate) fn render_preflight(report: &PreflightReport) -> String {
     out.push_str("已配置的 Agent 客户端:\n");
     for client in &report.clients {
         let active = if client.active { "（当前）" } else { "" };
-        out.push_str(&format!("  - {} ({}){active}\n", client.id, client.kind));
+        out.push_str(&format!(
+            "  - {} ({}) → {}{active}\n",
+            client.id, client.kind, client.endpoint
+        ));
     }
     if let Some(active) = &report.active_client {
         out.push_str(&format!("活动客户端: {active}\n"));

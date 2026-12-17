@@ -156,6 +156,15 @@ fn minimal_scaffold_leaves_explicit_or_broken_client_config_untouched() {
     assert_eq!(std::fs::read_to_string(&malformed).unwrap(), raw);
 }
 
+#[test]
+fn json_mode_interactivity_follows_stderr_not_redirected_stdout() {
+    assert!(super::super::interactive_streams(true, false, true, true));
+    assert!(!super::super::interactive_streams(true, true, false, true));
+    assert!(super::super::interactive_streams(true, true, false, false));
+    assert!(!super::super::interactive_streams(true, false, true, false));
+    assert!(!super::super::interactive_streams(false, true, true, true));
+}
+
 #[tokio::test]
 async fn setup_keeps_the_binding_when_the_local_agent_preflight_is_not_ready() {
     let dir = tempfile::tempdir().unwrap();
@@ -219,6 +228,10 @@ async fn setup_json_reports_feishu_and_local_agent_verdicts_separately() {
     assert_eq!(value["local_agent"]["ready"], true);
     assert_eq!(value["local_agent"]["active_client"], "default");
     assert_eq!(value["local_agent"]["clients"][0]["id"], "default");
+    assert_eq!(
+        value["local_agent"]["clients"][0]["endpoint"],
+        "http://localhost:4096"
+    );
     assert_eq!(value["local_agent"]["clients"][0]["active"], true);
     assert_eq!(value["scaffold"]["written"], true);
     assert_eq!(value["scaffold"]["client"], "opencode");
