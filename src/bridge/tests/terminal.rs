@@ -841,6 +841,11 @@ async fn bang_alone_bang_space_and_a_mid_message_bang_stay_prose() {
     ] {
         send_command(&app, text, message_id).await;
     }
+    wait_for(
+        "every non-qualifying message reaches the model verbatim",
+        || async { (prompts.lock().await.len() >= 4).then_some(()) },
+    )
+    .await;
 
     let terminal_cards = platform
         .replied_cards()
