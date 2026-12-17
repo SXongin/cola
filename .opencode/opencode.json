@@ -8,13 +8,9 @@
   // quota runs out.
   //
   // `general` is also the background research agent (the `research` skill).
-  // Pin it to DeepSeek flash: the global free default is not reliable enough
-  // for primary-source evidence work, and pinning prevents a long session from
-  // silently falling back to it.
+  // Leave it unpinned: as a subagent it inherits the parent session's model,
+  // which follows the configured main model unless the session overrides it.
   "agents": {
-    "general": {
-      "model": "deepseek/deepseek-flash"
-    },
     "implementer": {
       "model": "opencode-go/deepseek-v4.1-flash#high"
     },
