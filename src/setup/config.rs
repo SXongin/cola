@@ -270,9 +270,6 @@ fn replace_empty_inline_clients_with_codex(content: &str) -> Option<String> {
     let lines: Vec<String> = content.split_inclusive('\n').map(str::to_string).collect();
     let masked = mask_multiline_strings_and_comments(content);
     let masked_lines: Vec<String> = masked.split_inclusive('\n').map(str::to_string).collect();
-    if masked_lines.len() != lines.len() {
-        return None;
-    }
     let top_end = masked_lines
         .iter()
         .position(|line| {
@@ -310,9 +307,6 @@ fn merge_bridge_default_client(content: &str, id: &str) -> Option<String> {
     let lines: Vec<String> = content.split_inclusive('\n').map(str::to_string).collect();
     let masked = mask_multiline_strings_and_comments(content);
     let masked_lines: Vec<String> = masked.split_inclusive('\n').map(str::to_string).collect();
-    if masked_lines.len() != lines.len() {
-        return None;
-    }
     if let Some((header_idx, section_end)) = find_named_section(&masked_lines, "bridge") {
         let spans = assignment_spans(&masked_lines, header_idx + 1, section_end);
         if let Some(span) = spans.iter().find(|span| span.segments == ["default_client"]) {

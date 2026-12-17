@@ -3972,6 +3972,11 @@ generation = "v2"
             checks.iter().all(|check| check.label != "Codex 回合"),
             "setup omits the turn row: {checks:?}"
         );
+        assert_eq!(
+            mock.turn_probe_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "probe_turn itself must not be called"
+        );
     }
 
     #[tokio::test]
