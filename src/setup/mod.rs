@@ -20,13 +20,15 @@ use crate::feishu::device_flow::{
 };
 use crate::feishu::manifest;
 use crate::feishu::readback::{ApiReadError, AppInfo, AppVersionInfo, ScopeGrant};
+use crate::preflight::{PreflightReport, render_preflight};
 
-pub(crate) use config::ConfigState;
+pub(crate) use config::{ConfigState, ScaffoldOutcome};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SetupPaths {
     pub config_path: PathBuf,
     pub home: PathBuf,
+    json: bool,
 }
 
 impl SetupPaths {
@@ -36,11 +38,29 @@ impl SetupPaths {
         Self {
             config_path: config::resolve_write_path(explicit, &cwd, &home),
             home,
+            json: false,
         }
     }
 
     pub(crate) fn new(config_path: PathBuf, home: PathBuf) -> Self {
-        Self { config_path, home }
+        Self {
+            config_path,
+            home,
+            json: false,
+        }
+    }
+
+    pub(crate) fn with_json(mut self, json: bool) -> Self {
+        self.json = json;
+        self
+    }
+
+    fn out(&self, message: impl AsRef<str>) {
+        if self.json {
+            eprintln!("{}", message.as_ref());
+        } else {
+            println!("{}", message.as_ref());
+        }
     }
 }
 
@@ -116,6 +136,14 @@ pub(crate) struct SetupOutcome {
     pub config_path: PathBuf,
     pub readiness: Option<Readiness>,
     pub host: HostClaimOutcome,
+    pub local_agent: Option<PreflightReport>,
+    pub scaffold: Option<ScaffoldOutcome>,
+}
+
+#[async_trait]
+pub(crate) trait SetupProbe: Send + Sync {
+    fn command_on_path(&self, command: &str) -> bool;
+    async fn run(&self, state: &crate::status::ConfigState) -> PreflightReport;
 }
 
 #[derive(Debug, Clone)]
@@ -181,16 +209,35 @@ pub(crate) async fn run_cli_from_env(
     explicit: Option<&str>,
     choice: SetupChoice,
     include_optional: bool,
+    json: bool,
+    probe: &dyn SetupProbe,
 ) -> anyhow::Result<()> {
-    run_cli(explicit, interactive_terminal(), choice, include_optional).await
+    run_cli(
+        explicit,
+        interactive_terminal(),
+        choice,
+        include_optional,
+        json,
+        probe,
+    )
+    .await
 }
 
-pub(crate) async fn ensure_startup_config_from_env(explicit: Option<&str>) -> anyhow::Result<PathBuf> {
-    ensure_startup_config(explicit, interactive_terminal()).await
+pub(crate) async fn ensure_startup_config_from_env(
+    explicit: Option<&str>,
+    probe: &dyn SetupProbe,
+) -> anyhow::Result<PathBuf> {
+    ensure_startup_config(explicit, interactive_terminal(), probe).await
 }
 
 fn interactive_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+pub(crate) struct SetupRuntime<'a> {
+    pub transport: &'a dyn DeviceFlowTransport,
+    pub readback: &'a dyn SetupReadback,
+    pub probe: &'a dyn SetupProbe,
 }
 
 pub(crate) async fn run_cli(
@@ -198,21 +245,36 @@ pub(crate) async fn run_cli(
     interactive: bool,
     choice: SetupChoice,
     include_optional: bool,
+    json: bool,
+    probe: &dyn SetupProbe,
 ) -> anyhow::Result<()> {
-    let paths = SetupPaths::from_env(explicit);
+    let paths = SetupPaths::from_env(explicit).with_json(json);
     let transport = ReqwestTransport::new()?;
     let readback = LiveReadback;
-    let mut confirm_host = |prompt: &str| crate::confirm(prompt);
+    let mut confirm_host = |prompt: &str| {
+        if json {
+            crate::confirm_stderr(prompt)
+        } else {
+            crate::confirm(prompt)
+        }
+    };
+    let runtime = SetupRuntime {
+        transport: &transport,
+        readback: &readback,
+        probe,
+    };
     let outcome = perform_setup_with_choice(
         paths,
         interactive,
         choice,
         include_optional,
-        &transport,
-        &readback,
+        &runtime,
         &mut confirm_host,
     )
     .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&setup_json(&outcome))?);
+    }
     require_ready_or_report(outcome).map(|_| ())
 }
 
@@ -221,6 +283,7 @@ pub(crate) async fn run_cli(
 pub(crate) async fn ensure_startup_config(
     explicit: Option<&str>,
     interactive: bool,
+    probe: &dyn SetupProbe,
 ) -> anyhow::Result<PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -236,7 +299,15 @@ pub(crate) async fn ensure_startup_config(
             let transport = ReqwestTransport::new()?;
             let readback = LiveReadback;
             let mut confirm_host = |prompt: &str| crate::confirm(prompt);
-            let outcome = perform_setup(paths, interactive, &transport, &readback, &mut confirm_host).await?;
+            let outcome = perform_setup(
+                paths,
+                interactive,
+                &transport,
+                &readback,
+                &mut confirm_host,
+                probe,
+            )
+            .await?;
             let outcome = require_ready_or_report(outcome)?;
             Ok(outcome.config_path)
         }
@@ -250,7 +321,84 @@ fn require_ready_or_report(outcome: SetupOutcome) -> anyhow::Result<SetupOutcome
             outcome.config_path.display()
         );
     }
+    if outcome.local_agent.as_ref().is_some_and(|report| !report.ready) {
+        anyhow::bail!(
+            "飞书应用凭证已保留在 {}，但本地 Agent 客户端尚未就绪；请根据上方预检修复，并运行 `cola doctor` 查看详情。",
+            outcome.config_path.display()
+        );
+    }
     Ok(outcome)
+}
+
+fn readiness_json(readiness: &Readiness) -> serde_json::Value {
+    let (status, detail) = match readiness {
+        Readiness::Ready => ("ready", None),
+        Readiness::PendingApproval { detail } => ("pending_approval", Some(detail.as_str())),
+        Readiness::Rejected { detail } => ("rejected", Some(detail.as_str())),
+        Readiness::Incomplete { detail } => ("incomplete", Some(detail.as_str())),
+    };
+    serde_json::json!({
+        "ready": matches!(readiness, Readiness::Ready),
+        "blocking": readiness.is_failure(),
+        "status": status,
+        "detail": detail,
+    })
+}
+
+fn setup_json(outcome: &SetupOutcome) -> serde_json::Value {
+    let feishu_app = match &outcome.readiness {
+        Some(readiness) => readiness_json(readiness),
+        None => serde_json::json!({
+            "ready": false,
+            "blocking": false,
+            "status": "unknown",
+            "detail": null,
+        }),
+    };
+    serde_json::json!({
+        "config_path": outcome.config_path.display().to_string(),
+        "feishu_app": feishu_app,
+        "local_agent": outcome.local_agent,
+        "scaffold": outcome.scaffold.as_ref().map(|scaffold| serde_json::json!({
+            "path": scaffold.path.display().to_string(),
+            "written": scaffold.written,
+            "client": scaffold.client,
+        })),
+        "host": host_outcome_json(&outcome.host),
+    })
+}
+
+fn host_outcome_json(outcome: &HostClaimOutcome) -> serde_json::Value {
+    match outcome {
+        HostClaimOutcome::Claimed(open_id) => serde_json::json!({"outcome": "claimed", "open_id": open_id}),
+        HostClaimOutcome::Declined => serde_json::json!({"outcome": "declined"}),
+        HostClaimOutcome::NonInteractive => serde_json::json!({"outcome": "non_interactive"}),
+        HostClaimOutcome::AlreadyClaimed => serde_json::json!({"outcome": "already_claimed"}),
+        HostClaimOutcome::NoIdentity => serde_json::json!({"outcome": "no_identity"}),
+        HostClaimOutcome::UnsupportedVersion => serde_json::json!({"outcome": "unsupported_version"}),
+    }
+}
+
+async fn configure_and_preflight(
+    paths: &SetupPaths,
+    probe: &dyn SetupProbe,
+) -> anyhow::Result<(ScaffoldOutcome, PreflightReport)> {
+    let scaffold = config::ensure_minimal_client_scaffold(
+        &paths.config_path,
+        probe.command_on_path("opencode"),
+        probe.command_on_path("codex"),
+    )?;
+    if scaffold.written {
+        let client = scaffold.client.as_deref().unwrap_or("unknown");
+        paths.out(format!(
+            "已写入最小 Agent 客户端配置（{client}）：{}",
+            scaffold.path.display()
+        ));
+    }
+    let state = crate::status::ConfigState::from_path(&paths.config_path);
+    let report = probe.run(&state).await;
+    paths.out(render_preflight(&report));
+    Ok((scaffold, report))
 }
 
 #[derive(Debug, Clone)]
@@ -311,7 +459,7 @@ async fn plan_setup_with_choice(
                 previous: Some(creds),
             });
         }
-        return match plan_existing(readback, &creds, include_optional).await? {
+        return match plan_existing(paths, readback, &creds, include_optional).await? {
             ExistingPlan::Update(options) => Ok(SetupPlan::Update {
                 options,
                 configured: creds,
@@ -344,14 +492,19 @@ pub(crate) async fn perform_setup(
     transport: &dyn DeviceFlowTransport,
     readback: &dyn SetupReadback,
     confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
+    probe: &dyn SetupProbe,
 ) -> anyhow::Result<SetupOutcome> {
+    let runtime = SetupRuntime {
+        transport,
+        readback,
+        probe,
+    };
     perform_setup_with_choice(
         paths,
         interactive,
         SetupChoice::Auto,
         false,
-        transport,
-        readback,
+        &runtime,
         confirm_host,
     )
     .await
@@ -362,15 +515,14 @@ pub(crate) async fn perform_setup_with_choice(
     interactive: bool,
     choice: SetupChoice,
     include_optional: bool,
-    transport: &dyn DeviceFlowTransport,
-    readback: &dyn SetupReadback,
+    runtime: &SetupRuntime<'_>,
     confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<SetupOutcome> {
     let config_baseline = config::backup(&paths.config_path)
         .map_err(|error| anyhow::anyhow!("读取配置基线 {} 失败：{error}", paths.config_path.display()))?;
     match plan_setup_with_choice(
         &paths,
-        readback,
+        runtime.readback,
         choice,
         interactive,
         include_optional,
@@ -387,9 +539,10 @@ pub(crate) async fn perform_setup_with_choice(
                     config_baseline,
                     interactive,
                 },
-                transport,
-                readback,
+                runtime.transport,
+                runtime.readback,
                 confirm_host,
+                runtime.probe,
             )
             .await
         }
@@ -402,9 +555,10 @@ pub(crate) async fn perform_setup_with_choice(
                     config_baseline,
                     interactive,
                 },
-                transport,
-                readback,
+                runtime.transport,
+                runtime.readback,
                 confirm_host,
+                runtime.probe,
             )
             .await
         }
@@ -417,9 +571,10 @@ pub(crate) async fn perform_setup_with_choice(
                     config_baseline,
                     interactive,
                 },
-                transport,
-                readback,
+                runtime.transport,
+                runtime.readback,
                 confirm_host,
+                runtime.probe,
             )
             .await
         }
@@ -428,21 +583,24 @@ pub(crate) async fn perform_setup_with_choice(
             readiness,
             optional_missing,
         } => {
-            println!("{}", render_readiness(&readiness, &app_id));
+            paths.out(render_readiness(&readiness, &app_id));
             if interactive
                 && !include_optional
                 && let Some(notice) = optional_missing_notice(&app_id, &optional_missing)
             {
-                println!("{notice}");
+                paths.out(notice);
             }
             let access_path = config::access_file_path(&paths.config_path, &paths.home);
-            let plan = plan_host_claim(&access_path, None, interactive, confirm_host)?;
+            let plan = plan_host_claim(&paths, &access_path, None, interactive, confirm_host)?;
             let host = apply_host_claim(&access_path, plan)?;
-            print_host_outcome(&host);
+            print_host_outcome(&host, &paths);
+            let (scaffold, local_agent) = configure_and_preflight(&paths, runtime.probe).await?;
             Ok(SetupOutcome {
                 config_path: paths.config_path,
                 readiness: Some(readiness),
                 host,
+                local_agent: Some(local_agent),
+                scaffold: Some(scaffold),
             })
         }
     }
@@ -472,6 +630,7 @@ fn optional_missing_notice(app_id: &str, missing: &[&str]) -> Option<String> {
 }
 
 async fn plan_existing(
+    paths: &SetupPaths,
     readback: &dyn SetupReadback,
     creds: &FeishuConfig,
     include_optional: bool,
@@ -480,10 +639,10 @@ async fn plan_existing(
     let info = match readback.app_info(creds, &app_id).await {
         Ok(info) => info,
         Err(ApiReadError::MissingSelfManage { code, .. }) => {
-            println!(
+            paths.out(format!(
                 "⚠️ 应用 {app_id} 缺少 `{}`（code={code}），无法读回其余现状；本次更新只请求这项已知缺失的权限，不发送其他 scope/事件/回调。授权后请再次运行 `cola setup` 补全其余项。",
                 manifest::SELF_MANAGE_SCOPE
-            );
+            ));
             let addons = manifest::addons_for(&[manifest::SELF_MANAGE_SCOPE], &[], &[]);
             let options = DeviceFlowOptions::update(app_id).with_addons(Some(addons));
             return Ok(ExistingPlan::Update(options));
@@ -502,9 +661,9 @@ async fn plan_existing(
         .map(Vec::as_slice);
     let version_unreadable = version_read.is_err();
     if let Err(error) = &version_read {
-        println!(
+        paths.out(format!(
             "⚠️ 无法读取应用版本信息（{error}），本次更新不会请求任何事件订阅；运行 `cola doctor` 检查版本信息读取权限。"
-        );
+        ));
     }
     let mut missing = missing_items(&info, version_events);
     if version_unreadable {
@@ -784,17 +943,17 @@ enum BindFlow {
 }
 
 impl BindFlow {
-    fn announce(&self) {
+    fn announce(&self, paths: &SetupPaths) {
         match self {
             Self::Create => {}
-            Self::Update(_) => println!(
-                "⚠️ 更新现有应用：只有飞书应用的所有者（Owner）或应用管理员（Admin）可以扫码；开发者/运营身份权限不足。"
+            Self::Update(_) => paths.out(
+                "⚠️ 更新现有应用：只有飞书应用的所有者（Owner）或应用管理员（Admin）可以扫码；开发者/运营身份权限不足。",
             ),
-            Self::Choose(None) => println!(
-                "⚠️ 在飞书页面新建应用，或选择一个现有应用（仅应用所有者/管理员可确认；现有应用只补齐缺失的权限、事件与回调）。"
+            Self::Choose(None) => paths.out(
+                "⚠️ 在飞书页面新建应用，或选择一个现有应用（仅应用所有者/管理员可确认；现有应用只补齐缺失的权限、事件与回调）。",
             ),
-            Self::Choose(Some(_)) => println!(
-                "⚠️ 在飞书页面新建应用，或选择一个现有应用（仅应用所有者/管理员可确认；现有应用只补齐缺失项）。选择不同于当前配置的应用会替换本地凭证；若本机已认领机主，切换后需运行 `cola claim reset` 重新认领（open_id 按应用区分）。"
+            Self::Choose(Some(_)) => paths.out(
+                "⚠️ 在飞书页面新建应用，或选择一个现有应用（仅应用所有者/管理员可确认；现有应用只补齐缺失项）。选择不同于当前配置的应用会替换本地凭证；若本机已认领机主，切换后需运行 `cola claim reset` 重新认领（open_id 按应用区分）。",
             ),
         }
     }
@@ -842,6 +1001,7 @@ async fn bind_and_persist(
     transport: &dyn DeviceFlowTransport,
     readback: &dyn SetupReadback,
     confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
+    probe: &dyn SetupProbe,
 ) -> anyhow::Result<SetupOutcome> {
     let BindRequest {
         paths,
@@ -850,13 +1010,10 @@ async fn bind_and_persist(
         config_baseline,
         interactive,
     } = request;
-    flow.announce();
+    flow.announce(&paths);
     let access_path = config::access_file_path(&paths.config_path, &paths.home);
     let mut flow_state = DeviceFlow::begin(transport, options).await?;
-    println!(
-        "{}",
-        verification_display(flow_state.verification_url(), interactive)
-    );
+    paths.out(verification_display(flow_state.verification_url(), interactive));
     let creds = flow_state.wait(transport).await?;
     if flow.rejects(&creds) {
         anyhow::bail!(
@@ -874,7 +1031,13 @@ async fn bind_and_persist(
             paths.config_path.display()
         );
     }
-    let host_plan = plan_host_claim(&access_path, creds.user_info.as_ref(), interactive, confirm_host)?;
+    let host_plan = plan_host_claim(
+        &paths,
+        &access_path,
+        creds.user_info.as_ref(),
+        interactive,
+        confirm_host,
+    )?;
     let written = config::write_credentials(&paths.config_path, &creds.client_id, &creds.client_secret)?;
     let host = match apply_host_claim(&access_path, host_plan) {
         Ok(host) => host,
@@ -888,15 +1051,15 @@ async fn bind_and_persist(
             ));
         }
     };
-    println!("已写入飞书应用凭证：{}", paths.config_path.display());
-    print_host_outcome(&host);
+    paths.out(format!("已写入飞书应用凭证：{}", paths.config_path.display()));
+    print_host_outcome(&host, &paths);
     if let Some(previous) = flow.switched_from(&creds)
         && matches!(&host, HostClaimOutcome::AlreadyClaimed)
     {
-        println!(
+        paths.out(format!(
             "⚠️ 已将绑定的飞书应用从 {previous} 切换为 {}；当前机主 open_id 属于旧应用，请运行 `cola claim reset` 重新认领。",
             creds.client_id
-        );
+        ));
     }
 
     let new_creds = FeishuConfig {
@@ -906,18 +1069,23 @@ async fn bind_and_persist(
     let readiness = match fetch_snapshot(readback, &new_creds, &new_creds.app_id).await {
         Ok(snapshot) => {
             let readiness = evaluate_readiness(&snapshot, &new_creds.app_id);
-            println!("{}", render_readiness(&readiness, &new_creds.app_id));
+            paths.out(render_readiness(&readiness, &new_creds.app_id));
             Some(readiness)
         }
         Err(error) => {
-            println!("⚠️ 无法读回应用状态（{error}）；可运行 `cola doctor` 稍后检查。");
+            paths.out(format!(
+                "⚠️ 无法读回应用状态（{error}）；可运行 `cola doctor` 稍后检查。"
+            ));
             None
         }
     };
+    let (scaffold, local_agent) = configure_and_preflight(&paths, probe).await?;
     Ok(SetupOutcome {
         config_path: paths.config_path,
         readiness,
         host,
+        local_agent: Some(local_agent),
+        scaffold: Some(scaffold),
     })
 }
 
@@ -941,6 +1109,7 @@ fn restore_config_after_failure(
 }
 
 fn plan_host_claim(
+    paths: &SetupPaths,
     access_path: &Path,
     scanner: Option<&UserInfo>,
     interactive: bool,
@@ -962,7 +1131,7 @@ fn plan_host_claim(
     if !interactive {
         return Ok(HostClaimPlan::Leave(HostClaimOutcome::NonInteractive));
     }
-    println!("扫码用户：{open_id}");
+    paths.out(format!("扫码用户：{open_id}"));
     let prompt = format!("是否将扫码用户 {open_id} 设为这台机器的机主（Host）？[y/N] ");
     if confirm_host(&prompt)? {
         Ok(HostClaimPlan::Claim(open_id.to_string()))
@@ -998,8 +1167,8 @@ fn host_outcome_message(outcome: &HostClaimOutcome) -> String {
     }
 }
 
-fn print_host_outcome(outcome: &HostClaimOutcome) {
-    println!("{}", host_outcome_message(outcome));
+fn print_host_outcome(outcome: &HostClaimOutcome, paths: &SetupPaths) {
+    paths.out(host_outcome_message(outcome));
 }
 
 fn claim_guidance(prefix: &str) -> String {

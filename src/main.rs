@@ -11,6 +11,7 @@ mod feishu;
 mod git;
 mod logging;
 mod opencode;
+mod preflight;
 mod process;
 mod review;
 mod setup;
@@ -99,6 +100,10 @@ enum Subcommand {
         /// update for only the missing optional scopes.
         #[arg(long)]
         include_optional: bool,
+        /// Emit the readiness and local Agent Client preflight as JSON on
+        /// stdout for scripts and the onboarding skill; progress goes to stderr.
+        #[arg(long)]
+        json: bool,
     },
     /// Reissue the Host Claim on this machine (ADR-0132).
     Claim {
@@ -131,6 +136,9 @@ enum Subcommand {
         /// scripts written against the previous release keep working.
         #[arg(long, hide = true)]
         check_turn: bool,
+        /// Emit the checks and local Agent Client preflight as JSON on stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Print the tail of the log file; `-f` follows it (ADR-0081).
     Logs {
@@ -540,9 +548,17 @@ fn replace_instance(pid: i32) -> anyhow::Result<()> {
 /// by the takeover and stop confirmations so the read/parse convention cannot
 /// drift between them.
 fn confirm(prompt: &str) -> anyhow::Result<bool> {
-    use std::io::Write;
-    print!("{prompt}");
-    std::io::stdout().flush()?;
+    confirm_on(prompt, &mut std::io::stdout())
+}
+
+/// Prompt on stderr so `cola setup --json` keeps stdout a single JSON document.
+pub(crate) fn confirm_stderr(prompt: &str) -> anyhow::Result<bool> {
+    confirm_on(prompt, &mut std::io::stderr())
+}
+
+fn confirm_on(prompt: &str, output: &mut dyn std::io::Write) -> anyhow::Result<bool> {
+    write!(output, "{prompt}")?;
+    output.flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(parse_confirm(&line))
@@ -1656,16 +1672,34 @@ async fn doctor_cli(
     config: Option<&str>,
     log_file: Option<&std::path::Path>,
     no_turn_check: bool,
+    json: bool,
 ) -> anyhow::Result<()> {
     let log_path = log_file
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(default_log_path);
     let state = status::ConfigState::from_env(config);
     let client = status_client(&state);
-    if !status::run_doctor(&state, &log_path, client.as_deref(), !no_turn_check).await? {
+    if !status::run_doctor(&state, &log_path, client.as_deref(), !no_turn_check, json).await? {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// The production local Agent Client probe for setup: it resolves the active
+/// backend through the composition root and uses the ambient PATH for the
+/// minimal scaffold decision.
+struct LiveSetupProbe;
+
+#[async_trait::async_trait]
+impl setup::SetupProbe for LiveSetupProbe {
+    fn command_on_path(&self, command: &str) -> bool {
+        preflight::command_on_path(command, std::env::var_os("PATH").as_deref())
+    }
+
+    async fn run(&self, state: &status::ConfigState) -> preflight::PreflightReport {
+        let client = status_client(state);
+        preflight::local_preflight(state, client.as_deref(), false, false).await
+    }
 }
 
 #[tokio::main]
@@ -1726,16 +1760,12 @@ async fn main() -> anyhow::Result<()> {
     if let Some(Subcommand::Setup { .. }) = &cli.subcommand {
         return setup_cli(&cli).await;
     }
-    if let Some(Subcommand::Doctor {
-        no_turn_check,
-        check_turn: _,
-    }) = cli.subcommand
-    {
-        return doctor_cli(cli.config.as_deref(), cli.log_file.as_deref(), no_turn_check).await;
+    if matches!(&cli.subcommand, Some(Subcommand::Doctor { .. })) {
+        return doctor_cli_from_cli(&cli).await;
     }
     // `[bridge] log_days` feeds the daily-rotating log writer; an interactive
     // first start with no valid config enters setup, while non-TTY fails fast.
-    let config_path = setup::ensure_startup_config_from_env(cli.config.as_deref()).await?;
+    let config_path = setup::ensure_startup_config_from_env(cli.config.as_deref(), &LiveSetupProbe).await?;
     let mut cfg = config::load(&config_path)?;
     // ADR-0090 decision 5: one client is active per process. Resolve it once,
     // here — the resolved id is durable state (ticket #874), and folding its
@@ -1888,12 +1918,38 @@ async fn setup_cli(cli: &Cli) -> anyhow::Result<()> {
     let Some(Subcommand::Setup {
         choose_app,
         include_optional,
+        json,
     }) = &cli.subcommand
     else {
         anyhow::bail!("内部错误：setup_cli 未收到 setup 子命令");
     };
     let choice = setup::SetupChoice::from_flag(*choose_app);
-    setup::run_cli_from_env(cli.config.as_deref(), choice, *include_optional).await
+    setup::run_cli_from_env(
+        cli.config.as_deref(),
+        choice,
+        *include_optional,
+        *json,
+        &LiveSetupProbe,
+    )
+    .await
+}
+
+async fn doctor_cli_from_cli(cli: &Cli) -> anyhow::Result<()> {
+    let Some(Subcommand::Doctor {
+        no_turn_check,
+        check_turn: _,
+        json,
+    }) = &cli.subcommand
+    else {
+        anyhow::bail!("内部错误：未收到 doctor 子命令");
+    };
+    doctor_cli(
+        cli.config.as_deref(),
+        cli.log_file.as_deref(),
+        *no_turn_check,
+        *json,
+    )
+    .await
 }
 
 /// `cola update [--check]`: report the update situation per install channel
@@ -1933,6 +1989,7 @@ mod tests {
             Some(Subcommand::Doctor {
                 no_turn_check: false,
                 check_turn: false,
+                json: false,
             })
         ));
 
@@ -1942,6 +1999,7 @@ mod tests {
             Some(Subcommand::Doctor {
                 no_turn_check: false,
                 check_turn: true,
+                ..
             })
         ));
 
@@ -1964,6 +2022,7 @@ mod tests {
             Some(Subcommand::Setup {
                 choose_app: false,
                 include_optional: false,
+                json: false,
             })
         ));
         let help = <Cli as clap::CommandFactory>::command()
@@ -1980,6 +2039,7 @@ mod tests {
             Some(Subcommand::Setup {
                 choose_app: true,
                 include_optional: false,
+                ..
             })
         ));
     }
@@ -1993,7 +2053,22 @@ mod tests {
             Some(Subcommand::Setup {
                 choose_app: false,
                 include_optional: true,
+                ..
             })
+        ));
+    }
+
+    #[test]
+    fn setup_and_doctor_json_flags_parse() {
+        let setup = Cli::try_parse_from(["cola", "setup", "--json"]).expect("setup --json parses");
+        assert!(matches!(
+            setup.subcommand,
+            Some(Subcommand::Setup { json: true, .. })
+        ));
+        let doctor = Cli::try_parse_from(["cola", "doctor", "--json"]).expect("doctor --json parses");
+        assert!(matches!(
+            doctor.subcommand,
+            Some(Subcommand::Doctor { json: true, .. })
         ));
     }
 

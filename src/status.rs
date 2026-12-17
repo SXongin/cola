@@ -28,8 +28,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::backend::Backend;
-use crate::backend::lifecycle::{ClientReport, ClientState, TurnProbe, UserClient, UserClientState};
-use crate::codex::preconditions::{Breakaway, Elevation, Preconditions, SocketBudget};
+use crate::backend::lifecycle::{ClientState, UserClient, UserClientState};
 use crate::config::{self, Config};
 use crate::feishu::manifest;
 use crate::feishu::readback::{ApiReadError, AppInfo, AppVersionInfo, READBACK_TIMEOUT, ScopeGrant};
@@ -171,9 +170,28 @@ impl ConfigState {
         Self { path, loaded }
     }
 
+    /// Resolve and load one explicit config path. Setup uses this after it has
+    /// written the config so its preflight reads the committed file, not a
+    /// stale environment lookup.
+    pub fn from_path(path: &Path) -> Self {
+        let path = Some(path.to_path_buf());
+        let loaded = path.as_deref().map(config::load);
+        Self { path, loaded }
+    }
+
     /// The parsed config, when one loaded cleanly.
     pub fn cfg(&self) -> Option<&Config> {
         self.loaded.as_ref().and_then(|r| r.as_ref().ok())
+    }
+
+    /// Why no config is available, for callers that report an unresolved local
+    /// Agent Client instead of a config-specific row.
+    pub(crate) fn load_error(&self) -> Option<String> {
+        match &self.loaded {
+            Some(Ok(_)) => None,
+            Some(Err(error)) => Some(error.to_string()),
+            None => Some("未找到配置文件（依次查找 ./cola.toml、~/.cola/cola.toml）".to_string()),
+        }
     }
 
     /// The active Agent Client, resolved leniently: `None` when the config
@@ -333,7 +351,7 @@ fn client_process(client: &UserClient) -> ClientProcess {
 
 /// Read the client's attachment for the report. `None` when there is nothing
 /// to report or no client could be built (no config, another kind).
-async fn probe_server(client: Option<&dyn Backend>) -> Option<ServerStatus> {
+pub(crate) async fn probe_server(client: Option<&dyn Backend>) -> Option<ServerStatus> {
     let status = client?.attachment_status().await?;
     let other_servers = status
         .other_servers
@@ -505,7 +523,7 @@ fn server_line(server: Option<&ServerStatus>, generation_override: &str) -> Stri
 }
 
 /// `url (PID n), …` for the servers cola is not attached to.
-fn server_list(servers: &[OtherServer]) -> String {
+pub(crate) fn server_list(servers: &[OtherServer]) -> String {
     servers
         .iter()
         .map(|o| format!("{} (PID {})", o.url, o.pid))
@@ -567,14 +585,15 @@ pub fn render_json(s: &Status) -> serde_json::Value {
 }
 
 /// One `cola doctor` check.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Check {
     pub label: String,
     pub status: CheckStatus,
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CheckStatus {
     Pass,
     Warn,
@@ -582,21 +601,21 @@ pub enum CheckStatus {
 }
 
 impl Check {
-    fn pass(label: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub(crate) fn pass(label: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             label: label.into(),
             status: CheckStatus::Pass,
             detail: detail.into(),
         }
     }
-    fn warn(label: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub(crate) fn warn(label: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             label: label.into(),
             status: CheckStatus::Warn,
             detail: detail.into(),
         }
     }
-    fn fail(label: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub(crate) fn fail(label: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             label: label.into(),
             status: CheckStatus::Fail,
@@ -634,6 +653,13 @@ pub fn render_doctor(checks: &[Check]) -> String {
     out
 }
 
+/// The doctor rows plus the same local Agent Client preflight `cola setup`
+/// reports (ADR-0133).
+pub struct DoctorReport {
+    pub checks: Vec<Check>,
+    pub local_agent: crate::preflight::PreflightReport,
+}
+
 /// Run `cola doctor`: gather the checks, print the report, and return whether
 /// every check passed. `check_turn` is true unless the user passed
 /// `--no-turn-check`: it is the one check that writes to the user's runtime,
@@ -645,10 +671,21 @@ pub async fn run_doctor(
     log_path: &Path,
     client: Option<&dyn Backend>,
     check_turn: bool,
+    json: bool,
 ) -> anyhow::Result<bool> {
-    let checks = doctor_checks(state, log_path, client, check_turn).await;
-    print!("{}", render_doctor(&checks));
-    Ok(doctor_ok(&checks))
+    let report = doctor_checks(state, log_path, client, check_turn).await;
+    let ready = doctor_ok(&report.checks);
+    if json {
+        let value = serde_json::json!({
+            "ready": ready,
+            "local_agent": report.local_agent,
+            "checks": report.checks,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        print!("{}", render_doctor(&report.checks));
+    }
+    Ok(ready)
 }
 
 /// Assemble the doctor checks from the resolved config state.
@@ -657,7 +694,7 @@ async fn doctor_checks(
     log_path: &Path,
     client: Option<&dyn Backend>,
     check_turn: bool,
-) -> Vec<Check> {
+) -> DoctorReport {
     let mut checks = Vec::new();
     let cfg = state.cfg();
 
@@ -680,18 +717,8 @@ async fn doctor_checks(
         None => checks.push(Check::fail("飞书凭证", "无配置，无法检查".to_string())),
     }
 
-    let active = state.active_client();
-    if let Some(active) = &active {
-        checks.push(Check::pass(
-            "Agent 客户端",
-            format!("{} (kind = {})", active.id, active.kind.as_str()),
-        ));
-    }
-    let kind = active.as_ref().map(|active| active.kind);
-    let preconditions = matches!(kind, Some(config::ClientKind::Codex))
-        .then(codex_preconditions)
-        .flatten();
-    checks.extend(client_branch_checks(kind, client, check_turn, preconditions).await);
+    let local_agent = crate::preflight::local_preflight(state, client, check_turn, true).await;
+    checks.extend(local_agent.checks.clone());
 
     checks.push(lock_check(crate::lock_state()));
     checks.push(log_check(log_path));
@@ -727,464 +754,7 @@ async fn doctor_checks(
         None => {}
     }
 
-    checks
-}
-
-/// The client-kind dispatch of [`doctor_checks`], split out so the Codex
-/// branch — including the probe-to-row plumbing — is testable without the
-/// config and Feishu checks.
-async fn client_branch_checks(
-    kind: Option<config::ClientKind>,
-    client: Option<&dyn Backend>,
-    check_turn: bool,
-    preconditions: Option<Preconditions>,
-) -> Vec<Check> {
-    let mut checks = Vec::new();
-    match kind {
-        Some(config::ClientKind::Codex) => {
-            checks.extend(codex_checks(client, check_turn, preconditions.as_ref()).await);
-        }
-        // The OpenCode rows are unchanged (ADR-0081): the client-scoped rows
-        // are additive, and a broken/unsupported config keeps its old report.
-        _ => {
-            checks.push(opencode_binary_check());
-
-            let server = probe_server(client).await;
-            match &server {
-                Some(s) => match &s.generation {
-                    Some(g) => checks.push(Check::pass(
-                        "共享 OpenCode 服务器",
-                        format!("{} (世代 {g})", s.url),
-                    )),
-                    None => checks.push(Check::warn(
-                        "共享 OpenCode 服务器",
-                        format!("{} 世代未知：{}", s.url, s.evidence),
-                    )),
-                },
-                None => checks.push(Check::warn(
-                    "共享 OpenCode 服务器",
-                    "未发现（federated 服务器未运行；LAZY 启动或 attach-only）".to_string(),
-                )),
-            }
-            checks.push(multiple_servers_check(server.as_ref()));
-        }
-    }
-    checks
-}
-
-/// The Windows daemon preconditions, when this is a Windows build (spec #948,
-/// ticket #952). Every other platform has none: macOS and Linux publish the
-/// control socket as a symlink into a short runtime directory, and neither has
-/// a token elevation nor a job object, so their doctor output is unchanged.
-fn codex_preconditions() -> Option<Preconditions> {
-    #[cfg(windows)]
-    {
-        // The token and launcher probes need no environment. Keep them even
-        // when `CODEX_HOME`/home cannot be resolved; the path row then says
-        // the socket could not be localized instead of all three rows
-        // vanishing.
-        let environment = crate::codex::discovery::Environment::from_env().ok();
-        Some(crate::codex::preconditions::probe(environment.as_ref()))
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
-}
-
-/// The three Windows preconditions as doctor rows, each with one actionable
-/// sentence on failure.
-fn windows_precondition_checks(preconditions: &Preconditions) -> Vec<Check> {
-    let mut checks = Vec::with_capacity(3);
-    checks.push(match &preconditions.elevation {
-        Elevation::NotElevated => Check::pass("Windows 权限令牌", "非提升令牌（当前进程不是管理员）"),
-        Elevation::Elevated => Check::fail(
-            "Windows 权限令牌",
-            preconditions
-                .elevation_instruction()
-                .expect("an elevated token carries its instruction"),
-        ),
-        // A failed token query is never a pass: nobody established that the
-        // daemon may inherit this token. Read-only diagnostics may still run.
-        Elevation::Unknown(detail) => Check::warn(
-            "Windows 权限令牌",
-            format!(
-                "无法读取当前进程的令牌提升状态：{detail}。无法证明它不是管理员；只读诊断仍会\
-                 运行，但不会尝试启动 app-server daemon。请从非管理员终端启动 cola 后重试"
-            ),
-        ),
-    });
-    checks.push(match &preconditions.breakaway {
-        Breakaway::Allowed => Check::pass(
-            "Windows 启动器",
-            "允许创建 breakaway 子进程（`daemon start` 可以脱离启动器的 job）",
-        ),
-        Breakaway::Rejected => Check::fail(
-            "Windows 启动器",
-            preconditions
-                .breakaway_instruction()
-                .expect("a rejected launcher carries its instruction"),
-        ),
-        // An unavailable probe is not a proven restriction: a failed spawn can
-        // also mean the probe binary could not execute. Never claim the job is
-        // the cause without the disambiguating retry.
-        Breakaway::Unavailable(detail) => Check::warn(
-            "Windows 启动器",
-            format!("无法执行 breakaway 探测：{detail}；这不影响 attach 到已有 app-server daemon"),
-        ),
-        // Not probed because the socket or token already blocks the start; no
-        // `CreateProcess` was paid.
-        Breakaway::Skipped(reason) => Check::warn(
-            "Windows 启动器",
-            format!("未执行 breakaway 探测：{reason}（前置条件已阻止启动 app-server daemon）"),
-        ),
-    });
-    checks.push(match &preconditions.socket {
-        SocketBudget::Fits { path, length, limit } => Check::pass(
-            "Windows 控制套接字路径",
-            format!("按 app-server daemon 的规范化路径测量：`{path}` 共 {length} 字节（上限 {limit} 字节，含终止 NUL）"),
-        ),
-        SocketBudget::TooLong { .. } | SocketBudget::Unusable { .. } => Check::fail(
-            "Windows 控制套接字路径",
-            preconditions
-                .socket_instruction()
-                .expect("an unusable control path carries its instruction"),
-        ),
-        SocketBudget::Unlocalized(detail) => Check::warn(
-            "Windows 控制套接字路径",
-            format!("无法定位 CODEX_HOME：{detail}；无法检查控制套接字路径"),
-        ),
-    });
-    checks
-}
-
-/// The Codex branch of [`doctor_checks`]: Windows preconditions first, then
-/// the runtime report and turn probe.
-///
-/// A blocking precondition returns **before** `client_report`/`probe_turn`, so
-/// the diagnostic neither dials the daemon nor spawns the proxy. That is the
-/// doctor-side half of the guarantee [`crate::codex::discovery::start`] also
-/// enforces: an elevated token and an over-budget control path are refused
-/// before any spawn, and the daemon-start command is never attempted.
-async fn codex_checks(
-    client: Option<&dyn Backend>,
-    check_turn: bool,
-    preconditions: Option<&Preconditions>,
-) -> Vec<Check> {
-    let mut checks = Vec::new();
-    if let Some(preconditions) = preconditions {
-        checks.extend(windows_precondition_checks(preconditions));
-        if !preconditions.allows_diagnostics() {
-            checks.push(Check::warn(
-                "Codex 诊断",
-                "Windows app-server daemon 前置条件未满足，已跳过 app-server daemon 发现、连接和回合探测（不会尝试启动 app-server daemon）。修正上面的 ❌ 后重试",
-            ));
-            return checks;
-        }
-    }
-
-    // An unreadable token still allows the read-only diagnosis, but it must
-    // not run the real-turn probe: that writes a thread and may spend provider
-    // money on a daemon whose permissions nobody could establish.
-    let token_unknown =
-        preconditions.is_some_and(|preconditions| matches!(&preconditions.elevation, Elevation::Unknown(_)));
-    let report = match client {
-        Some(client) => client.client_report().await,
-        None => None,
-    };
-    let turn = if token_unknown {
-        Some(TurnProbe::NotAttempted {
-            detail: "Windows 令牌提升状态不可读；已跳过真实回合探测，以免在无法确认权限的 daemon \
-                     上写入或产生 provider 费用。修正令牌查询后重试"
-                .to_string(),
-        })
-    } else if check_turn {
-        match client {
-            Some(client) => Some(client.probe_turn().await),
-            None => Some(TurnProbe::NotAttempted {
-                detail: "no client could be built".to_string(),
-            }),
-        }
-    } else {
-        None
-    };
-    checks.extend(codex_client_checks(report.as_ref(), turn.as_ref()));
-    checks
-}
-
-/// The Codex client's checks (ADR-0090 decision 3, ticket #883): the client
-/// binary exists, a daemon was found, this process is attached, the user's own
-/// client is attached to it, and the configured provider can complete a turn
-/// (unless the user opts out with `--no-turn-check`).
-///
-/// An absent daemon is a **named failure**, not a warning: a Codex setup with
-/// nothing to attach to cannot mirror a turn, and #883's support criterion is a
-/// runtime that can actually complete one. `start_server = "never"` changes
-/// who starts the daemon, never whether one must exist. A proven embedded
-/// client is also a failure; an unverified sharing state is a warning that says
-/// exactly what could not be established, never a pass.
-fn codex_client_checks(report: Option<&ClientReport>, turn: Option<&TurnProbe>) -> Vec<Check> {
-    let mut checks = Vec::new();
-    let Some(report) = report else {
-        let reason = "无法构建 Codex 客户端（缺少 CODEX_HOME 或 home 目录）";
-        checks.push(Check::warn("Codex 二进制", reason.to_string()));
-        checks.push(Check::fail(
-            "Codex daemon",
-            format!("{reason}；无法发现共享 daemon。请设置 CODEX_HOME 或 home 目录后重试"),
-        ));
-        checks.push(Check::fail(
-            "Codex 连接",
-            format!("{reason}；无法检查连接。请设置 CODEX_HOME 或 home 目录后重试"),
-        ));
-        checks.push(Check::warn("Codex 本地客户端", "未知：没有客户端报告"));
-        checks.push(turn_check(turn));
-        return checks;
-    };
-
-    match &report.client_binary {
-        Some(binary) => checks.push(Check::pass("Codex 二进制", binary.clone())),
-        None => checks.push(Check::warn(
-            "Codex 二进制",
-            "PATH 中未找到 `codex`（attach 到已有 daemon 不受影响；启动 daemon 或本地 TUI 需要它）"
-                .to_string(),
-        )),
-    }
-
-    let daemon_running = match &report.state {
-        ClientState::Attached | ClientState::Unattached => true,
-        ClientState::Absent => false,
-    };
-    let daemon_detail = match report.runtime_binary.as_deref() {
-        Some(binary) => format!("{}；运行时二进制 {binary}", report.detail),
-        None => report.detail.clone(),
-    };
-    checks.push(if daemon_running {
-        Check::pass("Codex daemon", daemon_detail)
-    } else {
-        Check::fail(
-            "Codex daemon",
-            format!(
-                "未发现共享 Codex daemon：{}。请运行 `codex app-server daemon start`，\
-                 并用 `--remote` 让你的客户端连接到它（`start_server = \"never\"` 只禁止 \
-                 cola 启动 daemon，不会让缺失的 daemon 变成可用）",
-                report.detail
-            ),
-        )
-    });
-
-    match &report.state {
-        ClientState::Attached => checks.push(Check::pass(
-            "Codex 连接",
-            format!(
-                "{}；{}",
-                report
-                    .version
-                    .as_deref()
-                    .map(|version| format!("app-server {version}"))
-                    .unwrap_or_else(|| "版本未知".to_string()),
-                report.surface_source.as_deref().unwrap_or("surface 未报告")
-            ),
-        )),
-        ClientState::Unattached => checks.push(Check::fail(
-            "Codex 连接",
-            format!("daemon 存在但无法连接：{}", report.detail),
-        )),
-        ClientState::Absent => checks.push(Check::fail(
-            "Codex 连接",
-            format!(
-                "无 daemon 可连接：{}。启动 daemon 后 cola 会连接；用 \
-                 `codex --remote unix://<control socket>` 让本地客户端共享同一 daemon",
-                report.detail
-            ),
-        )),
-    }
-
-    checks.push(local_client_check(report));
-    if report.state == ClientState::Attached {
-        checks.push(agent_questions_check(report));
-    }
-    checks.push(turn_check(turn));
-    checks
-}
-
-/// The daemon-side agent-question feature (`default_mode_request_user_input`).
-///
-/// It is a server config row, not a client capability: when off, the model
-/// asks in plain text instead of sending `item/tool/requestUserInput`, and no
-/// card can reach Feishu. A warning is deliberate — the setup still works, and
-/// MCP elicitation requests are unaffected — so it never fails `doctor`.
-fn agent_questions_check(report: &ClientReport) -> Check {
-    let state = report
-        .capabilities
-        .iter()
-        .find(|capability| capability.name == "agent_questions")
-        .map(|capability| capability.value.as_str())
-        .unwrap_or("unknown");
-    match state {
-        "enabled" => Check::pass(
-            "Codex 提问",
-            "`default_mode_request_user_input` 已启用；agent 的提问请求 \
-             （item/tool/requestUserInput）会以 Feishu 问题卡片到达"
-                .to_string(),
-        ),
-        "off" => Check::warn(
-            "Codex 提问",
-            "`default_mode_request_user_input` 未启用。在 ~/.codex/config.toml 中加入 \
-             `[features] default_mode_request_user_input = true`，然后重启 daemon 和 TUI；\
-             否则模型只会在文本中提问，不会发送 item/tool/requestUserInput。\
-             MCP elicitation（mcpServer/elicitation/request）不受影响"
-                .to_string(),
-        ),
-        _ => Check::warn(
-            "Codex 提问",
-            "无法读取 `default_mode_request_user_input` 的状态（experimentalFeature/list \
-             不可用、超时或未列出该特性）；这不影响其他检查"
-                .to_string(),
-        ),
-    }
-}
-
-/// What an unverified client's platform can actually establish.
-///
-/// Split from [`local_client_check`] so every platform's wording is pinned by a
-/// unit test, including the Windows text on hosts where the Windows prover
-/// cannot run. The Windows arm must not claim the connection works: the client
-/// is `UserClientState::Unverified`, so only its process identity and argv are
-/// known, and whether it shares the daemon is exactly what cola could not
-/// prove.
-fn unverified_proof_hint(platform: &str) -> &'static str {
-    match platform {
-        "macos" => "在有 `lsof` 的 macOS 上，持有到该 socket 的连接可由客户端 socket 的 peer 地址证实",
-        "linux" => {
-            "在有 `/proc` 与 `ss` 的 Linux 上，以 `codex --remote unix://…` 启动且持有连接时，\
-             可由打开的描述符证实"
-        }
-        "windows" => {
-            "Windows 只提供进程身份与 `--remote` argv，没有套接字描述符或 peer 地址证据\
-             （not hard-proven）"
-        }
-        _ => "此平台没有套接字描述符或 peer 地址证据（not hard-proven）",
-    }
-}
-
-/// The user's own client, classified honestly:
-///
-/// - **proven attached** (a live descriptor or peer-address connection) → PASS;
-/// - **unverified** (neither argv nor a descriptor/peer-address proof settles
-///   it) → WARN, naming
-///   the gap; never a pass, because claiming sharing cola cannot establish is
-///   the silence ADR-0090 decision 3 rejects;
-/// - **embedded** or **unreachable** (proven not to share this daemon) → FAIL;
-/// - **absent** (no local Codex client process) → PASS: a Feishu-only
-///   deployment has no local client to attach, and cola's own connection to the
-///   daemon is covered by the check above.
-fn local_client_check(report: &ClientReport) -> Check {
-    let unsupported: Vec<&UserClient> = report
-        .user_clients
-        .iter()
-        .filter(|client| {
-            matches!(
-                client.state,
-                UserClientState::Embedded | UserClientState::Unreachable
-            )
-        })
-        .collect();
-    if !unsupported.is_empty() {
-        let listed = unsupported
-            .iter()
-            .map(|client| format!("PID {} ({})：{}", client.pid, client.binary, client.detail))
-            .collect::<Vec<_>>()
-            .join("；");
-        return Check::fail(
-            "Codex 本地客户端",
-            format!(
-                "{listed}。它无法与共享 daemon 共享线程；请启动 \
-                 `codex app-server daemon start`，并用 `--remote` 把你的客户端指向该 daemon"
-            ),
-        );
-    }
-    let unverified: Vec<&UserClient> = report
-        .user_clients
-        .iter()
-        .filter(|client| client.state == UserClientState::Unverified)
-        .collect();
-    if !unverified.is_empty() {
-        let listed = unverified
-            .iter()
-            .map(|client| format!("PID {} ({})：{}", client.pid, client.binary, client.detail))
-            .collect::<Vec<_>>()
-            .join("；");
-        // The per-client detail already carries the platform's evidence when a
-        // prover could not run (Windows says the attachment is not
-        // hard-proven). Repeating the platform hint after it prints the same
-        // fact twice, so the hint only fills in for a detail that does not.
-        let hint = if listed.contains("not hard-proven") {
-            String::new()
-        } else {
-            format!("；{}", unverified_proof_hint(std::env::consts::OS))
-        };
-        return Check::warn(
-            "Codex 本地客户端",
-            format!(
-                "{listed}。无法证明它已连接到共享 app-server daemon{hint}（app-server daemon: {}）",
-                report.endpoint
-            ),
-        );
-    }
-    let attached: Vec<&UserClient> = report
-        .user_clients
-        .iter()
-        .filter(|client| client.state == UserClientState::Attached)
-        .collect();
-    if !attached.is_empty() {
-        let listed = attached
-            .iter()
-            .map(|client| format!("PID {} ({})", client.pid, client.binary))
-            .collect::<Vec<_>>()
-            .join("；");
-        return Check::pass(
-            "Codex 本地客户端",
-            format!("{listed} 已连接到 {}", report.endpoint),
-        );
-    }
-    Check::pass(
-        "Codex 本地客户端",
-        "未发现本地 Codex 客户端；Feishu-only 部署不需要本地客户端".to_string(),
-    )
-}
-
-/// The turn check's explicit side effect: doctor writes to a daemon cola does
-/// not own and may spend the user's provider credit.
-const TURN_CHECK_SIDE_EFFECT: &str =
-    "doctor 在共享 daemon 上创建并删除了一个临时线程，可能产生 provider 费用；`--no-turn-check` 可跳过";
-
-/// The provider's real turn. `doctor` runs it by default (ADR-0090 decision 3:
-/// the provider-turn evidence is the support criterion, and the user invoked
-/// the diagnostic explicitly); `--no-turn-check` is the explicit opt-out, and
-/// the check then says so rather than passing silently. The check always names
-/// the side effect, so a green/red result cannot hide the write. A cleanup
-/// failure is a warning, not a pass: the provider worked, but the probe left
-/// its own write behind.
-fn turn_check(turn: Option<&TurnProbe>) -> Check {
-    match turn {
-        None => Check::warn(
-            "Codex 回合",
-            format!(
-                "已按 `--no-turn-check` 跳过；默认会验证配置的 provider 能否完成一次真实回合（{TURN_CHECK_SIDE_EFFECT}）"
-            ),
-        ),
-        Some(TurnProbe::Passed { detail, cleanup }) => match cleanup {
-            None => Check::pass("Codex 回合", format!("{detail}（{TURN_CHECK_SIDE_EFFECT}）")),
-            Some(cleanup) => Check::warn(
-                "Codex 回合",
-                format!("{detail}；但探针未能清理自己的线程：{cleanup}（{TURN_CHECK_SIDE_EFFECT}）"),
-            ),
-        },
-        Some(TurnProbe::Failed { detail }) => {
-            Check::fail("Codex 回合", format!("{detail}（{TURN_CHECK_SIDE_EFFECT}）"))
-        }
-        Some(TurnProbe::NotAttempted { detail }) => Check::warn("Codex 回合", detail.clone()),
-    }
+    DoctorReport { checks, local_agent }
 }
 
 /// Whether two binary paths resolve to the same file (symlinks followed).
@@ -1638,160 +1208,6 @@ fn feishu_approval_check(review: &ReviewState) -> Check {
     }
 }
 
-/// Report whether more than one eligible default-store server is running.
-/// cola attaches to exactly one (the canonical pick); the rest are invisible
-/// to it, so a multi-server machine gets a WARNING naming both sides rather
-/// than silently splitting real-time sync across processes (ADR-0085).
-fn multiple_servers_check(server: Option<&ServerStatus>) -> Check {
-    match server {
-        None => Check::pass("多个默认存储服务器", "未发现共享服务器"),
-        Some(s) if s.other_servers.is_empty() => {
-            Check::pass("多个默认存储服务器", format!("仅 {} (PID {})", s.url, s.pid))
-        }
-        Some(s) => Check::warn(
-            "多个默认存储服务器",
-            format!(
-                "canonical {} (PID {})；忽略 {}",
-                s.url,
-                s.pid,
-                server_list(&s.other_servers)
-            ),
-        ),
-    }
-}
-
-/// Whether `opencode` is available where cola would spawn it — the running
-/// daemon's own PATH when it is up, else the registered supervisor's effective
-/// PATH, else the caller's (ADR-0013; issue #717).
-fn opencode_binary_check() -> Check {
-    binary_check_for(opencode_daemon_path(), std::env::var_os("PATH"))
-}
-
-/// A PATH the daemon would search, and what is known about it.
-enum SearchPath {
-    /// The PATH is known; the label says where it came from.
-    Known { value: String, label: &'static str },
-    /// A registration exists but its merged PATH could not be read. `base` is
-    /// the unit file's own PATH, for the report only.
-    Unknown { base: Option<String> },
-    /// No registration: the caller's PATH applies.
-    Caller,
-}
-
-/// The PATH the daemon that would spawn `opencode` actually has. A live daemon's
-/// environment is definitive — it already has any `EnvironmentFile=` applied,
-/// which no static read of the unit can see. When no daemon is running, the
-/// supervisor's merged unit view is the best available answer; when that cannot
-/// be read, the answer is unknown rather than a guess from the base file (a
-/// drop-in may override it).
-fn opencode_daemon_path() -> SearchPath {
-    if let Some(value) = crate::running_daemon_pid()
-        .and_then(crate::process::environ)
-        .and_then(|env| {
-            env.into_iter()
-                .rev()
-                .find_map(|kv| kv.strip_prefix("PATH=").map(str::to_string))
-        })
-    {
-        return SearchPath::Known {
-            value,
-            label: "运行中 daemon 的 PATH",
-        };
-    }
-    match crate::autostart::supervisor_path() {
-        crate::autostart::SupervisorPath::NotRegistered => SearchPath::Caller,
-        crate::autostart::SupervisorPath::Known(value) => SearchPath::Known {
-            value,
-            label: "自启动 PATH",
-        },
-        crate::autostart::SupervisorPath::Unknown { base } => SearchPath::Unknown { base },
-    }
-}
-
-/// The opencode row over an explicit daemon PATH and the caller's PATH, so the
-/// distinction is unit-testable without touching `$HOME` or the environment.
-///
-/// The daemon's PATH is the one that matters: the daemon runs under the unit's
-/// snapshotted `Environment=PATH=` (Linux) or launchd's default (macOS), so a
-/// binary only the invoking shell can see would pass here and still fail at the
-/// first prompt — the false green this check exists to catch.
-fn binary_check_for(search: SearchPath, caller_path: Option<std::ffi::OsString>) -> Check {
-    let (value, label) = match search {
-        SearchPath::Caller => {
-            return match which_opencode_in(caller_path.as_deref()) {
-                Some(p) => Check::pass("opencode 二进制", p.display().to_string()),
-                None => Check::warn(
-                    "opencode 二进制",
-                    "PATH 中未找到 `opencode`（eager/lazy 启动会失败；attach 到已有服务器不受影响）"
-                        .to_string(),
-                ),
-            };
-        }
-        SearchPath::Known { value, label } => (value, label),
-        // Fail closed: a drop-in may override the file's PATH, so a pass here
-        // could be the exact false green #717 is about.
-        SearchPath::Unknown { base } => {
-            let mut detail = "无法确定自启动 PATH（`systemctl show` 超时或不可用）".to_string();
-            if let Some(base) = base {
-                detail.push_str(&format!("；unit 文件声明 {base}，但 drop-in 可能覆盖它"));
-            }
-            if let Some(p) = which_opencode_in(caller_path.as_deref()) {
-                detail.push_str(&format!(
-                    "；当前 PATH 在 {} 找到了它，但 daemon 的 PATH 未知",
-                    p.display()
-                ));
-            }
-            return Check::warn("opencode 二进制", detail);
-        }
-    };
-    let searched = std::ffi::OsStr::new(&value);
-    let mismatch = caller_path.as_deref() != Some(searched);
-    match which_opencode_in(Some(searched)) {
-        Some(p) => {
-            let mut detail = format!("{}（{label}：{value}）", p.display());
-            if mismatch {
-                detail.push_str("；当前 shell 的 PATH 不同");
-            }
-            Check::pass("opencode 二进制", detail)
-        }
-        None => {
-            let mut detail = format!(
-                "{label} 中未找到 `opencode`（eager/lazy 启动会失败；attach 到已有服务器不受影响）；搜索的是 {value}"
-            );
-            // The dangerous half: the shell finds it but the daemon will not.
-            if let Some(p) = which_opencode_in(caller_path.as_deref()) {
-                detail.push_str(&format!(
-                    "；当前 PATH 在 {} 找到了它——重新运行 `cola autostart enable` 或把该目录加入自启动 PATH",
-                    p.display()
-                ));
-            }
-            Check::warn("opencode 二进制", detail)
-        }
-    }
-}
-
-/// Runs the lookup over an explicit PATH so tests need not mutate the process
-/// environment (which would race sibling tests).
-fn which_opencode_in(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    for dir in std::env::split_paths(path?) {
-        for name in OPENCODE_BIN_NAMES {
-            let candidate = dir.join(name);
-            if crate::update::is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-/// The executable names to look for on `PATH`. Windows resolves executables by
-/// extension, so only `opencode.exe` counts there — an extensionless file named
-/// `opencode` is not runnable and must not shadow it.
-#[cfg(windows)]
-const OPENCODE_BIN_NAMES: &[&str] = &["opencode.exe"];
-#[cfg(not(windows))]
-const OPENCODE_BIN_NAMES: &[&str] = &["opencode"];
-
 /// Report the log file's state: present (with size), not yet created in an
 /// existing directory, or in a directory that does not exist yet (created on
 /// the next start).
@@ -1841,6 +1257,13 @@ fn lock_check(state: crate::LockState) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::lifecycle::{ClientReport, TurnProbe};
+    use crate::codex::preconditions::{Breakaway, Elevation, Preconditions, SocketBudget};
+    use crate::preflight::{
+        OPENCODE_BIN_NAMES, SearchPath, binary_check_for, codex_checks, codex_client_checks,
+        codex_preconditions, multiple_servers_check, unverified_proof_hint, which_opencode_in,
+        windows_precondition_checks,
+    };
 
     /// `cola status` still reports URL, pid, generation and the other servers
     /// for an OpenCode attachment — read through the neutral lifecycle seam, so
@@ -2330,6 +1753,9 @@ kind = "codex"
                 detail: "ok".into(),
                 cleanup: None,
             }),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
         );
         assert!(!doctor_ok(&checks), "{checks:?}");
         let local = checks
@@ -2360,6 +1786,9 @@ kind = "codex"
                 detail: "ok".into(),
                 cleanup: None,
             }),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
         );
         let local = checks
             .iter()
@@ -2392,6 +1821,9 @@ kind = "codex"
                 detail: "ok".into(),
                 cleanup: None,
             }),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
         );
         let local = checks
             .iter()
@@ -2447,6 +1879,9 @@ kind = "codex"
                 detail: "ok".into(),
                 cleanup: None,
             }),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
         );
         let local = checks
             .iter()
@@ -2490,6 +1925,9 @@ kind = "codex"
                 detail: "ok".into(),
                 cleanup: None,
             }),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
         );
         let local = checks
             .iter()
@@ -2513,7 +1951,13 @@ kind = "codex"
                      Unauthorized"
                 .into(),
         };
-        let checks = codex_client_checks(Some(&report), Some(&failed));
+        let checks = codex_client_checks(
+            Some(&report),
+            Some(&failed),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
+        );
         assert!(!doctor_ok(&checks), "{checks:?}");
         let turn = checks
             .iter()
@@ -2536,6 +1980,9 @@ kind = "codex"
                 detail: "the configured provider completed a turn (thread thread-1)".into(),
                 cleanup: None,
             }),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
         );
         assert!(doctor_ok(&checks), "{checks:?}");
         assert!(
@@ -2556,7 +2003,7 @@ kind = "codex"
     #[test]
     fn the_turn_check_reports_an_explicit_opt_out() {
         let report = codex_report(ClientState::Attached, vec![attached_user(77)]);
-        let checks = codex_client_checks(Some(&report), None);
+        let checks = codex_client_checks(Some(&report), None, config::ServerStartPolicy::Auto, true, true);
         let turn = checks
             .iter()
             .find(|check| check.label == "Codex 回合")
@@ -2584,6 +2031,9 @@ kind = "codex"
                 detail: "ok".into(),
                 cleanup: None,
             }),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
         );
         assert!(!doctor_ok(&checks), "{checks:?}");
         let local = checks
@@ -2606,6 +2056,9 @@ kind = "codex"
                 detail: "ok".into(),
                 cleanup: None,
             }),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
         );
         let local = checks
             .iter()
@@ -2621,7 +2074,7 @@ kind = "codex"
     #[test]
     fn an_absent_daemon_fails_doctor_even_with_the_turn_check_opted_out() {
         let report = codex_report(ClientState::Absent, Vec::new());
-        let checks = codex_client_checks(Some(&report), None);
+        let checks = codex_client_checks(Some(&report), None, config::ServerStartPolicy::Never, true, true);
         assert!(!doctor_ok(&checks), "{checks:?}");
         let daemon = checks
             .iter()
@@ -2650,7 +2103,7 @@ kind = "codex"
     /// pass on unknown daemon/connection state.
     #[test]
     fn a_missing_client_report_fails_the_runtime_checks() {
-        let checks = codex_client_checks(None, None);
+        let checks = codex_client_checks(None, None, config::ServerStartPolicy::Auto, true, true);
         assert!(!doctor_ok(&checks), "{checks:?}");
         for label in ["Codex daemon", "Codex 连接"] {
             let check = checks
@@ -2790,7 +2243,14 @@ kind = "codex"
             Breakaway::Allowed,
             fitting_socket(),
         );
-        let checks = codex_checks(Some(&mock), true, Some(&preconditions)).await;
+        let checks = codex_checks(
+            Some(&mock),
+            true,
+            true,
+            Some(&preconditions),
+            config::ServerStartPolicy::Auto,
+        )
+        .await;
         let token = checks
             .iter()
             .find(|check| check.label == "Windows 权限令牌")
@@ -2819,7 +2279,14 @@ kind = "codex"
         mock.client_report = Some(report_with_agent_questions("enabled"));
         let preconditions =
             windows_preconditions(Elevation::NotElevated, Breakaway::Rejected, fitting_socket());
-        let checks = codex_checks(Some(&mock), false, Some(&preconditions)).await;
+        let checks = codex_checks(
+            Some(&mock),
+            false,
+            true,
+            Some(&preconditions),
+            config::ServerStartPolicy::Auto,
+        )
+        .await;
         let launcher = checks
             .iter()
             .find(|check| check.label == "Windows 启动器")
@@ -2839,8 +2306,13 @@ kind = "codex"
     #[tokio::test]
     async fn the_windows_probe_reaches_the_doctor_branch() {
         let preconditions = codex_preconditions().expect("Windows probes its preconditions");
+        let active = config::ActiveClient {
+            id: "default".into(),
+            kind: config::ClientKind::Codex,
+            settings: config::ClientSettings::Codex(config::CodexConfig::default()),
+        };
         let checks =
-            client_branch_checks(Some(config::ClientKind::Codex), None, false, Some(preconditions)).await;
+            crate::preflight::client_branch_checks(&active, None, false, true, Some(preconditions)).await;
         for label in ["Windows 权限令牌", "Windows 启动器", "Windows 控制套接字路径"] {
             assert!(
                 checks.iter().any(|check| check.label == label),
@@ -2868,7 +2340,14 @@ kind = "codex"
             cleanup: None,
         });
         let preconditions = windows_preconditions(Elevation::Elevated, Breakaway::Allowed, fitting_socket());
-        let checks = codex_checks(Some(&mock), true, Some(&preconditions)).await;
+        let checks = codex_checks(
+            Some(&mock),
+            true,
+            true,
+            Some(&preconditions),
+            config::ServerStartPolicy::Auto,
+        )
+        .await;
         assert!(!doctor_ok(&checks), "{checks:?}");
         assert!(
             checks.iter().all(|check| check.label != "Codex daemon"),
@@ -2900,7 +2379,14 @@ kind = "codex"
                 limit: 108,
             },
         );
-        let checks = codex_checks(Some(&mock), false, Some(&preconditions)).await;
+        let checks = codex_checks(
+            Some(&mock),
+            false,
+            true,
+            Some(&preconditions),
+            config::ServerStartPolicy::Auto,
+        )
+        .await;
         assert!(!doctor_ok(&checks), "{checks:?}");
         assert!(
             checks.iter().all(|check| check.label != "Codex daemon"),
@@ -2933,7 +2419,13 @@ kind = "codex"
     #[test]
     fn agent_questions_enabled_passes_and_names_the_feature() {
         let report = report_with_agent_questions("enabled");
-        let checks = codex_client_checks(Some(&report), Some(&passing_turn()));
+        let checks = codex_client_checks(
+            Some(&report),
+            Some(&passing_turn()),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
+        );
         let check = checks
             .iter()
             .find(|check| check.label == "Codex 提问")
@@ -2951,7 +2443,13 @@ kind = "codex"
     #[test]
     fn agent_questions_off_warns_with_the_exact_config() {
         let report = report_with_agent_questions("off");
-        let checks = codex_client_checks(Some(&report), Some(&passing_turn()));
+        let checks = codex_client_checks(
+            Some(&report),
+            Some(&passing_turn()),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
+        );
         let check = checks
             .iter()
             .find(|check| check.label == "Codex 提问")
@@ -2974,7 +2472,13 @@ kind = "codex"
     #[test]
     fn agent_questions_unknown_warns_without_failing_doctor() {
         let report = report_with_agent_questions("unknown");
-        let checks = codex_client_checks(Some(&report), Some(&passing_turn()));
+        let checks = codex_client_checks(
+            Some(&report),
+            Some(&passing_turn()),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
+        );
         let check = checks
             .iter()
             .find(|check| check.label == "Codex 提问")
@@ -2990,7 +2494,7 @@ kind = "codex"
     #[test]
     fn the_agent_questions_row_requires_an_attached_client() {
         let report = codex_report(ClientState::Absent, Vec::new());
-        let checks = codex_client_checks(Some(&report), None);
+        let checks = codex_client_checks(Some(&report), None, config::ServerStartPolicy::Auto, true, true);
         assert!(
             checks.iter().all(|check| check.label != "Codex 提问"),
             "{checks:?}"
@@ -3008,6 +2512,9 @@ kind = "codex"
                 detail: "the provider completed a turn".into(),
                 cleanup: Some("thread/delete timed out after 5s".into()),
             }),
+            config::ServerStartPolicy::Auto,
+            true,
+            true,
         );
         let turn = checks
             .iter()
@@ -3210,6 +2717,7 @@ generation = "v2"
                 label: "自启动 PATH",
             },
             Some(dir.path().as_os_str().to_owned()),
+            false,
         );
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(
@@ -3238,6 +2746,7 @@ generation = "v2"
                 label: "自启动 PATH",
             },
             Some(std::ffi::OsString::from("/nonexistent/caller-path")),
+            false,
         );
         assert_eq!(check.status, CheckStatus::Pass);
         assert!(
@@ -3258,7 +2767,7 @@ generation = "v2"
         let bin = dir.path().join(OPENCODE_BIN_NAMES[0]);
         std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
         make_executable(&bin);
-        let check = binary_check_for(SearchPath::Caller, Some(dir.path().as_os_str().to_owned()));
+        let check = binary_check_for(SearchPath::Caller, Some(dir.path().as_os_str().to_owned()), false);
         assert_eq!(check.status, CheckStatus::Pass);
     }
 
@@ -3267,6 +2776,7 @@ generation = "v2"
         let check = binary_check_for(
             SearchPath::Caller,
             Some(std::ffi::OsString::from("/nonexistent/caller-path")),
+            false,
         );
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.detail.contains("`opencode`"), "{}", check.detail);
@@ -3281,6 +2791,7 @@ generation = "v2"
                 base: Some("/base/unit/bin".to_string()),
             },
             Some(std::ffi::OsString::from("/nonexistent/caller-path")),
+            false,
         );
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.detail.contains("无法确定"), "{}", check.detail);
@@ -3303,6 +2814,7 @@ generation = "v2"
                 label: "运行中 daemon 的 PATH",
             },
             Some(std::ffi::OsString::from("/nonexistent/caller-path")),
+            false,
         );
         assert_eq!(check.status, CheckStatus::Pass);
         assert!(
@@ -4245,6 +3757,206 @@ generation = "v2"
         assert!(
             !doctor_ok(&checks),
             "the unreadable version still fails doctor closed: {text}"
+        );
+    }
+
+    #[test]
+    fn opencode_absent_service_is_a_hint_when_startable_and_fails_otherwise() {
+        let startable = crate::preflight::opencode_server_check(None, config::ServerStartPolicy::Auto, true);
+        assert_eq!(startable.status, CheckStatus::Warn, "{startable:?}");
+        assert!(startable.detail.contains("提示"), "{}", startable.detail);
+        assert!(
+            doctor_ok(std::slice::from_ref(&startable)),
+            "a hint warning does not block readiness"
+        );
+
+        let attach_only =
+            crate::preflight::opencode_server_check(None, config::ServerStartPolicy::Never, true);
+        assert_eq!(attach_only.status, CheckStatus::Fail, "{attach_only:?}");
+        assert!(
+            attach_only.detail.contains("attach-only"),
+            "{}",
+            attach_only.detail
+        );
+
+        let no_binary = crate::preflight::opencode_server_check(None, config::ServerStartPolicy::Auto, false);
+        assert_eq!(no_binary.status, CheckStatus::Fail, "{no_binary:?}");
+        assert!(no_binary.detail.contains("`opencode`"), "{}", no_binary.detail);
+
+        let failed_attach = ServerStatus {
+            url: "http://localhost:4096".into(),
+            pid: 7,
+            generation: None,
+            evidence: "probe timed out".into(),
+            other_servers: Vec::new(),
+        };
+        let failed = crate::preflight::opencode_server_check(
+            Some(&failed_attach),
+            config::ServerStartPolicy::Auto,
+            true,
+        );
+        assert_eq!(failed.status, CheckStatus::Fail, "{failed:?}");
+        assert!(failed.detail.contains("世代未知"), "{}", failed.detail);
+    }
+
+    #[test]
+    fn codex_absent_daemon_is_a_hint_when_startable_but_fails_without_binary_or_attach_only() {
+        let report = codex_report(ClientState::Absent, Vec::new());
+        let startable =
+            codex_client_checks(Some(&report), None, config::ServerStartPolicy::Auto, false, true);
+        assert!(doctor_ok(&startable), "{startable:?}");
+        for label in ["Codex daemon", "Codex 连接"] {
+            let check = startable
+                .iter()
+                .find(|check| check.label == label)
+                .expect("the hint row");
+            assert_eq!(check.status, CheckStatus::Warn, "{label}: {check:?}");
+        }
+        assert!(
+            startable.iter().all(|check| check.label != "Codex 回合"),
+            "setup omits the doctor-only turn row: {startable:?}"
+        );
+
+        let mut no_binary = report.clone();
+        no_binary.client_binary = None;
+        let missing_binary = codex_client_checks(
+            Some(&no_binary),
+            None,
+            config::ServerStartPolicy::Auto,
+            false,
+            true,
+        );
+        assert!(!doctor_ok(&missing_binary), "{missing_binary:?}");
+        let binary = missing_binary
+            .iter()
+            .find(|check| check.label == "Codex 二进制")
+            .expect("the binary row");
+        assert_eq!(binary.status, CheckStatus::Fail, "{binary:?}");
+
+        let attach_only =
+            codex_client_checks(Some(&report), None, config::ServerStartPolicy::Never, false, true);
+        assert!(!doctor_ok(&attach_only), "{attach_only:?}");
+    }
+
+    #[tokio::test]
+    async fn a_blocked_windows_start_does_not_treat_an_absent_daemon_as_startable() {
+        let mut mock = crate::bridge::test_support::MockBackend::new(Vec::new());
+        mock.client_report = Some(codex_report(ClientState::Absent, Vec::new()));
+        let preconditions = windows_preconditions(
+            Elevation::Unknown("token query failed".into()),
+            Breakaway::Allowed,
+            fitting_socket(),
+        );
+        let checks = codex_checks(
+            Some(&mock),
+            false,
+            false,
+            Some(&preconditions),
+            config::ServerStartPolicy::Auto,
+        )
+        .await;
+        assert!(!doctor_ok(&checks), "{checks:?}");
+        let daemon = checks
+            .iter()
+            .find(|check| check.label == "Codex daemon")
+            .expect("daemon row");
+        assert_eq!(daemon.status, CheckStatus::Fail, "{daemon:?}");
+        assert!(daemon.detail.contains("前置条件"), "{}", daemon.detail);
+    }
+
+    #[tokio::test]
+    async fn local_preflight_lists_configured_clients_and_marks_the_implicit_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cola.toml");
+        std::fs::write(
+            &path,
+            "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n\n[clients.ada]\nkind = \"codex\"\n",
+        )
+        .unwrap();
+        let state = ConfigState::from_path(&path);
+        let mut mock = crate::bridge::test_support::MockBackend::new(Vec::new());
+        mock.attachment = Some(crate::backend::lifecycle::AttachmentStatus {
+            url: "http://localhost:4096".into(),
+            pid: 5,
+            generation: Some("v2".into()),
+            evidence: String::new(),
+            other_servers: Vec::new(),
+        });
+
+        let report = crate::preflight::local_preflight(&state, Some(&mock), false, false).await;
+
+        assert!(report.ready, "{report:?}");
+        assert_eq!(report.active_client.as_deref(), Some("default"));
+        assert_eq!(report.clients.len(), 2, "{:?}", report.clients);
+        let default = report
+            .clients
+            .iter()
+            .find(|client| client.id == "default")
+            .unwrap();
+        assert!(default.active, "the implicit default is the active client");
+        assert_eq!(default.kind, "opencode");
+        let ada = report.clients.iter().find(|client| client.id == "ada").unwrap();
+        assert!(!ada.active, "the inactive configured client stays listed");
+        assert_eq!(ada.kind, "codex");
+        assert!(
+            report.checks.iter().all(|check| !check.label.contains("Codex")),
+            "inactive client details are not probed: {:?}",
+            report.checks
+        );
+    }
+
+    #[tokio::test]
+    async fn local_preflight_fails_a_broken_active_client_with_a_config_validate_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cola.toml");
+        std::fs::write(
+            &path,
+            "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n\n[bridge]\ndefault_client = \"ghost\"\n",
+        )
+        .unwrap();
+        let state = ConfigState::from_path(&path);
+        let report = crate::preflight::local_preflight(&state, None, false, false).await;
+
+        assert!(!report.ready, "{report:?}");
+        let active = report
+            .checks
+            .iter()
+            .find(|check| check.label == "Agent 客户端")
+            .expect("the active-client row");
+        assert_eq!(active.status, CheckStatus::Fail, "{active:?}");
+        assert!(
+            active.detail.contains("cola config validate"),
+            "{}",
+            active.detail
+        );
+        assert!(active.detail.contains("本地引导技能"), "{}", active.detail);
+    }
+
+    #[tokio::test]
+    async fn local_preflight_setup_mode_never_calls_probe_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cola.toml");
+        std::fs::write(&path, "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n").unwrap();
+        let state = ConfigState::from_path(&path);
+        let mut mock = crate::bridge::test_support::MockBackend::new(Vec::new());
+        mock.client_report = Some(codex_report(ClientState::Attached, vec![attached_user(77)]));
+        mock.turn_probe = Some(TurnProbe::Failed {
+            detail: "the setup preflight must not spend a turn".into(),
+        });
+
+        let report = crate::preflight::local_preflight(&state, Some(&mock), false, false).await;
+
+        assert!(report.ready, "{report:?}");
+        assert!(
+            report
+                .checks
+                .iter()
+                .all(|check| !check.detail.contains("must not spend")),
+            "setup must never call probe_turn: {report:?}"
+        );
+        assert!(
+            report.checks.iter().all(|check| check.label != "Codex 回合"),
+            "setup omits the turn row: {report:?}"
         );
     }
 }

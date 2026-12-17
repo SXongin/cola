@@ -161,6 +161,25 @@ formatting; a malformed config is refused untouched with a pointer to
 the device-code expiry (Ctrl-C cancels); non-TTY bare `cola` fails fast with a
 `cola setup` hint and never waits.
 
+After binding, or when the app is already ready, `cola setup` also runs a
+read-only local Agent Client preflight alongside the Feishu result. It lists
+every configured client and marks the active one, reports **Feishu app ready**
+and **local Agent ready** as separate verdicts, and never starts a
+server/daemon or spends model tokens. A startable-but-absent service is only a
+hint when the client's `start_server` policy and binary allow starting it; an
+attach-only (`start_server = "never"`) missing service, a missing required
+binary or a failed attachment is not ready. A local failure never rolls back
+the written Feishu credentials: `cola setup` exits non-zero, and a bare `cola`
+first run stops before startup after printing the report. If the config
+declares neither `[opencode]` nor `[clients.*]`, setup writes the minimal
+scaffold — `[opencode]` when both/neither `opencode` and `codex` are on `PATH`,
+or `[clients.codex]` (`kind = "codex"`) plus `[bridge] default_client =
+"codex"` when only `codex` is found — preserving the rest of the file and
+requiring no confirmation; a broken client config is reported with a pointer to
+`cola config validate` and the onboarding skill, never silently repaired. Pass
+`--json` to emit the binding and local preflight verdicts as structured JSON
+(progress goes to stderr).
+
 On an interactive terminal an unclaimed instance shows the scanning Feishu user
 and asks whether to make that user the Host. Confirming writes the Host; saying
 no leaves it unclaimed and prints the `/claim` guidance. Non-TTY setup never
@@ -943,11 +962,14 @@ process identity and `--remote` argv are visible, so a local client there is
 reported as unverified rather than attached; the Codex platform section above
 explains what that means and names the app-server daemon's preconditions. An
 argv match that cannot be proven is a warning, while a `--no-daemon` client or
-one pointed at another endpoint is a named failure. A missing app-server daemon
-is a failure too — `start_server = "never"` only stops cola from starting one;
-run `codex app-server daemon start` yourself and point your client at it. With
+one pointed at another endpoint is a named failure. The same startup-viability
+rules as `cola setup`'s preflight apply: a startable-but-absent service is a
+hint when the client's `start_server` policy allows a start and the required
+binary is present, while an attach-only (`start_server = "never"`) missing
+service, a missing required binary or a failed connection fails. With
 no local client at all (a Feishu-only deployment) the check passes, because
-there is nothing to attach. If the token's elevation cannot be read at all, doctor
+there is nothing to attach. `cola doctor --json` emits its checks and local
+Agent Client verdict as JSON. If the token's elevation cannot be read at all, doctor
 warns rather than passing, runs only the read-only diagnosis, and skips the
 real-turn probe so no provider spend can occur.
 
