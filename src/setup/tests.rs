@@ -197,7 +197,8 @@ fn new_config_paths(dir: &tempfile::TempDir) -> SetupPaths {
 }
 
 async fn plan_setup(paths: &SetupPaths, readback: &dyn SetupReadback) -> anyhow::Result<SetupPlan> {
-    plan_setup_with_choice(paths, readback, SetupChoice::Auto).await
+    let mut confirm = |_prompt: &str| panic!("non-interactive planning must not prompt");
+    plan_setup_with_choice(paths, readback, SetupChoice::Auto, false, &mut confirm).await
 }
 
 fn value_list(value: &serde_json::Value, keys: &[&str]) -> Vec<String> {
@@ -912,7 +913,10 @@ async fn failed_setup_writes_neither_config_nor_host() {
         reply(200, begin_body(r#","interval":5"#)),
         reply(400, r#"{"error":"access_denied","error_description":"denied"}"#),
     ]);
-    let mut confirm = |_prompt: &str| panic!("a failed poll must not reach the host prompt");
+    let mut confirm = |prompt: &str| {
+        assert!(prompt.contains("cli_existing"), "{prompt}");
+        Ok(false)
+    };
 
     let error = perform_setup(paths.clone(), true, &transport, &readback, &mut confirm)
         .await
@@ -1328,7 +1332,11 @@ async fn setup_refuses_ready_when_snapshot_readback_fails_and_leaves_config_and_
     let mut readback = FakeReadback::ready();
     readback.grants = Err(ApiReadError::Transport("grants timeout".to_string()));
     let transport = FakeTransport::new(vec![]);
-    let mut confirm = |_prompt: &str| panic!("snapshot refusal must not reach the host prompt");
+    let mut prompts = Vec::new();
+    let mut confirm = |prompt: &str| {
+        prompts.push(prompt.to_string());
+        Ok(false)
+    };
 
     let error = perform_setup(paths.clone(), true, &transport, &readback, &mut confirm)
         .await
@@ -1340,6 +1348,8 @@ async fn setup_refuses_ready_when_snapshot_readback_fails_and_leaves_config_and_
         transport.calls().is_empty(),
         "no Device Flow request on snapshot refusal"
     );
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].contains("cli_old"), "{prompts:?}");
     assert_eq!(
         std::fs::read_to_string(&paths.config_path).unwrap(),
         original_config,
@@ -1393,7 +1403,10 @@ async fn setup_update_refuses_a_rotated_secret_without_mutating_config_or_host()
         reply(200, success_body("cli_existing", "rotated-secret", "ou_scan")),
     ]);
     let readback = update_readback();
-    let mut confirm = |_prompt: &str| panic!("a rotated secret must be refused before the host prompt");
+    let mut confirm = |prompt: &str| {
+        assert!(prompt.contains("cli_existing"), "{prompt}");
+        Ok(false)
+    };
 
     let error = perform_setup(paths.clone(), true, &transport, &readback, &mut confirm)
         .await
@@ -1498,6 +1511,9 @@ async fn failed_host_persist_restores_the_existing_config_byte_for_byte() {
     ]);
     let readback = update_readback();
     let mut confirm = |prompt: &str| {
+        if prompt.contains("cli_existing") {
+            return Ok(false);
+        }
         assert!(prompt.contains("ou_scan"), "{prompt}");
         Ok(true)
     };

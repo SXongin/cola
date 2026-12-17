@@ -123,26 +123,32 @@ cola setup
 On an interactive terminal with no valid config, bare `cola` also enters setup
 and continues into normal startup after success. `cola setup` runs Feishu's
 Device Flow: open the verification link (or scan the QR code on a TTY) and
-confirm the app in Feishu. It auto-routes: no valid `[feishu]` config creates a
-new app (`createOnly=true`); an existing `[feishu]` app is updated with only the
-manifest items it is missing (`clientID=<app_id>`), and an app with all required
-items reports ready. Update mode warns before showing the link that only an app
-Owner or Admin can scan; Developer/Operator identities are insufficient. The
-launcher page prefills cola's required scopes, the `im.message.receive_v1` event
-and the `card.action.trigger` callback.
+confirm the app in Feishu. With no valid `[feishu]` config, an interactive
+terminal opens a landing page that offers both creating a new app and selecting
+an existing app you own or administer; a non-interactive/scripted run creates a
+new app (`createOnly=true`) so scripts stay deterministic. An existing
+`[feishu]` app is updated with only the manifest items it is missing
+(`clientID=<app_id>`), and an app with all required items reports ready. Update
+mode warns before showing the link that only an app Owner or Admin can scan;
+Developer/Operator identities are insufficient. The launcher page prefills
+cola's required scopes, the `im.message.receive_v1` event and the
+`card.action.trigger` callback.
 
-To choose on the Feishu landing page between creating a new app and selecting an
-existing app you own or administer, run `cola setup --choose-app`. That link
-omits `createOnly` and `clientID`, so with no local credentials you can bind an
-existing app directly; with an existing config you can also switch to another
-app. Choosing an existing app still requires an Owner or Admin scan and only
-adds the manifest items it lacks, and setup warns about that before showing the
-link. If the chosen app is the one already configured and Feishu returns a
-different `app_secret`, setup refuses the rotated secret as in update mode.
-Switching to a different app replaces the local binding; because Feishu
-`open_id` values are app-scoped, an already claimed Host must be re-claimed with
-`cola claim reset` (setup warns when that applies). Without the flag, setup
-keeps the automatic config-based route.
+On an interactive terminal with an existing config, setup first asks whether
+to re-select or create an app and overwrite the current config; declining keeps
+the existing app and checks/updates it. To skip that question (or force the
+landing-page choice in a non-interactive run), pass
+`cola setup --choose-app`. That link omits `createOnly` and `clientID`, so with
+no local credentials you can bind an existing app directly; with an existing
+config you can also switch to another app. Choosing an existing app still
+requires an Owner or Admin scan and only adds the manifest items it lacks, and
+setup warns about that before showing the link. If the chosen app is the one
+already configured and Feishu returns a different `app_secret`, setup refuses
+the rotated secret as in update mode. Switching to a different app replaces the
+local binding; because Feishu `open_id` values are app-scoped, an already
+claimed Host must be re-claimed with `cola claim reset` (setup warns when that
+applies). Without the flag, an existing config keeps the automatic update route
+unless the interactive overwrite prompt is confirmed.
 
 Credentials are written only after the scan succeeds, to `~/.cola/cola.toml`
 (or the `--config <path>` you passed) with mode 0600. The write updates only the
