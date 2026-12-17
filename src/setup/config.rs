@@ -168,7 +168,7 @@ pub(crate) fn ensure_minimal_client_scaffold(
                 client: None,
             });
         }
-        let use_codex = codex_on_path && !opencode_on_path && explicit_default.is_none();
+        let use_codex = codex_on_path && !opencode_on_path;
         let (candidate, client) = if use_codex {
             let candidate = build_codex_scaffold(&content).ok_or_else(|| {
                 anyhow::anyhow!(merge_refusal_message(
@@ -313,7 +313,18 @@ fn merge_bridge_default_client(content: &str, id: &str) -> Option<String> {
     if masked_lines.len() != lines.len() {
         return None;
     }
-    if let Some((header_idx, _)) = find_named_section(&masked_lines, "bridge") {
+    if let Some((header_idx, section_end)) = find_named_section(&masked_lines, "bridge") {
+        let spans = assignment_spans(&masked_lines, header_idx + 1, section_end);
+        if let Some(span) = spans.iter().find(|span| span.segments == ["default_client"]) {
+            let line = replacement_line(&lines, span, "default_client", id);
+            let replacement = Replacement {
+                start: span.start,
+                end: span.end,
+                line,
+                eol: split_eol(&lines[span.end]).1.to_string(),
+            };
+            return Some(render_merged(&lines, &[replacement], &[], None, newline));
+        }
         let mut out = String::new();
         for (idx, line) in lines.iter().enumerate() {
             out.push_str(line);
@@ -334,6 +345,19 @@ fn merge_bridge_default_client(content: &str, id: &str) -> Option<String> {
         })
         .unwrap_or(masked_lines.len());
     let spans = assignment_spans(&masked_lines, 0, top_end);
+    if let Some(span) = spans
+        .iter()
+        .find(|span| span.segments == ["bridge", "default_client"])
+    {
+        let line = replacement_line(&lines, span, "bridge.default_client", id);
+        let replacement = Replacement {
+            start: span.start,
+            end: span.end,
+            line,
+            eol: split_eol(&lines[span.end]).1.to_string(),
+        };
+        return Some(render_merged(&lines, &[replacement], &[], None, newline));
+    }
     if let Some(insert_at) = spans
         .iter()
         .filter(|span| {
@@ -459,6 +483,14 @@ fn find_inline_named_table(content: &str, lines: &[String], name: &str) -> Optio
 
 fn merge_inline_default_client(content: &str, open: usize, close: usize, id: &str) -> Option<String> {
     let entries = parse_inline_entries(content, open + 1, close)?;
+    for entry in &entries {
+        if entry.segments == ["default_client"] {
+            return apply_edits(
+                content,
+                vec![(entry.value_start, entry.value_end, toml_string(id))],
+            );
+        }
+    }
     let body = format!("default_client = {}", toml_string(id));
     let edit = match entries.last() {
         Some(last) => (last.value_end, last.value_end, format!(", {body}")),

@@ -3974,6 +3974,26 @@ generation = "v2"
         );
     }
 
+    #[tokio::test]
+    async fn configured_client_endpoint_redacts_credentials_and_query_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cola.toml");
+        std::fs::write(
+            &path,
+            "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n[opencode]\nurl = \"http://user:secret@localhost:4096/path?token=s3cr3t#frag\"\n",
+        )
+        .unwrap();
+        let state = ConfigState::from_path(&path);
+        let report = crate::preflight::local_preflight(&state, None, false, false).await;
+        let endpoint = report.clients[0].endpoint.clone();
+        assert!(endpoint.contains("localhost:4096"), "{endpoint}");
+        for leak in ["secret", "user", "token", "s3cr3t", "frag"] {
+            assert!(!endpoint.contains(leak), "{leak} leaked in {endpoint}");
+        }
+        let rendered = crate::preflight::render_preflight(&report);
+        assert!(!rendered.contains("s3cr3t"), "{rendered}");
+    }
+
     #[test]
     fn doctor_json_carries_ready_local_agent_and_checks() {
         let report = DoctorReport {
