@@ -3985,14 +3985,14 @@ generation = "v2"
         let path = dir.path().join("cola.toml");
         std::fs::write(
             &path,
-            "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n[opencode]\nurl = \"http://user:secret@localhost:4096/path?token=s3cr3t#frag\"\n",
+            "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n[opencode]\nurl = \"http://user:secret@localhost:4096/api/token/path-secret?token=s3cr3t#frag\"\n",
         )
         .unwrap();
         let state = ConfigState::from_path(&path);
         let report = crate::preflight::local_preflight(&state, None, false, false).await;
         let endpoint = report.clients[0].endpoint.clone();
         assert!(endpoint.contains("localhost:4096"), "{endpoint}");
-        for leak in ["secret", "user", "token", "s3cr3t", "frag"] {
+        for leak in ["secret", "user", "token", "s3cr3t", "frag", "path-secret", "api"] {
             assert!(!endpoint.contains(leak), "{leak} leaked in {endpoint}");
         }
         let rendered = crate::preflight::render_preflight(&report);

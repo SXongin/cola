@@ -65,18 +65,27 @@ fn redact_endpoint(raw: &str) -> String {
             let _ = url.set_username("redacted");
             let _ = url.set_password(None);
         }
+        let has_path = !url.path().is_empty() && url.path() != "/";
+        if has_path {
+            url.set_path("/redacted");
+        }
         url.set_query(None);
         url.set_fragment(None);
-        return url.to_string();
+        let rendered = url.to_string();
+        return if !has_path && rendered.ends_with('/') {
+            rendered.trim_end_matches('/').to_string()
+        } else {
+            rendered
+        };
     }
     let without_query = raw.split(['?', '#']).next().unwrap_or(raw);
     if let Some(scheme_end) = without_query.find("://") {
         let authority = &without_query[scheme_end + 3..];
-        if let Some(at) = authority.rfind('@') {
-            return format!("{}{}", &without_query[..scheme_end + 3], &authority[at + 1..]);
-        }
+        let authority = authority.split('/').next().unwrap_or(authority);
+        let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        return format!("{}{}", &without_query[..scheme_end + 3], authority);
     }
-    without_query.to_string()
+    "<invalid endpoint>".to_string()
 }
 
 fn codex_endpoint() -> String {
