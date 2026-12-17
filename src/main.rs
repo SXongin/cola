@@ -1604,14 +1604,21 @@ fn wait_for_new_daemon(old_pid: Option<i32>) -> bool {
 /// composition root is the one place allowed to name the adapter; the report
 /// only sees its [`backend::ServerLifecycle`].
 fn status_client(state: &status::ConfigState) -> Option<Arc<dyn backend::Backend>> {
+    status_client_with_environment(state, || codex::discovery::Environment::from_env().ok())
+}
+
+/// The injectable core of [`status_client`]: `codex_environment` resolves the
+/// shared Codex home lazily so tests can pass one without reading the ambient
+/// `CODEX_HOME`.
+fn status_client_with_environment(
+    state: &status::ConfigState,
+    codex_environment: impl FnOnce() -> Option<codex::discovery::Environment>,
+) -> Option<Arc<dyn backend::Backend>> {
     let active = state.active_client()?;
     match active.kind {
         config::ClientKind::Opencode => Some(Arc::new(status_backend(state)?)),
         config::ClientKind::Codex => {
-            // Discovery reads `$CODEX_HOME`/`~/.codex`; without a home there is
-            // no endpoint to report, and status stays lenient (the row still
-            // names the active id and kind from the config).
-            let environment = codex::discovery::Environment::from_env().ok()?;
+            let environment = codex_environment()?;
             Some(Arc::new(codex::lifecycle::CodexLifecycle::new(
                 active.codex()?.clone(),
                 environment,
@@ -3068,7 +3075,7 @@ model = "ada/model"
         let broken = dir.path().join("broken.toml");
         std::fs::write(&broken, "not = valid = toml").unwrap();
         let state = status::ConfigState::from_env(broken.to_str());
-        assert!(status_backend(&state).is_none());
+        assert!(status_client(&state).is_none());
 
         let codex = dir.path().join("codex.toml");
         std::fs::write(
@@ -3117,9 +3124,10 @@ start_server = "never"
         )
         .unwrap();
         let state = status::ConfigState::from_env(path.to_str());
+        let environment = codex::discovery::Environment::at_home(dir.path().join("codex-home"));
         assert!(
-            status_client(&state).is_some(),
-            "the active Codex client builds a lifecycle for the report"
+            status_client_with_environment(&state, || Some(environment)).is_some(),
+            "the active Codex client builds a lifecycle without the ambient CODEX_HOME"
         );
     }
 
