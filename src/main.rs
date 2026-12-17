@@ -88,9 +88,10 @@ enum Subcommand {
     /// write its credentials into the config, and optionally confirm the
     /// scanning user as the first Host (ADR-0132).
     Setup {
-        /// Let the Feishu landing page offer both creating a new app and
-        /// choosing an existing app (Owner/Admin). Without this flag, setup
-        /// routes automatically from the local config.
+        /// Force the Feishu landing page to offer both creating a new app and
+        /// choosing an existing app (Owner/Admin). Interactive runs already
+        /// offer both on a first run and ask before replacing an existing
+        /// config; this flag skips the question and works without a TTY.
         #[arg(long)]
         choose_app: bool,
     },

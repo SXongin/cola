@@ -162,8 +162,9 @@ impl SetupReadback for LiveReadback {
     }
 }
 
-/// How setup picks the app to bind. `Auto` routes from local config; `Choose`
-/// leaves the decision to the Feishu landing page.
+/// How setup picks the app to bind. `Auto` routes from local config, except an
+/// interactive first run with no valid credentials, which offers both choices
+/// on the Feishu landing page; `Choose` forces that page choice everywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SetupChoice {
     Auto,
@@ -263,10 +264,16 @@ enum SetupPlan {
     },
 }
 
+fn overwrite_prompt(app_id: &str) -> String {
+    format!("检测到已配置飞书应用 {app_id}。是否重新在飞书页面选择或新建应用并覆盖当前配置？[y/N] ")
+}
+
 async fn plan_setup_with_choice(
     paths: &SetupPaths,
     readback: &dyn SetupReadback,
     choice: SetupChoice,
+    interactive: bool,
+    confirm: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<SetupPlan> {
     let existing = match config::inspect(&paths.config_path) {
         ConfigState::Malformed(detail) => {
@@ -281,19 +288,31 @@ async fn plan_setup_with_choice(
             previous: existing,
         });
     }
-    let Some(creds) = existing else {
-        return Ok(SetupPlan::Create(DeviceFlowOptions::create()));
-    };
-    match plan_existing(readback, &creds).await? {
-        ExistingPlan::Update(options) => Ok(SetupPlan::Update {
-            options,
-            configured: creds,
-        }),
-        ExistingPlan::Ready { readiness } => Ok(SetupPlan::Ready {
-            app_id: creds.app_id,
-            readiness,
-        }),
+    if let Some(creds) = existing {
+        if interactive && confirm(&overwrite_prompt(&creds.app_id))? {
+            return Ok(SetupPlan::Choose {
+                options: DeviceFlowOptions::choose(),
+                previous: Some(creds),
+            });
+        }
+        return match plan_existing(readback, &creds).await? {
+            ExistingPlan::Update(options) => Ok(SetupPlan::Update {
+                options,
+                configured: creds,
+            }),
+            ExistingPlan::Ready { readiness } => Ok(SetupPlan::Ready {
+                app_id: creds.app_id,
+                readiness,
+            }),
+        };
     }
+    if interactive {
+        return Ok(SetupPlan::Choose {
+            options: DeviceFlowOptions::choose(),
+            previous: None,
+        });
+    }
+    Ok(SetupPlan::Create(DeviceFlowOptions::create()))
 }
 
 pub(crate) async fn perform_setup(
@@ -324,7 +343,7 @@ pub(crate) async fn perform_setup_with_choice(
 ) -> anyhow::Result<SetupOutcome> {
     let config_baseline = config::backup(&paths.config_path)
         .map_err(|error| anyhow::anyhow!("读取配置基线 {} 失败：{error}", paths.config_path.display()))?;
-    match plan_setup_with_choice(&paths, readback, choice).await? {
+    match plan_setup_with_choice(&paths, readback, choice, interactive, confirm_host).await? {
         SetupPlan::Create(options) => {
             bind_and_persist(
                 BindRequest {

@@ -28,16 +28,97 @@ async fn choose_app_plans_choice_mode_without_forced_mode_params_for_missing_con
     let dir = tempfile::tempdir().unwrap();
     let paths = new_config_paths(&dir);
 
-    let SetupPlan::Choose { options, previous } =
-        plan_setup_with_choice(&paths, &super::FakeReadback::ready(), SetupChoice::Choose)
-            .await
-            .unwrap()
-    else {
+    let mut confirm = |_prompt: &str| panic!("an explicit choose mode must not ask about overwriting");
+    let SetupPlan::Choose { options, previous } = plan_setup_with_choice(
+        &paths,
+        &super::FakeReadback::ready(),
+        SetupChoice::Choose,
+        false,
+        &mut confirm,
+    )
+    .await
+    .unwrap() else {
         panic!("the choose mode must not read back or route automatically");
     };
     assert_eq!(previous, None);
     assert_eq!(options.mode, DeviceFlowMode::Choose);
     assert_eq!(options.addons, Some(manifest::addons_json()));
+}
+
+#[tokio::test]
+async fn interactive_first_run_offers_choose_mode_without_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = new_config_paths(&dir);
+    let mut confirm = |_prompt: &str| panic!("a first run has nothing to overwrite");
+
+    let SetupPlan::Choose { options, previous } = plan_setup_with_choice(
+        &paths,
+        &super::FakeReadback::ready(),
+        SetupChoice::Auto,
+        true,
+        &mut confirm,
+    )
+    .await
+    .unwrap() else {
+        panic!("an interactive first run should let the landing page choose");
+    };
+    assert_eq!(previous, None);
+    assert_eq!(options.mode, DeviceFlowMode::Choose);
+}
+
+#[tokio::test]
+async fn interactive_existing_config_keeps_the_automatic_update_route_when_overwrite_is_declined() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_existing", "top-secret");
+    let readback = super::update_readback();
+    let mut prompts = Vec::new();
+    let mut confirm = |prompt: &str| {
+        prompts.push(prompt.to_string());
+        Ok(false)
+    };
+
+    let SetupPlan::Update { options, .. } =
+        plan_setup_with_choice(&paths, &readback, SetupChoice::Auto, true, &mut confirm)
+            .await
+            .unwrap()
+    else {
+        panic!("declining overwrite should keep routing to the configured app");
+    };
+    assert_eq!(
+        options.mode,
+        DeviceFlowMode::Update {
+            app_id: "cli_existing".to_string()
+        }
+    );
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("cli_existing"), "{prompts:?}");
+}
+
+#[tokio::test]
+async fn interactive_existing_config_offers_choose_mode_when_overwrite_is_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_existing", "top-secret");
+    let mut confirm = |_prompt: &str| Ok(true);
+
+    let SetupPlan::Choose { options, previous } = plan_setup_with_choice(
+        &paths,
+        &super::FakeReadback::ready(),
+        SetupChoice::Auto,
+        true,
+        &mut confirm,
+    )
+    .await
+    .unwrap() else {
+        panic!("confirming overwrite should open the landing-page choice");
+    };
+    assert_eq!(
+        previous,
+        Some(crate::config::FeishuConfig {
+            app_id: "cli_existing".to_string(),
+            app_secret: "top-secret".to_string(),
+        })
+    );
+    assert_eq!(options.mode, DeviceFlowMode::Choose);
 }
 
 #[tokio::test]
