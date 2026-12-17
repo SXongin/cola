@@ -99,6 +99,27 @@ fn minimal_scaffold_writes_codex_when_only_codex_is_on_path_and_merges_bridge() 
 }
 
 #[test]
+fn minimal_scaffold_treats_an_empty_clients_table_as_missing() {
+    for raw in [
+        "# head\n[feishu]\napp_id = \"cli_1\"\napp_secret = \"s\"\n[clients]\n",
+        "# head\nclients = {} # keep-inline\n[feishu]\napp_id = \"cli_1\"\napp_secret = \"s\"\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cola.toml");
+        std::fs::write(&path, raw).unwrap();
+
+        let outcome = config::ensure_minimal_client_scaffold(&path, false, true).unwrap();
+
+        assert!(outcome.written, "{raw:?} -> {outcome:?}");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("# head"), "{written}");
+        assert!(written.contains("[clients.codex]"), "{written}");
+        let cfg: crate::config::Config = toml::from_str(&written).unwrap();
+        assert_eq!(cfg.active_client().unwrap().id, "codex");
+    }
+}
+
+#[test]
 fn minimal_scaffold_ignores_bridge_lookalikes_inside_multiline_strings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cola.toml");
