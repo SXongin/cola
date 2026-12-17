@@ -36,6 +36,29 @@ async fn setup_include_optional_requests_only_the_missing_optional_scope() {
 }
 
 #[tokio::test]
+async fn setup_include_optional_update_also_requests_the_missing_optional_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = existing_config(&dir, "cli_optional_update", "secret");
+    let mut info = full_app_info();
+    info.scopes.retain(|scope| scope != "im:chat:readonly");
+    let readback = FakeReadback {
+        info: Ok(info),
+        versions: HashMap::from([("oav_1".to_string(), Ok(version(1, manifest::EVENTS)))]),
+        grants: Ok(all_grants()),
+    };
+
+    let SetupPlan::Update { options, .. } = plan_setup_including_optional(&paths, &readback).await.unwrap()
+    else {
+        panic!("a config missing a required scope must plan an update");
+    };
+    let addons = options.addons.expect("update addons");
+    assert_eq!(
+        value_list(&addons, &["scopes", "tenant"]),
+        vec!["im:chat:readonly", manifest::INSTANT_REMINDER_SCOPE]
+    );
+}
+
+#[tokio::test]
 async fn setup_include_optional_reports_ready_when_the_optional_scope_is_present() {
     let dir = tempfile::tempdir().unwrap();
     let paths = existing_config(&dir, "cli_optional_present", "secret");

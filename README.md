@@ -114,8 +114,9 @@ non-interactive shell, run `cola setup` instead. Both use Feishu's Device Flow:
    reads back the app and points any missing required scope, event, callback or
    publish state at `cola setup`, while a missing optional scope points at
    `cola setup --include-optional` or the developer console. `cola setup` still
-   reports an app with only optional gaps as ready; pass
-   `cola setup --include-optional` to request the optional Instant Reminder
+   reports an app with only optional gaps as ready, and its create and update
+   requests never add optional scopes implicitly; pass
+   `cola setup --include-optional` to include the optional Instant Reminder
    scope through Device Flow (or add it in the console).
 4. After binding (or on an already-ready config), setup runs a read-only local
    Agent Client preflight: it reports Feishu app ready and local Agent ready
