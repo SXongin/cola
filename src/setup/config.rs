@@ -144,7 +144,11 @@ pub(crate) fn ensure_minimal_client_scaffold(
                 &format!("TOML 解析失败：{}", error.message())
             ))
         })?;
-        if table.contains_key("opencode") || table.contains_key("clients") {
+        let declared_clients = table
+            .get("clients")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|clients| !clients.is_empty());
+        if table.contains_key("opencode") || declared_clients {
             return Ok(ScaffoldOutcome {
                 path: path.to_path_buf(),
                 written: false,
@@ -251,11 +255,54 @@ fn build_opencode_scaffold(content: &str) -> String {
 }
 
 fn build_codex_scaffold(content: &str) -> Option<String> {
-    let with_clients = append_scaffold_block(
-        content,
-        "# Agent Client (minimal scaffold; only `codex` was found on PATH)\n[clients.codex]\nkind = \"codex\"",
-    );
+    let with_clients = match replace_empty_inline_clients_with_codex(content) {
+        Some(replaced) => replaced,
+        None => append_scaffold_block(
+            content,
+            "# Agent Client (minimal scaffold; only `codex` was found on PATH)\n[clients.codex]\nkind = \"codex\"",
+        ),
+    };
     merge_bridge_default_client(&with_clients, "codex")
+}
+
+fn replace_empty_inline_clients_with_codex(content: &str) -> Option<String> {
+    let newline = detect_newline(content);
+    let lines: Vec<String> = content.split_inclusive('\n').map(str::to_string).collect();
+    let masked = mask_multiline_strings_and_comments(content);
+    let masked_lines: Vec<String> = masked.split_inclusive('\n').map(str::to_string).collect();
+    if masked_lines.len() != lines.len() {
+        return None;
+    }
+    let top_end = masked_lines
+        .iter()
+        .position(|line| {
+            let (body, _) = split_eol(line);
+            header_name(body).is_some()
+        })
+        .unwrap_or(masked_lines.len());
+    let spans = assignment_spans(&masked_lines, 0, top_end);
+    let span = spans.iter().find(|span| span.segments == ["clients"])?;
+    let open = span.value_start;
+    let (line, _) = split_eol(&lines[span.start]);
+    if !line[open..].trim_start().starts_with('{') {
+        return None;
+    }
+    let comment = trailing_comment(line)
+        .map(|comment| format!(" {comment}"))
+        .unwrap_or_default();
+    let mut out = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if idx == span.start {
+            out.push_str(&format!(
+                "# Agent Client (minimal scaffold; only `codex` was found on PATH){newline}[clients.codex]{comment}{newline}kind = \"codex\"{newline}"
+            ));
+        } else if idx > span.start && idx <= span.end {
+            continue;
+        } else {
+            out.push_str(line);
+        }
+    }
+    Some(out)
 }
 
 fn merge_bridge_default_client(content: &str, id: &str) -> Option<String> {

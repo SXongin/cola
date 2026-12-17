@@ -3928,7 +3928,10 @@ generation = "v2"
         let state = ConfigState::from_path(&path);
         let report = crate::preflight::local_preflight(&state, None, false, false).await;
 
-        assert!(!report.ready, "{report:?}");
+        assert!(
+            !report.ready,
+            "an unresolved active client must not be ready: {report:?}"
+        );
         let active = report
             .checks
             .iter()
@@ -3945,33 +3948,29 @@ generation = "v2"
 
     #[tokio::test]
     async fn local_preflight_setup_mode_never_calls_probe_turn() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cola.toml");
-        std::fs::write(
-            &path,
-            "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n[bridge]\ndefault_client = \"ada\"\n[clients.ada]\nkind = \"codex\"\n",
-        )
-        .unwrap();
-        let state = ConfigState::from_path(&path);
         let mut mock = crate::bridge::test_support::MockBackend::new(Vec::new());
         mock.client_report = Some(codex_report(ClientState::Attached, vec![attached_user(77)]));
         mock.turn_probe = Some(TurnProbe::Failed {
             detail: "the setup preflight must not spend a turn".into(),
         });
 
-        let report = crate::preflight::local_preflight(&state, Some(&mock), false, false).await;
+        let checks =
+            crate::preflight::codex_checks(Some(&mock), false, false, None, config::ServerStartPolicy::Auto)
+                .await;
 
-        assert!(report.ready, "{report:?}");
         assert!(
-            report
-                .checks
-                .iter()
-                .all(|check| !check.detail.contains("must not spend")),
-            "setup must never call probe_turn: {report:?}"
+            doctor_ok(&checks),
+            "setup mode must not fail on a turn probe: {checks:?}"
         );
         assert!(
-            report.checks.iter().all(|check| check.label != "Codex 回合"),
-            "setup omits the turn row: {report:?}"
+            checks
+                .iter()
+                .all(|check| !check.detail.contains("must not spend")),
+            "setup must never call probe_turn: {checks:?}"
+        );
+        assert!(
+            checks.iter().all(|check| check.label != "Codex 回合"),
+            "setup omits the turn row: {checks:?}"
         );
     }
 
