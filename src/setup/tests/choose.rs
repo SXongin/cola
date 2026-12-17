@@ -16,6 +16,7 @@ async fn perform_choose(
         paths.clone(),
         interactive,
         SetupChoice::Choose,
+        false,
         transport,
         readback,
         confirm,
@@ -33,6 +34,7 @@ async fn choose_app_plans_choice_mode_without_forced_mode_params_for_missing_con
         &paths,
         &super::FakeReadback::ready(),
         SetupChoice::Choose,
+        false,
         false,
         &mut confirm,
     )
@@ -56,6 +58,7 @@ async fn interactive_first_run_offers_choose_mode_without_the_flag() {
         &super::FakeReadback::ready(),
         SetupChoice::Auto,
         true,
+        false,
         &mut confirm,
     )
     .await
@@ -78,7 +81,7 @@ async fn interactive_existing_config_keeps_the_automatic_update_route_when_overw
     };
 
     let SetupPlan::Update { options, .. } =
-        plan_setup_with_choice(&paths, &readback, SetupChoice::Auto, true, &mut confirm)
+        plan_setup_with_choice(&paths, &readback, SetupChoice::Auto, true, false, &mut confirm)
             .await
             .unwrap()
     else {
@@ -105,6 +108,7 @@ async fn interactive_existing_config_offers_choose_mode_when_overwrite_is_confir
         &super::FakeReadback::ready(),
         SetupChoice::Auto,
         true,
+        false,
         &mut confirm,
     )
     .await

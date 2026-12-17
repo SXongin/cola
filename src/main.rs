@@ -94,6 +94,11 @@ enum Subcommand {
         /// config; this flag skips the question and works without a TTY.
         #[arg(long)]
         choose_app: bool,
+        /// Also request the manifest's optional scopes (Instant Reminder).
+        /// With an existing app whose required items are complete, starts an
+        /// update for only the missing optional scopes.
+        #[arg(long)]
+        include_optional: bool,
     },
     /// Reissue the Host Claim on this machine (ADR-0132).
     Claim {
@@ -1718,9 +1723,8 @@ async fn main() -> anyhow::Result<()> {
         let log_path = cli.log_file.clone().unwrap_or_else(default_log_path);
         return status_cli(json, cli.config.as_deref(), &log_path).await;
     }
-    if let Some(Subcommand::Setup { choose_app }) = &cli.subcommand {
-        let choice = setup::SetupChoice::from_flag(*choose_app);
-        return setup::run_cli_from_env(cli.config.as_deref(), choice).await;
+    if let Some(Subcommand::Setup { .. }) = &cli.subcommand {
+        return setup_cli(&cli).await;
     }
     if let Some(Subcommand::Doctor {
         no_turn_check,
@@ -1880,6 +1884,18 @@ impl update::UpdateReporter for CliReporter {
     }
 }
 
+async fn setup_cli(cli: &Cli) -> anyhow::Result<()> {
+    let Some(Subcommand::Setup {
+        choose_app,
+        include_optional,
+    }) = &cli.subcommand
+    else {
+        anyhow::bail!("内部错误：setup_cli 未收到 setup 子命令");
+    };
+    let choice = setup::SetupChoice::from_flag(*choose_app);
+    setup::run_cli_from_env(cli.config.as_deref(), choice, *include_optional).await
+}
+
 /// `cola update [--check]`: report the update situation per install channel
 /// (ADR-0030). A GitHub Releases install downloads, verifies and replaces the
 /// binary, then restarts the daemon through its OS supervisor when one is
@@ -1945,7 +1961,10 @@ mod tests {
         let parsed = Cli::try_parse_from(["cola", "setup"]).expect("setup parses");
         assert!(matches!(
             parsed.subcommand,
-            Some(Subcommand::Setup { choose_app: false })
+            Some(Subcommand::Setup {
+                choose_app: false,
+                include_optional: false,
+            })
         ));
         let help = <Cli as clap::CommandFactory>::command()
             .render_long_help()
@@ -1958,7 +1977,23 @@ mod tests {
         let parsed = Cli::try_parse_from(["cola", "setup", "--choose-app"]).expect("choose flag parses");
         assert!(matches!(
             parsed.subcommand,
-            Some(Subcommand::Setup { choose_app: true })
+            Some(Subcommand::Setup {
+                choose_app: true,
+                include_optional: false,
+            })
+        ));
+    }
+
+    #[test]
+    fn setup_include_optional_flag_parses() {
+        let parsed =
+            Cli::try_parse_from(["cola", "setup", "--include-optional"]).expect("optional flag parses");
+        assert!(matches!(
+            parsed.subcommand,
+            Some(Subcommand::Setup {
+                choose_app: false,
+                include_optional: true,
+            })
         ));
     }
 

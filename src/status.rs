@@ -1362,14 +1362,14 @@ fn feishu_scope_check(
     let pending = matches!(review, ReviewState::Pending { .. });
     let mut missing_required = Vec::new();
     let mut pending_required = Vec::new();
-    let mut missing_optional = Vec::new();
+    let mut missing_optional: Vec<(&'static str, &'static str)> = Vec::new();
     for scope in manifest::SCOPES {
         let Some(reason) = scope_missing_reason(app, grants, scope.name) else {
             continue;
         };
         let entry = format!("`{}`（{reason}）", scope.name);
         if scope.optional {
-            missing_optional.push(entry);
+            missing_optional.push((scope.name, reason));
         } else if pending && reason == "未授权" {
             pending_required.push(entry);
         } else {
@@ -1394,8 +1394,9 @@ fn feishu_scope_check(
         );
         if !missing_optional.is_empty() {
             detail.push_str(&format!(
-                "；可选权限未授予：{}（不影响其余功能）——运行 `cola setup` 可补全",
-                missing_optional.join("、")
+                "；可选权限未授予：{}（不影响其余功能）——{}",
+                format_optional_scopes(&missing_optional),
+                optional_scope_advice(app_id, &missing_optional, pending)
             ));
         }
         return Check::warn("飞书应用权限", detail);
@@ -1404,8 +1405,9 @@ fn feishu_scope_check(
         return Check::warn(
             "飞书应用权限",
             format!(
-                "可选权限未授予：{}（不影响其余功能）——运行 `cola setup` 可补全",
-                missing_optional.join("、")
+                "可选权限未授予：{}（不影响其余功能）——{}",
+                format_optional_scopes(&missing_optional),
+                optional_scope_advice(app_id, &missing_optional, pending)
             ),
         );
     }
@@ -1413,6 +1415,29 @@ fn feishu_scope_check(
         "飞书应用权限",
         format!("必需权限 {} 项齐全", manifest::required_scopes().count()),
     )
+}
+
+fn format_optional_scopes(missing: &[(&'static str, &'static str)]) -> String {
+    missing
+        .iter()
+        .map(|(name, reason)| format!("`{name}`（{reason}）"))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+fn optional_scope_advice(app_id: &str, missing: &[(&'static str, &'static str)], pending: bool) -> String {
+    let console = manifest::console_app_url(app_id);
+    if missing.iter().any(|(_, reason)| *reason != "未授权") {
+        if pending {
+            format!(
+                "待审批通过后可运行 `cola setup --include-optional` 补全，或在飞书开发者后台添加/授权（{console}）"
+            )
+        } else {
+            format!("可运行 `cola setup --include-optional` 补全，或在飞书开发者后台添加/授权（{console}）")
+        }
+    } else {
+        format!("请在飞书开发者后台完成租户授权（{console}）")
+    }
 }
 
 fn feishu_scope_config_only_check(app: &AppInfo, app_id: &str) -> Check {
@@ -3800,10 +3825,42 @@ generation = "v2"
         let text = render_doctor(&checks);
         assert!(text.contains("⚠️ 飞书应用权限:"), "{text}");
         assert!(text.contains(manifest::INSTANT_REMINDER_SCOPE), "{text}");
+        assert!(text.contains("cola setup --include-optional"), "{text}");
+        assert!(
+            text.contains(&manifest::console_app_url("cli_test")),
+            "optional scope row carries the console deep link: {text}"
+        );
         assert!(!text.contains("❌ 飞书应用权限:"), "{text}");
         assert!(
             doctor_ok(&checks),
             "optional scope alone must not fail doctor: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_optional_scope_ungranted_points_at_console_not_setup_update() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        let required = manifest_required_scope_names();
+        let mut configured = required.clone();
+        configured.push(manifest::INSTANT_REMINDER_SCOPE);
+        route_feishu_state(
+            &server,
+            app_info_body(&configured, manifest::CALLBACKS, "oav_online", ""),
+            app_version_body(1, manifest::EVENTS),
+            scope_grants_body(&required),
+        );
+        let checks = feishu_checks_for(&server).await;
+        let text = render_doctor(&checks);
+        assert!(text.contains("⚠️ 飞书应用权限:"), "{text}");
+        assert!(text.contains(manifest::INSTANT_REMINDER_SCOPE), "{text}");
+        assert!(!text.contains("cola setup --include-optional"), "{text}");
+        assert!(
+            text.contains(&manifest::console_app_url("cli_test")),
+            "ungranted optional scope points at the console: {text}"
+        );
+        assert!(
+            doctor_ok(&checks),
+            "ungranted optional scope alone is a warning: {text}"
         );
     }
 

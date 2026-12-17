@@ -111,8 +111,12 @@ non-interactive shell, run `cola setup` instead. Both use Feishu's Device Flow:
    the Host, or decline to stay unclaimed and use `/claim <code>` later. Non-TTY
    setup never claims a Host, and an already claimed bot keeps its Host.
    Pending enterprise approval is reported as 待审批, not failure; `cola doctor`
-   reads back the app and points any missing scope, event, callback or publish
-   state at `cola setup`.
+   reads back the app and points any missing required scope, event, callback or
+   publish state at `cola setup`, while a missing optional scope points at
+   `cola setup --include-optional` or the developer console. `cola setup` still
+   reports an app with only optional gaps as ready; pass
+   `cola setup --include-optional` to request the optional Instant Reminder
+   scope through Device Flow (or add it in the console).
 
 Non-TTY: explicit `cola setup` prints the link without a QR and polls within
 the device-code expiry (Ctrl-C cancels); bare `cola` with no valid config fails
