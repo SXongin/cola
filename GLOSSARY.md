@@ -88,6 +88,14 @@ _Avoid_: login, pairing, setup (the flow is not the fact)
 The act that names the Host from machine-local authority: either a one-time code minted on the machine and redeemed by the p2p sender of `/claim <code>`, or an explicit local-TTY confirmation of an **App Binding** scanner's Feishu identity on an unclaimed cola; until claimed every other action is refused, and a successful Claim survives upgrades. A later Claim may replace the Host from the machine and needs no ownership of the Feishu app, because machine access — not **App Binding** — is the authority.
 _Avoid_: Setup, login, pairing
 
+**Startup-viability Preflight** (启动可用性预检):
+The read-only local **Agent Client** check `cola setup` runs after **App Binding** (and `cola doctor` shares for its client rows): it answers whether the active client would be usable when cola starts, not whether every service is currently running. A service missing but startable under `start_server` is a hint; a broken config, missing required binary, missing service under an attach-only policy, or a failed connection is not ready (ADR-0133).
+_Avoid_: Doctor check (doctor has more rows and its turn probe), health check, readiness probe (ambiguous with Feishu readiness)
+
+**Local Onboarding Skill** (本地引导技能):
+A coding-agent skill installed on the operator's machine (via `cola skill install`, at `.agents/skills/cola-setup/SKILL.md`) that orchestrates **Agent Client** choice, config generation or intent-preserving repair with preview and confirmation, invokes `cola setup`, and explains readiness. It runs before cola exists and is not a cola `/skill`; the CLI keeps binding, preflight and safe writes deterministic (ADR-0133).
+_Avoid_: Setup command, wizard, cola skill (that is the in-Feishu skill and cannot run first-run setup)
+
 **Shared Store**:
 The default OpenCode data directory (`~/.local/share/opencode`; `$XDG_DATA_HOME` when set) that every client — cola, OpenChamber, the CLI — reads and writes. The single source of truth for sessions; cola's "one server" invariant is about who serves this store.
 _Avoid_: Database, data dir, state directory

@@ -1,0 +1,35 @@
+# Setup keeps deterministic CLI primitives; a Local Onboarding Skill orchestrates client configuration
+
+> **Relates to ADR-0132** (App Binding and Host Claim stay machine-local and deterministic) and **ADR-0090** (one active Agent Client resolved from config).
+
+Binding a Feishu app and checking whether the local machine can run cola are narrow, security-sensitive facts that need deterministic, testable behaviour. Choosing an Agent Client, writing friendly config for it, and repairing a broken config while preserving the user's intent depend on the local machine and the user's wishes — work an LLM agent does better than a fixed CLI flow. We split those responsibilities: `cola setup` stays the deterministic binding/preflight/write primitive, and a **Local Onboarding Skill** (a coding-agent skill installed on the operator's machine) orchestrates client choice and config edits.
+
+## Context
+
+- #1403 observed that `cola setup` can report `应用 <app_id> 已就绪` while the active Agent Client is missing or unusable: a broken `[clients.*]`/`bridge.default_client`, a missing OpenCode binary or server, an absent Codex daemon, or a misconfigured client directory/endpoint. The user only discovers this on the first Feishu message.
+- `cola doctor` already owns the factual checks, but its default real-turn probe writes a scratch thread and may spend provider credit; `cola setup` must stay read-only and side-effect free. The doctor and setup checks must not drift.
+- Feishu App Binding requires Device Flow polling, manifest/read-back handling, 0600 credential writes, and an explicit local-TTY Host Claim (ADR-0132). Those belong in `cola`'s Rust CLI, not in a prompt or a shell script.
+- cola's in-Feishu `/skill` (ADR-0077) requires cola to be running, the Feishu app bound, and an Agent Client attached — so it cannot be the first-run setup path. A coding-agent skill running locally beside the operator (`opencode`, `codex`, etc.) can be, because the user already has that agent before cola can run.
+
+## Decision
+
+1. **`cola setup` stays the deterministic binding and preflight command.** It keeps App Binding, credential writing, read-back and Host Claim, and after binding (or on the already-ready path) runs a read-only local Agent Client preflight that shares `cola doctor`'s read-only checks and startup-viability judgement. It lists all configured Agent Clients and marks the active one (including the implicit `default` OpenCode client), details only the active client, excludes the real-turn probe and unrelated rows (lock, log, autostart, Feishu read-back), and reports **Feishu app ready** and **local Agent ready** as two separate verdicts. If the local Agent is not ready, the binding is not rolled back, the command exits non-zero, and a bare `cola` first-run stops before startup. Non-TTY behaviour is the same as interactive behaviour; the preflight is structured (`--json`) for machine consumers.
+2. **The CLI writes only a minimal deterministic scaffold.** When the config has no explicit Agent Client configuration (neither `[opencode]` nor `[clients.*]`), `setup` writes the smallest runnable table with brief explanatory comments: OpenCode when `opencode` and `codex` are both on PATH or neither is, and `[clients.codex]` with `kind = "codex"` plus `[bridge] default_client = "codex"` when only `codex` is found. The write is idempotent, preserves the rest of the user's file, reports the path, and needs no extra confirmation. A broken config is never silently rewritten: `setup` reports the error and points at `cola config validate`/the skill.
+3. **A Local Onboarding Skill orchestrates everything that needs judgement.** Shipped as a built-in resource with the cola binary and installed by `cola skill install [--global]` into the shared `.agents/skills/cola-setup/SKILL.md` (project by default, `~/.agents/skills` globally; idempotent and versioned). It inspects the local environment, asks the user which Agent Client to use when both are available, generates or repairs `cola.toml` with a preview and explicit user confirmation (preserving comments and intent where possible), invokes `cola setup` for Feishu binding, and explains the two readiness results. It never calls Feishu APIs directly or reads/reports Feishu credentials; installing packages, network installs and login flows need explicit user confirmation. It is not a cola `/skill`: first-run setup happens before cola can run.
+4. **The CLI provides the safe write primitive the skill calls.** `cola config apply --from <candidate>` validates the full config and `active_client()` resolution before replacing the target, keeps a 0600 backup, writes atomically with 0600 permissions, and leaves the original untouched on any validation failure. The skill decides the candidate text; the CLI owns the safe landing.
+5. **The CLI remains a complete fallback path.** Users without a coding agent, CI, and non-TTY automation can still bind Feishu, get the minimal scaffold, run the read-only preflight and get structured diagnostics without any model.
+
+## Consequences
+
+- A successful `cola setup` no longer implies the installation can answer; scripts can read the structured local-Agent verdict and the non-zero exit while treating the Feishu binding as committed.
+- `doctor` and `setup` cannot report contradictory facts for the same client because both call the same read-only checks and startup-viability rules; `doctor` remains the deeper diagnostic with its explicit real-turn probe.
+- Client selection, config generation and intent-preserving repair are not in the CLI; they live in the installed skill and are easier to evolve without widening the Rust command surface.
+- The skill distribution is tied to the cola binary version, and `.agents/skills/` is the shared discovery path across local coding agents; per-agent global directories are not enumerated initially.
+- Cola still does not use an LLM for binding or preflight; no model is required for setup to work.
+
+## Alternatives considered
+
+- **Put client scaffolding and intent-preserving repair in `cola setup`.** Rejected: preserving user intent in arbitrary TOML without a model is unreliable, and adding model/agent dependencies to a pre-agent setup command would make CI/non-TTY setup non-deterministic.
+- **Move Feishu binding into the skill or a skill script.** Rejected: Device Flow, manifest/read-back, secret handling and ADR-0132's local Host Claim confirmation are security-sensitive deterministic contracts; keeping them in the tested CLI avoids duplicating protocol logic and exposing credentials to an agent flow.
+- **Make the skill a cola `/skill`.** Rejected: the in-Feishu skill requires cola, the Feishu app and an Agent Client to already be running, which is circular for first-run setup. It may later be added for post-setup maintenance against the same knowledge, but not as the setup entry point.
+- **Drop the CLI setup path entirely.** Rejected: users without an agent, headless automation and CI still need a deterministic way to bind, scaffold minimally and verify readiness.
