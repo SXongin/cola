@@ -1,4 +1,4 @@
-use super::{FakeTransport, begin_body, existing_config, new_config_paths, reply, success_body};
+use super::{FakeProbe, FakeTransport, begin_body, existing_config, new_config_paths, reply, success_body};
 use crate::feishu::device_flow::DeviceFlowMode;
 use crate::feishu::manifest;
 use crate::setup::{
@@ -12,13 +12,18 @@ async fn perform_choose(
     readback: &super::FakeReadback,
     confirm: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<crate::setup::SetupOutcome> {
+    let probe = FakeProbe::ready();
+    let runtime = crate::setup::SetupRuntime {
+        transport,
+        readback,
+        probe: &probe,
+    };
     perform_setup_with_choice(
         paths.clone(),
         interactive,
         SetupChoice::Choose,
         false,
-        transport,
-        readback,
+        &runtime,
         confirm,
     )
     .await

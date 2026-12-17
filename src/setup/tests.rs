@@ -8,12 +8,12 @@ use url::Url;
 
 mod choose;
 mod optional;
+mod preflight;
 
 use super::config::{self, ConfigState};
 use super::{
     BareDecision, HostClaimOutcome, Readiness, SetupChoice, SetupPaths, SetupPlan, SetupReadback,
-    decide_bare_entry, evaluate_readiness, host_outcome_message, perform_setup, plan_setup_with_choice,
-    render_readiness,
+    decide_bare_entry, evaluate_readiness, host_outcome_message, plan_setup_with_choice, render_readiness,
 };
 use crate::config::FeishuConfig;
 use crate::feishu::device_flow::{
@@ -21,6 +21,7 @@ use crate::feishu::device_flow::{
 };
 use crate::feishu::manifest;
 use crate::feishu::readback::{ApiReadError, AppInfo, AppVersionInfo, ScopeGrant};
+use crate::preflight::{ConfiguredClient, PreflightReport};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RecordedCall {
@@ -171,6 +172,64 @@ impl SetupReadback for FakeReadback {
     }
 }
 
+struct FakeProbe {
+    opencode: bool,
+    codex: bool,
+    report: PreflightReport,
+}
+
+impl FakeProbe {
+    fn ready() -> Self {
+        Self {
+            opencode: true,
+            codex: false,
+            report: PreflightReport {
+                ready: true,
+                active_client: Some("default".to_string()),
+                clients: vec![ConfiguredClient {
+                    id: "default".to_string(),
+                    kind: "opencode".to_string(),
+                    active: true,
+                }],
+                checks: Vec::new(),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl super::SetupProbe for FakeProbe {
+    fn command_on_path(&self, command: &str) -> bool {
+        match command {
+            "opencode" => self.opencode,
+            "codex" => self.codex,
+            _ => false,
+        }
+    }
+
+    async fn run(&self, _state: &crate::status::ConfigState) -> PreflightReport {
+        self.report.clone()
+    }
+}
+
+async fn perform_setup(
+    paths: SetupPaths,
+    interactive: bool,
+    transport: &dyn DeviceFlowTransport,
+    readback: &dyn SetupReadback,
+    confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<crate::setup::SetupOutcome> {
+    super::perform_setup(
+        paths,
+        interactive,
+        transport,
+        readback,
+        confirm_host,
+        &FakeProbe::ready(),
+    )
+    .await
+}
+
 fn query_value(url: &str, key: &str) -> Option<String> {
     Url::parse(url)
         .unwrap()
@@ -185,7 +244,7 @@ fn existing_config(dir: &tempfile::TempDir, app_id: &str, secret: &str) -> Setup
     let config_path = dir.path().join("cola.toml");
     std::fs::write(
         &config_path,
-        format!("[feishu]\napp_id = \"{app_id}\"\napp_secret = \"{secret}\"\n"),
+        format!("[feishu]\napp_id = \"{app_id}\"\napp_secret = \"{secret}\"\n\n[opencode]\n"),
     )
     .unwrap();
     SetupPaths::new(config_path, home)
@@ -1489,7 +1548,7 @@ fn setup_claim_anchors_a_relative_access_file_at_the_config_dir() {
         tenant_brand: Some("feishu".to_string()),
     };
     let mut confirm = |_prompt: &str| Ok(true);
-    let plan = super::plan_host_claim(&configured, Some(&scanner), true, &mut confirm).unwrap();
+    let plan = super::plan_host_claim(&paths, &configured, Some(&scanner), true, &mut confirm).unwrap();
     let outcome = super::apply_host_claim(&configured, plan).unwrap();
 
     assert_eq!(outcome, HostClaimOutcome::Claimed("ou_scan".to_string()));
@@ -1793,6 +1852,7 @@ async fn interleaved_setup_from_missing_refuses_the_loser_without_overwriting() 
         &transport_second,
         &readback_second,
         &mut confirm_second,
+        &FakeProbe::ready(),
     )
     .await
     .unwrap_err();

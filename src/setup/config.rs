@@ -7,7 +7,14 @@
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, FeishuConfig};
+use crate::config::{Config, DEFAULT_CLIENT_ID, FeishuConfig};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScaffoldOutcome {
+    pub path: PathBuf,
+    pub written: bool,
+    pub client: Option<String>,
+}
 
 /// What `cola setup` found at the config path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +113,311 @@ fn merge_refusal_message(path: &Path, detail: &str) -> String {
         "无法安全更新配置文件 {}：{detail}\n未改写该文件；请运行 `cola config validate` 检查并修复。",
         path.display()
     )
+}
+
+/// Write the minimal deterministic Agent Client table only when the config has
+/// no explicit `[opencode]` or `[clients.*]` declaration (ADR-0133). Existing
+/// unrelated tables, comments and formatting stay untouched.
+pub(crate) fn ensure_minimal_client_scaffold(
+    path: &Path,
+    opencode_on_path: bool,
+    codex_on_path: bool,
+) -> anyhow::Result<ScaffoldOutcome> {
+    if let ConfigState::Malformed(detail) = inspect(path) {
+        anyhow::bail!("{}", malformed_message(path, &detail));
+    }
+    for _ in 0..4 {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(ScaffoldOutcome {
+                    path: path.to_path_buf(),
+                    written: false,
+                    client: None,
+                });
+            }
+            Err(error) => anyhow::bail!("读取配置 {} 失败：{error}", path.display()),
+        };
+        let table: toml::Table = content.parse().map_err(|error: toml::de::Error| {
+            anyhow::anyhow!(merge_refusal_message(
+                path,
+                &format!("TOML 解析失败：{}", error.message())
+            ))
+        })?;
+        if table.contains_key("opencode") || table.contains_key("clients") {
+            return Ok(ScaffoldOutcome {
+                path: path.to_path_buf(),
+                written: false,
+                client: None,
+            });
+        }
+        let explicit_default = table
+            .get("bridge")
+            .and_then(|bridge| bridge.get("default_client"))
+            .and_then(toml::Value::as_str);
+        if let Some(id) = explicit_default
+            && id != DEFAULT_CLIENT_ID
+        {
+            return Ok(ScaffoldOutcome {
+                path: path.to_path_buf(),
+                written: false,
+                client: None,
+            });
+        }
+        let use_codex = codex_on_path && !opencode_on_path && explicit_default.is_none();
+        let (candidate, client) = if use_codex {
+            let candidate = build_codex_scaffold(&content).ok_or_else(|| {
+                anyhow::anyhow!(merge_refusal_message(
+                    path,
+                    "无法安全写入 `bridge.default_client`"
+                ))
+            })?;
+            (candidate, "codex")
+        } else {
+            (build_opencode_scaffold(&content), "opencode")
+        };
+        let cfg: Config = toml::from_str(&candidate).map_err(|error: toml::de::Error| {
+            anyhow::anyhow!(merge_refusal_message(
+                path,
+                &format!("合并后的配置校验失败：{}", error.message())
+            ))
+        })?;
+        let active = cfg.active_client().map_err(|error| {
+            anyhow::anyhow!(merge_refusal_message(
+                path,
+                &format!("合并后的配置无法解析活动 Agent 客户端：{error}"),
+            ))
+        })?;
+        let expected = if use_codex {
+            crate::config::ClientKind::Codex
+        } else {
+            crate::config::ClientKind::Opencode
+        };
+        if active.kind != expected {
+            anyhow::bail!(
+                "{}",
+                merge_refusal_message(
+                    path,
+                    &format!(
+                        "合并后的配置仍解析为活动客户端 `{}`（kind = {}），不是预期的 {}；未改写该文件",
+                        active.id,
+                        active.kind.as_str(),
+                        expected.as_str()
+                    )
+                )
+            );
+        }
+        if write_if_source_unchanged(path, Some(&content), candidate.as_bytes())? {
+            return Ok(ScaffoldOutcome {
+                path: path.to_path_buf(),
+                written: true,
+                client: Some(client.to_string()),
+            });
+        }
+    }
+    anyhow::bail!(
+        "配置文件 {} 在写入期间被其他进程持续修改；为避免覆盖，本次未改写配置，请稍后重试。",
+        path.display()
+    )
+}
+
+fn detect_newline(content: &str) -> &'static str {
+    if content.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+fn append_scaffold_block(content: &str, block: &str) -> String {
+    let newline = detect_newline(content);
+    let mut out = content.to_string();
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push_str(newline);
+        }
+        if !out.ends_with(&format!("{newline}{newline}")) {
+            out.push_str(newline);
+        }
+    }
+    for line in block.lines() {
+        out.push_str(line);
+        out.push_str(newline);
+    }
+    out
+}
+
+fn build_opencode_scaffold(content: &str) -> String {
+    append_scaffold_block(
+        content,
+        "# Agent Client (minimal scaffold; see docs/user-guide.md for options)\n[opencode]",
+    )
+}
+
+fn build_codex_scaffold(content: &str) -> Option<String> {
+    let with_clients = append_scaffold_block(
+        content,
+        "# Agent Client (minimal scaffold; only `codex` was found on PATH)\n[clients.codex]\nkind = \"codex\"",
+    );
+    merge_bridge_default_client(&with_clients, "codex")
+}
+
+fn merge_bridge_default_client(content: &str, id: &str) -> Option<String> {
+    let newline = detect_newline(content);
+    let lines: Vec<String> = content.split_inclusive('\n').map(str::to_string).collect();
+    let masked = mask_multiline_strings_and_comments(content);
+    let masked_lines: Vec<String> = masked.split_inclusive('\n').map(str::to_string).collect();
+    if masked_lines.len() != lines.len() {
+        return None;
+    }
+    if let Some((header_idx, _)) = find_named_section(&masked_lines, "bridge") {
+        let mut out = String::new();
+        for (idx, line) in lines.iter().enumerate() {
+            out.push_str(line);
+            if idx == header_idx {
+                if !line.ends_with('\n') {
+                    out.push_str(newline);
+                }
+                out.push_str(&format!("default_client = {}{newline}", toml_string(id)));
+            }
+        }
+        return Some(out);
+    }
+    let top_end = masked_lines
+        .iter()
+        .position(|line| {
+            let (body, _) = split_eol(line);
+            header_name(body).is_some()
+        })
+        .unwrap_or(masked_lines.len());
+    let spans = assignment_spans(&masked_lines, 0, top_end);
+    if let Some(insert_at) = spans
+        .iter()
+        .filter(|span| {
+            span.segments.len() > 1 && span.segments.first().is_some_and(|segment| segment == "bridge")
+        })
+        .map(|span| span.end + 1)
+        .max()
+    {
+        let mut out = String::new();
+        for (idx, line) in lines.iter().enumerate() {
+            if idx == insert_at && !out.is_empty() && !out.ends_with('\n') {
+                out.push_str(newline);
+            }
+            if idx == insert_at {
+                out.push_str(&format!("bridge.default_client = {}{newline}", toml_string(id)));
+            }
+            out.push_str(line);
+        }
+        if insert_at == lines.len() {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push_str(newline);
+            }
+            out.push_str(&format!("bridge.default_client = {}{newline}", toml_string(id)));
+        }
+        return Some(out);
+    }
+    if let Some((open, close)) = find_inline_named_table(&masked, &masked_lines, "bridge")
+        && let Some(merged) = merge_inline_default_client(content, open, close, id)
+    {
+        return Some(merged);
+    }
+    Some(append_scaffold_block(
+        content,
+        &format!("[bridge]\ndefault_client = {}", toml_string(id)),
+    ))
+}
+
+/// Replace comment and multi-line-string interiors with spaces while preserving
+/// line and byte offsets, so line-based insertion never mistakes string text
+/// for a table header or assignment.
+fn mask_multiline_strings_and_comments(content: &str) -> String {
+    let bytes = content.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'#' => {
+                while idx < bytes.len() && bytes[idx] != b'\n' {
+                    out[idx] = b' ';
+                    idx += 1;
+                }
+            }
+            b'"' | b'\'' => {
+                let quote = bytes[idx];
+                let triple = bytes.get(idx..idx + 3) == Some(&[quote, quote, quote]);
+                let Some(end) = skip_string(content, idx) else {
+                    idx += 1;
+                    continue;
+                };
+                if triple && content[idx..end].contains('\n') {
+                    for byte in &mut out[idx + 3..end - 3] {
+                        if !matches!(*byte, b'\n' | b'\r') {
+                            *byte = b' ';
+                        }
+                    }
+                }
+                idx = end;
+            }
+            _ => idx += 1,
+        }
+    }
+    String::from_utf8(out).expect("masking only replaces bytes with ASCII spaces")
+}
+
+fn find_named_section(lines: &[String], name: &str) -> Option<(usize, usize)> {
+    let header_idx = lines.iter().position(|line| {
+        let (body, _) = split_eol(line);
+        header_name(body).as_deref() == Some(name)
+    })?;
+    let section_end = lines
+        .iter()
+        .enumerate()
+        .skip(header_idx + 1)
+        .find(|(_, line)| {
+            let (body, _) = split_eol(line);
+            header_name(body).is_some()
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or(lines.len());
+    Some((header_idx, section_end))
+}
+
+fn find_inline_named_table(content: &str, lines: &[String], name: &str) -> Option<(usize, usize)> {
+    let top_end = lines
+        .iter()
+        .position(|line| {
+            let (body, _) = split_eol(line);
+            header_name(body).is_some()
+        })
+        .unwrap_or(lines.len());
+    let mut offset = 0usize;
+    let starts: Vec<usize> = lines
+        .iter()
+        .map(|line| {
+            let start = offset;
+            offset += line.len();
+            start
+        })
+        .collect();
+    for span in assignment_spans(lines, 0, top_end) {
+        if span.segments.len() != 1 || span.segments[0] != name {
+            continue;
+        }
+        let value_start = *starts.get(span.start)? + span.value_start;
+        let open = skip_ws_and_comments(content, value_start, content.len());
+        if content.as_bytes().get(open) != Some(&b'{') {
+            continue;
+        }
+        return matching_brace(content, open).map(|close| (open, close));
+    }
+    None
+}
+
+fn merge_inline_default_client(content: &str, open: usize, close: usize, id: &str) -> Option<String> {
+    let entries = parse_inline_entries(content, open + 1, close)?;
+    let body = format!("default_client = {}", toml_string(id));
+    let edit = match entries.last() {
+        Some(last) => (last.value_end, last.value_end, format!(", {body}")),
+        None => (close, close, body),
+    };
+    apply_edits(content, vec![edit])
 }
 
 /// Write `app_id` / `app_secret` into `path`, preserving everything else.
@@ -1070,21 +1382,7 @@ fn push_missing(out: &mut String, missing: &[(String, &str)], newline: &str) {
 }
 
 fn find_feishu_section(lines: &[String]) -> Option<(usize, usize)> {
-    let header_idx = lines.iter().position(|line| {
-        let (body, _) = split_eol(line);
-        header_name(body).as_deref() == Some("feishu")
-    })?;
-    let section_end = lines
-        .iter()
-        .enumerate()
-        .skip(header_idx + 1)
-        .find(|(_, line)| {
-            let (body, _) = split_eol(line);
-            header_name(body).is_some()
-        })
-        .map(|(idx, _)| idx)
-        .unwrap_or(lines.len());
-    Some((header_idx, section_end))
+    find_named_section(lines, "feishu")
 }
 
 fn split_eol(line: &str) -> (&str, &str) {

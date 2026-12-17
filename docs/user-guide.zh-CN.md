@@ -100,6 +100,20 @@ cola setup
 有效期内轮询（Ctrl-C 可取消）；非 TTY 下直接运行没有有效配置的 `cola` 会快速
 失败并提示运行 `cola setup`，绝不等待扫码。
 
+绑定完成后，或应用已经就绪时，`cola setup` 还会在飞书结果之外运行只读的本地
+Agent 客户端预检。它会列出所有已配置客户端并标记当前活动客户端，把**飞书应用
+就绪**与**本地 Agent 就绪**作为两个独立结论报告，不启动服务器/守护进程，也不
+消耗模型 token。当客户端的 `start_server` 策略与所需二进制允许启动时，缺失服务
+只是提示；attach-only（`start_server = "never"`）下缺失服务、缺少必需二进制或
+连接失败都判定为未就绪。本地失败绝不回滚已写入的飞书凭证：`cola setup` 以
+非零码退出，直接运行的 `cola` 首次启动会在打印报告后停止，不进入正常启动。如果
+配置没有声明 `[opencode]` 或 `[clients.*]`，setup 会写入最小脚手架——`opencode`
+与 `codex` 都在或都不在 `PATH` 上时写入 `[opencode]`，仅找到 `codex` 时写入
+`[clients.codex]`（`kind = "codex"`）及 `[bridge] default_client = "codex"`——
+同时保留文件其余内容且无需额外确认；损坏的客户端配置只报告错误并指向
+`cola config validate` 与本地引导技能，绝不静默修复。传 `--json` 会以结构化
+JSON 输出绑定与本地预检结论（进度写到 stderr）。
+
 交互式终端下，未认领的实例会展示扫码用户的飞书身份，并询问是否将该用户设为
 机主（Host）。确认才会写入机主；拒绝则保持未认领并打印 `/claim` 指引。非 TTY
 配置永不自动认领，已认领的实例保持原机主不变。绑定完成后，企业管理员待审批会
@@ -762,11 +776,12 @@ cola 总是追加写入日志文件——默认 `~/.cola/cola.log`（不含 ANSI
 而不是只看 argv。Windows 上只能看到进程身份与 `--remote` argv，因此那里的
 本地客户端会被报告为 unverified，而不是已连接；上面的 Codex 平台章节解释了
 这意味着什么，并列出了 app-server daemon 的前置条件。无法证明的 argv 匹配会
-给出警告，而带 `--no-daemon` 或指向其他端点的客户端会被明确判为失败。缺少
-app-server daemon 同样判为失败——`start_server = "never"` 只是禁止 cola 启动
-app-server daemon；请自行运行 `codex app-server daemon start` 并让客户端指向
-它。完全没有本地客户端时
-（纯 Feishu 部署）该检查通过，因为没有需要连接的对象。如果完全无法读取令牌
+给出警告，而带 `--no-daemon` 或指向其他端点的客户端会被明确判为失败。这里与
+`cola setup` 预检采用同一套启动可用性规则：当客户端的 `start_server` 策略允许
+启动且所需二进制存在时，缺失但可启动的服务只是提示；attach-only
+（`start_server = "never"`）下缺失服务、缺少必需二进制或连接失败则判为未就绪。
+完全没有本地客户端时（纯 Feishu 部署）该检查通过，因为没有需要连接的对象。
+`cola doctor --json` 会把检查与本地 Agent 客户端结论输出为 JSON。如果完全无法读取令牌
 的提升状态，doctor 会给出警告而不是通过，只运行只读诊断，并跳过真实回合
 探测，因此不会产生 provider 费用。
 

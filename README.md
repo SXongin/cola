@@ -117,6 +117,13 @@ non-interactive shell, run `cola setup` instead. Both use Feishu's Device Flow:
    reports an app with only optional gaps as ready; pass
    `cola setup --include-optional` to request the optional Instant Reminder
    scope through Device Flow (or add it in the console).
+4. After binding (or on an already-ready config), setup runs a read-only local
+   Agent Client preflight: it reports Feishu app ready and local Agent ready
+   separately without starting servers or spending tokens, writes a minimal
+   `[opencode]` / `[clients.codex]` scaffold when no explicit client config
+   exists (preserving the file), and exits non-zero if the local client cannot
+   answer while keeping the committed binding. Pass `--json` for structured
+   output.
 
 Non-TTY: explicit `cola setup` prints the link without a QR and polls within
 the device-code expiry (Ctrl-C cancels); bare `cola` with no valid config fails
