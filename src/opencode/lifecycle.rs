@@ -395,13 +395,32 @@ fn background_tasks_capability(generation: Option<&str>) -> &'static str {
 /// the attach probe resolved. The Background Task capability must therefore
 /// follow the **attachment's** generation, exactly like the display row, never
 /// the not-yet-attached strategy.
-fn report_from_attachment(backend: &OpenCodeBackend, attachment: Option<AttachmentStatus>) -> ClientReport {
-    let configured = backend
+fn configured_endpoint(backend: &OpenCodeBackend) -> String {
+    backend
         .settings()
         .url
         .clone()
         .filter(|url| !url.is_empty())
-        .unwrap_or_else(|| "http://localhost:4096".to_string());
+        .unwrap_or_else(|| "http://localhost:4096".to_string())
+}
+
+fn report_from_unreadable(backend: &OpenCodeBackend, error: &BridgeError) -> ClientReport {
+    ClientReport {
+        endpoint: configured_endpoint(backend),
+        state: ClientState::Unattached,
+        detail: format!("cannot read the OpenCode process table: {error}"),
+        runtime_binary: None,
+        version: None,
+        platform: None,
+        surface_source: None,
+        capabilities: Vec::new(),
+        user_clients: Vec::new(),
+        client_binary: None,
+    }
+}
+
+fn report_from_attachment(backend: &OpenCodeBackend, attachment: Option<AttachmentStatus>) -> ClientReport {
+    let configured = configured_endpoint(backend);
     let endpoint = attachment
         .as_ref()
         .map(|status| status.url.clone())
@@ -472,13 +491,16 @@ impl ServerLifecycle for OpenCodeBackend {
         self.reconcile(&request).await
     }
 
-    async fn attachment_status(&self) -> Option<AttachmentStatus> {
-        let candidates = discovery::scan_processes().ok()?;
-        let candidate = discovery::pick_server(
+    async fn attachment_status(&self) -> crate::error::Result<Option<AttachmentStatus>> {
+        let candidates = discovery::scan_processes()
+            .map_err(|error| BridgeError::OpenCode(format!("cannot read the process table: {error}")))?;
+        let Some(candidate) = discovery::pick_server(
             &candidates,
             self.settings().preferred_port(),
             discovery::self_spawned_pid(self.layout()),
-        )?;
+        ) else {
+            return Ok(None);
+        };
         let other_servers: Vec<OtherServer> = discovery::other_servers(&candidates, candidate)
             .into_iter()
             .map(|c| OtherServer {
@@ -503,20 +525,23 @@ impl ServerLifecycle for OpenCodeBackend {
                 ),
                 Err(evidence) => (candidate.url(), None, evidence),
             };
-        Some(AttachmentStatus {
+        Ok(Some(AttachmentStatus {
             url,
             pid: candidate.pid,
             generation,
             evidence,
             other_servers,
-        })
+        }))
     }
 
     /// The client-scoped diagnosis (ticket #883). OpenCode's runtime is the
     /// shared server the attach probe already resolves, so this reuses
     /// [`Self::attachment_status`] rather than inventing a second probe.
     async fn client_report(&self) -> Option<ClientReport> {
-        Some(report_from_attachment(self, self.attachment_status().await))
+        match self.attachment_status().await {
+            Ok(attachment) => Some(report_from_attachment(self, attachment)),
+            Err(error) => Some(report_from_unreadable(self, &error)),
+        }
     }
 
     /// The pure half of `/restart-runtime` (ADR-0128): the same canonical-pick

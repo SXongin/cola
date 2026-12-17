@@ -258,10 +258,9 @@ pub trait ServerLifecycle: Send + Sync {
     /// `Ok(AttachOutcome::Attached)` explicitly.
     async fn ensure_attached(&self, request: EnsureAttached<'_>) -> Result<AttachOutcome>;
 
-    /// The attachment for read-only introspection. `None` when there is
-    /// nothing to report (a client whose runtime the user manages elsewhere).
-    async fn attachment_status(&self) -> Option<AttachmentStatus> {
-        None
+    /// Read-only attachment; `Ok(None)` = nothing to report, `Err` = discovery failed.
+    async fn attachment_status(&self) -> Result<Option<AttachmentStatus>> {
+        Ok(None)
     }
 
     /// The client-scoped diagnosis `cola status`/`cola doctor` report

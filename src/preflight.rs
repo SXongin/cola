@@ -9,7 +9,7 @@ use crate::backend::lifecycle::{ClientReport, ClientState, TurnProbe, UserClient
 use crate::codex::discovery::{CONTROL_DIR, CONTROL_SOCKET, Environment};
 use crate::codex::preconditions::{Breakaway, Elevation, Preconditions, SocketBudget};
 use crate::config::{self, ActiveClient, DEFAULT_CLIENT_ID, ServerStartPolicy};
-use crate::status::{Check, CheckStatus, ConfigState, ServerStatus, probe_server};
+use crate::status::{Check, CheckStatus, ConfigState, ServerStatus, probe_server_result};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ConfiguredClient {
@@ -295,14 +295,22 @@ pub(crate) fn opencode_server_check(
 }
 
 async fn opencode_checks(client: Option<&dyn Backend>, start_server: ServerStartPolicy) -> Vec<Check> {
-    let server = probe_server(client).await;
-    let binary_required = server.is_none() && start_server.spawns_when_needed();
+    let probed = probe_server_result(client).await;
+    let binary_required = matches!(&probed, Ok(None)) && start_server.spawns_when_needed();
     let binary = binary_check_for(opencode_daemon_path(), std::env::var_os("PATH"), binary_required);
     let binary_ok = binary.status == CheckStatus::Pass;
-    let server_check = opencode_server_check(server.as_ref(), start_server, binary_ok);
-    let mut checks = vec![binary, server_check];
-    checks.push(multiple_servers_check(server.as_ref()));
-    checks
+    let server_check = match &probed {
+        Ok(server) => opencode_server_check(server.as_ref(), start_server, binary_ok),
+        Err(error) => Check::fail(
+            "共享 OpenCode 服务器",
+            format!("无法读取进程表，未能发现共享 OpenCode 服务器：{error}；请检查系统进程状态后重试"),
+        ),
+    };
+    let multi = match &probed {
+        Ok(server) => multiple_servers_check(server.as_ref()),
+        Err(_) => Check::warn("多个默认存储服务器", "无法读取进程表，无法确认共享服务器数量"),
+    };
+    vec![binary, server_check, multi]
 }
 
 /// The Codex branch of the preflight: Windows preconditions first, then the

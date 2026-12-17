@@ -1298,8 +1298,13 @@ impl crate::backend::ServerLifecycle for MockBackend {
         })
     }
 
-    async fn attachment_status(&self) -> Option<crate::backend::lifecycle::AttachmentStatus> {
-        self.attachment.clone()
+    async fn attachment_status(
+        &self,
+    ) -> crate::error::Result<Option<crate::backend::lifecycle::AttachmentStatus>> {
+        if let Some(error) = &self.attachment_error {
+            return Err(crate::error::BridgeError::OpenCode(error.clone()));
+        }
+        Ok(self.attachment.clone())
     }
 
     async fn client_report(&self) -> Option<crate::backend::lifecycle::ClientReport> {
