@@ -75,6 +75,13 @@ pub(crate) fn required_scopes() -> impl Iterator<Item = &'static str> {
         .map(|scope| scope.name)
 }
 
+pub(crate) fn optional_scopes() -> impl Iterator<Item = &'static str> {
+    SCOPES
+        .iter()
+        .filter(|scope| scope.optional)
+        .map(|scope| scope.name)
+}
+
 /// Build a minimal `addons` document (`preset=false`) from the exact scopes,
 /// events and callbacks given — the full manifest for creation, or only the
 /// missing items for an update.
@@ -101,5 +108,12 @@ pub(crate) fn addons_for(scopes: &[&str], events: &[&str], callbacks: &[&str]) -
 /// scopes, events and callbacks.
 pub(crate) fn addons_json() -> serde_json::Value {
     let scopes: Vec<&str> = required_scopes().collect();
+    addons_for(&scopes, EVENTS, CALLBACKS)
+}
+
+/// The full manifest `addons` document, including optional scopes, for an
+/// explicit `cola setup --include-optional` run.
+pub(crate) fn addons_json_with_optional() -> serde_json::Value {
+    let scopes: Vec<&str> = SCOPES.iter().map(|scope| scope.name).collect();
     addons_for(&scopes, EVENTS, CALLBACKS)
 }

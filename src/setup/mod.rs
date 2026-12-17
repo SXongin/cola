@@ -177,8 +177,12 @@ impl SetupChoice {
     }
 }
 
-pub(crate) async fn run_cli_from_env(explicit: Option<&str>, choice: SetupChoice) -> anyhow::Result<()> {
-    run_cli(explicit, interactive_terminal(), choice).await
+pub(crate) async fn run_cli_from_env(
+    explicit: Option<&str>,
+    choice: SetupChoice,
+    include_optional: bool,
+) -> anyhow::Result<()> {
+    run_cli(explicit, interactive_terminal(), choice, include_optional).await
 }
 
 pub(crate) async fn ensure_startup_config_from_env(explicit: Option<&str>) -> anyhow::Result<PathBuf> {
@@ -193,6 +197,7 @@ pub(crate) async fn run_cli(
     explicit: Option<&str>,
     interactive: bool,
     choice: SetupChoice,
+    include_optional: bool,
 ) -> anyhow::Result<()> {
     let paths = SetupPaths::from_env(explicit);
     let transport = ReqwestTransport::new()?;
@@ -202,6 +207,7 @@ pub(crate) async fn run_cli(
         paths,
         interactive,
         choice,
+        include_optional,
         &transport,
         &readback,
         &mut confirm_host,
@@ -261,7 +267,16 @@ enum SetupPlan {
     Ready {
         app_id: String,
         readiness: Readiness,
+        optional_missing: Vec<&'static str>,
     },
+}
+
+fn with_optional_addons(options: DeviceFlowOptions, include_optional: bool) -> DeviceFlowOptions {
+    if include_optional {
+        options.with_addons(Some(manifest::addons_json_with_optional()))
+    } else {
+        options
+    }
 }
 
 fn overwrite_prompt(app_id: &str) -> String {
@@ -273,6 +288,7 @@ async fn plan_setup_with_choice(
     readback: &dyn SetupReadback,
     choice: SetupChoice,
     interactive: bool,
+    include_optional: bool,
     confirm: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<SetupPlan> {
     let existing = match config::inspect(&paths.config_path) {
@@ -284,35 +300,42 @@ async fn plan_setup_with_choice(
     };
     if choice == SetupChoice::Choose {
         return Ok(SetupPlan::Choose {
-            options: DeviceFlowOptions::choose(),
+            options: with_optional_addons(DeviceFlowOptions::choose(), include_optional),
             previous: existing,
         });
     }
     if let Some(creds) = existing {
         if interactive && confirm(&overwrite_prompt(&creds.app_id))? {
             return Ok(SetupPlan::Choose {
-                options: DeviceFlowOptions::choose(),
+                options: with_optional_addons(DeviceFlowOptions::choose(), include_optional),
                 previous: Some(creds),
             });
         }
-        return match plan_existing(readback, &creds).await? {
+        return match plan_existing(readback, &creds, include_optional).await? {
             ExistingPlan::Update(options) => Ok(SetupPlan::Update {
                 options,
                 configured: creds,
             }),
-            ExistingPlan::Ready { readiness } => Ok(SetupPlan::Ready {
+            ExistingPlan::Ready {
+                readiness,
+                optional_missing,
+            } => Ok(SetupPlan::Ready {
                 app_id: creds.app_id,
                 readiness,
+                optional_missing,
             }),
         };
     }
     if interactive {
         return Ok(SetupPlan::Choose {
-            options: DeviceFlowOptions::choose(),
+            options: with_optional_addons(DeviceFlowOptions::choose(), include_optional),
             previous: None,
         });
     }
-    Ok(SetupPlan::Create(DeviceFlowOptions::create()))
+    Ok(SetupPlan::Create(with_optional_addons(
+        DeviceFlowOptions::create(),
+        include_optional,
+    )))
 }
 
 pub(crate) async fn perform_setup(
@@ -326,6 +349,7 @@ pub(crate) async fn perform_setup(
         paths,
         interactive,
         SetupChoice::Auto,
+        false,
         transport,
         readback,
         confirm_host,
@@ -337,13 +361,23 @@ pub(crate) async fn perform_setup_with_choice(
     paths: SetupPaths,
     interactive: bool,
     choice: SetupChoice,
+    include_optional: bool,
     transport: &dyn DeviceFlowTransport,
     readback: &dyn SetupReadback,
     confirm_host: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<SetupOutcome> {
     let config_baseline = config::backup(&paths.config_path)
         .map_err(|error| anyhow::anyhow!("读取配置基线 {} 失败：{error}", paths.config_path.display()))?;
-    match plan_setup_with_choice(&paths, readback, choice, interactive, confirm_host).await? {
+    match plan_setup_with_choice(
+        &paths,
+        readback,
+        choice,
+        interactive,
+        include_optional,
+        confirm_host,
+    )
+    .await?
+    {
         SetupPlan::Create(options) => {
             bind_and_persist(
                 BindRequest {
@@ -389,8 +423,18 @@ pub(crate) async fn perform_setup_with_choice(
             )
             .await
         }
-        SetupPlan::Ready { app_id, readiness } => {
+        SetupPlan::Ready {
+            app_id,
+            readiness,
+            optional_missing,
+        } => {
             println!("{}", render_readiness(&readiness, &app_id));
+            if interactive
+                && !include_optional
+                && let Some(notice) = optional_missing_notice(&app_id, &optional_missing)
+            {
+                println!("{notice}");
+            }
             let access_path = config::access_file_path(&paths.config_path, &paths.home);
             let plan = plan_host_claim(&access_path, None, interactive, confirm_host)?;
             let host = apply_host_claim(&access_path, plan)?;
@@ -406,10 +450,32 @@ pub(crate) async fn perform_setup_with_choice(
 
 enum ExistingPlan {
     Update(DeviceFlowOptions),
-    Ready { readiness: Readiness },
+    Ready {
+        readiness: Readiness,
+        optional_missing: Vec<&'static str>,
+    },
 }
 
-async fn plan_existing(readback: &dyn SetupReadback, creds: &FeishuConfig) -> anyhow::Result<ExistingPlan> {
+fn optional_missing_notice(app_id: &str, missing: &[&str]) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    let names = missing
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join("、");
+    Some(format!(
+        "提示：可选权限未授予：{names}（不影响其余功能）——如需补全运行 `cola setup --include-optional`，或在飞书开发者后台添加（{}）。",
+        manifest::console_app_url(app_id)
+    ))
+}
+
+async fn plan_existing(
+    readback: &dyn SetupReadback,
+    creds: &FeishuConfig,
+    include_optional: bool,
+) -> anyhow::Result<ExistingPlan> {
     let app_id = creds.app_id.clone();
     let info = match readback.app_info(creds, &app_id).await {
         Ok(info) => info,
@@ -459,7 +525,15 @@ async fn plan_existing(readback: &dyn SetupReadback, creds: &FeishuConfig) -> an
             "无法读回应用 {app_id} 的完整状态（{error}）；为避免误报已就绪，未修改配置或机主记录。请运行 `cola doctor` 检查应用授权与安装状态后重试 `cola setup`。"
         ),
     };
-    Ok(ExistingPlan::Ready { readiness })
+    let optional_missing = missing_optional_scopes(&info);
+    if include_optional && !optional_missing.is_empty() && matches!(readiness, Readiness::Ready) {
+        let options = DeviceFlowOptions::update(app_id).with_addons(Some(update_addons(&info, &missing)));
+        return Ok(ExistingPlan::Update(options));
+    }
+    Ok(ExistingPlan::Ready {
+        readiness,
+        optional_missing,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -476,19 +550,19 @@ impl MissingItems {
 }
 
 /// Update-mode `addons`: the required items the app lacks plus any optional
-/// scope it lacks. Optional scopes join only an update already under way, so a
-/// complete app still reports ready while `cola doctor`'s optional-scope hint
-/// has a repair path.
+/// scope it lacks. Optional scopes join an update already under way, and an
+/// explicit `cola setup --include-optional` starts one when only optional
+/// scopes are missing; a complete app still reports ready by default.
 fn update_addons(app: &AppInfo, missing: &MissingItems) -> serde_json::Value {
     let mut scopes = missing.scopes.clone();
-    scopes.extend(
-        manifest::SCOPES
-            .iter()
-            .filter(|scope| scope.optional)
-            .map(|scope| scope.name)
-            .filter(|scope| !app.scopes.iter().any(|actual| actual == scope)),
-    );
+    scopes.extend(missing_optional_scopes(app));
     manifest::addons_for(&scopes, &missing.events, &missing.callbacks)
+}
+
+fn missing_optional_scopes(app: &AppInfo) -> Vec<&'static str> {
+    manifest::optional_scopes()
+        .filter(|scope| !app.scopes.iter().any(|actual| actual == scope))
+        .collect()
 }
 
 fn missing_items(app: &AppInfo, version_events: Option<&[String]>) -> MissingItems {

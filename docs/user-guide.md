@@ -128,8 +128,11 @@ terminal opens a landing page that offers both creating a new app and selecting
 an existing app you own or administer; a non-interactive/scripted run creates a
 new app (`createOnly=true`) so scripts stay deterministic. An existing
 `[feishu]` app is updated with only the manifest items it is missing
-(`clientID=<app_id>`), and an app with all required items reports ready. Update
-mode warns before showing the link that only an app Owner or Admin can scan;
+(`clientID=<app_id>`), and an app with all required items reports ready. When
+only optional scopes are missing, setup still reports ready by default; pass
+`cola setup --include-optional` to start an update that requests just the
+missing optional scopes (or add them in the developer console). Update mode
+warns before showing the link that only an app Owner or Admin can scan;
 Developer/Operator identities are insufficient. The launcher page prefills
 cola's required scopes, the `im.message.receive_v1` event and the
 `card.action.trigger` callback.
@@ -164,7 +167,9 @@ no leaves it unclaimed and prints the `/claim` guidance. Non-TTY setup never
 claims, and an already claimed instance keeps its Host unchanged. After binding,
 pending enterprise approval is reported as 待审批 rather than failure, and
 `cola doctor` reads back the app's scopes, grants, events, callbacks and publish
-state, pointing any missing item at `cola setup`.
+state, pointing any missing required item at `cola setup`, a missing optional
+scope at `cola setup --include-optional` or the developer console, and a pending
+optional grant at the console.
 
 ### Manual console setup (advanced / headless fallback)
 
@@ -202,7 +207,9 @@ Notes:
   (`[bridge] instant_reminder = true`, off by default). The waiting-card
   message pins under the same opt-in need no extra scope — `im:message`
   covers them. Grant this one only if you want the conversation pin;
-  without it cola logs the failed call and continues.
+  without it cola logs the failed call and continues. To request it through
+  Device Flow, run `cola setup --include-optional`; you can also add and
+  authorize it in the developer console.
 - `im:chat` (获取与更新群组信息) is a superset of `im:chat:readonly` — cola only
   reads chat info, so the read-only scope is the minimum.
 - The contact API needs two scopes: one to authorize the call

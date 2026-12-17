@@ -76,9 +76,11 @@ cola setup
 同时提供“新建应用”和“选择你拥有所有者/管理员权限的已有应用”；非交互或脚本
 运行则新建应用（`createOnly=true`），保持脚本行为确定。已有 `[feishu]` 应用时
 只补齐权限清单中缺少的项（`clientID=<app_id>`），全部必需项都齐全则报告已就绪。
-更新模式在展示链接前会提醒：只有应用所有者（Owner）或应用管理员（Admin）可以
-扫码，开发者（Developer）/ 运营（Operator）身份权限不足。落地页会预置 cola
-所需的权限、`im.message.receive_v1` 事件与 `card.action.trigger` 回调。
+如果只缺可选权限，setup 默认仍报告已就绪；传 `cola setup --include-optional` 会
+发起只请求缺失可选权限的更新（也可以在开发者后台添加）。更新模式在展示链接前
+会提醒：只有应用所有者（Owner）或应用管理员（Admin）可以扫码，开发者
+（Developer）/ 运营（Operator）身份权限不足。落地页会预置 cola 所需的权限、
+`im.message.receive_v1` 事件与 `card.action.trigger` 回调。
 
 在交互式终端中已有配置时，setup 会先询问是否重新在飞书页面选择或新建应用并
 覆盖当前配置；拒绝则保留现有应用并检查/更新它。需要跳过该询问（或在非交互
@@ -102,7 +104,9 @@ cola setup
 机主（Host）。确认才会写入机主；拒绝则保持未认领并打印 `/claim` 指引。非 TTY
 配置永不自动认领，已认领的实例保持原机主不变。绑定完成后，企业管理员待审批会
 以「待审批」呈现而不是失败；`cola doctor` 会读回应用的权限、租户授权、事件
-订阅、回调与发布/审批状态，并把任何缺失项指向 `cola setup`。
+订阅、回调与发布/审批状态，把缺失的必需项指向 `cola setup`，把缺失的可选权限
+指向 `cola setup --include-optional` 或开发者后台，而可选权限未获租户授权时
+指向开发者后台。
 
 ### 手动控制台配置（高级 / 无头 / 回退）
 
@@ -136,7 +140,9 @@ cola setup
   它为会话级的即时提醒提供支持，这是一个可选功能
   （`[bridge] instant_reminder = true`，默认关闭）。在同一 `instant_reminder`
   开关下，等待中卡片的消息置顶不需要额外权限——`im:message` 已覆盖。只有你
-  需要会话置顶时才授予它；没有它 cola 会记录失败调用并继续运行。
+  需要会话置顶时才授予它；没有它 cola 会记录失败调用并继续运行。需要时可通过
+  `cola setup --include-optional` 走 Device Flow 申请，也可在开发者后台添加并
+  授权。
 - `im:chat`（获取与更新群组信息）是 `im:chat:readonly` 的超集——cola 只
   读取群组信息，所以只读权限就是最小权限。
 - 通讯录 API 需要两个权限：一个用于授权调用

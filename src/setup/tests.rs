@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use url::Url;
 
 mod choose;
+mod optional;
 
 use super::config::{self, ConfigState};
 use super::{
@@ -198,7 +199,15 @@ fn new_config_paths(dir: &tempfile::TempDir) -> SetupPaths {
 
 async fn plan_setup(paths: &SetupPaths, readback: &dyn SetupReadback) -> anyhow::Result<SetupPlan> {
     let mut confirm = |_prompt: &str| panic!("non-interactive planning must not prompt");
-    plan_setup_with_choice(paths, readback, SetupChoice::Auto, false, &mut confirm).await
+    plan_setup_with_choice(paths, readback, SetupChoice::Auto, false, false, &mut confirm).await
+}
+
+async fn plan_setup_including_optional(
+    paths: &SetupPaths,
+    readback: &dyn SetupReadback,
+) -> anyhow::Result<SetupPlan> {
+    let mut confirm = |_prompt: &str| panic!("non-interactive planning must not prompt");
+    plan_setup_with_choice(paths, readback, SetupChoice::Auto, false, true, &mut confirm).await
 }
 
 fn value_list(value: &serde_json::Value, keys: &[&str]) -> Vec<String> {
@@ -501,11 +510,21 @@ async fn setup_reports_ready_without_device_flow_when_required_items_are_present
     let paths = existing_config(&dir, "cli_ready", "secret");
     let readback = FakeReadback::ready();
 
-    let SetupPlan::Ready { app_id, readiness } = plan_setup(&paths, &readback).await.unwrap() else {
+    let SetupPlan::Ready {
+        app_id,
+        readiness,
+        optional_missing,
+    } = plan_setup(&paths, &readback).await.unwrap()
+    else {
         panic!("a complete app must report ready");
     };
     assert_eq!(app_id, "cli_ready");
     assert_eq!(readiness, Readiness::Ready);
+    assert_eq!(
+        optional_missing,
+        vec![manifest::INSTANT_REMINDER_SCOPE],
+        "the optional-only gap is surfaced without blocking readiness"
+    );
 }
 
 #[tokio::test]
