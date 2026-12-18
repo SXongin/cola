@@ -54,6 +54,23 @@ pub struct SessionListInfo {
     pub time: Option<SessionTime>,
 }
 
+/// One session-list read: the fetched rows and whether the backend stopped
+/// following pages before the store was exhausted (the page cap was hit while a
+/// next cursor was still present). Callers that search for a session must not
+/// claim it does not exist when `truncated` is true — the target may lie
+/// outside the pages read.
+#[derive(Debug, Clone, Default)]
+pub struct SessionList {
+    pub sessions: Vec<SessionListInfo>,
+    pub truncated: bool,
+}
+
+impl SessionList {
+    pub fn new(sessions: Vec<SessionListInfo>, truncated: bool) -> Self {
+        Self { sessions, truncated }
+    }
+}
+
 impl SessionListInfo {
     /// Sub-task child sessions (created by the `task` tool) keep a `parentID`
     /// and are excluded from `/switch` auto-adoption and the `/switch` card.
@@ -301,6 +318,11 @@ pub struct SessionInfo {
     pub id: String,
     #[serde(rename = "parentID")]
     pub parent_id: Option<String>,
+    /// The session's current working directory (V1's top-level `directory`, V2's
+    /// `location.directory`, Codex's thread `cwd`). Empty when the source carries
+    /// none.
+    #[serde(default)]
+    pub directory: String,
     /// The server-managed session title (what OpenChamber shows).
     #[serde(default)]
     pub title: Option<String>,

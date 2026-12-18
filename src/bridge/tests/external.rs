@@ -2993,14 +2993,10 @@ async fn session_sync_follows_a_moved_session_to_its_new_directory() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
     let mut mock = MockBackend::new(realistic_parts());
-    // The shared store reports the session at its new location: an agent
-    // created a git worktree and moved the session into it.
-    mock.given_sessions(vec![list_session(
-        "ses_moved",
-        "移动到 worktree",
-        "/work/.worktrees/zh-user-guide",
-        100,
-    )]);
+    // `session_info` reports the session at its new location: an agent created
+    // a git worktree and moved the session into it.
+    mock.with_session_directory("ses_moved", "/work/.worktrees/zh-user-guide");
+    let list_calls = mock.list_sessions_calls.clone();
     let (app, _platform) = build_app(cfg, mock).await;
 
     let key = crate::config::ThreadKey::new("oc_moved".into(), "oc_moved".into());
@@ -3060,6 +3056,225 @@ async fn session_sync_follows_a_moved_session_to_its_new_directory() {
         !dirs.contains(&"/work/old".to_string()),
         "the old directory must be dropped: {dirs:?}"
     );
+    assert_eq!(
+        list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Session Sync follows locations through session_info, never list_sessions"
+    );
+}
+
+/// Issue #1392: a `session.moved` event drained on the next Session Sync pass
+/// updates the mapped session without a `list_sessions` call and without a
+/// `session_info` read for that session; an unmapped session id creates no
+/// mapping.
+#[tokio::test]
+async fn session_sync_applies_event_moves_without_list_or_session_info() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.with_session_directory("ses_moved", "/work/old");
+    mock.push_session_move("ses_moved", "/work/event-new");
+    mock.push_session_move("ses_ghost", "/work/ghost");
+    let list_calls = mock.list_sessions_calls.clone();
+    let info_calls = mock.session_info_calls.clone();
+    let (app, _platform) = build_app(cfg, mock).await;
+
+    let key = crate::config::ThreadKey::new("oc_event_move".into(), "oc_event_move".into());
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key, "ses_moved", "/work/old"),
+    )
+    .await;
+    app.external
+        .last_user_msg_epoch
+        .lock()
+        .await
+        .insert("ses_moved".into(), now_ms());
+
+    spawn_sync(&app);
+    wait_for("the event move reaches the mapping", || async {
+        (app.sessions
+            .lock()
+            .await
+            .directory_for_session("ses_moved")
+            .as_deref()
+            == Some("/work/event-new"))
+        .then_some(())
+    })
+    .await;
+    wait_for_first_poll_pass(&app.external.poll_passes, "the event move sync pass").await;
+    wait_for_poll_passes(&app.external.poll_passes, 1, 1, "the next sync pass").await;
+
+    assert_eq!(
+        list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Session Sync never walks the full store list"
+    );
+    assert!(
+        info_calls.lock().await.is_empty(),
+        "the moved session came from the event, not a session_info read: {:?}",
+        info_calls.lock().await
+    );
+    assert!(
+        app.sessions.lock().await.entry_for_session("ses_ghost").is_none(),
+        "an unmapped session's move creates no mapping"
+    );
+}
+
+/// Issue #1392: after the event-stream reconnect epoch changes, the next
+/// Session Sync pass reconciles every mapped session once through
+/// `session_info` and applies changed directories.
+#[tokio::test]
+async fn session_sync_reconciles_all_mapped_sessions_when_the_stream_reconnects() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.with_session_directory("ses_a", "/work/a");
+    mock.with_session_directory("ses_b", "/work/b");
+    let session_directories = mock.session_directories.clone();
+    let epoch = mock.event_stream_epoch.clone();
+    let list_calls = mock.list_sessions_calls.clone();
+    let info_calls = mock.session_info_calls.clone();
+    let (app, _platform) = build_app(cfg, mock).await;
+    app.external
+        .location_reconcile_interval_ms
+        .store(60_000, std::sync::atomic::Ordering::Relaxed);
+
+    for (thread, session, directory) in [("oc_a", "ses_a", "/work/a"), ("oc_b", "ses_b", "/work/b")] {
+        seed_entry(
+            &app,
+            crate::config::SessionEntry::new(
+                crate::config::ThreadKey::new(thread.into(), thread.into()),
+                session,
+                directory,
+            ),
+        )
+        .await;
+        app.external
+            .last_user_msg_epoch
+            .lock()
+            .await
+            .insert(session.into(), now_ms());
+    }
+
+    spawn_sync(&app);
+    wait_for("the initial reconcile reads both sessions", || async {
+        (info_calls.lock().await.len() >= 2).then_some(())
+    })
+    .await;
+    let baseline = app
+        .external
+        .poll_passes
+        .load(std::sync::atomic::Ordering::Relaxed);
+    info_calls.lock().await.clear();
+
+    session_directories
+        .lock()
+        .expect("session directories lock")
+        .insert("ses_a".into(), "/work/a-moved".into());
+    epoch.store(1, std::sync::atomic::Ordering::SeqCst);
+
+    wait_for_poll_passes(&app.external.poll_passes, baseline, 1, "the reconnect sync pass").await;
+    wait_for(
+        "the reconnect reconcile calls session_info once per mapped session",
+        || async { (info_calls.lock().await.len() >= 2).then_some(()) },
+    )
+    .await;
+    let mut calls = info_calls.lock().await.clone();
+    calls.sort();
+    assert_eq!(
+        calls,
+        vec!["ses_a".to_string(), "ses_b".to_string()],
+        "one session_info read per mapped session on the reconnect pass"
+    );
+    assert_eq!(
+        app.sessions
+            .lock()
+            .await
+            .directory_for_session("ses_a")
+            .as_deref(),
+        Some("/work/a-moved"),
+        "the changed directory applies to the mapping"
+    );
+    assert_eq!(
+        list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the reconnect reconcile never walks the full store list"
+    );
+}
+
+/// Issue #1392: the periodic per-mapped-session `session_info` reconcile runs
+/// after its throttle elapses, applies changed directories, and does not repeat
+/// inside the throttle window.
+#[tokio::test]
+async fn session_sync_reconciles_on_the_location_throttle() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.with_session_directory("ses_t", "/work/t");
+    let session_directories = mock.session_directories.clone();
+    let list_calls = mock.list_sessions_calls.clone();
+    let info_calls = mock.session_info_calls.clone();
+    let (app, _platform) = build_app(cfg, mock).await;
+    app.external
+        .location_reconcile_interval_ms
+        .store(1_000, std::sync::atomic::Ordering::Relaxed);
+
+    let key = crate::config::ThreadKey::new("oc_t".into(), "oc_t".into());
+    seed_entry(&app, crate::config::SessionEntry::new(key, "ses_t", "/work/t")).await;
+    app.external
+        .last_user_msg_epoch
+        .lock()
+        .await
+        .insert("ses_t".into(), now_ms());
+
+    spawn_sync(&app);
+    wait_for("the first reconcile reads ses_t", || async {
+        (info_calls.lock().await.len() == 1).then_some(())
+    })
+    .await;
+    let first_pass = app
+        .external
+        .poll_passes
+        .load(std::sync::atomic::Ordering::Relaxed);
+    // Several faster passes stay inside the 1 s throttle: no new reads.
+    wait_for_poll_passes(
+        &app.external.poll_passes,
+        first_pass,
+        3,
+        "fast passes inside throttle",
+    )
+    .await;
+    assert_eq!(
+        info_calls.lock().await.len(),
+        1,
+        "session_info is not re-read inside the location throttle"
+    );
+
+    session_directories
+        .lock()
+        .expect("session directories lock")
+        .insert("ses_t".into(), "/work/t-moved".into());
+    wait_for("the throttled reconcile reads ses_t again", || async {
+        (info_calls.lock().await.len() >= 2
+            && app
+                .sessions
+                .lock()
+                .await
+                .directory_for_session("ses_t")
+                .as_deref()
+                == Some("/work/t-moved"))
+        .then_some(())
+    })
+    .await;
+    assert_eq!(
+        list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the throttled reconcile never walks the full store list"
+    );
 }
 
 /// #450: the follow re-points a live card captured at the pre-move directory,
@@ -3078,12 +3293,7 @@ async fn a_followed_move_repoints_the_live_card_footer() {
     let new = crate::git::plain_path(std::fs::canonicalize(repo.path().join(".worktrees/moved")).unwrap());
 
     let mut mock = MockBackend::new(realistic_parts());
-    mock.given_sessions(vec![list_session(
-        "ses_moved_card",
-        "移动到 worktree",
-        &new.to_string_lossy(),
-        100,
-    )]);
+    mock.with_session_directory("ses_moved_card", &new.to_string_lossy());
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, _platform) = build_app(cfg, mock).await;
 
@@ -3156,12 +3366,7 @@ async fn a_followed_move_to_a_plain_directory_clears_the_old_git_state() {
     assert_ne!(old, new);
 
     let mut mock = MockBackend::new(realistic_parts());
-    mock.given_sessions(vec![list_session(
-        "ses_moved_plain",
-        "移动到普通目录",
-        &new.to_string_lossy(),
-        100,
-    )]);
+    mock.with_session_directory("ses_moved_plain", &new.to_string_lossy());
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, _platform) = build_app(cfg, mock).await;
 
@@ -3225,12 +3430,7 @@ async fn a_followed_move_to_a_vanished_target_still_moves_the_card() {
     assert!(!new.exists());
 
     let mut mock = MockBackend::new(realistic_parts());
-    mock.given_sessions(vec![list_session(
-        "ses_moved_gone",
-        "移动到已删除目录",
-        &new.to_string_lossy(),
-        100,
-    )]);
+    mock.with_session_directory("ses_moved_gone", &new.to_string_lossy());
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, _platform) = build_app(cfg, mock).await;
 

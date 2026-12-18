@@ -13,6 +13,7 @@ use crate::feishu;
 pub struct SessionListCache {
     pub fetched_at: std::time::Instant,
     pub sessions: Vec<crate::backend::types::SessionListInfo>,
+    pub truncated: bool,
 }
 
 impl SessionListCache {
@@ -740,7 +741,7 @@ impl SharedCore {
     /// reuse stays off the wire.
     pub(crate) async fn cached_session_list(
         &self,
-    ) -> crate::error::Result<Vec<crate::backend::types::SessionListInfo>> {
+    ) -> crate::error::Result<crate::backend::types::SessionList> {
         self.sessions_handle().cached_session_list(&self.client).await
     }
 

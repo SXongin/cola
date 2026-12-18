@@ -376,6 +376,16 @@ pub struct MockBackend {
     /// The shared store served by `list_sessions` (for `/attach` and
     /// `/switch` tests).
     pub session_list: Vec<crate::backend::types::SessionListInfo>,
+    /// Whether `list_sessions` reports its result as truncated at the page cap.
+    pub session_list_truncated: bool,
+    /// session_id → directory returned by `session_info` (the Session Sync
+    /// reconcile read); absent entries read empty.
+    pub session_directories: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Pending `(session_id, directory)` moves served by `take_session_moves`
+    /// until drained.
+    pub pending_session_moves: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// The reconnect epoch served by `event_stream_epoch`.
+    pub event_stream_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Records `update_session_title` calls: (session_id, title).
     pub update_title_calls: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
     /// When true, `update_session_title` fails — materialisation must keep the
@@ -768,6 +778,10 @@ impl MockBackend {
             session_parents: std::collections::HashMap::new(),
             fail_session_info_count: std::sync::atomic::AtomicUsize::new(0).into(),
             session_list: Vec::new(),
+            session_list_truncated: false,
+            session_directories: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            pending_session_moves: Arc::new(std::sync::Mutex::new(Vec::new())),
+            event_stream_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             update_title_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_title_patch: false,
             list_sessions_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -867,6 +881,34 @@ impl MockBackend {
     ) -> &mut Self {
         self.session_list = sessions;
         self
+    }
+
+    /// Scenario: the shared store holds `sessions` but the read hit its page
+    /// cap (the list is truncated).
+    pub(crate) fn given_truncated_sessions(
+        &mut self,
+        sessions: Vec<crate::backend::types::SessionListInfo>,
+    ) -> &mut Self {
+        self.session_list = sessions;
+        self.session_list_truncated = true;
+        self
+    }
+
+    /// Scenario: `session_info` reports `directory` for `session_id`.
+    pub(crate) fn with_session_directory(&mut self, session_id: &str, directory: &str) -> &mut Self {
+        self.session_directories
+            .lock()
+            .expect("session directories lock")
+            .insert(session_id.to_string(), directory.to_string());
+        self
+    }
+
+    /// Queue one `session.moved` event for the next Session Sync pass.
+    pub(crate) fn push_session_move(&self, session_id: &str, directory: &str) {
+        self.pending_session_moves
+            .lock()
+            .expect("pending moves lock")
+            .push((session_id.to_string(), directory.to_string()));
     }
 
     /// Scenario: `request` is pending on the server (appends to the pending

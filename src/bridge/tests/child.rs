@@ -734,11 +734,45 @@ async fn sub_attach_unknown_query_reports_no_match() {
 
     let text = platform.texts().await.join("\n");
     assert!(text.contains("没有匹配的子会话"), "plain no-match: {text}");
+    assert!(
+        !text.contains("may be outside the truncated list"),
+        "an untruncated miss keeps the existing reply: {text}"
+    );
     assert!(platform.replied_cards().await.is_empty(), "nothing adopted");
     assert_eq!(
         app.sessions.lock().await.get_active(&key()).unwrap().session_id,
         "ses_root"
     );
+}
+
+/// Issue #1392: a `/sub attach` miss on a truncated list says the target may
+/// lie outside the read range instead of claiming the child does not exist.
+#[tokio::test]
+async fn truncated_list_sub_attach_miss_allows_the_target_beyond_the_read_range() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_truncated_sessions(vec![
+        list_session("ses_root", "根会话", "/work/root", 100),
+        child_of("ses_c1", "重写渲染", "/work/root", 300, "ses_root", "build"),
+    ]);
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key(), "ses_root", "/work/root"),
+    )
+    .await;
+
+    send_command(&app, "/sub attach 不存在的子会话", "m1").await;
+
+    let text = platform.texts().await.join("\n");
+    assert!(text.contains("没有匹配的子会话"), "{text}");
+    assert!(
+        text.contains("may be outside the truncated list") && text.contains("截断"),
+        "the miss names the truncated read range: {text}"
+    );
+    assert!(platform.replied_cards().await.is_empty(), "nothing adopted");
 }
 
 /// No Active Session (a fresh chat, or a Pending Session — ADR-0041) reports

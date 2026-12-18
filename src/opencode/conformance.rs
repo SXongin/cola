@@ -345,11 +345,16 @@ async fn list_sessions_yields_the_same_neutral_view_on_every_generation() {
         (case.mount)(&server, &fixture);
         let backend = case.backend(&server);
 
-        let sessions = backend
+        let list = backend
             .list_sessions()
             .await
             .unwrap_or_else(|e| panic!("{generation}: list_sessions failed: {e}"));
+        assert!(
+            !list.truncated,
+            "{generation}: a complete fixture list is not truncated"
+        );
 
+        let sessions = list.sessions;
         let listed: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             listed,

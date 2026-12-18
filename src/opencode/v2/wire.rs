@@ -143,6 +143,10 @@ impl RawSessionInfo {
         Ok(SessionInfo {
             id: self.id,
             parent_id: self.parent_id,
+            directory: self
+                .location
+                .map(|location| location.directory)
+                .unwrap_or_default(),
             title: self.title,
             model: decode_model_ref(self.model)?.map(RawModelRef::into_session_model),
         })
@@ -1986,6 +1990,7 @@ mod tests {
         .unwrap();
         let info = raw.into_session_info().unwrap();
         assert_eq!(info.parent_id.as_deref(), Some("ses_parent"));
+        assert_eq!(info.directory, "/work/cola");
         let model = info.model.expect("the model must survive the envelope");
         assert_eq!(model.provider_id, "opencode-go");
         assert_eq!(model.id, "deepseek-v4-flash");
@@ -1996,6 +2001,9 @@ mod tests {
     /// field.
     #[test]
     fn raw_session_info_tolerates_missing_optionals_but_not_a_malformed_model() {
+        let raw: RawSessionInfo = serde_json::from_value(serde_json::json!({"id": "ses_root"})).unwrap();
+        let info = raw.into_session_info().unwrap();
+        assert_eq!(info.directory, "");
         let raw: RawSessionInfo = serde_json::from_value(serde_json::json!({"id": "ses_root"})).unwrap();
         let list = raw.into_list_info();
         assert_eq!(list.title, "");

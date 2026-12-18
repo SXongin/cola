@@ -78,13 +78,11 @@
 //! A Session that relocated while the run was in flight (#428: `session_move`
 //! into a git worktree) gains one line naming the move when its card reaches a
 //! terminal ending (#439): the record's directory — the mapping's when the
-//! record carries none — is the baseline, the store's session list is the
-//! current fact where the generation exposes the canonical one, and a
-//! difference between them is the move. That explains the interruption the
-//! ending alone would leave mysterious, and it carries no chat content — only
-//! the new directory, a server fact. A Waiting yield is not a settle and gets
-//! no line; V1 move awareness is #433's, so on a V1 server without the
-//! experimental list route the line may simply not render.
+//! record carries none — is the baseline, a per-session `session_info` read is
+//! the current fact (issue #1392), and a difference between them is the move.
+//! That explains the interruption the ending alone would leave mysterious, and
+//! it carries no chat content — only the new directory, a server fact. A
+//! Waiting yield is not a settle and gets no line.
 //!
 //! Every action leaves one INFO line carrying the session and the decision —
 //! never chat content; a settle that named a move says so too. A deciding read
@@ -1840,41 +1838,36 @@ impl ApplyPass<'_> {
     /// The one line a settling card carries when the Session's location changed
     /// since the card was tracked (#428, #439): the move named, so an
     /// interruption the ending alone would leave mysterious is explained. The
-    /// current directory comes from the Session reads, never from chat: the
-    /// moved Session now lives under its new directory, so the directory-routed
-    /// reads that got the reap here may not know it. The list read goes through
-    /// the shared session-list cache (`SessionsHandle::cached_session_list`), so
-    /// at most one settle per cache TTL touches the wire — but that miss is
-    /// awaited before the PATCH, so on a hung server the ending can wait up to
-    /// `read_timeout_ms`. That price buys a cosmetic line and is bounded; the
-    /// ending itself is never withheld for it. A read that fails, a Session the
-    /// list does not carry, an empty directory, or the baseline itself all
-    /// claim nothing — no line, exactly the pre-#439 card. A project-scoped
-    /// session list may omit the moved Session, and then no line renders
-    /// either.
+    /// current directory comes from one per-session `session_info` read, never
+    /// from chat and never from a whole-store list walk (#1392): the moved
+    /// Session now lives under its new directory, so the directory-routed
+    /// reads that got the reap here may not know it. The read is bounded by
+    /// `read_timeout_ms` and awaited before the PATCH, so on a hung server the
+    /// ending can wait up to that bound. That price buys a cosmetic line and is
+    /// bounded; the ending itself is never withheld for it. A failed read, an
+    /// empty directory, or the baseline itself all claim nothing — no line,
+    /// exactly the pre-#439 card.
     async fn move_note(&self) -> Option<String> {
-        let sessions = match crate::bridge::bounded_call(
-            "live-card reap session list",
+        let info = match crate::bridge::bounded_call(
+            "live-card reap session info",
             self.read_timeout_ms,
-            self.handles.sessions.cached_session_list(&self.handles.backend),
+            self.handles
+                .backend
+                .session_info(self.session_id, Some(self.baseline_directory)),
         )
         .await
         {
-            Some(Ok(sessions)) => sessions,
+            Some(Ok(info)) => info,
             Some(Err(e)) => {
                 tracing::warn!(
-                    "live-card reap: session {} session list read failed: {e}",
+                    "live-card reap: session {} session info read failed: {e}",
                     self.session_id
                 );
                 return None;
             }
             None => return None,
         };
-        let current = sessions
-            .iter()
-            .find(|session| session.id == self.session_id)?
-            .directory
-            .as_str();
+        let current = info.directory.as_str();
         if current.is_empty() || current == self.baseline_directory {
             return None;
         }

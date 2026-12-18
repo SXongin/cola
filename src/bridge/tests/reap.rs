@@ -121,8 +121,9 @@ async fn build_restarted(
     build_restarted_with_sessions(session_file, transcript, Vec::new()).await
 }
 
-/// [`build_restarted`] with the store's own session list scripted too — the
-/// read the move verdict compares against the record's directory (#439).
+/// [`build_restarted`] with each session's current `session_info` directory
+/// scripted too — the per-session read the move verdict compares against the
+/// record's directory (#439, #1392).
 async fn build_restarted_with_sessions(
     session_file: &Path,
     transcript: SessionTranscript,
@@ -130,6 +131,9 @@ async fn build_restarted_with_sessions(
 ) -> (Arc<App>, Arc<RecordingPlatform>, Arc<MockBackend>) {
     let mut backend = MockBackend::new(realistic_parts());
     backend.given_transcript("ses_test", vec![transcript]);
+    for session in &sessions {
+        backend.with_session_directory(&session.id, &session.directory);
+    }
     backend.given_sessions(sessions);
     let backend = Arc::new(backend);
     let platform = Arc::new(RecordingPlatform::new());
@@ -397,9 +401,9 @@ async fn a_reap_of_a_moved_session_names_the_move() {
     interrupted.error = Some("Step interrupted".into());
     let transcript = SessionTranscript::new(vec![user("msg_cola_anchor", 1_000, "问题"), interrupted])
         .with_executions(vec![execution(2_500)]);
-    // The store now reports the Session under its new directory, while the
-    // record still names the old one.
-    let (app, platform, _backend) = build_restarted_with_sessions(
+    // `session_info` now reports the Session under its new directory, while
+    // the record still names the old one.
+    let (app, platform, backend) = build_restarted_with_sessions(
         &session_file,
         transcript,
         vec![list_session(
@@ -439,6 +443,13 @@ async fn a_reap_of_a_moved_session_names_the_move() {
     assert!(
         app.cards_handle().chains.get("ses_test").is_none(),
         "the terminal drops the record"
+    );
+    assert_eq!(
+        backend
+            .list_sessions_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the move note reads session_info, never the full store list"
     );
 }
 
@@ -6498,12 +6509,18 @@ async fn a_cursorless_record_keeps_todays_in_place_settle() {
         "a cursorless record never projects a successor: {:?}",
         platform.calls.lock().await
     );
-    // The projection transition's first act is the successor's session-subtitle
-    // read (spec #561): a cursorless record must never take that path at all —
-    // not even one that would render nothing and fall back to the settle.
+    // Session Sync's location reconcile and the ending's move note legitimately
+    // read `session_info` for the mapped session (#1392); nothing reads a
+    // successor's session, and the projection transition (spec #561) posted no
+    // card and rendered no tail (asserted above and below).
     assert!(
-        backend.session_info_calls.lock().await.is_empty(),
-        "the projection path is not taken for a cursorless record: {:?}",
+        backend
+            .session_info_calls
+            .lock()
+            .await
+            .iter()
+            .all(|session| session == "ses_test"),
+        "only this session's sync/ending reads occur: {:?}",
         backend.session_info_calls.lock().await
     );
     // The transcript's undelivered tail never reaches a card: only the settle

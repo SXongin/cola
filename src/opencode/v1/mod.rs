@@ -56,7 +56,7 @@ use super::strategy::GenerationStrategy;
 use super::transport::{REPLY_TIMEOUT, Transport, read_failure, read_failure_quiet};
 use crate::backend::types::{
     AgentInfo, FormAnswer, FormFieldKind, ModelInfo, ModelOption, PermissionRequest, PromptFile,
-    ProviderModels, QuestionInfo, QuestionOption, QuestionRequest, SessionInfo, SessionListInfo,
+    ProviderModels, QuestionInfo, QuestionOption, QuestionRequest, SessionInfo, SessionList, SessionListInfo,
     SessionSelection, SessionStatus,
 };
 
@@ -158,7 +158,7 @@ impl GenerationStrategy for V1Strategy {
     /// another project never appear — the "recent" list instead shows stale
     /// sessions from the server's project. We fall back to it only for servers
     /// too old to expose the experimental route.
-    async fn list_sessions(&self, http: &Transport) -> Result<Vec<SessionListInfo>> {
+    async fn list_sessions(&self, http: &Transport) -> Result<SessionList> {
         let mut sessions = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_SESSION_PAGES {
@@ -177,7 +177,7 @@ impl GenerationStrategy for V1Strategy {
                     .send()
                     .await?
                     .error_for_status()?;
-                return Ok(resp.json().await?);
+                return Ok(SessionList::new(resp.json().await?, false));
             }
             let next = resp
                 .headers()
@@ -190,7 +190,7 @@ impl GenerationStrategy for V1Strategy {
             sessions.extend(page);
             match next {
                 Some(next) if !empty => cursor = Some(next),
-                _ => return Ok(sessions),
+                _ => return Ok(SessionList::new(sessions, false)),
             }
         }
         tracing::warn!(
@@ -198,7 +198,7 @@ impl GenerationStrategy for V1Strategy {
              returning the {} sessions fetched so far",
             sessions.len()
         );
-        Ok(sessions)
+        Ok(SessionList::new(sessions, true))
     }
 
     /// Rename a session server-side (canonical: `PATCH /session/{id}` with

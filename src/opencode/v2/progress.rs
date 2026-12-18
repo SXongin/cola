@@ -19,6 +19,7 @@
 //! to a wrong one.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -48,6 +49,12 @@ pub(crate) struct Progress {
 struct Inner {
     /// `session -> call -> latest progress metadata`.
     entries: Mutex<HashMap<String, HashMap<String, Value>>>,
+    /// `(session_id, directory)` pairs observed from `session.moved` events,
+    /// drained by Session Sync on its next pass.
+    pending_moves: Mutex<Vec<(String, String)>>,
+    /// Bumped whenever the reader reconnects after the first connection, so
+    /// Session Sync can reconcile mappings that changed while disconnected.
+    reconnect_epoch: AtomicU64,
     /// One reader task per strategy instance.
     started: OnceLock<()>,
 }
@@ -57,9 +64,22 @@ impl Progress {
         Self {
             inner: Arc::new(Inner {
                 entries: Mutex::new(HashMap::new()),
+                pending_moves: Mutex::new(Vec::new()),
+                reconnect_epoch: AtomicU64::new(0),
                 started: OnceLock::new(),
             }),
         }
+    }
+
+    /// Drain the `session.moved` events observed since the last call.
+    pub(crate) fn take_moves(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.inner.pending_moves.lock().expect("moved cache lock"))
+    }
+
+    /// The reconnect epoch: `0` until the reader has reconnected, then one bump
+    /// per reconnection attempt after the first connection.
+    pub(crate) fn reconnect_epoch(&self) -> u64 {
+        self.inner.reconnect_epoch.load(Ordering::SeqCst)
     }
 
     /// Start the reader task on first use — it needs the live transport (whose
@@ -122,7 +142,12 @@ impl Progress {
 /// the polled message remains the source of truth.
 async fn read_stream(inner: std::sync::Weak<Inner>, transport: Transport) {
     let mut backoff = RECONNECT_MIN;
-    while inner.upgrade().is_some() {
+    let mut first_connection = true;
+    while let Some(upgraded) = inner.upgrade() {
+        if !first_connection {
+            upgraded.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        first_connection = false;
         match consume(&inner, &transport).await {
             Ok(()) => backoff = RECONNECT_MIN,
             Err(error) => {
@@ -130,6 +155,7 @@ async fn read_stream(inner: std::sync::Weak<Inner>, transport: Transport) {
                 backoff = (backoff * 2).min(RECONNECT_MAX);
             }
         }
+        drop(upgraded);
         tokio::time::sleep(backoff).await;
     }
 }
@@ -207,6 +233,23 @@ fn absorb(inner: &Inner, data: &str) {
         "session.idle" => {
             if let Some(session) = session {
                 entries.remove(session);
+            }
+        }
+        "session.moved" => {
+            let (Some(session), Some(directory)) = (
+                session,
+                data.and_then(|data| data.get("location"))
+                    .and_then(|location| location.get("directory"))
+                    .and_then(Value::as_str),
+            ) else {
+                return;
+            };
+            if !directory.is_empty() {
+                inner
+                    .pending_moves
+                    .lock()
+                    .expect("moved cache lock")
+                    .push((session.to_string(), directory.to_string()));
             }
         }
         _ => {}
@@ -364,6 +407,71 @@ mod tests {
                 .get("sessionID")
                 .is_none(),
             "another session's cache must not overlay"
+        );
+    }
+
+    /// Issue #1392: a durable `session.moved` event records one pending
+    /// `(session_id, directory)` update, drained once by Session Sync.
+    #[test]
+    fn a_session_moved_event_becomes_a_pending_move() {
+        let progress = Progress::new();
+        absorb(
+            &progress.inner,
+            &event(
+                "session.moved",
+                json!({
+                    "sessionID": "ses_moved",
+                    "location": {"directory": "/work/.worktrees/next"},
+                    "projectID": "proj",
+                }),
+            ),
+        );
+        absorb(
+            &progress.inner,
+            &event("session.moved", json!({"sessionID": "ses_no_location"})),
+        );
+        assert_eq!(
+            progress.take_moves(),
+            vec![("ses_moved".to_string(), "/work/.worktrees/next".to_string())]
+        );
+        assert!(progress.take_moves().is_empty(), "the pending move drains once");
+    }
+
+    /// Issue #1392: a reader reconnect bumps the epoch exactly after the first
+    /// connection ends.
+    #[tokio::test]
+    async fn reconnecting_the_event_stream_bumps_the_reconnect_epoch() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        server.route_sequence(
+            "GET",
+            "/api/event",
+            vec![
+                crate::test_http::MockResponse::json(format!("data: {}\n\n", subagent_progress())),
+                crate::test_http::MockResponse::json(format!("data: {}\n\n", subagent_progress())),
+            ],
+        );
+        let transport = Transport::new(Some("opencode"), Some("secret"), server.base_url());
+        transport.disable_env_proxy(Some("opencode"), Some("secret"));
+        let progress = Progress::new();
+        progress.ensure_started(&transport);
+
+        let mut bumped = false;
+        for _ in 0..200 {
+            if progress.reconnect_epoch() >= 1 {
+                bumped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(bumped, "a stream reconnect bumps the epoch");
+        assert!(
+            server
+                .requests()
+                .iter()
+                .filter(|request| request.path == "/api/event")
+                .count()
+                >= 2,
+            "the reader opened a second connection"
         );
     }
 

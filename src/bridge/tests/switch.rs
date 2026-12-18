@@ -99,6 +99,73 @@ async fn switch_list_is_an_ordinary_keyword_with_no_dedicated_reply() {
     assert!(replies.is_empty(), "no dedicated text reply: {replies:?}");
 }
 
+/// Issue #1392: on a truncated list a `/switch <keyword>` miss and the
+/// `/switch <query> --force` attach miss say the list was truncated and the
+/// target may lie outside it, never that it does not exist. Untruncated lists
+/// keep the existing replies.
+#[tokio::test]
+async fn truncated_list_misses_do_not_claim_the_session_is_absent() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_truncated_sessions(vec![list_session("ses_a", "A", "/work/a", 100)]);
+    let (app, platform) = build_app(cfg, backend).await;
+
+    send_command(&app, "/switch missing", "m_switch").await;
+    let card = platform
+        .replied_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("the truncated miss opens the switch card");
+    let text = card_text(&card);
+    assert!(
+        text.contains(crate::feishu::card::session::TRUNCATED_LIST_NOTICE),
+        "the card carries the truncation notice: {text}"
+    );
+    assert!(
+        text.contains("may be outside the truncated list"),
+        "the miss says the target may lie outside the read range: {text}"
+    );
+
+    send_command(&app, "/switch missing --force", "m_attach").await;
+    let texts = platform.texts().await;
+    let attach = texts.last().expect("the attach miss replies with text");
+    assert!(attach.contains("No session matching \"missing\""), "{attach}");
+    assert!(
+        attach.contains("may be outside the truncated list"),
+        "the attach miss names the truncated list: {attach}"
+    );
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let cfg2 = test_config(&dir2.path().join("sessions.json"));
+    let mut backend2 = MockBackend::new(realistic_parts());
+    backend2.given_sessions(vec![list_session("ses_a", "A", "/work/a", 100)]);
+    let (app2, platform2) = build_app(cfg2, backend2).await;
+    send_command(&app2, "/switch missing", "m_switch").await;
+    let full_card = platform2
+        .replied_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("the untruncated miss opens the switch card");
+    let full_text = card_text(&full_card);
+    assert!(
+        full_text.contains("无匹配会话")
+            && !full_text.contains("may be outside the truncated list")
+            && !full_text.contains(crate::feishu::card::session::TRUNCATED_LIST_NOTICE),
+        "an untruncated miss keeps the ordinary empty result: {full_text}"
+    );
+    send_command(&app2, "/switch missing --force", "m_attach").await;
+    let full_texts = platform2.texts().await;
+    assert_eq!(
+        full_texts.last().map(String::as_str),
+        Some("No session matching \"missing\""),
+        "an untruncated attach miss keeps the existing reply"
+    );
+}
+
 #[tokio::test]
 async fn attach_adopts_foreign_session_by_id() {
     let _wd = test_work_dir();
