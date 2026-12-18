@@ -295,12 +295,14 @@ fn watch_checks(branch: &str) -> Result<()> {
             .map_err(|error| format!("could not re-run workflow run {run}: {error}\n{first_error}"))?;
     }
     // Let GitHub flip the checks back to pending before watching them again.
-    std::thread::sleep(Duration::from_secs(10));
+    const RERUN_SETTLE_SECS: u64 = 10;
+    std::thread::sleep(Duration::from_secs(RERUN_SETTLE_SECS));
+    let rerun_ids = failed_runs.join(", ");
     watch_checks_once(branch).map_err(|second_error| {
         format!(
-            "{second_error}\nstill failing after one automatic re-run; re-run the failed checks \
-             with `gh run rerun --failed <run-id>` and run this command again\nfirst failure:\n\
-             {first_error}"
+            "{second_error}\nstill failing after one automatic re-run (workflow run(s): {rerun_ids}); \
+             re-run one with `gh run rerun --failed <run-id>` and run this command again\nfirst \
+             failure:\n{first_error}"
         )
     })
 }
@@ -580,6 +582,10 @@ tokio = { version = \"1\", features = [\"full\"] }
             {"bucket": "fail", "link": null}
         ]"#;
         assert_eq!(failed_run_ids_of(json), vec!["111".to_string()]);
+    }
+
+    #[test]
+    fn malformed_check_json_yields_no_run_ids() {
         assert!(failed_run_ids_of(b"not json").is_empty());
     }
 

@@ -26,15 +26,15 @@ test failure could not stop the tag.
 
 1. **Platform tests run on the `release/*` PR.** The `Test` matrix keeps its
    two required contexts and the `cargo test --workspace --locked` step, but
-   the steps run only on a pull request whose head branch starts with
-   `release/`. Every other event dispatches each matrix entry on
+   the steps run only on a non-draft pull request whose head branch starts
+   with `release/`. Every other event dispatches each matrix entry on
    `ubuntu-latest` with every step skipped, so the required checks report
    success without acquiring a macOS or Windows runner. `main: CI` stays
    unchanged (seven required contexts, no bypass); a red release-PR leg blocks
    the merge, and `cargo xtask release` tags only after the merge, so the
    automated cut cannot tag a platform-failing tree (#1426).
 2. **The advisory `Live Codex` matrix follows the same split.** Linux stays on
-   ordinary PRs; macOS and Windows run on the `release/*` PR, with their
+   ordinary PRs; macOS and Windows run on the non-draft `release/*` PR, with their
    ordinary runs dispatched on ubuntu and skipped.
 3. **`release.yml` repeats the tests before publication.** Its `test` job is a
    three-platform matrix, and `publish` still needs both `release` (the

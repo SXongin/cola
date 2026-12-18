@@ -1,6 +1,5 @@
 # A capacity event is not a platform decision
-
-Status: superseded by ADR-0134
+**Status:** Superseded by [ADR-0134](0134-platform-tests-gate-the-release.md).
 
 > **Superseded by ADR-0134**: the macOS and Windows test legs now run on the
 > `release/*` PR and in `release.yml`, not on every pull request.
