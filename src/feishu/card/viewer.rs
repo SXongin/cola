@@ -611,6 +611,10 @@ fn build_viewer_card_with_budget(
         ViewerView::Rendered
     });
 
+    // The control row leads the preview (#1261): Feishu folds a tall card on
+    // PC, so buttons after a long preview sit below the fold.
+    elements.push(viewer_buttons(thread_key, view, view_toggle));
+
     // A LANDED overflow preview went out as its own message (#741): the card
     // carries no preview, no truncation note and no rescue delivery — the
     // tracking line below says where the content went. A preview the lane did
@@ -762,7 +766,6 @@ fn build_viewer_card_with_budget(
         }));
     }
 
-    elements.push(viewer_buttons(thread_key, view, view_toggle));
     let card = card_shell(&format!("📄 {}", file_name(view.path)), "blue", elements);
     let len = card.to_string().len();
     ViewerRender {
@@ -821,14 +824,8 @@ fn push_text_page(
             PageSegment::Piece(piece) => window_text.push_str(piece),
         }
     }
-    let block = fenced_code(&window_text, Some(lang));
-    let preview_bytes = push_preview_element(
-        elements,
-        json!({
-            "tag": "markdown",
-            "content": markdown.clean(&block),
-        }),
-    );
+    // The pager rides with the control row, ahead of the preview (#1261), so a
+    // tall page cannot fold it out of reach on PC.
     // The pager's extra fields are the same stateless carriage every viewer
     // rebuild control carries ([`viewer_carry_fields`]), strings only because
     // the shared pager holds string callback fields.
@@ -846,6 +843,14 @@ fn push_text_page(
     )
     .map(|pager| push_preview_element(elements, pager))
     .unwrap_or(0);
+    let block = fenced_code(&window_text, Some(lang));
+    let preview_bytes = push_preview_element(
+        elements,
+        json!({
+            "tag": "markdown",
+            "content": markdown.clean(&block),
+        }),
+    );
     (preview_bytes, pager_bytes)
 }
 
@@ -1896,6 +1901,31 @@ mod tests {
             .collect()
     }
 
+    fn body_elements(card: &serde_json::Value) -> &[serde_json::Value] {
+        card["body"]["elements"]
+            .as_array()
+            .expect("the card body carries elements")
+    }
+
+    /// The body index of the named element, failing the test with the whole
+    /// card when the lane no longer renders it.
+    fn body_index(card: &serde_json::Value, what: &str, find: impl Fn(&serde_json::Value) -> bool) -> usize {
+        body_elements(card)
+            .iter()
+            .position(find)
+            .unwrap_or_else(|| panic!("{what} missing from card: {card}"))
+    }
+
+    /// The control row's body index: the `column_set` carrying 「🔄 重新读取」.
+    fn controls_index(card: &serde_json::Value) -> usize {
+        body_index(card, "viewer control row", |element| {
+            element["tag"] == "column_set"
+                && card_buttons(element)
+                    .iter()
+                    .any(|button| button["text"]["content"] == "🔄 重新读取")
+        })
+    }
+
     /// Whether the card carries the shared pager — any page-targeting button.
     fn has_pager(card: &serde_json::Value) -> bool {
         card_buttons(card)
@@ -2347,6 +2377,238 @@ mod tests {
         assert_eq!(out["value"]["dir"], expected_parent);
         assert_eq!(out["value"]["chat_id"], "chat_1");
         assert_eq!(out["value"]["thread_id"], "chat_1");
+    }
+
+    /// #1261: Feishu folds a tall card on PC, so every lane's control row sits
+    /// before its preview rather than after it. The binary lane has no preview;
+    /// its tracking line stays below the controls. Each lane's fixture names a
+    /// distinct preview shape so the index check cannot pass on the wrong
+    /// markdown element.
+    #[test]
+    fn viewer_controls_precede_the_preview_in_every_lane() {
+        let assert_before_preview =
+            |card: &serde_json::Value, what: &str, find: &dyn Fn(&serde_json::Value) -> bool| {
+                let controls = controls_index(card);
+                let preview = body_index(card, what, find);
+                assert!(
+                    controls < preview,
+                    "{what}: controls at {controls}, preview at {preview}: {card}"
+                );
+            };
+
+        let text_source = build_viewer_card(
+            &key(),
+            view(
+                "/tmp/proj/main.rs",
+                ViewerKind::Text,
+                Some("rs"),
+                "fn main() {}\n",
+            ),
+        );
+        assert_eq!(preview_blocks(&text_source).len(), 1);
+        let source_block = preview_blocks(&text_source)[0];
+        assert_before_preview(&text_source, "text source preview", &|e| {
+            e["content"] == source_block
+        });
+
+        let mut rendered_view = view(
+            "/tmp/proj/notes.md",
+            ViewerKind::Text,
+            Some("md"),
+            "# heading\n\nbody line\n",
+        );
+        rendered_view.view = Some(ViewerView::Rendered);
+        let text_rendered = build_viewer_card(&key(), rendered_view);
+        assert_before_preview(&text_rendered, "rendered preview", &|e| {
+            e["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("body line"))
+        });
+
+        let table = build_viewer_card(
+            &key(),
+            view(
+                "/tmp/proj/people.csv",
+                ViewerKind::Delimited,
+                Some("csv"),
+                "name,age\nann,3\n",
+            ),
+        );
+        assert_before_preview(&table, "table preview", &|e| {
+            e["content"]
+                .as_str()
+                .is_some_and(|content| content.starts_with("| name | age |"))
+        });
+
+        let image = build_viewer_card(
+            &key(),
+            with_lane(
+                view("/tmp/proj/shot.png", ViewerKind::Image, Some("png"), ""),
+                "image/png",
+                "shot.png",
+                2048,
+                FileDelivery::Embedded {
+                    image_key: "img_v2_shot".into(),
+                },
+            ),
+        );
+        assert_before_preview(&image, "image preview", &|e| e["tag"] == "img");
+
+        let binary = build_viewer_card(
+            &key(),
+            with_lane(
+                view("/tmp/proj/archive.zip", ViewerKind::Binary, Some("zip"), ""),
+                "application/zip",
+                "archive.zip",
+                3_145_728,
+                FileDelivery::SentAsFile,
+            ),
+        );
+        assert!(preview_blocks(&binary).is_empty(), "binary has no preview block");
+        let controls = controls_index(&binary);
+        let tail = body_index(&binary, "binary tracking line", |e| {
+            e["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("📎 archive.zip"))
+        });
+        assert!(
+            controls < tail,
+            "binary: controls at {controls}, tail at {tail}: {binary}"
+        );
+    }
+
+    /// #1261: the pager moves with the control row, ahead of the paged preview,
+    /// as its own element so the serialized card keeps the same bytes.
+    #[test]
+    fn viewer_pager_leads_the_paged_preview() {
+        let body: String = (0..8_000)
+            .map(|i| format!("line {i}: {}\n", "y".repeat(64)))
+            .collect();
+        let card = build_viewer_card(&key(), view("/tmp/big.txt", ViewerKind::Text, Some("txt"), &body));
+        assert!(has_pager(&card), "the fixture pages");
+        let controls = controls_index(&card);
+        let pager = body_index(&card, "pager", |e| {
+            e["tag"] == "column_set"
+                && card_buttons(e)
+                    .iter()
+                    .any(|button| button["value"]["op"] == "page")
+        });
+        let block = preview_blocks(&card)[0];
+        let preview = body_index(&card, "paged preview", |e| e["content"] == block);
+        assert!(
+            controls < pager && pager < preview,
+            "controls {controls}, pager {pager}, preview {preview}: {card}"
+        );
+    }
+
+    /// #1261: the naming block stays first and every note describing the
+    /// preview — truncation, table cut, change notice, lane line — stays after
+    /// it.
+    #[test]
+    fn viewer_tail_notes_stay_below_the_preview() {
+        let mut viewer = with_lane(
+            view(
+                "/tmp/proj/notes.txt",
+                ViewerKind::Text,
+                Some("txt"),
+                "line one\nline two\n",
+            ),
+            "text/plain",
+            "notes.txt",
+            18,
+            FileDelivery::SentAsFile,
+        );
+        viewer.truncated = true;
+        viewer.notice = Some(PAGE_CONTENT_CHANGED_NOTE);
+        let card = build_viewer_card(&key(), viewer);
+        assert_eq!(body_elements(&card)[0]["tag"], "markdown");
+        assert!(
+            body_elements(&card)[0]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("**文件**")),
+            "the naming block is the first element: {card}"
+        );
+        let controls = controls_index(&card);
+        let block = preview_blocks(&card)[0];
+        let preview = body_index(&card, "text preview", |e| e["content"] == block);
+        let truncated = body_index(&card, "truncation note", |e| {
+            e["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("预览已截断"))
+        });
+        let notice = body_index(&card, "change notice", |e| {
+            e["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("文件在打开后已变化"))
+        });
+        let lane = body_index(&card, "lane line", |e| {
+            e["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("📎 notes.txt"))
+        });
+        assert!(controls < preview, "controls lead the preview: {card}");
+        assert!(
+            preview < truncated && truncated < notice && notice < lane,
+            "tail notes stay below the preview in order: {card}"
+        );
+
+        let csv = format!(
+            "h1,h2\n{}",
+            (0..=MAX_TABLE_ROWS)
+                .map(|i| format!("r{i},v{i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let table = build_viewer_card(
+            &key(),
+            view("/tmp/proj/many.csv", ViewerKind::Delimited, Some("csv"), &csv),
+        );
+        let controls = controls_index(&table);
+        let preview = body_index(&table, "table preview", |e| {
+            e["content"]
+                .as_str()
+                .is_some_and(|content| content.starts_with("| h1 | h2 |"))
+        });
+        let cut = body_index(&table, "table cut note", |e| {
+            e["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("后续行未显示"))
+        });
+        assert!(
+            controls < preview && preview < cut,
+            "the table cut note stays below the table: {table}"
+        );
+    }
+
+    /// #1261: the failure card already put its explanation before its button
+    /// row; that order is the same shape the viewer now uses.
+    #[test]
+    fn viewer_failure_card_keeps_its_message_before_controls() {
+        let card = build_viewer_failure_card(
+            &key(),
+            "/tmp/proj/a.txt",
+            "文件已不可读",
+            Some(BrowseView {
+                dir: "/tmp/proj",
+                show_hidden: false,
+                keyword: "",
+                page: 1,
+            }),
+        );
+        let elements = body_elements(&card);
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0]["tag"], "markdown");
+        assert!(
+            elements[0]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("文件已不可读"))
+        );
+        assert_eq!(elements[1]["tag"], "column_set");
+        assert!(
+            card_buttons(&card)
+                .iter()
+                .any(|button| button["text"]["content"] == "← 返回目录")
+        );
     }
 
     /// ADR-0083 §4 (amended #771): the scope is a privacy hint carried by the
