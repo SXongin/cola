@@ -104,6 +104,33 @@ pub(crate) async fn wait_for_card_update_within(
     .unwrap_or_else(|_| panic!("card never reached {label}"));
 }
 
+/// Wait until `prompts` records `expected` submissions; on timeout name the
+/// submissions seen and the Platform's texts and cards, so a refused or
+/// misrouted message is visible instead of a bare deadline panic.
+pub(crate) async fn wait_for_prompt_count(
+    prompts: &Arc<tokio::sync::Mutex<Vec<String>>>,
+    expected: usize,
+    platform: &RecordingPlatform,
+) {
+    let wait = async {
+        loop {
+            if prompts.lock().await.len() >= expected {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    if tokio::time::timeout(SETTLE_DEADLINE, wait).await.is_err() {
+        let prompts = prompts.lock().await.clone();
+        let texts = platform.texts().await;
+        let cards = platform.replied_cards().await;
+        panic!(
+            "timed out after {SETTLE_DEADLINE:?} waiting until {expected} prompts reach the model; \
+             prompts received: {prompts:?}; platform texts: {texts:?}; replied cards: {cards:?}"
+        );
+    }
+}
+
 /// Wait until `backend` has served `session_id`'s transcript at least `n`
 /// times — the proof-of-pass for a test whose flow (a restarted process's
 /// Session Sync, the reap) reads a session the test itself never drives.
