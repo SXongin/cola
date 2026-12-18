@@ -7,8 +7,9 @@
 
 mod config;
 
-use std::io::IsTerminal;
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -24,12 +25,87 @@ use crate::preflight::{PreflightReport, render_preflight};
 
 pub(crate) use config::{ConfigState, ScaffoldOutcome};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The standard streams `cola setup` writes progress to and reads prompts from.
+/// Cloning shares the same buffers and input cursor so async paths and the
+/// prompt closure see one stream.
+#[derive(Clone)]
+pub(crate) struct CliIo {
+    stdin: Arc<Mutex<Box<dyn BufRead + Send>>>,
+    stdout: Arc<Mutex<Box<dyn Write + Send>>>,
+    stderr: Arc<Mutex<Box<dyn Write + Send>>>,
+}
+
+impl CliIo {
+    pub(crate) fn stdio() -> Self {
+        // One shared reader keeps buffered prompt input ordered within a setup run.
+        Self::new(
+            Box::new(std::io::BufReader::new(std::io::stdin())),
+            Box::new(std::io::stdout()),
+            Box::new(std::io::stderr()),
+        )
+    }
+
+    pub(crate) fn new(
+        stdin: Box<dyn BufRead + Send>,
+        stdout: Box<dyn Write + Send>,
+        stderr: Box<dyn Write + Send>,
+    ) -> Self {
+        Self {
+            stdin: Arc::new(Mutex::new(stdin)),
+            stdout: Arc::new(Mutex::new(stdout)),
+            stderr: Arc::new(Mutex::new(stderr)),
+        }
+    }
+
+    fn write_line(stream: &Mutex<Box<dyn Write + Send>>, message: &str) {
+        let mut writer = stream.lock().unwrap();
+        writeln!(writer, "{message}").expect("write CLI output");
+    }
+
+    fn stdout_line(&self, message: &str) {
+        Self::write_line(&self.stdout, message);
+    }
+
+    fn stderr_line(&self, message: &str) {
+        Self::write_line(&self.stderr, message);
+    }
+
+    /// Ask a `[y/N]` question on stderr in JSON mode (stdout otherwise) so the
+    /// JSON document on stdout stays parseable.
+    fn confirm(&self, prompt: &str, json: bool) -> anyhow::Result<bool> {
+        let mut input = self.stdin.lock().unwrap();
+        let stream = if json { &self.stderr } else { &self.stdout };
+        let mut output = stream.lock().unwrap();
+        crate::confirm_from(prompt, &mut **output, &mut **input)
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct SetupPaths {
     pub config_path: PathBuf,
     pub home: PathBuf,
     json: bool,
+    io: CliIo,
 }
+
+impl std::fmt::Debug for SetupPaths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupPaths")
+            .field("config_path", &self.config_path)
+            .field("home", &self.home)
+            .field("json", &self.json)
+            .finish()
+    }
+}
+
+impl PartialEq for SetupPaths {
+    /// Resolved location and output mode identify the paths; the streams are runtime I/O.
+    fn eq(&self, other: &Self) -> bool {
+        self.config_path == other.config_path && self.home == other.home && self.json == other.json
+    }
+}
+
+impl Eq for SetupPaths {}
 
 impl SetupPaths {
     pub(crate) fn from_env(explicit: Option<&str>) -> Self {
@@ -39,6 +115,7 @@ impl SetupPaths {
             config_path: config::resolve_write_path(explicit, &cwd, &home),
             home,
             json: false,
+            io: CliIo::stdio(),
         }
     }
 
@@ -47,6 +124,7 @@ impl SetupPaths {
             config_path,
             home,
             json: false,
+            io: CliIo::stdio(),
         }
     }
 
@@ -57,9 +135,9 @@ impl SetupPaths {
 
     fn out(&self, message: impl AsRef<str>) {
         if self.json {
-            eprintln!("{}", message.as_ref());
+            self.io.stderr_line(message.as_ref());
         } else {
-            println!("{}", message.as_ref());
+            self.io.stdout_line(message.as_ref());
         }
     }
 }
@@ -278,25 +356,33 @@ pub(crate) async fn run_cli(
     let paths = SetupPaths::from_env(explicit).with_json(json);
     let transport = ReqwestTransport::new()?;
     let readback = LiveReadback;
-    let mut confirm_host = |prompt: &str| {
-        if json {
-            crate::confirm_stderr(prompt)
-        } else {
-            crate::confirm(prompt)
-        }
-    };
     let runtime = SetupRuntime {
         transport: &transport,
         readback: &readback,
         probe,
     };
+    run_cli_with(paths, interactive, choice, include_optional, &runtime).await
+}
+
+/// The CLI entry seam: drive one setup run over the injected runtime, writing
+/// the JSON document to stdout while progress and prompts go to stderr.
+pub(crate) async fn run_cli_with(
+    paths: SetupPaths,
+    interactive: bool,
+    choice: SetupChoice,
+    include_optional: bool,
+    runtime: &SetupRuntime<'_>,
+) -> anyhow::Result<()> {
+    let json = paths.json;
     let config_path = paths.config_path.clone();
+    let io = paths.io.clone();
+    let mut confirm_host = |prompt: &str| io.confirm(prompt, json);
     let outcome = perform_setup_with_choice(
         paths,
         interactive,
         choice,
         include_optional,
-        &runtime,
+        runtime,
         &mut confirm_host,
     )
     .await;
@@ -305,20 +391,18 @@ pub(crate) async fn run_cli(
         Err(error) => {
             if json {
                 let refusal = error.downcast_ref::<SetupRefusal>();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&setup_error_json(
-                        &error.to_string(),
-                        &config_path,
-                        refusal
-                    ))?
-                );
+                let envelope = serde_json::to_string_pretty(&setup_error_json(
+                    &error.to_string(),
+                    &config_path,
+                    refusal,
+                ))?;
+                io.stdout_line(&envelope);
             }
             return Err(error);
         }
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&setup_json(&outcome))?);
+        io.stdout_line(&serde_json::to_string_pretty(&setup_json(&outcome))?);
     }
     require_ready_or_report(outcome).map(|_| ())
 }

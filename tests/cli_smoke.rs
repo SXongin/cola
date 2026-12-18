@@ -9,6 +9,12 @@
 
 use std::process::Command;
 
+fn parse_json_document(stdout: &str, command: &str) -> serde_json::Value {
+    serde_json::from_str(stdout).unwrap_or_else(|error| {
+        panic!("{command} --json stdout must be one JSON document: {error}\n{stdout}")
+    })
+}
+
 /// Run the built `cola` binary and return `(success, stdout, stderr)`.
 fn run(args: &[&str]) -> (bool, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_cola"))
@@ -287,4 +293,48 @@ fn claim_reset_anchors_a_relative_access_file_at_the_config_dir_from_any_cwd() {
         stdout.contains("已是未认领"),
         "the later cwd sees the same config-dir file unclaimed: {stdout}"
     );
+}
+
+/// Ticket #1412: `doctor --json` stdout is one JSON document, so a failing
+/// check cannot contaminate the machine-readable output with text.
+#[test]
+fn doctor_json_stdout_is_one_json_document() {
+    let (ok, stdout, stderr) = run(&[
+        "--config",
+        "/nonexistent/cola.toml",
+        "doctor",
+        "--json",
+        "--no-turn-check",
+    ]);
+    assert!(
+        !ok,
+        "a failing doctor must exit non-zero; stdout: {stdout}\nstderr: {stderr}"
+    );
+    let value = parse_json_document(&stdout, "doctor");
+    assert_eq!(value["ready"], false, "{value}");
+    assert!(value["checks"].is_array(), "{value}");
+}
+
+/// Ticket #1412: a malformed-config refusal still emits the structured error
+/// envelope on stdout and exits non-zero, while the actionable error stays on
+/// stderr.
+#[test]
+fn setup_json_malformed_config_emits_one_error_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cola.toml");
+    std::fs::write(&path, "[feishu\napp_id = ???\n").unwrap();
+    let config = path.to_str().unwrap();
+    let (ok, stdout, stderr) = run(&["--config", config, "setup", "--json"]);
+    assert!(
+        !ok,
+        "malformed config must exit non-zero; stdout: {stdout}\nstderr: {stderr}"
+    );
+    let value = parse_json_document(&stdout, "setup");
+    assert_eq!(value["config_path"], config);
+    assert_eq!(value["feishu_app"]["ready"], false, "{value}");
+    assert!(
+        value["error"].as_str().unwrap().contains("cola config validate"),
+        "{value}"
+    );
+    assert!(stderr.contains("cola config validate"), "{stderr}");
 }
