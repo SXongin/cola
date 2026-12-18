@@ -826,9 +826,12 @@ async fn a_bang_prefixed_message_runs_the_remainder_as_a_terminal_command() {
 /// only) and a `!` anywhere else stay prose and reach the model as before.
 #[tokio::test]
 async fn bang_alone_bang_space_and_a_mid_message_bang_stay_prose() {
-    let _wd = test_work_dir();
     let state = tempfile::tempdir().unwrap();
-    let cfg = test_config(&state.path().join("sessions.json"));
+    let mut cfg = test_config(&state.path().join("sessions.json"));
+    // The session is created at the default directory and then prompted again:
+    // pin it to a real fixture path, never the process-wide cwd parallel tests
+    // move with `test_work_dir`.
+    cfg.bridge.work_dir = Some(fixture_work_dir());
     let backend = MockBackend::new(realistic_parts());
     let prompts = backend.prompt_calls.clone();
     let (app, platform) = build_app(cfg, backend).await;
@@ -841,11 +844,7 @@ async fn bang_alone_bang_space_and_a_mid_message_bang_stay_prose() {
     ] {
         send_command(&app, text, message_id).await;
     }
-    wait_for(
-        "every non-qualifying message reaches the model verbatim",
-        || async { (prompts.lock().await.len() >= 4).then_some(()) },
-    )
-    .await;
+    wait_for_prompt_count(&prompts, 4, &platform).await;
 
     let terminal_cards = platform
         .replied_cards()
