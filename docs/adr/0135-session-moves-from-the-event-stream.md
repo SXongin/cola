@@ -20,7 +20,10 @@ may have been missed while disconnected.
    `/api/event` inside the V2 strategy: `session.moved` records a pending
    `(session_id, directory)` update, and an established stream ending bumps a
    monotonic reconnect epoch (retries that never established a connection do
-   not). No other event type is consumed by Session Sync.
+   not). The backend owns that epoch across strategy replacements and advances
+   it on reconnect, and dropping a strategy closes its open stream promptly
+   through a shutdown channel. No other event type is consumed by Session
+   Sync.
 2. **The stream stays additive over polled truth.** Pending moves are drained
    once on the next Session Sync pass — an unmapped session id is a no-op —
    and an epoch change makes that pass reconcile every mapped session through

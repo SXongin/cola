@@ -63,8 +63,8 @@ mod tests;
 
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::backend::{
     BackgroundTask, ChildEvidence, ChildRuntime, PromptSkill, SessionTranscript, ShellRuntime, SkillInfo,
@@ -1282,11 +1282,11 @@ impl GenerationStrategy for V2Strategy {
 }
 
 impl V2Strategy {
-    /// A fresh strategy, with an empty live-progress cache (the reader starts
-    /// lazily on the first transcript read) and no cached job rows.
-    pub(crate) fn new() -> Self {
+    /// A fresh strategy continuing the backend's shared event-stream epoch, so
+    /// a reconnect that replaces the strategy keeps the clock monotonic.
+    pub(crate) fn with_epoch(reconnect_epoch: Arc<AtomicU64>) -> Self {
         Self {
-            progress: progress::Progress::new(),
+            progress: progress::Progress::with_epoch(reconnect_epoch),
             reads: AtomicU64::new(0),
             jobs: Mutex::new(HashMap::new()),
         }

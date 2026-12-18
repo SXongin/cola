@@ -8,6 +8,7 @@
 //! response decoders; V1's lives under [`crate::opencode::v1`], and deleting
 //! that module is V1 retirement.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::backend::{ChildEvidence, PromptSkill, SessionTranscript, SkillInfo, TaskRuntime};
@@ -48,6 +49,9 @@ pub struct OpenCodeBackend {
     /// swaps this arm without dropping a backend handle, so it lives behind a
     /// lock shared across clones.
     strategy: Arc<RwLock<Arc<dyn GenerationStrategy>>>,
+    /// The monotonic event-stream reconnect epoch shared by every V2 strategy
+    /// this backend builds, so a strategy replacement never resets the clock.
+    event_stream_epoch: Arc<AtomicU64>,
     /// The pid of the attached server, when the attach path knew it — the
     /// neutral identity token the reconnect loop compares to notice a
     /// replacement on the same port (a new generation or password). Shared
@@ -93,6 +97,7 @@ impl Clone for OpenCodeBackend {
             username: self.username.clone(),
             model: self.model.clone(),
             strategy: Arc::clone(&self.strategy),
+            event_stream_epoch: Arc::clone(&self.event_stream_epoch),
             attached_pid: Arc::clone(&self.attached_pid),
             multi_server: Arc::clone(&self.multi_server),
             tasks: self.tasks.clone(),
@@ -222,11 +227,13 @@ impl OpenCodeBackend {
         settings: OpenCodeConfig,
         layout: StateLayout,
     ) -> Self {
+        let event_stream_epoch = Arc::new(AtomicU64::new(0));
         Self {
             transport: Transport::new(username, password, base_url),
             username: username.map(str::to_string),
             model: model.and_then(parse_model),
-            strategy: Arc::new(RwLock::new(generation.strategy())),
+            strategy: Arc::new(RwLock::new(generation.strategy(Arc::clone(&event_stream_epoch)))),
+            event_stream_epoch,
             attached_pid: Arc::new(RwLock::new(attached_pid)),
             multi_server: Arc::new(Mutex::new(None)),
             tasks,
@@ -275,7 +282,11 @@ impl OpenCodeBackend {
             Some(server) => {
                 self.transport
                     .repoint(&server.url, &server.password, Some(&server.username));
-                let strategy = server.generation.strategy();
+                // A reconnect is a stream discontinuity: advance the shared
+                // epoch so Session Sync reconciles even if the new strategy
+                // replaces an old reader before its stream ends.
+                self.event_stream_epoch.fetch_add(1, Ordering::SeqCst);
+                let strategy = server.generation.strategy(Arc::clone(&self.event_stream_epoch));
                 let capabilities = strategy.capabilities();
                 *self
                     .strategy
