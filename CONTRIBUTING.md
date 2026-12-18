@@ -184,8 +184,9 @@ login the repo already uses — and it writes nothing:
    before the first job starts and the gap between rerun attempts are excluded;
    a job acquired late still widens the span by its own start, which is why
    that number is reported but not bounded. Cancelled runs and runs
-   without an executed `Test` leg (docs-only, draft, `release/*`) are excluded,
-   so the wall reported is the one a code PR pays.
+   without an executed test step (docs-only, draft; neither a `Test` leg nor
+   the `Coverage` job ran) are excluded, so the wall reported is the one a code
+   PR pays.
 3. **Commit mix and module growth** — the `fix` and `feat` shares of the commits
    since the window start, and every production module over 2,000 lines as
    `check-structure` counts them.
@@ -338,7 +339,8 @@ exactly as GitHub reports them:
 managed daemon refuses an elevated token, and hosted Windows runners are
 elevated. Each test asserts its daemon, listener,
 proxy children and temp home are gone before it returns; the CI step re-checks
-the marker after the process exits.
+the marker after the process exits. On ordinary PRs only the Linux leg runs;
+macOS and Windows run on the `release/*` PR (ADR-0134).
 
 ## Pull request rules
 
@@ -409,12 +411,12 @@ the marker after the process exits.
    is the ADR-0033 exception, and a spec-recorded merge grant is the other).
 6. **Open it as a draft, and flip it to ready when the code is final.** A draft
    PR runs only the cheap jobs — `Classify`, `Format`, `Dependency audit`,
-   `Docs drift`; `Check`, `Coverage`, the live suites and both `Test` legs skip
-   until the PR is marked **ready for review**, which is the event that spends
-   the full suite once instead of once per push. The local loop (see
-   *Verification loop*) already covers Linux, so the expensive half is exactly
-   the part CI adds: the other platforms, the instrumented run, the live
-   contracts and the dependency audit.
+   `Docs drift`; `Check`, `Coverage` and the live suites skip until the PR is
+   marked **ready for review**, which is the event that spends the full suite
+   once instead of once per push. The local loop (see *Verification loop*)
+   already covers Linux, so the expensive half CI adds on a ready PR is the
+   instrumented run, the live contracts and the dependency audit; the macOS and
+   Windows tests run on the `release/*` PR instead (ADR-0134).
 
    A skipped check reports success, so **a draft's green required set means
    "nothing ran yet"**, not "it passed". Mark ready only when the local loop is
@@ -430,22 +432,30 @@ Both live contract suites run in the one `Live OpenCode` job: they need
 different pinned binaries but the same compiled test binary, so two jobs built
 the crate twice to run a handful of `#[ignore]` tests.
 
-A hosted runner pool can starve: GitHub queues the job, then gives up after ~15
-minutes with "The job was not acquired by Runner of type hosted" (2026-11-04,
-macOS arm64: 0 of 90 jobs before the window, 31 of 37 during it, 0 of 5 after).
-The answer is a **re-run**, never a platform dropped from the required set —
-the same rule has to hold for Windows and Linux, or the gate erodes one outage
-at a time (ADR-0099). Cutting the cost of a run is a separate, welcome
-question: fewer jobs, and less duplicated compile per job.
+macOS and Windows tests run on the `release/*` PR, not on ordinary PRs
+(ADR-0134, superseding ADR-0099): a platform regression is caught before the
+tag, while ordinary PRs and pushes to `main` stay on Linux. The `Test` matrix
+still dispatches both required contexts everywhere, but outside a `release/*`
+PR `runs-on` selects `ubuntu-latest` and every step skips — the check reports
+success without acquiring a macOS/Windows runner. The release PR runs the real
+`cargo test --workspace --locked` on both platforms, so a red leg blocks the
+merge (`main: CI` has no bypass) and therefore the tag; `release.yml` repeats
+the tests on all three platforms before publishing as the backstop for a
+hand-pushed tag. A capacity event or flake on the release gate is met with the
+automatic single re-run in `cargo xtask release` (or `gh run rerun --failed`),
+never another platform drop.
 
-Release PRs (`release/*`) and docs-only PRs skip the code-dependent work
-(Format, Check, Coverage, the live suites, and the Test steps): a skipped job
-or step reports success, so the required checks still satisfy the `main: CI`
-ruleset and the PR stays mergeable without running the code-dependent gates.
-The Test job and all four live jobs still dispatch (idling for a few
-seconds) — a job-level skip leaves the matrix unexpanded or the required
-`Live V1`/`Live V2` checks unreported, and the advisory Codex checks
-missing, so only their steps are gated.
+Docs-only PRs skip the code-dependent work (Format, Check, Coverage, the live
+suites, and the Test steps): a skipped job or step reports success, so the
+required checks still satisfy the `main: CI` ruleset and the PR stays
+mergeable without running the code-dependent gates. Release PRs (`release/*`)
+skip Format, Check, Coverage and `Live OpenCode` because their diff is only the
+version bump, but they run the two platform `Test` legs and the three advisory
+`Live Codex` legs, so the release gate is the one place the non-Linux platforms
+run before the tag. The Test job and all the live jobs still dispatch (idling
+for a few seconds) — a job-level skip leaves the matrix unexpanded or the
+required checks unreported, and the advisory Codex checks missing, so only
+their steps are gated.
 `Dependency audit` and `Docs drift` always run: the two doc guards are not gated
 by `classify` precisely because a docs-only PR, which skips every code gate, is
 where the guide pair can drift and a citation can dangle.
@@ -645,13 +655,17 @@ The command is the whole process — do not hand-edit the version or tag by hand
 2. Bumps `Cargo.toml`/`Cargo.lock`, commits `chore(release): bump version to
    1.2.3` on a `release/1.2.3` branch and pushes it.
 3. Opens the PR and watches every check — the release cut is the one flow where
-   the advisory checks gate too. The PR skips the code-dependent jobs and the
-   automated review (the cut merges with the admin bypass), so what it waits on
-   is `Dependency audit` and `Docs drift`.
+   the advisory checks gate too. The PR skips `Format`, `Check`, `Coverage`,
+   `Live OpenCode` and the automated review (the cut merges with the admin
+   bypass), so what it waits on is the two platform `Test` legs
+   (`Test (macos-latest)` and `Test (windows-latest)`), the three advisory
+   `Live Codex` legs, `Dependency audit` and `Docs drift`. If the checks fail,
+   the command re-runs the failed workflow jobs once before reporting the
+   failure.
 4. Rebase-merges with the admin bypass once every check is green (the
    `main: review` ruleset requires a PR and one approval — the admin role
    bypasses both; the `main: CI` ruleset has no bypass, so the checks are
-   always enforced).
+   always enforced; a failing macOS or Windows test blocks the merge here).
 5. Pulls `main` and tags the **merged** commit `1.2.3`, then pushes the tag.
 
 Tags are strict semver **without** a `v` prefix and must match `Cargo.toml`'s
@@ -665,9 +679,12 @@ Re-running the command after a failure resumes from the state it finds (fresh
 cut, release branch before the merge, or merged cut with the tag missing); it
 never force-pushes and never moves a tag.
 
-`.github/workflows/release.yml` then builds all three platforms and attaches the
-binaries + `SHA256SUMS` to a GitHub release, then publishes the crate to
-crates.io as `colark`. The GitHub release runs first on purpose (ADR-0030): its
+`.github/workflows/release.yml` then builds all three platforms and runs the
+workspace tests on all three (`publish` needs both the build matrix and the
+test matrix — ADR-0134), attaches the binaries + `SHA256SUMS` to a GitHub
+release, then publishes the crate to crates.io as `colark`. Any platform build
+or test failure blocks both the GitHub Release and crates.io, including for a
+hand-pushed tag. The GitHub release runs first on purpose (ADR-0030): its
 assets are the self-update channel and must appear atomically, and a crates.io
 release cannot be revoked. Two operational rules follow:
 

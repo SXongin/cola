@@ -203,17 +203,20 @@ jobs:
     # compile of the crate before running a handful of `#[ignore]` tests, so
     # running both tiers in one job builds the crate once instead of twice
     # (measured 2026-11-04 on a green PR: the ubuntu job is 2.5 min and the
-    # windows one 6.2 min, almost none of which is the suite itself). It also
-    # leaves macOS one queued job instead of two, which is where the wall time
-    # actually goes.
+    # windows one 6.2 min, almost none of which is the suite itself).
+    #
+    # The Linux leg stays on ordinary PRs; the macOS and Windows legs run only
+    # on the `release/*` PR (ADR-0134). Ordinary runs still dispatch those
+    # matrix entries for their check names, on ubuntu with every step skipped,
+    # so no macOS/Windows runner is acquired.
     #
     # Windows runs tier-1 only: tier-2's managed daemon refuses an elevated
     # token and hosted Windows runners are elevated, so tier-2's steps skip
     # there. A step-level skip, never a job-level one, so the check still
     # reports under its matrix-expanded name.
     #
-    # Advisory (not part of the required ruleset); the docs-only and release/*
-    # skips gate the STEPS, like every other job here.
+    # Advisory (not part of the required ruleset); the docs-only and ordinary-PR
+    # gates apply to the STEPS, like every other job here.
     name: Live Codex (${{ matrix.os }})
     needs: classify
     if: always()
@@ -222,34 +225,49 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (matrix.os == 'ubuntu-latest' || (github.event_name == 'pull_request' && startsWith(github.head_ref || '', 'release/'))) && matrix.os || 'ubuntu-latest' }}
     steps:
       - if: >-
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          (github.event_name == 'pull_request' &&
+           startsWith(github.head_ref || '', 'release/')) ||
+          (matrix.os == 'ubuntu-latest' &&
+           needs.classify.outputs.draft != 'true' &&
+           needs.classify.outputs.heavy != 'false' &&
+           !startsWith(github.head_ref || '', 'release/'))
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - if: >-
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          (github.event_name == 'pull_request' &&
+           startsWith(github.head_ref || '', 'release/')) ||
+          (matrix.os == 'ubuntu-latest' &&
+           needs.classify.outputs.draft != 'true' &&
+           needs.classify.outputs.heavy != 'false' &&
+           !startsWith(github.head_ref || '', 'release/'))
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - if: >-
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          (github.event_name == 'pull_request' &&
+           startsWith(github.head_ref || '', 'release/')) ||
+          (matrix.os == 'ubuntu-latest' &&
+           needs.classify.outputs.draft != 'true' &&
+           needs.classify.outputs.heavy != 'false' &&
+           !startsWith(github.head_ref || '', 'release/'))
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - if: >-
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          (github.event_name == 'pull_request' &&
+           startsWith(github.head_ref || '', 'release/')) ||
+          (matrix.os == 'ubuntu-latest' &&
+           needs.classify.outputs.draft != 'true' &&
+           needs.classify.outputs.heavy != 'false' &&
+           !startsWith(github.head_ref || '', 'release/'))
         uses: ./.github/actions/install-codex
       - if: >-
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          (github.event_name == 'pull_request' &&
+           startsWith(github.head_ref || '', 'release/')) ||
+          (matrix.os == 'ubuntu-latest' &&
+           needs.classify.outputs.draft != 'true' &&
+           needs.classify.outputs.heavy != 'false' &&
+           !startsWith(github.head_ref || '', 'release/'))
         name: Live Codex tier-1 suite
         env:
           COLA_LIVE_CODEX_PID_FILE: ${{ runner.temp }}/codex-live-tier1-pids.txt
@@ -261,9 +279,14 @@ jobs:
       # before failing a pid or a path.
       - if: >-
           always() &&
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          (
+            (github.event_name == 'pull_request' &&
+             startsWith(github.head_ref || '', 'release/')) ||
+            (matrix.os == 'ubuntu-latest' &&
+             needs.classify.outputs.draft != 'true' &&
+             needs.classify.outputs.heavy != 'false' &&
+             !startsWith(github.head_ref || '', 'release/'))
+          )
         name: No live Codex process or runtime path left behind
         shell: bash
         env:
@@ -280,9 +303,14 @@ jobs:
       # so it cannot shadow the release asset `codex` that tier-1 just used.
       - if: >-
           matrix.os != 'windows-latest' &&
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          (
+            (github.event_name == 'pull_request' &&
+             startsWith(github.head_ref || '', 'release/')) ||
+            (matrix.os == 'ubuntu-latest' &&
+             needs.classify.outputs.draft != 'true' &&
+             needs.classify.outputs.heavy != 'false' &&
+             !startsWith(github.head_ref || '', 'release/'))
+          )
         name: Install the npm Codex package for tier-2
         id: codex-npm
         shell: bash
@@ -310,9 +338,14 @@ jobs:
           echo "bin=$shim" >> "$GITHUB_OUTPUT"
       - if: >-
           matrix.os != 'windows-latest' &&
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          (
+            (github.event_name == 'pull_request' &&
+             startsWith(github.head_ref || '', 'release/')) ||
+            (matrix.os == 'ubuntu-latest' &&
+             needs.classify.outputs.draft != 'true' &&
+             needs.classify.outputs.heavy != 'false' &&
+             !startsWith(github.head_ref || '', 'release/'))
+          )
         name: Live Codex tier-2 suite
         env:
           COLA_LIVE_CODEX_PID_FILE: ${{ runner.temp }}/codex-live-tier2-pids.txt
@@ -321,9 +354,14 @@ jobs:
       - if: >-
           always() &&
           matrix.os != 'windows-latest' &&
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          (
+            (github.event_name == 'pull_request' &&
+             startsWith(github.head_ref || '', 'release/')) ||
+            (matrix.os == 'ubuntu-latest' &&
+             needs.classify.outputs.draft != 'true' &&
+             needs.classify.outputs.heavy != 'false' &&
+             !startsWith(github.head_ref || '', 'release/'))
+          )
         name: No live Codex daemon or runtime path left behind
         shell: bash
         env:
@@ -331,26 +369,18 @@ jobs:
         run: bash .github/scripts/check-live-codex-cleanup.sh tier-2
 
   test:
-    # Compile + test on both non-Linux platforms: each catches quirks the
-    # `Coverage` job (Linux) cannot show, and full release builds run on all
-    # three in release.yml.
+    # Non-Linux platform tests run only on the `release/*` PR that carries the
+    # release bump (ADR-0134, superseding ADR-0099). Ordinary PRs, docs-only
+    # PRs, drafts and `main` pushes still dispatch both matrix legs under their
+    # required names so the `main: CI` ruleset is unchanged, but `runs-on`
+    # selects ubuntu and every step skips: no macOS/Windows runner is acquired.
     #
-    # Both legs are required even though a starved runner pool can hold a PR
-    # for ~15 minutes and then cancel the job. A capacity event is met by a
-    # re-run, never by demoting a platform out of the gate: the same rule has
-    # to hold for Windows and Linux, or the gate erodes one outage at a time
-    # (ADR-0099, which supersedes ADR-0097's 2026-11-04 response to a
-    # three-hour macOS shortage — 0 of 90 macOS jobs starved before it, 31 of
-    # 37 during it, 0 of 5 after).
+    # The release PR cannot merge while either platform leg is red
+    # (`main: CI` has no bypass), and `cargo xtask release` tags only after the
+    # merge, so a failing platform test blocks the tag. `release.yml` repeats
+    # the platform tests before publishing as the backstop for a hand-pushed
+    # tag.
     #
-    # The docs-only and release/* skips gate the STEPS, not the job: a
-    # job-level skip leaves the matrix unexpanded (`Test (${{ matrix.os }})`),
-    # so the required `Test (…)` checks never report and the PR is blocked. A
-    # dispatched job with skipped steps reports success under the expanded
-    # names instead.
-    name: Test (${{ matrix.os }})
-    needs: classify
-    if: always()
     # Bounded on purpose: `cargo test` has no per-test timeout, so one wedged
     # test (a deadlock, a runner that stops making progress) hangs the job
     # silently — GitHub serves no logs while a job is in progress — until the
@@ -358,34 +388,38 @@ jobs:
     # minutes with no output while the same commit's macOS finished in 6. 30
     # minutes is ~4x the slowest observed run (7m47s) and turns that failure
     # from a silent hang into a red check with the partial log.
+    #
+    # The steps, not the job, are gated: a job-level skip leaves the matrix
+    # unexpanded (`Test (${{ matrix.os }})`), so the required `Test (…)` checks
+    # never report and the PR is blocked. A dispatched job with skipped steps
+    # reports success under the expanded names instead.
+    name: Test (${{ matrix.os }})
+    needs: classify
+    if: always()
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (github.event_name == 'pull_request' && startsWith(github.head_ref || '', 'release/')) && matrix.os || 'ubuntu-latest' }}
     steps:
       - if: >-
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          github.event_name == 'pull_request' &&
+          startsWith(github.head_ref || '', 'release/')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - if: >-
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          github.event_name == 'pull_request' &&
+          startsWith(github.head_ref || '', 'release/')
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - if: >-
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          github.event_name == 'pull_request' &&
+          startsWith(github.head_ref || '', 'release/')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - if: >-
-          needs.classify.outputs.draft != 'true' &&
-          needs.classify.outputs.heavy != 'false' &&
-          !startsWith(github.head_ref || '', 'release/')
+          github.event_name == 'pull_request' &&
+          startsWith(github.head_ref || '', 'release/')
         run: cargo test --workspace --locked
 
   docs-drift:

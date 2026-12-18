@@ -1,5 +1,10 @@
 # A capacity event is not a platform decision
 
+Status: superseded by ADR-0134
+
+> **Superseded by ADR-0134**: the macOS and Windows test legs now run on the
+> `release/*` PR and in `release.yml`, not on every pull request.
+
 ## Context
 
 On 2026-11-04, hosted macOS arm64 runners starved: jobs queued with an empty
