@@ -451,7 +451,14 @@ impl SessionsHandle {
         &self,
         locations: &[(String, String)],
     ) -> crate::error::Result<Vec<(String, String)>> {
-        self.store.lock().await.follow_locations(locations)
+        let result = self.store.lock().await.follow_locations(locations);
+        if result.as_ref().is_ok_and(|moved| !moved.is_empty()) {
+            // The cached list rows still carry the pre-move directories; drop
+            // the snapshot so the next discovery read sees the new location
+            // (issue #1392).
+            self.invalidate_cache().await;
+        }
+        result
     }
 
     /// Mutate the conversation's Pending Session and persist (ADR-0041).

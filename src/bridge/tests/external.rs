@@ -3091,6 +3091,14 @@ async fn session_sync_applies_event_moves_without_list_or_session_info() {
         .lock()
         .await
         .insert("ses_moved".into(), now_ms());
+    // Warm the shared list cache at the pre-move location: a move must drop
+    // it so discovery cannot adopt a stale row (review on #1430).
+    app.core.cached_session_list().await.unwrap();
+    assert_eq!(
+        list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the seed read warms the list cache once"
+    );
 
     spawn_sync(&app);
     wait_for("the event move reaches the mapping", || async {
@@ -3108,8 +3116,8 @@ async fn session_sync_applies_event_moves_without_list_or_session_info() {
 
     assert_eq!(
         list_calls.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "Session Sync never walks the full store list"
+        1,
+        "Session Sync never walks the full store list (only the seed cache read)"
     );
     assert!(
         info_calls.lock().await.is_empty(),
@@ -3120,6 +3128,60 @@ async fn session_sync_applies_event_moves_without_list_or_session_info() {
         app.sessions.lock().await.entry_for_session("ses_ghost").is_none(),
         "an unmapped session's move creates no mapping"
     );
+    app.core.cached_session_list().await.unwrap();
+    assert_eq!(
+        list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the mapping move invalidated the cached list"
+    );
+}
+
+/// Issue #1392: a hung `session_info` reconcile must not serialize N mapped
+/// sessions' timeouts into one long pass (review on #1430). All reads are in
+/// flight together, so the pass waits one read bound, not N.
+#[tokio::test]
+async fn session_sync_reconcile_bounds_hung_reads_to_one_timeout() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mock = MockBackend::new(realistic_parts());
+    mock.hang_session_info_reads(usize::MAX);
+    let (app, _platform) = build_app(cfg, mock).await;
+    for i in 0..8 {
+        let thread = format!("oc_hung_{i}");
+        let session = format!("ses_hung_{i}");
+        seed_entry(
+            &app,
+            crate::config::SessionEntry::new(
+                crate::config::ThreadKey::new(thread.clone(), thread),
+                &session,
+                "/work",
+            ),
+        )
+        .await;
+        app.external
+            .last_user_msg_epoch
+            .lock()
+            .await
+            .insert(session, now_ms());
+    }
+    app.external
+        .poll_interval_ms
+        .store(20, std::sync::atomic::Ordering::Relaxed);
+    app.external
+        .request_timeout_ms
+        .store(100, std::sync::atomic::Ordering::Relaxed);
+    let app_clone = app.clone();
+    tokio::spawn(async move {
+        let _ = app_clone.external.poll_loop(&app_clone.flow_handles()).await;
+    });
+
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        wait_for_first_poll_pass(&app.external.poll_passes, "the hung reconcile pass"),
+    )
+    .await
+    .expect("8 hung session_info reads must share one 100ms timeout, not serialize to 800ms");
 }
 
 /// Issue #1392: after the event-stream reconnect epoch changes, the next

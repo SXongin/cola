@@ -355,19 +355,24 @@ impl ExternalFlow {
                 .map(|entry| (entry.session_id.clone(), entry.directory.clone()))
                 .collect()
         };
+        let reads = mapped
+            .into_iter()
+            .filter(|(session_id, _)| !moved_from.contains_key(session_id))
+            .map(|(session_id, directory)| {
+                let backend = handles.backend.clone();
+                async move {
+                    let read = crate::bridge::bounded_call(
+                        "session sync location reconcile",
+                        read_timeout_ms,
+                        backend.session_info(&session_id, Some(directory.as_str())),
+                    )
+                    .await;
+                    (session_id, read)
+                }
+            });
+        let results = futures_util::future::join_all(reads).await;
         let mut locations = Vec::new();
-        for (session_id, directory) in mapped {
-            if moved_from.contains_key(&session_id) {
-                continue;
-            }
-            let read = crate::bridge::bounded_call(
-                "session sync location reconcile",
-                read_timeout_ms,
-                handles
-                    .backend
-                    .session_info(&session_id, Some(directory.as_str())),
-            )
-            .await;
+        for (session_id, read) in results {
             match read {
                 Some(Ok(info)) if !info.directory.is_empty() => {
                     locations.push((session_id, info.directory));
