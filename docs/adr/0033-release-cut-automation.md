@@ -1,5 +1,9 @@
 # The release cut is one command: manifest-first, PR through CI, tag on the merged commit
 
+> **Amended by ADR-0134**: the `release/*` PR runs the macOS and Windows test
+> legs (the ordinary PRs skip them), and `release.yml` runs the workspace tests
+> on all three platforms before publishing.
+
 Cutting a release used to be three manual steps — bump `Cargo.toml` in a PR,
 merge, then tag the merge and push the tag — usually executed by an agent
 following prose in `CONTRIBUTING.md`. It drifted: the `0.7.0` tag points at a

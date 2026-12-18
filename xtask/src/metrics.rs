@@ -40,10 +40,14 @@ const DIFF_CAP: u64 = 300;
 const MERGED_FETCH_LIMIT: usize = 2_000;
 
 /// The `Test` matrix job and the step that proves its work actually ran: a
-/// docs-only/draft/release run dispatches the job with every step skipped, so
-/// a job's timestamps alone do not make it a code run.
+/// docs-only/draft/ordinary-PR run dispatches the job with every step skipped
+/// (platform tests run only on `release/*` PRs, ADR-0134), so a job's
+/// timestamps alone do not make it a code run. A normal PR's code run is the
+/// `Coverage` job, whose executed instrumented-test step is the other witness.
 const TEST_JOB_PREFIX: &str = "Test (";
 const TEST_STEP: &str = "cargo test --workspace --locked";
+const COVERAGE_JOB: &str = "Coverage";
+const COVERAGE_STEP: &str = "cargo llvm-cov --workspace --locked";
 
 /// A module over this many production lines is the growth metric's target.
 const MODULE_CAP: usize = 2_000;
@@ -468,11 +472,12 @@ fn ci_wall(limit: usize) -> Result<WallReport, String> {
 }
 
 /// Fold one run's latest-attempt jobs into `report`, returning whether the run
-/// was a code run. A docs-only/draft/release run still dispatches the `Test`
-/// matrix with every step skipped; only an executed test step makes its wall
-/// part of the sample the charter's bound measures (ADR-0110's banner).
+/// was a code run. A docs-only/draft/ordinary-PR run still dispatches the
+/// `Test` matrix with every step skipped; only an executed test step (a real
+/// `Test` leg on a release PR, or the `Coverage` job on any code PR) makes its
+/// wall part of the sample the charter's bound measures (ADR-0110's banner).
 fn accumulate_wall(report: &mut WallReport, jobs: &[JobRow]) -> bool {
-    if !executed_test_leg(jobs) {
+    if !executed_code_run(jobs) {
         return false;
     }
     if let Some(wall) = job_span(jobs) {
@@ -480,6 +485,11 @@ fn accumulate_wall(report: &mut WallReport, jobs: &[JobRow]) -> bool {
     }
     for job in jobs {
         if job.conclusion.as_deref() == Some("cancelled") {
+            continue;
+        }
+        // A dispatched-but-skipped `Test` matrix entry is the required check
+        // reporting success on an ordinary PR, not a platform test sample.
+        if job.name.starts_with(TEST_JOB_PREFIX) && !executed_step(job, TEST_STEP, false) {
             continue;
         }
         report
@@ -491,13 +501,29 @@ fn accumulate_wall(report: &mut WallReport, jobs: &[JobRow]) -> bool {
     true
 }
 
-fn executed_test_leg(jobs: &[JobRow]) -> bool {
+fn executed_step(job: &JobRow, command: &str, prefix: bool) -> bool {
+    job.steps.iter().any(|step| {
+        let Some(name) = step.name.strip_prefix("Run ") else {
+            return false;
+        };
+        let matches = if prefix {
+            name.starts_with(command)
+        } else {
+            name == command
+        };
+        matches && step.conclusion.as_deref() != Some("skipped")
+    })
+}
+
+fn executed_code_run(jobs: &[JobRow]) -> bool {
     jobs.iter().any(|job| {
-        job.name.starts_with(TEST_JOB_PREFIX)
-            && job.steps.iter().any(|step| {
-                step.name.strip_prefix("Run ") == Some(TEST_STEP)
-                    && step.conclusion.as_deref() != Some("skipped")
-            })
+        if job.name == COVERAGE_JOB {
+            executed_step(job, COVERAGE_STEP, true)
+        } else if job.name.starts_with(TEST_JOB_PREFIX) {
+            executed_step(job, TEST_STEP, false)
+        } else {
+            false
+        }
     })
 }
 
@@ -622,7 +648,7 @@ fn wall_lines(report: &WallReport, requested: usize) -> Vec<String> {
         }
     }
     lines.push(format!(
-        "  excluded: {} cancelled, {} without an executed Test leg",
+        "  excluded: {} cancelled, {} without an executed test step",
         report.cancelled, report.no_code
     ));
     lines
@@ -880,8 +906,9 @@ mod tests {
             .expect("ci.yml exists");
         assert!(
             workflow.contains("name: Test (${{ matrix.os }})")
-                && workflow.contains(&format!("run: {TEST_STEP}")),
-            "the code-run detector keys on the `Test (` job and its `{TEST_STEP}` step"
+                && workflow.contains(&format!("run: {TEST_STEP}"))
+                && workflow.contains(&format!("run: {COVERAGE_STEP}")),
+            "the code-run detector keys on the `Test (` / `Coverage` jobs and their test steps"
         );
     }
 
@@ -904,7 +931,23 @@ mod tests {
                 },
             ],
         );
-        assert!(!executed_test_leg(&[job]));
+        assert!(!executed_code_run(&[job]));
+    }
+
+    #[test]
+    fn an_executed_coverage_step_makes_the_run_a_code_run() {
+        let job = job(
+            "Coverage",
+            1,
+            0,
+            300,
+            "success",
+            vec![StepRow {
+                name: format!("Run {COVERAGE_STEP} --lcov --output-path lcov.info"),
+                conclusion: Some("success".to_string()),
+            }],
+        );
+        assert!(executed_code_run(&[job]));
     }
 
     #[test]
@@ -920,7 +963,7 @@ mod tests {
                 conclusion: Some("failure".to_string()),
             }],
         );
-        assert!(executed_test_leg(&[job]));
+        assert!(executed_code_run(&[job]));
     }
 
     #[test]
@@ -1112,7 +1155,7 @@ mod tests {
         assert_eq!(job_span(&latest), Some(8 * 60));
 
         // (b) The `Test` leg's `cargo test` step executed, so this is a code run.
-        assert!(executed_test_leg(&latest));
+        assert!(executed_code_run(&latest));
 
         // (c) Timestamps survive `fromdateiso8601` and every job keeps its span.
         let test = latest

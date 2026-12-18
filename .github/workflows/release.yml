@@ -116,9 +116,19 @@ jobs:
             dist/*.zip
 
   test:
+    # Publication is gated on the workspace tests on every platform, not just
+    # the release build: a hand-pushed tag still runs this matrix, and a red
+    # macOS or Windows test blocks both the GitHub Release and crates.io
+    # (ADR-0134). The ordinary CI path already ran the same tests on the
+    # `release/*` PR before the tag was created.
     name: Test
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
