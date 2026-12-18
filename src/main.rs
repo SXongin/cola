@@ -552,16 +552,22 @@ fn confirm(prompt: &str) -> anyhow::Result<bool> {
     confirm_on(prompt, &mut std::io::stdout())
 }
 
-/// Prompt on stderr so `cola setup --json` keeps stdout a single JSON document.
-pub(crate) fn confirm_stderr(prompt: &str) -> anyhow::Result<bool> {
-    confirm_on(prompt, &mut std::io::stderr())
+fn confirm_on(prompt: &str, output: &mut dyn std::io::Write) -> anyhow::Result<bool> {
+    let stdin = std::io::stdin();
+    confirm_from(prompt, output, &mut stdin.lock())
 }
 
-fn confirm_on(prompt: &str, output: &mut dyn std::io::Write) -> anyhow::Result<bool> {
+/// Flush a `[y/N]` prompt to `output` before blocking on one answer line from
+/// `input`, so callers can keep stdout parseable in JSON mode.
+pub(crate) fn confirm_from(
+    prompt: &str,
+    output: &mut dyn std::io::Write,
+    input: &mut dyn std::io::BufRead,
+) -> anyhow::Result<bool> {
     write!(output, "{prompt}")?;
     output.flush()?;
     let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
+    input.read_line(&mut line)?;
     Ok(parse_confirm(&line))
 }
 

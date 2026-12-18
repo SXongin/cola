@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use url::Url;
 
 mod choose;
+mod cli;
 mod optional;
 mod preflight;
 
