@@ -18,15 +18,16 @@ may have been missed while disconnected.
 1. **The V2 event stream has two consumers of its events.** The existing
    progress overlay and Session Sync's pending session-move queue both read
    `/api/event` inside the V2 strategy: `session.moved` records a pending
-   `(session_id, directory)` update, and a reconnect bumps a monotonic epoch.
-   No other event type is consumed by Session Sync.
+   `(session_id, directory)` update, and an established stream ending bumps a
+   monotonic reconnect epoch (retries that never established a connection do
+   not). No other event type is consumed by Session Sync.
 2. **The stream stays additive over polled truth.** Pending moves are drained
    once on the next Session Sync pass — an unmapped session id is a no-op —
    and an epoch change makes that pass reconcile every mapped session through
    `session_info`. A missed event or a failed apply is recovered by the same
-   per-mapped-session `session_info` reconcile, throttled to 30 s and retried
-   on the next pass after a failure. A failed reconcile does not start the
-   throttle window.
+   per-mapped-session `session_info` reconcile, throttled to 30 s: a failed
+   event apply marks the reconcile due regardless of the throttle, and a failed
+   reconcile retries on the next pass without starting the throttle window.
 3. **V1 and Codex remain polling-only.** Their neutral backend surfaces report
    no pending moves and epoch `0`; they rely only on the throttled
    `session_info` reconcile and never walk the full store list during Session

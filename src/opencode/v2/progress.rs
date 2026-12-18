@@ -142,16 +142,22 @@ impl Progress {
 /// the polled message remains the source of truth.
 async fn read_stream(inner: std::sync::Weak<Inner>, transport: Transport) {
     let mut backoff = RECONNECT_MIN;
-    let mut first_connection = true;
     while let Some(upgraded) = inner.upgrade() {
-        if !first_connection {
-            upgraded.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
-        }
-        first_connection = false;
         match consume(&inner, &transport).await {
-            Ok(()) => backoff = RECONNECT_MIN,
+            Ok(()) => {
+                // A connection was established and then ended: events may have
+                // been missed until the next successful connection.
+                upgraded.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
+                backoff = RECONNECT_MIN;
+            }
             Err(error) => {
-                tracing::debug!("tool progress stream: {error}; reconnecting");
+                if error.connected {
+                    // The stream had been established before this attempt
+                    // failed: one lost-connection signal, not one per failing
+                    // retry before any connection (review on #1430).
+                    upgraded.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
+                }
+                tracing::debug!("tool progress stream: {}; reconnecting", error.message);
                 backoff = (backoff * 2).min(RECONNECT_MAX);
             }
         }
@@ -160,22 +166,45 @@ async fn read_stream(inner: std::sync::Weak<Inner>, transport: Transport) {
     }
 }
 
+/// Why one stream attempt failed: whether an HTTP event stream had already
+/// been established (`connected`), plus the error text for the debug log.
+struct StreamError {
+    connected: bool,
+    message: String,
+}
+
+impl StreamError {
+    fn before_connect(error: impl std::fmt::Display) -> Self {
+        Self {
+            connected: false,
+            message: error.to_string(),
+        }
+    }
+
+    fn after_connect(error: impl std::fmt::Display) -> Self {
+        Self {
+            connected: true,
+            message: error.to_string(),
+        }
+    }
+}
+
 /// One connection: read SSE lines and absorb every `data:` payload.
-async fn consume(inner: &std::sync::Weak<Inner>, transport: &Transport) -> Result<(), String> {
+async fn consume(inner: &std::sync::Weak<Inner>, transport: &Transport) -> Result<(), StreamError> {
     let response = transport
         .client()
         .get(transport.url(EVENT))
         .header(reqwest::header::ACCEPT, "text/event-stream")
         .send()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(StreamError::before_connect)?;
     if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
+        return Err(StreamError::before_connect(format!("HTTP {}", response.status())));
     }
     let mut stream = response.bytes_stream();
     let mut pending = String::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| error.to_string())?;
+        let chunk = chunk.map_err(StreamError::after_connect)?;
         pending.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(newline) = pending.find('\n') {
             let line: String = pending.drain(..=newline).collect();
@@ -456,22 +485,50 @@ mod tests {
         progress.ensure_started(&transport);
 
         let mut bumped = false;
-        for _ in 0..200 {
-            if progress.reconnect_epoch() >= 1 {
+        for _ in 0..300 {
+            let requests = server
+                .requests()
+                .iter()
+                .filter(|request| request.path == "/api/event")
+                .count();
+            if requests >= 2 && progress.reconnect_epoch() >= 1 {
                 bumped = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(bumped, "a stream reconnect bumps the epoch");
-        assert!(
-            server
+    }
+
+    /// Review on #1430: failed attempts before any event stream connection was
+    /// established must not bump the epoch, or Session Sync would bypass its
+    /// 30 s throttle on every poll while the server is down.
+    #[tokio::test]
+    async fn failed_initial_event_stream_attempts_do_not_bump_the_reconnect_epoch() {
+        let server = crate::test_http::TestHttpServer::start().await;
+        server.route("GET", "/api/event", 500, r#"{"error":"down"}"#);
+        let transport = Transport::new(Some("opencode"), Some("secret"), server.base_url());
+        transport.disable_env_proxy(Some("opencode"), Some("secret"));
+        let progress = Progress::new();
+        progress.ensure_started(&transport);
+
+        let mut attempts = 0;
+        for _ in 0..300 {
+            attempts = server
                 .requests()
                 .iter()
                 .filter(|request| request.path == "/api/event")
-                .count()
-                >= 2,
-            "the reader opened a second connection"
+                .count();
+            if attempts >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(attempts >= 2, "the reader retried the failed connection");
+        assert_eq!(
+            progress.reconnect_epoch(),
+            0,
+            "failed attempts before the first established connection never bump the epoch"
         );
     }
 

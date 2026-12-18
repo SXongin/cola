@@ -3292,6 +3292,76 @@ async fn session_sync_retries_a_timed_out_reconcile_on_the_next_pass() {
     .await;
 }
 
+/// Review on #1430: a drained `session.moved` event whose mapping write fails
+/// must force a reconcile even inside the active throttle window, so the move
+/// is retried on the next pass rather than lost until the throttle elapses.
+#[tokio::test]
+async fn session_sync_retries_a_failed_event_move_inside_the_throttle() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.with_session_directory("ses_apply_fail", "/work/old");
+    let session_directories = mock.session_directories.clone();
+    let pending_moves = mock.pending_session_moves.clone();
+    let list_calls = mock.list_sessions_calls.clone();
+    let (app, _platform) = build_app(cfg, mock).await;
+    app.external
+        .location_reconcile_interval_ms
+        .store(60_000, std::sync::atomic::Ordering::Relaxed);
+    let key = crate::config::ThreadKey::new("oc_apply_fail".into(), "oc_apply_fail".into());
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key, "ses_apply_fail", "/work/old"),
+    )
+    .await;
+    app.external
+        .last_user_msg_epoch
+        .lock()
+        .await
+        .insert("ses_apply_fail".into(), now_ms());
+
+    spawn_sync(&app);
+    wait_for("the initial reconcile completes", || async {
+        (app.external
+            .poll_passes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 1)
+            .then_some(())
+    })
+    .await;
+    // The first reconcile succeeded, so the 60 s throttle is active now.
+    session_directories
+        .lock()
+        .expect("session directories lock")
+        .insert("ses_apply_fail".into(), "/work/applied-new".into());
+    app.sessions.lock().await.fail_writes_after(0);
+    pending_moves
+        .lock()
+        .expect("pending moves lock")
+        .push(("ses_apply_fail".into(), "/work/applied-new".into()));
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        wait_for("the failed event apply is retried by reconcile", || async {
+            (app.sessions
+                .lock()
+                .await
+                .directory_for_session("ses_apply_fail")
+                .as_deref()
+                == Some("/work/applied-new"))
+            .then_some(())
+        }),
+    )
+    .await
+    .expect("a failed drained move must force reconcile inside the throttle window");
+    assert_eq!(
+        list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "retry stays on session_info, never list_sessions"
+    );
+}
+
 /// Issue #1392: after the event-stream reconnect epoch changes, the next
 /// Session Sync pass reconciles every mapped session once through
 /// `session_info` and applies changed directories.
