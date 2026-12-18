@@ -96,6 +96,37 @@ fn reconnect_tracks_the_attached_server_pid() {
     assert_eq!(backend.base_url(), "");
 }
 
+/// Review on #1430: the event-stream epoch is owned by the backend and keeps
+/// advancing across strategy replacements, so Session Sync never sees the
+/// clock reset to zero after `reconnect`.
+#[test]
+fn reconnect_keeps_the_event_stream_epoch_monotonic_across_strategy_replacement() {
+    let backend = OpenCodeBackend::with_generation(
+        None,
+        "http://localhost:4096",
+        Some("opencode"),
+        Some("secret"),
+        super::strategy::Generation::V2,
+        None,
+    );
+    assert_eq!(backend.event_stream_epoch(), 0);
+    let server = crate::opencode::discovery::ResolvedServer {
+        url: "http://localhost:49374".to_string(),
+        username: "opencode".to_string(),
+        password: "new-secret".to_string(),
+        pid: Some(5252),
+        generation: super::strategy::Generation::V2,
+    };
+    backend.reconnect(Some(&server));
+    let first = backend.event_stream_epoch();
+    assert!(first > 0, "a reconnect advances the shared epoch");
+    backend.reconnect(Some(&server));
+    assert!(
+        backend.event_stream_epoch() > first,
+        "a replacement strategy continues the same monotonic epoch"
+    );
+}
+
 #[test]
 fn a_serverless_backend_has_no_attached_pid() {
     let backend = OpenCodeBackend::new(None, None);

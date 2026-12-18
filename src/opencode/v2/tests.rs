@@ -3634,7 +3634,7 @@ async fn the_job_cache_is_per_session() {
 /// seam — the assertion targets exactly the row that arm used to leave behind.
 #[test]
 fn a_failed_read_renders_the_newest_verdict_and_never_a_stale_row() {
-    let strategy = super::V2Strategy::new();
+    let strategy = super::V2Strategy::with_epoch(Arc::new(std::sync::atomic::AtomicU64::new(0)));
     // A newer job request already recorded "nothing running".
     strategy.remember_job_rows("ses_1", 5, Vec::new(), Default::default());
     // The older read is about to return a job row it cloned before the newer
@@ -3691,7 +3691,7 @@ fn a_failed_read_renders_the_newest_verdict_and_never_a_stale_row() {
 /// The gated ordering test pins this end to end; this pins the render step.
 #[test]
 fn a_successful_read_sync_renders_the_current_cache_not_a_stale_row() {
-    let strategy = super::V2Strategy::new();
+    let strategy = super::V2Strategy::with_epoch(Arc::new(std::sync::atomic::AtomicU64::new(0)));
     let newer = crate::backend::BackgroundTask {
         tool: crate::backend::ToolIdentity {
             name: "image".into(),

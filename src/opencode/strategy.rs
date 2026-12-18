@@ -15,6 +15,7 @@
 //! landed.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use async_trait::async_trait;
 
@@ -348,10 +349,10 @@ impl Generation {
     /// The selection arm: the strategy that speaks this generation. Choosing
     /// the arm is the adapter's only generation-aware act; detection lives in
     /// [`super::generation`].
-    pub(crate) fn strategy(self) -> Arc<dyn GenerationStrategy> {
+    pub(crate) fn strategy(self, event_stream_epoch: Arc<AtomicU64>) -> Arc<dyn GenerationStrategy> {
         match self {
             Generation::V1 => Arc::new(super::v1::V1Strategy),
-            Generation::V2 => Arc::new(super::v2::V2Strategy::new()),
+            Generation::V2 => Arc::new(super::v2::V2Strategy::with_epoch(event_stream_epoch)),
         }
     }
 }

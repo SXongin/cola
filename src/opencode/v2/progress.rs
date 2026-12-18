@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::backend::{Part, SessionTranscript};
 
@@ -40,8 +41,10 @@ const RECONNECT_MIN: Duration = Duration::from_millis(500);
 const RECONNECT_MAX: Duration = Duration::from_secs(10);
 
 /// The live progress cache owned by one V2 strategy instance. Replacing the
-/// strategy (reconnect) drops its cache; the reader task holds only a `Weak`,
-/// so it exits at its next reconnect instead of outliving the attachment.
+/// strategy (reconnect) drops its cache and signals the reader through the
+/// shutdown channel, so an open event stream closes instead of outliving the
+/// attachment. The reconnect epoch is shared with the backend so a replacement
+/// strategy continues the same monotonic clock (ADR-0135).
 pub(crate) struct Progress {
     inner: Arc<Inner>,
 }
@@ -52,20 +55,24 @@ struct Inner {
     /// `(session_id, directory)` pairs observed from `session.moved` events,
     /// drained by Session Sync on its next pass.
     pending_moves: Mutex<Vec<(String, String)>>,
-    /// Bumped whenever the reader reconnects after the first connection, so
-    /// Session Sync can reconcile mappings that changed while disconnected.
-    reconnect_epoch: AtomicU64,
+    /// Shared reconnect epoch: bumped when an established stream ends so
+    /// Session Sync reconciles mappings that changed while disconnected.
+    reconnect_epoch: Arc<AtomicU64>,
+    /// Dropping the sender closes the reader's shutdown watch.
+    shutdown: watch::Sender<()>,
     /// One reader task per strategy instance.
     started: OnceLock<()>,
 }
 
 impl Progress {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_epoch(reconnect_epoch: Arc<AtomicU64>) -> Self {
+        let (shutdown, _) = watch::channel(());
         Self {
             inner: Arc::new(Inner {
                 entries: Mutex::new(HashMap::new()),
                 pending_moves: Mutex::new(Vec::new()),
-                reconnect_epoch: AtomicU64::new(0),
+                reconnect_epoch,
+                shutdown,
                 started: OnceLock::new(),
             }),
         }
@@ -76,8 +83,8 @@ impl Progress {
         std::mem::take(&mut *self.inner.pending_moves.lock().expect("moved cache lock"))
     }
 
-    /// The reconnect epoch: `0` until the reader has reconnected, then one bump
-    /// per reconnection attempt after the first connection.
+    /// The shared reconnect epoch: `0` until an established stream ends, then
+    /// one bump per lost connection.
     pub(crate) fn reconnect_epoch(&self) -> u64 {
         self.inner.reconnect_epoch.load(Ordering::SeqCst)
     }
@@ -93,8 +100,9 @@ impl Progress {
             return;
         };
         let weak = Arc::downgrade(&self.inner);
+        let shutdown = self.inner.shutdown.subscribe();
         let transport = transport.clone();
-        handle.spawn(async move { read_stream(weak, transport).await });
+        handle.spawn(async move { read_stream(weak, shutdown, transport).await });
     }
 
     /// Merge the cached progress into every RUNNING tool part of `transcript`.
@@ -140,36 +148,57 @@ impl Progress {
 /// A clean stream end (server restart, proxy) resets the backoff; the next
 /// connect re-reads nothing (the stream is live-only), which is safe because
 /// the polled message remains the source of truth.
-async fn read_stream(inner: std::sync::Weak<Inner>, transport: Transport) {
+async fn read_stream(inner: std::sync::Weak<Inner>, mut shutdown: watch::Receiver<()>, transport: Transport) {
     let mut backoff = RECONNECT_MIN;
-    while let Some(upgraded) = inner.upgrade() {
-        match consume(&inner, &transport).await {
+    loop {
+        if inner.upgrade().is_none() {
+            break;
+        }
+        match consume(&inner, &mut shutdown, &transport).await {
             Ok(()) => {
                 // A connection was established and then ended: events may have
                 // been missed until the next successful connection.
-                upgraded.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
+                let Some(current) = inner.upgrade() else {
+                    break;
+                };
+                current.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
                 backoff = RECONNECT_MIN;
             }
+            Err(error) if error.stopped => break,
             Err(error) => {
                 if error.connected {
                     // The stream had been established before this attempt
                     // failed: one lost-connection signal, not one per failing
                     // retry before any connection (review on #1430).
-                    upgraded.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
+                    let Some(current) = inner.upgrade() else {
+                        break;
+                    };
+                    current.reconnect_epoch.fetch_add(1, Ordering::SeqCst);
                 }
                 tracing::debug!("tool progress stream: {}; reconnecting", error.message);
                 backoff = (backoff * 2).min(RECONNECT_MAX);
             }
         }
-        drop(upgraded);
-        tokio::time::sleep(backoff).await;
+        if inner.upgrade().is_none() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                let _ = changed;
+                break;
+            }
+            _ = tokio::time::sleep(backoff) => {}
+        }
     }
 }
 
 /// Why one stream attempt failed: whether an HTTP event stream had already
-/// been established (`connected`), plus the error text for the debug log.
+/// been established (`connected`), whether the strategy was dropped
+/// (`stopped`), plus the error text for the debug log.
 struct StreamError {
     connected: bool,
+    stopped: bool,
     message: String,
 }
 
@@ -177,6 +206,7 @@ impl StreamError {
     fn before_connect(error: impl std::fmt::Display) -> Self {
         Self {
             connected: false,
+            stopped: false,
             message: error.to_string(),
         }
     }
@@ -184,26 +214,57 @@ impl StreamError {
     fn after_connect(error: impl std::fmt::Display) -> Self {
         Self {
             connected: true,
+            stopped: false,
             message: error.to_string(),
+        }
+    }
+
+    fn stopped() -> Self {
+        Self {
+            connected: false,
+            stopped: true,
+            message: "strategy dropped".to_string(),
         }
     }
 }
 
-/// One connection: read SSE lines and absorb every `data:` payload.
-async fn consume(inner: &std::sync::Weak<Inner>, transport: &Transport) -> Result<(), StreamError> {
-    let response = transport
+/// One connection: read SSE lines and absorb every `data:` payload. A dropped
+/// progress cache closes an open connection promptly through `shutdown`.
+async fn consume(
+    inner: &std::sync::Weak<Inner>,
+    shutdown: &mut watch::Receiver<()>,
+    transport: &Transport,
+) -> Result<(), StreamError> {
+    let request = transport
         .client()
         .get(transport.url(EVENT))
         .header(reqwest::header::ACCEPT, "text/event-stream")
-        .send()
-        .await
-        .map_err(StreamError::before_connect)?;
+        .send();
+    let response = tokio::select! {
+        biased;
+        changed = shutdown.changed() => {
+            let _ = changed;
+            return Err(StreamError::stopped());
+        }
+        response = request => response.map_err(StreamError::before_connect)?,
+    };
     if !response.status().is_success() {
         return Err(StreamError::before_connect(format!("HTTP {}", response.status())));
     }
     let mut stream = response.bytes_stream();
     let mut pending = String::new();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                let _ = changed;
+                return Err(StreamError::stopped());
+            }
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
         let chunk = chunk.map_err(StreamError::after_connect)?;
         pending.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(newline) = pending.find('\n') {
@@ -306,6 +367,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn new_progress() -> Progress {
+        Progress::with_epoch(Arc::new(AtomicU64::new(0)))
+    }
+
     fn event(kind: &str, data: Value) -> String {
         json!({ "type": kind, "data": data }).to_string()
     }
@@ -364,7 +429,7 @@ mod tests {
     /// `execute`'s live rows read.
     #[test]
     fn a_progress_event_fills_a_running_tool_call() {
-        let progress = Progress::new();
+        let progress = new_progress();
         absorb(&progress.inner, &subagent_progress());
         let mut transcript = transcript_with_tool("subagent", crate::backend::ToolStatus::Running, json!({}));
         progress.apply("ses_parent", &mut transcript);
@@ -379,7 +444,7 @@ mod tests {
     /// must never overwrite a finished call.
     #[test]
     fn a_settled_tool_call_is_never_overlaid() {
-        let progress = Progress::new();
+        let progress = new_progress();
         absorb(&progress.inner, &subagent_progress());
         let mut transcript = transcript_with_tool(
             "subagent",
@@ -396,7 +461,7 @@ mod tests {
     /// stops contributing, and `session.idle` clears the session whole.
     #[test]
     fn terminal_and_idle_events_drop_entries() {
-        let progress = Progress::new();
+        let progress = new_progress();
         absorb(&progress.inner, &subagent_progress());
         assert!(progress.cached("ses_parent", "call_1").is_some());
 
@@ -417,7 +482,7 @@ mod tests {
     /// unrelated event type is ignored.
     #[test]
     fn unrelated_events_and_sessions_are_ignored() {
-        let progress = Progress::new();
+        let progress = new_progress();
         absorb(&progress.inner, &subagent_progress());
         absorb(
             &progress.inner,
@@ -443,7 +508,7 @@ mod tests {
     /// `(session_id, directory)` update, drained once by Session Sync.
     #[test]
     fn a_session_moved_event_becomes_a_pending_move() {
-        let progress = Progress::new();
+        let progress = new_progress();
         absorb(
             &progress.inner,
             &event(
@@ -481,7 +546,8 @@ mod tests {
         );
         let transport = Transport::new(Some("opencode"), Some("secret"), server.base_url());
         transport.disable_env_proxy(Some("opencode"), Some("secret"));
-        let progress = Progress::new();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let progress = Progress::with_epoch(Arc::clone(&epoch));
         progress.ensure_started(&transport);
 
         let mut bumped = false;
@@ -498,6 +564,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(bumped, "a stream reconnect bumps the epoch");
+        let replacement = Progress::with_epoch(Arc::clone(&epoch));
+        assert!(
+            replacement.reconnect_epoch() >= 1,
+            "a replacement strategy continues the shared monotonic epoch"
+        );
     }
 
     /// Review on #1430: failed attempts before any event stream connection was
@@ -509,7 +580,7 @@ mod tests {
         server.route("GET", "/api/event", 500, r#"{"error":"down"}"#);
         let transport = Transport::new(Some("opencode"), Some("secret"), server.base_url());
         transport.disable_env_proxy(Some("opencode"), Some("secret"));
-        let progress = Progress::new();
+        let progress = new_progress();
         progress.ensure_started(&transport);
 
         let mut attempts = 0;
@@ -532,6 +603,60 @@ mod tests {
         );
     }
 
+    /// Review on #1430: dropping the strategy's progress cache closes an open
+    /// event stream instead of leaving the old reader task alive forever.
+    #[tokio::test]
+    async fn dropping_progress_closes_an_open_event_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                if read == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            let _ = opened_tx.send(());
+            let mut byte = [0u8; 1];
+            let _ = socket.read(&mut byte).await;
+            let _ = closed_tx.send(());
+        });
+
+        let transport = Transport::new(Some("opencode"), Some("secret"), format!("http://{addr}"));
+        transport.disable_env_proxy(Some("opencode"), Some("secret"));
+        let progress = new_progress();
+        progress.ensure_started(&transport);
+        tokio::time::timeout(Duration::from_secs(2), opened_rx)
+            .await
+            .expect("the event stream opened")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        drop(progress);
+        tokio::time::timeout(Duration::from_secs(2), closed_rx)
+            .await
+            .expect("dropping progress closes the open event stream")
+            .unwrap();
+    }
+
     /// End to end over a socket: the reader consumes a real SSE body (auth
     /// header included) and fills the cache.
     #[tokio::test]
@@ -546,7 +671,7 @@ mod tests {
         );
         let transport = Transport::new(Some("opencode"), Some("secret"), server.base_url());
         transport.disable_env_proxy(Some("opencode"), Some("secret"));
-        let progress = Progress::new();
+        let progress = new_progress();
         progress.ensure_started(&transport);
 
         let mut cached = None;
