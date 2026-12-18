@@ -12,6 +12,7 @@
 //! plain git/gh invocations.
 
 use semver::Version;
+use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -268,7 +269,43 @@ fn pr_state(branch: &str) -> Result<Option<PrState>> {
 
 /// Watch the PR's checks. `gh pr checks` reports "no checks reported" until the
 /// workflow starts, so retry that case; live output stays on the terminal.
+///
+/// The `release/*` PR is where the macOS/Windows tests run (ADR-0134), and a
+/// platform flake at release time should not need a manual re-run. If the first
+/// watch fails, re-run the failed workflow jobs once and watch again; a second
+/// failure is returned with the original one, plus how to re-run manually.
 fn watch_checks(branch: &str) -> Result<()> {
+    let first_error = match watch_checks_once(branch) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let failed_runs = failed_run_ids(branch);
+    if failed_runs.is_empty() {
+        return Err(format!(
+            "{first_error}\nno failed workflow run was found to re-run; re-run the failed checks \
+             with `gh run rerun --failed <run-id>` and run this command again"
+        ));
+    }
+    println!(
+        "Checks failed; re-running failed jobs once: {}",
+        failed_runs.join(", ")
+    );
+    for run in &failed_runs {
+        gh(&["run", "rerun", run, "--failed"])
+            .map_err(|error| format!("could not re-run workflow run {run}: {error}\n{first_error}"))?;
+    }
+    // Let GitHub flip the checks back to pending before watching them again.
+    std::thread::sleep(Duration::from_secs(10));
+    watch_checks_once(branch).map_err(|second_error| {
+        format!(
+            "{second_error}\nstill failing after one automatic re-run; re-run the failed checks \
+             with `gh run rerun --failed <run-id>` and run this command again\nfirst failure:\n\
+             {first_error}"
+        )
+    })
+}
+
+fn watch_checks_once(branch: &str) -> Result<()> {
     const ATTEMPTS: u32 = 30;
     for attempt in 0..ATTEMPTS {
         let child = Command::new("gh")
@@ -292,6 +329,56 @@ fn watch_checks(branch: &str) -> Result<()> {
         return Err(format!("checks on {branch} did not pass:\n{}", stderr.trim()));
     }
     unreachable!("the retry loop returns on its last attempt")
+}
+
+#[derive(Deserialize)]
+struct CheckRow {
+    bucket: String,
+    #[serde(default)]
+    link: Option<String>,
+}
+
+/// The workflow run ids behind the PR's failed checks. Empty when `gh` cannot
+/// list them, so the caller falls back to printing the manual re-run hint.
+fn failed_run_ids(branch: &str) -> Vec<String> {
+    let out = Command::new("gh")
+        .args(["pr", "checks", branch, "--json", "bucket,link"])
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    // `gh pr checks --json` exits 1 when a check failed, but still prints JSON.
+    if !out.status.success() && out.status.code() != Some(1) {
+        return Vec::new();
+    }
+    failed_run_ids_of(&out.stdout)
+}
+
+/// The unique workflow run ids among the failed checks in `gh pr checks --json`
+/// output. Non-failing checks and links that are not Actions run links are
+/// ignored.
+fn failed_run_ids_of(json: &[u8]) -> Vec<String> {
+    let Ok(checks) = serde_json::from_slice::<Vec<CheckRow>>(json) else {
+        return Vec::new();
+    };
+    let mut runs = Vec::new();
+    for check in checks {
+        if check.bucket != "fail" {
+            continue;
+        }
+        if let Some(run) = check.link.as_deref().and_then(run_id_from_link)
+            && !runs.iter().any(|seen| seen == run)
+        {
+            runs.push(run.to_string());
+        }
+    }
+    runs
+}
+
+/// The `<id>` in a GitHub Actions check link such as
+/// `https://github.com/<owner>/<repo>/actions/runs/<id>/job/<job>`.
+fn run_id_from_link(link: &str) -> Option<&str> {
+    let rest = link.split_once("/runs/")?.1;
+    let id = rest.split('/').next()?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
 fn pr_body(target: &Version) -> String {
@@ -480,6 +567,36 @@ tokio = { version = \"1\", features = [\"full\"] }
         assert_eq!(
             plan(&facts("main", true, "0.9.0", false), &target, rb),
             CutPlan::ResumeAfterMerge
+        );
+    }
+
+    #[test]
+    fn failed_checks_yield_unique_workflow_run_ids() {
+        let json = br#"[
+            {"bucket": "fail", "link": "https://github.com/SXongin/cola/actions/runs/111/job/1"},
+            {"bucket": "pass", "link": "https://github.com/SXongin/cola/actions/runs/222/job/2"},
+            {"bucket": "fail", "link": "https://github.com/SXongin/cola/actions/runs/111/job/3"},
+            {"bucket": "fail", "link": "https://example.com/status/1"},
+            {"bucket": "fail", "link": null}
+        ]"#;
+        assert_eq!(failed_run_ids_of(json), vec!["111".to_string()]);
+        assert!(failed_run_ids_of(b"not json").is_empty());
+    }
+
+    #[test]
+    fn a_failed_check_link_yields_its_run_id() {
+        assert_eq!(
+            run_id_from_link("https://github.com/SXongin/cola/actions/runs/12345/job/678"),
+            Some("12345")
+        );
+        assert_eq!(
+            run_id_from_link("https://github.com/SXongin/cola/actions/runs/12/job/3?check_suite_focus=true"),
+            Some("12")
+        );
+        assert_eq!(run_id_from_link("https://example.com/status/1"), None);
+        assert_eq!(
+            run_id_from_link("https://github.com/SXongin/cola/actions/runs/not-a-number/job/1"),
+            None
         );
     }
 
