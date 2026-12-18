@@ -340,7 +340,7 @@ managed daemon refuses an elevated token, and hosted Windows runners are
 elevated. Each test asserts its daemon, listener,
 proxy children and temp home are gone before it returns; the CI step re-checks
 the marker after the process exits. On ordinary PRs only the Linux leg runs;
-macOS and Windows run on the `release/*` PR (ADR-0134).
+macOS and Windows run on the non-draft `release/*` PR (ADR-0134).
 
 ## Pull request rules
 
@@ -416,7 +416,7 @@ macOS and Windows run on the `release/*` PR (ADR-0134).
    once instead of once per push. The local loop (see *Verification loop*)
    already covers Linux, so the expensive half CI adds on a ready PR is the
    instrumented run, the live contracts and the dependency audit; the macOS and
-   Windows tests run on the `release/*` PR instead (ADR-0134).
+   Windows tests run on the non-draft `release/*` PR instead (ADR-0134).
 
    A skipped check reports success, so **a draft's green required set means
    "nothing ran yet"**, not "it passed". Mark ready only when the local loop is
@@ -432,8 +432,8 @@ Both live contract suites run in the one `Live OpenCode` job: they need
 different pinned binaries but the same compiled test binary, so two jobs built
 the crate twice to run a handful of `#[ignore]` tests.
 
-macOS and Windows tests run on the `release/*` PR, not on ordinary PRs
-(ADR-0134, superseding ADR-0099): a platform regression is caught before the
+macOS and Windows tests run on the non-draft `release/*` PR, not on ordinary
+PRs (ADR-0134, superseding ADR-0099): a platform regression is caught before the
 tag, while ordinary PRs and pushes to `main` stay on Linux. The `Test` matrix
 still dispatches both required contexts everywhere, but outside a `release/*`
 PR `runs-on` selects `ubuntu-latest` and every step skips — the check reports
@@ -450,8 +450,8 @@ suites, and the Test steps): a skipped job or step reports success, so the
 required checks still satisfy the `main: CI` ruleset and the PR stays
 mergeable without running the code-dependent gates. Release PRs (`release/*`)
 skip Format, Check, Coverage and `Live OpenCode` because their diff is only the
-version bump, but they run the two platform `Test` legs and the three advisory
-`Live Codex` legs, so the release gate is the one place the non-Linux platforms
+version bump, but a non-draft one runs the two platform `Test` legs and the three
+advisory `Live Codex` legs, so the release gate is the one place the non-Linux platforms
 run before the tag. The Test job and all the live jobs still dispatch (idling
 for a few seconds) — a job-level skip leaves the matrix unexpanded or the
 required checks unreported, and the advisory Codex checks missing, so only
