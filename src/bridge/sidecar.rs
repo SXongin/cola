@@ -31,21 +31,25 @@ pub(crate) enum DeclaredVersion {
     Legacy,
     /// The version this build writes.
     Current,
-    /// The immediately preceding version of a file that bumped its own format
-    /// ahead of the rest of the sidecars: readable, with the additions defaulted,
-    /// and rewritten once at load.
+    /// A readable older version of a file that bumped its own format ahead of
+    /// the rest of the sidecars: readable, with the additions defaulted, and
+    /// rewritten once at load.
     Previous,
     /// Any other declared value, carrying its raw JSON spelling for the message.
     Unsupported(String),
 }
 
-/// Classify a parsed header's `version` against one file's own current version
-/// (ADR-0091): a file whose shape grows a section ahead of the rest of the
-/// sidecars bumps only its own number, and its immediately preceding version
-/// stays readable as [`DeclaredVersion::Previous`] so the addition can default
-/// and the file be rewritten once at load. A file sharing the build's version
-/// keeps the original rule — only `0` and the current integer are readable.
-pub(crate) fn classify_version_at(value: Option<&serde_json::Value>, current: u32) -> DeclaredVersion {
+/// Classify a parsed header's `version` against one file's own current version,
+/// accepting every version in `oldest..current` as
+/// [`DeclaredVersion::Previous`] (ADR-0091). The one-step rule stays the
+/// default (`oldest = current - 1`), and a loader whose first shipped bump
+/// skipped an intermediate release widens the floor to the first version its
+/// migration can read.
+pub(crate) fn classify_version_since(
+    value: Option<&serde_json::Value>,
+    oldest: u32,
+    current: u32,
+) -> DeclaredVersion {
     let Some(value) = value else {
         return DeclaredVersion::Legacy;
     };
@@ -58,7 +62,7 @@ pub(crate) fn classify_version_at(value: Option<&serde_json::Value>, current: u3
         if integer == u64::from(current) {
             return DeclaredVersion::Current;
         }
-        if current > 1 && integer == u64::from(current - 1) {
+        if current > 1 && integer >= u64::from(oldest) && integer < u64::from(current) {
             return DeclaredVersion::Previous;
         }
     }
@@ -76,10 +80,20 @@ pub(crate) fn classify_raw_version(raw: &str, value: &serde_json::Value) -> Decl
 
 /// [`classify_raw_version`] against one file's own current version (ADR-0091).
 pub(crate) fn classify_raw_version_at(raw: &str, value: &serde_json::Value, current: u32) -> DeclaredVersion {
+    classify_raw_version_since(raw, value, current.saturating_sub(1), current)
+}
+
+/// [`classify_raw_version_at`] with the readable older-version floor.
+pub(crate) fn classify_raw_version_since(
+    raw: &str,
+    value: &serde_json::Value,
+    oldest: u32,
+    current: u32,
+) -> DeclaredVersion {
     if duplicate_top_level_version_keys(raw) {
         return DeclaredVersion::Unsupported("duplicate \"version\" keys".to_string());
     }
-    classify_version_at(value.get("version"), current)
+    classify_version_since(value.get("version"), oldest, current)
 }
 
 /// Whether the top-level object spells a `version` key more than once.
@@ -156,8 +170,7 @@ pub(crate) enum VersionedRead {
     Legacy(String),
     /// The version this build writes.
     Current(String),
-    /// The preceding version of a file with its own format version: a version-1
-    /// Chain Record beside this build's version-2 chain shape, for example.
+    /// A readable older version of a file with its own format version.
     Previous(String),
     /// Any other version, with its raw value.
     Unsupported(String),
@@ -173,11 +186,17 @@ pub(crate) fn read_versioned(path: &Path, what: &str) -> VersionedRead {
     read_versioned_at(path, what, crate::state::STATE_FORMAT_VERSION)
 }
 
-/// [`read_versioned`] against one file's own current version (ADR-0091): the
-/// file's immediately preceding version is reported as
-/// [`VersionedRead::Previous`] rather than refused, so its caller can default
-/// the added section and rewrite it once.
+/// [`read_versioned`] against one file's own current version (ADR-0091): its
+/// one-step preceding version is reported as [`VersionedRead::Previous`] rather
+/// than refused.
 pub(crate) fn read_versioned_at(path: &Path, what: &str, current: u32) -> VersionedRead {
+    read_versioned_since(path, what, current.saturating_sub(1), current)
+}
+
+/// [`read_versioned_at`] accepting every version in `oldest..current` as
+/// [`VersionedRead::Previous`], for a loader that migrates an older shape
+/// across a skipped intermediate release.
+pub(crate) fn read_versioned_since(path: &Path, what: &str, oldest: u32, current: u32) -> VersionedRead {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return VersionedRead::Missing,
@@ -199,7 +218,7 @@ pub(crate) fn read_versioned_at(path: &Path, what: &str, current: u32) -> Versio
             return VersionedRead::Corrupt;
         }
     };
-    match classify_raw_version_at(&raw, &value, current) {
+    match classify_raw_version_since(&raw, &value, oldest, current) {
         DeclaredVersion::Legacy => VersionedRead::Legacy(raw),
         DeclaredVersion::Current => VersionedRead::Current(raw),
         DeclaredVersion::Previous => VersionedRead::Previous(raw),
