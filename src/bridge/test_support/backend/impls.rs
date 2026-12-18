@@ -76,11 +76,22 @@ impl crate::backend::Backend for MockBackend {
         })
     }
 
-    async fn list_sessions(&self) -> crate::error::Result<Vec<crate::backend::types::SessionListInfo>> {
+    async fn list_sessions(&self) -> crate::error::Result<crate::backend::types::SessionList> {
         hang_if_scripted(&self.hang_list_sessions).await;
         self.list_sessions_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(self.session_list.clone())
+        Ok(crate::backend::types::SessionList::new(
+            self.session_list.clone(),
+            self.session_list_truncated,
+        ))
+    }
+
+    fn take_session_moves(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.pending_session_moves.lock().expect("pending moves lock"))
+    }
+
+    fn event_stream_epoch(&self) -> u64 {
+        self.event_stream_epoch.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn update_session_title(&self, session_id: &str, title: &str) -> crate::error::Result<()> {
@@ -932,9 +943,17 @@ impl crate::backend::Backend for MockBackend {
             ));
         }
         hang_if_scripted(&self.hang_session_info).await;
+        let directory = self
+            .session_directories
+            .lock()
+            .expect("session directories lock")
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
         Ok(crate::backend::types::SessionInfo {
             id: session_id.to_string(),
             parent_id: self.session_parents.get(session_id).cloned(),
+            directory,
             title: self.session_titles.lock().unwrap().get(session_id).cloned(),
             model: self.session_model.clone(),
         })

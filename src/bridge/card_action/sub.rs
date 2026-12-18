@@ -75,7 +75,7 @@ impl App {
         keyword: &str,
         page: usize,
     ) -> serde_json::Value {
-        let (children, statuses) =
+        let (children, statuses, truncated) =
             crate::feishu::card::command::child_card_data(&core.command_handles(), thread_key, keyword, page)
                 .await;
         crate::feishu::card::session::build_child_card(
@@ -85,6 +85,7 @@ impl App {
             keyword,
             page,
             jiff::Timestamp::now().as_millisecond(),
+            truncated,
         )
     }
 }

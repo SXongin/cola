@@ -1356,6 +1356,49 @@ async fn topic_adopt_keeps_per_session_overrides() {
     );
 }
 
+/// Issue #1392: a `/topic --adopt` miss on a truncated list says the target
+/// may lie outside the read range; an untruncated miss keeps the existing
+/// not-found reply.
+#[tokio::test]
+async fn truncated_list_topic_adopt_miss_allows_the_target_beyond_the_read_range() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_truncated_sessions(vec![list_session("ses_other", "别的会话", "/work/x", 100)]);
+    let (app, platform) = build_app(cfg, backend).await;
+
+    send_command(&app, "/topic --adopt missing", "msg_topic_adopt").await;
+
+    let text = platform.texts().await.join("\n");
+    assert!(text.contains("No session matching \"missing\""), "{text}");
+    assert!(
+        text.contains("may be outside the truncated list"),
+        "the miss names the truncated read range: {text}"
+    );
+    assert!(
+        platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .all(|call| !matches!(call, PlatformCall::ReplyInThread { .. })),
+        "no topic opens for a miss"
+    );
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let cfg2 = test_config(&dir2.path().join("sessions.json"));
+    let mut backend2 = MockBackend::new(realistic_parts());
+    backend2.given_sessions(vec![list_session("ses_other", "别的会话", "/work/x", 100)]);
+    let (app2, platform2) = build_app(cfg2, backend2).await;
+    send_command(&app2, "/topic --adopt missing", "msg_topic_adopt").await;
+    let full_text = platform2.texts().await.join("\n");
+    assert_eq!(
+        full_text, "No session matching \"missing\"",
+        "an untruncated miss keeps the existing reply"
+    );
+}
+
 /// `/topic --adopt` rejects a child (sub-task) session.
 #[tokio::test]
 async fn topic_adopt_rejects_child_session() {

@@ -52,9 +52,16 @@ impl App {
         keyword: &str,
         page: usize,
     ) -> serde_json::Value {
-        let (dirs, current_dir) =
+        let (dirs, current_dir, truncated) =
             crate::feishu::card::command::dir_card_data(&core.command_handles(), thread_key, keyword).await;
-        crate::feishu::card::session::build_dir_card(thread_key, &dirs, current_dir.as_deref(), keyword, page)
+        crate::feishu::card::session::build_dir_card(
+            thread_key,
+            &dirs,
+            current_dir.as_deref(),
+            keyword,
+            page,
+            truncated,
+        )
     }
 
     /// Handle a `/dir` Recent Directories card button (ADR-0025): `op:

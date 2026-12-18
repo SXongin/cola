@@ -76,7 +76,7 @@ use super::strategy::GenerationStrategy;
 use super::transport::{Transport, body_preview, read_failure, read_failure_quiet};
 use crate::backend::types::{
     AgentInfo, FormAnswer, FormValue, McpServerStatus, ModelInfo, PermissionRequest, PromptFile,
-    ProviderModels, QuestionRequest, SessionInfo, SessionListInfo, SessionSelection, SessionStatus,
+    ProviderModels, QuestionRequest, SessionInfo, SessionList, SessionSelection, SessionStatus,
 };
 
 /// The session root: list, get, update (PATCH), delete, and the per-session
@@ -413,7 +413,7 @@ impl GenerationStrategy for V2Strategy {
     ///
     /// Children stay in the returned set — the child policy belongs to each
     /// caller (ADR-0008) — and no `parentID` filter is sent.
-    async fn list_sessions(&self, http: &Transport) -> Result<Vec<SessionListInfo>> {
+    async fn list_sessions(&self, http: &Transport) -> Result<SessionList> {
         let mut sessions = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_SESSION_PAGES {
@@ -428,7 +428,7 @@ impl GenerationStrategy for V2Strategy {
             sessions.extend(page.data.into_iter().map(wire::RawSessionInfo::into_list_info));
             match next {
                 Some(next) if !empty => cursor = Some(next),
-                _ => return Ok(sessions),
+                _ => return Ok(SessionList::new(sessions, false)),
             }
         }
         tracing::warn!(
@@ -436,7 +436,15 @@ impl GenerationStrategy for V2Strategy {
              returning the {} sessions fetched so far",
             sessions.len()
         );
-        Ok(sessions)
+        Ok(SessionList::new(sessions, true))
+    }
+
+    fn take_session_moves(&self) -> Vec<(String, String)> {
+        self.progress.take_moves()
+    }
+
+    fn event_stream_epoch(&self) -> u64 {
+        self.progress.reconnect_epoch()
     }
 
     /// Rename a session server-side (`PATCH /api/session/{id}` with
@@ -1149,9 +1157,8 @@ impl GenerationStrategy for V2Strategy {
 
     /// Fetch a session's info (`GET /api/session/{id}`), unwrapping the
     /// `{data: ...}` envelope. V2 resolves the session id globally, so the
-    /// handle's `directory` is not sent; the directory itself lives in
-    /// `location.directory`, which the parent-chain/card consumers do not read
-    /// from this DTO (the list read carries it for the cards).
+    /// handle's `directory` is not sent; the session's current directory is
+    /// decoded from `location.directory` onto the neutral `SessionInfo`.
     async fn session_info(
         &self,
         http: &Transport,

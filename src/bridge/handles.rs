@@ -712,22 +712,26 @@ impl SessionsHandle {
     pub(crate) async fn cached_session_list(
         &self,
         backend: &Arc<dyn crate::backend::Backend>,
-    ) -> crate::error::Result<Vec<crate::backend::types::SessionListInfo>> {
+    ) -> crate::error::Result<crate::backend::types::SessionList> {
         let now = std::time::Instant::now();
         {
             let cache = self.cache.lock().await;
             if let Some(c) = cache.as_ref()
                 && c.fresh()
             {
-                return Ok(c.sessions.clone());
+                return Ok(crate::backend::types::SessionList::new(
+                    c.sessions.clone(),
+                    c.truncated,
+                ));
             }
         }
-        let sessions = backend.list_sessions().await?;
+        let list = backend.list_sessions().await?;
         *self.cache.lock().await = Some(SessionListCache {
             fetched_at: now,
-            sessions: sessions.clone(),
+            sessions: list.sessions.clone(),
+            truncated: list.truncated,
         });
-        Ok(sessions)
+        Ok(list)
     }
 
     /// The model the NEXT turn will actually run, resolved generation-natively.

@@ -2862,11 +2862,12 @@ async fn handle_switch(
     message_id: &str,
     kind: ConversationKind,
 ) -> crate::error::Result<()> {
-    let sessions = handles
+    let list = handles
         .flow
         .sessions
         .cached_session_list(&handles.flow.backend)
         .await?;
+    let sessions = list.sessions;
     let lower = keyword.to_lowercase();
 
     // 1. Current thread's mapped sessions first.
@@ -3070,11 +3071,13 @@ async fn handle_attach(
     message_id: &str,
     kind: ConversationKind,
 ) -> crate::error::Result<()> {
-    let sessions = handles
+    let list = handles
         .flow
         .sessions
         .cached_session_list(&handles.flow.backend)
         .await?;
+    let truncated = list.truncated;
+    let sessions = list.sessions;
     match resolve_session(&sessions, query) {
         SessionResolution::Hit(s) => {
             let refusal = {
@@ -3093,13 +3096,22 @@ async fn handle_attach(
             Ok(())
         }
         SessionResolution::None => {
-            handles
-                .flow
-                .platform
-                .reply_text(message_id, &format!("No session matching \"{}\"", query))
-                .await?;
+            let reply = session_miss_reply(query, truncated);
+            handles.flow.platform.reply_text(message_id, &reply).await?;
             Ok(())
         }
+    }
+}
+
+/// The English not-found reply for `/attach` and `/topic --adopt`: a miss on a
+/// truncated list never asserts the target does not exist (issue #1392).
+fn session_miss_reply(query: &str, truncated: bool) -> String {
+    if truncated {
+        format!(
+            "No session matching \"{query}\" — the list was truncated; the target may be outside the truncated list"
+        )
+    } else {
+        format!("No session matching \"{query}\"")
     }
 }
 
@@ -3135,11 +3147,13 @@ async fn handle_sub_attach(
             .await?;
         return Ok(());
     };
-    let sessions = handles
+    let list = handles
         .flow
         .sessions
         .cached_session_list(&handles.flow.backend)
         .await?;
+    let truncated = list.truncated;
+    let sessions = list.sessions;
     let children: Vec<crate::backend::types::SessionListInfo> = sessions
         .iter()
         .filter(|s| s.is_child_of(&active_id) && !s.is_archived())
@@ -3230,33 +3244,50 @@ async fn handle_sub_attach(
                 .filter(|s| !s.is_child_of(&active_id) && !s.is_archived())
                 .cloned()
                 .collect();
-            match resolve_session(&out_of_scope, query) {
-                SessionResolution::Hit(s) => {
-                    handles.flow.platform
-                        .reply_text(
-                            message_id,
-                            &format!(
-                                "⚠️ 会话「{}」不是当前会话的直接子会话，`/sub attach` 只能接管当前会话的直接子会话。",
-                                crate::bridge::display::title_or_id_tail(s)
-                            ),
-                        )
-                        .await?;
-                    Ok(())
-                }
-                SessionResolution::Ambiguous(hits) => {
-                    let list = candidates_list("⚠️ 匹配到的会话都不是当前会话的直接子会话：", &hits);
-                    handles.flow.platform.reply_text(message_id, &list).await?;
-                    Ok(())
-                }
-                SessionResolution::None => {
-                    handles
-                        .flow
-                        .platform
-                        .reply_text(message_id, &format!("没有匹配的子会话：\"{}\"", query))
-                        .await?;
-                    Ok(())
-                }
-            }
+            reply_sub_attach_scope_miss(handles, query, message_id, &out_of_scope, truncated).await
+        }
+    }
+}
+
+/// Reply to a `/sub attach` miss after it was also not found among the rest of
+/// the store: name a non-child scope refusal, list ambiguous out-of-scope hits,
+/// or report no-match with the truncation caveat when the list was truncated.
+async fn reply_sub_attach_scope_miss(
+    handles: &CommandHandles,
+    query: &str,
+    message_id: &str,
+    out_of_scope: &[crate::backend::types::SessionListInfo],
+    truncated: bool,
+) -> crate::error::Result<()> {
+    match resolve_session(out_of_scope, query) {
+        SessionResolution::Hit(s) => {
+            handles
+                .flow
+                .platform
+                .reply_text(
+                    message_id,
+                    &format!(
+                        "⚠️ 会话「{}」不是当前会话的直接子会话，`/sub attach` 只能接管当前会话的直接子会话。",
+                        crate::bridge::display::title_or_id_tail(s)
+                    ),
+                )
+                .await?;
+            Ok(())
+        }
+        SessionResolution::Ambiguous(hits) => {
+            let list = candidates_list("⚠️ 匹配到的会话都不是当前会话的直接子会话：", &hits);
+            handles.flow.platform.reply_text(message_id, &list).await?;
+            Ok(())
+        }
+        SessionResolution::None => {
+            let reply = format!("没有匹配的子会话：\"{query}\"");
+            let reply = if truncated {
+                format!("{reply}（列表已截断，目标可能位于截断范围之外：may be outside the truncated list）")
+            } else {
+                reply
+            };
+            handles.flow.platform.reply_text(message_id, &reply).await?;
+            Ok(())
         }
     }
 }
@@ -3274,11 +3305,13 @@ async fn handle_topic_adopt(
     force: bool,
     message_id: &str,
 ) -> crate::error::Result<()> {
-    let sessions = handles
+    let list = handles
         .flow
         .sessions
         .cached_session_list(&handles.flow.backend)
         .await?;
+    let truncated = list.truncated;
+    let sessions = list.sessions;
     let info = match resolve_session(&sessions, keyword) {
         SessionResolution::Hit(s) => s.clone(),
         SessionResolution::Ambiguous(hits) => {
@@ -3287,11 +3320,8 @@ async fn handle_topic_adopt(
             return Ok(());
         }
         SessionResolution::None => {
-            handles
-                .flow
-                .platform
-                .reply_text(message_id, &format!("No session matching \"{}\"", keyword))
-                .await?;
+            let reply = session_miss_reply(keyword, truncated);
+            handles.flow.platform.reply_text(message_id, &reply).await?;
             return Ok(());
         }
     };

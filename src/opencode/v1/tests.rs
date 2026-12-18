@@ -10,7 +10,7 @@ use crate::backend::parsing::parse_model;
 use crate::bridge::test_support::{assert_line_level, capture_logs, level_count};
 use crate::error::BridgeError;
 use crate::opencode::client::OpenCodeBackend;
-use crate::test_http::{MockResponse, RecordedRequest, TestHttpServer};
+use crate::test_http::{DynamicResponse, MockResponse, RecordedRequest, TestHttpServer};
 use base64::Engine;
 
 #[test]
@@ -504,7 +504,9 @@ async fn list_sessions_gets_the_experimental_route_and_parses_camelcase_entries(
     );
     let client = v1_wire_client(&server, None);
 
-    let sessions = client.list_sessions().await.unwrap();
+    let list = client.list_sessions().await.unwrap();
+    assert!(!list.truncated, "a single terminating page is not truncated");
+    let sessions = list.sessions;
 
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].id, "ses_a");
@@ -556,7 +558,9 @@ async fn list_sessions_follows_the_cursor_to_the_end() {
     );
     let client = v1_wire_client(&server, None);
 
-    let sessions = client.list_sessions().await.unwrap();
+    let list = client.list_sessions().await.unwrap();
+    assert!(!list.truncated, "a terminating second page is not truncated");
+    let sessions = list.sessions;
 
     let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(ids, ["ses_new", "ses_old"], "both pages merged in order");
@@ -573,6 +577,40 @@ async fn list_sessions_follows_the_cursor_to_the_end() {
         second.query_param("roots"),
         None,
         "no roots filter on follow-up pages either"
+    );
+}
+
+/// Issue #1392: hitting `MAX_SESSION_PAGES` with a next cursor still present
+/// is reported explicitly as a truncated list — exactly 100 requests, every
+/// fetched row kept.
+#[tokio::test]
+async fn list_sessions_reports_truncation_at_the_page_cap() {
+    let server = TestHttpServer::start().await;
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = served.clone();
+    server.route_dynamic("GET", "/experimental/session", move |_| {
+        let page = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let body = serde_json::json!([{
+            "id": format!("ses_{page}"),
+            "title": format!("page {page}"),
+            "directory": "/work/cola",
+            "time": {"created": 1, "updated": 2},
+        }])
+        .to_string();
+        DynamicResponse::new(200, "application/json", body).header("x-next-cursor", format!("cursor-{page}"))
+    });
+    let client = v1_wire_client(&server, None);
+
+    let list = client.list_sessions().await.unwrap();
+
+    assert!(list.truncated, "a next cursor after the page cap means truncated");
+    assert_eq!(list.sessions.len(), 100, "every fetched row is returned");
+    assert_eq!(list.sessions.first().unwrap().id, "ses_1");
+    assert_eq!(list.sessions.last().unwrap().id, "ses_100");
+    assert_eq!(
+        server.request_count(),
+        100,
+        "the follow stops at exactly MAX_SESSION_PAGES requests"
     );
 }
 
@@ -594,7 +632,9 @@ async fn list_sessions_falls_back_to_the_project_scoped_route_on_404() {
     );
     let client = v1_wire_client(&server, None);
 
-    let sessions = client.list_sessions().await.unwrap();
+    let list = client.list_sessions().await.unwrap();
+    assert!(!list.truncated, "the fallback list has no cursor follow");
+    let sessions = list.sessions;
 
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].id, "ses_old");
@@ -658,6 +698,7 @@ async fn session_info_sends_the_directory_scope_and_parses_the_parent_chain() {
         serde_json::json!({
             "id": "ses_child",
             "parentID": "ses_parent",
+            "directory": "/work/cola",
             "title": "子会话",
             "model": {"providerID": "opencode-go", "id": "deepseek-v4-flash"},
         })
@@ -672,6 +713,7 @@ async fn session_info_sends_the_directory_scope_and_parses_the_parent_chain() {
 
     assert_eq!(info.id, "ses_child");
     assert_eq!(info.parent_id.as_deref(), Some("ses_parent"));
+    assert_eq!(info.directory, "/work/cola", "top-level V1 directory decodes");
     assert_eq!(info.title.as_deref(), Some("子会话"));
     let model = info.model.as_ref().expect("model should parse");
     assert_eq!(model.provider_id, "opencode-go");

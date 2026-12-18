@@ -34,7 +34,7 @@ use crate::backend::lifecycle::{AttachOutcome, EnsureAttached, ServerLifecycle};
 use crate::backend::types::{
     AgentInfo, ChangeScope, CreateSessionInput, FormAnswer, Location, ModelInfo, ModelOption, ModelScope,
     ModelSurface, ModelSurfaceQuery, PermissionRequest, PickKind, PromptFile, ProviderModels,
-    QuestionRequest, Session, SessionInfo, SessionListInfo, SessionModel, SessionStatus,
+    QuestionRequest, Session, SessionInfo, SessionModel, SessionStatus,
 };
 use crate::backend::{
     Backend, BackendDirectory, ChildEvidence, ModelIdentity, PromptSkill, SessionTranscript, SkillInfo,
@@ -2910,8 +2910,9 @@ impl Backend for CodexClient {
         })
     }
 
-    async fn list_sessions(&self) -> Result<Vec<SessionListInfo>> {
-        self.threads().list_all_any().await.map_err(client_error)
+    async fn list_sessions(&self) -> Result<crate::backend::types::SessionList> {
+        let sessions = self.threads().list_all_any().await.map_err(client_error)?;
+        Ok(crate::backend::types::SessionList::new(sessions, false))
     }
 
     async fn update_session_title(&self, session_id: &str, title: &str) -> Result<()> {
@@ -3628,6 +3629,7 @@ impl Backend for CodexClient {
         Ok(SessionInfo {
             id: thread.id,
             parent_id: thread.parent_thread_id,
+            directory: thread.cwd,
             title,
             model,
         })
@@ -3829,7 +3831,7 @@ impl Backend for CodexLifecycle {
         Backend::create_session(&self.current().await?, input).await
     }
 
-    async fn list_sessions(&self) -> Result<Vec<SessionListInfo>> {
+    async fn list_sessions(&self) -> Result<crate::backend::types::SessionList> {
         Backend::list_sessions(&self.current().await?).await
     }
 
@@ -4576,9 +4578,32 @@ mod tests {
             .session_info("thread-1", Some("/work/cola"))
             .await
             .expect("the session read");
+        assert_eq!(
+            info.directory, "/work/cola",
+            "thread cwd decodes onto SessionInfo"
+        );
         let model = info.model.expect("the session names its model");
         assert_eq!(model.id, "gpt-6-luna");
         assert_eq!(model.provider_id, "opencode-go");
+    }
+
+    /// Codex's `thread/list` walks every page with no page cap, so its neutral
+    /// session list is never marked truncated (issue #1392).
+    #[tokio::test]
+    async fn list_sessions_is_never_truncated_for_codex_threads() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "a thread",
+        ));
+        let client = connect(&url).await;
+
+        let list = client.list_sessions().await.expect("the thread list read");
+        assert!(!list.truncated, "Codex has no page cap to truncate the list");
+        assert_eq!(list.sessions.len(), 1);
+        assert_eq!(list.sessions[0].directory, "/work/cola");
     }
 
     /// The wire's `modelProvider` is nullable, and cola must not turn "the

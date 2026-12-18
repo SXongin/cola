@@ -22,7 +22,7 @@ use crate::backend::parsing::parse_model;
 use crate::backend::types::{
     AgentInfo, ChangeScope, CreateSessionInput, CreateSessionResponse, FormAnswer, Location, McpServerStatus,
     ModelInfo, ModelOption, ModelScope, ModelSurface, ModelSurfaceQuery, PermissionRequest, PromptFile,
-    ProviderModels, QuestionRequest, Session, SessionInfo, SessionListInfo, SessionSelection, SessionStatus,
+    ProviderModels, QuestionRequest, Session, SessionInfo, SessionList, SessionSelection, SessionStatus,
 };
 
 /// Session creation, on the `/api` surface both generations serve. It is a
@@ -362,8 +362,19 @@ impl OpenCodeBackend {
         Ok(body.data)
     }
 
-    pub async fn list_sessions(&self) -> crate::error::Result<Vec<SessionListInfo>> {
+    pub async fn list_sessions(&self) -> crate::error::Result<SessionList> {
         self.strategy().list_sessions(&self.transport).await
+    }
+
+    /// Session locations observed on the live event stream since the last
+    /// drain (V2's `session.moved` events; empty on V1).
+    pub fn take_session_moves(&self) -> Vec<(String, String)> {
+        self.strategy().take_session_moves()
+    }
+
+    /// The live event stream's reconnect epoch (V2; `0` on V1).
+    pub fn event_stream_epoch(&self) -> u64 {
+        self.strategy().event_stream_epoch()
     }
 
     pub async fn update_session_title(&self, session_id: &str, title: &str) -> crate::error::Result<()> {

@@ -56,13 +56,16 @@ pub(crate) async fn switch_card_data(
     Vec<String>,
     SwitchScope,
     Option<String>,
+    bool,
 ) {
-    let sessions = handles
+    let list = handles
         .flow
         .sessions
         .cached_session_list(&handles.flow.backend)
         .await
         .unwrap_or_default();
+    let truncated = list.truncated;
+    let sessions = list.sessions;
     // Pending-first (ADR-0041): a declared Pending Session defines the current
     // directory even though `get_active` is `None` for the thread.
     let current_dir = handles
@@ -108,7 +111,7 @@ pub(crate) async fn switch_card_data(
             .collect();
         (active, mapped)
     };
-    (shown, active_id, mapped_ids, scope, current_dir)
+    (shown, active_id, mapped_ids, scope, current_dir, truncated)
 }
 
 /// Build and send the interactive `/switch` session card (ADR-0012, issue 04,
@@ -121,7 +124,7 @@ pub(crate) async fn send_switch_card(
     scope: SwitchScope,
     message_id: &str,
 ) -> Result<()> {
-    let (shown, active_id, mapped_ids, scope, current_dir) =
+    let (shown, active_id, mapped_ids, scope, current_dir, truncated) =
         switch_card_data(handles, thread_key, keyword, scope).await;
     let card = super::session::build_switch_card(
         thread_key,
@@ -132,6 +135,7 @@ pub(crate) async fn send_switch_card(
         current_dir.as_deref(),
         active_id.as_deref(),
         &mapped_ids,
+        truncated,
     );
     handles.flow.platform.reply_card(message_id, &card).await?;
     Ok(())
@@ -191,16 +195,19 @@ pub(crate) async fn child_card_data(
 ) -> (
     Vec<crate::backend::types::SessionListInfo>,
     std::collections::HashMap<String, Option<crate::backend::types::SessionStatus>>,
+    bool,
 ) {
     let Some(active_id) = handles.flow.sessions.get_session_id(thread_key).await else {
-        return (Vec::new(), std::collections::HashMap::new());
+        return (Vec::new(), std::collections::HashMap::new(), false);
     };
-    let sessions = handles
+    let list = handles
         .flow
         .sessions
         .cached_session_list(&handles.flow.backend)
         .await
         .unwrap_or_default();
+    let truncated = list.truncated;
+    let sessions = list.sessions;
     let lower = keyword.to_lowercase();
     let mut children: Vec<crate::backend::types::SessionListInfo> = sessions
         .into_iter()
@@ -283,7 +290,7 @@ pub(crate) async fn child_card_data(
         };
         statuses.insert(child.id.clone(), status);
     }
-    (children, statuses)
+    (children, statuses, truncated)
 }
 
 /// Build and send the read-only `/sub` child-session card (spec #344): the
@@ -295,7 +302,7 @@ pub(crate) async fn send_child_card(
     keyword: &str,
     message_id: &str,
 ) -> Result<()> {
-    let (children, statuses) = child_card_data(handles, thread_key, keyword, 1).await;
+    let (children, statuses, truncated) = child_card_data(handles, thread_key, keyword, 1).await;
     let card = super::session::build_child_card(
         thread_key,
         &children,
@@ -303,6 +310,7 @@ pub(crate) async fn send_child_card(
         keyword,
         1,
         jiff::Timestamp::now().as_millisecond(),
+        truncated,
     );
     handles.flow.platform.reply_card(message_id, &card).await?;
     Ok(())
@@ -323,13 +331,15 @@ pub(crate) async fn dir_card_data(
     handles: &CommandHandles,
     thread_key: &ThreadKey,
     keyword: &str,
-) -> (Vec<String>, Option<String>) {
-    let sessions = handles
+) -> (Vec<String>, Option<String>, bool) {
+    let list = handles
         .flow
         .sessions
         .cached_session_list(&handles.flow.backend)
         .await
         .unwrap_or_default();
+    let truncated = list.truncated;
+    let sessions = list.sessions;
     // Directory -> latest activity. A directory's freshness is its most
     // recently active session's `time.updated`.
     let mut by_dir: Vec<(String, i64)> = Vec::new();
@@ -373,7 +383,7 @@ pub(crate) async fn dir_card_data(
         let lower = keyword.to_lowercase();
         dirs.retain(|dir| matches_directory(dir, &lower));
     }
-    (dirs, current_dir)
+    (dirs, current_dir, truncated)
 }
 
 /// Case-insensitive token-AND match on a directory path (ADR-0051): the
@@ -392,8 +402,8 @@ pub(crate) async fn send_dir_card(
     thread_key: &ThreadKey,
     message_id: &str,
 ) -> Result<()> {
-    let (dirs, current_dir) = dir_card_data(handles, thread_key, "").await;
-    let card = super::session::build_dir_card(thread_key, &dirs, current_dir.as_deref(), "", 1);
+    let (dirs, current_dir, truncated) = dir_card_data(handles, thread_key, "").await;
+    let card = super::session::build_dir_card(thread_key, &dirs, current_dir.as_deref(), "", 1, truncated);
     handles.flow.platform.reply_card(message_id, &card).await?;
     Ok(())
 }
@@ -1115,7 +1125,7 @@ mod tests {
         let (app, _platform) = build_app(cfg, backend).await;
         seed_session(&app, "ses_root", "/work").await;
 
-        let (children, statuses) = child_card_data(&app.command_handles(), &key(), "", 1).await;
+        let (children, statuses, _) = child_card_data(&app.command_handles(), &key(), "", 1).await;
         assert_eq!(children.len(), 1, "the child-only run is a /sub row");
         assert_eq!(
             children[0].id, "thread_child",
@@ -1198,7 +1208,7 @@ mod tests {
         let (app, _platform) = build_app(cfg, backend).await;
         seed_session(&app, "ses_root", "/work").await;
 
-        let (children, statuses) = child_card_data(&app.command_handles(), &key(), "", 1).await;
+        let (children, statuses, _) = child_card_data(&app.command_handles(), &key(), "", 1).await;
         assert_eq!(
             children.len(),
             1,
@@ -1246,7 +1256,7 @@ mod tests {
         ]);
         let (app, _platform) = build_app(cfg, backend).await;
 
-        let (dirs, current) = dir_card_data(&app.command_handles(), &key(), "").await;
+        let (dirs, current, _) = dir_card_data(&app.command_handles(), &key(), "").await;
         assert_eq!(dirs, vec!["/work/a".to_string(), "/work/b".to_string()]);
         assert_eq!(current, None);
     }
@@ -1271,21 +1281,21 @@ mod tests {
 
         // Token AND: "work a" matches /work/a, not /work/b; "AUTH" matches
         // case-insensitively; a session title is not a haystack.
-        let (dirs, _) = dir_card_data(&app.command_handles(), &key(), "work a").await;
+        let (dirs, _, _) = dir_card_data(&app.command_handles(), &key(), "work a").await;
         assert_eq!(dirs, vec!["/work/a".to_string()]);
-        let (dirs, _) = dir_card_data(&app.command_handles(), &key(), "AUTH").await;
+        let (dirs, _, _) = dir_card_data(&app.command_handles(), &key(), "AUTH").await;
         assert_eq!(dirs, vec!["/other/auth".to_string()]);
-        let (dirs, _) = dir_card_data(&app.command_handles(), &key(), "项目A").await;
+        let (dirs, _, _) = dir_card_data(&app.command_handles(), &key(), "项目A").await;
         assert!(dirs.is_empty(), "session titles are not matched: {dirs:?}");
 
         // The current directory participates in filtering.
         seed_session(&app, "ses_a", "/work/a").await;
-        let (dirs, current) = dir_card_data(&app.command_handles(), &key(), "b").await;
+        let (dirs, current, _) = dir_card_data(&app.command_handles(), &key(), "b").await;
         assert_eq!(dirs, vec!["/work/b".to_string()]);
         assert_eq!(current.as_deref(), Some("/work/a"));
 
         // An empty keyword keeps the whole union.
-        let (dirs, _) = dir_card_data(&app.command_handles(), &key(), "").await;
+        let (dirs, _, _) = dir_card_data(&app.command_handles(), &key(), "").await;
         assert_eq!(dirs.len(), 3);
     }
 
@@ -1314,7 +1324,7 @@ mod tests {
         seed_session(&app, "ses_gone", "/work/gone").await;
         seed_session(&app, "ses_arch", "/work/arch").await;
 
-        let (dirs, current) = dir_card_data(&app.command_handles(), &key(), "").await;
+        let (dirs, current, _) = dir_card_data(&app.command_handles(), &key(), "").await;
         assert_eq!(
             dirs,
             vec![
@@ -1339,7 +1349,7 @@ mod tests {
 
         seed_session(&app, "ses_x", "/work/x").await;
 
-        let (dirs, current) = dir_card_data(&app.command_handles(), &key(), "").await;
+        let (dirs, current, _) = dir_card_data(&app.command_handles(), &key(), "").await;
         assert_eq!(dirs, vec!["/work/x".to_string()]);
         assert_eq!(current, Some("/work/x".to_string()));
     }
@@ -1356,7 +1366,7 @@ mod tests {
 
         seed_pending(&app, PendingEntry::new(key(), "/work/pending")).await;
 
-        let (dirs, current) = dir_card_data(&app.command_handles(), &key(), "").await;
+        let (dirs, current, _) = dir_card_data(&app.command_handles(), &key(), "").await;
         assert_eq!(dirs, vec!["/work/pending".to_string()]);
         assert_eq!(current, Some("/work/pending".to_string()));
     }
@@ -1375,7 +1385,7 @@ mod tests {
 
         seed_pending(&app, PendingEntry::new(key(), "/work/pending")).await;
 
-        let (dirs, current) = dir_card_data(&app.command_handles(), &key(), "").await;
+        let (dirs, current, _) = dir_card_data(&app.command_handles(), &key(), "").await;
         assert_eq!(
             dirs,
             vec!["/work/pending".to_string(), "/work/a".to_string()],
@@ -1405,7 +1415,7 @@ mod tests {
         .await;
         seed_pending(&app, PendingEntry::new(key(), "/work/pending")).await;
 
-        let (shown, active_id, mapped_ids, scope, current_dir) =
+        let (shown, active_id, mapped_ids, scope, current_dir, _) =
             switch_card_data(&app.command_handles(), &key(), "", SwitchScope::All).await;
 
         assert_eq!(shown.len(), 2);
@@ -1413,5 +1423,50 @@ mod tests {
         assert!(active_id.is_none(), "a pending means no active session");
         assert_eq!(mapped_ids, vec!["ses_old".to_string()]);
         assert_eq!(scope, SwitchScope::All);
+    }
+
+    /// Issue #1392: the list read's truncated flag survives the 30 s cache and
+    /// reaches all three session-list card data sources.
+    #[tokio::test]
+    async fn truncated_session_list_reaches_card_data_and_cache() {
+        let _wd = test_work_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let mut backend = MockBackend::new(realistic_parts());
+        let mut child = list_session("ses_c1", "子", "/work/a", 200);
+        child.parent_id = Some("ses_root".into());
+        backend.given_truncated_sessions(vec![list_session("ses_root", "根", "/work/a", 100), child]);
+        let calls = backend.list_sessions_calls.clone();
+        let (app, _platform) = build_app(cfg, backend).await;
+        seed_entry(
+            &app,
+            crate::config::SessionEntry::new(key(), "ses_root", "/work/a"),
+        )
+        .await;
+
+        let first = app.core.cached_session_list().await.unwrap();
+        let second = app.core.cached_session_list().await.unwrap();
+        assert!(
+            first.truncated && second.truncated,
+            "the truncated flag is retained in the cache"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the second read serves the cache"
+        );
+
+        let (children, _statuses, child_truncated) =
+            child_card_data(&app.command_handles(), &key(), "", 1).await;
+        assert_eq!(children.len(), 1);
+        assert!(child_truncated, "the /sub card data carries truncation");
+
+        let (dirs, _current, dir_truncated) = dir_card_data(&app.command_handles(), &key(), "").await;
+        assert_eq!(dirs, vec!["/work/a".to_string()]);
+        assert!(dir_truncated, "the /dir card data carries truncation");
+
+        let (_shown, _active, _mapped, _scope, _current, switch_truncated) =
+            switch_card_data(&app.command_handles(), &key(), "", SwitchScope::All).await;
+        assert!(switch_truncated, "the /switch card data carries truncation");
     }
 }

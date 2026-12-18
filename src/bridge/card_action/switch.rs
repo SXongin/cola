@@ -102,7 +102,7 @@ impl App {
                 // #344; the sanctioned path is `/sub attach`).
                 let force = op == "force_adopt";
                 let sessions = core.cached_session_list().await.ok()?;
-                let target = sessions.iter().find(|s| s.id == session_id)?.clone();
+                let target = sessions.sessions.iter().find(|s| s.id == session_id)?.clone();
                 let child_refusal = {
                     let store = core.sessions.lock().await;
                     command::child_adoption_refusal(&store, &thread_key, &target)
@@ -261,7 +261,7 @@ impl App {
                 };
                 let open_message_id = open_message_id.to_string();
                 let sessions = core.cached_session_list().await.ok()?;
-                let target = sessions.iter().find(|s| s.id == session_id)?.clone();
+                let target = sessions.sessions.iter().find(|s| s.id == session_id)?.clone();
                 if target.is_child() {
                     return Some(CardActionResult {
                         card: None,
@@ -320,7 +320,7 @@ impl App {
         scope: crate::feishu::card::session::SwitchScope,
         page: usize,
     ) -> serde_json::Value {
-        let (shown, active_id, mapped_ids, scope, current_dir) =
+        let (shown, active_id, mapped_ids, scope, current_dir, truncated) =
             crate::feishu::card::command::switch_card_data(
                 &core.command_handles(),
                 thread_key,
@@ -337,6 +337,7 @@ impl App {
             current_dir.as_deref(),
             active_id.as_deref(),
             &mapped_ids,
+            truncated,
         )
     }
 

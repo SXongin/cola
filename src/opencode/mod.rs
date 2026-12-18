@@ -53,7 +53,7 @@ use async_trait::async_trait;
 use client::OpenCodeBackend;
 use types::{
     AgentInfo, CreateSessionInput, FormAnswer, ModelInfo, ModelSurface, ModelSurfaceQuery, PermissionRequest,
-    PromptFile, ProviderModels, QuestionRequest, Session, SessionInfo, SessionListInfo, SessionSelection,
+    PromptFile, ProviderModels, QuestionRequest, Session, SessionInfo, SessionList, SessionSelection,
     SessionStatus,
 };
 
@@ -79,8 +79,16 @@ impl Backend for OpenCodeBackend {
         OpenCodeBackend::create_session(self, input).await
     }
 
-    async fn list_sessions(&self) -> Result<Vec<SessionListInfo>> {
+    async fn list_sessions(&self) -> Result<SessionList> {
         OpenCodeBackend::list_sessions(self).await
+    }
+
+    fn take_session_moves(&self) -> Vec<(String, String)> {
+        OpenCodeBackend::take_session_moves(self)
+    }
+
+    fn event_stream_epoch(&self) -> u64 {
+        OpenCodeBackend::event_stream_epoch(self)
     }
 
     async fn update_session_title(&self, session_id: &str, title: &str) -> Result<()> {

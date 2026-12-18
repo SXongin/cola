@@ -204,7 +204,9 @@ async fn list_sessions_unwraps_the_data_envelope_and_follows_the_body_cursor() {
     );
     let client = v2_wire_client(&server);
 
-    let sessions = client.list_sessions().await.unwrap();
+    let list = client.list_sessions().await.unwrap();
+    assert!(!list.truncated, "a terminating empty page is not truncated");
+    let sessions = list.sessions;
 
     let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(
@@ -245,6 +247,43 @@ async fn list_sessions_unwraps_the_data_envelope_and_follows_the_body_cursor() {
     assert_eq!(
         request_at(&server, 2).query_param("cursor").as_deref(),
         Some("c2")
+    );
+}
+
+/// Issue #1392: hitting `MAX_SESSION_PAGES` with a next cursor still present
+/// is reported explicitly as a truncated list — exactly 100 requests, every
+/// fetched row kept.
+#[tokio::test]
+async fn list_sessions_reports_truncation_at_the_page_cap() {
+    let server = TestHttpServer::start().await;
+    let served = Arc::new(AtomicUsize::new(0));
+    let counter = served.clone();
+    server.route_dynamic("GET", "/api/session", move |_| {
+        let page = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let body = serde_json::json!({
+            "data": [{
+                "id": format!("ses_{page}"),
+                "title": format!("page {page}"),
+                "location": {"directory": "/work/cola"},
+                "time": {"created": 1, "updated": 2},
+            }],
+            "cursor": {"next": format!("c{page}")},
+        })
+        .to_string();
+        DynamicResponse::new(200, "application/json", body)
+    });
+    let client = v2_wire_client(&server);
+
+    let list = client.list_sessions().await.unwrap();
+
+    assert!(list.truncated, "a next cursor after the page cap means truncated");
+    assert_eq!(list.sessions.len(), 100, "every fetched row is returned");
+    assert_eq!(list.sessions.first().unwrap().id, "ses_1");
+    assert_eq!(list.sessions.last().unwrap().id, "ses_100");
+    assert_eq!(
+        wired_requests(&server).len(),
+        100,
+        "the follow stops at exactly MAX_SESSION_PAGES requests"
     );
 }
 
@@ -309,6 +348,10 @@ async fn session_info_unwraps_the_data_envelope_and_sends_no_directory_scope() {
 
     assert_eq!(info.id, "ses_child");
     assert_eq!(info.parent_id.as_deref(), Some("ses_parent"));
+    assert_eq!(
+        info.directory, "/work/cola",
+        "location.directory decodes onto SessionInfo"
+    );
     assert_eq!(info.title.as_deref(), Some("子会话"));
     let model = info.model.as_ref().expect("model should parse");
     assert_eq!(model.provider_id, "opencode-go");

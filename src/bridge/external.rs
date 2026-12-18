@@ -55,6 +55,13 @@ pub struct ExternalFlow {
     /// from [`Self::render_idle_timeout_ms`] — "nobody can act" vs "nothing is
     /// produced" — so the two never share one value (#457).
     pub wake_settle_grace_ms: std::sync::atomic::AtomicU64,
+    /// How often (ms) Session Sync reconciles every mapped session's directory
+    /// through `session_info` (issue #1392). Defaults to 30 s; tests store a
+    /// small value so the throttle branch runs without sleeping.
+    pub location_reconcile_interval_ms: std::sync::atomic::AtomicU64,
+    /// The last backend event-stream reconnect epoch this flow observed, and
+    /// when the last location reconcile ran.
+    location_reconcile: std::sync::Mutex<LocationReconcile>,
     /// The Completion Notice's opt-in rules (ADR-0043), wired by the
     /// coordinator: this pass settles a yielded card's quiet true end (ADR-0060)
     /// and announces it with the same notice every other turn end sends.
@@ -70,6 +77,14 @@ pub struct ExternalFlow {
 /// `release` lets the arm continue to its seed and record.
 #[cfg(test)]
 pub(crate) type ArmAfterSpawnGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+/// The Session Sync location reconcile's small piece of state: the last
+/// event-stream reconnect epoch seen and the last `session_info` reconcile time.
+#[derive(Default)]
+struct LocationReconcile {
+    seen_epoch: Option<u64>,
+    last_reconcile: Option<std::time::Instant>,
+}
 
 /// A busy follow's prepared facts (ADR-0100): everything
 /// [`ExternalFlow::arm_snapshot_follow_locked`] needs except the card id, which
@@ -115,6 +130,8 @@ impl ExternalFlow {
             render_poll_ms: std::sync::atomic::AtomicU64::new(1_500),
             render_idle_timeout_ms: std::sync::atomic::AtomicU64::new(600_000),
             wake_settle_grace_ms: std::sync::atomic::AtomicU64::new(600_000),
+            location_reconcile_interval_ms: std::sync::atomic::AtomicU64::new(30_000),
+            location_reconcile: std::sync::Mutex::new(LocationReconcile::default()),
             notice,
             #[cfg(test)]
             arm_after_spawn_gate: Arc::new(Mutex::new(None)),
@@ -283,53 +300,116 @@ impl ExternalFlow {
         crate::bridge::turn::reconcile_staged_cursors(&handles.cards).await;
     }
 
-    /// Follow every mapped Session's server-reported location (#433): a
+    /// Follow every mapped Session's server-reported location (#433, #1392): a
     /// Session can move itself into another directory mid-life (an agent
     /// creating and entering a git worktree), and the directory-routed reads
     /// — the permission/form sweeps, the next turn's work context, the reap's
-    /// status read — must target the new directory. One list read per pass,
-    /// through the shared session-list cache (at most one fetch per cache TTL
-    /// touches the wire); a session absent from the list, an empty directory
-    /// or an unchanged one all claim nothing. A V1 server has no move, so the
-    /// same read simply never observes a change there.
+    /// status read — must target the new directory. The V2 event stream's
+    /// `session.moved` events are drained first (each is applied without a
+    /// `list_sessions` call). The event stream reconnecting, or the periodic
+    /// 30 s throttle, reconciles every mapped session through `session_info`
+    /// instead of walking the whole store.
     ///
     /// Returns the PRE-follow directory of every session this pass moved
     /// (session id → directory) — the reap's move-verdict baseline for a
     /// record that carries no directory of its own (#439).
     async fn follow_locations(&self, handles: &FlowHandles) -> HashMap<String, String> {
         let read_timeout_ms = self.request_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
-        let Some(Ok(sessions)) = crate::bridge::bounded_call(
-            "session sync location read",
-            read_timeout_ms,
-            handles.sessions.cached_session_list(&handles.backend),
-        )
-        .await
-        else {
-            return HashMap::new();
-        };
-        let locations: Vec<(String, String)> = sessions
+        let mut moved_from = HashMap::new();
+
+        let pending: Vec<(String, String)> = handles
+            .backend
+            .take_session_moves()
             .into_iter()
-            .filter(|listed| !listed.directory.is_empty())
-            .map(|listed| (listed.id, listed.directory))
+            .filter(|(_, directory)| !directory.is_empty())
             .collect();
-        match handles.sessions.follow_locations(&locations).await {
+        if !pending.is_empty() {
+            Self::apply_locations(handles, &pending, &mut moved_from).await;
+        }
+
+        let epoch = handles.backend.event_stream_epoch();
+        let interval = std::time::Duration::from_millis(
+            self.location_reconcile_interval_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let reconcile = {
+            let mut state = self.location_reconcile.lock().expect("location reconcile lock");
+            let epoch_changed = state.seen_epoch.is_some_and(|seen| seen != epoch);
+            state.seen_epoch = Some(epoch);
+            let throttle_elapsed = state.last_reconcile.is_none_or(|last| last.elapsed() >= interval);
+            let due = epoch_changed || throttle_elapsed;
+            if due {
+                state.last_reconcile = Some(std::time::Instant::now());
+            }
+            due
+        };
+        if !reconcile {
+            return moved_from;
+        }
+
+        let mapped: Vec<(String, String)> = {
+            let store = handles.sessions.store.lock().await;
+            store
+                .all_entries()
+                .into_iter()
+                .map(|entry| (entry.session_id.clone(), entry.directory.clone()))
+                .collect()
+        };
+        let mut locations = Vec::new();
+        for (session_id, directory) in mapped {
+            if moved_from.contains_key(&session_id) {
+                continue;
+            }
+            let read = crate::bridge::bounded_call(
+                "session sync location reconcile",
+                read_timeout_ms,
+                handles
+                    .backend
+                    .session_info(&session_id, Some(directory.as_str())),
+            )
+            .await;
+            match read {
+                Some(Ok(info)) if !info.directory.is_empty() => {
+                    locations.push((session_id, info.directory));
+                }
+                Some(Err(e)) => {
+                    tracing::debug!(
+                        "session sync: could not reconcile the location of session {session_id}: {e}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        if !locations.is_empty() {
+            Self::apply_locations(handles, &locations, &mut moved_from).await;
+        }
+        moved_from
+    }
+
+    /// Apply one batch of `(session id, directory)` moves to the store and fold
+    /// the moved sessions' pre-follow directories into `moved_from`.
+    async fn apply_locations(
+        handles: &FlowHandles,
+        locations: &[(String, String)],
+        moved_from: &mut HashMap<String, String>,
+    ) {
+        match handles.sessions.follow_locations(locations).await {
             Ok(moved) => {
                 let listed: HashMap<&str, &str> = locations
                     .iter()
                     .map(|(session_id, directory)| (session_id.as_str(), directory.as_str()))
                     .collect();
-                for (session_id, previous) in &moved {
+                for (session_id, previous) in moved {
                     if let Some(directory) = listed.get(session_id.as_str()) {
                         tracing::info!(
                             "session {session_id} followed its move from {previous} to {directory}"
                         );
                     }
+                    moved_from.insert(session_id, previous);
                 }
-                moved.into_iter().collect()
             }
             Err(e) => {
                 tracing::warn!("session sync: could not follow the session locations: {e}");
-                HashMap::new()
             }
         }
     }

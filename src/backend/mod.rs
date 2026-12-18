@@ -48,7 +48,7 @@ use crate::error::Result;
 
 use types::{
     AgentInfo, CreateSessionInput, FormAnswer, McpServerStatus, ModelInfo, ModelSurface, ModelSurfaceQuery,
-    PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionInfo, SessionListInfo,
+    PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionInfo, SessionList,
     SessionSelection, SessionStatus,
 };
 
@@ -225,8 +225,9 @@ pub enum SteerOutcome {
 /// [`Self::switch_session_model`], [`Self::switch_session_agent`],
 /// [`Self::keeps_session_selection`], [`Self::reuse_continues_an_admitted_turn`],
 /// [`Self::resume_supported`], [`Self::resume`], [`Self::session_diff`],
-/// [`Self::task_runtime`], [`Self::shell_output`], [`Self::child_evidence`] and
-/// [`Self::mcp_server_statuses`].
+/// [`Self::task_runtime`], [`Self::shell_output`], [`Self::child_evidence`],
+/// [`Self::mcp_server_statuses`], [`Self::take_session_moves`] and
+/// [`Self::event_stream_epoch`].
 ///
 /// One more default is structural rather than a missing surface:
 /// [`Self::is_addressable_session_id`] answers the `ses…` id shape both
@@ -267,8 +268,25 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     /// at its first turn (spec #922).
     async fn create_session(&self, input: &CreateSessionInput) -> Result<Session>;
 
-    /// List every session in the shared store (canonical `GET /session`).
-    async fn list_sessions(&self) -> Result<Vec<SessionListInfo>>;
+    /// List sessions in the shared store (canonical `GET /session`), reporting
+    /// whether the page cap stopped the read before the store was exhausted.
+    async fn list_sessions(&self) -> Result<SessionList>;
+
+    /// Session locations observed on the backend's live event stream since the
+    /// last drain, as `(session_id, directory)` pairs. The default is empty:
+    /// a client without a live move event (V1, Codex) reports nothing, and
+    /// Session Sync falls back to its periodic `session_info` reconcile.
+    fn take_session_moves(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// A monotonic counter that changes when the backend's live event stream
+    /// reconnects, so a caller can reconcile state that may have changed during
+    /// the disconnect. The default is `0`: a client without such a stream has
+    /// no reconnect signal to report.
+    fn event_stream_epoch(&self) -> u64 {
+        0
+    }
 
     /// Rename a session server-side (`PATCH /session/{id}` with a title).
     async fn update_session_title(&self, session_id: &str, title: &str) -> Result<()>;
@@ -1173,8 +1191,8 @@ mod core_only_client {
             })
         }
 
-        async fn list_sessions(&self) -> Result<Vec<SessionListInfo>> {
-            Ok(Vec::new())
+        async fn list_sessions(&self) -> Result<SessionList> {
+            Ok(SessionList::default())
         }
 
         async fn update_session_title(&self, _session_id: &str, _title: &str) -> Result<()> {
@@ -1284,6 +1302,7 @@ mod core_only_client {
             Ok(SessionInfo {
                 id: session_id.to_string(),
                 parent_id: None,
+                directory: String::new(),
                 title: None,
                 model: None,
             })
@@ -1346,6 +1365,15 @@ mod core_only_client {
         assert!(!client.owns_next_turn_pending());
         assert!(!client.tracks_thread_provider());
         assert_eq!(client.configured_provider("/work/cola"), None);
+        assert!(
+            client.take_session_moves().is_empty(),
+            "a client without a move event stream reports no pending moves"
+        );
+        assert_eq!(
+            client.event_stream_epoch(),
+            0,
+            "a client without a move event stream reports no reconnect epoch"
+        );
         client.resume("ses_core").await.unwrap();
         client.switch_session_model("ses_core", &model).await.unwrap();
         client.switch_session_agent("ses_core", "build").await.unwrap();
