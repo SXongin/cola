@@ -324,7 +324,7 @@ impl ExternalFlow {
             .filter(|(_, directory)| !directory.is_empty())
             .collect();
         if !pending.is_empty() {
-            Self::apply_locations(handles, &pending, &mut moved_from).await;
+            let _ = Self::apply_locations(handles, &pending, &mut moved_from).await;
         }
 
         let epoch = handles.backend.event_stream_epoch();
@@ -333,15 +333,10 @@ impl ExternalFlow {
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
         let reconcile = {
-            let mut state = self.location_reconcile.lock().expect("location reconcile lock");
+            let state = self.location_reconcile.lock().expect("location reconcile lock");
             let epoch_changed = state.seen_epoch.is_some_and(|seen| seen != epoch);
-            state.seen_epoch = Some(epoch);
             let throttle_elapsed = state.last_reconcile.is_none_or(|last| last.elapsed() >= interval);
-            let due = epoch_changed || throttle_elapsed;
-            if due {
-                state.last_reconcile = Some(std::time::Instant::now());
-            }
-            due
+            epoch_changed || throttle_elapsed
         };
         if !reconcile {
             return moved_from;
@@ -372,32 +367,44 @@ impl ExternalFlow {
             });
         let results = futures_util::future::join_all(reads).await;
         let mut locations = Vec::new();
+        let mut failed = false;
         for (session_id, read) in results {
             match read {
                 Some(Ok(info)) if !info.directory.is_empty() => {
                     locations.push((session_id, info.directory));
                 }
+                Some(Ok(_)) => {}
                 Some(Err(e)) => {
+                    failed = true;
                     tracing::debug!(
                         "session sync: could not reconcile the location of session {session_id}: {e}"
                     );
                 }
-                _ => {}
+                None => failed = true,
             }
         }
-        if !locations.is_empty() {
-            Self::apply_locations(handles, &locations, &mut moved_from).await;
+        if !locations.is_empty() && !Self::apply_locations(handles, &locations, &mut moved_from).await {
+            failed = true;
+        }
+        if !failed {
+            // Only a completed reconcile starts the throttle window: a failed
+            // or timed-out read retries on the next pass instead of waiting it
+            // out on V1/Codex, which have no reconnect epoch (review on #1430).
+            let mut state = self.location_reconcile.lock().expect("location reconcile lock");
+            state.seen_epoch = Some(epoch);
+            state.last_reconcile = Some(std::time::Instant::now());
         }
         moved_from
     }
 
     /// Apply one batch of `(session id, directory)` moves to the store and fold
-    /// the moved sessions' pre-follow directories into `moved_from`.
+    /// the moved sessions' pre-follow directories into `moved_from`. Returns
+    /// whether the mapping write succeeded.
     async fn apply_locations(
         handles: &FlowHandles,
         locations: &[(String, String)],
         moved_from: &mut HashMap<String, String>,
-    ) {
+    ) -> bool {
         match handles.sessions.follow_locations(locations).await {
             Ok(moved) => {
                 let listed: HashMap<&str, &str> = locations
@@ -412,9 +419,11 @@ impl ExternalFlow {
                     }
                     moved_from.insert(session_id, previous);
                 }
+                true
             }
             Err(e) => {
                 tracing::warn!("session sync: could not follow the session locations: {e}");
+                false
             }
         }
     }
