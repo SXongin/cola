@@ -1,5 +1,9 @@
 # cola renders by polling only; the SSE event surface is dead code
 
+> **Amended by ADR-0135**: the V2 event stream also feeds Session Sync's pending
+> `session.moved` queue and reconnect epoch; polled reads remain the source of
+> truth.
+
 > **Amended 2026-10-01 (#470)**: cola now consumes V2's `GET /api/event`
 > stream — for one purpose only: overlaying ephemeral `session.tool.progress`
 > metadata onto RUNNING tool parts at transcript decode, so a live `subagent`

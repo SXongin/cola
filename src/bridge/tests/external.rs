@@ -3184,6 +3184,114 @@ async fn session_sync_reconcile_bounds_hung_reads_to_one_timeout() {
     .expect("8 hung session_info reads must share one 100ms timeout, not serialize to 800ms");
 }
 
+/// Review on #1430: a failed reconcile must retry on the next pass instead of
+/// waiting out the throttle (V1/Codex have no reconnect epoch); a successful
+/// retry then starts the throttle window.
+#[tokio::test]
+async fn session_sync_retries_a_failed_reconcile_on_the_next_pass() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.with_session_directory("ses_retry", "/work/retry-new");
+    mock.fail_session_infos(1);
+    let info_calls = mock.session_info_calls.clone();
+    let list_calls = mock.list_sessions_calls.clone();
+    let (app, _platform) = build_app(cfg, mock).await;
+    app.external
+        .location_reconcile_interval_ms
+        .store(60_000, std::sync::atomic::Ordering::Relaxed);
+    let key = crate::config::ThreadKey::new("oc_retry".into(), "oc_retry".into());
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key, "ses_retry", "/work/retry-old"),
+    )
+    .await;
+    app.external
+        .last_user_msg_epoch
+        .lock()
+        .await
+        .insert("ses_retry".into(), now_ms());
+
+    spawn_sync(&app);
+    wait_for("the failed reconcile retries and applies the move", || async {
+        (info_calls.lock().await.len() >= 2
+            && app
+                .sessions
+                .lock()
+                .await
+                .directory_for_session("ses_retry")
+                .as_deref()
+                == Some("/work/retry-new"))
+        .then_some(())
+    })
+    .await;
+    let calls_after_success = info_calls.lock().await.len();
+    let baseline = app
+        .external
+        .poll_passes
+        .load(std::sync::atomic::Ordering::Relaxed);
+    wait_for_poll_passes(
+        &app.external.poll_passes,
+        baseline,
+        3,
+        "passes after the successful retry",
+    )
+    .await;
+    assert_eq!(
+        info_calls.lock().await.len(),
+        calls_after_success,
+        "a successful retry starts the 30 s throttle"
+    );
+    assert_eq!(
+        list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Session Sync retries through session_info, never the full store list"
+    );
+}
+
+/// Review on #1430: a hung reconcile read times out as a failure and retries
+/// on the next pass without waiting out the location throttle.
+#[tokio::test]
+async fn session_sync_retries_a_timed_out_reconcile_on_the_next_pass() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.with_session_directory("ses_hang", "/work/hang-new");
+    mock.hang_session_info_on_call(1);
+    let info_calls = mock.session_info_calls.clone();
+    let (app, _platform) = build_app(cfg, mock).await;
+    app.external
+        .location_reconcile_interval_ms
+        .store(60_000, std::sync::atomic::Ordering::Relaxed);
+    let key = crate::config::ThreadKey::new("oc_hang".into(), "oc_hang".into());
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key, "ses_hang", "/work/hang-old"),
+    )
+    .await;
+    app.external
+        .last_user_msg_epoch
+        .lock()
+        .await
+        .insert("ses_hang".into(), now_ms());
+
+    spawn_sync(&app);
+    wait_for("the timed-out reconcile retries and applies the move", || async {
+        (info_calls.lock().await.len() >= 2
+            && app
+                .sessions
+                .lock()
+                .await
+                .directory_for_session("ses_hang")
+                .as_deref()
+                == Some("/work/hang-new"))
+        .then_some(())
+    })
+    .await;
+}
+
 /// Issue #1392: after the event-stream reconnect epoch changes, the next
 /// Session Sync pass reconciles every mapped session once through
 /// `session_info` and applies changed directories.
