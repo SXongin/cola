@@ -84,6 +84,9 @@ pub(crate) type ArmAfterSpawnGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::
 struct LocationReconcile {
     seen_epoch: Option<u64>,
     last_reconcile: Option<std::time::Instant>,
+    /// A drained move batch failed to apply, so a reconcile is due regardless
+    /// of the throttle until one succeeds (ADR-0135).
+    retry: bool,
 }
 
 /// A busy follow's prepared facts (ADR-0100): everything
@@ -323,8 +326,11 @@ impl ExternalFlow {
             .into_iter()
             .filter(|(_, directory)| !directory.is_empty())
             .collect();
-        if !pending.is_empty() {
-            let _ = Self::apply_locations(handles, &pending, &mut moved_from).await;
+        if !pending.is_empty() && !Self::apply_locations(handles, &pending, &mut moved_from).await {
+            self.location_reconcile
+                .lock()
+                .expect("location reconcile lock")
+                .retry = true;
         }
 
         let epoch = handles.backend.event_stream_epoch();
@@ -336,7 +342,7 @@ impl ExternalFlow {
             let state = self.location_reconcile.lock().expect("location reconcile lock");
             let epoch_changed = state.seen_epoch.is_some_and(|seen| seen != epoch);
             let throttle_elapsed = state.last_reconcile.is_none_or(|last| last.elapsed() >= interval);
-            epoch_changed || throttle_elapsed
+            epoch_changed || throttle_elapsed || state.retry
         };
         if !reconcile {
             return moved_from;
@@ -393,6 +399,7 @@ impl ExternalFlow {
             let mut state = self.location_reconcile.lock().expect("location reconcile lock");
             state.seen_epoch = Some(epoch);
             state.last_reconcile = Some(std::time::Instant::now());
+            state.retry = false;
         }
         moved_from
     }
