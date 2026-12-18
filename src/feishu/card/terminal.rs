@@ -849,7 +849,9 @@ pub(crate) enum FullOutputOutcome<'a> {
         total_size: u64,
         path: &'a str,
     },
-    /// Nothing was sent (a failed upload, a refused send, an unreadable log).
+    /// The Terminal Log is empty: nothing to send, so no upload is attempted.
+    Empty { path: &'a str },
+    /// Nothing was sent (a failed upload or a refused send).
     NotSent { reason: &'a str, path: &'a str },
     /// The send may have landed; it is not retried (ADR-0076's ambiguity rule).
     Unknown { path: &'a str },
@@ -880,6 +882,9 @@ pub(crate) fn full_output_notice(outcome: FullOutputOutcome<'_>) -> String {
                 "📄 完整输出共 {}，超过 {cap} 上传上限：文件未完整发送，仅发送了前 {cap}（超出部分未发送，末行为截断说明）。完整输出在 `{path}`。",
                 crate::backend::file_content::human_size(total_size)
             )
+        }
+        FullOutputOutcome::Empty { path } => {
+            format!("📄 这次运行没有输出，没有可发送的文件。文件在 `{path}`。")
         }
         FullOutputOutcome::NotSent { reason, path } => {
             format!("⚠️ 完整输出未发送（{reason}）。文件在 `{path}`。")
@@ -1273,6 +1278,19 @@ mod tests {
             chat_id: "",
             thread_id: "",
         })
+    }
+
+    /// #848: an empty Terminal Log is nothing to send, not a failed send — the
+    /// notice says so without delivery vocabulary and still names the log.
+    #[test]
+    fn an_empty_terminal_log_notice_is_not_a_failed_delivery() {
+        let notice = full_output_notice(FullOutputOutcome::Empty {
+            path: "/logs/run.log",
+        });
+        assert!(notice.contains("没有输出"), "{notice}");
+        assert!(notice.contains("/logs/run.log"), "{notice}");
+        assert!(!notice.contains("未发送"), "{notice}");
+        assert!(!notice.contains("⚠️"), "not alarming: {notice}");
     }
 
     /// #823a: a raw C1 introducer is not valid UTF-8, so the lossy decode used

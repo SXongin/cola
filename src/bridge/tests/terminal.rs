@@ -1770,6 +1770,144 @@ async fn full_output_delivery_runs_off_the_card_callback() {
     wait_for_patch_containing(&platform, "msg_reply", "完整输出已作为文件消息发送").await;
 }
 
+/// #848: a zero-byte Terminal Log has nothing to send. 「📄 完整输出」 says so
+/// in the settled card's own vocabulary (「没有输出」), names the empty log,
+/// and never builds a File Message or touches the upload path — even when the
+/// command failed with no output, so the decision is the log's length alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn full_output_of_an_empty_log_reports_no_output_without_uploading() {
+    let _wd = test_work_dir();
+    let proj = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cfg = test_config(&state.path().join("sessions.json"));
+    let (app, platform, _logs) = build_terminal_app(cfg, MockBackend::new(realistic_parts())).await;
+    let key = thread();
+    seed_entry(&app, entry(&key, proj.path())).await;
+
+    send_command_in(&app, "/run false", key, "msg_empty_full", ConversationKind::P2p).await;
+    let settled = card_text(&settled_card(&platform).await);
+    assert!(
+        settled.contains("退出码 1"),
+        "the command really failed: {settled}"
+    );
+
+    let dir = app
+        .core
+        .terminal_log_root
+        .get()
+        .expect("the test installed a temp Terminal Log root")
+        .clone();
+    let log = only_log(&dir);
+    let path = log.to_string_lossy().to_string();
+    assert_eq!(
+        std::fs::metadata(&log).expect("the log exists").len(),
+        0,
+        "the fixture is an empty Terminal Log"
+    );
+
+    let payload = full_output_payload(&platform).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        app.host_action_on_message(payload, "msg_reply"),
+    )
+    .await
+    .expect("the callback is bounded")
+    .expect("the click is acknowledged");
+    assert!(result.card.is_none());
+    assert_eq!(result.toast.as_deref(), Some("正在发送完整输出…"));
+
+    let patched = wait_for_patch_containing(&platform, "msg_reply", "没有输出").await;
+    let text = card_text(&patched);
+    assert!(
+        text.contains(&path),
+        "the outcome still names the empty log: {text}"
+    );
+    assert!(!text.contains("未发送"), "empty is not a failed delivery: {text}");
+
+    let calls = platform.calls.lock().await;
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, PlatformCall::UploadFile { .. })),
+        "no upload is attempted for an empty log"
+    );
+    assert!(
+        !calls.iter().any(
+            |call| matches!(call, PlatformCall::SendMessageReply { msg_type, .. } if msg_type == "file")
+        ),
+        "no File Message is built for an empty log"
+    );
+}
+
+/// #848: a log that exists but cannot be read is a read failure, not an empty
+/// log — the reply names the reason and nothing is uploaded or rebuilt.
+#[cfg(unix)]
+#[tokio::test]
+async fn full_output_reports_an_unreadable_existing_log_not_as_empty() {
+    let _wd = test_work_dir();
+    let proj = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cfg = test_config(&state.path().join("sessions.json"));
+    let (app, platform, _logs) = build_terminal_app(cfg, MockBackend::new(realistic_parts())).await;
+    let key = thread();
+    seed_entry(&app, entry(&key, proj.path())).await;
+
+    let marker = "unreadable-848-marker";
+    send_command_in(
+        &app,
+        &format!("/run printf '{marker}\\n'"),
+        key,
+        "msg_unreadable_full",
+        ConversationKind::P2p,
+    )
+    .await;
+    settled_card(&platform).await;
+    let dir = app
+        .core
+        .terminal_log_root
+        .get()
+        .expect("the test installed a temp Terminal Log root")
+        .clone();
+    let log = find_log_containing(&dir, marker);
+    let path = log.to_string_lossy().to_string();
+    // Leave a path that exists but cannot be read as a log file.
+    std::fs::remove_file(&log).expect("remove the log file");
+    std::fs::create_dir(&log).expect("replace the log with a directory");
+
+    let patches_before = platform.updated_cards().await.len();
+    let payload = full_output_payload(&platform).await;
+    app.host_action_on_message(payload, "msg_reply").await;
+
+    let reply = wait_for_text_containing(&platform, "无法读取终端日志").await;
+    assert!(
+        reply.contains(&path),
+        "the outcome names the path it could not read: {reply}"
+    );
+    assert!(
+        !reply.contains("没有输出"),
+        "a read failure is distinct from an empty log: {reply}"
+    );
+    assert!(
+        reply.contains("directory") || reply.contains("os error"),
+        "the reply names the read failure's reason: {reply}"
+    );
+    assert_eq!(
+        platform.updated_cards().await.len(),
+        patches_before,
+        "a failed read leaves the settled card untouched"
+    );
+    assert!(
+        !platform
+            .calls
+            .lock()
+            .await
+            .iter()
+            .any(|call| matches!(call, PlatformCall::UploadFile { .. })),
+        "nothing is uploaded for an unreadable log"
+    );
+}
+
 /// #826: a log that vanished (swept, or a run record from another process) is
 /// reported on the card with its path instead of a silent click — 「📄 完整输出」
 /// always answers.
@@ -5968,11 +6106,12 @@ async fn a_spawn_failure_survives_the_full_output_and_ask_ai_rebuilds() {
     let full = button_value(&card, "full_output").expect("完整输出");
     let ask = button_value(&card, "ask_ai").expect("问 AI");
 
-    // 「📄 完整输出」: the rebuilt card still names the failed launch.
+    // 「📄 完整输出」: the never-spawned run left an empty log, so the rebuilt
+    // card still names the failed launch and says there was no output (#848).
     app.host_action_on_message(full, "msg_spawn_card")
         .await
         .expect("the click is acknowledged");
-    let rebuilt = wait_for_patch_containing(&platform, "msg_spawn_card", "完整输出已作为文件消息发送").await;
+    let rebuilt = wait_for_patch_containing(&platform, "msg_spawn_card", "没有输出").await;
     let text = card_text(&rebuilt);
     assert!(
         text.contains("无法启动"),
@@ -5991,7 +6130,10 @@ async fn a_spawn_failure_survives_the_full_output_and_ask_ai_rebuilds() {
         "重跑 stays usable: {text}"
     );
 
-    // 「问 AI」: its submission's outcome PATCH keeps it too.
+    // 「问 AI」: its submission's outcome PATCH keeps it too. The session
+    // directory is restored first so the submission is accepted rather than
+    // refused for the missing directory (which would speak a reply, no PATCH).
+    std::fs::create_dir(&missing).expect("restore the session directory");
     app.host_action_on_message(ask, "msg_spawn_card")
         .await
         .expect("the click is acknowledged");

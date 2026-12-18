@@ -4654,49 +4654,13 @@ impl App {
             }
         };
         let (copy, tail, tail_truncated) = read;
-        let notice = {
-            let crate::bridge::terminal::FullOutput {
-                bytes,
-                total_size,
-                truncated,
-            } = copy;
-            // The File Message's name is the log's own: it already names
-            // the run (`<run-id>.log`), so the delivered artifact and the
-            // path the card names cannot drift.
-            let name = std::path::Path::new(&request.path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "terminal.log".to_string());
-            let content = crate::backend::FileContent::from_bytes("text/plain", &name, bytes);
-            let hash = crate::bridge::handles::content_identity_hash(
-                &content.mime,
-                &content.name,
-                content.data.as_deref().unwrap_or_default(),
-            );
-            let delivery = crate::bridge::viewer::send_file_message(
-                &self.feishu,
-                &self.cards_handle(),
-                &request.message_id,
-                &content,
-                hash,
-                timeout_ms,
+        let notice = if copy.total_size == 0 {
+            crate::feishu::card::terminal::full_output_notice(
+                crate::feishu::card::terminal::FullOutputOutcome::Empty { path: &request.path },
             )
-            .await;
-            use crate::feishu::card::tool_render::FileDelivery;
-            crate::feishu::card::terminal::full_output_notice(match delivery {
-                FileDelivery::SentAsFile => crate::feishu::card::terminal::FullOutputOutcome::Sent {
-                    truncated,
-                    total_size,
-                    path: &request.path,
-                },
-                FileDelivery::FileSendOutcomeUnknown => {
-                    crate::feishu::card::terminal::FullOutputOutcome::Unknown { path: &request.path }
-                }
-                _ => crate::feishu::card::terminal::FullOutputOutcome::NotSent {
-                    reason: "上传或发送失败",
-                    path: &request.path,
-                },
-            })
+        } else {
+            self.deliver_terminal_full_output(&request, copy, timeout_ms)
+                .await
         };
         self.update_terminal_card_outcome(
             &request,
@@ -4706,6 +4670,58 @@ impl App {
             "terminal full output card",
         )
         .await;
+    }
+
+    /// Deliver a non-empty Terminal Log through the viewer's File Message lane
+    /// and return the notice for the card. Empty logs never reach here (#848).
+    async fn deliver_terminal_full_output(
+        &self,
+        request: &TerminalCardRequest,
+        copy: crate::bridge::terminal::FullOutput,
+        timeout_ms: u64,
+    ) -> String {
+        let crate::bridge::terminal::FullOutput {
+            bytes,
+            total_size,
+            truncated,
+        } = copy;
+        // The File Message's name is the log's own: it already names
+        // the run (`<run-id>.log`), so the delivered artifact and the
+        // path the card names cannot drift.
+        let name = std::path::Path::new(&request.path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "terminal.log".to_string());
+        let content = crate::backend::FileContent::from_bytes("text/plain", &name, bytes);
+        let hash = crate::bridge::handles::content_identity_hash(
+            &content.mime,
+            &content.name,
+            content.data.as_deref().unwrap_or_default(),
+        );
+        let delivery = crate::bridge::viewer::send_file_message(
+            &self.feishu,
+            &self.cards_handle(),
+            &request.message_id,
+            &content,
+            hash,
+            timeout_ms,
+        )
+        .await;
+        use crate::feishu::card::tool_render::FileDelivery;
+        crate::feishu::card::terminal::full_output_notice(match delivery {
+            FileDelivery::SentAsFile => crate::feishu::card::terminal::FullOutputOutcome::Sent {
+                truncated,
+                total_size,
+                path: &request.path,
+            },
+            FileDelivery::FileSendOutcomeUnknown => {
+                crate::feishu::card::terminal::FullOutputOutcome::Unknown { path: &request.path }
+            }
+            _ => crate::feishu::card::terminal::FullOutputOutcome::NotSent {
+                reason: "上传或发送失败",
+                path: &request.path,
+            },
+        })
     }
 
     /// Rebuild the clicked settled Terminal Card from its own payload and PATCH
