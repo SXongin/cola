@@ -210,12 +210,12 @@ impl ChainRecords {
     }
 }
 
-/// The version-2 Chain Record (ADR-0091 / ADR-0122, before ADR-0127): the same
-/// sections as the current file without the `turn` section. Migration input
-/// only; a version-2 file reads with the Turn Record defaulted empty and is
-/// rewritten once in the version-3 form.
+/// The pre-ADR-0127 Chain Record (versions 1 and 2, ADR-0091 / ADR-0122): every
+/// client-scoped section the current file has except `turn`, with
+/// `delivered_compactions` defaulting empty for a version-1 file. Migration
+/// input only; both versions rewrite once in the version-3 form.
 #[derive(Debug, Deserialize)]
-struct ChainRecordFileV2 {
+struct ChainRecordFilePreTurn {
     #[serde(default)]
     records: ClientScoped<ChainRecord>,
     #[serde(default)]
@@ -228,12 +228,13 @@ struct ChainRecordFileV2 {
     delivered_compactions: ClientScoped<Vec<DeliveredCompaction>>,
 }
 
-/// Read a version-2 Chain Record into the current [`State`]: every section is
-/// kept and the `turn` section defaults empty, so a card from before ADR-0127
-/// refuses Continue once and every Turn started after it writes one. `None`
-/// when the body does not parse; the caller fails open rather than rewriting.
-pub(super) fn migrate_v2(raw: &str, client_id: &str) -> Option<State> {
-    let file: ChainRecordFileV2 = serde_json::from_str(raw).ok()?;
+/// Read a version-1 or version-2 Chain Record into the current [`State`]: every
+/// section is kept and the sections those versions lacked default empty, so a
+/// card from before ADR-0127 refuses Continue once and every Turn started after
+/// it writes one. `None` when the body does not parse; the caller fails open
+/// rather than rewriting.
+pub(super) fn migrate_earlier(raw: &str, client_id: &str) -> Option<State> {
+    let file: ChainRecordFilePreTurn = serde_json::from_str(raw).ok()?;
     Some(State {
         client_id: client_id.to_string(),
         records: file.records,

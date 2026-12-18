@@ -124,5 +124,17 @@ first capture creates. This is the §3 write point, merely ordered around the
 anchor's availability; a process that dies before that read loses the queue and
 the click refuses, exactly the unrecorded-Supplement direction §6 ratifies. Only
 the immediately preceding format (version 2) migrates; a version-1 file is
-refused by the ADR-0091 one-step rule, so the upgrade path passes through a
-version-2 build once.
+refused by the ADR-0091 one-step rule. **Superseded by the 2026-12-18 amendment
+below.**
+
+## Amendment (2026-12-18): version 1 migrates directly to version 3
+
+The 2026-12-05 note assumed every deployment passes through a version-2 build
+once, but no such build ever shipped: 0.16.3 (the release before 0.17.0) wrote
+Chain Record version 1, 0.17.0 is the first release with a chain-specific
+version, and `/update` goes straight to the latest release. A version-1 file
+would therefore be refused at startup and wedge the bot in a restart loop.
+`ChainRecords::load_for` now widens the readable floor to version 1: both
+version 1 and version 2 read with `delivered_compactions` and `turn` defaulted
+empty and are rewritten once as version 3. Version 0 keeps its legacy fold;
+versions above 3 remain refused.

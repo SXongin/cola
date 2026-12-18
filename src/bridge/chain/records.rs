@@ -521,12 +521,15 @@ struct ChainRecordFile {
 
 /// The Chain Record's own format version (ADR-0091, issue #1049, ADR-0127): the
 /// file grew a `delivered_compactions` section (version 2), then a `turn` section
-/// (version 3), so only this sidecar bumps — a version-2 file reads with the
-/// Turn Record empty and is rewritten once at load. A binary that predates the
-/// section sees version 3 and refuses the file rather than silently dropping
-/// the fact. Only the immediately preceding version migrates: a version-1 file
-/// is refused, so every deployment passes through a version-2 build once.
+/// (version 3), so only this sidecar bumps. Both versions 1 and 2 migrate
+/// directly to 3: no version-2 build ever shipped, because 0.16.3 wrote 1 and
+/// 0.17.0 is the first release with a Chain-Record-specific version (ADR-0127
+/// amendment).
 pub(crate) const CHAIN_RECORD_FORMAT_VERSION: u32 = 3;
+
+/// The first client-scoped Chain Record version (ADR-0091) — written by every
+/// release before 0.17.0, which therefore cannot be skipped as "too old".
+const CHAIN_RECORD_MIGRATABLE_FROM: u32 = 1;
 
 /// The pre-ADR-0091 shape (version 0): one flat map per section, keyed by bare
 /// Session id and read as the default client's. The `rendered` section is
@@ -1010,12 +1013,17 @@ impl ChainRecords {
     /// ADR-0091: the file's own format version scopes every section by Agent
     /// Client first. A version-0 file is read as the **default** client's and
     /// rewritten once in the current form (exactly like the fold's marker
-    /// write); a version-2 file reads with the Turn Record defaulted and is
-    /// rewritten once as version 3 (ADR-0127); any other version is refused
-    /// rather than read as 0.
+    /// write); a version-1 or version-2 file reads with the later sections
+    /// defaulted and is rewritten once as version 3 (ADR-0127); any other
+    /// version is refused rather than read as 0.
     pub(crate) fn load_for(path: PathBuf, client_id: &str) -> anyhow::Result<Self> {
         let mut rewrite = false;
-        let state = match sidecar::read_versioned_at(&path, "Chain Record", CHAIN_RECORD_FORMAT_VERSION) {
+        let state = match sidecar::read_versioned_since(
+            &path,
+            "Chain Record",
+            CHAIN_RECORD_MIGRATABLE_FROM,
+            CHAIN_RECORD_FORMAT_VERSION,
+        ) {
             sidecar::VersionedRead::Missing => {
                 // ADR-0069: presence of the file is the fold's marker, so only
                 // an absent file folds, and the fold materializes the file.
@@ -1068,11 +1076,10 @@ impl ChainRecords {
                     Self::empty_state(client_id)
                 }
             },
-            sidecar::VersionedRead::Previous(raw) => match super::turn::migrate_v2(&raw, client_id) {
+            sidecar::VersionedRead::Previous(raw) => match super::turn::migrate_earlier(&raw, client_id) {
                 Some(state) => {
-                    // A version-2 file predates the Turn Record (ADR-0127): the
-                    // section defaults empty and is rewritten once, in the
-                    // version-3 form.
+                    // A version-1 or version-2 file predates the later sections:
+                    // they default empty and it is rewritten once, as version 3.
                     rewrite = true;
                     state
                 }
@@ -5254,12 +5261,59 @@ mod tests {
         );
     }
 
+    /// ADR-0127 amendment: 0.17.0 is the first release with a Chain Record
+    /// format version of its own, so no version-2 build shipped to migrate a
+    /// version-1 file first. A version-1 file therefore reads directly with
+    /// `delivered_compactions` and `turn` defaulted and is rewritten once as
+    /// version 3.
+    #[test]
+    fn a_version_1_chain_record_migrates_directly_to_version_3() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            r#"{"version":1,"records":{"default":{"ses_a":{"card_message_id":"om_1","message_id":"msg_1"}}},
+                "announcements":{"default":{"ses_a":{"wake_id":"wake_1","created_ms":1}}},
+                "endings":{},"delivered":{"default":{"ses_a":"msg_1"}}}"#,
+        )
+        .unwrap();
+        let chains = ChainRecords::load(path.clone());
+        assert_eq!(
+            chains.get("ses_a").map(|record| record.card_message_id),
+            Some("om_1".to_string()),
+            "the version-1 record survives the migration"
+        );
+        assert_eq!(chains.announced("ses_a").unwrap().wake_id, "wake_1");
+        assert_eq!(
+            chains.delivered("ses_a"),
+            Some(MessageId::new("msg_1")),
+            "the version-1 delivered position survives the migration"
+        );
+        assert!(chains.delivered_compactions("ses_a").is_empty());
+        assert!(chains.turn_record("ses_a").is_none());
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw["version"], 3,
+            "the version-1 file is rewritten once as version 3"
+        );
+        assert_eq!(
+            raw["delivered_compactions"],
+            serde_json::json!({}),
+            "the added section is materialized empty"
+        );
+        assert_eq!(
+            raw["turn"],
+            serde_json::json!({}),
+            "the added turn section is materialized empty"
+        );
+        let again = ChainRecords::load(path);
+        assert_eq!(again.writes(), 0, "the migrated file is not rewritten again");
+    }
+
     /// Issue #1049: the Chain Record's `delivered_compactions` section is
     /// client-scoped like every Session fact, replaces a position's older
-    /// revision with the newer one, and is bounded. A version-1 file (the shape
-    /// before this section existed) reads the section as empty and is rewritten
-    /// once as version 2 — an older build then refuses it rather than dropping
-    /// the fact.
+    /// revision with the newer one, and is bounded. A version-2 file reads the
+    /// Turn Record as empty and is rewritten once as version 3.
     #[test]
     fn delivered_compactions_are_versioned_client_scoped_and_bounded() {
         let dir = tempfile::tempdir().unwrap();
