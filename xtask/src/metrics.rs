@@ -47,7 +47,7 @@ const MERGED_FETCH_LIMIT: usize = 2_000;
 const TEST_JOB_PREFIX: &str = "Test (";
 const TEST_STEP: &str = "cargo test --workspace --locked";
 const COVERAGE_JOB: &str = "Coverage";
-const COVERAGE_STEP: &str = "cargo llvm-cov --workspace --locked";
+const COVERAGE_STEP: &str = "Test (instrumented, lcov)";
 
 /// A module over this many production lines is the growth metric's target.
 const MODULE_CAP: usize = 2_000;
@@ -489,7 +489,7 @@ fn accumulate_wall(report: &mut WallReport, jobs: &[JobRow]) -> bool {
         }
         // A dispatched-but-skipped `Test` matrix entry is the required check
         // reporting success on an ordinary PR, not a platform test sample.
-        if job.name.starts_with(TEST_JOB_PREFIX) && !executed_step(job, TEST_STEP, false) {
+        if job.name.starts_with(TEST_JOB_PREFIX) && !executed_test_step(job) {
             continue;
         }
         report
@@ -501,26 +501,27 @@ fn accumulate_wall(report: &mut WallReport, jobs: &[JobRow]) -> bool {
     true
 }
 
-fn executed_step(job: &JobRow, command: &str, prefix: bool) -> bool {
+/// The anonymous `run:` step the Actions API names `Run <command>`.
+fn executed_test_step(job: &JobRow) -> bool {
     job.steps.iter().any(|step| {
-        let Some(name) = step.name.strip_prefix("Run ") else {
-            return false;
-        };
-        let matches = if prefix {
-            name.starts_with(command)
-        } else {
-            name == command
-        };
-        matches && step.conclusion.as_deref() != Some("skipped")
+        step.name.strip_prefix("Run ") == Some(TEST_STEP) && step.conclusion.as_deref() != Some("skipped")
     })
+}
+
+/// The Coverage job's named `Test (instrumented, lcov)` step; the Actions API
+/// keeps a named step verbatim.
+fn executed_coverage_step(job: &JobRow) -> bool {
+    job.steps
+        .iter()
+        .any(|step| step.name == COVERAGE_STEP && step.conclusion.as_deref() != Some("skipped"))
 }
 
 fn executed_code_run(jobs: &[JobRow]) -> bool {
     jobs.iter().any(|job| {
         if job.name == COVERAGE_JOB {
-            executed_step(job, COVERAGE_STEP, true)
+            executed_coverage_step(job)
         } else if job.name.starts_with(TEST_JOB_PREFIX) {
-            executed_step(job, TEST_STEP, false)
+            executed_test_step(job)
         } else {
             false
         }
@@ -907,8 +908,9 @@ mod tests {
         assert!(
             workflow.contains("name: Test (${{ matrix.os }})")
                 && workflow.contains(&format!("run: {TEST_STEP}"))
-                && workflow.contains(&format!("run: {COVERAGE_STEP}")),
-            "the code-run detector keys on the `Test (` / `Coverage` jobs and their test steps"
+                && workflow.contains(&format!("name: {COVERAGE_STEP}"))
+                && workflow.contains("run: cargo llvm-cov --workspace --locked"),
+            "the code-run detector keys on the `Test (` / `Coverage` jobs and their step names"
         );
     }
 
@@ -943,11 +945,43 @@ mod tests {
             300,
             "success",
             vec![StepRow {
-                name: format!("Run {COVERAGE_STEP} --lcov --output-path lcov.info"),
+                name: COVERAGE_STEP.to_string(),
                 conclusion: Some("success".to_string()),
             }],
         );
         assert!(executed_code_run(&[job]));
+    }
+
+    #[test]
+    fn a_skipped_test_matrix_entry_is_not_a_platform_sample_in_a_code_run() {
+        let jobs = vec![
+            job(
+                "Coverage",
+                1,
+                0,
+                300,
+                "success",
+                vec![StepRow {
+                    name: COVERAGE_STEP.to_string(),
+                    conclusion: Some("success".to_string()),
+                }],
+            ),
+            job(
+                "Test (macos-latest)",
+                1,
+                0,
+                5,
+                "success",
+                vec![StepRow {
+                    name: format!("Run {TEST_STEP}"),
+                    conclusion: Some("skipped".to_string()),
+                }],
+            ),
+        ];
+        let mut report = WallReport::empty();
+        assert!(accumulate_wall(&mut report, &jobs));
+        assert!(report.jobs.contains_key("Coverage"));
+        assert!(!report.jobs.contains_key("Test (macos-latest)"));
     }
 
     #[test]
