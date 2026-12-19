@@ -32,10 +32,6 @@ const PING_INTERVAL: Duration = Duration::from_secs(60);
 /// Two ping intervals without a pong tear the connection down even when
 /// inbound heartbeats still reset the read timeout.
 const PING_TIMEOUT: Duration = Duration::from_secs(120);
-/// Pure ping/pong traffic does not prove Feishu is still pushing events. If no
-/// application `type=event` frame arrives for this long, re-dial even though
-/// the socket still answers keepalive pings.
-const EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// A silent socket (no inbound frame at all) is caught here; this is the
 /// last-resort bound, while `PING_TIMEOUT` catches a connected-but-blackholed
 /// outbound path sooner.
@@ -381,6 +377,7 @@ async fn connect_and_listen(
     state: &Arc<WsState>,
 ) -> crate::error::Result<()> {
     let ws_url = feishu.get_ws_endpoint().await?;
+    let service_id = ws_service_id(&ws_url);
     tracing::info!("WS endpoint resolved");
     let (ws_stream, _) = connect_async(&ws_url)
         .await
@@ -394,7 +391,21 @@ async fn connect_and_listen(
     tokio::spawn(async move {
         drain_feishu.delivery().drain_pending_card_updates(true).await;
     });
-    handle_connection(ws_stream, sink, feishu, state).await
+    handle_connection(ws_stream, service_id, sink, feishu, state).await
+}
+
+/// The `service_id` query parameter Feishu puts on the WS endpoint URL. Client
+/// keepalive pings must carry it: Feishu routes control frames by service and
+/// does not answer a ping sent with service 0.
+fn ws_service_id(ws_url: &str) -> i32 {
+    url::Url::parse(ws_url)
+        .ok()
+        .and_then(|url| {
+            url.query_pairs()
+                .find(|(key, _)| key == "service_id")
+                .and_then(|(_, value)| value.parse().ok())
+        })
+        .unwrap_or(0)
 }
 
 /// The spawned receive-path step for one message: admit it (ADR-0035 — the
@@ -517,7 +528,6 @@ impl WsWriter {
 /// One connection's keepalive and event-delivery liveness clock.
 struct ConnectionLiveness {
     last_pong_at: tokio::time::Instant,
-    last_event_at: tokio::time::Instant,
     stream_live: bool,
 }
 
@@ -525,15 +535,14 @@ impl ConnectionLiveness {
     fn new(now: tokio::time::Instant) -> Self {
         Self {
             last_pong_at: now,
-            last_event_at: now,
             stream_live: false,
         }
     }
 
-    /// Check the two independent watchdog timers on the ping tick. A missing
-    /// pong means the outbound half is dead even if inbound heartbeats flow; a
-    /// missing event frame means the event subscription is dead even if
-    /// ping/pong still answers.
+    /// Check the keepalive watchdog on the ping tick. A missing pong means the
+    /// outbound half is dead even if inbound heartbeats flow. Event silence is
+    /// not a liveness signal: an idle bot normally receives no events, so
+    /// reconnecting on it would churn a healthy connection.
     fn check(&self, now: tokio::time::Instant) -> crate::error::Result<()> {
         let since_pong = now.duration_since(self.last_pong_at);
         if since_pong >= PING_TIMEOUT {
@@ -546,17 +555,6 @@ impl ConnectionLiveness {
                 since_pong.as_secs()
             )));
         }
-        let since_event = now.duration_since(self.last_event_at);
-        if since_event >= EVENT_IDLE_TIMEOUT {
-            tracing::warn!(
-                "WS event stream idle for {}s, reconnecting",
-                since_event.as_secs()
-            );
-            return Err(crate::error::BridgeError::Feishu(format!(
-                "WS event stream idle for {}s (connected, no event)",
-                since_event.as_secs()
-            )));
-        }
         Ok(())
     }
 
@@ -566,7 +564,6 @@ impl ConnectionLiveness {
             self.mark_live("WS stream live (peer pong)");
         }
         if outcome.event {
-            self.last_event_at = now;
             self.mark_live("WS stream live (event)");
         }
     }
@@ -670,13 +667,15 @@ fn writer_failure(
 
 async fn handle_connection(
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    service_id: i32,
     sink: &Arc<dyn EventSink>,
     feishu: &Arc<dyn Platform>,
     state: &Arc<WsState>,
 ) -> crate::error::Result<()> {
     // Proactive keepalive: send a control ping immediately and then
-    // periodically (mirroring the Lark SDK's pingLoop). A peer pong proves the
-    // outbound half; an event frame proves the subscription is still pushing.
+    // periodically (mirroring the Lark SDK's pingLoop), carrying the endpoint's
+    // service id so Feishu answers it with a pong. A peer pong proves the
+    // outbound half.
     let mut ping_ticker = tokio::time::interval(PING_INTERVAL);
     ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut liveness = ConnectionLiveness::new(tokio::time::Instant::now());
@@ -698,7 +697,7 @@ async fn handle_connection(
                     let now = tokio::time::Instant::now();
                     liveness.check(now)?;
                     writer.queue(
-                        tokio_tungstenite::tungstenite::Message::Binary(pbbp2::ping().into()),
+                        tokio_tungstenite::tungstenite::Message::Binary(pbbp2::ping(service_id).into()),
                         "keepalive ping",
                     )?;
                 }
@@ -3277,6 +3276,16 @@ mod transport_tests {
         panic!("only {} messages were dispatched", sink.texts.lock().await.len());
     }
 
+    #[test]
+    fn ws_endpoint_service_id_is_read_from_the_query() {
+        assert_eq!(
+            ws_service_id("wss://msg.example/ws/v2?device_id=d&service_id=42&x=1"),
+            42
+        );
+        assert_eq!(ws_service_id("wss://msg.example/ws/v2?device_id=d"), 0);
+        assert_eq!(ws_service_id("not a url"), 0);
+    }
+
     #[tokio::test]
     async fn transport_answers_heartbeats_acks_and_dispatches() {
         let rig = rig().await;
@@ -3292,8 +3301,19 @@ mod transport_tests {
 
         let mut socket = rig.ws.accept().await;
 
+        // The client's keepalive ping carries the service id from the endpoint
+        // URL; Feishu routes control frames by it and ignores service 0.
+        let ping = socket
+            .next_client_ping(Duration::from_secs(5))
+            .await
+            .expect("client keepalive ping");
+        let ping = Frame::decode(&ping).expect("client ping decodes");
+        assert_eq!(ping.headers.get("type").map(String::as_str), Some("ping"));
+        assert_eq!(ping.routing.service, 1234);
+        assert_eq!(ping.routing.method, 0);
+
         // The server's protocol heartbeat ping must be answered with a pong.
-        socket.send_binary(pbbp2::ping()).await;
+        socket.send_binary(pbbp2::ping(1)).await;
         let pong = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await).expect("pong decodes");
         assert_eq!(pong.headers.get("type").map(String::as_str), Some("pong"));
 
@@ -4183,7 +4203,7 @@ mod transport_tests {
         let mut second = tokio::time::timeout(Duration::from_secs(10), rig.ws.accept())
             .await
             .expect("event_loop did not reconnect");
-        second.send_binary(pbbp2::ping()).await;
+        second.send_binary(pbbp2::ping(1)).await;
         let pong = Frame::decode(&second.next_binary(Duration::from_secs(5)).await).expect("pong decodes");
         assert_eq!(pong.headers.get("type").map(String::as_str), Some("pong"));
 
@@ -4329,7 +4349,7 @@ mod transport_tests {
                     _ = heartbeats.tick() => {
                         // Server heartbeats arrive, but the server never answers
                         // the client's ping (outbound is blackholed).
-                        first.send_binary(pbbp2::ping()).await;
+                        first.send_binary(pbbp2::ping(1)).await;
                     }
                     _ = rig.ws.accept() => return,
                 }
@@ -4340,37 +4360,6 @@ mod transport_tests {
             replaced.is_ok(),
             "a socket with inbound heartbeats but no pong was never replaced"
         );
-        loop_task.abort();
-    }
-
-    /// A socket that keeps answering cola's pings but delivers no application
-    /// events is still dead for the event subscription: pure ping/pong traffic
-    /// must not keep it alive forever.
-    #[tokio::test(start_paused = true)]
-    async fn a_ponging_socket_with_no_events_is_replaced() {
-        let rig = rig().await;
-        let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
-        let loop_task = tokio::spawn({
-            let sink = Arc::clone(&sink);
-            let feishu = Arc::clone(&rig.feishu);
-            let state = Arc::clone(&rig.state);
-            async move { event_loop(&sink, &feishu, &state).await }
-        });
-
-        let mut first = rig.ws.accept().await;
-        let responder = tokio::spawn(async move {
-            while let Some(bytes) = first.next_client_ping(Duration::from_secs(1000)).await {
-                let request = Frame::decode(&bytes).expect("client ping decodes");
-                first.send_binary(pbbp2::pong(&request)).await;
-            }
-        });
-        let replaced =
-            tokio::time::timeout(EVENT_IDLE_TIMEOUT + Duration::from_secs(10), rig.ws.accept()).await;
-        assert!(
-            replaced.is_ok(),
-            "a ponging socket with no events was never replaced"
-        );
-        responder.abort();
         loop_task.abort();
     }
 
