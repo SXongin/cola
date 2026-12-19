@@ -65,6 +65,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// adapter's production sources so a new call cannot silently skip the gate.
 pub(crate) const REQUIRED_CLIENT_METHODS: &[&str] = &[
     "initialize",
+    "mcpServerStatus/list",
     "model/list",
     "skills/list",
     "thread/compact/start",
@@ -757,7 +758,9 @@ mod tests {
         for source in [
             include_str!("approvals.rs"),
             include_str!("backend.rs"),
+            include_str!("capabilities.rs"),
             include_str!("client.rs"),
+            include_str!("diagnostics.rs"),
             include_str!("lifecycle.rs"),
             include_str!("threads.rs"),
             include_str!("transport.rs"),

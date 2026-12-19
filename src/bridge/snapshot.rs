@@ -57,6 +57,28 @@ pub struct SnapshotData {
     /// id, ADR-0026) — the busy follow's guard: cola's own run hands off
     /// through the Chain Record, never a Session Card (ADR-0100).
     pub newest_user_is_cola_authored: bool,
+    /// The session's capability status when the Backend publishes one (Codex,
+    /// issue #1440). `None` on a client with no session-scoped capability read
+    /// (OpenCode), so those cards render no capability section at all.
+    pub capabilities: Option<crate::backend::types::SessionCapabilities>,
+}
+
+impl SnapshotData {
+    /// The degraded read a timed-out/failed gather posts: no status, no
+    /// pending, no tail, and no capability section.
+    pub(crate) fn empty(session_id: &str, directory: &str) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            directory: directory.to_string(),
+            status: None,
+            waiting: false,
+            pending: Vec::new(),
+            tail: Vec::new(),
+            newest_user_anchor: None,
+            newest_user_is_cola_authored: false,
+            capabilities: None,
+        }
+    }
 }
 
 /// Gather everything a Session Card read needs for an adopted session
@@ -67,6 +89,26 @@ pub(crate) async fn gather_snapshot(
     backend: &Arc<dyn crate::backend::Backend>,
     session_id: &str,
     directory: &str,
+) -> SnapshotData {
+    gather_snapshot_with(backend, session_id, directory, true).await
+}
+
+/// [`gather_snapshot`] without the capability read: a text adoption line has
+/// no capability section, so `/switch`/`/topic --adopt` do not pay an extra
+/// `mcpServerStatus/list` round trip.
+async fn gather_adoption_snapshot(
+    backend: &Arc<dyn crate::backend::Backend>,
+    session_id: &str,
+    directory: &str,
+) -> SnapshotData {
+    gather_snapshot_with(backend, session_id, directory, false).await
+}
+
+async fn gather_snapshot_with(
+    backend: &Arc<dyn crate::backend::Backend>,
+    session_id: &str,
+    directory: &str,
+    include_capabilities: bool,
 ) -> SnapshotData {
     let status = match backend.session_status(session_id, Some(directory)).await {
         Ok(s) => s,
@@ -130,6 +172,22 @@ pub(crate) async fn gather_snapshot(
             SessionTranscript::default()
         }
     };
+
+    // The session's own capability status (issue #1440). Read after the
+    // transcript read so a Codex thread this connection had not yet adopted is
+    // loaded for the thread-scoped `mcpServerStatus/list`; a failed read
+    // degrades to `None` like every other best-effort source here.
+    let capabilities = if include_capabilities {
+        match backend.session_capabilities(session_id, Some(directory)).await {
+            Ok(capabilities) => capabilities,
+            Err(e) => {
+                tracing::warn!("snapshot: session capabilities for {} failed: {}", session_id, e);
+                None
+            }
+        }
+    } else {
+        None
+    };
     // Newest user and tail come from the shared transcript projections (ADR-0053),
     // so the snapshot cannot drift from the Turn and external-sync reads.
     // The ACTUAL newest user message, timed or not: an untimed newest message
@@ -184,6 +242,7 @@ pub(crate) async fn gather_snapshot(
         tail,
         newest_user_anchor,
         newest_user_is_cola_authored,
+        capabilities,
     }
 }
 
@@ -211,22 +270,13 @@ pub(crate) async fn adoption_line(
         // guessed).
         let read = crate::bridge::bounded_call("adoption read", handles.read_timeout_ms, async {
             Ok::<_, crate::error::BridgeError>(
-                gather_snapshot(&handles.backend, &info.id, &info.directory).await,
+                gather_adoption_snapshot(&handles.backend, &info.id, &info.directory).await,
             )
         })
         .await;
         let data = read
             .and_then(|result| result.ok())
-            .unwrap_or_else(|| SnapshotData {
-                session_id: info.id.clone(),
-                directory: info.directory.clone(),
-                status: None,
-                waiting: false,
-                pending: Vec::new(),
-                tail: Vec::new(),
-                newest_user_anchor: None,
-                newest_user_is_cola_authored: false,
-            });
+            .unwrap_or_else(|| SnapshotData::empty(&info.id, &info.directory));
         adoption_line_from_data(verb, &info.title, &data)
     }
     .instrument(span)
@@ -699,6 +749,7 @@ mod tests {
             tail: Vec::new(),
             newest_user_anchor: None,
             newest_user_is_cola_authored: false,
+            capabilities: None,
         };
         let line = adoption_line_from_data("接管", " 标题\n第二行\t尾巴 ", &data);
         assert_eq!(line, "已接管「标题 第二行 尾巴」 · ✅ 空闲");

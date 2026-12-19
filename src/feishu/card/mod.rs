@@ -1,4 +1,5 @@
 pub(crate) mod budget;
+pub(crate) mod capability;
 pub(crate) mod clip;
 pub(crate) mod command;
 pub(crate) mod compaction;
