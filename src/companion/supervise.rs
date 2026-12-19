@@ -403,8 +403,9 @@ pub(crate) fn stop_runtime() -> anyhow::Result<()> {
 }
 
 fn stop_runtime_at(layout: &StateLayout) -> anyhow::Result<()> {
-    let had_supervisor = state::supervisor_pid(layout).is_some();
-    if let Some(pid) = state::supervisor_pid(layout) {
+    let supervisor_pid = state::supervisor_pid(layout);
+    let had_supervisor = supervisor_pid.is_some();
+    if let Some(pid) = supervisor_pid {
         stop_pid(pid, "companion supervisor")?;
         let _ = std::fs::remove_file(layout.companion_lock());
         println!("已停止 companion supervisor (PID {pid})");
@@ -415,7 +416,7 @@ fn stop_runtime_at(layout: &StateLayout) -> anyhow::Result<()> {
     if let Some(pid) = stop_spawned_cola(layout)? {
         println!("已停止 companion 启动的 cola (PID {pid})");
     }
-    let initial = platform::marked_helper_pids();
+    let initial = platform::marked_helper_pids(supervisor_pid);
     if had_supervisor || !initial.is_empty() {
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
@@ -423,7 +424,7 @@ fn stop_runtime_at(layout: &StateLayout) -> anyhow::Result<()> {
                 crate::LockState::Held(holder) => Some(holder),
                 _ => None,
             };
-            for pid in platform::marked_helper_pids() {
+            for pid in platform::marked_helper_pids(supervisor_pid) {
                 // A cola that already owns the Singleton Lock is the caller's
                 // to stop (or keep, when the stop prompt was declined); only
                 // reap helpers still in their startup window here.
@@ -580,7 +581,7 @@ mod tests {
         let link = home.path().join("cola");
         let mut supervisor = spawn_fake_named(&link, "read _line", &["companion", "run"]);
         let mut cola = spawn_fake_named(&link, "read _line", &[]);
-        let _ = platform::marked_helper_pids(); // settle sysinfo visibility in this process
+        let _ = platform::marked_helper_pids(None); // settle sysinfo visibility in this process
         std::fs::create_dir_all(home.path().join(".cola")).unwrap();
         std::fs::write(layout.companion_lock(), format!("{}\n", supervisor.id())).unwrap();
         for _ in 0..200 {
@@ -592,14 +593,14 @@ mod tests {
         assert_eq!(state::supervisor_pid(&layout), Some(supervisor.id() as i32));
         for _ in 0..200 {
             if crate::is_cola_process(cola.id() as i32)
-                && platform::marked_helper_pids().contains(&(cola.id() as i32))
+                && platform::marked_helper_pids(Some(supervisor.id() as i32)).contains(&(cola.id() as i32))
             {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            platform::marked_helper_pids().contains(&(cola.id() as i32)),
+            platform::marked_helper_pids(Some(supervisor.id() as i32)).contains(&(cola.id() as i32)),
             "spawned cola is visible only through the supervisor marker before its pid file"
         );
         assert!(

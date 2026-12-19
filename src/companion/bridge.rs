@@ -122,7 +122,7 @@ fn pump(mut reader: impl Read, mut writer: impl Endpoint) -> io::Result<()> {
             Err(error) => break Err(error),
         }
     };
-    let _ = writer.shutdown_write();
+    let _ = writer.shutdown_all();
     result
 }
 
@@ -136,18 +136,20 @@ fn connect_daemon(socket: &Path) -> io::Result<DaemonStream> {
 }
 
 trait Endpoint: Write {
-    fn shutdown_write(&self) -> io::Result<()>;
+    /// Close both directions so the peer pump unblocks too: a half-close on a
+    /// still-open TCP client would otherwise pin the connection slot forever.
+    fn shutdown_all(&self) -> io::Result<()>;
 }
 
 impl Endpoint for TcpStream {
-    fn shutdown_write(&self) -> io::Result<()> {
-        self.shutdown(Shutdown::Write)
+    fn shutdown_all(&self) -> io::Result<()> {
+        self.shutdown(Shutdown::Both)
     }
 }
 
 impl Endpoint for DaemonStream {
-    fn shutdown_write(&self) -> io::Result<()> {
-        self.shutdown(Shutdown::Write)
+    fn shutdown_all(&self) -> io::Result<()> {
+        self.shutdown(Shutdown::Both)
     }
 }
 
@@ -223,6 +225,35 @@ mod tests {
         assert_eq!(&reply, b"hello bridge");
         drop(client);
         let _ = echo.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_closes_when_the_daemon_closes_even_if_the_client_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("daemon.sock");
+        let daemon = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        let daemon_thread = std::thread::spawn(move || {
+            if let Ok((stream, _)) = daemon.accept() {
+                drop(stream);
+            }
+        });
+        let listener = bind(0).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let socket = Arc::new(socket_path);
+        let (done, finished) = std::sync::mpsc::channel();
+        let proxy_thread = std::thread::spawn(move || {
+            let _ = proxy(server, socket.as_path());
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("proxy exits when the daemon side closes while the TCP client stays open");
+        daemon_thread.join().unwrap();
+        proxy_thread.join().unwrap();
+        drop(client);
     }
 
     #[test]

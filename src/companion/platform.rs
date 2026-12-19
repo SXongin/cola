@@ -603,8 +603,9 @@ pub(crate) fn exposes_beyond_loopback(_port: u16) -> Option<bool> {
 /// reap a child even before its own pid file is written.
 pub(crate) const SUPERVISOR_ENV: &str = "COLA_COMPANION_SUPERVISOR";
 
-/// Live cola/bridge processes carrying the companion supervisor marker.
-pub(crate) fn marked_helper_pids() -> Vec<i32> {
+/// Live cola/bridge processes carrying the companion supervisor marker (or,
+/// on platforms that keep the creation parent, children of `supervisor_pid`).
+pub(crate) fn marked_helper_pids(supervisor_pid: Option<i32>) -> Vec<i32> {
     let Ok(mut system) = System::new() else {
         return Vec::new();
     };
@@ -616,6 +617,7 @@ pub(crate) fn marked_helper_pids() -> Vec<i32> {
             .with_environ(UpdateKind::Always),
     );
     let own = std::process::id() as i32;
+    let marker = format!("{SUPERVISOR_ENV}=");
     let mut pids: Vec<i32> = system
         .processes()
         .values()
@@ -627,8 +629,10 @@ pub(crate) fn marked_helper_pids() -> Vec<i32> {
             let marked = process
                 .environ()
                 .iter()
-                .any(|entry| entry.to_string_lossy().starts_with(&format!("{SUPERVISOR_ENV}=")));
-            if marked && (is_bridge_process(pid) || crate::is_cola_process(pid)) {
+                .any(|entry| entry.to_string_lossy().starts_with(&marker));
+            let child = supervisor_pid
+                .is_some_and(|parent| process.parent().map(|pid| pid.as_u32() as i32) == Some(parent));
+            if (marked || child) && (is_bridge_process(pid) || crate::is_cola_process(pid)) {
                 Some(pid)
             } else {
                 None
@@ -639,8 +643,42 @@ pub(crate) fn marked_helper_pids() -> Vec<i32> {
     pids
 }
 
+/// Whether `pid` runs a cola/cola-companion binary (by executable name,
+/// argv[0] name, or matching this binary), so a reused PID with just
+/// `companion bridge` arguments is never accepted as our bridge.
+pub(crate) fn is_cola_binary(pid: i32) -> bool {
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|path| std::fs::canonicalize(path).ok());
+    let matches = |path: &Path| {
+        if own.as_ref().is_some_and(|own| {
+            std::fs::canonicalize(path)
+                .ok()
+                .as_ref()
+                .is_some_and(|candidate| candidate == own)
+        }) {
+            return true;
+        }
+        let base = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        base == "cola"
+            || base == "cola.exe"
+            || base == "cola-companion"
+            || base == "cola-companion.exe"
+            || base.starts_with("cola-")
+    };
+    let exe = crate::process::exe(pid);
+    let argv0 = crate::process::cmd(pid).and_then(|cmd| cmd.into_iter().next());
+    exe.as_deref().is_some_and(matches) || argv0.as_deref().is_some_and(|arg| matches(Path::new(arg)))
+}
+
 /// Whether `pid` is a running `cola companion bridge` process.
 pub(crate) fn is_bridge_process(pid: i32) -> bool {
+    if !is_cola_binary(pid) {
+        return false;
+    }
     let cmd = crate::process::cmd(pid).unwrap_or_default();
     cmd.iter().any(|arg| arg == "companion") && cmd.iter().any(|arg| arg == "bridge")
 }
@@ -967,6 +1005,29 @@ mod tests {
   TCPv6  [::]:4500          [::]:0            LISTENING      56
 ";
         assert_eq!(parse_netstat_established(output, 4500), vec![99, 412]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unrelated_companion_bridge_command_line_is_not_our_bridge() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read _line", "companion", "bridge"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn unrelated process");
+        let pid = child.id() as i32;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && crate::process::cmd(pid).is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !is_bridge_process(pid),
+            "an unrelated executable with companion/bridge args is not our bridge"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
