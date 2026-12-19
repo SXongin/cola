@@ -1,0 +1,260 @@
+//! `cola companion`: the user-scoped supervisor for the shared Codex Desktop
+//! setup on Windows (#1048, design in the issue). It supervises the official
+//! `codex app-server daemon`, the loopback TCP↔AF_UNIX bridge, and cola; owns
+//! the Desktop transport mode (shared vs standalone); and reports the topology
+//! without copying Desktop's per-thread config/env (#1295).
+
+mod bridge;
+mod platform;
+mod state;
+mod supervise;
+mod topology;
+
+use std::io::IsTerminal;
+use std::time::Duration;
+
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::util::SubscriberInitExt;
+
+use crate::autostart::AutostartAction;
+use crate::state::StateLayout;
+
+pub(crate) use bridge::DEFAULT_PORT;
+pub(crate) use supervise::stop_runtime;
+
+/// The live supervisor PID, if one holds the companion lock.
+pub(crate) fn running_supervisor_pid() -> Option<i32> {
+    state::supervisor_pid(&StateLayout::default())
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum CompanionAction {
+    /// Print the companion mode and the daemon/bridge/cola/Desktop topology.
+    Status {
+        /// Emit the same facts as JSON for scripts.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check the companion topology and exit non-zero when a check fails.
+    Doctor {
+        /// Emit the checks as JSON on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tail the companion supervisor log (`~/.cola/companion.log`).
+    Logs {
+        /// Stream new lines as they are appended (blocks; Ctrl-C to stop).
+        #[arg(short, long)]
+        follow: bool,
+        /// How many lines to print.
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+        /// Read a rotated day's file (`companion-YYYY-MM-DD.log`).
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<String>,
+    },
+    /// Show or switch the Desktop transport mode (`shared` / `standalone`).
+    Mode {
+        /// Omit to show the current mode.
+        #[arg(value_enum)]
+        mode: Option<CliMode>,
+    },
+    /// Run the foreground supervisor loop (normally launched by autostart).
+    Run {
+        /// Seconds between supervision passes (minimum 1).
+        #[arg(long, default_value_t = 15)]
+        interval: u64,
+    },
+    /// Run one supervision pass now and print the resulting status.
+    Repair,
+    /// Run the loopback TCP↔AF_UNIX bridge (started by the supervisor).
+    Bridge {
+        /// Loopback TCP port for Desktop's `ws://127.0.0.1:<port>` override.
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Launch ChatGPT Desktop with the current transport mode.
+    Desktop {
+        /// Launch standalone (embedded server) even if the saved mode is shared.
+        #[arg(long)]
+        standalone: bool,
+    },
+    /// Stop the companion/cola and remove autostart plus the shared env.
+    Uninstall {
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum CliMode {
+    Shared,
+    Standalone,
+}
+
+impl From<CliMode> for state::Mode {
+    fn from(value: CliMode) -> Self {
+        match value {
+            CliMode::Shared => state::Mode::Shared,
+            CliMode::Standalone => state::Mode::Standalone,
+        }
+    }
+}
+
+pub(crate) async fn run(action: CompanionAction, explicit_config: Option<&str>) -> anyhow::Result<()> {
+    match action {
+        CompanionAction::Status { json } => {
+            let status = topology::gather(explicit_config, DEFAULT_PORT).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                print!("{}", topology::render_status(&status));
+            }
+        }
+        CompanionAction::Doctor { json } => {
+            let status = topology::gather(explicit_config, DEFAULT_PORT).await;
+            let checks = topology::doctor_checks(&status);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&topology::doctor_json(&checks))?
+                );
+            } else {
+                print!("{}", topology::render_doctor(&checks));
+            }
+            if !topology::doctor_ok(&checks) {
+                std::process::exit(1);
+            }
+        }
+        CompanionAction::Logs { follow, lines, date } => {
+            let path = StateLayout::default().companion_log();
+            crate::logging::run_logs(&path, follow, lines, date.as_deref())?;
+        }
+        CompanionAction::Mode { mode } => match mode {
+            Some(mode) => set_mode(state::Mode::from(mode))?,
+            None => show_mode()?,
+        },
+        CompanionAction::Run { interval } => {
+            setup_logging(explicit_config)?;
+            supervise::run(explicit_config, Duration::from_secs(interval)).await?;
+        }
+        CompanionAction::Repair => {
+            setup_logging(explicit_config)?;
+            supervise::repair(explicit_config).await?;
+            let status = topology::gather(explicit_config, DEFAULT_PORT).await;
+            print!("{}", topology::render_status(&status));
+        }
+        CompanionAction::Bridge { port } => {
+            setup_logging(explicit_config)?;
+            let environment = crate::codex::discovery::Environment::from_env()?;
+            let layout = StateLayout::default();
+            bridge::run(environment.socket(), port, Some(layout.companion_bridge_pid()))?;
+        }
+        CompanionAction::Desktop { standalone } => launch_desktop(standalone)?,
+        CompanionAction::Uninstall { yes } => uninstall(yes)?,
+    }
+    Ok(())
+}
+
+fn setup_logging(explicit_config: Option<&str>) -> anyhow::Result<()> {
+    let layout = StateLayout::default();
+    let days = crate::config::resolve_path_from_env(explicit_config)
+        .and_then(|path| crate::config::load(&path).ok())
+        .map(|cfg| cfg.bridge.log_days)
+        .unwrap_or(14);
+    let daily = crate::logging::DailyLog::new(layout.companion_log(), days)?;
+    let mirror = std::io::stdout()
+        .is_terminal()
+        .then_some(std::io::stdout as fn() -> std::io::Stdout);
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "cola=info".into());
+    let _ = crate::logging::subscriber(daily, mirror, filter).try_init();
+    Ok(())
+}
+
+fn show_mode() -> anyhow::Result<()> {
+    let layout = StateLayout::default();
+    let mode = state::load_mode(&layout);
+    let action = platform::env_action(mode, DEFAULT_PORT);
+    let observation = platform::read_managed_env(&action);
+    let env = topology::env_status(mode, &action, observation);
+    println!("Companion 模式: {}", mode.as_str());
+    println!("环境变量: {}", env.detail);
+    Ok(())
+}
+
+fn set_mode(mode: state::Mode) -> anyhow::Result<()> {
+    let layout = StateLayout::default();
+    let action = platform::env_action(mode, DEFAULT_PORT);
+    platform::apply_env(&action)?;
+    state::save_mode(&layout, mode)?;
+    let observation = platform::read_managed_env(&action);
+    let env = topology::env_status(mode, &action, observation);
+    println!("Companion 模式: {}", mode.as_str());
+    println!("环境变量: {}", env.detail);
+    if matches!(action, platform::EnvAction::Unsupported) {
+        println!("提示: 当前平台不管理 Desktop 环境变量；模式仅保存在 ~/.cola/companion.json。");
+    }
+    if !bridge::listening(DEFAULT_PORT) {
+        println!(
+            "提示: bridge 尚未监听 127.0.0.1:{}；运行 `cola companion repair` 或 `cola autostart enable`。",
+            DEFAULT_PORT
+        );
+    }
+    println!("提示: 完全退出并重新打开 ChatGPT Desktop 使新的传输模式生效。");
+    Ok(())
+}
+
+fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
+    let mode = if standalone {
+        state::Mode::Standalone
+    } else {
+        state::load_mode(&StateLayout::default())
+    };
+    if mode == state::Mode::Shared && !bridge::listening(DEFAULT_PORT) {
+        anyhow::bail!(
+            "共享 bridge 127.0.0.1:{} 未监听——先运行 `cola companion repair` 或 `cola autostart enable`",
+            DEFAULT_PORT
+        );
+    }
+    platform::launch_desktop(mode == state::Mode::Standalone, DEFAULT_PORT)?;
+    println!(
+        "已启动 ChatGPT Desktop（{} 模式）",
+        if mode == state::Mode::Standalone {
+            "standalone"
+        } else {
+            "shared"
+        }
+    );
+    Ok(())
+}
+
+fn uninstall(yes: bool) -> anyhow::Result<()> {
+    match crate::stop_running_cola(yes)? {
+        crate::StopOutcome::Declined => {
+            println!("已取消。");
+            return Ok(());
+        }
+        crate::StopOutcome::Stopped { pid } => println!("已停止运行中的 cola (PID {pid})。"),
+        crate::StopOutcome::NotRunning => {}
+    }
+    crate::autostart::run(AutostartAction::Disable { yes: true })?;
+    let action = platform::env_action(state::Mode::Standalone, DEFAULT_PORT);
+    platform::apply_env(&action)?;
+    let layout = StateLayout::default();
+    let _ = std::fs::remove_file(layout.companion_state());
+    let _ = std::fs::remove_file(layout.companion_bridge_pid());
+    println!("cola companion 已卸载：已移除自启动注册与共享环境变量。");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_mode_maps_to_stored_mode() {
+        assert_eq!(state::Mode::from(CliMode::Shared), state::Mode::Shared);
+        assert_eq!(state::Mode::from(CliMode::Standalone), state::Mode::Standalone);
+    }
+}

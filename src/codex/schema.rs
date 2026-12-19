@@ -338,21 +338,22 @@ impl SurfaceProbe for AutoProbe {
 }
 
 async fn probe_binary(binary: &Path) -> Result<(ServerVersion, Surface)> {
-    let version = tokio::time::timeout(
-        PROBE_TIMEOUT,
-        tokio::process::Command::new(binary)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| {
-        CodexError::Probe(format!(
-            "`{} --version` did not answer within {PROBE_TIMEOUT:?}",
-            binary.display()
-        ))
-    })?
-    .map_err(|error| CodexError::Probe(format!("run `{} --version`: {error}", binary.display())))?;
+    let mut version_command = tokio::process::Command::new(binary);
+    version_command.arg("--version").kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        version_command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let version = tokio::time::timeout(PROBE_TIMEOUT, version_command.output())
+        .await
+        .map_err(|_| {
+            CodexError::Probe(format!(
+                "`{} --version` did not answer within {PROBE_TIMEOUT:?}",
+                binary.display()
+            ))
+        })?
+        .map_err(|error| CodexError::Probe(format!("run `{} --version`: {error}", binary.display())))?;
     if !version.status.success() {
         return Err(CodexError::Probe(format!(
             "`{} --version` exited with {}; a failing binary is not trusted",
@@ -370,27 +371,30 @@ async fn probe_binary(binary: &Path) -> Result<(ServerVersion, Surface)> {
 
     let directory = tempfile::TempDir::new()
         .map_err(|error| CodexError::Probe(format!("create a schema directory: {error}")))?;
-    let status = tokio::time::timeout(
-        PROBE_TIMEOUT,
-        tokio::process::Command::new(binary)
-            .args(["app-server", "generate-json-schema", "--out"])
-            .arg(directory.path())
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await
-    .map_err(|_| {
-        CodexError::Probe(format!(
-            "`{} app-server generate-json-schema` did not finish within {PROBE_TIMEOUT:?}",
-            binary.display()
-        ))
-    })?
-    .map_err(|error| {
-        CodexError::Probe(format!(
-            "run `{} app-server generate-json-schema`: {error}",
-            binary.display()
-        ))
-    })?;
+    let mut schema_command = tokio::process::Command::new(binary);
+    schema_command
+        .args(["app-server", "generate-json-schema", "--out"])
+        .arg(directory.path())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        schema_command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = tokio::time::timeout(PROBE_TIMEOUT, schema_command.status())
+        .await
+        .map_err(|_| {
+            CodexError::Probe(format!(
+                "`{} app-server generate-json-schema` did not finish within {PROBE_TIMEOUT:?}",
+                binary.display()
+            ))
+        })?
+        .map_err(|error| {
+            CodexError::Probe(format!(
+                "run `{} app-server generate-json-schema`: {error}",
+                binary.display()
+            ))
+        })?;
     if !status.success() {
         return Err(CodexError::Probe(format!(
             "`{} app-server generate-json-schema` exited with {status}",

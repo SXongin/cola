@@ -193,7 +193,11 @@ pub(crate) fn supervisor_is_active() -> Option<bool> {
     {
         macos::supervisor_is_active()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::supervisor_is_active()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         Some(false)
     }
@@ -948,9 +952,13 @@ mod windows {
     const VALUE: &str = "cola";
 
     pub(super) fn enable() -> anyhow::Result<()> {
-        let exe = exe_path()?;
+        let exe = PathBuf::from(exe_path()?);
+        let launcher = launcher_path(&exe);
+        let is_companion = launcher
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("cola-companion.exe"));
         // Registry REG_SZ data for a path with spaces is double-quoted.
-        let data = format!("\"{exe}\"");
+        let data = format!("\"{}\"", launcher.display());
         let status = std::process::Command::new("reg")
             .arg("add")
             .arg(RUN_KEY)
@@ -964,7 +972,61 @@ mod windows {
             .status()
             .with_context(|| "cannot run `reg` (Windows registry tool)")?;
         anyhow::ensure!(status.success(), "`reg add` failed with {}", status);
-        println!("cola autostart enabled: {VALUE} at {RUN_KEY}");
+        println!(
+            "cola autostart enabled: {VALUE} at {RUN_KEY} -> {}",
+            launcher.display()
+        );
+        if is_companion {
+            spawn_hidden_launcher(&launcher)?;
+            for _ in 0..20 {
+                if crate::companion::running_supervisor_pid().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            match crate::companion::running_supervisor_pid() {
+                Some(pid) => {
+                    println!("  companion supervisor: running (PID {pid}); will also start at next sign-in")
+                }
+                None => println!(
+                    "  companion supervisor: launcher started; will run at next sign-in (check `cola companion status`)"
+                ),
+            }
+        } else {
+            println!(
+                "  note: cola-companion.exe was not found next to cola.exe; login starts cola directly without crash recovery"
+            );
+        }
+        Ok(())
+    }
+
+    /// Prefer the sibling no-console companion launcher; fall back to cola
+    /// itself on an install that predates it.
+    fn launcher_path(cola: &std::path::Path) -> PathBuf {
+        let companion = cola.with_file_name("cola-companion.exe");
+        if companion.is_file() {
+            companion
+        } else {
+            cola.to_path_buf()
+        }
+    }
+
+    fn spawn_hidden_launcher(path: &std::path::Path) -> anyhow::Result<()> {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        let mut command = std::process::Command::new(path);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(parent) = path.parent() {
+            command.current_dir(parent);
+        }
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        command
+            .spawn()
+            .with_context(|| format!("start companion launcher {}", path.display()))?;
         Ok(())
     }
 
@@ -988,6 +1050,12 @@ mod windows {
         .map(|o| o.status.success())
     }
 
+    /// Whether the companion supervisor is currently running (the Windows
+    /// supervisor owns crash recovery, unlike the bare Run value).
+    pub(super) fn supervisor_is_active() -> Option<bool> {
+        Some(crate::companion::running_supervisor_pid().is_some())
+    }
+
     pub(super) fn status() -> anyhow::Result<()> {
         let out = crate::process::output_with_deadline(
             "reg",
@@ -998,6 +1066,12 @@ mod windows {
             Some(o) if o.status.success() => {
                 println!("cola autostart: enabled at {RUN_KEY}");
                 println!("  {}", String::from_utf8_lossy(&o.stdout).trim());
+                match crate::companion::running_supervisor_pid() {
+                    Some(pid) => println!("  companion supervisor: running (PID {pid})"),
+                    None => println!(
+                        "  companion supervisor: not running — run `cola autostart enable` or sign in again"
+                    ),
+                }
             }
             Some(_) => println!("cola autostart: not installed ({VALUE} absent from {RUN_KEY})"),
             None => println!("cola autostart: could not query `reg query` (timed out)"),

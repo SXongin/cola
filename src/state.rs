@@ -263,6 +263,27 @@ impl StateLayout {
         self.home_state_dir_or_cwd().join("cola.toml")
     }
 
+    /// The companion supervisor's daily-rotating log.
+    pub(crate) fn companion_log(&self) -> PathBuf {
+        self.home_state_dir_or_cwd().join("companion.log")
+    }
+
+    /// The companion supervisor's singleton lock (`~/.cola/companion.lock`).
+    pub(crate) fn companion_lock(&self) -> PathBuf {
+        self.home_state_dir_or_cwd().join("companion.lock")
+    }
+
+    /// The companion's durable mode (`shared` / `standalone`).
+    pub(crate) fn companion_state(&self) -> PathBuf {
+        self.home_state_dir_or_cwd().join("companion.json")
+    }
+
+    /// The companion bridge's pid file, so stop/repair can reap a detached
+    /// bridge without guessing.
+    pub(crate) fn companion_bridge_pid(&self) -> PathBuf {
+        self.home_state_dir_or_cwd().join("companion-bridge.pid")
+    }
+
     /// The production **Terminal Log** root, `~/.cola/terminal` (ADR-0086 §7).
     /// `None` without a home: the caller refuses rather than inventing a
     /// relative path that could place command output in an unrelated tree.
@@ -377,6 +398,16 @@ mod tests {
         );
         assert_eq!(layout.access_file(), Path::new("/home/u/.cola/access.json"));
         assert_eq!(layout.config_file(), Path::new("/home/u/.cola/cola.toml"));
+        assert_eq!(layout.companion_log(), Path::new("/home/u/.cola/companion.log"));
+        assert_eq!(layout.companion_lock(), Path::new("/home/u/.cola/companion.lock"));
+        assert_eq!(
+            layout.companion_state(),
+            Path::new("/home/u/.cola/companion.json")
+        );
+        assert_eq!(
+            layout.companion_bridge_pid(),
+            Path::new("/home/u/.cola/companion-bridge.pid")
+        );
         assert_eq!(
             layout.terminal_root().as_deref(),
             Some(Path::new("/home/u/.cola/terminal"))

@@ -512,7 +512,7 @@ fn extract_binary(archive: &[u8], dest_dir: &Path) -> anyhow::Result<PathBuf> {
         .find(|e| {
             e.path()
                 .ok()
-                .map(|p| p.to_string_lossy().contains("cola"))
+                .and_then(|p| p.file_name().map(|name| name == "cola"))
                 .unwrap_or(false)
         })
         .context("no `cola` entry in archive")?;
@@ -529,6 +529,15 @@ fn extract_binary(archive: &[u8], dest_dir: &Path) -> anyhow::Result<PathBuf> {
     Ok(dest)
 }
 
+/// Whether a release-zip entry is the main `cola.exe` binary (not the sibling
+/// `cola-companion.exe` launcher, which self-update leaves in place).
+#[cfg(any(target_os = "windows", test))]
+fn zip_entry_is_cola_exe(name: &str) -> bool {
+    name.rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|base| base.eq_ignore_ascii_case("cola.exe"))
+}
+
 /// Extract the `cola` binary from the release zip into `dest_dir`.
 #[cfg(target_os = "windows")]
 fn extract_binary(archive: &[u8], dest_dir: &Path) -> anyhow::Result<PathBuf> {
@@ -537,7 +546,7 @@ fn extract_binary(archive: &[u8], dest_dir: &Path) -> anyhow::Result<PathBuf> {
     for i in 0..zip.len() {
         let mut file = zip.by_index(i).context("read zip entry")?;
         let name = file.name().context("read zip entry name")?.to_string();
-        if name.to_lowercase().contains("cola") && name.to_lowercase().ends_with(".exe") {
+        if zip_entry_is_cola_exe(&name) {
             let path = dest_dir.join("cola.exe");
             let mut out = std::fs::File::create(&path).context("create new binary")?;
             std::io::copy(&mut file, &mut out).context("extract binary")?;
@@ -1371,6 +1380,12 @@ not json at all
         {
             let mut tar = tar::Builder::new(&mut gz);
             let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "cola-companion", b"shim".as_slice())
+                .unwrap();
+            let mut header = tar::Header::new_gnu();
             header.set_size(6);
             header.set_mode(0o755);
             header.set_cksum();
@@ -1392,6 +1407,14 @@ not json at all
                 0o111
             );
         }
+    }
+
+    #[test]
+    fn release_zip_selects_only_the_main_cola_exe() {
+        assert!(zip_entry_is_cola_exe("cola.exe"));
+        assert!(zip_entry_is_cola_exe("bin/cola.exe"));
+        assert!(!zip_entry_is_cola_exe("cola-companion.exe"));
+        assert!(!zip_entry_is_cola_exe("bin/cola-companion.exe"));
     }
 
     /// The zip side of the archive contract, run by the Windows CI job (the

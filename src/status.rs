@@ -753,7 +753,7 @@ async fn doctor_checks(
 
     match crate::autostart::supervisor_binary_path() {
         Some(bin) => match crate::update::current_exe_path() {
-            Ok(current) if paths_equal(&bin, &current) => {
+            Ok(current) if registered_binary_matches(&bin, &current) => {
                 checks.push(Check::pass("自启动二进制", bin.display().to_string()))
             }
             Ok(current) => checks.push(Check::warn(
@@ -783,6 +783,19 @@ async fn doctor_checks(
     }
 
     DoctorReport { checks, local_agent }
+}
+
+/// Whether the registered launcher belongs to the same install as the running
+/// cola binary. On Windows the launcher is the sibling `cola-companion.exe`,
+/// which is intentionally updated less often than `cola.exe` itself.
+fn registered_binary_matches(registered: &Path, current: &Path) -> bool {
+    if paths_equal(registered, current) {
+        return true;
+    }
+    let companion = registered
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("cola-companion.exe"));
+    companion && paths_equal(&registered.with_file_name("cola.exe"), current)
 }
 
 /// Whether two binary paths resolve to the same file (symlinks followed).
@@ -2688,6 +2701,15 @@ generation = "v2"
         assert!(text.contains("⚠️ 服务器: 未发现"));
         assert!(text.contains("❌ 飞书: 认证失败"));
         assert!(text.contains("3 项检查，1 通过，1 警告，1 失败"));
+    }
+
+    #[test]
+    fn the_windows_companion_launcher_matches_its_sibling_cola_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let cola = dir.path().join("cola.exe");
+        let launcher = dir.path().join("cola-companion.exe");
+        assert!(registered_binary_matches(&launcher, &cola));
+        assert!(!registered_binary_matches(&dir.path().join("other.exe"), &cola));
     }
 
     #[test]

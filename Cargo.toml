@@ -21,6 +21,10 @@ categories = ["command-line-utilities", "development-tools"]
 name = "cola"
 path = "src/main.rs"
 
+[[bin]]
+name = "cola-companion"
+path = "src/bin/cola-companion.rs"
+
 # cargo-binstall support (ADR-0037): binstall's default pkg-url guesses the
 # asset name from the crate name (`colark-...`) while releases ship
 # `cola-<version>-<target>`; the binary name is hardcoded because `{ bin }` is

@@ -1,0 +1,55 @@
+# The Windows companion supervises the shared Codex setup
+
+Issue #1048 (design recorded there and in #986/#1295).
+
+## Context
+
+Windows ChatGPT Desktop only joins the shared Codex app-server daemon through
+the undocumented `CODEX_APP_SERVER_WS_URL` override and a loopback TCP↔AF_UNIX
+bridge. The working setup had been a shortcut plus user-maintained PowerShell
+scripts, with no crash recovery for cola on Windows (#1257) and no single place
+to inspect the topology. Desktop also drives its per-thread capability config,
+which cola must not copy or fabricate (#1295).
+
+## Decision
+
+1. **`cola companion` is a supervisor, not a server.** It lives in the cola
+   workspace and supervises the official `codex app-server daemon`, a tiny
+   loopback-only bridge on `127.0.0.1:4500`, and cola. It never forks or wraps
+   an app-server, never requires admin/SYSTEM, and has no WSL or source-tree
+   dependency.
+2. **A thin no-console Windows entry owns login startup.** `cola-companion.exe`
+   (`windows_subsystem = "windows"`) re-execs `cola companion run` detached and
+   hidden. Windows `cola autostart enable` registers that sibling entry in
+   `HKCU\...\Run`, starts the supervisor immediately, and `cola autostart
+   status` reports whether it is running. This also gives Windows cola crash
+   recovery instead of a bare Run value (#1257).
+3. **Mode is explicit and persisted.** `~/.cola/companion.json` stores `shared`
+   (default) or `standalone`. On Windows the supervisor maintains
+   `CODEX_APP_SERVER_WS_URL` in the user environment for shared mode and removes
+   it for standalone; macOS uses `CODEX_APP_SERVER_USE_LOCAL_DAEMON` through
+   `launchctl`. Status/doctor report drift between the saved mode and the actual
+   environment instead of claiming shared.
+4. **Topology is observable and truthful.** `cola companion status` and
+   `doctor` check the daemon, bridge loopback exposure, cola singleton lock,
+   managed/app-server version agreement, and Desktop processes (an embedded
+   `codex app-server` child or a missing bridge connection produces an
+   actionable failure with the relaunch remedy). `cola stop` and uninstall stop
+   the supervisor and bridge first so the supervisor cannot revive cola.
+5. **No per-thread Desktop config is copied.** Capability parity, Desktop
+   resume refresh, and discovery/follow follow-ups stay in #1440/#1441/#1442;
+   the bridge and env shim are deleted when upstream exposes a supported attach
+   path (#986).
+
+## Consequences
+
+- Login startup on Windows no longer shows a console window and restarts
+  crashed daemon/bridge/cola components with bounded backoff; `cola stop` is
+  still terminal (it stops the supervisor too).
+- The user environment now carries a bridge URL in shared mode and none in
+  standalone mode; switching modes requires fully restarting Desktop.
+- `cola-companion.exe` ships beside `cola.exe` in release archives; a missing
+  sibling keeps the legacy Run-`cola.exe` fallback with a warning.
+- Phase 2 (capability refresh prompts, richer repair/uninstall, macOS
+  LaunchAgent port) remains open under #1048; real Windows logon validation is
+  still a manual check.
