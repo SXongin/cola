@@ -40,7 +40,9 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
 fn server_row(server: &CapabilityServer) -> String {
     let mut row = format!("- `{}` · {}", server.name, state_label(server.state));
     let mut details = Vec::new();
-    if let Some(runtime) = nonempty(server.runtime_status.as_deref()) {
+    if matches!(server.state, McpServerState::Failed | McpServerState::Unknown)
+        && let Some(runtime) = nonempty(server.runtime_status.as_deref())
+    {
         details.push(format!("runtimeStatus={runtime}"));
     }
     if let Some(error) = nonempty(server.tools_error.as_deref()) {
@@ -228,11 +230,31 @@ pub(crate) fn optional_lines(caps: Option<&SessionCapabilities>) -> Vec<String> 
 }
 
 /// The capability lines as card markdown elements for the Session Card body.
+/// Whole rows are packed under the per-element character budget, so a large
+/// server inventory lists every server without spending one card component
+/// per row.
 pub(crate) fn lead_elements(lines: &[String]) -> Vec<serde_json::Value> {
-    lines
-        .iter()
-        .map(|line| super::element::CardElement::markdown(line.clone()).into_value())
-        .collect()
+    let max_chars = super::budget::CARD_ELEMENT.max;
+    let mut elements = Vec::new();
+    let mut chunk = String::new();
+    let mut chunk_chars = 0usize;
+    for line in lines {
+        let line_chars = line.chars().count();
+        if !chunk.is_empty() && chunk_chars + 1 + line_chars > max_chars {
+            elements.push(super::element::CardElement::markdown(std::mem::take(&mut chunk)).into_value());
+            chunk_chars = 0;
+        }
+        if !chunk.is_empty() {
+            chunk.push('\n');
+            chunk_chars += 1;
+        }
+        chunk.push_str(line);
+        chunk_chars += line_chars;
+    }
+    if !chunk.is_empty() {
+        elements.push(super::element::CardElement::markdown(chunk).into_value());
+    }
+    elements
 }
 
 /// Append the capability section to the live follow lead's plain text.
