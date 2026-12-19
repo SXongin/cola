@@ -10233,4 +10233,16 @@ mod tests {
             McpServerState::NeedsAuth
         );
     }
+
+    #[tokio::test]
+    async fn a_capability_response_without_data_is_an_error_not_an_empty_list() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.set_mcp_server_statuses(json!({ "nextCursor": null }));
+        let client = connect(&url).await;
+        let error = client
+            .session_capabilities("thread-7", Some("/work"))
+            .await
+            .expect_err("a response without data must not read as empty");
+        assert!(error.to_string().contains("mcpServerStatus/list"), "{error}");
+    }
 }

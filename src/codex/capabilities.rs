@@ -37,7 +37,6 @@ const MAX_PAGES: usize = 16;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListResponse {
-    #[serde(default)]
     data: Vec<RawServerStatus>,
     #[serde(default)]
     next_cursor: Option<String>,
