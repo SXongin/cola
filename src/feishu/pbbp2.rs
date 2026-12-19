@@ -190,14 +190,11 @@ fn parse_header(data: &[u8]) -> Option<(String, String)> {
 pub(crate) fn encode(routing: &Routing, headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
 
-    // Field 1: seq_id (varint)
-    if routing.seq_id != 0 {
-        encode_varint_field(&mut out, 1, routing.seq_id);
-    }
-    // Field 2: log_id (varint)
-    if routing.log_id != 0 {
-        encode_varint_field(&mut out, 2, routing.log_id);
-    }
+    // Fields 1 and 2: seq_id and log_id (varints). The wire schema marks them
+    // required, and Feishu drops a ping that omits them even when both are
+    // zero — encode them unconditionally.
+    encode_varint_field(&mut out, 1, routing.seq_id);
+    encode_varint_field(&mut out, 2, routing.log_id);
     // Field 3: service (varint)
     encode_varint_field(&mut out, 3, routing.service as u64);
     // Field 4: method (varint)
@@ -407,6 +404,11 @@ mod tests {
     #[test]
     fn ping_frame_built_for_keepalive() {
         let ping = ping(42);
+        assert_eq!(
+            &ping[..4],
+            &[0x08, 0x00, 0x10, 0x00],
+            "required zero SeqID/LogID must be on the wire or Feishu ignores the ping"
+        );
         let parsed = Frame::decode(&ping).expect("ping parses");
         assert_eq!(parsed.routing.method, 0); // FrameTypeControl
         assert_eq!(parsed.routing.service, 42);
