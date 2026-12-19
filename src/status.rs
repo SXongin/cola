@@ -4268,4 +4268,20 @@ generation = "v2"
         );
         assert!(check.detail.contains("late"), "{}", check.detail);
     }
+
+    #[test]
+    fn node_modules_inside_a_plugin_cache_is_not_a_depth_warning() {
+        let home = tempfile::tempdir().unwrap();
+        let plugin = home
+            .path()
+            .join("plugins/cache/openai-bundled/browser/26.1215.22330");
+        std::fs::create_dir_all(plugin.join("node_modules/a/b/c/d/e/f/g/h/i")).unwrap();
+        std::fs::write(
+            plugin.join(".mcp.json"),
+            r#"{"mcpServers":{"ok":{"command":"node"}}}"#,
+        )
+        .unwrap();
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+    }
 }
