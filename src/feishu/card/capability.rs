@@ -20,11 +20,6 @@ pub(crate) const CAPABILITY_HEADING: &str = "**能力**";
 /// One capability row's own clip, before the markdown sanitizer expands `<`.
 const CAPABILITY_ROW_CHARS: usize = 400;
 
-/// Bound how many server rows one card lists; a pathological config cannot
-/// turn the Session Card into an unbounded list. Matches the `/mcp` card's
-/// visible omission style.
-const MAX_SERVER_ROWS: usize = 12;
-
 /// The short state label for one server, shared by the rows and the derived
 /// capability summary.
 fn state_label(state: McpServerState) -> &'static str {
@@ -65,17 +60,22 @@ fn find_server<'a>(caps: &'a SessionCapabilities, name: &str) -> Option<&'a Capa
         .find(|server| server.name.eq_ignore_ascii_case(name))
 }
 
-/// The backend's own browser-unavailable reason, when any server reported one
-/// through `toolsError`. Only a reported reason makes the card say "不可用".
+/// The backend's own browser-unavailable reason, when a browser-capable server
+/// reported one through `toolsError`. Only a reported reason makes the card
+/// say "不可用".
 fn browser_unavailable_reason(caps: &SessionCapabilities) -> Option<&str> {
-    caps.servers.iter().find_map(|server| {
-        nonempty(server.tools_error.as_deref()).filter(|error| {
-            let lower = error.to_ascii_lowercase();
-            lower.contains("browser access host is unavailable")
-                || lower.contains("browser is not available")
-                || (lower.contains("browser") && lower.contains("unavailable"))
+    caps.servers
+        .iter()
+        .filter(|server| {
+            server.name.eq_ignore_ascii_case("node_repl") || server.name.eq_ignore_ascii_case("cua_repl")
         })
-    })
+        .find_map(|server| {
+            nonempty(server.tools_error.as_deref()).filter(|error| {
+                let lower = error.to_ascii_lowercase();
+                lower.contains("browser access host is unavailable")
+                    || lower.contains("browser is not available")
+            })
+        })
 }
 
 /// Whether an error text names a missing executable/runtime path (a stale
@@ -185,12 +185,8 @@ fn derived_lines(caps: &SessionCapabilities) -> Vec<String> {
 /// returned no capability read; the section heading leads when there is one.
 pub(crate) fn capability_lines(caps: &SessionCapabilities) -> Vec<String> {
     let mut raw = vec![CAPABILITY_HEADING.to_string()];
-    let shown = caps.servers.len().min(MAX_SERVER_ROWS);
-    for server in &caps.servers[..shown] {
+    for server in &caps.servers {
         raw.push(server_row(server));
-    }
-    if caps.servers.len() > shown {
-        raw.push(format!("…还有 {} 个服务器未显示。", caps.servers.len() - shown));
     }
     raw.extend(derived_lines(caps));
 
@@ -223,4 +219,29 @@ pub(crate) fn capability_lines(caps: &SessionCapabilities) -> Vec<String> {
             md.clean(&clipped)
         })
         .collect()
+}
+
+/// Convert `data.capabilities` into the card's line buffer; `None` renders no
+/// section at all.
+pub(crate) fn optional_lines(caps: Option<&SessionCapabilities>) -> Vec<String> {
+    caps.map(capability_lines).unwrap_or_default()
+}
+
+/// The capability lines as card markdown elements for the Session Card body.
+pub(crate) fn lead_elements(lines: &[String]) -> Vec<serde_json::Value> {
+    lines
+        .iter()
+        .map(|line| super::element::CardElement::markdown(line.clone()).into_value())
+        .collect()
+}
+
+/// Append the capability section to the live follow lead's plain text.
+pub(crate) fn append_text(text: &mut String, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(&lines.join("\n"));
 }

@@ -1684,11 +1684,7 @@ pub(crate) fn session_card_body<'a>(
                 format!("有 {} 个请求等待你处理（见原卡片）", pending.on_card)
             }
         }),
-        capability_lines: data
-            .capabilities
-            .as_ref()
-            .map(super::capability::capability_lines)
-            .unwrap_or_default(),
+        capability_lines: super::capability::optional_lines(data.capabilities.as_ref()),
         tail,
         omitted_tail,
     }
@@ -1846,9 +1842,7 @@ impl SessionCardBody<'_> {
         if let Some(pending) = &self.pending {
             elements.push(json!({ "tag": "markdown", "content": pending }));
         }
-        for line in &self.capability_lines {
-            elements.push(json!({ "tag": "markdown", "content": line }));
-        }
+        elements.extend(super::capability::lead_elements(&self.capability_lines));
         elements
     }
 
@@ -1937,12 +1931,7 @@ impl SessionCardBody<'_> {
             }
             text.push_str(pending);
         }
-        if !self.capability_lines.is_empty() {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&self.capability_lines.join("\n"));
-        }
+        super::capability::append_text(&mut text, &self.capability_lines);
         if self.omitted_tail == 0 && self.tail.is_empty() {
             return text;
         }
@@ -4327,5 +4316,30 @@ mod tests {
             text.contains("artifact_session") && text.contains("缺失"),
             "{text}"
         );
+    }
+
+    /// A large MCP inventory is listed in full: the capability summary never
+    /// drops servers behind a hidden row cap (#1440).
+    #[test]
+    fn the_capability_summary_lists_more_than_twelve_servers() {
+        let caps = SessionCapabilities {
+            servers: (0..13)
+                .map(|index| {
+                    server(
+                        &format!("server-{index}"),
+                        McpServerState::Connected,
+                        Some("connected"),
+                        None,
+                    )
+                })
+                .collect(),
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        for index in 0..13 {
+            assert!(
+                text.contains(&format!("`server-{index}`")) && text.contains("已连接"),
+                "server-{index} is listed: {text}"
+            );
+        }
     }
 }

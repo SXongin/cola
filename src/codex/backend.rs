@@ -2411,7 +2411,7 @@ fn unix_now_seconds() -> i64 {
         .unwrap_or(0)
 }
 
-fn client_error(error: CodexError) -> BridgeError {
+pub(crate) fn client_error(error: CodexError) -> BridgeError {
     BridgeError::Client {
         client: "codex",
         detail: error.to_string(),
