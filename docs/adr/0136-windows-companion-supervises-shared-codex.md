@@ -50,6 +50,7 @@ which cola must not copy or fabricate (#1295).
   standalone mode; switching modes requires fully restarting Desktop.
 - `cola-companion.exe` ships beside `cola.exe` in release archives; a missing
   sibling keeps the legacy Run-`cola.exe` fallback with a warning.
-- Phase 2 (capability refresh prompts, richer repair/uninstall, macOS
-  LaunchAgent port) remains open under #1048; real Windows logon validation is
-  still a manual check.
+- Phase 2/3 remains open under #1048: capability refresh prompts, Desktop
+  auto-restart and StartupTask handling, the companion update flow, bridge
+  protocol/version checks, richer repair/uninstall, and the macOS LaunchAgent
+  port. Real Windows logon validation is still a manual check.
