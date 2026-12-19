@@ -4242,9 +4242,9 @@ generation = "v2"
     #[test]
     fn a_plugin_mcp_json_after_five_hundred_files_is_still_scanned() {
         let home = tempfile::tempdir().unwrap();
-        let root = home.path().join("plugins/cache");
+        let root = home.path().join("plugins/cache/debug");
         for index in 0..513 {
-            let dir = root.join(format!("p-{index:03}"));
+            let dir = root.join(format!("p-{index:03}/1.0.0"));
             std::fs::create_dir_all(&dir).unwrap();
             let body = if index == 512 {
                 serde_json::json!({
@@ -4267,6 +4267,52 @@ generation = "v2"
             check.detail
         );
         assert!(check.detail.contains("late"), "{}", check.detail);
+    }
+
+    #[test]
+    fn an_inactive_older_plugin_version_is_not_reported() {
+        let home = tempfile::tempdir().unwrap();
+        let plugin = home.path().join("plugins/cache/debug/demo");
+        for (version, command) in [
+            (
+                "1.0.0",
+                home.path().join("missing-old/node").display().to_string(),
+            ),
+            ("2.0.0", "node".to_string()),
+        ] {
+            let dir = plugin.join(version);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(".mcp.json"),
+                serde_json::json!({"mcpServers": {"demo": {"command": command}}}).to_string(),
+            )
+            .unwrap();
+        }
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+    }
+
+    #[test]
+    fn the_local_plugin_version_wins_over_a_higher_semver_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let plugin = home.path().join("plugins/cache/debug/demo");
+        for (version, command) in [
+            ("local", "node".to_string()),
+            (
+                "9.0.0",
+                home.path().join("missing-nine/node").display().to_string(),
+            ),
+        ] {
+            let dir = plugin.join(version);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(".mcp.json"),
+                serde_json::json!({"mcpServers": {"demo": {"command": command}}}).to_string(),
+            )
+            .unwrap();
+        }
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
     }
 
     #[test]
