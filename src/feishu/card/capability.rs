@@ -88,6 +88,7 @@ fn is_missing_path_error(error: &str) -> bool {
         || lower.contains("no such file or directory")
         || lower.contains("enoent")
         || lower.contains("system cannot find the file")
+        || lower.contains("omitting mcp server without an exact ready client")
         || error.contains("系统找不到指定的路径")
         || error.contains("系统找不到指定的文件")
 }

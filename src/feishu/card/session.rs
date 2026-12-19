@@ -4456,4 +4456,23 @@ mod tests {
         assert!(text.contains("**能力**"), "{text}");
         assert!(text.contains("`node_repl`") && text.contains("已连接"), "{text}");
     }
+
+    /// The Codex startup-omission wording for a missing runtime path also
+    /// triggers the stale-path remedy.
+    #[test]
+    fn an_omitted_mcp_server_triggers_the_stale_path_remedy() {
+        let caps = SessionCapabilities {
+            servers: vec![server(
+                "node_repl",
+                McpServerState::Failed,
+                Some("failed"),
+                Some("omitting MCP server without an exact ready client server_name=node_repl"),
+            )],
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        assert!(
+            text.contains("修复建议") && text.contains("`node_repl`") && text.contains("ChatGPT Desktop"),
+            "the omitted-server wording gets the stale-path remedy: {text}"
+        );
+    }
 }
