@@ -746,6 +746,10 @@ struct State {
     /// How long each `model/list` answer waits before it is written (a slow,
     /// paginated catalog).
     model_list_delay: std::sync::Mutex<std::time::Duration>,
+    /// The answer `mcpServerStatus/list` serves (issue #1440), plus every
+    /// request's params so a test can pin the thread-scoped read.
+    mcp_status_response: std::sync::Mutex<Value>,
+    mcp_status_params: std::sync::Mutex<Vec<Value>>,
     /// The page size `thread/list` uses when the caller sends no `limit`.
     page_size: usize,
     /// Every `thread/start` request's params, in send order (issue #898).
@@ -828,6 +832,11 @@ impl Default for State {
             model_list_calls: AtomicUsize::new(0),
             silent_model_list: std::sync::atomic::AtomicBool::new(false),
             model_list_delay: std::sync::Mutex::new(std::time::Duration::ZERO),
+            mcp_status_response: std::sync::Mutex::new(json!({
+                "data": [],
+                "nextCursor": null,
+            })),
+            mcp_status_params: std::sync::Mutex::new(Vec::new()),
             page_size: 2,
             start_params: std::sync::Mutex::new(Vec::new()),
             resume_params: std::sync::Mutex::new(Vec::new()),
@@ -1444,6 +1453,24 @@ impl FakeServer {
     /// The models `model/list` serves.
     pub(crate) fn set_models(&self, models: Vec<Value>) {
         *self.state.models.lock().expect("models") = models;
+    }
+
+    /// The answer `mcpServerStatus/list` serves (issue #1440).
+    pub(crate) fn set_mcp_server_statuses(&self, response: Value) {
+        *self
+            .state
+            .mcp_status_response
+            .lock()
+            .expect("mcp status response") = response;
+    }
+
+    /// Every `mcpServerStatus/list` request's params, in call order.
+    pub(crate) fn mcp_status_params(&self) -> Vec<Value> {
+        self.state
+            .mcp_status_params
+            .lock()
+            .expect("mcp status params")
+            .clone()
     }
 
     /// The `config/read` result, raw layers included (ticket #908).
@@ -2255,6 +2282,19 @@ where
                 json!({ "data": [{ "cwd": cwd, "skills": skills, "errors": [] }] }),
             )
             .await
+        }
+        Some("mcpServerStatus/list") => {
+            state
+                .mcp_status_params
+                .lock()
+                .expect("mcp status params")
+                .push(params.clone());
+            let result = state
+                .mcp_status_response
+                .lock()
+                .expect("mcp status response")
+                .clone();
+            replying(sink, id, result).await
         }
         Some("thread/resume") => {
             state.resume_calls.fetch_add(1, Ordering::SeqCst);

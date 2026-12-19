@@ -740,6 +740,13 @@ async fn doctor_checks(
 
     let local_agent = crate::preflight::local_preflight(state, client, check_turn, true).await;
     checks.extend(local_agent.checks.clone());
+    if state
+        .active_client()
+        .is_some_and(|active| active.kind == config::ClientKind::Codex)
+        && let Ok(environment) = crate::codex::discovery::Environment::from_env()
+    {
+        checks.push(crate::codex::diagnostics::stale_mcp_path_check(&environment.home));
+    }
 
     checks.push(lock_check(crate::lock_state()));
     checks.push(log_check(log_path));
@@ -1279,6 +1286,7 @@ fn lock_check(state: crate::LockState) -> Check {
 mod tests {
     use super::*;
     use crate::backend::lifecycle::{ClientReport, TurnProbe};
+    use crate::codex::diagnostics::stale_mcp_path_check;
     use crate::codex::preconditions::{Breakaway, Elevation, Preconditions, SocketBudget};
     use crate::preflight::{
         OPENCODE_BIN_NAMES, SearchPath, binary_check_for, codex_checks, codex_client_checks,
@@ -4077,5 +4085,187 @@ generation = "v2"
             "http://localhost:4096"
         );
         assert_eq!(value["checks"][0]["label"], "配置文件");
+    }
+
+    /// Issue #1440 acceptance 2: a filesystem fixture whose
+    /// `mcp_servers.node_repl.command` and plugin `.mcp.json` command point at
+    /// missing files makes doctor warn, naming both stale paths and the
+    /// ChatGPT Desktop refresh remedy.
+    #[test]
+    fn a_stale_node_repl_and_plugin_mcp_command_warn_with_paths_and_remedy() {
+        let home = tempfile::tempdir().unwrap();
+        let missing_repl = home
+            .path()
+            .join("old-runtime/node_repl/node")
+            .display()
+            .to_string();
+        let missing_cua = home
+            .path()
+            .join("old-runtime/cua_node/node")
+            .display()
+            .to_string();
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                "[mcp_servers.node_repl]\ncommand = {:?}\n\n[mcp_servers.other]\ncommand = \"node\"\n",
+                missing_repl
+            ),
+        )
+        .unwrap();
+        let plugin = home
+            .path()
+            .join("plugins/cache/openai-bundled/unified-computer-use/1.0.0");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "cua_repl": { "command": missing_cua, "args": [] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(check.detail.contains(&missing_repl), "{}", check.detail);
+        assert!(check.detail.contains(&missing_cua), "{}", check.detail);
+        assert!(check.detail.contains("node_repl"), "{}", check.detail);
+        assert!(check.detail.contains("cua_repl"), "{}", check.detail);
+        assert!(check.detail.contains("ChatGPT Desktop"), "{}", check.detail);
+        assert!(check.detail.contains("重启"), "{}", check.detail);
+        assert!(
+            doctor_ok(std::slice::from_ref(&check)),
+            "a stale path is a warning, not a doctor failure"
+        );
+    }
+
+    #[test]
+    fn existing_mcp_command_paths_pass_the_doctor_check() {
+        let home = tempfile::tempdir().unwrap();
+        let repl_bin = home.path().join("current/node_repl/node");
+        std::fs::create_dir_all(repl_bin.parent().unwrap()).unwrap();
+        std::fs::write(&repl_bin, b"fixture").unwrap();
+        let cua_bin = home.path().join("current/cua_node/node");
+        std::fs::create_dir_all(cua_bin.parent().unwrap()).unwrap();
+        std::fs::write(&cua_bin, b"fixture").unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                "[mcp_servers.node_repl]\ncommand = {:?}\n\n[mcp_servers.other]\ncommand = \"node\"\n",
+                repl_bin.display().to_string()
+            ),
+        )
+        .unwrap();
+        let plugin = home
+            .path()
+            .join("plugins/cache/openai-bundled/unified-computer-use/1.0.0");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "cua_repl": { "command": cua_bin.display().to_string() },
+                    "bare": { "command": "python3" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+    }
+
+    #[test]
+    fn a_bare_command_name_is_not_treated_as_a_stale_path() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[mcp_servers.node_repl]\ncommand = \"node\"\n",
+        )
+        .unwrap();
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+    }
+
+    #[test]
+    fn malformed_plugin_mcp_json_warns_instead_of_passing() {
+        let home = tempfile::tempdir().unwrap();
+        let plugin = home
+            .path()
+            .join("plugins/cache/openai-bundled/unified-computer-use/1.0.0");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let path = plugin.join(".mcp.json");
+        std::fs::write(&path, "{").unwrap();
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(
+            check.detail.contains(&path.display().to_string()),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("无法解析"), "{}", check.detail);
+    }
+
+    #[test]
+    fn malformed_codex_config_toml_warns_instead_of_passing() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "[mcp_servers.node_repl\n").unwrap();
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(
+            check.detail.contains(&path.display().to_string()),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("无法解析"), "{}", check.detail);
+    }
+
+    #[test]
+    fn an_unreadable_plugins_path_warns_instead_of_passing() {
+        let home = tempfile::tempdir().unwrap();
+        let plugins = home.path().join("plugins");
+        std::fs::write(&plugins, b"not a directory").unwrap();
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(
+            check.detail.contains(&plugins.display().to_string()),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("无法读取"), "{}", check.detail);
+    }
+
+    #[test]
+    fn a_plugin_mcp_json_after_five_hundred_files_is_still_scanned() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("plugins/cache");
+        for index in 0..513 {
+            let dir = root.join(format!("p-{index:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let body = if index == 512 {
+                serde_json::json!({
+                    "mcpServers": {
+                        "late": { "command": home.path().join("missing-late/node").display().to_string() }
+                    }
+                })
+            } else {
+                serde_json::json!({"mcpServers": {}})
+            };
+            std::fs::write(dir.join(".mcp.json"), body.to_string()).unwrap();
+        }
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(
+            check
+                .detail
+                .contains(&home.path().join("missing-late/node").display().to_string()),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("late"), "{}", check.detail);
     }
 }

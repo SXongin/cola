@@ -3484,6 +3484,7 @@ fn parity_read(
         tail,
         newest_user_anchor: None,
         newest_user_is_cola_authored: false,
+        capabilities: None,
     }
 }
 

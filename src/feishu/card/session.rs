@@ -1654,6 +1654,7 @@ fn lead_compaction_text(compaction: &crate::backend::Compaction) -> String {
 pub(crate) struct SessionCardBody<'a> {
     status: Option<String>,
     pending: Option<String>,
+    capability_lines: Vec<String>,
     tail: &'a [TailEntry],
     omitted_tail: usize,
 }
@@ -1683,6 +1684,7 @@ pub(crate) fn session_card_body<'a>(
                 format!("有 {} 个请求等待你处理（见原卡片）", pending.on_card)
             }
         }),
+        capability_lines: super::capability::optional_lines(data.capabilities.as_ref()),
         tail,
         omitted_tail,
     }
@@ -1840,6 +1842,7 @@ impl SessionCardBody<'_> {
         if let Some(pending) = &self.pending {
             elements.push(json!({ "tag": "markdown", "content": pending }));
         }
+        elements.extend(super::capability::lead_elements(&self.capability_lines));
         elements
     }
 
@@ -1928,6 +1931,7 @@ impl SessionCardBody<'_> {
             }
             text.push_str(pending);
         }
+        super::capability::append_text(&mut text, &self.capability_lines);
         if self.omitted_tail == 0 && self.tail.is_empty() {
             return text;
         }
@@ -1986,6 +1990,7 @@ fn tail_preview(message: &TailMessage) -> (&'static str, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::types::{CapabilityServer, McpServerState, SessionCapabilities};
 
     /// ADR-0025: every Recent Directories row carries both gestures — the
     /// re-root pick and the 建话题 topic opener (each with the routing payload
@@ -3498,6 +3503,7 @@ mod tests {
             tail,
             newest_user_anchor: None,
             newest_user_is_cola_authored: false,
+            capabilities: None,
         }
     }
 
@@ -4199,5 +4205,251 @@ mod tests {
             "the dropped entry is named: {text}"
         );
         assert!(!text.contains(&huge), "the oversized old entry is gone");
+    }
+
+    fn server(
+        name: &str,
+        state: McpServerState,
+        runtime_status: Option<&str>,
+        tools_error: Option<&str>,
+    ) -> CapabilityServer {
+        CapabilityServer {
+            name: name.into(),
+            state,
+            runtime_status: runtime_status.map(str::to_string),
+            tools_error: tools_error.map(str::to_string),
+        }
+    }
+
+    /// Acceptance 1's projection half: connected / failed / disabled rows list
+    /// each server with its state, and the failed row exposes both its
+    /// `runtimeStatus` and its `toolsError` reason (including the stale path).
+    #[test]
+    fn the_summary_lists_each_server_and_exposes_failed_runtime_and_tools_error() {
+        let caps = SessionCapabilities {
+            servers: vec![
+                server("node_repl", McpServerState::Connected, Some("connected"), None),
+                server(
+                    "artifact_session",
+                    McpServerState::Failed,
+                    Some("failed"),
+                    Some("MCP startup failed: spawn /old/runtime/artifact/run: os error 3"),
+                ),
+                server("codex_app", McpServerState::Disabled, Some("disabled"), None),
+            ],
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        assert!(text.contains("`node_repl`") && text.contains("已连接"), "{text}");
+        assert!(
+            text.contains("`artifact_session`")
+                && text.contains("连接失败")
+                && text.contains("runtimeStatus=failed")
+                && text.contains("toolsError=MCP startup failed")
+                && text.contains("/old/runtime/artifact/run"),
+            "the failed row exposes both wire reasons: {text}"
+        );
+        assert!(
+            text.contains("`codex_app`") && text.contains("已禁用"),
+            "the disabled row is marked: {text}"
+        );
+        assert!(
+            text.contains("ChatGPT Desktop"),
+            "the remedy names Desktop: {text}"
+        );
+        assert!(
+            text.contains("runtime/config/plugins"),
+            "the remedy names what to refresh: {text}"
+        );
+    }
+
+    /// Acceptance 3: a Cola-created thread without Desktop-only config gets a
+    /// truthful explanation — missing `artifact_session`, unavailable browser
+    /// access host — not a pending-Desktop-approval claim.
+    #[test]
+    fn a_cola_thread_explains_missing_desktop_capabilities_truthfully() {
+        let caps = SessionCapabilities {
+            servers: vec![server(
+                "node_repl",
+                McpServerState::Connected,
+                Some("connected"),
+                Some("The browser access host is unavailable"),
+            )],
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        assert!(
+            text.contains("artifact_session") && text.contains("缺失"),
+            "the absent Desktop-only server is explained: {text}"
+        );
+        assert!(
+            text.contains("内置浏览器")
+                && text.contains("不可用")
+                && text.contains("The browser access host is unavailable"),
+            "the reported browser failure is quoted, not hidden: {text}"
+        );
+        for forbidden in ["Desktop 批准", "Desktop 审批", "等待 Desktop", "审批中"] {
+            assert!(
+                !text.contains(forbidden),
+                "an unavailable capability is not a pending Desktop approval (`{forbidden}`): {text}"
+            );
+        }
+    }
+
+    /// Without a reported browser failure the card must not claim the browser
+    /// works: it says the app-server did not report it separately.
+    #[test]
+    fn a_connected_node_repl_never_claims_the_browser_works() {
+        let caps = SessionCapabilities {
+            servers: vec![server(
+                "node_repl",
+                McpServerState::Connected,
+                Some("connected"),
+                None,
+            )],
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        assert!(
+            text.contains("内置浏览器") && text.contains("未单独报告"),
+            "the browser row stays honest without a separate report: {text}"
+        );
+        assert!(!text.contains("内置浏览器：✅"), "{text}");
+        assert!(
+            text.contains("artifact_session") && text.contains("缺失"),
+            "{text}"
+        );
+    }
+
+    /// A large MCP inventory is listed in full: the capability summary never
+    /// drops servers behind a hidden row cap (#1440).
+    #[test]
+    fn the_capability_summary_lists_more_than_twelve_servers() {
+        let caps = SessionCapabilities {
+            servers: (0..13)
+                .map(|index| {
+                    server(
+                        &format!("server-{index}"),
+                        McpServerState::Connected,
+                        Some("connected"),
+                        None,
+                    )
+                })
+                .collect(),
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        for index in 0..13 {
+            assert!(
+                text.contains(&format!("`server-{index}`")) && text.contains("已连接"),
+                "server-{index} is listed: {text}"
+            );
+        }
+    }
+
+    /// The 150-component card limit holds with a large inventory and every
+    /// server is still listed: rows pack into fewer markdown elements.
+    #[test]
+    fn a_large_capability_inventory_lists_every_server_and_fits_one_card() {
+        let caps = SessionCapabilities {
+            servers: (0..146)
+                .map(|index| {
+                    server(
+                        &format!("server-{index}"),
+                        McpServerState::Connected,
+                        Some("connected"),
+                        None,
+                    )
+                })
+                .collect(),
+        };
+        let mut read = body_read(
+            Some(crate::backend::types::SessionStatus::Idle),
+            false,
+            vec![body_message(MessageRole::User, 1_000, "检查能力")],
+        );
+        read.capabilities = Some(caps);
+        let card = build_idle_card(&read);
+        assert!(fits_card(&card), "a 146-server capability card fits one card");
+        let text = crate::bridge::test_support::card_text(&card);
+        for index in 0..146 {
+            assert!(
+                text.contains(&format!("server-{index}")),
+                "server-{index} is listed: {text}"
+            );
+        }
+    }
+
+    /// One connected and one failed/disabled computer-use server is reported
+    /// as partial, never as fully available.
+    #[test]
+    fn a_mixed_computer_use_state_is_reported_as_partial() {
+        let caps = SessionCapabilities {
+            servers: vec![
+                server("node_repl", McpServerState::Connected, Some("connected"), None),
+                server(
+                    "cua_repl",
+                    McpServerState::Failed,
+                    Some("failed"),
+                    Some("MCP startup failed: os error 3"),
+                ),
+            ],
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        assert!(
+            text.contains("电脑操作：⚠️ 部分可用")
+                && text.contains("`node_repl` 已连接")
+                && text.contains("`cua_repl` ❌ 连接失败"),
+            "the mixed state is reported without claiming full availability: {text}"
+        );
+        assert!(
+            !text.contains("电脑操作：✅ 可用"),
+            "one failed peer cannot be reported as fully available: {text}"
+        );
+    }
+
+    /// A stale executable path containing spaces is named in full by the
+    /// failure row and the remedy line, never split into path fragments.
+    #[test]
+    fn a_stale_path_with_spaces_is_named_in_full() {
+        let path = "/Users/alice/Library/Application Support/Codex/run";
+        let caps = SessionCapabilities {
+            servers: vec![server(
+                "node_repl",
+                McpServerState::Failed,
+                Some("failed"),
+                Some(&format!("MCP startup failed: spawn {path}: os error 3")),
+            )],
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        assert!(text.contains(path), "the full stale path survives: {text}");
+        assert!(text.contains("ChatGPT Desktop"), "the remedy is present: {text}");
+    }
+
+    /// The follow lead's plain-text body carries the same capability section
+    /// as the static Session Card.
+    #[test]
+    fn the_follow_lead_text_carries_the_capability_section() {
+        let mut read = body_read(
+            Some(crate::backend::types::SessionStatus::Busy),
+            false,
+            vec![body_message(MessageRole::User, 1_000, "做点活")],
+        );
+        read.capabilities = Some(SessionCapabilities {
+            servers: vec![server(
+                "node_repl",
+                McpServerState::Connected,
+                Some("connected"),
+                None,
+            )],
+        });
+        let body = session_card_body(
+            &read,
+            &read.tail,
+            0,
+            PendingFacts {
+                on_card: 0,
+                blocks_here: true,
+            },
+        );
+        let text = body.lead_text();
+        assert!(text.contains("**能力**"), "{text}");
+        assert!(text.contains("`node_repl`") && text.contains("已连接"), "{text}");
     }
 }

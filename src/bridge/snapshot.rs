@@ -5,6 +5,11 @@ use tracing::Instrument;
 use crate::backend::{SessionTranscript, TailEntry, TurnAnchor};
 use crate::bridge::handles::SnapshotHandles;
 
+/// Per-read bound for the optional session capability read on `/card`. A
+/// stalled `mcpServerStatus/list` must not consume the whole card gather
+/// budget and drop the status, pendings and tail already read.
+const CAPABILITY_STATUS_TIMEOUT_MS: u64 = 2_000;
+
 /// The **Session Snapshot** read (ADR-0028, ADR-0100): the state a takeover or
 /// a `/card` read reports — status, the pending requests, the transcript tail.
 /// Built purely from server reads, never from a prompt, a session write, or a
@@ -57,6 +62,28 @@ pub struct SnapshotData {
     /// id, ADR-0026) — the busy follow's guard: cola's own run hands off
     /// through the Chain Record, never a Session Card (ADR-0100).
     pub newest_user_is_cola_authored: bool,
+    /// The session's capability status when the Backend publishes one (Codex,
+    /// issue #1440). `None` on a client with no session-scoped capability read
+    /// (OpenCode), so those cards render no capability section at all.
+    pub capabilities: Option<crate::backend::types::SessionCapabilities>,
+}
+
+impl SnapshotData {
+    /// The degraded read a timed-out/failed gather posts: no status, no
+    /// pending, no tail, and no capability section.
+    pub(crate) fn empty(session_id: &str, directory: &str) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            directory: directory.to_string(),
+            status: None,
+            waiting: false,
+            pending: Vec::new(),
+            tail: Vec::new(),
+            newest_user_anchor: None,
+            newest_user_is_cola_authored: false,
+            capabilities: None,
+        }
+    }
 }
 
 /// Gather everything a Session Card read needs for an adopted session
@@ -184,6 +211,65 @@ pub(crate) async fn gather_snapshot(
         tail,
         newest_user_anchor,
         newest_user_is_cola_authored,
+        capabilities: None,
+    }
+}
+
+/// Turn the bounded `/card` gather result into the read the card posts: a
+/// failed or timed-out gather degrades to [`SnapshotData::empty`] and `false`.
+pub(crate) fn card_gather_result(
+    gathered: Option<crate::error::Result<SnapshotData>>,
+    session_id: &str,
+    directory: &str,
+) -> (SnapshotData, bool) {
+    match gathered {
+        Some(Ok(data)) => (data, true),
+        _ => {
+            tracing::warn!(
+                "card read: session {session_id} read timed out; posting the best-effort static read"
+            );
+            (SnapshotData::empty(session_id, directory), false)
+        }
+    }
+}
+
+/// Attach the optional capability section to a successful `/card` read. A
+/// failed/timed-out gather stays empty; a capability timeout degrades only the
+/// section, never the completed status/pending/transcript read.
+pub(crate) async fn attach_card_capabilities(
+    data: &mut SnapshotData,
+    gathered_ok: bool,
+    backend: &Arc<dyn crate::backend::Backend>,
+    session_id: &str,
+    directory: &str,
+) {
+    if gathered_ok {
+        data.capabilities = card_capabilities(backend, session_id, directory).await;
+    }
+}
+
+/// The session's own capability status (issue #1440), read after the snapshot
+/// gather so a Codex thread is loaded for the thread-scoped
+/// `mcpServerStatus/list`; it keeps its own budget so a stalled read cannot
+/// cancel the completed card read.
+async fn card_capabilities(
+    backend: &Arc<dyn crate::backend::Backend>,
+    session_id: &str,
+    directory: &str,
+) -> Option<crate::backend::types::SessionCapabilities> {
+    match crate::bridge::bounded_call(
+        "session capabilities",
+        CAPABILITY_STATUS_TIMEOUT_MS,
+        backend.session_capabilities(session_id, Some(directory)),
+    )
+    .await
+    {
+        Some(Ok(capabilities)) => capabilities,
+        Some(Err(e)) => {
+            tracing::warn!("snapshot: session capabilities for {} failed: {}", session_id, e);
+            None
+        }
+        None => None,
     }
 }
 
@@ -217,16 +303,7 @@ pub(crate) async fn adoption_line(
         .await;
         let data = read
             .and_then(|result| result.ok())
-            .unwrap_or_else(|| SnapshotData {
-                session_id: info.id.clone(),
-                directory: info.directory.clone(),
-                status: None,
-                waiting: false,
-                pending: Vec::new(),
-                tail: Vec::new(),
-                newest_user_anchor: None,
-                newest_user_is_cola_authored: false,
-            });
+            .unwrap_or_else(|| SnapshotData::empty(&info.id, &info.directory));
         adoption_line_from_data(verb, &info.title, &data)
     }
     .instrument(span)
@@ -699,6 +776,7 @@ mod tests {
             tail: Vec::new(),
             newest_user_anchor: None,
             newest_user_is_cola_authored: false,
+            capabilities: None,
         };
         let line = adoption_line_from_data("接管", " 标题\n第二行\t尾巴 ", &data);
         assert_eq!(line, "已接管「标题 第二行 尾巴」 · ✅ 空闲");

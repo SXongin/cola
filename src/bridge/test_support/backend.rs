@@ -551,6 +551,12 @@ pub struct MockBackend {
     /// surface sets this field directly (the capability flags are construction
     /// facts, so before the App is built).
     pub capabilities: crate::backend::AgentCapabilities,
+    /// Per-session capability status served by `session_capabilities` (issue
+    /// #1440); a missing key means the client publishes no such read.
+    pub session_capabilities: std::collections::HashMap<String, crate::backend::types::SessionCapabilities>,
+    /// The next N `session_capabilities` calls hang forever (issue #1440):
+    /// `/card` must bound the optional read and keep its other snapshot data.
+    pub hang_session_capabilities: Arc<std::sync::atomic::AtomicUsize>,
     /// Message ids the client answers as cola-authored through the authorship
     /// seam (ADR-0090): a client that assigns its own ids answers from its own
     /// record, never from the `msg_cola_` prefix. Empty by default, so the mock
@@ -833,6 +839,8 @@ impl MockBackend {
             session_status_reads: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             task_runtime: Arc::new(std::sync::Mutex::new(crate::backend::TaskRuntime::default())),
             capabilities: crate::backend::AgentCapabilities::full(),
+            session_capabilities: std::collections::HashMap::new(),
+            hang_session_capabilities: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             authored_message_ids: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             task_runtime_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_task_runtime_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1255,6 +1263,19 @@ impl MockBackend {
             .try_lock()
             .expect("given_transcript before the app is built")
             .insert(session_id.to_string(), snapshots);
+        self
+    }
+
+    /// Scenario: `session_capabilities` serves `capabilities` for
+    /// `session_id` (issue #1440). Without this the mock answers `None` — the
+    /// OpenCode shape, no session-scoped capability read.
+    pub(crate) fn given_session_capabilities(
+        &mut self,
+        session_id: &str,
+        capabilities: crate::backend::types::SessionCapabilities,
+    ) -> &mut Self {
+        self.session_capabilities
+            .insert(session_id.to_string(), capabilities);
         self
     }
 
