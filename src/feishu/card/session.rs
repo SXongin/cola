@@ -4368,7 +4368,7 @@ mod tests {
         let card = build_idle_card(&read);
         assert!(fits_card(&card), "a 146-server capability card fits one card");
         let text = crate::bridge::test_support::card_text(&card);
-        for index in [0, 72, 145] {
+        for index in 0..146 {
             assert!(
                 text.contains(&format!("server-{index}")),
                 "server-{index} is listed: {text}"
@@ -4402,5 +4402,23 @@ mod tests {
             !text.contains("电脑操作：✅ 可用"),
             "one failed peer cannot be reported as fully available: {text}"
         );
+    }
+
+    /// A stale executable path containing spaces is named in full by the
+    /// failure row and the remedy line, never split into path fragments.
+    #[test]
+    fn a_stale_path_with_spaces_is_named_in_full() {
+        let path = "/Users/alice/Library/Application Support/Codex/run";
+        let caps = SessionCapabilities {
+            servers: vec![server(
+                "node_repl",
+                McpServerState::Failed,
+                Some("failed"),
+                Some(&format!("MCP startup failed: spawn {path}: os error 3")),
+            )],
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        assert!(text.contains(path), "the full stale path survives: {text}");
+        assert!(text.contains("ChatGPT Desktop"), "the remedy is present: {text}");
     }
 }

@@ -4189,4 +4189,38 @@ generation = "v2"
         let check = stale_mcp_path_check(home.path());
         assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
     }
+
+    #[test]
+    fn malformed_plugin_mcp_json_warns_instead_of_passing() {
+        let home = tempfile::tempdir().unwrap();
+        let plugin = home
+            .path()
+            .join("plugins/cache/openai-bundled/unified-computer-use/1.0.0");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let path = plugin.join(".mcp.json");
+        std::fs::write(&path, "{").unwrap();
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(
+            check.detail.contains(&path.display().to_string()),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("无法解析"), "{}", check.detail);
+    }
+
+    #[test]
+    fn malformed_codex_config_toml_warns_instead_of_passing() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "[mcp_servers.node_repl\n").unwrap();
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(
+            check.detail.contains(&path.display().to_string()),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("无法解析"), "{}", check.detail);
+    }
 }

@@ -92,30 +92,6 @@ fn is_missing_path_error(error: &str) -> bool {
         || error.contains("系统找不到指定的文件")
 }
 
-/// Absolute, path-looking tokens from an error message, punctuation trimmed.
-/// Used to name the stale path explicitly in the remedy line.
-fn paths_in(text: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for raw in text.split_whitespace() {
-        let token = raw.trim_matches(|ch: char| {
-            matches!(
-                ch,
-                ',' | '.' | ';' | ':' | '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '`'
-            )
-        });
-        let bytes = token.as_bytes();
-        let unix_absolute = token.starts_with('/');
-        let windows_absolute = bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/');
-        if (unix_absolute || windows_absolute) && !paths.iter().any(|seen| seen == token) {
-            paths.push(token.to_string());
-        }
-    }
-    paths
-}
-
 /// The desktop/CLI-derived capability summary lines. Each line is a standalone
 /// markdown row; the caller clips and sanitizes the final list.
 fn derived_lines(caps: &SessionCapabilities) -> Vec<String> {
@@ -190,16 +166,7 @@ pub(crate) fn capability_lines(caps: &SessionCapabilities) -> Vec<String> {
         .filter(|error| is_missing_path_error(error))
         .collect();
     if !stale_errors.is_empty() {
-        let paths: Vec<String> = stale_errors.iter().flat_map(|error| paths_in(error)).collect();
-        let named = if paths.is_empty() {
-            stale_errors.first().copied().unwrap_or_default().to_string()
-        } else {
-            paths
-                .iter()
-                .map(|path| format!("`{path}`"))
-                .collect::<Vec<_>>()
-                .join("、")
-        };
+        let named = stale_errors.join("；");
         raw.push(format!(
             "- 修复建议：检测到运行时/配置路径失效（{named}）。请打开并重启一次 ChatGPT Desktop 以刷新 runtime/config/plugins，然后重新 `/card`"
         ));

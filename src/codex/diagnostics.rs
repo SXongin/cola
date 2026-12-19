@@ -39,11 +39,12 @@ struct StalePath {
 /// otherwise `Pass`.
 pub(crate) fn stale_mcp_path_check(codex_home: &Path) -> Check {
     let mut stale = Vec::new();
-    stale.extend(stale_from_config(&codex_home.join("config.toml")));
+    let mut unusable = Vec::new();
+    stale.extend(stale_from_config(&codex_home.join("config.toml"), &mut unusable));
     for file in plugin_mcp_files(&codex_home.join("plugins")) {
-        stale.extend(stale_from_plugin(&file));
+        stale.extend(stale_from_plugin(&file, &mut unusable));
     }
-    if stale.is_empty() {
+    if stale.is_empty() && unusable.is_empty() {
         return Check::pass(
             "Codex MCP 路径",
             format!(
@@ -52,22 +53,26 @@ pub(crate) fn stale_mcp_path_check(codex_home: &Path) -> Check {
             ),
         );
     }
-    let listed = stale
-        .iter()
-        .map(|stale| {
-            format!(
-                "`{}` → `{}`（{}）",
-                stale.label,
-                stale.command,
-                stale.file.display()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("；");
-    Check::warn(
-        "Codex MCP 路径",
-        format!("以下 MCP command 路径已失效：{listed}。{REMEDY}"),
-    )
+    let mut details = Vec::new();
+    if !stale.is_empty() {
+        let listed = stale
+            .iter()
+            .map(|stale| {
+                format!(
+                    "`{}` → `{}`（{}）",
+                    stale.label,
+                    stale.command,
+                    stale.file.display()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("；");
+        details.push(format!("以下 MCP command 路径已失效：{listed}"));
+    }
+    if !unusable.is_empty() {
+        details.push(format!("以下 MCP 配置无法读取或解析：{}", unusable.join("；")));
+    }
+    Check::warn("Codex MCP 路径", format!("{}。{REMEDY}", details.join("。")))
 }
 
 /// Whether a command is a filesystem path cola can check directly. A bare
@@ -82,12 +87,21 @@ fn missing_command(command: &str) -> bool {
     checkable_path(command) && !Path::new(command).exists()
 }
 
-fn stale_from_config(path: &Path) -> Vec<StalePath> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
+fn stale_from_config(path: &Path, unusable: &mut Vec<String>) -> Vec<StalePath> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            unusable.push(format!("`{}` 无法读取：{error}", path.display()));
+            return Vec::new();
+        }
     };
-    let Ok(value) = toml::from_str::<toml::Value>(&raw) else {
-        return Vec::new();
+    let value = match toml::from_str::<toml::Value>(&raw) {
+        Ok(value) => value,
+        Err(error) => {
+            unusable.push(format!("`{}` 无法解析：{error}", path.display()));
+            return Vec::new();
+        }
     };
     let Some(command) = value
         .get("mcp_servers")
@@ -107,14 +121,29 @@ fn stale_from_config(path: &Path) -> Vec<StalePath> {
     }]
 }
 
-fn stale_from_plugin(path: &Path) -> Vec<StalePath> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
+fn stale_from_plugin(path: &Path, unusable: &mut Vec<String>) -> Vec<StalePath> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) => {
+            unusable.push(format!("`{}` 无法读取：{error}", path.display()));
+            return Vec::new();
+        }
     };
-    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
+    let parsed = match serde_json::from_str::<Value>(&raw) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            unusable.push(format!("`{}` 无法解析：{error}", path.display()));
+            return Vec::new();
+        }
     };
+    if !parsed.is_object() {
+        unusable.push(format!("`{}` 不是 JSON 对象", path.display()));
+        return Vec::new();
+    }
     let Some(servers) = parsed.get("mcpServers").and_then(Value::as_object) else {
+        if parsed.get("mcpServers").is_some() {
+            unusable.push(format!("`{}` 的 `mcpServers` 不是对象", path.display()));
+        }
         return Vec::new();
     };
     let mut stale = Vec::new();
