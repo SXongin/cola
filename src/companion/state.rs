@@ -127,8 +127,7 @@ impl SupervisorLock {
                 .open(&path)
             {
                 Ok(mut file) => {
-                    use std::io::Write;
-                    writeln!(file, "{}", std::process::id())?;
+                    write_pid(&mut file)?;
                     return Ok(Some(Self { path }));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -138,7 +137,7 @@ impl SupervisorLock {
                         return Ok(None);
                     }
                     if lock_owner(&path).is_none() && !empty_lock_is_stale(&path) {
-                        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == 0) {
+                        if lock_file_is_fresh(&path) {
                             std::thread::sleep(Duration::from_millis(5));
                             continue;
                         }
@@ -172,8 +171,7 @@ impl SupervisorLock {
                         .open(&path)
                     {
                         Ok(mut file) => {
-                            use std::io::Write;
-                            writeln!(file, "{}", std::process::id())?;
+                            write_pid(&mut file)?;
                             return Ok(Some(Self { path }));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -184,6 +182,19 @@ impl SupervisorLock {
             }
         }
     }
+}
+
+fn lock_file_is_fresh(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(5))
+}
+
+fn write_pid(file: &mut std::fs::File) -> std::io::Result<()> {
+    use std::io::Write;
+    file.write_all(format!("{}\n", std::process::id()).as_bytes())
 }
 
 fn empty_lock_is_stale(path: &Path) -> bool {
@@ -210,8 +221,7 @@ impl ReclaimGuard {
                 .open(&path)
             {
                 Ok(mut file) => {
-                    use std::io::Write;
-                    let _ = writeln!(file, "{}", std::process::id());
+                    let _ = write_pid(&mut file);
                     return Some(Self(path));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -250,9 +260,13 @@ impl Drop for SupervisorLock {
 
 /// The PID named by a companion lock or pid file, when parseable.
 pub(crate) fn lock_owner(path: &Path) -> Option<i32> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<i32>().ok())
+    let raw = std::fs::read_to_string(path).ok()?;
+    if !raw.ends_with('\n') {
+        return None;
+    }
+    raw.lines()
+        .next()
+        .and_then(|line| line.trim().parse::<i32>().ok())
         .filter(|pid| *pid > 0)
 }
 
@@ -274,17 +288,11 @@ pub(crate) fn supervisor_pid(layout: &StateLayout) -> Option<i32> {
 /// Whether `pid` looks like `cola companion run` (or the hidden launcher that
 /// re-execs it), so a reused PID is never treated as the supervisor.
 fn is_supervisor_process(pid: i32) -> bool {
-    let cmd = crate::process::cmd(pid).unwrap_or_default();
-    if cmd.iter().any(|arg| arg == "companion") && cmd.iter().any(|arg| arg == "run") {
-        return true;
+    if !super::platform::is_cola_binary(pid) {
+        return false;
     }
-    crate::process::exe(pid).is_some_and(|exe| {
-        let name = exe
-            .file_name()
-            .map(|name| name.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        name.contains("cola-companion")
-    })
+    let cmd = crate::process::cmd(pid).unwrap_or_default();
+    cmd.iter().any(|arg| arg == "companion") && cmd.iter().any(|arg| arg == "run")
 }
 
 /// Exponential retry delay: `base`, `2*base`, ... capped at `max`.
