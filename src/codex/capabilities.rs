@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::backend::types::{CapabilityServer, McpServerState, SessionCapabilities};
-use crate::error::Result;
+use crate::error::{BridgeError, Result};
 
 use super::backend::client_error;
 use super::client::CodexClient;
@@ -28,11 +28,6 @@ use super::error::{CodexError, Result as CodexResult};
 
 /// The app-server method this module reads.
 const METHOD: &str = "mcpServerStatus/list";
-
-/// Bound the cursor walk. A real daemon returns every server in one page when
-/// no `limit` is sent, so this is only a guard against a server that starts
-/// paging or repeats a cursor.
-const MAX_PAGES: usize = 16;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,7 +85,7 @@ pub(crate) async fn session_capabilities(
     let mut servers = Vec::new();
     let mut cursors = HashSet::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..MAX_PAGES {
+    loop {
         let mut params = json!({
             "threadId": thread_id,
             "detail": "toolsAndAuthOnly",
@@ -109,21 +104,15 @@ pub(crate) async fn session_capabilities(
             None => return Ok(SessionCapabilities { servers }),
             Some(next) => {
                 if !cursors.insert(next.clone()) {
-                    tracing::warn!(
-                        "codex {METHOD} repeated cursor `{next}` for thread {thread_id}; \
-                         reporting the servers read so far"
-                    );
-                    return Ok(SessionCapabilities { servers });
+                    return Err(BridgeError::Client {
+                        client: "codex",
+                        detail: format!("codex {METHOD} repeated cursor `{next}` for thread {thread_id}"),
+                    });
                 }
                 cursor = Some(next);
             }
         }
     }
-    tracing::warn!(
-        "codex {METHOD} did not finish in {MAX_PAGES} pages for thread {thread_id}; \
-         reporting the servers read so far"
-    );
-    Ok(SessionCapabilities { servers })
 }
 
 fn decode_page(result: Value) -> CodexResult<(SessionCapabilities, Option<String>)> {

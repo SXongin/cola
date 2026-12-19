@@ -10245,4 +10245,55 @@ mod tests {
             .expect_err("a response without data must not read as empty");
         assert!(error.to_string().contains("mcpServerStatus/list"), "{error}");
     }
+
+    #[tokio::test]
+    async fn capability_pagination_reads_every_page_through_the_last_server() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let pages: Vec<Value> = (0..17)
+            .map(|page| {
+                let failed = page == 16;
+                json!({
+                    "data": [{
+                        "name": format!("server-{page}"),
+                        "runtimeStatus": if failed { "failed" } else { "connected" },
+                        "toolsError": if failed { Some("boom") } else { None },
+                    }],
+                    "nextCursor": (page < 16).then(|| (page + 1).to_string()),
+                })
+            })
+            .collect();
+        server.set_mcp_server_status_pages(pages);
+        let client = connect(&url).await;
+        let capabilities = client
+            .session_capabilities("thread-7", Some("/work"))
+            .await
+            .expect("all pages decode")
+            .expect("Codex publishes session capabilities");
+        assert_eq!(capabilities.servers.len(), 17);
+        let last = capabilities.servers.last().expect("last page server");
+        assert_eq!(last.name, "server-16");
+        assert_eq!(last.state, crate::backend::types::McpServerState::Failed);
+        assert_eq!(last.tools_error.as_deref(), Some("boom"));
+        let params = server.mcp_status_params();
+        assert_eq!(params.len(), 17);
+        for (page, params) in params.iter().enumerate().skip(1) {
+            assert_eq!(params["cursor"], page.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_capability_cursor_is_an_error_not_a_partial_summary() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.set_mcp_server_status_pages(vec![
+            json!({"data": [], "nextCursor": "same"}),
+            json!({"data": [], "nextCursor": "same"}),
+        ]);
+        let client = connect(&url).await;
+        let error = client
+            .session_capabilities("thread-7", Some("/work"))
+            .await
+            .expect_err("a repeated cursor must fail the read");
+        assert!(error.to_string().contains("repeated cursor"), "{error}");
+        assert_eq!(server.mcp_status_params().len(), 2);
+    }
 }

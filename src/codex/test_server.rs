@@ -749,6 +749,7 @@ struct State {
     /// The answer `mcpServerStatus/list` serves (issue #1440), plus every
     /// request's params so a test can pin the thread-scoped read.
     mcp_status_response: std::sync::Mutex<Value>,
+    mcp_status_pages: std::sync::Mutex<std::collections::VecDeque<Value>>,
     mcp_status_params: std::sync::Mutex<Vec<Value>>,
     /// The page size `thread/list` uses when the caller sends no `limit`.
     page_size: usize,
@@ -836,6 +837,7 @@ impl Default for State {
                 "data": [],
                 "nextCursor": null,
             })),
+            mcp_status_pages: std::sync::Mutex::new(std::collections::VecDeque::new()),
             mcp_status_params: std::sync::Mutex::new(Vec::new()),
             page_size: 2,
             start_params: std::sync::Mutex::new(Vec::new()),
@@ -1462,6 +1464,12 @@ impl FakeServer {
             .mcp_status_response
             .lock()
             .expect("mcp status response") = response;
+    }
+
+    /// Serve one queued response per `mcpServerStatus/list` request instead of
+    /// repeating [`Self::set_mcp_server_statuses`]'s single answer.
+    pub(crate) fn set_mcp_server_status_pages(&self, pages: Vec<Value>) {
+        *self.state.mcp_status_pages.lock().expect("mcp status pages") = pages.into();
     }
 
     /// Every `mcpServerStatus/list` request's params, in call order.
@@ -2289,11 +2297,18 @@ where
                 .lock()
                 .expect("mcp status params")
                 .push(params.clone());
-            let result = state
-                .mcp_status_response
-                .lock()
-                .expect("mcp status response")
-                .clone();
+            let result = {
+                let mut pages = state.mcp_status_pages.lock().expect("mcp status pages");
+                if pages.is_empty() {
+                    state
+                        .mcp_status_response
+                        .lock()
+                        .expect("mcp status response")
+                        .clone()
+                } else {
+                    pages.pop_front().expect("checked non-empty")
+                }
+            };
             replying(sink, id, result).await
         }
         Some("thread/resume") => {
