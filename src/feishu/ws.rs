@@ -1136,7 +1136,10 @@ fn handle_stale_message(
         chat_type: msg_data.chat_type,
         thread_id: msg_data.thread_id,
         parent_id: msg_data.parent_id,
-        text,
+        // The stale replay is never processed as a message: pass neutral
+        // text to the Admission gate so a `/claim` command cannot mutate the
+        // Host claim from a replay, while the Principal check still runs.
+        text: String::new(),
         view: None,
         images: Vec::new(),
         files: Vec::new(),
@@ -1145,6 +1148,13 @@ fn handle_stale_message(
     };
     tokio::spawn(
         async move {
+            tracing::warn!(
+                "Skipping old event (age={}s): sender={} message_id={} text={}",
+                age_ms / 1000,
+                sender_label,
+                message_id,
+                preview
+            );
             // ADR-0035: resolve the Principal before acting. A denial/claim
             // is already answered by the gate; never send the stale notice on
             // top of it. Bound the gate too, since its refusal reply is REST.
@@ -1162,13 +1172,6 @@ fn handle_stale_message(
             if !admitted {
                 return;
             }
-            tracing::warn!(
-                "Skipping old event (age={}s): sender={} message_id={} text={}",
-                age_ms / 1000,
-                sender_label,
-                message_id,
-                preview
-            );
             match tokio::time::timeout(reply_timeout, feishu.reply_text(&message_id, STALE_EVENT_NOTICE))
                 .await
             {
@@ -3075,15 +3078,17 @@ mod transport_tests {
     }
 
     /// A sink that refuses every admission (a non-Host / unclaimed Principal),
-    /// recording that the gate ran.
+    /// recording that the gate ran and the text it was asked to judge.
     struct DenyStaleSink {
         admissions: std::sync::atomic::AtomicUsize,
+        texts: Mutex<Vec<String>>,
     }
 
     #[async_trait::async_trait]
     impl EventSink for DenyStaleSink {
-        async fn admit(&self, _msg: &IncomingMessage) -> bool {
+        async fn admit(&self, msg: &IncomingMessage) -> bool {
             self.admissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.texts.lock().await.push(msg.text.clone());
             false
         }
 
@@ -4733,12 +4738,13 @@ mod transport_tests {
         serve_token(&rig);
         rig.http.route(
             "POST",
-            "/open-apis/im/v1/messages/om_1/reply",
+            "/open-apis/im/v1/messages/om_plain/reply",
             200,
             r#"{"code":0,"msg":"ok","data":{"message_id":"om_notice"}}"#,
         );
         let sink = Arc::new(DenyStaleSink {
             admissions: std::sync::atomic::AtomicUsize::new(0),
+            texts: Mutex::new(Vec::new()),
         });
         let trait_sink: Arc<dyn EventSink> = sink.clone();
         let listener = tokio::spawn({
@@ -4750,7 +4756,12 @@ mod transport_tests {
         let mut socket = rig.ws.accept().await;
         let stale_ms = jiff::Timestamp::now().as_millisecond() - 315_000;
         socket
-            .send_binary(event_bytes(&receive_payload("e_stale_denied", stale_ms)))
+            .send_binary(event_bytes(&plain_receive_payload(
+                "e_stale_denied",
+                "oc_1",
+                "/claim SECRET",
+                stale_ms,
+            )))
             .await;
         let ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await)
             .expect("stale event ack decodes");
@@ -4762,11 +4773,16 @@ mod transport_tests {
             1,
             "the stale replay must pass through the Access gate"
         );
+        assert_eq!(
+            sink.texts.lock().await.as_slice(),
+            [String::new()],
+            "a stale /claim text must be neutralized before the Claim gate"
+        );
         assert!(
             !rig.http
                 .requests()
                 .iter()
-                .any(|request| request.path.ends_with("/om_1/reply")),
+                .any(|request| request.path.ends_with("/om_plain/reply")),
             "a refused Principal must not receive the stale notice"
         );
 
@@ -4834,53 +4850,62 @@ mod transport_tests {
             r#"{"code":0,"msg":"ok","data":{"message_id":"om_notice"}}"#,
         );
         let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
-        let listener = tokio::spawn({
-            let sink = Arc::clone(&sink);
-            let feishu = Arc::clone(&rig.feishu);
-            let state = Arc::clone(&rig.state);
-            async move { connect_and_listen(&sink, &feishu, &state).await }
-        });
-        let mut socket = rig.ws.accept().await;
-        let stale_ms = jiff::Timestamp::now().as_millisecond() - 315_000;
-        let payload = serde_json::json!({
-            "header": {
-                "event_id": "e_stale_system",
-                "event_type": "im.message.receive_v1",
-                "create_time": stale_ms.to_string(),
-            },
-            "event": {
-                "sender": { "sender_id": { "open_id": "ou_1" } },
-                "message": {
-                    "message_id": "om_system",
-                    "chat_id": "oc_1",
-                    "chat_type": "p2p",
-                    "message_type": "system",
-                    "content": "{}",
-                }
-            }
-        })
-        .to_string()
-        .into_bytes();
-        socket.send_binary(event_bytes(&payload)).await;
-        let ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await)
-            .expect("stale system event ack decodes");
-        let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
-        assert_eq!(ack_json["code"], 200);
-        sleep(Duration::from_millis(100)).await;
-        assert!(
-            !rig.http
-                .requests()
-                .iter()
-                .any(|request| request.path.ends_with("/om_system/reply")),
-            "a stale system notice must not be answered"
-        );
 
-        socket.close().await;
-        let result = tokio::time::timeout(Duration::from_secs(5), listener)
-            .await
-            .expect("listener task did not finish after close")
-            .expect("listener task panicked");
-        assert!(result.is_ok(), "a clean close should end the loop with Ok");
+        let (_, logs) = crate::bridge::test_support::capture_logs(async {
+            let listener = tokio::spawn({
+                let sink = Arc::clone(&sink);
+                let feishu = Arc::clone(&rig.feishu);
+                let state = Arc::clone(&rig.state);
+                async move { connect_and_listen(&sink, &feishu, &state).await }
+            });
+            let mut socket = rig.ws.accept().await;
+            let stale_ms = jiff::Timestamp::now().as_millisecond() - 315_000;
+            let payload = serde_json::json!({
+                "header": {
+                    "event_id": "e_stale_system",
+                    "event_type": "im.message.receive_v1",
+                    "create_time": stale_ms.to_string(),
+                },
+                "event": {
+                    "sender": { "sender_id": { "open_id": "ou_1" } },
+                    "message": {
+                        "message_id": "om_system",
+                        "chat_id": "oc_1",
+                        "chat_type": "p2p",
+                        "message_type": "system",
+                        "content": "{}",
+                    }
+                }
+            })
+            .to_string()
+            .into_bytes();
+            socket.send_binary(event_bytes(&payload)).await;
+            let ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await)
+                .expect("stale system event ack decodes");
+            let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+            assert_eq!(ack_json["code"], 200);
+            sleep(Duration::from_millis(100)).await;
+            assert!(
+                !rig.http
+                    .requests()
+                    .iter()
+                    .any(|request| request.path.ends_with("/om_system/reply")),
+                "a stale system notice must not be answered"
+            );
+
+            socket.close().await;
+            let result = tokio::time::timeout(Duration::from_secs(5), listener)
+                .await
+                .expect("listener task did not finish after close")
+                .expect("listener task panicked");
+            assert!(result.is_ok(), "a clean close should end the loop with Ok");
+        })
+        .await;
+
+        assert!(
+            !logs.lines().any(|line| line.contains("Skipping old event")),
+            "a stale system notice must not be logged as a stale user event:\n{logs}"
+        );
     }
 
     /// A long-running message (ADR-0086's `!sleep`) runs on its own delivery
