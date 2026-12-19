@@ -45,6 +45,14 @@ impl TestWsServer {
     }
 }
 
+/// Whether a frame is one of cola's own keepalive pings (header `type=ping`),
+/// which tests must skip while waiting for a pong/ack/card response.
+fn is_client_keepalive(data: &[u8]) -> bool {
+    crate::feishu::pbbp2::Frame::decode(data)
+        .and_then(|frame| frame.headers.get("type").cloned())
+        .is_some_and(|kind| kind == "ping")
+}
+
 /// One accepted connection, from the test's (server) side.
 pub struct TestWsSocket {
     ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
@@ -60,7 +68,7 @@ impl TestWsSocket {
     }
 
     /// The next binary frame within `timeout`; fails the test on timeout or
-    /// close. Non-binary frames (library control traffic) are skipped.
+    /// close. Client keepalive pings and library control traffic are skipped.
     pub async fn next_binary(&mut self, timeout: Duration) -> Vec<u8> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -70,7 +78,8 @@ impl TestWsSocket {
                 .expect("ws stream ended")
                 .expect("ws frame error");
             match msg {
-                Message::Binary(data) => return data.to_vec(),
+                Message::Binary(data) if !is_client_keepalive(&data) => return data.to_vec(),
+                Message::Binary(_) => continue,
                 Message::Close(_) => panic!("ws closed while waiting for a binary frame"),
                 _ => continue,
             }
@@ -85,7 +94,8 @@ impl TestWsSocket {
             let msg = tokio::time::timeout_at(deadline, self.ws.next()).await.ok()?;
             let msg = msg?.ok()?;
             match msg {
-                Message::Binary(data) => return Some(data.to_vec()),
+                Message::Binary(data) if !is_client_keepalive(&data) => return Some(data.to_vec()),
+                Message::Binary(_) => continue,
                 Message::Close(_) => return None,
                 _ => continue,
             }
