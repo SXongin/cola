@@ -75,10 +75,12 @@ timeout, so a half-dead connection reconnects (`handle_connection`,
 within two intervals: inbound heartbeats alone only prove the server→client
 path, while an ESTAB socket whose outbound half is blackholed otherwise wedges
 forever. Feishu answers a ping only when it carries the endpoint URL's
-`service_id` query value (service 0 is silently ignored, so every connection
-would fail the pong watchdog at the timeout) — do not re-dial on event silence,
-because an idle bot normally receives no events. **Ack every event**: a card
-callback needs its ack frame or Feishu shows "目标回调服务超时", and an unacked event is re-delivered forever
+`service_id` query value and encodes the required zero `SeqID`/`LogID` fields
+(service 0 and omitted fields are silently ignored, so every connection would
+fail the pong watchdog at the timeout). Pure ping/pong still does not prove
+events flow, so an event-idle watchdog re-dials when no application event has
+arrived for five minutes. **Ack every event**: a card callback needs its ack
+frame or Feishu shows "目标回调服务超时", and an unacked event is re-delivered forever
 until the client is treated as dead and stops receiving events at all (symptom:
 the bot goes silent while its TCP connection still reads ESTAB). Message
 delivery is at-least-once, so `im.message.receive_v1` is deduped on

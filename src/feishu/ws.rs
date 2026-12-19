@@ -32,6 +32,10 @@ const PING_INTERVAL: Duration = Duration::from_secs(60);
 /// Two ping intervals without a pong tear the connection down even when
 /// inbound heartbeats still reset the read timeout.
 const PING_TIMEOUT: Duration = Duration::from_secs(120);
+/// Pure ping/pong traffic does not prove Feishu is still pushing events. If no
+/// application `type=event` frame arrives for this long, re-dial even though
+/// the socket still answers keepalive pings.
+const EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// A silent socket (no inbound frame at all) is caught here; this is the
 /// last-resort bound, while `PING_TIMEOUT` catches a connected-but-blackholed
 /// outbound path sooner.
@@ -528,6 +532,7 @@ impl WsWriter {
 /// One connection's keepalive and event-delivery liveness clock.
 struct ConnectionLiveness {
     last_pong_at: tokio::time::Instant,
+    last_event_at: tokio::time::Instant,
     stream_live: bool,
 }
 
@@ -535,14 +540,15 @@ impl ConnectionLiveness {
     fn new(now: tokio::time::Instant) -> Self {
         Self {
             last_pong_at: now,
+            last_event_at: now,
             stream_live: false,
         }
     }
 
-    /// Check the keepalive watchdog on the ping tick. A missing pong means the
-    /// outbound half is dead even if inbound heartbeats flow. Event silence is
-    /// not a liveness signal: an idle bot normally receives no events, so
-    /// reconnecting on it would churn a healthy connection.
+    /// Check the two independent watchdog timers on the ping tick. A missing
+    /// pong means the outbound half is dead even if inbound heartbeats flow; a
+    /// missing event frame means the event subscription is dead even if
+    /// ping/pong still answers.
     fn check(&self, now: tokio::time::Instant) -> crate::error::Result<()> {
         let since_pong = now.duration_since(self.last_pong_at);
         if since_pong >= PING_TIMEOUT {
@@ -555,6 +561,17 @@ impl ConnectionLiveness {
                 since_pong.as_secs()
             )));
         }
+        let since_event = now.duration_since(self.last_event_at);
+        if since_event >= EVENT_IDLE_TIMEOUT {
+            tracing::warn!(
+                "WS event stream idle for {}s, reconnecting",
+                since_event.as_secs()
+            );
+            return Err(crate::error::BridgeError::Feishu(format!(
+                "WS event stream idle for {}s (connected, no event)",
+                since_event.as_secs()
+            )));
+        }
         Ok(())
     }
 
@@ -564,6 +581,7 @@ impl ConnectionLiveness {
             self.mark_live("WS stream live (peer pong)");
         }
         if outcome.event {
+            self.last_event_at = now;
             self.mark_live("WS stream live (event)");
         }
     }
@@ -4360,6 +4378,37 @@ mod transport_tests {
             replaced.is_ok(),
             "a socket with inbound heartbeats but no pong was never replaced"
         );
+        loop_task.abort();
+    }
+
+    /// A socket that keeps answering cola's pings but delivers no application
+    /// events is still dead for the event subscription: pure ping/pong traffic
+    /// must not keep it alive forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_ponging_socket_with_no_events_is_replaced() {
+        let rig = rig().await;
+        let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
+        let loop_task = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { event_loop(&sink, &feishu, &state).await }
+        });
+
+        let mut first = rig.ws.accept().await;
+        let responder = tokio::spawn(async move {
+            while let Some(bytes) = first.next_client_ping(Duration::from_secs(1000)).await {
+                let request = Frame::decode(&bytes).expect("client ping decodes");
+                first.send_binary(pbbp2::pong(&request)).await;
+            }
+        });
+        let replaced =
+            tokio::time::timeout(EVENT_IDLE_TIMEOUT + Duration::from_secs(10), rig.ws.accept()).await;
+        assert!(
+            replaced.is_ok(),
+            "a ponging socket with no events was never replaced"
+        );
+        responder.abort();
         loop_task.abort();
     }
 
