@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::config::{self, ClientKind, Config};
+use crate::config::{self, ClientKind};
 use crate::state::StateLayout;
 
 use super::bridge;
@@ -120,7 +120,11 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
         Some(Ok(cfg)) => Some(cfg),
         _ => None,
     };
-    let codex = active_is_codex(cfg);
+    let active = cfg.and_then(|cfg| cfg.active_client().ok());
+    let codex = active
+        .as_ref()
+        .is_some_and(|active| active.kind == ClientKind::Codex);
+    let daemon_start_allowed = daemon_start_allowed(active.as_ref());
     let mode = state::load_mode(&layout);
     let port = bridge::DEFAULT_PORT;
 
@@ -147,10 +151,10 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
             _ => {}
         }
         if memo.may_attempt(KEY_DAEMON, force) {
-            memo.record(KEY_DAEMON, ensure_daemon().await);
+            memo.record(KEY_DAEMON, ensure_daemon(daemon_start_allowed).await);
         }
         if memo.may_attempt(KEY_BRIDGE, force) {
-            memo.record(KEY_BRIDGE, ensure_bridge(port));
+            memo.record(KEY_BRIDGE, ensure_bridge(port, &layout));
         }
     } else {
         memo.note_ok(KEY_ENV, "当前客户端不是 Codex，跳过".to_string());
@@ -182,12 +186,13 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
     }
 }
 
-fn active_is_codex(cfg: Option<&Config>) -> bool {
-    cfg.and_then(|cfg| cfg.active_client().ok())
-        .is_some_and(|active| active.kind == ClientKind::Codex)
+fn daemon_start_allowed(active: Option<&crate::config::ActiveClient>) -> bool {
+    active
+        .and_then(|active| active.codex())
+        .is_some_and(|settings| settings.start_server.spawns_when_needed())
 }
 
-async fn ensure_daemon() -> Result<String, String> {
+async fn ensure_daemon(allow_start: bool) -> Result<String, String> {
     let environment = crate::codex::discovery::Environment::from_env()
         .map_err(|error| format!("CODEX_HOME 环境无效：{error}"))?;
     let discovery = crate::codex::discovery::discover(&environment)
@@ -204,6 +209,11 @@ async fn ensure_daemon() -> Result<String, String> {
             Ok(format!("运行中：{}{version}", daemon.socket.display()))
         }
         crate::codex::discovery::DaemonState::Absent { evidence } => {
+            if !allow_start {
+                return Ok(format!(
+                    "{evidence}（start_server = never，companion 不启动 daemon）"
+                ));
+            }
             let started = crate::codex::discovery::start(&environment)
                 .await
                 .map_err(|error| format!("{evidence}；启动失败：{error}"))?;
@@ -212,9 +222,18 @@ async fn ensure_daemon() -> Result<String, String> {
     }
 }
 
-fn ensure_bridge(port: u16) -> Result<String, String> {
-    if bridge::listening(port) {
-        return Ok(format!("127.0.0.1:{port} 已在监听"));
+fn ensure_bridge(port: u16, layout: &StateLayout) -> Result<String, String> {
+    let pid_file = layout.companion_bridge_pid();
+    match platform::bridge_listener(port, &pid_file) {
+        platform::BridgeListener::Owned(pid) => {
+            return Ok(format!("127.0.0.1:{port} 已由 companion bridge (PID {pid}) 监听"));
+        }
+        platform::BridgeListener::Foreign(detail) => {
+            return Err(format!(
+                "端口 {port} 已被其他进程占用（{detail}）；停止该进程后重试"
+            ));
+        }
+        platform::BridgeListener::Absent => {}
     }
     let exe =
         crate::update::current_exe_path().map_err(|error| format!("无法定位 cola 可执行文件：{error}"))?;
@@ -229,14 +248,19 @@ fn ensure_bridge(port: u16) -> Result<String, String> {
         envs.push(("CODEX_HOME", environment.home.display().to_string()));
     }
     platform::spawn_hidden(&exe, &args, &envs, None).map_err(|error| format!("启动 bridge 失败：{error}"))?;
-    wait_until(READY_TIMEOUT, || bridge::listening(port))
-        .then(|| format!("已启动：127.0.0.1:{port}"))
-        .ok_or_else(|| {
-            format!(
-                "bridge 在 {} 秒内未监听 127.0.0.1:{port}",
-                READY_TIMEOUT.as_secs()
-            )
-        })
+    wait_until(READY_TIMEOUT, || {
+        matches!(
+            platform::bridge_listener(port, &pid_file),
+            platform::BridgeListener::Owned(_)
+        )
+    })
+    .then(|| format!("已启动：127.0.0.1:{port}"))
+    .ok_or_else(|| {
+        format!(
+            "bridge 在 {} 秒内未由 companion 监听 127.0.0.1:{port}",
+            READY_TIMEOUT.as_secs()
+        )
+    })
 }
 
 fn ensure_cola(config_path: Option<&Path>) -> Result<String, String> {
@@ -275,18 +299,30 @@ fn wait_until(timeout: Duration, predicate: impl Fn() -> bool) -> bool {
 pub(crate) fn stop_runtime() -> anyhow::Result<()> {
     let layout = StateLayout::default();
     if let Some(pid) = state::supervisor_pid(&layout) {
-        platform::terminate(pid)?;
-        if !platform::wait_dead(pid, STOP_TIMEOUT) {
-            let _ = crate::process::force_kill(pid);
-            if !platform::wait_dead(pid, STOP_TIMEOUT) {
-                anyhow::bail!("companion supervisor (PID {pid}) 未能停止");
-            }
-        }
+        stop_pid(pid, "companion supervisor")?;
         let _ = std::fs::remove_file(layout.companion_lock());
         println!("已停止 companion supervisor (PID {pid})");
     }
     if let Some(pid) = stop_bridge(&layout)? {
         println!("已停止 companion bridge (PID {pid})");
+    }
+    Ok(())
+}
+
+/// Stop one companion-owned PID. A terminate failure caused by the process
+/// already exiting is not an error: the liveness check and the signal race by
+/// definition, and `cola stop` must still reach cola.
+fn stop_pid(pid: i32, label: &str) -> anyhow::Result<()> {
+    if let Err(error) = platform::terminate(pid)
+        && !platform::wait_dead(pid, Duration::from_millis(500))
+    {
+        return Err(anyhow::anyhow!("停止 {label} (PID {pid}) 失败：{error}"));
+    }
+    if !platform::wait_dead(pid, STOP_TIMEOUT) {
+        let _ = crate::process::force_kill(pid);
+        if !platform::wait_dead(pid, STOP_TIMEOUT) {
+            anyhow::bail!("{label} (PID {pid}) 未能停止");
+        }
     }
     Ok(())
 }
@@ -299,29 +335,37 @@ fn stop_bridge(layout: &StateLayout) -> anyhow::Result<Option<i32>> {
         }
         return Ok(None);
     };
-    if !crate::process::alive(pid) || !is_bridge_process(pid) {
+    if !crate::process::alive(pid) || !platform::is_bridge_process(pid) {
         let _ = std::fs::remove_file(&path);
         return Ok(None);
     }
-    platform::terminate(pid)?;
-    if !platform::wait_dead(pid, STOP_TIMEOUT) {
-        let _ = crate::process::force_kill(pid);
-        if !platform::wait_dead(pid, STOP_TIMEOUT) {
-            anyhow::bail!("companion bridge (PID {pid}) 未能停止");
-        }
-    }
+    stop_pid(pid, "companion bridge")?;
     let _ = std::fs::remove_file(&path);
     Ok(Some(pid))
-}
-
-fn is_bridge_process(pid: i32) -> bool {
-    let cmd = crate::process::cmd(pid).unwrap_or_default();
-    cmd.iter().any(|arg| arg == "companion") && cmd.iter().any(|arg| arg == "bridge")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_server_never_keeps_the_daemon_attach_only() {
+        use crate::config::{ActiveClient, ClientKind, ClientSettings, CodexConfig, ServerStartPolicy};
+        let with_policy = |start_server| ActiveClient {
+            id: "codex".to_string(),
+            kind: ClientKind::Codex,
+            settings: ClientSettings::Codex(CodexConfig {
+                start_server,
+                ..CodexConfig::default()
+            }),
+        };
+        assert!(!daemon_start_allowed(Some(&with_policy(
+            ServerStartPolicy::Never
+        ))));
+        assert!(daemon_start_allowed(Some(&with_policy(ServerStartPolicy::Auto))));
+        assert!(daemon_start_allowed(Some(&with_policy(ServerStartPolicy::Eager))));
+        assert!(!daemon_start_allowed(None));
+    }
 
     #[test]
     fn backoff_gates_a_failed_component_until_its_retry_time() {

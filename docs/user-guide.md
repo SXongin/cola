@@ -603,8 +603,10 @@ starts the hidden supervisor immediately, and keeps it at later sign-ins. The
 supervisor starts the official `codex app-server daemon`, the loopback-only
 bridge on `127.0.0.1:4500`, and cola; it restarts failed components with
 bounded backoff, and maintains `CODEX_APP_SERVER_WS_URL` in the user
-environment for shared mode (removing it for standalone mode). `cola companion
-status` prints the mode and topology; `cola companion doctor` exits non-zero on
+environment for shared mode (removing it for standalone mode). The supervisor
+starts the daemon only when the active Codex client's `start_server` policy
+allows it (`auto`/`eager`, the default); `never` keeps the daemon attach-only.
+`cola companion status` prints the mode and topology; `cola companion doctor` exits non-zero on
 a drifted mode environment, a missing daemon/bridge/cola, an embedded Desktop
 app-server, or a listener exposed beyond loopback, naming the remedy.
 `cola companion uninstall --yes` stops the companion and cola, removes the

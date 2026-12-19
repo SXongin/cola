@@ -128,10 +128,7 @@ impl PidGuard {
         }
         if let Some(previous) = super::state::lock_owner(&path) {
             if crate::process::alive(previous) {
-                let cmd = crate::process::cmd(previous).unwrap_or_default();
-                let is_bridge =
-                    cmd.iter().any(|arg| arg == "companion") && cmd.iter().any(|arg| arg == "bridge");
-                if is_bridge {
+                if super::platform::is_bridge_process(previous) {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         format!("another companion bridge is already running (PID {previous})"),

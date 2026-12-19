@@ -482,8 +482,9 @@ cola companion logs -f
 隐藏方式启动 supervisor，并在以后的登录中继续启动它。supervisor 启动官方
 `codex app-server daemon`、只监听回环的 `127.0.0.1:4500` bridge 和 cola，以有界
 退避重启失败组件，并在 shared 模式下维护用户环境变量
-`CODEX_APP_SERVER_WS_URL`（standalone 模式下移除它）。`cola companion status`
-打印模式与拓扑；`cola companion doctor` 在模式环境变量漂移、daemon/bridge/cola
+`CODEX_APP_SERVER_WS_URL`（standalone 模式下移除它）。仅当活动 Codex 客户端的
+`start_server` 策略允许（默认 `auto`/`eager`）时 supervisor 才会启动 daemon；
+`never` 保持只附加。`cola companion status` 打印模式与拓扑；`cola companion doctor` 在模式环境变量漂移、daemon/bridge/cola
 缺失、Desktop 仍使用内嵌 app-server，或监听暴露到非回环地址时以非零码退出并
 给出修复建议。`cola companion uninstall --yes` 会停止 companion 与 cola、移除
 自启动注册并清除共享环境变量。
