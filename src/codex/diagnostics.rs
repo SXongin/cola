@@ -22,10 +22,9 @@ use crate::status::Check;
 const REMEDY: &str =
     "请打开并重启一次 ChatGPT Desktop 以刷新 runtime/config/plugins，然后重新运行 `cola doctor`";
 
-/// How deep and how many `.mcp.json` files the plugin scan visits, so a
-/// pathological plugin tree cannot hold doctor.
+/// How deep the plugin scan descends; a deeper tree is reported as unchecked
+/// rather than silently treated as healthy.
 const MAX_PLUGIN_DEPTH: usize = 8;
-const MAX_PLUGIN_FILES: usize = 512;
 
 struct StalePath {
     label: String,
@@ -41,7 +40,7 @@ pub(crate) fn stale_mcp_path_check(codex_home: &Path) -> Check {
     let mut stale = Vec::new();
     let mut unusable = Vec::new();
     stale.extend(stale_from_config(&codex_home.join("config.toml"), &mut unusable));
-    for file in plugin_mcp_files(&codex_home.join("plugins")) {
+    for file in plugin_mcp_files(&codex_home.join("plugins"), &mut unusable) {
         stale.extend(stale_from_plugin(&file, &mut unusable));
     }
     if stale.is_empty() && unusable.is_empty() {
@@ -148,7 +147,11 @@ fn stale_from_plugin(path: &Path, unusable: &mut Vec<String>) -> Vec<StalePath> 
     };
     let mut stale = Vec::new();
     for (name, server) in servers {
-        let Some(command) = server.get("command").and_then(Value::as_str) else {
+        let Some(object) = server.as_object() else {
+            unusable.push(format!("`{}` 的 `mcpServers.{name}` 不是对象", path.display()));
+            continue;
+        };
+        let Some(command) = object.get("command").and_then(Value::as_str) else {
             continue;
         };
         if !missing_command(command) {
@@ -164,30 +167,42 @@ fn stale_from_plugin(path: &Path, unusable: &mut Vec<String>) -> Vec<StalePath> 
 }
 
 /// Every `.mcp.json` below `root`, sorted by path for a deterministic report.
-fn plugin_mcp_files(root: &Path) -> Vec<PathBuf> {
+/// Unreadable directories and a depth-cap stop are reported as unchecked, not
+/// dropped silently.
+fn plugin_mcp_files(root: &Path, unusable: &mut Vec<String>) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    walk(root, 0, &mut found);
+    walk(root, 0, &mut found, unusable, true);
     found.sort();
     found
 }
 
-fn walk(directory: &Path, depth: usize, found: &mut Vec<PathBuf>) {
-    if depth > MAX_PLUGIN_DEPTH || found.len() >= MAX_PLUGIN_FILES {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .collect();
-    paths.sort();
-    for path in paths {
-        if found.len() >= MAX_PLUGIN_FILES {
+fn walk(directory: &Path, depth: usize, found: &mut Vec<PathBuf>, unusable: &mut Vec<String>, is_root: bool) {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if is_root && error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            unusable.push(format!("`{}` 无法读取：{error}", directory.display()));
             return;
         }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => paths.push(entry.path()),
+            Err(error) => unusable.push(format!("`{}` 读取目录项失败：{error}", directory.display())),
+        }
+    }
+    paths.sort();
+    for path in paths {
         if path.is_dir() {
-            walk(&path, depth + 1, found);
+            if depth >= MAX_PLUGIN_DEPTH {
+                unusable.push(format!(
+                    "`{}` 超过插件扫描深度上限 {MAX_PLUGIN_DEPTH}，无法确认其中的 `.mcp.json`",
+                    path.display()
+                ));
+            } else {
+                walk(&path, depth + 1, found, unusable, false);
+            }
         } else if path.file_name().is_some_and(|name| name == ".mcp.json") {
             found.push(path);
         }

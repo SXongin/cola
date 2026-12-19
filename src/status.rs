@@ -4223,4 +4223,49 @@ generation = "v2"
         );
         assert!(check.detail.contains("无法解析"), "{}", check.detail);
     }
+
+    #[test]
+    fn an_unreadable_plugins_path_warns_instead_of_passing() {
+        let home = tempfile::tempdir().unwrap();
+        let plugins = home.path().join("plugins");
+        std::fs::write(&plugins, b"not a directory").unwrap();
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(
+            check.detail.contains(&plugins.display().to_string()),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("无法读取"), "{}", check.detail);
+    }
+
+    #[test]
+    fn a_plugin_mcp_json_after_five_hundred_files_is_still_scanned() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("plugins/cache");
+        for index in 0..513 {
+            let dir = root.join(format!("p-{index:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let body = if index == 512 {
+                serde_json::json!({
+                    "mcpServers": {
+                        "late": { "command": home.path().join("missing-late/node").display().to_string() }
+                    }
+                })
+            } else {
+                serde_json::json!({"mcpServers": {}})
+            };
+            std::fs::write(dir.join(".mcp.json"), body.to_string()).unwrap();
+        }
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(
+            check
+                .detail
+                .contains(&home.path().join("missing-late/node").display().to_string()),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("late"), "{}", check.detail);
+    }
 }

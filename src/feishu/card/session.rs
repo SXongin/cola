@@ -4421,4 +4421,35 @@ mod tests {
         assert!(text.contains(path), "the full stale path survives: {text}");
         assert!(text.contains("ChatGPT Desktop"), "the remedy is present: {text}");
     }
+
+    /// The follow lead's plain-text body carries the same capability section
+    /// as the static Session Card.
+    #[test]
+    fn the_follow_lead_text_carries_the_capability_section() {
+        let mut read = body_read(
+            Some(crate::backend::types::SessionStatus::Busy),
+            false,
+            vec![body_message(MessageRole::User, 1_000, "做点活")],
+        );
+        read.capabilities = Some(SessionCapabilities {
+            servers: vec![server(
+                "node_repl",
+                McpServerState::Connected,
+                Some("connected"),
+                None,
+            )],
+        });
+        let body = session_card_body(
+            &read,
+            &read.tail,
+            0,
+            PendingFacts {
+                on_card: 0,
+                blocks_here: true,
+            },
+        );
+        let text = body.lead_text();
+        assert!(text.contains("**能力**"), "{text}");
+        assert!(text.contains("`node_repl`") && text.contains("已连接"), "{text}");
+    }
 }
