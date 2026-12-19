@@ -1377,11 +1377,11 @@ async fn post_idle_card(
         .directory_for_session(session_id)
         .await
         .unwrap_or_default();
-    // `/card` always answers, and the two reads are bounded SEPARATELY: a
-    // gather timeout posts the best-effort static read (no status, no tail),
-    // while a prepare timeout keeps the good gather and posts the static read
-    // from it. A server that accepts TCP but never replies cannot hang the
-    // command.
+    // `/card` always answers, and its reads are bounded SEPARATELY: a gather
+    // timeout posts the best-effort static read (no status, no tail), a
+    // capability timeout drops only the capability section, and a prepare
+    // timeout keeps the good gather and posts the static read from it. A server
+    // that accepts TCP but never replies cannot hang the command.
     let timeout_ms = handles
         .external
         .request_timeout_ms
@@ -1392,18 +1392,16 @@ async fn post_idle_card(
         )
     })
     .await;
-    let (data, gathered_ok) = match gathered {
-        Some(Ok(data)) => (data, true),
-        _ => {
-            tracing::warn!(
-                "card read: session {session_id} read timed out; posting the best-effort static read"
-            );
-            (
-                crate::bridge::snapshot::SnapshotData::empty(session_id, &directory),
-                false,
-            )
-        }
-    };
+    let (mut data, gathered_ok) =
+        crate::bridge::snapshot::card_gather_result(gathered, session_id, &directory);
+    crate::bridge::snapshot::attach_card_capabilities(
+        &mut data,
+        gathered_ok,
+        &handles.flow.backend,
+        session_id,
+        &directory,
+    )
+    .await;
     let mut follow = if allow_follow && gathered_ok {
         let prepared = crate::bridge::bounded_call("card follow prepare", timeout_ms, async {
             Ok::<_, crate::error::BridgeError>(

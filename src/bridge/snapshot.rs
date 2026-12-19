@@ -95,26 +95,6 @@ pub(crate) async fn gather_snapshot(
     session_id: &str,
     directory: &str,
 ) -> SnapshotData {
-    gather_snapshot_with(backend, session_id, directory, true).await
-}
-
-/// [`gather_snapshot`] without the capability read: a text adoption line has
-/// no capability section, so `/switch`/`/topic --adopt` do not pay an extra
-/// `mcpServerStatus/list` round trip.
-async fn gather_adoption_snapshot(
-    backend: &Arc<dyn crate::backend::Backend>,
-    session_id: &str,
-    directory: &str,
-) -> SnapshotData {
-    gather_snapshot_with(backend, session_id, directory, false).await
-}
-
-async fn gather_snapshot_with(
-    backend: &Arc<dyn crate::backend::Backend>,
-    session_id: &str,
-    directory: &str,
-    include_capabilities: bool,
-) -> SnapshotData {
     let status = match backend.session_status(session_id, Some(directory)).await {
         Ok(s) => s,
         Err(e) => {
@@ -177,29 +157,6 @@ async fn gather_snapshot_with(
             SessionTranscript::default()
         }
     };
-
-    // The session's own capability status (issue #1440). Read after the
-    // transcript read so a Codex thread this connection had not yet adopted is
-    // loaded for the thread-scoped `mcpServerStatus/list`; a failed read
-    // degrades to `None` like every other best-effort source here.
-    let capabilities = if include_capabilities {
-        match crate::bridge::bounded_call(
-            "session capabilities",
-            CAPABILITY_STATUS_TIMEOUT_MS,
-            backend.session_capabilities(session_id, Some(directory)),
-        )
-        .await
-        {
-            Some(Ok(capabilities)) => capabilities,
-            Some(Err(e)) => {
-                tracing::warn!("snapshot: session capabilities for {} failed: {}", session_id, e);
-                None
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
     // Newest user and tail come from the shared transcript projections (ADR-0053),
     // so the snapshot cannot drift from the Turn and external-sync reads.
     // The ACTUAL newest user message, timed or not: an untimed newest message
@@ -254,7 +211,65 @@ async fn gather_snapshot_with(
         tail,
         newest_user_anchor,
         newest_user_is_cola_authored,
-        capabilities,
+        capabilities: None,
+    }
+}
+
+/// Turn the bounded `/card` gather result into the read the card posts: a
+/// failed or timed-out gather degrades to [`SnapshotData::empty`] and `false`.
+pub(crate) fn card_gather_result(
+    gathered: Option<crate::error::Result<SnapshotData>>,
+    session_id: &str,
+    directory: &str,
+) -> (SnapshotData, bool) {
+    match gathered {
+        Some(Ok(data)) => (data, true),
+        _ => {
+            tracing::warn!(
+                "card read: session {session_id} read timed out; posting the best-effort static read"
+            );
+            (SnapshotData::empty(session_id, directory), false)
+        }
+    }
+}
+
+/// Attach the optional capability section to a successful `/card` read. A
+/// failed/timed-out gather stays empty; a capability timeout degrades only the
+/// section, never the completed status/pending/transcript read.
+pub(crate) async fn attach_card_capabilities(
+    data: &mut SnapshotData,
+    gathered_ok: bool,
+    backend: &Arc<dyn crate::backend::Backend>,
+    session_id: &str,
+    directory: &str,
+) {
+    if gathered_ok {
+        data.capabilities = card_capabilities(backend, session_id, directory).await;
+    }
+}
+
+/// The session's own capability status (issue #1440), read after the snapshot
+/// gather so a Codex thread is loaded for the thread-scoped
+/// `mcpServerStatus/list`; it keeps its own budget so a stalled read cannot
+/// cancel the completed card read.
+async fn card_capabilities(
+    backend: &Arc<dyn crate::backend::Backend>,
+    session_id: &str,
+    directory: &str,
+) -> Option<crate::backend::types::SessionCapabilities> {
+    match crate::bridge::bounded_call(
+        "session capabilities",
+        CAPABILITY_STATUS_TIMEOUT_MS,
+        backend.session_capabilities(session_id, Some(directory)),
+    )
+    .await
+    {
+        Some(Ok(capabilities)) => capabilities,
+        Some(Err(e)) => {
+            tracing::warn!("snapshot: session capabilities for {} failed: {}", session_id, e);
+            None
+        }
+        None => None,
     }
 }
 
@@ -282,7 +297,7 @@ pub(crate) async fn adoption_line(
         // guessed).
         let read = crate::bridge::bounded_call("adoption read", handles.read_timeout_ms, async {
             Ok::<_, crate::error::BridgeError>(
-                gather_adoption_snapshot(&handles.backend, &info.id, &info.directory).await,
+                gather_snapshot(&handles.backend, &info.id, &info.directory).await,
             )
         })
         .await;
