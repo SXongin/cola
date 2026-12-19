@@ -4342,4 +4342,37 @@ mod tests {
             );
         }
     }
+
+    /// The 150-component card limit holds with a large inventory and every
+    /// server is still listed: rows pack into fewer markdown elements.
+    #[test]
+    fn a_large_capability_inventory_lists_every_server_and_fits_one_card() {
+        let caps = SessionCapabilities {
+            servers: (0..146)
+                .map(|index| {
+                    server(
+                        &format!("server-{index}"),
+                        McpServerState::Connected,
+                        Some("connected"),
+                        None,
+                    )
+                })
+                .collect(),
+        };
+        let mut read = body_read(
+            Some(crate::backend::types::SessionStatus::Idle),
+            false,
+            vec![body_message(MessageRole::User, 1_000, "检查能力")],
+        );
+        read.capabilities = Some(caps);
+        let card = build_idle_card(&read);
+        assert!(fits_card(&card), "a 146-server capability card fits one card");
+        let text = crate::bridge::test_support::card_text(&card);
+        for index in [0, 72, 145] {
+            assert!(
+                text.contains(&format!("server-{index}")),
+                "server-{index} is listed: {text}"
+            );
+        }
+    }
 }

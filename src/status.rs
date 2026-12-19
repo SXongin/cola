@@ -4142,7 +4142,7 @@ generation = "v2"
     }
 
     #[test]
-    fn existing_commands_pass_and_bare_path_names_are_not_checked() {
+    fn existing_mcp_command_paths_pass_the_doctor_check() {
         let home = tempfile::tempdir().unwrap();
         let repl_bin = home.path().join("current/node_repl/node");
         std::fs::create_dir_all(repl_bin.parent().unwrap()).unwrap();
@@ -4174,6 +4174,18 @@ generation = "v2"
         )
         .unwrap();
 
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+    }
+
+    #[test]
+    fn a_bare_command_name_is_not_treated_as_a_stale_path() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[mcp_servers.node_repl]\ncommand = \"node\"\n",
+        )
+        .unwrap();
         let check = stale_mcp_path_check(home.path());
         assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
     }
