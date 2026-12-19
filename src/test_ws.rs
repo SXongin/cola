@@ -86,6 +86,23 @@ impl TestWsSocket {
         }
     }
 
+    /// The next client keepalive ping frame within `timeout`, or `None` on
+    /// timeout/close. For tests that must answer cola's own ping with a pong.
+    pub async fn next_client_ping(&mut self, timeout: Duration) -> Option<Vec<u8>> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let msg = tokio::time::timeout_at(deadline, self.ws.next())
+                .await
+                .ok()??
+                .ok()?;
+            match msg {
+                Message::Binary(data) if is_client_keepalive(&data) => return Some(data.to_vec()),
+                Message::Close(_) => return None,
+                _ => continue,
+            }
+        }
+    }
+
     /// Like [`next_binary`], but `None` on timeout or close instead of
     /// panicking — for asserting that NO frame follows.
     pub async fn try_next_binary(&mut self, timeout: Duration) -> Option<Vec<u8>> {

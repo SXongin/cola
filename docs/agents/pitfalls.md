@@ -74,16 +74,20 @@ timeout, so a half-dead connection reconnects (`handle_connection`,
 `src/feishu/ws.rs`). Also send your own keepalive ping and require a peer pong
 within two intervals: inbound heartbeats alone only prove the server→client
 path, while an ESTAB socket whose outbound half is blackholed otherwise wedges
-forever. **Ack every event**: a card callback needs its ack frame or
+forever. Pure ping/pong still does not prove events flow, so an event-idle
+watchdog re-dials when no application event has arrived for five minutes.
+**Ack every event**: a card callback needs its ack frame or
 Feishu shows "目标回调服务超时", and an unacked event is re-delivered forever
 until the client is treated as dead and stops receiving events at all (symptom:
 the bot goes silent while its TCP connection still reads ESTAB). Message
 delivery is at-least-once, so `im.message.receive_v1` is deduped on
 `header.event_id` and dropped when its `create_time` is older than 5 minutes —
 both optional fields, so a payload carrying neither passes through. Every write
-on the receive loop is bounded so a blocked send surfaces as an error and
-reconnects; a stale replay is logged with sender + preview and answered on
-Feishu rather than dropped silently.
+on the receive loop is queued to a spawned writer and bounded, so a blocked send
+surfaces as an error and reconnects; post-ack message handling runs in per-chat
+ordered workers (a stalled mention lookup cannot let a later message overtake
+it); a stale replay is logged under the message span and answered on Feishu
+with a bounded reply rather than dropped silently.
 
 ## mentions
 
