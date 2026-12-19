@@ -84,10 +84,11 @@ delivery is at-least-once, so `im.message.receive_v1` is deduped on
 `header.event_id` and dropped when its `create_time` is older than 5 minutes —
 both optional fields, so a payload carrying neither passes through. Every write
 on the receive loop is queued to a spawned writer and bounded, so a blocked send
-surfaces as an error and reconnects; post-ack message handling runs in per-chat
-ordered workers (a stalled mention lookup cannot let a later message overtake
-it); a stale replay is logged under the message span and answered on Feishu
-with a bounded reply rather than dropped silently.
+surfaces as an error and reconnects; per-chat ordered preprocessing workers
+with a bounded queue keep a stalled mention lookup from letting a later message
+overtake it while each delivery still runs on its own task; a stale replay is
+logged under the message span and answered on Feishu with a bounded reply
+(unless it is a system notice) rather than dropped silently.
 
 ## mentions
 
