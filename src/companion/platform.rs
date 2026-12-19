@@ -137,11 +137,14 @@ pub(crate) fn apply_env(action: &EnvAction) -> anyhow::Result<()> {
 
 #[cfg(any(windows, test))]
 fn parse_reg_sz(output: &str) -> Option<String> {
-    output
-        .lines()
-        .find(|line| line.contains("REG_SZ"))
-        .and_then(|line| line.split_once("REG_SZ"))
-        .map(|(_, value)| value.trim().to_string())
+    for line in output.lines() {
+        for marker in ["REG_EXPAND_SZ", "REG_SZ"] {
+            if let Some((_, value)) = line.split_once(marker) {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -475,6 +478,38 @@ fn netstat_tcp() -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+#[cfg(any(windows, test))]
+fn parse_netstat_listening(output: &str, port: u16) -> Vec<i32> {
+    let mut pids = Vec::new();
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 5 || !fields[0].to_ascii_lowercase().starts_with("tcp") {
+            continue;
+        }
+        if endpoint_port(fields[1]) != Some(port) || !fields[3].eq_ignore_ascii_case("LISTENING") {
+            continue;
+        }
+        if let Ok(pid) = fields[fields.len() - 1].parse::<i32>()
+            && pid > 0
+        {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+#[cfg(windows)]
+fn listening_pids(port: u16) -> Option<Vec<i32>> {
+    Some(parse_netstat_listening(&netstat_tcp()?, port))
+}
+
+#[cfg(not(windows))]
+fn listening_pids(_port: u16) -> Option<Vec<i32>> {
+    None
+}
+
 #[cfg(windows)]
 fn bridge_connection_pids(port: u16) -> Option<Vec<i32>> {
     Some(parse_netstat_established(&netstat_tcp()?, port))
@@ -495,6 +530,46 @@ pub(crate) fn exposes_beyond_loopback(port: u16) -> Option<bool> {
 #[cfg(not(windows))]
 pub(crate) fn exposes_beyond_loopback(_port: u16) -> Option<bool> {
     None
+}
+
+/// Whether `pid` is a running `cola companion bridge` process.
+pub(crate) fn is_bridge_process(pid: i32) -> bool {
+    let cmd = crate::process::cmd(pid).unwrap_or_default();
+    cmd.iter().any(|arg| arg == "companion") && cmd.iter().any(|arg| arg == "bridge")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BridgeListener {
+    Absent,
+    Owned(i32),
+    Foreign(String),
+}
+
+/// Who currently owns the bridge port. A listener is owned only when it is the
+/// bridge named by this companion's pid file; any other listener is reported
+/// as foreign instead of being adopted.
+pub(crate) fn bridge_listener(port: u16, pid_file: &Path) -> BridgeListener {
+    if !super::bridge::listening(port) {
+        return BridgeListener::Absent;
+    }
+    let owned_pid = super::state::lock_owner(pid_file)
+        .filter(|pid| crate::process::alive(*pid) && is_bridge_process(*pid));
+    let pids = listening_pids(port);
+    let listed = pids.as_ref().filter(|pids| !pids.is_empty()).map(|pids| {
+        pids.iter()
+            .map(|pid| format!("PID {pid}"))
+            .collect::<Vec<_>>()
+            .join("、")
+    });
+    match (owned_pid, pids) {
+        (Some(pid), Some(pids)) if pids.contains(&pid) => BridgeListener::Owned(pid),
+        (Some(_), Some(_)) => BridgeListener::Foreign(listed.unwrap_or_else(|| "PID 不匹配".to_string())),
+        (Some(pid), None) => BridgeListener::Owned(pid),
+        (None, Some(_)) => {
+            BridgeListener::Foreign(listed.unwrap_or_else(|| "无法确认监听该端口的进程".to_string()))
+        }
+        (None, None) => BridgeListener::Foreign("无法确认监听该端口的进程".to_string()),
+    }
 }
 
 /// Launch ChatGPT Desktop with the transport env for `mode`. Windows only in
@@ -541,13 +616,6 @@ pub(crate) fn launch_desktop(standalone: bool, port: u16) -> anyhow::Result<()> 
 
 #[cfg(windows)]
 fn desktop_executable() -> anyhow::Result<PathBuf> {
-    if let Some(exe) = process_views()
-        .iter()
-        .filter(|process| is_chatgpt_process(process))
-        .find_map(|process| process.exe.clone().filter(|path| path.is_file()))
-    {
-        return Ok(exe);
-    }
     let output = crate::process::output_with_deadline(
         "powershell.exe",
         &[
@@ -679,6 +747,8 @@ mod tests {
     fn reg_sz_value_is_trimmed_and_read_back() {
         let output = "\r\nHKEY_CURRENT_USER\\Environment\r\n    CODEX_APP_SERVER_WS_URL    REG_SZ    ws://127.0.0.1:4500\r\n";
         assert_eq!(parse_reg_sz(output).as_deref(), Some("ws://127.0.0.1:4500"));
+        let expand = "\r\n    CODEX_APP_SERVER_WS_URL    REG_EXPAND_SZ    ws://127.0.0.1:4500\r\n";
+        assert_eq!(parse_reg_sz(expand).as_deref(), Some("ws://127.0.0.1:4500"));
     }
 
     #[test]
@@ -758,6 +828,16 @@ mod tests {
   TCPv6  [::]:4500          [::]:0            LISTENING      56
 ";
         assert_eq!(parse_netstat_established(output, 4500), vec![99, 412]);
+    }
+
+    #[test]
+    fn netstat_listening_pids_match_the_port_only() {
+        let output = "\
+  TCP    127.0.0.1:4500    0.0.0.0:0    LISTENING    55
+  TCP    127.0.0.1:4500    127.0.0.1:51234 ESTABLISHED 99
+  TCP    127.0.0.1:4501    0.0.0.0:0    LISTENING    66
+";
+        assert_eq!(parse_netstat_listening(output, 4500), vec![55]);
     }
 
     #[test]

@@ -93,11 +93,22 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
         pid,
     };
     let daemon = daemon_info().await;
-    let listening = bridge::listening(port);
     let exposed = platform::exposes_beyond_loopback(port);
+    let (bridge_state, bridge_detail) = match platform::bridge_listener(port, &layout.companion_bridge_pid())
+    {
+        platform::BridgeListener::Absent => ("down", format!("127.0.0.1:{port} 未监听")),
+        platform::BridgeListener::Owned(_) if exposed == Some(true) => {
+            ("exposed", format!("端口 {port} 还监听在非环回地址（不应发生）"))
+        }
+        platform::BridgeListener::Owned(_) => ("listening", bridge_detail(port, true, exposed)),
+        platform::BridgeListener::Foreign(detail) => (
+            "foreign",
+            format!("端口 {port} 已被其他进程占用（{detail}），不是 companion bridge"),
+        ),
+    };
     let bridge = ComponentInfo {
-        state: if listening { "listening" } else { "down" }.to_string(),
-        detail: bridge_detail(port, listening, exposed),
+        state: bridge_state.to_string(),
+        detail: bridge_detail,
     };
     let cola = cola_info(crate::lock_state());
     let topology = platform::desktop_topology(port);
@@ -571,25 +582,30 @@ fn bridge_check(status: &CompanionStatus) -> Check {
     if !status.client.codex {
         return Check::pass("Companion bridge", "当前客户端不是 Codex，跳过 bridge 生命周期");
     }
-    if status.bridge.state == "listening" {
-        if status.bridge.detail.contains("非环回") {
-            return Check::fail(
-                "Companion bridge",
-                format!(
-                    "{}；bridge 只能监听 127.0.0.1——停止该监听并重启 companion",
-                    status.bridge.detail
-                ),
-            );
-        }
-        return Check::pass("Companion bridge", status.bridge.detail.clone());
-    }
-    Check::fail(
-        "Companion bridge",
-        format!(
-            "{}；运行 `cola companion repair` 启动 bridge",
-            status.bridge.detail
+    match status.bridge.state.as_str() {
+        "listening" => Check::pass("Companion bridge", status.bridge.detail.clone()),
+        "exposed" => Check::fail(
+            "Companion bridge",
+            format!(
+                "{}；bridge 只能监听 127.0.0.1——停止该监听并重启 companion",
+                status.bridge.detail
+            ),
         ),
-    )
+        "foreign" => Check::fail(
+            "Companion bridge",
+            format!(
+                "{}；停止占用端口的进程后运行 `cola companion repair`",
+                status.bridge.detail
+            ),
+        ),
+        _ => Check::fail(
+            "Companion bridge",
+            format!(
+                "{}；运行 `cola companion repair` 启动 bridge",
+                status.bridge.detail
+            ),
+        ),
+    }
 }
 
 fn cola_check(status: &CompanionStatus) -> Check {
@@ -800,8 +816,20 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_listener_on_the_bridge_port_fails_with_a_stop_remedy() {
+        let mut status = sample_status();
+        status.bridge.state = "foreign".to_string();
+        status.bridge.detail = "端口 4500 已被其他进程占用（PID 77），不是 companion bridge".to_string();
+        let checks = doctor_checks(&status);
+        let bridge = check(&checks, "Companion bridge");
+        assert_eq!(bridge.status, CheckStatus::Fail);
+        assert!(bridge.detail.contains("PID 77"), "{}", bridge.detail);
+    }
+
+    #[test]
     fn bridge_on_a_non_loopback_address_is_a_failure() {
         let mut status = sample_status();
+        status.bridge.state = "exposed".to_string();
         status.bridge.detail = "端口 4500 还监听在非环回地址（不应发生）".to_string();
         let checks = doctor_checks(&status);
         assert_eq!(check(&checks, "Companion bridge").status, CheckStatus::Fail);
