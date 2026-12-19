@@ -1,5 +1,10 @@
 # Stopping cola
 
+> **Amended by ADR-0136**: on Windows `cola stop` also stops the companion
+> supervisor and its bridge (and `cola autostart disable` stops the supervisor
+> even when the stop prompt is declined); the Linux/macOS Supervisor rules are
+> unchanged.
+
 There was no CLI way to stop a running cola: the workarounds were `cola --replace`
 then Ctrl-C, killing the PID from `~/.cola/cola.lock`, or — on Linux only —
 `systemctl --user stop`. `cola autostart disable` was meant to turn cola off but

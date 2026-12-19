@@ -599,6 +599,46 @@ pub(crate) fn exposes_beyond_loopback(_port: u16) -> Option<bool> {
     None
 }
 
+/// Env marker set on every helper the companion supervisor spawns, so stop can
+/// reap a child even before its own pid file is written.
+pub(crate) const SUPERVISOR_ENV: &str = "COLA_COMPANION_SUPERVISOR";
+
+/// Live cola/bridge processes carrying the companion supervisor marker.
+pub(crate) fn marked_helper_pids() -> Vec<i32> {
+    let Ok(mut system) = System::new() else {
+        return Vec::new();
+    };
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_environ(UpdateKind::Always),
+    );
+    let own = std::process::id() as i32;
+    let mut pids: Vec<i32> = system
+        .processes()
+        .values()
+        .filter_map(|process| {
+            let pid = process.pid().as_u32() as i32;
+            if pid == own {
+                return None;
+            }
+            let marked = process
+                .environ()
+                .iter()
+                .any(|entry| entry.to_string_lossy().starts_with(&format!("{SUPERVISOR_ENV}=")));
+            if marked && (is_bridge_process(pid) || crate::is_cola_process(pid)) {
+                Some(pid)
+            } else {
+                None
+            }
+        })
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
 /// Whether `pid` is a running `cola companion bridge` process.
 pub(crate) fn is_bridge_process(pid: i32) -> bool {
     let cmd = crate::process::cmd(pid).unwrap_or_default();
@@ -725,6 +765,7 @@ pub(crate) fn spawn_hidden(
     for (key, value) in envs {
         command.env(key, value);
     }
+    command.env(SUPERVISOR_ENV, std::process::id().to_string());
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }

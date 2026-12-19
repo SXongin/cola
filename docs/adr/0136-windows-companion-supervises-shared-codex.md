@@ -1,5 +1,7 @@
 # The Windows companion supervises the shared Codex setup
 
+**Amends**: ADR-0013, ADR-0039.
+
 Issue #1048 (design recorded there and in #986/#1295).
 
 ## Context
