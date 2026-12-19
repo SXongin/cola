@@ -1092,13 +1092,15 @@ struct FrameOutcome {
 }
 
 /// A replayed event past the 5-minute processing window is acked but not
-/// dispatched. It must not vanish: log under the message span (chat/topic
-/// context per ADR-0048), then tell the user on Feishu — bounded, so a hung
-/// reply request cannot leave a pending task behind.
+/// dispatched. It must not vanish: resolve the sender through the Principal
+/// gate (ADR-0035) before any reply, log under the message span (ADR-0048),
+/// then tell the user on Feishu — bounded, so a hung request cannot leave a
+/// pending task behind.
 fn handle_stale_message(
     event: MessageReceiveEvent,
     age_ms: i64,
     feishu: &Arc<dyn Platform>,
+    sink: &Arc<dyn EventSink>,
     reply_timeout: Duration,
 ) {
     let Some(event_data) = event.event else {
@@ -1118,23 +1120,52 @@ fn handle_stale_message(
     if view.origin == inbound::Origin::Ignored {
         return;
     }
-    let preview: String = inbound::render(&view, Path::Direct)
-        .text
-        .chars()
-        .take(50)
-        .collect();
+    let text = inbound::render(&view, Path::Direct).text;
+    let preview: String = text.chars().take(50).collect();
+    let sender_label = sender.clone().unwrap_or_else(|| "-".to_string());
     let span = crate::bridge::span::message(&crate::config::ThreadKey::from_message(
         &msg_data.chat_id,
         msg_data.thread_id.as_deref(),
     ));
-    let feishu = feishu.clone();
+    let feishu = Arc::clone(feishu);
+    let sink = Arc::clone(sink);
     let message_id = msg_data.message_id.clone();
+    let incoming = crate::bridge::IncomingMessage {
+        message_id: message_id.clone(),
+        chat_id: msg_data.chat_id,
+        chat_type: msg_data.chat_type,
+        thread_id: msg_data.thread_id,
+        parent_id: msg_data.parent_id,
+        text,
+        view: None,
+        images: Vec::new(),
+        files: Vec::new(),
+        omitted: Vec::new(),
+        requester_open_id: sender,
+    };
     tokio::spawn(
         async move {
+            // ADR-0035: resolve the Principal before acting. A denial/claim
+            // is already answered by the gate; never send the stale notice on
+            // top of it. Bound the gate too, since its refusal reply is REST.
+            let admitted = match tokio::time::timeout(reply_timeout, sink.admit(&incoming)).await {
+                Ok(admitted) => admitted,
+                Err(_) => {
+                    tracing::warn!(
+                        "stale message admission timed out after {}s for {}",
+                        reply_timeout.as_secs(),
+                        message_id
+                    );
+                    return;
+                }
+            };
+            if !admitted {
+                return;
+            }
             tracing::warn!(
                 "Skipping old event (age={}s): sender={} message_id={} text={}",
                 age_ms / 1000,
-                sender.as_deref().unwrap_or("-"),
+                sender_label,
                 message_id,
                 preview
             );
@@ -1315,7 +1346,7 @@ async fn handle_binary_frame(
         FrameAction::Ack => writer.event_ack(&frame)?,
         FrameAction::StaleMessage { event, age_ms } => {
             let ack = writer.event_ack(&frame);
-            handle_stale_message(*event, age_ms, feishu, state.stale_reply_timeout);
+            handle_stale_message(*event, age_ms, feishu, sink, state.stale_reply_timeout);
             ack?;
         }
         FrameAction::Message(event) => {
@@ -3043,6 +3074,26 @@ mod transport_tests {
         }
     }
 
+    /// A sink that refuses every admission (a non-Host / unclaimed Principal),
+    /// recording that the gate ran.
+    struct DenyStaleSink {
+        admissions: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink for DenyStaleSink {
+        async fn admit(&self, _msg: &IncomingMessage) -> bool {
+            self.admissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        }
+
+        async fn handle_message(&self, _msg: IncomingMessage) {}
+
+        async fn handle_card_action(&self, _value: serde_json::Value) -> Option<CardActionResult> {
+            None
+        }
+    }
+
     /// The fake HTTP response serving a WS endpoint, in Feishu's shape
     /// (`data.URL` is uppercase on the wire).
     fn ws_endpoint_route(url: &str) -> String {
@@ -4671,6 +4722,60 @@ mod transport_tests {
         let timed_out =
             crate::bridge::test_support::assert_line_level(&logs, "stale message notice timed out", "WARN");
         assert!(timed_out.contains("om_1"));
+    }
+
+    /// A stale replay from a refused Principal must go through the Access
+    /// gate (ADR-0035) and must not send the late-arrival notice on top of a
+    /// denial.
+    #[tokio::test]
+    async fn a_stale_replay_from_a_refused_principal_gets_no_notice() {
+        let rig = rig().await;
+        serve_token(&rig);
+        rig.http.route(
+            "POST",
+            "/open-apis/im/v1/messages/om_1/reply",
+            200,
+            r#"{"code":0,"msg":"ok","data":{"message_id":"om_notice"}}"#,
+        );
+        let sink = Arc::new(DenyStaleSink {
+            admissions: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let trait_sink: Arc<dyn EventSink> = sink.clone();
+        let listener = tokio::spawn({
+            let sink = Arc::clone(&trait_sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { connect_and_listen(&sink, &feishu, &state).await }
+        });
+        let mut socket = rig.ws.accept().await;
+        let stale_ms = jiff::Timestamp::now().as_millisecond() - 315_000;
+        socket
+            .send_binary(event_bytes(&receive_payload("e_stale_denied", stale_ms)))
+            .await;
+        let ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await)
+            .expect("stale event ack decodes");
+        let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+        assert_eq!(ack_json["code"], 200);
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            sink.admissions.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the stale replay must pass through the Access gate"
+        );
+        assert!(
+            !rig.http
+                .requests()
+                .iter()
+                .any(|request| request.path.ends_with("/om_1/reply")),
+            "a refused Principal must not receive the stale notice"
+        );
+
+        socket.close().await;
+        let result = tokio::time::timeout(Duration::from_secs(5), listener)
+            .await
+            .expect("listener task did not finish after close")
+            .expect("listener task panicked");
+        assert!(result.is_ok(), "a clean close should end the loop with Ok");
     }
 
     /// A full writer queue fails the ack but must not skip dispatch: the event
