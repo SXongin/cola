@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn same_user_accepts_self_and_rejects_a_missing_pid() {
         assert!(same_user(std::process::id() as i32));
-        assert!(!same_user(i32::MAX - 1));
+        assert!(!same_user(i32::MAX - 1), "a missing PID is not the same user");
     }
 
     #[test]

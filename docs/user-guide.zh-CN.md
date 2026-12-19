@@ -27,6 +27,7 @@
 | `companion.json` | companion 传输模式（`shared` / `standalone`） | — |
 | `companion.lock` | companion supervisor 单实例锁 | — |
 | `companion-bridge.pid` | 供 stop/repair 回收的回环 bridge PID | — |
+| `companion-cola.pid` | companion 等待 cola 取得单实例锁期间记录的 cola PID | — |
 
 每个持久状态附属文件都带有格式 `version`（锁、日志与一次性重启记账除外）。以会话为键的记录还会标明所属的 **agent client**，因此两个客户端的会话可以共存于同一个文件。旧版本写出的文件按版本 0 读取，归入 `default` 客户端，并且只重写一次；来自**更新**版本的文件会被拒绝读取，而不是误读。因此，重命名 `[clients.<id>]` 的 id 属于**状态迁移**而非配置修改：必须把旧 id 下的记录重新键控，否则重命名后的客户端将看不到它们（ADR-0091）。
 

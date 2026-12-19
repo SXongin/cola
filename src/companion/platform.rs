@@ -715,7 +715,7 @@ pub(crate) fn spawn_hidden(
     args: &[String],
     envs: &[(&str, String)],
     cwd: Option<&Path>,
-) -> std::io::Result<()> {
+) -> std::io::Result<u32> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -741,11 +741,12 @@ pub(crate) fn spawn_hidden(
         command.process_group(0);
     }
     let mut child = command.spawn()?;
+    let pid = child.id();
     // Reap on exit so repeated bridge/cola restarts do not leave zombies on Unix.
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(())
+    Ok(pid)
 }
 
 /// Kill a companion-owned helper PID (bridge or supervisor). Identity is
