@@ -26,6 +26,12 @@ const REMEDY: &str =
 /// rather than silently treated as healthy.
 const MAX_PLUGIN_DEPTH: usize = 8;
 
+/// Dependency/vendor trees inside a plugin are not plugin roots and can be
+/// arbitrarily deep; they never hold a plugin's own `.mcp.json`.
+fn skipped_directory(name: &std::ffi::OsStr) -> bool {
+    name == "node_modules" || name == ".git"
+}
+
 struct StalePath {
     label: String,
     file: PathBuf,
@@ -195,6 +201,9 @@ fn walk(directory: &Path, depth: usize, found: &mut Vec<PathBuf>, unusable: &mut
     paths.sort();
     for path in paths {
         if path.is_dir() {
+            if path.file_name().is_some_and(skipped_directory) {
+                continue;
+            }
             if depth >= MAX_PLUGIN_DEPTH {
                 unusable.push(format!(
                     "`{}` 超过插件扫描深度上限 {MAX_PLUGIN_DEPTH}，无法确认其中的 `.mcp.json`",

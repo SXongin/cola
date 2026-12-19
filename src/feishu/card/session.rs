@@ -4253,8 +4253,12 @@ mod tests {
             "the disabled row is marked: {text}"
         );
         assert!(
-            text.contains("ChatGPT Desktop"),
-            "the remedy names Desktop: {text}"
+            text.contains("node_repl") && text.contains("运行时/配置路径失效"),
+            "the remedy names the failed server and the stale path: {text}"
+        );
+        assert!(
+            text.contains("ChatGPT Desktop") && text.contains("cola doctor"),
+            "the remedy names Desktop and the path diagnostic: {text}"
         );
         assert!(
             text.contains("runtime/config/plugins"),

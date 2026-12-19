@@ -159,16 +159,28 @@ pub(crate) fn capability_lines(caps: &SessionCapabilities) -> Vec<String> {
     }
     raw.extend(derived_lines(caps));
 
-    let stale_errors: Vec<&str> = caps
+    let stale_servers: Vec<(&str, &str)> = caps
         .servers
         .iter()
-        .filter_map(|server| nonempty(server.tools_error.as_deref()))
-        .filter(|error| is_missing_path_error(error))
+        .filter_map(|server| {
+            nonempty(server.tools_error.as_deref())
+                .filter(|error| is_missing_path_error(error))
+                .map(|error| (server.name.as_str(), error))
+        })
         .collect();
-    if !stale_errors.is_empty() {
-        let named = stale_errors.join("；");
+    if !stale_servers.is_empty() {
+        let names = stale_servers
+            .iter()
+            .map(|(name, _)| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join("、");
+        let errors = stale_servers
+            .iter()
+            .map(|(_, error)| *error)
+            .collect::<Vec<_>>()
+            .join("；");
         raw.push(format!(
-            "- 修复建议：检测到运行时/配置路径失效（{named}）。请打开并重启一次 ChatGPT Desktop 以刷新 runtime/config/plugins，然后重新 `/card`"
+            "- 修复建议：{names} 的运行时/配置路径失效（{errors}）。请打开并重启一次 ChatGPT Desktop 以刷新 runtime/config/plugins，并运行 `cola doctor` 确认具体过期路径，然后重新 `/card`"
         ));
     }
 
