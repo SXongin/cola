@@ -127,31 +127,22 @@ fn derived_lines(caps: &SessionCapabilities) -> Vec<String> {
             server.name.eq_ignore_ascii_case("node_repl") || server.name.eq_ignore_ascii_case("cua_repl")
         })
         .collect();
-    let computer_use_line = if computer_use.is_empty() {
-        "- 电脑操作：❌ 不可用（未配置 `node_repl` / `cua_repl`）".to_string()
-    } else if let Some(connected) = computer_use
-        .iter()
-        .find(|server| server.state == McpServerState::Connected)
-    {
-        let missing: Vec<&str> = ["node_repl", "cua_repl"]
-            .into_iter()
-            .filter(|name| find_server(caps, name).is_none())
-            .collect();
-        if missing.is_empty() {
-            format!("- 电脑操作：✅ 可用（`{}` 已连接）", connected.name)
-        } else {
-            format!(
-                "- 电脑操作：⚠️ 部分可用（`{}` 已连接；未配置 {}）",
-                connected.name,
-                missing
-                    .iter()
-                    .map(|name| format!("`{name}`"))
-                    .collect::<Vec<_>>()
-                    .join(" / ")
-            )
+    let mut states = Vec::new();
+    let mut connected = 0usize;
+    for name in ["node_repl", "cua_repl"] {
+        match find_server(caps, name) {
+            Some(server) if server.state == McpServerState::Connected => {
+                connected += 1;
+                states.push(format!("`{name}` 已连接"));
+            }
+            Some(server) => states.push(format!("`{name}` {}", state_label(server.state))),
+            None => states.push(format!("`{name}` 未配置")),
         }
-    } else {
-        "- 电脑操作：❌ 不可用（见上方 `node_repl` / `cua_repl` 状态）".to_string()
+    }
+    let computer_use_line = match connected {
+        2 => format!("- 电脑操作：✅ 可用（{}）", states.join("；")),
+        1 => format!("- 电脑操作：⚠️ 部分可用（{}）", states.join("；")),
+        _ => format!("- 电脑操作：❌ 不可用（{}）", states.join("；")),
     };
     lines.push(computer_use_line);
 
