@@ -5,6 +5,11 @@ use tracing::Instrument;
 use crate::backend::{SessionTranscript, TailEntry, TurnAnchor};
 use crate::bridge::handles::SnapshotHandles;
 
+/// Per-read bound for the optional session capability read on `/card`. A
+/// stalled `mcpServerStatus/list` must not consume the whole card gather
+/// budget and drop the status, pendings and tail already read.
+const CAPABILITY_STATUS_TIMEOUT_MS: u64 = 2_000;
+
 /// The **Session Snapshot** read (ADR-0028, ADR-0100): the state a takeover or
 /// a `/card` read reports — status, the pending requests, the transcript tail.
 /// Built purely from server reads, never from a prompt, a session write, or a
@@ -178,12 +183,19 @@ async fn gather_snapshot_with(
     // loaded for the thread-scoped `mcpServerStatus/list`; a failed read
     // degrades to `None` like every other best-effort source here.
     let capabilities = if include_capabilities {
-        match backend.session_capabilities(session_id, Some(directory)).await {
-            Ok(capabilities) => capabilities,
-            Err(e) => {
+        match crate::bridge::bounded_call(
+            "session capabilities",
+            CAPABILITY_STATUS_TIMEOUT_MS,
+            backend.session_capabilities(session_id, Some(directory)),
+        )
+        .await
+        {
+            Some(Ok(capabilities)) => capabilities,
+            Some(Err(e)) => {
                 tracing::warn!("snapshot: session capabilities for {} failed: {}", session_id, e);
                 None
             }
+            None => None,
         }
     } else {
         None

@@ -653,6 +653,7 @@ impl crate::backend::Backend for MockBackend {
         session_id: &str,
         _directory: Option<&str>,
     ) -> crate::error::Result<Option<crate::backend::types::SessionCapabilities>> {
+        hang_if_scripted(&self.hang_session_capabilities).await;
         Ok(self.session_capabilities.get(session_id).cloned())
     }
 

@@ -663,3 +663,38 @@ async fn last_reply_text(platform: &RecordingPlatform) -> Option<String> {
 async fn platform_calls(platform: &RecordingPlatform) -> Vec<PlatformCall> {
     platform.calls.lock().await.clone()
 }
+
+/// Issue #1440 adversarial finding: a stalled `session_capabilities` read is
+/// bounded per-read, so `/card` still posts the status and transcript tail
+/// instead of timing out the whole gather and falling back to an empty read.
+#[tokio::test]
+async fn a_stalled_capability_read_does_not_drop_the_card_snapshot() {
+    let transcript = crate::backend::SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "做点活"),
+        assistant(2_000, "答案。"),
+    ]);
+    let (_dir, app, _backend, platform) = scripted_app_prepared(
+        vec![transcript],
+        Some(SessionStatus::Idle),
+        |_| {},
+        |backend| {
+            backend
+                .hang_session_capabilities
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+        },
+    )
+    .await;
+    send_command(&app, "/card", "msg_card").await;
+    let cards = posted_cards(&platform).await;
+    let card = cards.last().expect("the Session Card is posted");
+    let text = card_text(card);
+    assert!(
+        text.contains("空闲"),
+        "the status survives the stalled read: {text}"
+    );
+    assert!(text.contains("做点活"), "the transcript tail survives: {text}");
+    assert!(
+        !text.contains("**能力**"),
+        "the stalled capability section degrades away: {text}"
+    );
+}

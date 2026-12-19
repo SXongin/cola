@@ -20,8 +20,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::backend::types::{CapabilityServer, McpServerState, SessionCapabilities};
-use crate::error::{BridgeError, Result};
+use crate::error::Result;
 
+use super::backend::client_error;
 use super::client::CodexClient;
 use super::error::{CodexError, Result as CodexResult};
 
@@ -133,11 +134,4 @@ fn decode_page(result: Value) -> CodexResult<(SessionCapabilities, Option<String
     })?;
     let next = response.next_cursor.clone();
     Ok((project_page(response)?, next))
-}
-
-fn client_error(error: CodexError) -> BridgeError {
-    BridgeError::Client {
-        client: "codex",
-        detail: error.to_string(),
-    }
 }
