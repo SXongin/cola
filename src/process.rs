@@ -68,6 +68,32 @@ pub fn environ(pid: i32) -> Option<Vec<String>> {
     })
 }
 
+/// Whether the process `pid` runs as the same user as this process. Used by
+/// the loopback bridge to refuse another local account's connections; any
+/// failure to read either side's user id returns `false`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn same_user(pid: i32) -> bool {
+    let Ok(mut system) = System::new() else {
+        return false;
+    };
+    let own = Pid::from_u32(std::process::id());
+    let other = Pid::from_u32(pid as u32);
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[own, other]),
+        false,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_user(UpdateKind::Always),
+    );
+    match (
+        system.process(own).and_then(|process| process.user_id()),
+        system.process(other).and_then(|process| process.user_id()),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
 /// The working directory of a process, from sysinfo (`None` if not visible).
 /// `cola restart` re-execs the replacement in the instance's own directory so a
 /// relative `--config` or a `./cola.toml` resolves exactly as it did.
@@ -286,6 +312,12 @@ mod tests {
     fn environ_reads_own_environment() {
         let environ = environ(std::process::id() as i32).expect("the test process is visible");
         assert!(!environ.is_empty(), "the test process's environment is not empty");
+    }
+
+    #[test]
+    fn same_user_accepts_self_and_rejects_a_missing_pid() {
+        assert!(same_user(std::process::id() as i32));
+        assert!(!same_user(i32::MAX - 1));
     }
 
     #[test]

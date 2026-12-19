@@ -1426,6 +1426,9 @@ not json at all
         use std::io::Write;
 
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("cola-companion.exe", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"MZcompanion").unwrap();
         zip.start_file("cola.exe", zip::write::SimpleFileOptions::default())
             .unwrap();
         zip.write_all(b"MZ\x90\x00\x01").unwrap();

@@ -17,7 +17,8 @@ which cola must not copy or fabricate (#1295).
    workspace and supervises the official `codex app-server daemon`, a tiny
    loopback-only bridge on `127.0.0.1:4500`, and cola. It never forks or wraps
    an app-server, never requires admin/SYSTEM, and has no WSL or source-tree
-   dependency.
+   dependency. The bridge binds IPv4 loopback only, rejects other local users'
+   connections on Windows, and caps concurrent connections.
 2. **A thin no-console Windows entry owns login startup.** `cola-companion.exe`
    (`windows_subsystem = "windows"`) re-execs `cola companion run` detached and
    hidden. Windows `cola autostart enable` registers that sibling entry in

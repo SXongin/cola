@@ -69,6 +69,23 @@ pub(crate) fn env_action(mode: Mode, port: u16) -> EnvAction {
     env_action_for(host_platform(), mode, port)
 }
 
+/// The env action the supervisor should enforce now. Shared mode points
+/// Desktop at the bridge only when both the daemon and the companion-owned
+/// bridge are actually ready; otherwise it clears the shared variable so a
+/// stale URL can never aim Desktop at a foreign or dead listener.
+pub(crate) fn effective_env_action_for(
+    platform: HostPlatform,
+    mode: Mode,
+    port: u16,
+    services_ready: bool,
+) -> EnvAction {
+    if mode == Mode::Shared && !services_ready {
+        env_action_for(platform, Mode::Standalone, port)
+    } else {
+        env_action_for(platform, mode, port)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) enum EnvObservation {
@@ -510,6 +527,56 @@ fn listening_pids(_port: u16) -> Option<Vec<i32>> {
     None
 }
 
+#[cfg(any(windows, test))]
+fn parse_netstat_peer_pid(output: &str, listen_port: u16, peer_port: u16) -> Option<i32> {
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 5 || !fields[0].to_ascii_lowercase().starts_with("tcp") {
+            continue;
+        }
+        if !fields[3].eq_ignore_ascii_case("ESTABLISHED")
+            || endpoint_port(fields[1]) != Some(peer_port)
+            || endpoint_port(fields[2]) != Some(listen_port)
+        {
+            continue;
+        }
+        if let Ok(pid) = fields[fields.len() - 1].parse::<i32>()
+            && pid > 0
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn connection_peer_pid(listen_port: u16, peer_port: u16) -> Option<i32> {
+    parse_netstat_peer_pid(&netstat_tcp()?, listen_port, peer_port)
+}
+
+/// Whether the loopback client on `peer_port` belongs to the current user.
+/// Windows exposes the owning PID through netstat; the retry covers the tiny
+/// window between `accept` and the TCP table reporting the established row.
+/// Other platforms accept (the loopback implementation has no shared-host
+/// user boundary target in this phase).
+pub(crate) fn peer_is_current_user(listen_port: u16, peer_port: u16) -> bool {
+    #[cfg(windows)]
+    {
+        for _ in 0..5 {
+            if let Some(pid) = connection_peer_pid(listen_port, peer_port) {
+                return crate::process::same_user(pid);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (listen_port, peer_port);
+        true
+    }
+}
+
 #[cfg(windows)]
 fn bridge_connection_pids(port: u16) -> Option<Vec<i32>> {
     Some(parse_netstat_established(&netstat_tcp()?, port))
@@ -741,6 +808,36 @@ mod tests {
             env_action_for(HostPlatform::Other, Mode::Shared, 4500),
             EnvAction::Unsupported
         );
+    }
+
+    #[test]
+    fn shared_env_is_cleared_until_services_are_ready() {
+        assert_eq!(
+            effective_env_action_for(HostPlatform::Windows, Mode::Shared, 4500, false),
+            EnvAction::Unset {
+                name: "CODEX_APP_SERVER_WS_URL"
+            }
+        );
+        assert!(matches!(
+            effective_env_action_for(HostPlatform::Windows, Mode::Shared, 4500, true),
+            EnvAction::Set { .. }
+        ));
+        assert_eq!(
+            effective_env_action_for(HostPlatform::Macos, Mode::Shared, 4500, false),
+            EnvAction::Unset {
+                name: "CODEX_APP_SERVER_USE_LOCAL_DAEMON"
+            }
+        );
+    }
+
+    #[test]
+    fn netstat_peer_pid_matches_the_client_side_connection() {
+        let output = "\
+  TCP    127.0.0.1:4500     127.0.0.1:51234   ESTABLISHED    99
+  TCP    127.0.0.1:51234    127.0.0.1:4500    ESTABLISHED    412
+";
+        assert_eq!(parse_netstat_peer_pid(output, 4500, 51234), Some(412));
+        assert_eq!(parse_netstat_peer_pid(output, 4500, 51235), None);
     }
 
     #[test]

@@ -788,8 +788,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn standalone_mode_passes_with_an_embedded_desktop_but_warns_when_still_attached() {
+    fn standalone_status() -> CompanionStatus {
         let mut status = sample_status();
         status.mode = "standalone".to_string();
         status.env.expected = None;
@@ -800,6 +799,12 @@ mod tests {
             name: "ChatGPT.exe".to_string(),
             exe: Some(r"C:\Apps\ChatGPT.exe".to_string()),
         }];
+        status
+    }
+
+    #[test]
+    fn standalone_mode_passes_with_an_embedded_desktop() {
+        let mut status = standalone_status();
         status.desktop.embedded = vec![EmbeddedChild {
             pid: 11,
             parent: 10,
@@ -808,8 +813,11 @@ mod tests {
         status.desktop.attached = Some(false);
         let checks = doctor_checks(&status);
         assert_eq!(check(&checks, "ChatGPT Desktop").status, CheckStatus::Pass);
+    }
 
-        status.desktop.embedded.clear();
+    #[test]
+    fn standalone_mode_warns_when_desktop_stays_attached() {
+        let mut status = standalone_status();
         status.desktop.attached = Some(true);
         let checks = doctor_checks(&status);
         assert_eq!(check(&checks, "ChatGPT Desktop").status, CheckStatus::Warn);

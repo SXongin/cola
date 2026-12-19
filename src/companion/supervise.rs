@@ -34,6 +34,7 @@ struct RetryState {
 struct Memo {
     last: HashMap<&'static str, String>,
     retry: HashMap<&'static str, RetryState>,
+    ready: HashMap<&'static str, bool>,
 }
 
 impl Memo {
@@ -69,6 +70,15 @@ impl Memo {
             let delay = state::backoff_delay(retry.failures, BASE_BACKOFF, MAX_BACKOFF);
             retry.next_at = Some(Instant::now() + delay);
         }
+        self.ready.insert(key, ok);
+    }
+
+    fn set_ready(&mut self, key: &'static str, ready: bool) {
+        self.ready.insert(key, ready);
+    }
+
+    fn is_ready(&self, key: &'static str) -> bool {
+        self.ready.get(key).copied().unwrap_or(false)
     }
 
     fn note_ok(&mut self, key: &'static str, detail: String) {
@@ -129,15 +139,47 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
     let port = bridge::DEFAULT_PORT;
 
     if codex {
-        let action = platform::env_action(mode, port);
+        // Fail-safe before any awaited startup work: a persisted shared URL
+        // must not survive the first cycle while bridge ownership is unknown.
+        if mode == Mode::Shared && !memo.is_ready(KEY_BRIDGE) && memo.may_attempt(KEY_ENV, force) {
+            let clear = platform::env_action(Mode::Standalone, port);
+            let observation = platform::read_managed_env(&clear);
+            let state = topology::env_status(Mode::Standalone, &clear, observation);
+            if !matches!(state.state.as_str(), "applied" | "unsupported") {
+                let result = platform::apply_env(&clear)
+                    .map(|_| "共享服务未就绪，共享环境变量未启用".to_string())
+                    .map_err(|error| error.to_string());
+                memo.record(KEY_ENV, result);
+            }
+        }
+        if memo.may_attempt(KEY_DAEMON, force) {
+            let result = ensure_daemon(daemon_start_allowed).await;
+            let ready = result
+                .as_ref()
+                .is_ok_and(|detail| !detail.contains("start_server = never"));
+            memo.record(KEY_DAEMON, result);
+            memo.set_ready(KEY_DAEMON, ready);
+        }
+        if memo.may_attempt(KEY_BRIDGE, force) {
+            memo.record(KEY_BRIDGE, ensure_bridge(port, &layout));
+        }
+        let services_ready = memo.is_ready(KEY_DAEMON) && memo.is_ready(KEY_BRIDGE);
+        let action =
+            platform::effective_env_action_for(platform::host_platform(), mode, port, services_ready);
         let observation = platform::read_managed_env(&action);
         let current = topology::env_status(mode, &action, observation);
-        match current.state.as_str() {
-            "applied" | "unsupported" => {
-                memo.record(KEY_ENV, Ok(current.detail));
-            }
-            _ if memo.may_attempt(KEY_ENV, force) => {
-                let result = platform::apply_env(&action).map(|_| match &action {
+        if matches!(current.state.as_str(), "applied" | "unsupported") {
+            let detail = if mode == Mode::Shared && !services_ready {
+                "共享服务未就绪，共享环境变量未启用".to_string()
+            } else {
+                current.detail
+            };
+            memo.record(KEY_ENV, Ok(detail));
+        } else if memo.may_attempt(KEY_ENV, force) {
+            let detail = if mode == Mode::Shared && !services_ready {
+                "共享服务未就绪，共享环境变量未启用".to_string()
+            } else {
+                match &action {
                     platform::EnvAction::Unsupported => {
                         format!("当前平台不管理 Desktop 共享环境变量（mode = {}）", mode.as_str())
                     }
@@ -145,16 +187,12 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
                     platform::EnvAction::Unset { name } => {
                         format!("{name} 未设置（standalone 模式）")
                     }
-                });
-                memo.record(KEY_ENV, result.map_err(|error| error.to_string()));
-            }
-            _ => {}
-        }
-        if memo.may_attempt(KEY_DAEMON, force) {
-            memo.record(KEY_DAEMON, ensure_daemon(daemon_start_allowed).await);
-        }
-        if memo.may_attempt(KEY_BRIDGE, force) {
-            memo.record(KEY_BRIDGE, ensure_bridge(port, &layout));
+                }
+            };
+            let result = platform::apply_env(&action)
+                .map(|_| detail)
+                .map_err(|error| error.to_string());
+            memo.record(KEY_ENV, result);
         }
     } else {
         memo.note_ok(KEY_ENV, "当前客户端不是 Codex，跳过".to_string());
@@ -226,7 +264,7 @@ fn ensure_bridge(port: u16, layout: &StateLayout) -> Result<String, String> {
     let pid_file = layout.companion_bridge_pid();
     match platform::bridge_listener(port, &pid_file) {
         platform::BridgeListener::Owned(pid) => {
-            return Ok(format!("127.0.0.1:{port} 已由 companion bridge (PID {pid}) 监听"));
+            return Ok(format!("运行中 (PID {pid})：127.0.0.1:{port}"));
         }
         platform::BridgeListener::Foreign(detail) => {
             return Err(format!(
@@ -254,7 +292,10 @@ fn ensure_bridge(port: u16, layout: &StateLayout) -> Result<String, String> {
             platform::BridgeListener::Owned(_)
         )
     })
-    .then(|| format!("已启动：127.0.0.1:{port}"))
+    .then(|| match platform::bridge_listener(port, &pid_file) {
+        platform::BridgeListener::Owned(pid) => format!("已启动 (PID {pid})：127.0.0.1:{port}"),
+        _ => format!("已启动：127.0.0.1:{port}"),
+    })
     .ok_or_else(|| {
         format!(
             "bridge 在 {} 秒内未由 companion 监听 127.0.0.1:{port}",
@@ -273,11 +314,16 @@ fn ensure_cola(config_path: Option<&Path>) -> Result<String, String> {
         .map(|path| vec!["--config".to_string(), path.display().to_string()])
         .unwrap_or_default();
     platform::spawn_hidden(&exe, &args, &[], None).map_err(|error| format!("启动 cola 失败：{error}"))?;
-    wait_until(READY_TIMEOUT, || {
+    if wait_until(READY_TIMEOUT, || {
         matches!(crate::lock_state(), crate::LockState::Held(_))
-    })
-    .then(|| "已启动".to_string())
-    .ok_or_else(|| format!("cola 在 {} 秒内未取得单例锁", READY_TIMEOUT.as_secs()))
+    }) {
+        match crate::lock_state() {
+            crate::LockState::Held(pid) => Ok(format!("已启动 (PID {pid})")),
+            _ => Ok("已启动".to_string()),
+        }
+    } else {
+        Err(format!("cola 在 {} 秒内未取得单例锁", READY_TIMEOUT.as_secs()))
+    }
 }
 
 fn wait_until(timeout: Duration, predicate: impl Fn() -> bool) -> bool {
