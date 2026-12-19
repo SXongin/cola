@@ -4375,4 +4375,32 @@ mod tests {
             );
         }
     }
+
+    /// One connected and one failed/disabled computer-use server is reported
+    /// as partial, never as fully available.
+    #[test]
+    fn a_mixed_computer_use_state_is_reported_as_partial() {
+        let caps = SessionCapabilities {
+            servers: vec![
+                server("node_repl", McpServerState::Connected, Some("connected"), None),
+                server(
+                    "cua_repl",
+                    McpServerState::Failed,
+                    Some("failed"),
+                    Some("MCP startup failed: os error 3"),
+                ),
+            ],
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        assert!(
+            text.contains("电脑操作：⚠️ 部分可用")
+                && text.contains("`node_repl` 已连接")
+                && text.contains("`cua_repl` ❌ 连接失败"),
+            "the mixed state is reported without claiming full availability: {text}"
+        );
+        assert!(
+            !text.contains("电脑操作：✅ 可用"),
+            "one failed peer cannot be reported as fully available: {text}"
+        );
+    }
 }
