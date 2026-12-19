@@ -30,9 +30,10 @@ impl TestWsServer {
         Self { listener, addr }
     }
 
-    /// The `ws://` URL to serve from the fake HTTP endpoint route.
+    /// The `ws://` URL to serve from the fake HTTP endpoint route, carrying
+    /// the query parameters Feishu's real endpoint includes.
     pub fn url(&self) -> String {
-        format!("ws://{}", self.addr)
+        format!("ws://{}/?service_id=1234&device_id=test", self.addr)
     }
 
     /// Accept the next client connection (cola dialing in).

@@ -238,8 +238,18 @@ pub(crate) fn pong(request: &Frame) -> Vec<u8> {
 
 /// Build a keepalive ping frame cola sends proactively (mirroring the Lark
 /// SDK's pingLoop) so an idle connection is detected as dead and reconnects.
-pub(crate) fn ping() -> Vec<u8> {
-    encode(&Routing::default(), &[("type", "ping")], b"")
+/// `service_id` must be the one from the WS endpoint URL's `service_id` query
+/// parameter: Feishu routes the frame by it and never answers a ping sent with
+/// service 0, so the pong watchdog would tear down every healthy connection.
+pub(crate) fn ping(service_id: i32) -> Vec<u8> {
+    encode(
+        &Routing {
+            service: service_id,
+            ..Routing::default()
+        },
+        &[("type", "ping")],
+        b"",
+    )
 }
 
 fn encode_varint_field(out: &mut Vec<u8>, field: u32, value: u64) {
@@ -396,9 +406,10 @@ mod tests {
     /// a control frame carrying headers type=ping.
     #[test]
     fn ping_frame_built_for_keepalive() {
-        let ping = ping();
+        let ping = ping(42);
         let parsed = Frame::decode(&ping).expect("ping parses");
         assert_eq!(parsed.routing.method, 0); // FrameTypeControl
+        assert_eq!(parsed.routing.service, 42);
         assert_eq!(parsed.headers.get("type").map(|s| s.as_str()), Some("ping"));
     }
 
