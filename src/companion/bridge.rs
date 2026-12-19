@@ -9,10 +9,12 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub(crate) const DEFAULT_PORT: u16 = 4500;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+const MAX_CONNECTIONS: usize = 32;
 
 pub(crate) fn shared_url(port: u16) -> String {
     format!("ws://127.0.0.1:{port}")
@@ -50,18 +52,48 @@ pub(crate) fn bind(port: u16) -> io::Result<TcpListener> {
 /// Accept loop, separated from [`run`] so bridge tests can use an ephemeral
 /// port and a hermetic Unix listener.
 pub(crate) fn serve_listener(listener: TcpListener, socket: Arc<PathBuf>) {
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(stream) => {
-                let socket = Arc::clone(&socket);
-                std::thread::spawn(move || {
-                    if let Err(error) = proxy(stream, socket.as_path()) {
-                        tracing::debug!("companion bridge connection ended: {error}");
-                    }
-                });
+    let listen_port = listener
+        .local_addr()
+        .map(|address| address.port())
+        .unwrap_or(DEFAULT_PORT);
+    let active = Arc::new(AtomicUsize::new(0));
+    loop {
+        let (stream, peer_address) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tracing::warn!("companion bridge accept failed: {error}");
+                continue;
             }
-            Err(error) => tracing::warn!("companion bridge accept failed: {error}"),
+        };
+        let reserved = active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_CONNECTIONS).then_some(current + 1)
+            })
+            .is_ok();
+        if !reserved {
+            tracing::warn!("companion bridge refusing connection: {MAX_CONNECTIONS} active connections");
+            continue;
         }
+        let socket = Arc::clone(&socket);
+        let active = Arc::clone(&active);
+        std::thread::spawn(move || {
+            let _guard = ActiveConnection(active);
+            if !super::platform::peer_is_current_user(listen_port, peer_address.port()) {
+                tracing::debug!("companion bridge rejected a connection from another user");
+                return;
+            }
+            if let Err(error) = proxy(stream, socket.as_path()) {
+                tracing::debug!("companion bridge connection ended: {error}");
+            }
+        });
+    }
+}
+
+struct ActiveConnection(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

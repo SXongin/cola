@@ -491,7 +491,8 @@ cola companion logs -f
 
 companion 绝不复制或伪造 Desktop 的线程级能力配置/环境变量；能力诊断与订阅
 交接仍由 #1295/#1440/#1441/#1442 跟踪。bridge 是针对未文档化
-`CODEX_APP_SERVER_WS_URL` 覆盖的临时兼容层（#986），且始终只绑定回环。
+`CODEX_APP_SERVER_WS_URL` 覆盖的临时兼容层（#986）：只绑定回环，在 Windows 上
+拒绝其他本地用户进程的连接，并限制并发连接数。
 
 ### `[bridge]` —— 全部可选
 

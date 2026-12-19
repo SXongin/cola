@@ -615,8 +615,9 @@ autostart registration, and clears the shared environment.
 The companion never copies or fabricates Desktop's per-thread capability config
 or environment; capability diagnostics and subscription handoff remain tracked
 by #1295/#1440/#1441/#1442. The bridge is a temporary compatibility shim for
-the undocumented `CODEX_APP_SERVER_WS_URL` override (#986) and stays
-loopback-only.
+the undocumented `CODEX_APP_SERVER_WS_URL` override (#986): it binds loopback
+only, rejects connections from other local users on Windows, and caps concurrent
+connections.
 
 ### `[bridge]` — all optional
 

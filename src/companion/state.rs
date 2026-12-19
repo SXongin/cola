@@ -87,12 +87,13 @@ impl SupervisorLock {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let guard_path = path.with_file_name(format!(
+            "{}.reclaim",
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "companion.lock".to_string())
+        ));
         loop {
-            if let Some(pid) = lock_owner(&path)
-                && !is_live_owner(pid)
-            {
-                let _ = std::fs::remove_file(&path);
-            }
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -105,15 +106,96 @@ impl SupervisorLock {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match lock_owner(&path) {
                     Some(pid) if is_live_owner(pid) => return Ok(None),
-                    Some(_) => {}
-                    None => anyhow::bail!(
-                        "companion supervisor lock {} is malformed; confirm no supervisor is running and delete it",
-                        path.display()
-                    ),
+                    None => {
+                        let fresh_empty = std::fs::metadata(&path).is_ok_and(|meta| {
+                            meta.len() == 0
+                                && meta
+                                    .modified()
+                                    .ok()
+                                    .and_then(|time| time.elapsed().ok())
+                                    .is_some_and(|age| age < Duration::from_secs(5))
+                        });
+                        if fresh_empty {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        anyhow::bail!(
+                            "companion supervisor lock {} is malformed; confirm no supervisor is running and delete it",
+                            path.display()
+                        );
+                    }
+                    Some(_) => {
+                        let _guard = match ReclaimGuard::try_acquire(guard_path.clone()) {
+                            Some(guard) => guard,
+                            None => {
+                                std::thread::sleep(Duration::from_millis(10));
+                                continue;
+                            }
+                        };
+                        if lock_owner(&path).is_some_and(|pid| !is_live_owner(pid)) {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        match std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&path)
+                        {
+                            Ok(mut file) => {
+                                use std::io::Write;
+                                writeln!(file, "{}", std::process::id())?;
+                                return Ok(Some(Self { path }));
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
                 },
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+}
+
+struct ReclaimGuard(PathBuf);
+
+impl ReclaimGuard {
+    fn try_acquire(path: PathBuf) -> Option<Self> {
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Some(Self(path));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = match lock_owner(&path) {
+                        Some(pid) => !crate::process::alive(pid),
+                        None => std::fs::metadata(&path)
+                            .and_then(|meta| meta.modified())
+                            .ok()
+                            .and_then(|modified| modified.elapsed().ok())
+                            .is_some_and(|age| age > Duration::from_secs(5)),
+                    };
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    return None;
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ReclaimGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -207,6 +289,49 @@ mod tests {
         assert_eq!(lock_owner(&path), Some(std::process::id() as i32));
         drop(reclaimed);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn concurrent_stale_reclaim_yields_exactly_one_supervisor() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("companion.lock");
+        std::fs::write(&path, format!("{}\n", i32::MAX - 1)).unwrap();
+        let own = std::process::id() as i32;
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    SupervisorLock::acquire_with(path, |pid| pid == own).unwrap()
+                })
+            })
+            .collect();
+        let locks: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+        assert_eq!(locks.iter().filter(|lock| lock.is_some()).count(), 1);
+        drop(locks);
+        assert!(!dir.path().join("companion.lock.reclaim").exists());
+    }
+
+    #[test]
+    fn a_dead_reclaim_guard_does_not_block_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("companion.lock");
+        std::fs::write(&path, format!("{}\n", i32::MAX - 1)).unwrap();
+        std::fs::write(
+            dir.path().join("companion.lock.reclaim"),
+            format!("{}\n", i32::MAX - 1),
+        )
+        .unwrap();
+        let own = std::process::id() as i32;
+        let lock = SupervisorLock::acquire_with(path, |pid| pid == own)
+            .unwrap()
+            .expect("stale guard reclaimed");
+        assert_eq!(lock_owner(&dir.path().join("companion.lock")), Some(own));
+        drop(lock);
     }
 
     #[test]
