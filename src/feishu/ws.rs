@@ -17,6 +17,28 @@ use tracing::Instrument;
 
 const MAX_RECONNECT_DELAY_SECS: u64 = 30;
 
+/// A control write on the receive loop (ack / pong / card response / client
+/// keepalive ping) must not park the loop forever on a half-dead socket whose
+/// send buffer is full. The timeout surfaces as an error so `event_loop`
+/// reconnects.
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Proactive keepalive interval; a peer pong is the client's proof that the
+/// outbound half of the connection actually reaches Feishu.
+const PING_INTERVAL: Duration = Duration::from_secs(60);
+/// Two ping intervals without a pong tear the connection down even when
+/// inbound heartbeats still reset the read timeout.
+const PING_TIMEOUT: Duration = Duration::from_secs(120);
+/// A silent socket (no inbound frame at all) is caught here; this is the
+/// last-resort bound, while `PING_TIMEOUT` catches a connected-but-blackholed
+/// outbound path sooner.
+const READ_TIMEOUT: Duration = Duration::from_secs(180);
+/// Bound the lazy `bot/v3/info` read so a hung REST request can never stall a
+/// mention-bearing event's handling.
+const BOT_OPEN_ID_TIMEOUT: Duration = Duration::from_secs(3);
+/// The reply sent for an `im.message.receive_v1` replayed past the 5-minute
+/// window instead of dropping it silently.
+const STALE_EVENT_NOTICE: &str = "⚠️ 这条消息到达时已超过 5 分钟，未自动处理。如需处理请重新发送。";
+
 /// Bounded event-id dedupe for Feishu's at-least-once delivery. Capped so the
 /// set cannot grow without bound; on overflow the whole set is cleared — the
 /// 5-minute age filter makes stale ids worthless anyway, and a cleared window
@@ -97,14 +119,21 @@ impl WsState {
                 return cached.clone();
             }
         }
-        match feishu.bot_open_id().await {
-            Ok(id) => {
+        match tokio::time::timeout(BOT_OPEN_ID_TIMEOUT, feishu.bot_open_id()).await {
+            Ok(Ok(id)) => {
                 tracing::info!("bot open_id: {}", id);
                 *self.bot_open_id.lock().await = Some(id.clone());
                 Some(id)
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!("failed to fetch bot open_id, mention handling disabled: {}", e);
+                None
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "fetching bot open_id timed out after {}s, mention handling disabled",
+                    BOT_OPEN_ID_TIMEOUT.as_secs()
+                );
                 None
             }
         }
@@ -292,33 +321,63 @@ async fn deliver_message(
     sink.handle_message(incoming).await;
 }
 
+/// Send one WS message within [`WS_WRITE_TIMEOUT`]. A timed-out write returns
+/// an error so the receive loop exits and `event_loop` reconnects instead of
+/// wedging on a half-dead socket with a full send buffer.
+async fn send_ws_bounded(
+    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    message: tokio_tungstenite::tungstenite::Message,
+    what: &str,
+) -> crate::error::Result<()> {
+    match tokio::time::timeout(WS_WRITE_TIMEOUT, ws.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(crate::error::BridgeError::Feishu(format!(
+            "WS {} send failed: {}",
+            what, e
+        ))),
+        Err(_) => Err(crate::error::BridgeError::Feishu(format!(
+            "WS {} send timed out after {}s",
+            what,
+            WS_WRITE_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
 async fn handle_connection(
     mut ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     sink: &Arc<dyn EventSink>,
     feishu: &Arc<dyn Platform>,
     state: &Arc<WsState>,
 ) -> crate::error::Result<()> {
-    // Proactive keepalive: send a control ping periodically (mirrors the Lark
-    // SDK's pingLoop). Combined with the read timeout below, an idle or half-
-    // dead connection is detected and torn down so event_loop reconnects.
-    const PING_INTERVAL: Duration = Duration::from_secs(60);
-    const READ_TIMEOUT: Duration = Duration::from_secs(180);
-
+    // Proactive keepalive: send a control ping immediately and then
+    // periodically (mirroring the Lark SDK's pingLoop). A peer pong is the
+    // application-level proof the connection is live; an unanswered ping tears
+    // the connection down even while inbound heartbeats keep the read timeout
+    // from firing.
     let mut ping_ticker = tokio::time::interval(PING_INTERVAL);
-    // First tick fires immediately; skip it so we don't ping before the read loop starts.
-    ping_ticker.tick().await;
+    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_pong_at = tokio::time::Instant::now();
+    let mut stream_live = false;
 
     loop {
         tokio::select! {
             _ = ping_ticker.tick() => {
-                if let Err(e) = ws
-                    .send(tokio_tungstenite::tungstenite::Message::Binary(pbbp2::ping().into()))
-                    .await
-                {
-                    tracing::warn!("WS keepalive ping failed: {}", e);
+                let now = tokio::time::Instant::now();
+                let since_pong = now.duration_since(last_pong_at);
+                if since_pong >= PING_TIMEOUT {
+                    tracing::warn!(
+                        "WS keepalive ping unanswered for {}s, reconnecting",
+                        since_pong.as_secs()
+                    );
                     return Err(crate::error::BridgeError::Feishu(format!(
-                        "WS keepalive ping failed: {}", e
+                        "WS keepalive ping unanswered for {}s (connected, no pong)",
+                        since_pong.as_secs()
                     )));
+                }
+                let ping = tokio_tungstenite::tungstenite::Message::Binary(pbbp2::ping().into());
+                if let Err(e) = send_ws_bounded(&mut ws, ping, "keepalive ping").await {
+                    tracing::warn!("WS keepalive ping failed: {}", e);
+                    return Err(e);
                 }
             }
             msg = tokio::time::timeout(READ_TIMEOUT, ws.next()) => {
@@ -339,12 +398,22 @@ async fn handle_connection(
                     }
                     Ok(Some(msg)) => match msg {
                         Ok(tokio_tungstenite::tungstenite::Message::Binary(data)) => {
-                            handle_binary_frame(&data, &mut ws, sink, feishu, state).await?;
+                            let outcome = handle_binary_frame(&data, &mut ws, sink, feishu, state).await?;
+                            let now = tokio::time::Instant::now();
+                            if outcome.peer_pong {
+                                last_pong_at = now;
+                                if !stream_live {
+                                    stream_live = true;
+                                    tracing::info!("WS stream live (peer pong)");
+                                }
+                            } else if outcome.event && !stream_live {
+                                stream_live = true;
+                                tracing::info!("WS stream live (event)");
+                            }
                         }
                         Ok(tokio_tungstenite::tungstenite::Message::Ping(data)) => {
-                            ws.send(tokio_tungstenite::tungstenite::Message::Pong(data))
-                                .await
-                                .map_err(|e| crate::error::BridgeError::Feishu(format!("Pong failed: {}", e)))?;
+                            let pong = tokio_tungstenite::tungstenite::Message::Pong(data);
+                            send_ws_bounded(&mut ws, pong, "protocol pong").await?;
                         }
                         Ok(tokio_tungstenite::tungstenite::Message::Close(_)) => {
                             tracing::info!("WebSocket closed by server");
@@ -368,14 +437,17 @@ async fn handle_connection(
 /// long-connection protocol is at-least-once: an unacked event is re-delivered
 /// forever, and a client that never acks is eventually treated as dead. Same
 /// routing echo as the card response, but the payload data is null.
-async fn send_event_ack(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>, frame: &Frame) {
+async fn send_event_ack(
+    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    frame: &Frame,
+) -> crate::error::Result<()> {
     let ack_bytes = build_event_ack_frame(frame);
-    if let Err(e) = ws
-        .send(tokio_tungstenite::tungstenite::Message::Binary(ack_bytes.into()))
-        .await
-    {
-        tracing::warn!("WS event ack send failed: {}", e);
-    }
+    send_ws_bounded(
+        ws,
+        tokio_tungstenite::tungstenite::Message::Binary(ack_bytes.into()),
+        "event ack",
+    )
+    .await
 }
 
 /// Extract the `event.action.value` from a `card.action.trigger` payload, and
@@ -632,10 +704,19 @@ pub(crate) fn extract_card_action_value(payload: &[u8]) -> Option<serde_json::Va
 pub enum FrameAction {
     /// Answer the server's heartbeat ping with a pong.
     Pong,
-    /// Send the plain event ack (deduped / stale / unparseable / non-message
+    /// The server answered cola's own keepalive ping — the one application
+    /// proof that the outbound half of the connection reaches Feishu.
+    PongReceived,
+    /// Send the plain event ack (deduped / unparseable / non-message
     /// event) — Feishu re-delivers unacked events forever, so even a skipped
     /// event must be acked.
     Ack,
+    /// Ack, log sender + preview, and tell the user the replayed message
+    /// arrived past the 5-minute processing window.
+    StaleMessage {
+        event: Box<MessageReceiveEvent>,
+        age_ms: i64,
+    },
     /// Ack, then dispatch a `im.message.receive_v1` to the bridge.
     Message(Box<MessageReceiveEvent>),
     /// Dispatch a `card.action.trigger`; the ack's payload carries the sink
@@ -655,6 +736,7 @@ fn process_frame(frame: &Frame, seen: &mut DedupeSet) -> FrameAction {
     let msg_type = frame.headers.get("type").map(|s| s.as_str()).unwrap_or("unknown");
     match msg_type {
         "ping" => FrameAction::Pong,
+        "pong" => FrameAction::PongReceived,
         "event" => {
             let payload = &frame.payload;
             // Single typed parse of the event header: type routing first.
@@ -681,8 +763,16 @@ fn process_frame(frame: &Frame, seen: &mut DedupeSet) -> FrameAction {
                     tracing::info!("Deduped event_id={}", &eid[..eid.len().min(30)]);
                     return FrameAction::Ack;
                 }
-                // Skip events older than 5 minutes (Feishu replays old unacked
-                // events after an outage).
+                // One typed parse — never re-parse the raw payload later, so
+                // a stale event can still be logged and answered with its
+                // sender and text preview instead of vanishing.
+                let Ok(event) = serde_json::from_slice::<MessageReceiveEvent>(payload) else {
+                    return FrameAction::Ack;
+                };
+                // Replayed past the 5-minute processing window (Feishu retries
+                // an unacked event ~315s after it was created). Ack it so it
+                // stops re-delivering, but report the drop instead of losing
+                // the user's message silently.
                 let now_ms = jiff::Timestamp::now().as_millisecond();
                 let event_age = v
                     .get("header")
@@ -693,14 +783,12 @@ fn process_frame(frame: &Frame, seen: &mut DedupeSet) -> FrameAction {
                 if let Some(age_ms) = event_age
                     && age_ms > 300_000
                 {
-                    tracing::info!("Skipping old event (age={}s)", age_ms / 1000);
-                    return FrameAction::Ack;
+                    return FrameAction::StaleMessage {
+                        event: Box::new(event),
+                        age_ms,
+                    };
                 }
-                // One typed parse — never re-parse the raw payload later.
-                match serde_json::from_slice::<MessageReceiveEvent>(payload) {
-                    Ok(event) => FrameAction::Message(Box::new(event)),
-                    Err(_) => FrameAction::Ack,
-                }
+                FrameAction::Message(Box::new(event))
             } else if event_type == "card.action.trigger" {
                 match extract_card_action_value(payload) {
                     Some(value) => FrameAction::CardAction(value),
@@ -716,19 +804,163 @@ fn process_frame(frame: &Frame, seen: &mut DedupeSet) -> FrameAction {
     }
 }
 
+/// What one received binary frame proved about the connection's liveness.
+/// `peer_pong` is the answer to cola's own keepalive ping; `event` is any
+/// application event frame (Feishu only pushes those to a live subscription).
+#[derive(Default)]
+struct FrameOutcome {
+    peer_pong: bool,
+    event: bool,
+}
+
+/// A replayed event past the 5-minute processing window is acked but not
+/// dispatched. It must not vanish: log who sent what, then tell the user on
+/// Feishu that the message arrived too late to process.
+fn handle_stale_message(event: MessageReceiveEvent, age_ms: i64, feishu: &Arc<dyn Platform>) {
+    let Some(event_data) = event.event else {
+        return;
+    };
+    let sender = event_data
+        .sender
+        .as_ref()
+        .and_then(|s| s.sender_id.as_ref())
+        .and_then(|i| i.open_id.clone());
+    let Some(msg_data) = event_data.message else {
+        return;
+    };
+    let view = inbound::read_payload(&msg_data.message_type, &msg_data.content);
+    let preview: String = inbound::render(&view, Path::Direct)
+        .text
+        .chars()
+        .take(50)
+        .collect();
+    tracing::warn!(
+        "Skipping old event (age={}s): sender={} chat={} thread={} message_id={} text={}",
+        age_ms / 1000,
+        sender.as_deref().unwrap_or("-"),
+        msg_data.chat_id,
+        msg_data.thread_id.as_deref().unwrap_or("-"),
+        msg_data.message_id,
+        preview
+    );
+    let feishu = feishu.clone();
+    let message_id = msg_data.message_id.clone();
+    tokio::spawn(async move {
+        if let Err(e) = feishu.reply_text(&message_id, STALE_EVENT_NOTICE).await {
+            tracing::warn!("stale message notice failed for {}: {}", message_id, e);
+        }
+    });
+}
+
+/// Spawn the post-ack handling of one `im.message.receive_v1`. Everything
+/// after the ack — including the lazily fetched bot open_id — runs on this
+/// task, so the WS read loop keeps reading heartbeats, new messages and card
+/// actions.
+fn spawn_message_handler(
+    msg_data: crate::feishu::event::MessageData,
+    event_id: Option<String>,
+    sender_open_id: Option<String>,
+    payload: Vec<u8>,
+    sink: Arc<dyn EventSink>,
+    feishu: Arc<dyn Platform>,
+    state: Arc<WsState>,
+) {
+    // ADR-0048: the inbound message path enters its chat/topic span at
+    // receipt. No Session exists yet, so the span carries only those fields —
+    // a lobby message records no topic, its thread id is its chat id — and the
+    // Turn's own span nests under it once a Session is chosen.
+    let span = crate::bridge::span::message(&crate::config::ThreadKey::from_message(
+        &msg_data.chat_id,
+        msg_data.thread_id.as_deref(),
+    ));
+    tokio::spawn(
+        async move {
+            let payload_str = String::from_utf8_lossy(&payload);
+            // ADR-0048: the whole event is a payload dump — DEBUG only. The
+            // receipt line below stays INFO: it is the session trace's
+            // entry point.
+            tracing::debug!(
+                "WS event payload: {}",
+                &payload_str.chars().take(300).collect::<String>()
+            );
+            tracing::info!("WS event: type=im.message.receive_v1");
+
+            let mut view = inbound::read_payload(&msg_data.message_type, &msg_data.content);
+            let bot_id = if msg_data.mentions.is_empty() {
+                String::new()
+            } else {
+                state.bot_open_id(&feishu).await.unwrap_or_default()
+            };
+            // Replace @mention placeholders (`@_user_N`) with real names so the
+            // AI sees who was referenced; the bot's own mention is dropped.
+            // Feishu otherwise leaks opaque `@_user_1` tokens into the prompt.
+            if !msg_data.mentions.is_empty() {
+                if let Some(eid) = event_id.as_deref()
+                    && is_mentioned(&msg_data.mentions, &bot_id)
+                {
+                    tracing::info!("event {} mentions bot", eid);
+                }
+                view.strip_mentions(&msg_data.mentions, &bot_id);
+            }
+            let thread_id = msg_data.thread_id.clone();
+            // The pre-hydration `Direct` render is what the access gate
+            // reads; `deliver_message` replaces it after the one deferred
+            // read (ADR-0131 §1).
+            let text = inbound::render(&view, Path::Direct).text;
+            tracing::info!(
+                "Message: chat={} type={} thread={} text={}",
+                msg_data.chat_id,
+                msg_data.chat_type,
+                thread_id.as_deref().unwrap_or("-"),
+                &text.chars().take(50).collect::<String>()
+            );
+            let msg_id = msg_data.message_id.clone();
+            let chat_id = msg_data.chat_id.clone();
+            let chat_type = msg_data.chat_type.clone();
+            let parent_id = msg_data.parent_id.clone();
+            let mentions = msg_data.mentions.clone();
+            deliver_message(
+                &*sink,
+                &feishu,
+                crate::bridge::IncomingMessage {
+                    message_id: msg_id,
+                    chat_id,
+                    chat_type,
+                    thread_id,
+                    parent_id,
+                    text,
+                    view: Some(view),
+                    images: Vec::new(),
+                    files: Vec::new(),
+                    omitted: Vec::new(),
+                    requester_open_id: sender_open_id,
+                },
+                &mentions,
+                &bot_id,
+            )
+            .await;
+        }
+        .instrument(span),
+    );
+}
+
 async fn handle_binary_frame(
     data: &[u8],
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     sink: &Arc<dyn EventSink>,
     feishu: &Arc<dyn Platform>,
     state: &Arc<WsState>,
-) -> crate::error::Result<()> {
+) -> crate::error::Result<FrameOutcome> {
     let frame = match Frame::decode(data) {
         Some(v) => v,
         None => {
             tracing::warn!("Failed to parse WS binary frame (len={})", data.len());
-            return Ok(());
+            return Ok(FrameOutcome::default());
         }
+    };
+    let mut outcome = FrameOutcome {
+        event: frame.headers.get("type").map(String::as_str) == Some("event"),
+        ..FrameOutcome::default()
     };
 
     let action = {
@@ -742,127 +974,52 @@ async fn handle_binary_frame(
             // Answer the server's keepalive ping so it doesn't consider the
             // connection dead. The Lark SDK sends a pong for every ping.
             let pong_bytes = pbbp2::pong(&frame);
-            if let Err(e) = ws
-                .send(tokio_tungstenite::tungstenite::Message::Binary(pong_bytes.into()))
-                .await
-            {
-                tracing::warn!("WS pong send failed: {}", e);
-            }
+            send_ws_bounded(
+                ws,
+                tokio_tungstenite::tungstenite::Message::Binary(pong_bytes.into()),
+                "pong",
+            )
+            .await?;
         }
-        FrameAction::Ack => send_event_ack(ws, &frame).await,
+        FrameAction::PongReceived => {
+            tracing::debug!("WS pong (keepalive answer)");
+            outcome.peer_pong = true;
+        }
+        FrameAction::Ack => send_event_ack(ws, &frame).await?,
+        FrameAction::StaleMessage { event, age_ms } => {
+            send_event_ack(ws, &frame).await?;
+            handle_stale_message(*event, age_ms, feishu);
+        }
         FrameAction::Message(event) => {
             // Ack EVERY message event first: at-least-once, an unacked event is
             // re-delivered forever and a client that never acks is eventually
             // treated as dead.
-            send_event_ack(ws, &frame).await;
-            let Some(event_data) = event.event else {
-                return Ok(());
-            };
-            let Some(msg_data) = event_data.message else {
-                return Ok(());
-            };
+            send_event_ack(ws, &frame).await?;
             // The Event id only names the bot-mention line below; taken out
             // before `event` is consumed so the handling block can take the
             // event body by value.
             let event_id = event.header.as_ref().and_then(|h| h.event_id.clone());
-            // ADR-0048: the inbound message path enters its chat/topic span at
-            // receipt. No Session exists yet, so the span carries only those
-            // fields — a lobby message records no topic, its thread id is its
-            // chat id — and the Turn's own span nests under it once a Session
-            // is chosen. The background image download runs on the spawned
-            // handler task, which inherits no span, so that task is
-            // instrumented explicitly with the same span.
-            let span = crate::bridge::span::message(&crate::config::ThreadKey::from_message(
-                &msg_data.chat_id,
-                msg_data.thread_id.as_deref(),
-            ));
-            let handler_span = span.clone();
-            async move {
-                let payload = &frame.payload;
-                let payload_str = String::from_utf8_lossy(payload);
-                // ADR-0048: the whole event is a payload dump — DEBUG only. The
-                // receipt line below stays INFO: it is the session trace's
-                // entry point.
-                tracing::debug!(
-                    "WS event payload: {}",
-                    &payload_str.chars().take(300).collect::<String>()
-                );
-                tracing::info!("WS event: type=im.message.receive_v1");
-
-                let mut view = inbound::read_payload(&msg_data.message_type, &msg_data.content);
-                let bot_id = if msg_data.mentions.is_empty() {
-                    String::new()
-                } else {
-                    state.bot_open_id(feishu).await.unwrap_or_default()
-                };
-                // Replace @mention placeholders (`@_user_N`) with real names so the
-                // AI sees who was referenced; the bot's own mention is dropped.
-                // Feishu otherwise leaks opaque `@_user_1` tokens into the prompt.
-                if !msg_data.mentions.is_empty() {
-                    if let Some(eid) = event_id.as_deref()
-                        && is_mentioned(&msg_data.mentions, &bot_id)
-                    {
-                        tracing::info!("event {} mentions bot", eid);
-                    }
-                    view.strip_mentions(&msg_data.mentions, &bot_id);
-                }
-                let thread_id = msg_data.thread_id.clone();
-                // The pre-hydration `Direct` render is what the access gate
-                // reads; `deliver_message` replaces it after the one deferred
-                // read (ADR-0131 §1).
-                let text = inbound::render(&view, Path::Direct).text;
-                // Who sent the message: needed for the group completion notice.
-                let sender_open_id = event_data
-                    .sender
-                    .as_ref()
-                    .and_then(|s| s.sender_id.as_ref())
-                    .and_then(|i| i.open_id.clone());
-                tracing::info!(
-                    "Message: chat={} type={} thread={} text={}",
-                    msg_data.chat_id,
-                    msg_data.chat_type,
-                    thread_id.as_deref().unwrap_or("-"),
-                    &text.chars().take(50).collect::<String>()
-                );
-                // Attachments are downloaded on the spawned task so the WS read
-                // loop keeps reading (heartbeats, new messages, card actions)
-                // while a download is in flight. A ref that cannot be downloaded
-                // is recorded as an omission, never dropped silently (ADR-0076).
-                let msg_id = msg_data.message_id.clone();
-                let chat_id = msg_data.chat_id.clone();
-                let chat_type = msg_data.chat_type.clone();
-                let parent_id = msg_data.parent_id.clone();
-                let sink = sink.clone();
-                let feishu = feishu.clone();
-                let mentions = msg_data.mentions.clone();
-                tokio::spawn(
-                    async move {
-                        deliver_message(
-                            &*sink,
-                            &feishu,
-                            crate::bridge::IncomingMessage {
-                                message_id: msg_id,
-                                chat_id,
-                                chat_type,
-                                thread_id,
-                                parent_id,
-                                text,
-                                view: Some(view),
-                                images: Vec::new(),
-                                files: Vec::new(),
-                                omitted: Vec::new(),
-                                requester_open_id: sender_open_id,
-                            },
-                            &mentions,
-                            &bot_id,
-                        )
-                        .await;
-                    }
-                    .instrument(handler_span),
-                );
-            }
-            .instrument(span)
-            .await;
+            let Some(event_data) = event.event else {
+                return Ok(outcome);
+            };
+            // Who sent the message: needed for the group completion notice.
+            let sender_open_id = event_data
+                .sender
+                .as_ref()
+                .and_then(|s| s.sender_id.as_ref())
+                .and_then(|i| i.open_id.clone());
+            let Some(msg_data) = event_data.message else {
+                return Ok(outcome);
+            };
+            spawn_message_handler(
+                msg_data,
+                event_id,
+                sender_open_id,
+                frame.payload,
+                sink.clone(),
+                feishu.clone(),
+                state.clone(),
+            );
         }
         FrameAction::CardAction(value) => {
             // Ack ALWAYS — even an unparseable card action must be acked,
@@ -919,24 +1076,23 @@ async fn handle_binary_frame(
                     build_response_frame(&frame, Some(&pending))
                 }
             };
-            if let Err(e) = ws
-                .send(tokio_tungstenite::tungstenite::Message::Binary(resp_bytes.into()))
-                .await
-            {
-                tracing::warn!("WS response send failed: {}", e);
-            } else {
-                // ADR-0048: an ack-timing line is noise — DEBUG, while the
-                // "card action:" receipt above (which action was clicked)
-                // stays INFO (state transition).
-                tracing::debug!("Sent card action ack ({}ms)", started.elapsed().as_millis());
-            }
+            send_ws_bounded(
+                ws,
+                tokio_tungstenite::tungstenite::Message::Binary(resp_bytes.into()),
+                "card response",
+            )
+            .await?;
+            // ADR-0048: an ack-timing line is noise — DEBUG, while the
+            // "card action:" receipt above (which action was clicked)
+            // stays INFO (state transition).
+            tracing::debug!("Sent card action ack ({}ms)", started.elapsed().as_millis());
         }
         FrameAction::None => {
             tracing::debug!("WS frame ignored (type={:?})", frame.headers.get("type"));
         }
     }
 
-    Ok(())
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -1976,6 +2132,13 @@ fn process_frame_routes_ping_and_unknown() {
         FrameAction::Pong
     ));
 
+    // The peer's pong answers cola's keepalive ping.
+    let frame = header_frame("pong");
+    assert!(matches!(
+        process_frame(&frame, &mut DedupeSet::new(10)),
+        FrameAction::PongReceived
+    ));
+
     // Unknown type → None (no ack, no dispatch).
     let frame = header_frame("card");
     assert!(matches!(
@@ -2017,10 +2180,19 @@ fn process_frame_dedupes_a_replayed_event_but_acks_it() {
 }
 
 #[test]
-fn process_frame_acks_stale_events_without_dispatch() {
+fn process_frame_routes_stale_events_without_dispatch() {
     let old = jiff::Timestamp::now().as_millisecond() - 400_000;
     let frame = event_frame(&receive_payload("e_old", old));
     let mut seen = DedupeSet::new(10);
+    match process_frame(&frame, &mut seen) {
+        FrameAction::StaleMessage { event, age_ms } => {
+            assert!(age_ms >= 400_000);
+            let msg = event.event.unwrap().message.unwrap();
+            assert_eq!(msg.chat_id, "oc_1");
+        }
+        other => panic!("expected StaleMessage, got {:?}", std::mem::discriminant(&other)),
+    }
+    // A re-delivery of the same stale id is acked without another notice.
     assert!(matches!(process_frame(&frame, &mut seen), FrameAction::Ack));
 }
 
@@ -3659,5 +3831,185 @@ mod transport_tests {
             .expect("listener task did not finish after close")
             .expect("listener task panicked");
         assert!(result.is_ok(), "a clean close should end the loop with Ok");
+    }
+
+    /// An `im.message.receive_v1` payload carrying one @mention, so the receive
+    /// path has to resolve the bot's open_id through REST.
+    fn mention_receive_payload(event_id: &str, create_time_ms: i64) -> Vec<u8> {
+        format!(
+            r#"{{"header":{{"event_id":"{}","event_type":"im.message.receive_v1","create_time":"{}"}},"event":{{"sender":{{"sender_id":{{"open_id":"ou_1"}}}},"message":{{"message_id":"om_mention","chat_id":"oc_1","chat_type":"group","message_type":"text","content":"{{\"text\":\"@_user_1 hi\"}}","mentions":[{{"key":"@_user_1","id":{{"open_id":"ou_test_bot"}},"name":"cola"}}]}}}}}}"#,
+            event_id, create_time_ms
+        )
+        .into_bytes()
+    }
+
+    /// The second incident signature: TCP stays up, inbound heartbeats keep
+    /// resetting the read timeout, but no pong ever answers cola's own ping and
+    /// no event arrives. A live connection must be replaced within two ping
+    /// intervals; the read timeout alone never fires here.
+    #[tokio::test(start_paused = true)]
+    async fn a_connected_socket_whose_pings_go_unanswered_is_replaced() {
+        let rig = rig().await;
+        let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
+        let loop_task = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { event_loop(&sink, &feishu, &state).await }
+        });
+
+        let mut first = rig.ws.accept().await;
+        let mut heartbeats = tokio::time::interval(Duration::from_secs(20));
+        let replaced = tokio::time::timeout(Duration::from_secs(300), async {
+            loop {
+                tokio::select! {
+                    _ = heartbeats.tick() => {
+                        // Server heartbeats arrive, but the server never answers
+                        // the client's ping (outbound is blackholed).
+                        first.send_binary(pbbp2::ping()).await;
+                    }
+                    _ = rig.ws.accept() => return,
+                }
+            }
+        })
+        .await;
+        assert!(
+            replaced.is_ok(),
+            "a socket with inbound heartbeats but no pong was never replaced"
+        );
+        loop_task.abort();
+    }
+
+    /// The first incident's inline REST trap: resolving the bot open_id for a
+    /// mention happens on the receive loop, so one hung `bot/v3/info` request
+    /// stops every later event (and its ack) forever.
+    #[tokio::test]
+    async fn a_hung_bot_info_read_does_not_stall_later_events() {
+        let rig = rig().await;
+        serve_token(&rig);
+        rig.http
+            .route_async_dynamic("GET", "/open-apis/bot/v3/info", |_| async {
+                std::future::pending::<crate::test_http::DynamicResponse>().await
+            });
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+        let listener = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { connect_and_listen(&sink, &feishu, &state).await }
+        });
+
+        let mut socket = rig.ws.accept().await;
+        let now = jiff::Timestamp::now().as_millisecond();
+        socket
+            .send_binary(event_bytes(&mention_receive_payload("e_mention", now)))
+            .await;
+        let first_ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await)
+            .expect("mention event ack decodes");
+        let first_ack_json: serde_json::Value = serde_json::from_slice(&first_ack.payload).unwrap();
+        assert_eq!(first_ack_json["code"], 200);
+
+        // The loop must keep reading/acking/dispatching the next event even
+        // though the mention's bot-info read is still hung.
+        socket
+            .send_binary(event_bytes(&topic_receive_payload("e_after", now)))
+            .await;
+        let ack = Frame::decode(&socket.next_binary(Duration::from_secs(2)).await)
+            .expect("the event after the hung bot-info read must still be acked");
+        let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+        assert_eq!(ack_json["code"], 200);
+        wait_for_texts(&recorder, 1).await;
+        assert!(
+            recorder.texts.lock().await.iter().any(|text| text == "hi"),
+            "the later message must still reach the sink"
+        );
+
+        socket.close().await;
+        let result = tokio::time::timeout(Duration::from_secs(5), listener)
+            .await
+            .expect("listener task did not finish after close")
+            .expect("listener task panicked");
+        assert!(result.is_ok(), "a clean close should end the loop with Ok");
+    }
+
+    /// A replayed event older than the 5-minute cutoff must not vanish: the log
+    /// names who sent what, and the user is told it was too late to process.
+    #[tokio::test]
+    async fn a_stale_replayed_message_is_logged_and_answered() {
+        let rig = rig().await;
+        serve_token(&rig);
+        rig.http.route(
+            "POST",
+            "/open-apis/im/v1/messages/om_1/reply",
+            200,
+            r#"{"code":0,"msg":"ok","data":{"message_id":"om_notice"}}"#,
+        );
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+
+        let (_, logs) = crate::bridge::test_support::capture_logs(async {
+            let listener = tokio::spawn({
+                let sink = Arc::clone(&sink);
+                let feishu = Arc::clone(&rig.feishu);
+                let state = Arc::clone(&rig.state);
+                async move { connect_and_listen(&sink, &feishu, &state).await }
+            });
+            let mut socket = rig.ws.accept().await;
+            let stale_ms = jiff::Timestamp::now().as_millisecond() - 315_000;
+            socket
+                .send_binary(event_bytes(&receive_payload("e_stale", stale_ms)))
+                .await;
+            let ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await)
+                .expect("stale event ack decodes");
+            let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+            assert_eq!(ack_json["code"], 200);
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if rig
+                        .http
+                        .requests()
+                        .iter()
+                        .any(|request| request.path.ends_with("/om_1/reply"))
+                    {
+                        return;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the stale message must be answered on Feishu");
+            sleep(Duration::from_millis(20)).await;
+            assert!(
+                recorder.texts.lock().await.is_empty(),
+                "a stale event must not be dispatched as a fresh prompt"
+            );
+
+            socket.close().await;
+            let result = tokio::time::timeout(Duration::from_secs(5), listener)
+                .await
+                .expect("listener task did not finish after close")
+                .expect("listener task panicked");
+            assert!(result.is_ok(), "a clean close should end the loop with Ok");
+        })
+        .await;
+
+        let skipped = crate::bridge::test_support::line_with(&logs, "Skipping old event");
+        assert!(
+            skipped.contains("sender=ou_1") && skipped.contains("chat=oc_1") && skipped.contains("hi"),
+            "the stale-event log must name the sender, chat and text preview: {skipped}"
+        );
+        let reply = rig
+            .http
+            .requests()
+            .into_iter()
+            .find(|request| request.path.ends_with("/om_1/reply"))
+            .expect("reply request");
+        assert!(
+            reply.body.contains("超过 5 分钟") && reply.body.contains("重新发送"),
+            "the reply must tell the user the message was too late: {}",
+            reply.body
+        );
     }
 }
