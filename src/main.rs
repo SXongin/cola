@@ -4,6 +4,7 @@ mod autostart;
 mod backend;
 mod bridge;
 mod codex;
+mod companion;
 mod completions;
 mod config;
 mod error;
@@ -158,6 +159,11 @@ enum Subcommand {
     Config {
         #[command(subcommand)]
         action: config::ConfigAction,
+    },
+    /// Supervise the shared Codex Desktop setup on this machine (#1048).
+    Companion {
+        #[command(subcommand)]
+        action: companion::CompanionAction,
     },
     /// Print a shell completion script to stdout, or install it into the
     /// shell's completion directory with `--install`.
@@ -798,6 +804,10 @@ pub(crate) fn stop_running_cola(assume_yes: bool) -> anyhow::Result<StopOutcome>
         .filter(|_| !assume_yes && std::io::stdin().is_terminal())
         .map(confirm_stop)
         .transpose()?;
+    if confirm == Some(false) {
+        return Ok(StopOutcome::Declined);
+    }
+    crate::companion::stop_runtime()?;
     stop_running_cola_at(&lock, confirm, autostart::supervisor_stop_command().as_deref())
 }
 
@@ -1731,6 +1741,9 @@ async fn main() -> anyhow::Result<()> {
     // singleton lock — handle it before any of that machinery.
     if let Some(Subcommand::Autostart { action }) = cli.subcommand {
         return autostart::run(action);
+    }
+    if let Some(Subcommand::Companion { action }) = cli.subcommand {
+        return companion::run(action, cli.config.as_deref()).await;
     }
     // Self-update is the same: no config, no log file, no lock (it may even run
     // to fix a bot whose config is broken). It prints its own progress.

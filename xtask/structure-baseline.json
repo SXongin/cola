@@ -1199,6 +1199,30 @@
       "count": 7
     },
     {
+      "path": "src/companion/bridge.rs",
+      "count": 1
+    },
+    {
+      "path": "src/companion/mod.rs",
+      "count": 1
+    },
+    {
+      "path": "src/companion/platform.rs",
+      "count": 1
+    },
+    {
+      "path": "src/companion/state.rs",
+      "count": 1
+    },
+    {
+      "path": "src/companion/supervise.rs",
+      "count": 1
+    },
+    {
+      "path": "src/companion/topology.rs",
+      "count": 1
+    },
+    {
       "path": "src/completions.rs",
       "count": 1
     },

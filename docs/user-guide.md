@@ -24,6 +24,10 @@ All runtime state defaults to `~/.cola/`:
 | `access.json` | Access List (the Host; ADR-0035) | `[bridge] access_file` |
 | `cola.lock` | singleton lock (one cola per machine) | — |
 | `restart-notify.json` | restart announcement bookkeeping | — |
+| `companion.log` | companion supervisor log (daily rotation) | — |
+| `companion.json` | companion transport mode (`shared` / `standalone`) | — |
+| `companion.lock` | companion supervisor singleton lock | — |
+| `companion-bridge.pid` | loopback bridge PID for stop/repair | — |
 
 Every durable state sidecar carries a format `version` (the lock, log and
 one-shot restart bookkeeping do not). Records keyed by a Session also
@@ -76,9 +80,11 @@ binary is unsigned, so clear Gatekeeper's quarantine flag after extracting:
 **Windows.** Prefer `%LOCALAPPDATA%\Programs\cola` over `%USERPROFILE%\bin`:
 `AppData\Local` is user-writable and **not roamed**, unlike `AppData\Roaming`
 (which would sync a binary through a domain roaming profile), and `Programs\`
-is the convention per-user apps use. Extract `cola.exe`, add the directory to
-your user `PATH` (Settings → System → About → Advanced system settings →
-Environment Variables), and reopen the terminal.
+is the convention per-user apps use. Extract `cola.exe` and `cola-companion.exe`
+into the same directory, add the directory to your user `PATH` (Settings →
+System → About → Advanced system settings → Environment Variables), and reopen
+the terminal. The companion entry is a no-console launcher used by autostart;
+keep it next to `cola.exe`.
 
 **crates.io.** With Rust tooling you can install from
 [crates.io](https://crates.io/crates/colark): `cargo binstall colark` (needs
@@ -577,6 +583,39 @@ survives an app update unverified: revalidate the relay and the switch after
 upgrading the desktop app or Codex. #986 tracks the evidence and the current
 status.
 
+### Shared Codex companion (Windows)
+
+`cola companion` owns the shared Windows setup without a shortcut or a
+user-maintained script:
+
+```bash
+cola companion status
+cola companion doctor
+cola companion mode shared      # default: Desktop attaches through the bridge
+cola companion mode standalone  # debug: Desktop keeps its embedded server
+cola companion repair           # run one supervision pass now
+cola companion desktop          # launch Desktop with the active mode
+cola companion logs -f
+```
+
+`cola autostart enable` registers `cola-companion.exe` in `HKCU\...\Run`,
+starts the hidden supervisor immediately, and keeps it at later sign-ins. The
+supervisor starts the official `codex app-server daemon`, the loopback-only
+bridge on `127.0.0.1:4500`, and cola; it restarts failed components with
+bounded backoff, and maintains `CODEX_APP_SERVER_WS_URL` in the user
+environment for shared mode (removing it for standalone mode). `cola companion
+status` prints the mode and topology; `cola companion doctor` exits non-zero on
+a drifted mode environment, a missing daemon/bridge/cola, an embedded Desktop
+app-server, or a listener exposed beyond loopback, naming the remedy.
+`cola companion uninstall --yes` stops the companion and cola, removes the
+autostart registration, and clears the shared environment.
+
+The companion never copies or fabricates Desktop's per-thread capability config
+or environment; capability diagnostics and subscription handoff remain tracked
+by #1295/#1440/#1441/#1442. The bridge is a temporary compatibility shim for
+the undocumented `CODEX_APP_SERVER_WS_URL` override (#986) and stays
+loopback-only.
+
 ### `[bridge]` — all optional
 
 ```toml
@@ -893,7 +932,11 @@ itself (Lazy Start handles the OpenCode server), so no flags are needed:
   `loginctl enable-linger $USER` (printed as a hint) so the service runs without
   a logged-in desktop session.
 - **macOS**: writes and loads a LaunchAgent (`~/Library/LaunchAgents/com.cola.bot.plist`).
-- **Windows**: writes an `HKCU\...\Run` registry value.
+- **Windows**: writes an `HKCU\...\Run` registry value for the sibling
+  `cola-companion.exe` (falling back to `cola.exe` when absent), starts the
+  hidden companion supervisor immediately, and supervises cola plus the Codex
+  daemon/bridge lifecycle (#1048, #1257). `cola autostart status` names both the
+  registration and whether the supervisor is running.
 
 `cola autostart disable` stops the running instance and removes the registration
 (see [Stop](#stop)); `cola autostart status` shows whether it is installed.
@@ -905,7 +948,7 @@ itself (Lazy Start handles the OpenCode server), so no flags are needed:
 
 ## Stop
 
-`cola stop` stops the running cola instance and nothing else:
+`cola stop` stops the running cola instance; when a companion supervisor is running it stops that supervisor and its bridge first so cola is not revived:
 
 - It goes through the platform **supervisor** first (systemd `stop` / launchd
   `bootout`) when an autostart registration is installed — a LaunchAgent with

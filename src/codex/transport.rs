@@ -721,6 +721,11 @@ async fn spawn_proxy(binary: &Path, socket: &Path) -> Result<(ChildIo, Child)> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     // A failure here is a configuration fault (a binary the OS cannot start),
     // never evidence that the daemon vanished: it deliberately has its own
     // variant so the attach path cannot turn it into `Unreachable`.

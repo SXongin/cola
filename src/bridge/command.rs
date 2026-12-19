@@ -1049,12 +1049,14 @@ fn restart_spawn_command(exe: &std::path::Path, args: &[String]) -> std::process
     // successor. `DETACHED_PROCESS` is deliberately NOT set (unlike
     // `spawn_detached`, which nulls stdio): it would take the console away from
     // a successor that keeps the inherited handles, i.e. the log redirect this
-    // path promises.
+    // path promises. `CREATE_NO_WINDOW` keeps a hidden parent's successor
+    // windowless without touching those handles (#1348).
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     command
 }

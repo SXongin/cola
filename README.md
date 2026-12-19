@@ -67,9 +67,11 @@ own binary in place, which a root-owned path like `/usr/local/bin` would block:
 - **macOS**: the binary is unsigned — clear the quarantine flag after
   extracting (`xattr -d com.apple.quarantine ~/.local/bin/cola`). There is no
   Intel build; Intel users must build from source.
-- **Windows**: extract `cola.exe`, add the install directory to your user
-  `PATH` (via the Environment Variables dialog), then reopen the terminal.
-  `AppData\Local` is user-writable and not roamed, unlike `AppData\Roaming`.
+- **Windows**: extract `cola.exe` and `cola-companion.exe` together, add the
+  install directory to your user `PATH` (via the Environment Variables dialog),
+  then reopen the terminal. `AppData\Local` is user-writable and not roamed,
+  unlike `AppData\Roaming`; the no-console `cola-companion.exe` is what the
+  companion supervisor registers (see the user guide's *Shared Codex companion*).
 
 Or install with Rust tooling: `cargo binstall colark` fetches the prebuilt
 release asset (no compile), while `cargo install colark` (edition 2024) builds
@@ -150,7 +152,8 @@ needs — including a real turn on a Codex app-server daemon, which may cost
 provider tokens and is skipped with `--no-turn-check`), `cola logs [-f]`,
 `cola restart`, `cola claim reset`, `cola config path|show|validate`, and
 `cola completions <shell>` (add `--install` to write the script into your
-shell's completion directory).
+shell's completion directory). On Windows, `cola companion status|doctor|mode|repair|logs`
+supervises and diagnoses the shared Codex Desktop setup.
 
 ### 3. Keep it running
 
@@ -165,8 +168,10 @@ Two instances cannot share the bot — cola takes a singleton lock — so stop t
 one first. macOS starts the supervised instance immediately; on Linux the unit
 is only enabled, so `systemctl --user start cola` hands over now (otherwise it
 comes up at your next login), and a headless machine also needs
-`loginctl enable-linger $USER`. **Windows** uses an `HKCU\...\Run` value, which
-takes effect at the next sign-in.
+`loginctl enable-linger $USER`. **Windows** registers `cola-companion.exe` in
+`HKCU\...\Run`, starts the no-console companion supervisor hidden right away,
+and keeps it at the next sign-in; the supervisor starts and restarts the Codex
+daemon, loopback bridge, and cola itself.
 
 `cola autostart disable` stops the instance and removes the registration;
 `cola stop` stops it but keeps it. Enable it **after** installing both cola and

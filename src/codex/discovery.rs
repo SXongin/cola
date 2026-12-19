@@ -1155,6 +1155,11 @@ async fn run_cli(
         .env("CODEX_HOME", &environment.home)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(kill_on_drop);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     match tokio::time::timeout(timeout, command.output()).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => Err(CodexError::Daemon(format!(

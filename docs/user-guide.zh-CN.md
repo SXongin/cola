@@ -23,6 +23,10 @@
 | `access.json` | 访问名单（机主；ADR-0035） | `[bridge] access_file` |
 | `cola.lock` | 单实例锁（每台机器只能有一个 cola） | — |
 | `restart-notify.json` | 重启通知记账 | — |
+| `companion.log` | companion supervisor 日志（按日轮转） | — |
+| `companion.json` | companion 传输模式（`shared` / `standalone`） | — |
+| `companion.lock` | companion supervisor 单实例锁 | — |
+| `companion-bridge.pid` | 供 stop/repair 回收的回环 bridge PID | — |
 
 每个持久状态附属文件都带有格式 `version`（锁、日志与一次性重启记账除外）。以会话为键的记录还会标明所属的 **agent client**，因此两个客户端的会话可以共存于同一个文件。旧版本写出的文件按版本 0 读取，归入 `default` 客户端，并且只重写一次；来自**更新**版本的文件会被拒绝读取，而不是误读。因此，重命名 `[clients.<id>]` 的 id 属于**状态迁移**而非配置修改：必须把旧 id 下的记录重新键控，否则重命名后的客户端将看不到它们（ADR-0091）。
 
@@ -50,7 +54,7 @@
 
     xattr -d com.apple.quarantine ~/.local/bin/cola
 
-**Windows。** 建议选择 `%LOCALAPPDATA%\Programs\cola` 而不是 `%USERPROFILE%\bin`：`AppData\Local` 用户可写且**不参与漫游**，不同于 `AppData\Roaming`（后者会把二进制通过域漫游配置文件同步）；而 `Programs\` 是每用户应用惯用的目录。解压 `cola.exe`，把该目录加入用户 `PATH`（设置 → 系统 → 关于 → 高级系统设置 → 环境变量），然后重开终端。
+**Windows。** 建议选择 `%LOCALAPPDATA%\Programs\cola` 而不是 `%USERPROFILE%\bin`：`AppData\Local` 用户可写且**不参与漫游**，不同于 `AppData\Roaming`（后者会把二进制通过域漫游配置文件同步）；而 `Programs\` 是每用户应用惯用的目录。把 `cola.exe` 与 `cola-companion.exe` 解压到同一个目录，把该目录加入用户 `PATH`（设置 → 系统 → 关于 → 高级系统设置 → 环境变量），然后重开终端。companion 入口是自动启动使用的无控制台启动器，请把它与 `cola.exe` 放在一起。
 
 **crates.io。** 有 Rust 工具链时可以从 [crates.io](https://crates.io/crates/colark) 安装：`cargo binstall colark`（需要 [cargo-binstall](https://github.com/cargo-bins/cargo-binstall)）会下载对应平台的预编译 Release 二进制——无需编译；`cargo install colark` 则从源码构建。两种方式得到的二进制都叫 `cola`。源码构建需要 C 编译器与链接器——TLS 栈会构建 AWS-LC；在 Windows 上还需要 NASM（或设置 `AWS_LC_SYS_PREBUILT_NASM=1`）；不需要系统 OpenSSL。在精简的 Linux 镜像上，请安装 `ca-certificates`，以便飞书 WebSocket 握手能验证服务器。在没有预编译资产的平台上（Linux aarch64、Intel macOS），binstall 会回退为从源码编译；`cargo install colark` 直接走这条路。由 cargo 跟踪的二进制（binstall 安装也会写入 cargo 的安装记录）通过 cargo 更新，而不是 cola 的自更新——见[自更新](#自更新)。
 
@@ -460,6 +464,34 @@ runtime：cola 是其中一个连接，桌面端必须是另一个。这是
 两个环境变量都未文档化、可能变更，升级桌面端或 Codex 后都需要重新验证中继和
 开关；证据与当前状态由 #986 跟踪。
 
+### 共享 Codex companion（Windows）
+
+`cola companion` 无需快捷方式或手写脚本即可托管 Windows 共享拓扑：
+
+```bash
+cola companion status
+cola companion doctor
+cola companion mode shared      # 默认：Desktop 通过 bridge 连接共享 daemon
+cola companion mode standalone  # 调试：Desktop 使用自己的内嵌服务器
+cola companion repair           # 立即执行一轮监督
+cola companion desktop          # 以当前模式启动 Desktop
+cola companion logs -f
+```
+
+`cola autostart enable` 会在 `HKCU\...\Run` 注册 `cola-companion.exe`，立即以
+隐藏方式启动 supervisor，并在以后的登录中继续启动它。supervisor 启动官方
+`codex app-server daemon`、只监听回环的 `127.0.0.1:4500` bridge 和 cola，以有界
+退避重启失败组件，并在 shared 模式下维护用户环境变量
+`CODEX_APP_SERVER_WS_URL`（standalone 模式下移除它）。`cola companion status`
+打印模式与拓扑；`cola companion doctor` 在模式环境变量漂移、daemon/bridge/cola
+缺失、Desktop 仍使用内嵌 app-server，或监听暴露到非回环地址时以非零码退出并
+给出修复建议。`cola companion uninstall --yes` 会停止 companion 与 cola、移除
+自启动注册并清除共享环境变量。
+
+companion 绝不复制或伪造 Desktop 的线程级能力配置/环境变量；能力诊断与订阅
+交接仍由 #1295/#1440/#1441/#1442 跟踪。bridge 是针对未文档化
+`CODEX_APP_SERVER_WS_URL` 覆盖的临时兼容层（#986），且始终只绑定回环。
+
 ### `[bridge]` —— 全部可选
 
 ```toml
@@ -721,7 +753,10 @@ true`（OpenCode 自己的设置）会让 cola 跳过启动 service；此时它�
   会话时也能运行。
 - **macOS**：写入并加载 LaunchAgent
   （`~/Library/LaunchAgents/com.cola.bot.plist`）。
-- **Windows**：写入一个 `HKCU\...\Run` 注册表值。
+- **Windows**：为同目录的 `cola-companion.exe` 写入 `HKCU\...\Run` 注册表值
+  （缺失时退回 `cola.exe`），立即以隐藏方式启动 companion supervisor，并监督
+  cola 与 Codex daemon/bridge 生命周期（#1048、#1257）。`cola autostart status`
+  会同时列出注册项与 supervisor 是否在运行。
 
 `cola autostart disable` 停止正在运行的实例并移除注册（见[停止](#停止)）；
 `cola autostart status` 显示是否已安装。
@@ -732,7 +767,7 @@ true`（OpenCode 自己的设置）会让 cola 跳过启动 service；此时它�
 
 ## 停止
 
-`cola stop` 只停止正在运行的 cola 实例，不碰其他任何东西：
+`cola stop` 停止正在运行的 cola 实例；若有 companion supervisor 在运行，会先停止它及其 bridge，避免 cola 被重新拉起：
 
 - 已安装自动启动注册时，它先经平台的**监督程序**（systemd `stop` / launchd
   `bootout`）——否则带 `KeepAlive` 的 LaunchAgent 会把直接杀掉的进程重新

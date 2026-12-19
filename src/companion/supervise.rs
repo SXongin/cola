@@ -1,0 +1,347 @@
+//! The companion supervisor: keeps the Codex daemon, loopback bridge, cola,
+//! and the Desktop transport mode alive with bounded restart backoff.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use crate::config::{self, ClientKind, Config};
+use crate::state::StateLayout;
+
+use super::bridge;
+use super::platform;
+use super::state::{self, Mode, SupervisorLock};
+use super::topology;
+
+const BASE_BACKOFF: Duration = Duration::from_secs(5);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const READY_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+const KEY_ENV: &str = "环境变量";
+const KEY_DAEMON: &str = "Codex daemon";
+const KEY_BRIDGE: &str = "Bridge";
+const KEY_COLA: &str = "Cola";
+const KEY_DESKTOP: &str = "Desktop";
+
+#[derive(Default)]
+struct RetryState {
+    failures: u32,
+    next_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Memo {
+    last: HashMap<&'static str, String>,
+    retry: HashMap<&'static str, RetryState>,
+}
+
+impl Memo {
+    fn may_attempt(&self, key: &'static str, force: bool) -> bool {
+        if force {
+            return true;
+        }
+        self.retry
+            .get(key)
+            .and_then(|state| state.next_at)
+            .is_none_or(|next| Instant::now() >= next)
+    }
+
+    fn record(&mut self, key: &'static str, result: Result<String, String>) {
+        let (line, ok) = match result {
+            Ok(detail) => (detail, true),
+            Err(error) => (format!("失败：{error}"), false),
+        };
+        if self.last.get(key).map(String::as_str) != Some(line.as_str()) {
+            if ok {
+                tracing::info!("companion {key}: {line}");
+            } else {
+                tracing::warn!("companion {key}: {line}");
+            }
+            self.last.insert(key, line);
+        }
+        let retry = self.retry.entry(key).or_default();
+        if ok {
+            retry.failures = 0;
+            retry.next_at = None;
+        } else {
+            retry.failures = retry.failures.saturating_add(1);
+            let delay = state::backoff_delay(retry.failures, BASE_BACKOFF, MAX_BACKOFF);
+            retry.next_at = Some(Instant::now() + delay);
+        }
+    }
+
+    fn note_ok(&mut self, key: &'static str, detail: String) {
+        if self.last.get(key).map(String::as_str) != Some(detail.as_str()) {
+            tracing::info!("companion {key}: {detail}");
+            self.last.insert(key, detail);
+        }
+    }
+}
+
+/// Run until killed. Holds the companion singleton lock so a duplicate
+/// launcher exits quietly.
+pub(crate) async fn run(config: Option<&str>, interval: Duration) -> anyhow::Result<()> {
+    let layout = StateLayout::default();
+    let Some(_lock) = SupervisorLock::acquire(layout.companion_lock())? else {
+        tracing::info!("companion supervisor is already running; exiting duplicate");
+        return Ok(());
+    };
+    tracing::info!(
+        "companion supervisor started (pid {}, {})",
+        std::process::id(),
+        crate::version::display_version()
+    );
+    let interval = interval.max(Duration::from_secs(1));
+    let mut memo = Memo::default();
+    loop {
+        cycle(config, &mut memo, false).await;
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// One forced pass for `cola companion repair`.
+pub(crate) async fn repair(config: Option<&str>) -> anyhow::Result<()> {
+    let mut memo = Memo::default();
+    cycle(config, &mut memo, true).await;
+    for key in [KEY_ENV, KEY_DAEMON, KEY_BRIDGE, KEY_COLA, KEY_DESKTOP] {
+        if let Some(line) = memo.last.get(key) {
+            println!("{key}: {line}");
+        }
+    }
+    Ok(())
+}
+
+async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
+    let layout = StateLayout::default();
+    let config_path = config::resolve_path_from_env(config);
+    let loaded = config_path.as_deref().map(config::load);
+    let cfg = match &loaded {
+        Some(Ok(cfg)) => Some(cfg),
+        _ => None,
+    };
+    let codex = active_is_codex(cfg);
+    let mode = state::load_mode(&layout);
+    let port = bridge::DEFAULT_PORT;
+
+    if codex {
+        let action = platform::env_action(mode, port);
+        let observation = platform::read_managed_env(&action);
+        let current = topology::env_status(mode, &action, observation);
+        match current.state.as_str() {
+            "applied" | "unsupported" => {
+                memo.record(KEY_ENV, Ok(current.detail));
+            }
+            _ if memo.may_attempt(KEY_ENV, force) => {
+                let result = platform::apply_env(&action).map(|_| match &action {
+                    platform::EnvAction::Unsupported => {
+                        format!("当前平台不管理 Desktop 共享环境变量（mode = {}）", mode.as_str())
+                    }
+                    platform::EnvAction::Set { name, value } => format!("{name}={value}"),
+                    platform::EnvAction::Unset { name } => {
+                        format!("{name} 未设置（standalone 模式）")
+                    }
+                });
+                memo.record(KEY_ENV, result.map_err(|error| error.to_string()));
+            }
+            _ => {}
+        }
+        if memo.may_attempt(KEY_DAEMON, force) {
+            memo.record(KEY_DAEMON, ensure_daemon().await);
+        }
+        if memo.may_attempt(KEY_BRIDGE, force) {
+            memo.record(KEY_BRIDGE, ensure_bridge(port));
+        }
+    } else {
+        memo.note_ok(KEY_ENV, "当前客户端不是 Codex，跳过".to_string());
+        memo.note_ok(KEY_DAEMON, "当前客户端不是 Codex，跳过".to_string());
+        memo.note_ok(KEY_BRIDGE, "当前客户端不是 Codex，跳过".to_string());
+        memo.note_ok(KEY_DESKTOP, "当前客户端不是 Codex，跳过".to_string());
+    }
+
+    if memo.may_attempt(KEY_COLA, force) {
+        memo.record(KEY_COLA, ensure_cola(config_path.as_deref()));
+    }
+
+    if codex {
+        let topology = platform::desktop_topology(port);
+        let detail = if mode == Mode::Shared && !topology.embedded.is_empty() {
+            format!(
+                "ChatGPT Desktop 正在使用内嵌 app-server（{}）——完全退出后运行 `cola companion desktop`",
+                topology
+                    .embedded
+                    .iter()
+                    .map(|child| format!("PID {}", child.pid))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            )
+        } else {
+            topology::desktop_detail(mode, &topology, port)
+        };
+        memo.note_ok(KEY_DESKTOP, detail);
+    }
+}
+
+fn active_is_codex(cfg: Option<&Config>) -> bool {
+    cfg.and_then(|cfg| cfg.active_client().ok())
+        .is_some_and(|active| active.kind == ClientKind::Codex)
+}
+
+async fn ensure_daemon() -> Result<String, String> {
+    let environment = crate::codex::discovery::Environment::from_env()
+        .map_err(|error| format!("CODEX_HOME 环境无效：{error}"))?;
+    let discovery = crate::codex::discovery::discover(&environment)
+        .await
+        .map_err(|error| error.to_string())?;
+    match discovery.daemon {
+        crate::codex::discovery::DaemonState::Running(daemon) => {
+            let version = daemon
+                .info
+                .as_ref()
+                .and_then(|info| info.app_server_version.as_deref())
+                .map(|version| format!("（app-server {version}）"))
+                .unwrap_or_default();
+            Ok(format!("运行中：{}{version}", daemon.socket.display()))
+        }
+        crate::codex::discovery::DaemonState::Absent { evidence } => {
+            let started = crate::codex::discovery::start(&environment)
+                .await
+                .map_err(|error| format!("{evidence}；启动失败：{error}"))?;
+            Ok(format!("已启动：{}", started.daemon.socket.display()))
+        }
+    }
+}
+
+fn ensure_bridge(port: u16) -> Result<String, String> {
+    if bridge::listening(port) {
+        return Ok(format!("127.0.0.1:{port} 已在监听"));
+    }
+    let exe =
+        crate::update::current_exe_path().map_err(|error| format!("无法定位 cola 可执行文件：{error}"))?;
+    let args = vec![
+        "companion".to_string(),
+        "bridge".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ];
+    let mut envs = Vec::new();
+    if let Ok(environment) = crate::codex::discovery::Environment::from_env() {
+        envs.push(("CODEX_HOME", environment.home.display().to_string()));
+    }
+    platform::spawn_hidden(&exe, &args, &envs, None).map_err(|error| format!("启动 bridge 失败：{error}"))?;
+    wait_until(READY_TIMEOUT, || bridge::listening(port))
+        .then(|| format!("已启动：127.0.0.1:{port}"))
+        .ok_or_else(|| {
+            format!(
+                "bridge 在 {} 秒内未监听 127.0.0.1:{port}",
+                READY_TIMEOUT.as_secs()
+            )
+        })
+}
+
+fn ensure_cola(config_path: Option<&Path>) -> Result<String, String> {
+    if let crate::LockState::Held(pid) = crate::lock_state() {
+        return Ok(format!("运行中 (PID {pid})"));
+    }
+    let exe =
+        crate::update::current_exe_path().map_err(|error| format!("无法定位 cola 可执行文件：{error}"))?;
+    let args: Vec<String> = config_path
+        .map(|path| vec!["--config".to_string(), path.display().to_string()])
+        .unwrap_or_default();
+    platform::spawn_hidden(&exe, &args, &[], None).map_err(|error| format!("启动 cola 失败：{error}"))?;
+    wait_until(READY_TIMEOUT, || {
+        matches!(crate::lock_state(), crate::LockState::Held(_))
+    })
+    .then(|| "已启动".to_string())
+    .ok_or_else(|| format!("cola 在 {} 秒内未取得单例锁", READY_TIMEOUT.as_secs()))
+}
+
+fn wait_until(timeout: Duration, predicate: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Stop the companion supervisor and bridge (if any). `cola stop` /
+/// `autostart disable` call this before stopping cola so the supervisor does
+/// not revive it.
+pub(crate) fn stop_runtime() -> anyhow::Result<()> {
+    let layout = StateLayout::default();
+    if let Some(pid) = state::supervisor_pid(&layout) {
+        platform::terminate(pid)?;
+        if !platform::wait_dead(pid, STOP_TIMEOUT) {
+            let _ = crate::process::force_kill(pid);
+            if !platform::wait_dead(pid, STOP_TIMEOUT) {
+                anyhow::bail!("companion supervisor (PID {pid}) 未能停止");
+            }
+        }
+        let _ = std::fs::remove_file(layout.companion_lock());
+        println!("已停止 companion supervisor (PID {pid})");
+    }
+    if let Some(pid) = stop_bridge(&layout)? {
+        println!("已停止 companion bridge (PID {pid})");
+    }
+    Ok(())
+}
+
+fn stop_bridge(layout: &StateLayout) -> anyhow::Result<Option<i32>> {
+    let path = layout.companion_bridge_pid();
+    let Some(pid) = state::lock_owner(&path) else {
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        return Ok(None);
+    };
+    if !crate::process::alive(pid) || !is_bridge_process(pid) {
+        let _ = std::fs::remove_file(&path);
+        return Ok(None);
+    }
+    platform::terminate(pid)?;
+    if !platform::wait_dead(pid, STOP_TIMEOUT) {
+        let _ = crate::process::force_kill(pid);
+        if !platform::wait_dead(pid, STOP_TIMEOUT) {
+            anyhow::bail!("companion bridge (PID {pid}) 未能停止");
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(Some(pid))
+}
+
+fn is_bridge_process(pid: i32) -> bool {
+    let cmd = crate::process::cmd(pid).unwrap_or_default();
+    cmd.iter().any(|arg| arg == "companion") && cmd.iter().any(|arg| arg == "bridge")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_gates_a_failed_component_until_its_retry_time() {
+        let mut memo = Memo::default();
+        assert!(memo.may_attempt(KEY_BRIDGE, false));
+        memo.record(KEY_BRIDGE, Err("bind failed".to_string()));
+        assert!(!memo.may_attempt(KEY_BRIDGE, false));
+        assert!(memo.may_attempt(KEY_BRIDGE, true));
+        let retry = memo.retry.get(KEY_BRIDGE).unwrap();
+        assert_eq!(retry.failures, 1);
+        assert!(retry.next_at.is_some());
+    }
+
+    #[test]
+    fn success_resets_the_retry_state() {
+        let mut memo = Memo::default();
+        memo.record(KEY_COLA, Err("not running".to_string()));
+        memo.record(KEY_COLA, Ok("running".to_string()));
+        let retry = memo.retry.get(KEY_COLA).unwrap();
+        assert_eq!(retry.failures, 0);
+        assert!(retry.next_at.is_none());
+    }
+}

@@ -1,0 +1,775 @@
+//! Operating-system edges the companion owns: user environment for the
+//! Desktop transport, codex process topology, and hidden process spawning.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use serde::Serialize;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+use super::state::Mode;
+
+#[cfg(any(windows, target_os = "macos"))]
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(windows)]
+const ENV_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(windows)]
+const DESKTOP_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostPlatform {
+    Windows,
+    Macos,
+    Other,
+}
+
+pub(crate) fn host_platform() -> HostPlatform {
+    if cfg!(windows) {
+        HostPlatform::Windows
+    } else if cfg!(target_os = "macos") {
+        HostPlatform::Macos
+    } else {
+        HostPlatform::Other
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EnvAction {
+    Set { name: &'static str, value: String },
+    Unset { name: &'static str },
+    Unsupported,
+}
+
+/// The Desktop transport variable for a platform and mode. Windows points
+/// Desktop at the loopback bridge; macOS enables the bundle's local-daemon
+/// branch; other platforms are not managed in this phase.
+pub(crate) fn env_action_for(platform: HostPlatform, mode: Mode, port: u16) -> EnvAction {
+    match (platform, mode) {
+        (HostPlatform::Windows, Mode::Shared) => EnvAction::Set {
+            name: "CODEX_APP_SERVER_WS_URL",
+            value: super::bridge::shared_url(port),
+        },
+        (HostPlatform::Windows, Mode::Standalone) => EnvAction::Unset {
+            name: "CODEX_APP_SERVER_WS_URL",
+        },
+        (HostPlatform::Macos, Mode::Shared) => EnvAction::Set {
+            name: "CODEX_APP_SERVER_USE_LOCAL_DAEMON",
+            value: "1".to_string(),
+        },
+        (HostPlatform::Macos, Mode::Standalone) => EnvAction::Unset {
+            name: "CODEX_APP_SERVER_USE_LOCAL_DAEMON",
+        },
+        (HostPlatform::Other, _) => EnvAction::Unsupported,
+    }
+}
+
+pub(crate) fn env_action(mode: Mode, port: u16) -> EnvAction {
+    env_action_for(host_platform(), mode, port)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) enum EnvObservation {
+    Value(String),
+    Absent,
+    Unavailable(String),
+    Unsupported,
+}
+
+pub(crate) fn read_managed_env(action: &EnvAction) -> EnvObservation {
+    match action {
+        EnvAction::Unsupported => EnvObservation::Unsupported,
+        EnvAction::Set { name, .. } | EnvAction::Unset { name } => {
+            #[cfg(windows)]
+            {
+                windows_read_env(name)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                macos_read_env(name)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                let _ = name;
+                EnvObservation::Unsupported
+            }
+        }
+    }
+}
+
+pub(crate) fn apply_env(action: &EnvAction) -> anyhow::Result<()> {
+    match action {
+        EnvAction::Unsupported => Ok(()),
+        EnvAction::Set { name, value } => {
+            #[cfg(windows)]
+            {
+                windows_set_env(name, value)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                macos_set_env(name, value)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                let _ = (name, value);
+                Ok(())
+            }
+        }
+        EnvAction::Unset { name } => {
+            #[cfg(windows)]
+            {
+                windows_unset_env(name)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                macos_unset_env(name)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                let _ = name;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn parse_reg_sz(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find(|line| line.contains("REG_SZ"))
+        .and_then(|line| line.split_once("REG_SZ"))
+        .map(|(_, value)| value.trim().to_string())
+}
+
+#[cfg(windows)]
+fn windows_read_env(name: &str) -> EnvObservation {
+    let key = r"HKCU\Environment";
+    let Some(output) =
+        crate::process::output_with_deadline("reg", &["query", key, "/v", name], QUERY_TIMEOUT)
+    else {
+        return EnvObservation::Unavailable("`reg query` timed out or could not run".to_string());
+    };
+    if !output.status.success() {
+        return EnvObservation::Absent;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    match parse_reg_sz(&text) {
+        Some(value) if value.is_empty() => EnvObservation::Absent,
+        Some(value) => EnvObservation::Value(value),
+        None => EnvObservation::Unavailable("`reg query` printed no REG_SZ value".to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn windows_set_env(name: &str, value: &str) -> anyhow::Result<()> {
+    let script = format!(
+        "[Environment]::SetEnvironmentVariable('{}', '{}', 'User')",
+        name.replace('\'', "''"),
+        value.replace('\'', "''")
+    );
+    run_powershell(&["-NoProfile", "-NonInteractive", "-Command", &script])
+}
+
+#[cfg(windows)]
+fn windows_unset_env(name: &str) -> anyhow::Result<()> {
+    let script = format!(
+        "[Environment]::SetEnvironmentVariable('{}', $null, 'User')",
+        name.replace('\'', "''")
+    );
+    run_powershell(&["-NoProfile", "-NonInteractive", "-Command", &script])
+}
+
+#[cfg(windows)]
+fn run_powershell(args: &[&str]) -> anyhow::Result<()> {
+    for program in ["powershell.exe", "pwsh.exe"] {
+        if let Some(output) = crate::process::output_with_deadline(program, args, ENV_WRITE_TIMEOUT) {
+            anyhow::ensure!(
+                output.status.success(),
+                "`{program}` failed to update the user environment"
+            );
+            return Ok(());
+        }
+    }
+    anyhow::bail!("neither powershell.exe nor pwsh.exe could update the user environment")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_read_env(name: &str) -> EnvObservation {
+    let Some(output) = crate::process::output_with_deadline("launchctl", &["getenv", name], QUERY_TIMEOUT)
+    else {
+        return EnvObservation::Unavailable("`launchctl getenv` timed out or could not run".to_string());
+    };
+    if !output.status.success() {
+        return EnvObservation::Absent;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if value.is_empty() {
+        EnvObservation::Absent
+    } else {
+        EnvObservation::Value(value)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_set_env(name: &str, value: &str) -> anyhow::Result<()> {
+    let output = crate::process::output_with_deadline("launchctl", &["setenv", name, value], QUERY_TIMEOUT)
+        .ok_or_else(|| anyhow::anyhow!("`launchctl setenv` timed out or could not run"))?;
+    anyhow::ensure!(output.status.success(), "`launchctl setenv` failed");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_unset_env(name: &str) -> anyhow::Result<()> {
+    let output = crate::process::output_with_deadline("launchctl", &["unsetenv", name], QUERY_TIMEOUT)
+        .ok_or_else(|| anyhow::anyhow!("`launchctl unsetenv` timed out or could not run"))?;
+    anyhow::ensure!(output.status.success(), "`launchctl unsetenv` failed");
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessView {
+    pub pid: i32,
+    pub parent: Option<i32>,
+    pub name: String,
+    pub exe: Option<PathBuf>,
+    pub cmd: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct DesktopProcess {
+    pub pid: i32,
+    pub name: String,
+    pub exe: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct EmbeddedChild {
+    pub pid: i32,
+    pub parent: i32,
+    pub cmd: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct DesktopTopology {
+    pub processes: Vec<DesktopProcess>,
+    pub embedded: Vec<EmbeddedChild>,
+    pub connections: Option<Vec<i32>>,
+    pub attached: Option<bool>,
+}
+
+pub(crate) fn desktop_topology(port: u16) -> DesktopTopology {
+    let processes = process_views();
+    let connections = bridge_connection_pids(port);
+    desktop_topology_from(&processes, connections)
+}
+
+/// Pure projection of the process table and bridge connections, so Desktop
+/// classification is tested without spawning real apps.
+pub(crate) fn desktop_topology_from(
+    processes: &[ProcessView],
+    connections: Option<Vec<i32>>,
+) -> DesktopTopology {
+    let desktop: Vec<&ProcessView> = processes
+        .iter()
+        .filter(|process| is_chatgpt_process(process))
+        .collect();
+    let desktop_pids: HashSet<i32> = desktop.iter().map(|process| process.pid).collect();
+    let parent_of: std::collections::HashMap<i32, Option<i32>> = processes
+        .iter()
+        .map(|process| (process.pid, process.parent))
+        .collect();
+    let mut embedded: Vec<EmbeddedChild> = processes
+        .iter()
+        .filter(|process| is_embedded_codex(process, &desktop_pids, &parent_of))
+        .map(|process| EmbeddedChild {
+            pid: process.pid,
+            parent: process.parent.unwrap_or_default(),
+            cmd: process.cmd.join(" "),
+        })
+        .collect();
+    embedded.sort_by_key(|child| child.pid);
+    let connections = connections.map(|mut pids| {
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    });
+    let attached = connections.as_ref().and_then(|pids| {
+        if desktop.is_empty() {
+            None
+        } else {
+            Some(pids.iter().any(|pid| desktop_pids.contains(pid)))
+        }
+    });
+    let mut processes: Vec<DesktopProcess> = desktop
+        .into_iter()
+        .map(|process| DesktopProcess {
+            pid: process.pid,
+            name: process.name.clone(),
+            exe: process.exe.as_ref().map(|path| path.display().to_string()),
+        })
+        .collect();
+    processes.sort_by_key(|process| process.pid);
+    DesktopTopology {
+        processes,
+        embedded,
+        connections,
+        attached,
+    }
+}
+
+fn process_views() -> Vec<ProcessView> {
+    let Ok(mut system) = System::new() else {
+        return Vec::new();
+    };
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always),
+    );
+    system
+        .processes()
+        .values()
+        .map(|process| ProcessView {
+            pid: process.pid().as_u32() as i32,
+            parent: process.parent().map(|parent| parent.as_u32() as i32),
+            name: process.name().to_string_lossy().into_owned(),
+            exe: process.exe().map(Path::to_path_buf),
+            cmd: process
+                .cmd()
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect(),
+        })
+        .collect()
+}
+
+fn is_chatgpt_process(process: &ProcessView) -> bool {
+    let name = process.name.to_ascii_lowercase();
+    if name.starts_with("chatgpt") {
+        return true;
+    }
+    process.exe.as_ref().is_some_and(|exe| {
+        exe.file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase().starts_with("chatgpt"))
+            .unwrap_or(false)
+    })
+}
+
+fn is_embedded_codex(
+    process: &ProcessView,
+    desktop_pids: &HashSet<i32>,
+    parent_of: &std::collections::HashMap<i32, Option<i32>>,
+) -> bool {
+    if process
+        .cmd
+        .iter()
+        .all(|arg| !arg.eq_ignore_ascii_case("app-server"))
+    {
+        return false;
+    }
+    let binary = process
+        .exe
+        .as_ref()
+        .map(|exe| exe.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| process.name.to_ascii_lowercase());
+    if !binary.contains("codex")
+        && !process
+            .cmd
+            .iter()
+            .any(|arg| arg.to_ascii_lowercase().contains("codex"))
+    {
+        return false;
+    }
+    let mut current = process.parent;
+    for _ in 0..8 {
+        let Some(pid) = current else {
+            return false;
+        };
+        if desktop_pids.contains(&pid) {
+            return true;
+        }
+        current = parent_of.get(&pid).copied().flatten();
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+fn endpoint_port(address: &str) -> Option<u16> {
+    address.rsplit_once(':')?.1.parse().ok()
+}
+
+#[cfg(any(windows, test))]
+fn endpoint_host(address: &str) -> &str {
+    address.rsplit_once(':').map(|(host, _)| host).unwrap_or(address)
+}
+
+#[cfg(any(windows, test))]
+fn parse_netstat_established(output: &str, port: u16) -> Vec<i32> {
+    let mut pids = Vec::new();
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 5 || !fields[0].to_ascii_lowercase().starts_with("tcp") {
+            continue;
+        }
+        let local = fields[1];
+        let foreign = fields[2];
+        let state = fields[3];
+        if !state.eq_ignore_ascii_case("ESTABLISHED") {
+            continue;
+        }
+        let touches = endpoint_port(local) == Some(port) || endpoint_port(foreign) == Some(port);
+        if !touches {
+            continue;
+        }
+        if let Ok(pid) = fields[fields.len() - 1].parse::<i32>()
+            && pid > 0
+        {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+#[cfg(any(windows, test))]
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    trimmed == "::1" || trimmed.starts_with("127.")
+}
+
+#[cfg(any(windows, test))]
+fn parse_netstat_exposed(output: &str, port: u16) -> bool {
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4 || !fields[0].to_ascii_lowercase().starts_with("tcp") {
+            continue;
+        }
+        if endpoint_port(fields[1]) != Some(port) {
+            continue;
+        }
+        let state = fields[3];
+        if !state.eq_ignore_ascii_case("LISTENING") {
+            continue;
+        }
+        let host = endpoint_host(fields[1]);
+        if !is_loopback_host(host) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn netstat_tcp() -> Option<String> {
+    let output = crate::process::output_with_deadline("netstat", &["-ano"], QUERY_TIMEOUT)?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(windows)]
+fn bridge_connection_pids(port: u16) -> Option<Vec<i32>> {
+    Some(parse_netstat_established(&netstat_tcp()?, port))
+}
+
+#[cfg(not(windows))]
+fn bridge_connection_pids(_port: u16) -> Option<Vec<i32>> {
+    None
+}
+
+/// Whether a listener is bound beyond loopback on `port`, when the platform
+/// exposes a query for it (`None` = unknown).
+#[cfg(windows)]
+pub(crate) fn exposes_beyond_loopback(port: u16) -> Option<bool> {
+    Some(parse_netstat_exposed(&netstat_tcp()?, port))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn exposes_beyond_loopback(_port: u16) -> Option<bool> {
+    None
+}
+
+/// Launch ChatGPT Desktop with the transport env for `mode`. Windows only in
+/// Phase 1; returns an actionable error rather than silently doing nothing.
+pub(crate) fn launch_desktop(standalone: bool, port: u16) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        if let Some(running) = process_views()
+            .into_iter()
+            .find(|process| is_chatgpt_process(process))
+        {
+            anyhow::bail!(
+                "ChatGPT Desktop 已在运行 (PID {})；请完全退出（含托盘/助手进程）后再运行 `cola companion desktop`",
+                running.pid
+            );
+        }
+        let exe = desktop_executable()?;
+        let mut command = Command::new(&exe);
+        if let Some(parent) = exe.parent() {
+            command.current_dir(parent);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if standalone {
+            command.env_remove("CODEX_APP_SERVER_WS_URL");
+        } else {
+            command.env("CODEX_APP_SERVER_WS_URL", super::bridge::shared_url(port));
+        }
+        command
+            .spawn()
+            .map_err(|error| anyhow::anyhow!("cannot launch ChatGPT Desktop ({}): {error}", exe.display()))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (standalone, port);
+        anyhow::bail!(
+            "`cola companion desktop` currently supports Windows only; on macOS set CODEX_APP_SERVER_USE_LOCAL_DAEMON=1 and reopen ChatGPT"
+        )
+    }
+}
+
+#[cfg(windows)]
+fn desktop_executable() -> anyhow::Result<PathBuf> {
+    if let Some(exe) = process_views()
+        .iter()
+        .filter(|process| is_chatgpt_process(process))
+        .find_map(|process| process.exe.clone().filter(|path| path.is_file()))
+    {
+        return Ok(exe);
+    }
+    let output = crate::process::output_with_deadline(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation",
+        ],
+        DESKTOP_QUERY_TIMEOUT,
+    )
+    .ok_or_else(|| anyhow::anyhow!("querying ChatGPT Desktop install path timed out"))?;
+    let location = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    anyhow::ensure!(
+        output.status.success() && !location.is_empty(),
+        "ChatGPT Desktop (OpenAI.Codex) is not installed"
+    );
+    let exe = PathBuf::from(location).join("app").join("ChatGPT.exe");
+    anyhow::ensure!(
+        exe.is_file(),
+        "ChatGPT Desktop executable is missing: {}",
+        exe.display()
+    );
+    Ok(exe)
+}
+
+/// Spawn a background helper hidden from the console on Windows / its own
+/// process group on Unix. Used for the supervisor, bridge, and cola itself.
+pub(crate) fn spawn_hidden(
+    program: &Path,
+    args: &[String],
+    envs: &[(&str, String)],
+    cwd: Option<&Path>,
+) -> std::io::Result<()> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    // Reap on exit so repeated bridge/cola restarts do not leave zombies on Unix.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Kill a companion-owned helper PID (bridge or supervisor). Identity is
+/// checked by the caller's command-line predicate before this is called.
+pub(crate) fn terminate(pid: i32) -> anyhow::Result<()> {
+    crate::process::terminate(pid)
+}
+
+/// Wait until `pid` is gone or `timeout` expires.
+pub(crate) fn wait_dead(pid: i32, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !crate::process::alive(pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn process(pid: i32, parent: Option<i32>, name: &str, exe: &str, cmd: &[&str]) -> ProcessView {
+        ProcessView {
+            pid,
+            parent,
+            name: name.to_string(),
+            exe: Some(PathBuf::from(exe)),
+            cmd: cmd.iter().map(|argument| argument.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn transport_env_differs_by_platform_and_mode() {
+        assert_eq!(
+            env_action_for(HostPlatform::Windows, Mode::Shared, 4500),
+            EnvAction::Set {
+                name: "CODEX_APP_SERVER_WS_URL",
+                value: "ws://127.0.0.1:4500".to_string()
+            }
+        );
+        assert_eq!(
+            env_action_for(HostPlatform::Windows, Mode::Standalone, 4500),
+            EnvAction::Unset {
+                name: "CODEX_APP_SERVER_WS_URL"
+            }
+        );
+        assert_eq!(
+            env_action_for(HostPlatform::Macos, Mode::Shared, 4500),
+            EnvAction::Set {
+                name: "CODEX_APP_SERVER_USE_LOCAL_DAEMON",
+                value: "1".to_string()
+            }
+        );
+        assert_eq!(
+            env_action_for(HostPlatform::Other, Mode::Shared, 4500),
+            EnvAction::Unsupported
+        );
+    }
+
+    #[test]
+    fn reg_sz_value_is_trimmed_and_read_back() {
+        let output = "\r\nHKEY_CURRENT_USER\\Environment\r\n    CODEX_APP_SERVER_WS_URL    REG_SZ    ws://127.0.0.1:4500\r\n";
+        assert_eq!(parse_reg_sz(output).as_deref(), Some("ws://127.0.0.1:4500"));
+    }
+
+    #[test]
+    fn desktop_topology_finds_an_embedded_child_and_bridge_connection() {
+        let processes = vec![
+            process(10, None, "ChatGPT.exe", r"C:\Apps\ChatGPT.exe", &["ChatGPT.exe"]),
+            process(
+                11,
+                Some(10),
+                "codex.exe",
+                r"C:\Apps\codex.exe",
+                &["codex.exe", "app-server"],
+            ),
+            process(
+                12,
+                None,
+                "explorer.exe",
+                r"C:\Windows\explorer.exe",
+                &["explorer.exe"],
+            ),
+        ];
+        let topology = desktop_topology_from(&processes, Some(vec![10, 12]));
+        assert_eq!(topology.processes.len(), 1);
+        assert_eq!(topology.embedded.len(), 1);
+        assert_eq!(topology.embedded[0].pid, 11);
+        assert_eq!(topology.attached, Some(true));
+
+        let without_connection = desktop_topology_from(&processes, Some(vec![12]));
+        assert_eq!(without_connection.attached, Some(false));
+    }
+
+    #[test]
+    fn an_embedded_codex_below_a_chatgpt_helper_is_still_detected() {
+        let processes = vec![
+            process(10, None, "ChatGPT.exe", r"C:\Apps\ChatGPT.exe", &["ChatGPT.exe"]),
+            process(
+                11,
+                Some(10),
+                "ChatGPT Helper.exe",
+                r"C:\Apps\Helper.exe",
+                &["Helper"],
+            ),
+            process(
+                12,
+                Some(11),
+                "codex.exe",
+                r"C:\Apps\codex.exe",
+                &["codex.exe", "app-server"],
+            ),
+            process(
+                20,
+                None,
+                "codex.exe",
+                r"C:\Tools\codex.exe",
+                &["codex.exe", "app-server"],
+            ),
+        ];
+        let topology = desktop_topology_from(&processes, None);
+        assert_eq!(
+            topology
+                .embedded
+                .iter()
+                .map(|child| child.pid)
+                .collect::<Vec<_>>(),
+            vec![12]
+        );
+        assert_eq!(topology.attached, None);
+    }
+
+    #[test]
+    fn netstat_established_pids_match_only_the_bridge_port() {
+        let output = "\
+  TCP    127.0.0.1:51234    127.0.0.1:4500    ESTABLISHED    412
+  TCP    127.0.0.1:4500     127.0.0.1:51234   ESTABLISHED    99
+  TCP    127.0.0.1:50000    127.0.0.1:4501    ESTABLISHED    77
+  TCP    127.0.0.1:4500     0.0.0.0:0         LISTENING      55
+  TCPv6  [::]:4500          [::]:0            LISTENING      56
+";
+        assert_eq!(parse_netstat_established(output, 4500), vec![99, 412]);
+    }
+
+    #[test]
+    fn netstat_exposure_flags_a_non_loopback_listener_only() {
+        let loopback = "  TCP    127.0.0.1:4500    0.0.0.0:0    LISTENING    9\n";
+        let alias = "  TCP    127.0.0.2:4500    0.0.0.0:0    LISTENING    9\n";
+        let wildcard = "  TCP    0.0.0.0:4500      0.0.0.0:0    LISTENING    9\n";
+        let v6_wild = "  TCPv6  [::]:4500       [::]:0       LISTENING    9\n";
+        assert!(!parse_netstat_exposed(loopback, 4500));
+        assert!(!parse_netstat_exposed(alias, 4500));
+        assert!(parse_netstat_exposed(wildcard, 4500));
+        assert!(parse_netstat_exposed(v6_wild, 4500));
+        assert!(!parse_netstat_exposed(wildcard, 4501));
+    }
+}
