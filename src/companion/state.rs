@@ -46,18 +46,29 @@ pub(crate) fn load_mode(layout: &StateLayout) -> anyhow::Result<Mode> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Mode::default()),
         Err(error) => return Err(error.into()),
     };
-    let Ok(file) = serde_json::from_str::<CompanionFile>(&raw) else {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return Ok(Mode::default());
     };
-    if file.version > STATE_FORMAT_VERSION {
+    let version = match value.get("version") {
+        None => 0,
+        Some(version) => version.as_u64().ok_or_else(|| {
+            anyhow::anyhow!("{} 的 version 字段不是非负整数，拒绝读取或覆盖", path.display())
+        })?,
+    };
+    if version > u64::from(STATE_FORMAT_VERSION) {
         anyhow::bail!(
             "{} 的格式版本 {} 高于当前支持的版本 {}，拒绝读取或覆盖",
             path.display(),
-            file.version,
+            version,
             STATE_FORMAT_VERSION
         );
     }
-    Ok(file.mode.unwrap_or_default())
+    let mode = match value.get("mode").and_then(|mode| mode.as_str()) {
+        Some("standalone") => Mode::Standalone,
+        Some("shared") => Mode::Shared,
+        _ => Mode::default(),
+    };
+    Ok(mode)
 }
 
 /// Persist the mode and return the previous one. The write is a temp-file
@@ -303,7 +314,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let layout = StateLayout::for_home(home.path());
         std::fs::create_dir_all(home.path().join(".cola")).unwrap();
-        let original = r#"{"version":99,"mode":"standalone","future_field":true}"#;
+        let original = r#"{"version":99,"mode":"future-mode","future_field":true}"#;
         std::fs::write(layout.companion_state(), original).unwrap();
 
         assert!(load_mode(&layout).is_err());

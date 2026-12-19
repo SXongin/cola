@@ -310,8 +310,10 @@ fn ensure_bridge(port: u16, layout: &StateLayout) -> Result<String, String> {
         )
     })
     .then(|| match platform::bridge_listener(port, &pid_file) {
-        platform::BridgeListener::Owned(pid) => format!("已启动 (PID {pid})：127.0.0.1:{port}"),
-        _ => format!("已启动：127.0.0.1:{port}"),
+        platform::BridgeListener::Owned(pid) => {
+            format!("端口原先未监听，已启动 (PID {pid})：127.0.0.1:{port}")
+        }
+        _ => format!("端口原先未监听，已启动：127.0.0.1:{port}"),
     })
     .ok_or_else(|| {
         format!(
@@ -322,10 +324,17 @@ fn ensure_bridge(port: u16, layout: &StateLayout) -> Result<String, String> {
 }
 
 fn ensure_cola(config_path: Option<&Path>, layout: &StateLayout) -> Result<String, String> {
-    if let crate::LockState::Held(pid) = crate::lock_state() {
+    let previous = crate::lock_state();
+    if let crate::LockState::Held(pid) = previous {
         let _ = std::fs::remove_file(layout.companion_cola_pid());
         return Ok(format!("运行中 (PID {pid})"));
     }
+    let reason = match previous {
+        crate::LockState::Stale(pid) => format!("旧实例 PID {pid} 已退出"),
+        crate::LockState::Foreign(pid) => format!("单例锁指向外来进程 PID {pid}"),
+        crate::LockState::Malformed => "单例锁文件损坏".to_string(),
+        _ => "未运行".to_string(),
+    };
     let pid_file = layout.companion_cola_pid();
     if let Some(pid) = state::lock_owner(&pid_file) {
         if crate::process::alive(pid) && crate::is_cola_process(pid) {
@@ -347,8 +356,8 @@ fn ensure_cola(config_path: Option<&Path>, layout: &StateLayout) -> Result<Strin
     }) {
         let _ = std::fs::remove_file(&pid_file);
         match crate::lock_state() {
-            crate::LockState::Held(pid) => Ok(format!("已启动 (PID {pid})")),
-            _ => Ok("已启动".to_string()),
+            crate::LockState::Held(pid) => Ok(format!("已启动 (PID {pid})，原因：{reason}")),
+            _ => Ok(format!("已启动，原因：{reason}")),
         }
     } else {
         Err(format!("cola 在 {} 秒内未取得单例锁", READY_TIMEOUT.as_secs()))
@@ -376,6 +385,7 @@ pub(crate) fn stop_runtime() -> anyhow::Result<()> {
 }
 
 fn stop_runtime_at(layout: &StateLayout) -> anyhow::Result<()> {
+    let had_supervisor = state::supervisor_pid(layout).is_some();
     if let Some(pid) = state::supervisor_pid(layout) {
         stop_pid(pid, "companion supervisor")?;
         let _ = std::fs::remove_file(layout.companion_lock());
@@ -386,6 +396,22 @@ fn stop_runtime_at(layout: &StateLayout) -> anyhow::Result<()> {
     }
     if let Some(pid) = stop_spawned_cola(layout)? {
         println!("已停止 companion 启动的 cola (PID {pid})");
+    }
+    let initial = platform::marked_helper_pids();
+    if had_supervisor || !initial.is_empty() {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            for pid in platform::marked_helper_pids() {
+                if crate::process::alive(pid) {
+                    stop_pid(pid, "companion helper")?;
+                    println!("已停止 companion helper (PID {pid})");
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     Ok(())
 }
@@ -474,6 +500,7 @@ mod tests {
         command
             .args(["-c", script])
             .args(extra)
+            .env(platform::SUPERVISOR_ENV, std::process::id().to_string())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -498,6 +525,7 @@ mod tests {
         let link = home.path().join("cola");
         let mut supervisor = spawn_fake_named(&link, "read _line", &["companion", "run"]);
         let mut cola = spawn_fake_named(&link, "read _line", &[]);
+        let _ = platform::marked_helper_pids(); // settle sysinfo visibility in this process
         std::fs::create_dir_all(home.path().join(".cola")).unwrap();
         std::fs::write(layout.companion_lock(), format!("{}\n", supervisor.id())).unwrap();
         for _ in 0..200 {
@@ -507,14 +535,22 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(state::supervisor_pid(&layout), Some(supervisor.id() as i32));
-        std::fs::write(layout.companion_cola_pid(), format!("{}\n", cola.id())).unwrap();
         for _ in 0..200 {
-            if crate::is_cola_process(cola.id() as i32) {
+            if crate::is_cola_process(cola.id() as i32)
+                && platform::marked_helper_pids().contains(&(cola.id() as i32))
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(crate::is_cola_process(cola.id() as i32));
+        assert!(
+            platform::marked_helper_pids().contains(&(cola.id() as i32)),
+            "spawned cola is visible only through the supervisor marker before its pid file"
+        );
+        assert!(
+            !layout.companion_cola_pid().exists(),
+            "no companion-cola.pid was written yet"
+        );
 
         stop_runtime_at(&layout).expect("stop companion runtime");
 

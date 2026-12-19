@@ -1,5 +1,9 @@
 # Server ownership: yield + lazy start + autostart
 
+> **Amended by ADR-0136**: on Windows the autostart launcher is the sibling
+> `cola-companion.exe` supervisor instead of `cola` directly; the Linux systemd
+> unit and macOS LaunchAgent still launch `cola` directly.
+
 > **Amended by ADR-0128**: the restart command is now the neutral
 > `/restart-runtime` (with `/restart-opencode` a hidden alias) and it plans
 > before it acts. The ownership rule and Lazy Start below are unchanged, and a
