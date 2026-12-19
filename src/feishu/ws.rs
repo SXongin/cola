@@ -43,6 +43,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(180);
 /// Bound the lazy `bot/v3/info` read so a hung REST request can never stall a
 /// mention-bearing event's handling.
 const BOT_OPEN_ID_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bound each chat's ordered pre-processing backlog; a full queue tears the
+/// connection down (the unacked event is forgotten from dedupe and Feishu
+/// replays it) instead of retaining unbounded payloads.
+const MESSAGE_QUEUE_CAP: usize = 64;
 /// Bound the best-effort notice sent for a replayed stale message so a hung
 /// REST request cannot leave one pending task per replay.
 const STALE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -80,6 +84,12 @@ impl DedupeSet {
         false
     }
 
+    /// Forget an id whose dispatch could not be queued, so the replayed event
+    /// is not treated as a duplicate after the reconnect.
+    pub fn remove(&mut self, id: &str) {
+        self.events.remove(id);
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.events.len()
@@ -105,6 +115,7 @@ pub struct WsState {
     card_ack_budget: Duration,
     bot_open_id_timeout: Duration,
     stale_reply_timeout: Duration,
+    message_queue_cap: usize,
 }
 
 impl WsState {
@@ -121,6 +132,14 @@ impl WsState {
             card_ack_budget,
             bot_open_id_timeout: BOT_OPEN_ID_TIMEOUT,
             stale_reply_timeout: STALE_REPLY_TIMEOUT,
+            message_queue_cap: MESSAGE_QUEUE_CAP,
+        }
+    }
+
+    /// Forget a dedupe entry whose dispatch could not be queued.
+    async fn forget_event_id(&self, event_id: Option<&str>) {
+        if let Some(id) = event_id {
+            self.seen_event_ids.lock().await.remove(id);
         }
     }
 
@@ -481,7 +500,7 @@ async fn handle_next_frame(
     feishu: &Arc<dyn Platform>,
     state: &Arc<WsState>,
     liveness: &mut ConnectionLiveness,
-    message_queues: &mut HashMap<String, mpsc::UnboundedSender<MessageJob>>,
+    message_queues: &mut HashMap<String, mpsc::Sender<MessageJob>>,
 ) -> crate::error::Result<ConnectionStep> {
     let msg = match msg {
         Err(_) => {
@@ -560,7 +579,7 @@ async fn handle_connection(
         }
         Ok::<(), crate::error::BridgeError>(())
     });
-    let mut message_queues: HashMap<String, mpsc::UnboundedSender<MessageJob>> = HashMap::new();
+    let mut message_queues: HashMap<String, mpsc::Sender<MessageJob>> = HashMap::new();
 
     let result = async {
         loop {
@@ -985,6 +1004,11 @@ fn handle_stale_message(
         return;
     };
     let view = inbound::read_payload(&msg_data.message_type, &msg_data.content);
+    // ADR-0131 §3: a system notice is not user content and must not trigger a
+    // reply, even when it is a stale replay.
+    if view.origin == inbound::Origin::Ignored {
+        return;
+    }
     let preview: String = inbound::render(&view, Path::Direct)
         .text
         .chars()
@@ -1054,6 +1078,7 @@ async fn process_message_job(
         &msg_data.chat_id,
         msg_data.thread_id.as_deref(),
     ));
+    let deliver_span = span.clone();
     async move {
         let payload_str = String::from_utf8_lossy(&payload);
         // ADR-0048: the whole event is a payload dump — DEBUG only. The
@@ -1099,50 +1124,63 @@ async fn process_message_job(
         let chat_type = msg_data.chat_type.clone();
         let parent_id = msg_data.parent_id.clone();
         let mentions = msg_data.mentions.clone();
-        deliver_message(
-            &**sink,
-            feishu,
-            crate::bridge::IncomingMessage {
-                message_id: msg_id,
-                chat_id,
-                chat_type,
-                thread_id,
-                parent_id,
-                text,
-                view: Some(view),
-                images: Vec::new(),
-                files: Vec::new(),
-                omitted: Vec::new(),
-                requester_open_id: sender_open_id,
-            },
-            &mentions,
-            &bot_id,
-        )
-        .await;
+        let sink = Arc::clone(sink);
+        let feishu = Arc::clone(feishu);
+        // ADR-0086: each inbound message runs its own task, so a long command
+        // in this chat cannot hold the next message's preprocessing worker.
+        tokio::spawn(
+            async move {
+                deliver_message(
+                    &*sink,
+                    &feishu,
+                    crate::bridge::IncomingMessage {
+                        message_id: msg_id,
+                        chat_id,
+                        chat_type,
+                        thread_id,
+                        parent_id,
+                        text,
+                        view: Some(view),
+                        images: Vec::new(),
+                        files: Vec::new(),
+                        omitted: Vec::new(),
+                        requester_open_id: sender_open_id,
+                    },
+                    &mentions,
+                    &bot_id,
+                )
+                .await;
+            }
+            .instrument(deliver_span),
+        );
     }
     .instrument(span)
     .await;
 }
 
-/// Enqueue one message to its chat's ordered worker, spawning the worker on
-/// first use (or if a previous worker died). Different chats run concurrently;
-/// messages within a chat reach the sink in receipt order.
+/// Enqueue one message to its chat's ordered pre-processing worker, spawning
+/// the worker on first use (or if a previous worker died). Different chats run
+/// concurrently; messages in one chat are preprocessed in receipt order, then
+/// each delivery runs on its own task (ADR-0086) so a long command cannot hold
+/// the next message's preprocessing. The bounded queue turns a stalled worker
+/// into a reconnect instead of unbounded retained payloads.
 fn enqueue_message(
-    queues: &mut HashMap<String, mpsc::UnboundedSender<MessageJob>>,
+    queues: &mut HashMap<String, mpsc::Sender<MessageJob>>,
     job: MessageJob,
+    cap: usize,
     sink: &Arc<dyn EventSink>,
     feishu: &Arc<dyn Platform>,
     state: &Arc<WsState>,
-) {
+) -> crate::error::Result<()> {
     let chat_id = job.msg_data.chat_id.clone();
     let mut job = Some(job);
     loop {
         let needs_worker = queues.get(&chat_id).is_none_or(|tx| tx.is_closed());
         if needs_worker {
-            let (tx, mut rx) = mpsc::unbounded_channel::<MessageJob>();
-            let worker_sink = sink.clone();
-            let worker_feishu = feishu.clone();
-            let worker_state = state.clone();
+            let (tx, mut rx) = mpsc::channel::<MessageJob>(cap.max(1));
+            let worker_sink = Arc::clone(sink);
+            let worker_feishu = Arc::clone(feishu);
+            let worker_state = Arc::clone(state);
             tokio::spawn(async move {
                 while let Some(job) = rx.recv().await {
                     process_message_job(job, &worker_sink, &worker_feishu, &worker_state).await;
@@ -1151,12 +1189,18 @@ fn enqueue_message(
             queues.insert(chat_id.clone(), tx);
         }
         let tx = queues.get(&chat_id).expect("queue just ensured");
-        match tx.send(job.take().expect("job present")) {
-            Ok(()) => return,
-            Err(err) => {
+        match tx.try_send(job.take().expect("job present")) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Closed(returned)) => {
                 // The worker died between the liveness check and the send.
-                job = Some(err.0);
+                job = Some(returned);
                 queues.remove(&chat_id);
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return Err(crate::error::BridgeError::Feishu(format!(
+                    "WS message queue full for chat {} (worker stalled)",
+                    chat_id
+                )));
             }
         }
     }
@@ -1168,7 +1212,7 @@ async fn handle_binary_frame(
     sink: &Arc<dyn EventSink>,
     feishu: &Arc<dyn Platform>,
     state: &Arc<WsState>,
-    message_queues: &mut HashMap<String, mpsc::UnboundedSender<MessageJob>>,
+    message_queues: &mut HashMap<String, mpsc::Sender<MessageJob>>,
 ) -> crate::error::Result<FrameOutcome> {
     let frame = match Frame::decode(data) {
         Some(v) => v,
@@ -1209,20 +1253,19 @@ async fn handle_binary_frame(
             ack?;
         }
         FrameAction::Message(event) => {
-            // Enqueue the dispatch independently of whether the ack queue has
-            // room: `process_frame` already recorded the event id in the
-            // shared dedupe set, so a replay after the reconnect would be
-            // treated as a duplicate and never dispatched. A failed ack still
-            // returns the error and tears the connection down; the message is
-            // already on its chat worker. The ack is queued to the spawned
-            // writer, so no socket write ever blocks the read loop.
-            let ack = writer.event_ack(&frame);
+            // Snapshot the ack bytes before `frame.payload` moves into the job;
+            // the ack is queued only after the message is accepted by its
+            // chat queue.
+            let ack_bytes = build_event_ack_frame(&frame);
             // The Event id only names the bot-mention line below; taken out
             // before `event` is consumed so the handling block can take the
             // event body by value.
             let event_id = event.header.as_ref().and_then(|h| h.event_id.clone());
             let Some(event_data) = event.event else {
-                ack?;
+                writer.queue(
+                    tokio_tungstenite::tungstenite::Message::Binary(ack_bytes.into()),
+                    "event ack",
+                )?;
                 return Ok(outcome);
             };
             // Who sent the message: needed for the group completion notice.
@@ -1232,10 +1275,19 @@ async fn handle_binary_frame(
                 .and_then(|s| s.sender_id.as_ref())
                 .and_then(|i| i.open_id.clone());
             let Some(msg_data) = event_data.message else {
-                ack?;
+                writer.queue(
+                    tokio_tungstenite::tungstenite::Message::Binary(ack_bytes.into()),
+                    "event ack",
+                )?;
                 return Ok(outcome);
             };
-            enqueue_message(
+            // Enqueue before acking: if the bounded per-chat queue is full the
+            // message is not acked, its dedupe entry is forgotten, and the
+            // error reconnects so Feishu replays it. Conversely, once it is
+            // queued a failed ack write still lets it dispatch; the replay is
+            // then treated as a duplicate of an already-dispatched message.
+            let dedupe_id = event_id.clone();
+            if let Err(e) = enqueue_message(
                 message_queues,
                 MessageJob {
                     msg_data,
@@ -1243,11 +1295,18 @@ async fn handle_binary_frame(
                     sender_open_id,
                     payload: frame.payload,
                 },
+                state.message_queue_cap,
                 sink,
                 feishu,
                 state,
-            );
-            ack?;
+            ) {
+                state.forget_event_id(dedupe_id.as_deref()).await;
+                return Err(e);
+            }
+            writer.queue(
+                tokio_tungstenite::tungstenite::Message::Binary(ack_bytes.into()),
+                "event ack",
+            )?;
         }
         FrameAction::CardAction(value) => {
             // Ack ALWAYS — even an unparseable card action must be acked,
@@ -2882,6 +2941,39 @@ mod transport_tests {
 
         async fn handle_card_action(&self, _value: serde_json::Value) -> Option<CardActionResult> {
             panic!("card handler exploded");
+        }
+    }
+
+    /// A sink whose message handler blocks on its first `!` command until
+    /// released, recording every message that reaches it.
+    struct BlockingMessageSink {
+        started: Notify,
+        release: Notify,
+        texts: Mutex<Vec<String>>,
+    }
+
+    impl BlockingMessageSink {
+        fn new() -> Self {
+            Self {
+                started: Notify::new(),
+                release: Notify::new(),
+                texts: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink for BlockingMessageSink {
+        async fn handle_message(&self, msg: IncomingMessage) {
+            if msg.text.starts_with('!') {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            self.texts.lock().await.push(msg.text);
+        }
+
+        async fn handle_card_action(&self, _value: serde_json::Value) -> Option<CardActionResult> {
+            None
         }
     }
 
@@ -4560,5 +4652,204 @@ mod transport_tests {
             2,
             "the replay must not dispatch the message twice"
         );
+    }
+
+    /// A stale system notice is not user content (ADR-0131 §3): it must not
+    /// trigger the late-arrival reply or the stale-event log.
+    #[tokio::test]
+    async fn a_stale_system_notice_is_not_answered() {
+        let rig = rig().await;
+        serve_token(&rig);
+        rig.http.route(
+            "POST",
+            "/open-apis/im/v1/messages/om_system/reply",
+            200,
+            r#"{"code":0,"msg":"ok","data":{"message_id":"om_notice"}}"#,
+        );
+        let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
+        let listener = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { connect_and_listen(&sink, &feishu, &state).await }
+        });
+        let mut socket = rig.ws.accept().await;
+        let stale_ms = jiff::Timestamp::now().as_millisecond() - 315_000;
+        let payload = serde_json::json!({
+            "header": {
+                "event_id": "e_stale_system",
+                "event_type": "im.message.receive_v1",
+                "create_time": stale_ms.to_string(),
+            },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_1" } },
+                "message": {
+                    "message_id": "om_system",
+                    "chat_id": "oc_1",
+                    "chat_type": "p2p",
+                    "message_type": "system",
+                    "content": "{}",
+                }
+            }
+        })
+        .to_string()
+        .into_bytes();
+        socket.send_binary(event_bytes(&payload)).await;
+        let ack = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await)
+            .expect("stale system event ack decodes");
+        let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+        assert_eq!(ack_json["code"], 200);
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            !rig.http
+                .requests()
+                .iter()
+                .any(|request| request.path.ends_with("/om_system/reply")),
+            "a stale system notice must not be answered"
+        );
+
+        socket.close().await;
+        let result = tokio::time::timeout(Duration::from_secs(5), listener)
+            .await
+            .expect("listener task did not finish after close")
+            .expect("listener task panicked");
+        assert!(result.is_ok(), "a clean close should end the loop with Ok");
+    }
+
+    /// A long-running message (ADR-0086's `!sleep`) runs on its own delivery
+    /// task and must not block a later message in the same chat.
+    #[tokio::test]
+    async fn a_long_command_does_not_block_the_next_message_in_its_chat() {
+        let rig = rig().await;
+        let sink = Arc::new(BlockingMessageSink::new());
+        let trait_sink: Arc<dyn EventSink> = sink.clone();
+        let listener = tokio::spawn({
+            let sink = Arc::clone(&trait_sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { connect_and_listen(&sink, &feishu, &state).await }
+        });
+        let mut socket = rig.ws.accept().await;
+        let now = jiff::Timestamp::now().as_millisecond();
+        socket
+            .send_binary(event_bytes(&plain_receive_payload(
+                "e_long",
+                "oc_1",
+                "! sleep 24h",
+                now,
+            )))
+            .await;
+        let _ = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await)
+            .expect("long command ack decodes");
+        tokio::time::timeout(Duration::from_secs(5), sink.started.notified())
+            .await
+            .expect("the long command reached the sink");
+
+        socket
+            .send_binary(event_bytes(&plain_receive_payload(
+                "e_next", "oc_1", "second", now,
+            )))
+            .await;
+        let _ = Frame::decode(&socket.next_binary(Duration::from_secs(5)).await)
+            .expect("next message ack decodes");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sink.texts.lock().await.iter().any(|text| text == "second") {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a later message must not wait for the long command to finish");
+
+        sink.release.notify_one();
+        socket.close().await;
+        let result = tokio::time::timeout(Duration::from_secs(5), listener)
+            .await
+            .expect("listener task did not finish after close")
+            .expect("listener task panicked");
+        assert!(result.is_ok(), "a clean close should end the loop with Ok");
+    }
+
+    /// The bounded per-chat preprocessing queue turns a full backlog into a
+    /// reconnect and forgets the unacked event id so its replay is dispatched.
+    #[tokio::test]
+    async fn a_full_message_queue_forgets_the_event_for_replay() {
+        let mut rig = rig().await;
+        serve_token(&rig);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let handler_entered = Arc::clone(&entered);
+        let handler_release = Arc::clone(&release);
+        rig.http
+            .route_async_dynamic("GET", "/open-apis/bot/v3/info", move |_| {
+                let entered = Arc::clone(&handler_entered);
+                let release = Arc::clone(&handler_release);
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    crate::test_http::DynamicResponse::new(
+                        200,
+                        "application/json",
+                        r#"{"code":0,"msg":"ok","bot":{"open_id":"ou_test_bot"}}"#,
+                    )
+                }
+            });
+        let mut state = WsState::with_card_ack_budget(CARD_ACK_BUDGET);
+        state.message_queue_cap = 1;
+        rig.state = Arc::new(state);
+
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+        let (tx, mut rx) = mpsc::channel(8);
+        let writer = WsWriter { tx };
+        let mut queues = std::collections::HashMap::new();
+        let now = jiff::Timestamp::now().as_millisecond();
+
+        let first = event_bytes(&mention_receive_payload("e_queue_a", now));
+        let first_outcome =
+            handle_binary_frame(&first, &writer, &sink, &rig.feishu, &rig.state, &mut queues).await;
+        assert!(first_outcome.is_ok(), "the first message is queued");
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the worker picked up the first message");
+
+        // The worker is busy with A; B fills the one-slot queue.
+        let second = event_bytes(&plain_receive_payload("e_queue_b", "oc_1", "second", now));
+        let second_outcome =
+            handle_binary_frame(&second, &writer, &sink, &rig.feishu, &rig.state, &mut queues).await;
+        assert!(second_outcome.is_ok(), "the second message fits the queue");
+
+        // C finds the queue full: no ack, dedupe forgotten, and the read loop
+        // gets an error so the connection reconnects.
+        let third = event_bytes(&plain_receive_payload("e_queue_c", "oc_1", "third", now));
+        let third_outcome =
+            handle_binary_frame(&third, &writer, &sink, &rig.feishu, &rig.state, &mut queues).await;
+        assert!(third_outcome.is_err(), "a full message queue errors the loop");
+        // Only A and B were acked; C was not.
+        assert!(rx.try_recv().is_ok(), "first ack was queued");
+        assert!(rx.try_recv().is_ok(), "second ack was queued");
+        assert!(rx.try_recv().is_err(), "the full-queue event must not be acked");
+
+        release.notify_one();
+        wait_for_texts(&recorder, 2).await;
+        let texts = recorder.texts.lock().await.clone();
+        assert_eq!(texts.len(), 2);
+        assert_eq!(
+            texts[0].trim(),
+            "hi",
+            "the mention message was delivered: {texts:?}"
+        );
+        assert_eq!(texts[1], "second");
+
+        // Replaying C after reconnect must dispatch it: its dedupe entry was
+        // forgotten when the queue rejected it.
+        let (tx2, _rx2) = mpsc::channel(8);
+        let writer2 = WsWriter { tx: tx2 };
+        let replay = handle_binary_frame(&third, &writer2, &sink, &rig.feishu, &rig.state, &mut queues).await;
+        assert!(replay.is_ok(), "the replay is accepted");
+        wait_for_texts(&recorder, 3).await;
+        assert_eq!(recorder.texts.lock().await[2], "third");
     }
 }
