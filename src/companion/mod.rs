@@ -132,7 +132,7 @@ pub(crate) async fn run(action: CompanionAction, explicit_config: Option<&str>) 
             crate::logging::run_logs(&path, follow, lines, date.as_deref())?;
         }
         CompanionAction::Mode { mode } => match mode {
-            Some(mode) => set_mode(state::Mode::from(mode))?,
+            Some(mode) => set_mode(state::Mode::from(mode)).await?,
             None => show_mode()?,
         },
         CompanionAction::Run { interval } => {
@@ -151,7 +151,7 @@ pub(crate) async fn run(action: CompanionAction, explicit_config: Option<&str>) 
             let layout = StateLayout::default();
             bridge::run(environment.socket(), port, Some(layout.companion_bridge_pid()))?;
         }
-        CompanionAction::Desktop { standalone } => launch_desktop(standalone)?,
+        CompanionAction::Desktop { standalone } => launch_desktop(standalone).await?,
         CompanionAction::Uninstall { yes } => uninstall(yes)?,
     }
     Ok(())
@@ -183,14 +183,19 @@ fn show_mode() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn set_mode(mode: state::Mode) -> anyhow::Result<()> {
-    set_mode_at(mode, &StateLayout::default(), DEFAULT_PORT)
+async fn set_mode(mode: state::Mode) -> anyhow::Result<()> {
+    set_mode_at(mode, &StateLayout::default(), DEFAULT_PORT, None).await
 }
 
-fn set_mode_at(mode: state::Mode, layout: &StateLayout, port: u16) -> anyhow::Result<()> {
+async fn set_mode_at(
+    mode: state::Mode,
+    layout: &StateLayout,
+    port: u16,
+    environment: Option<&crate::codex::discovery::Environment>,
+) -> anyhow::Result<()> {
     let _ = state::load_mode(layout)?;
     if mode == state::Mode::Shared {
-        ensure_shared_bridge(port, layout)?;
+        ensure_shared_services(port, layout, environment).await?;
     }
     let action = platform::env_action(mode, port);
     platform::apply_env(&action)?;
@@ -229,7 +234,30 @@ fn ensure_shared_bridge(port: u16, layout: &StateLayout) -> anyhow::Result<()> {
     }
 }
 
-fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
+async fn ensure_shared_services(
+    port: u16,
+    layout: &StateLayout,
+    environment: Option<&crate::codex::discovery::Environment>,
+) -> anyhow::Result<()> {
+    ensure_shared_bridge(port, layout)?;
+    let owned;
+    let environment = match environment {
+        Some(environment) => environment,
+        None => {
+            owned = crate::codex::discovery::Environment::from_env()?;
+            &owned
+        }
+    };
+    let discovery = crate::codex::discovery::discover(environment).await?;
+    match discovery.daemon {
+        crate::codex::discovery::DaemonState::Running(_) => Ok(()),
+        crate::codex::discovery::DaemonState::Absent { evidence } => anyhow::bail!(
+            "Codex app-server daemon 未运行：{evidence}——先启动 daemon（`codex app-server daemon start`）或运行 `cola companion repair`"
+        ),
+    }
+}
+
+async fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
     let layout = StateLayout::default();
     let mode = if standalone {
         state::Mode::Standalone
@@ -237,7 +265,7 @@ fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
         state::load_mode(&layout)?
     };
     if mode == state::Mode::Shared {
-        ensure_shared_bridge(DEFAULT_PORT, &layout)?;
+        ensure_shared_services(DEFAULT_PORT, &layout, None).await?;
     }
     platform::launch_desktop(mode == state::Mode::Standalone, DEFAULT_PORT)?;
     println!(
@@ -280,19 +308,59 @@ mod tests {
         assert_eq!(state::Mode::from(CliMode::Standalone), state::Mode::Standalone);
     }
 
-    #[test]
-    fn mode_shared_refuses_a_foreign_bridge_before_writing_mode() {
+    #[tokio::test]
+    async fn mode_shared_refuses_a_foreign_bridge_before_writing_mode() {
         let listener = bridge::bind(0).expect("foreign listener");
         let port = listener.local_addr().unwrap().port();
         let home = tempfile::tempdir().unwrap();
         let layout = StateLayout::for_home(home.path());
-        let error = set_mode_at(state::Mode::Shared, &layout, port)
+        let error = set_mode_at(state::Mode::Shared, &layout, port, None)
+            .await
             .expect_err("foreign listener must refuse shared mode");
         assert!(error.to_string().contains("被其他进程占用"), "{error}");
         assert!(
             !layout.companion_state().exists(),
             "no companion.json was written for the refused mode"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mode_shared_refuses_an_absent_daemon_even_with_an_owned_bridge() {
+        let listener = bridge::bind(0).expect("owned bridge listener");
+        let port = listener.local_addr().unwrap().port();
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        let link = home.path().join("cola");
+        std::os::unix::fs::symlink("/bin/sh", &link).expect("symlink sh");
+        let mut bridge = std::process::Command::new(&link)
+            .args(["-c", "read _line", "companion", "bridge"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fake bridge");
+        state::write_pid_file(&layout.companion_bridge_pid(), bridge.id() as i32).unwrap();
+        for _ in 0..200 {
+            if platform::is_bridge_process(bridge.id() as i32) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(platform::is_bridge_process(bridge.id() as i32));
+        let codex_home = home.path().join("codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let environment = crate::codex::discovery::Environment::at_home(codex_home);
+        let error = set_mode_at(state::Mode::Shared, &layout, port, Some(&environment))
+            .await
+            .expect_err("absent daemon must refuse shared mode");
+        assert!(error.to_string().contains("daemon 未运行"), "{error}");
+        assert!(
+            !layout.companion_state().exists(),
+            "no companion.json was written without a running daemon"
+        );
+        let _ = bridge.kill();
+        let _ = bridge.wait();
     }
 
     #[test]

@@ -93,7 +93,6 @@ impl Memo {
 /// launcher exits quietly.
 pub(crate) async fn run(config: Option<&str>, interval: Duration) -> anyhow::Result<()> {
     let layout = StateLayout::default();
-    let _ = state::load_mode(&layout)?;
     let Some(_lock) = SupervisorLock::acquire(layout.companion_lock())? else {
         tracing::info!("companion supervisor is already running; exiting duplicate");
         return Ok(());
@@ -113,7 +112,6 @@ pub(crate) async fn run(config: Option<&str>, interval: Duration) -> anyhow::Res
 
 /// One forced pass for `cola companion repair`.
 pub(crate) async fn repair(config: Option<&str>) -> anyhow::Result<()> {
-    let _ = state::load_mode(&StateLayout::default())?;
     let mut memo = Memo::default();
     cycle(config, &mut memo, true).await;
     for key in [KEY_ENV, KEY_DAEMON, KEY_BRIDGE, KEY_COLA, KEY_DESKTOP] {
@@ -122,6 +120,18 @@ pub(crate) async fn repair(config: Option<&str>) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+enum CycleMode {
+    Full(Mode),
+    ColaOnly(String),
+}
+
+fn cycle_mode(loaded: anyhow::Result<Mode>) -> CycleMode {
+    match loaded {
+        Ok(mode) => CycleMode::Full(mode),
+        Err(error) => CycleMode::ColaOnly(error.to_string()),
+    }
 }
 
 async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
@@ -137,10 +147,13 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
         .as_ref()
         .is_some_and(|active| active.kind == ClientKind::Codex);
     let daemon_start_allowed = daemon_start_allowed(active.as_ref());
-    let mode = match state::load_mode(&layout) {
-        Ok(mode) => mode,
-        Err(error) => {
+    let mode = match cycle_mode(state::load_mode(&layout)) {
+        CycleMode::Full(mode) => mode,
+        CycleMode::ColaOnly(error) => {
             memo.record(KEY_ENV, Err(format!("companion 状态文件不可用：{error}")));
+            if memo.may_attempt(KEY_COLA, force) {
+                memo.record(KEY_COLA, ensure_cola(config_path.as_deref(), &layout));
+            }
             return;
         }
     };
@@ -303,24 +316,29 @@ fn ensure_bridge(port: u16, layout: &StateLayout) -> Result<String, String> {
     }
     let _pid = platform::spawn_hidden(&exe, &args, &envs, None)
         .map_err(|error| format!("启动 bridge 失败：{error}"))?;
-    wait_until(READY_TIMEOUT, || {
+    if !wait_until(READY_TIMEOUT, || {
         matches!(
             platform::bridge_listener(port, &pid_file),
             platform::BridgeListener::Owned(_)
         )
-    })
-    .then(|| match platform::bridge_listener(port, &pid_file) {
-        platform::BridgeListener::Owned(pid) => {
-            format!("端口原先未监听，已启动 (PID {pid})：127.0.0.1:{port}")
-        }
-        _ => format!("端口原先未监听，已启动：127.0.0.1:{port}"),
-    })
-    .ok_or_else(|| {
-        format!(
+    }) {
+        return Err(format!(
             "bridge 在 {} 秒内未由 companion 监听 127.0.0.1:{port}",
             READY_TIMEOUT.as_secs()
-        )
-    })
+        ));
+    }
+    let pid = bridge_owned_pid(port, platform::bridge_listener(port, &pid_file))?;
+    Ok(format!("端口原先未监听，已启动 (PID {pid})：127.0.0.1:{port}"))
+}
+
+fn bridge_owned_pid(port: u16, listener: platform::BridgeListener) -> Result<i32, String> {
+    match listener {
+        platform::BridgeListener::Owned(pid) => Ok(pid),
+        platform::BridgeListener::Foreign(detail) => Err(format!(
+            "端口 {port} 已被其他进程占用（{detail}）；停止该进程后重试"
+        )),
+        platform::BridgeListener::Absent => Err(format!("bridge 未监听 127.0.0.1:{port}")),
+    }
 }
 
 fn ensure_cola(config_path: Option<&Path>, layout: &StateLayout) -> Result<String, String> {
@@ -401,7 +419,17 @@ fn stop_runtime_at(layout: &StateLayout) -> anyhow::Result<()> {
     if had_supervisor || !initial.is_empty() {
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
+            let lock_holder = match crate::lock_state() {
+                crate::LockState::Held(holder) => Some(holder),
+                _ => None,
+            };
             for pid in platform::marked_helper_pids() {
+                // A cola that already owns the Singleton Lock is the caller's
+                // to stop (or keep, when the stop prompt was declined); only
+                // reap helpers still in their startup window here.
+                if lock_holder == Some(pid) {
+                    continue;
+                }
                 if crate::process::alive(pid) {
                     stop_pid(pid, "companion helper")?;
                     println!("已停止 companion helper (PID {pid})");
@@ -424,6 +452,14 @@ fn stop_spawned_cola(layout: &StateLayout) -> anyhow::Result<Option<i32>> {
         }
         return Ok(None);
     };
+    let lock_holder = match crate::lock_state() {
+        crate::LockState::Held(holder) => Some(holder),
+        _ => None,
+    };
+    if lock_holder == Some(pid) {
+        let _ = std::fs::remove_file(&path);
+        return Ok(None);
+    }
     if !crate::process::alive(pid) || !crate::is_cola_process(pid) {
         let _ = std::fs::remove_file(&path);
         return Ok(None);
@@ -471,6 +507,25 @@ fn stop_bridge(layout: &StateLayout) -> anyhow::Result<Option<i32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_state_file_keeps_cola_only_supervision() {
+        assert!(matches!(
+            cycle_mode(Err(anyhow::anyhow!("newer version"))),
+            CycleMode::ColaOnly(_)
+        ));
+        assert!(matches!(
+            cycle_mode(Ok(Mode::Shared)),
+            CycleMode::Full(Mode::Shared)
+        ));
+    }
+
+    #[test]
+    fn bridge_start_result_requires_an_owned_listener() {
+        assert_eq!(bridge_owned_pid(4500, platform::BridgeListener::Owned(7)), Ok(7));
+        assert!(bridge_owned_pid(4500, platform::BridgeListener::Absent).is_err());
+        assert!(bridge_owned_pid(4500, platform::BridgeListener::Foreign("PID 9".into())).is_err());
+    }
 
     #[test]
     fn start_server_never_keeps_the_daemon_attach_only() {
