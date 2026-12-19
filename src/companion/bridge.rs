@@ -235,7 +235,7 @@ mod tests {
         while listening(port) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(!listening(port));
+        assert!(!listening(port), "the closed port must not probe as listening");
     }
 
     #[cfg(unix)]
@@ -251,6 +251,6 @@ mod tests {
             );
             drop(guard);
         }
-        assert!(!pid_file.exists());
+        assert!(!pid_file.exists(), "the pid file must be removed on drop");
     }
 }

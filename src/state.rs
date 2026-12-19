@@ -284,6 +284,12 @@ impl StateLayout {
         self.home_state_dir_or_cwd().join("companion-bridge.pid")
     }
 
+    /// The pid of the cola process the companion spawned before it took the
+    /// singleton lock, so stop can reap it during that startup window.
+    pub(crate) fn companion_cola_pid(&self) -> PathBuf {
+        self.home_state_dir_or_cwd().join("companion-cola.pid")
+    }
+
     /// The production **Terminal Log** root, `~/.cola/terminal` (ADR-0086 §7).
     /// `None` without a home: the caller refuses rather than inventing a
     /// relative path that could place command output in an unrelated tree.
@@ -407,6 +413,10 @@ mod tests {
         assert_eq!(
             layout.companion_bridge_pid(),
             Path::new("/home/u/.cola/companion-bridge.pid")
+        );
+        assert_eq!(
+            layout.companion_cola_pid(),
+            Path::new("/home/u/.cola/companion-cola.pid")
         );
         assert_eq!(
             layout.terminal_root().as_deref(),

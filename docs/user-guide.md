@@ -28,6 +28,7 @@ All runtime state defaults to `~/.cola/`:
 | `companion.json` | companion transport mode (`shared` / `standalone`) | — |
 | `companion.lock` | companion supervisor singleton lock | — |
 | `companion-bridge.pid` | loopback bridge PID for stop/repair | — |
+| `companion-cola.pid` | cola PID while the companion waits for its singleton lock | — |
 
 Every durable state sidecar carries a format `version` (the lock, log and
 one-shot restart bookkeeping do not). Records keyed by a Session also

@@ -323,7 +323,7 @@ fn process_identity(pid: i32) -> Result<Option<ProcessIdentity>, sysinfo::Error>
 /// unrelated program (the lock file may carry a stale PID). Uses the
 /// executable name first (registered by the OS, not spoofable via argv), with
 /// the command-line argv as a fallback.
-fn is_cola_process(pid: i32) -> bool {
+pub(crate) fn is_cola_process(pid: i32) -> bool {
     let Ok(Some((exe, argv0))) = process_identity(pid) else {
         return false;
     };

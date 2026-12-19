@@ -14,6 +14,7 @@ use super::state::{self, Mode};
 pub(crate) struct CompanionStatus {
     pub version: String,
     pub mode: String,
+    pub mode_error: Option<String>,
     pub bridge_url: String,
     pub log_path: String,
     pub config_path: Option<String>,
@@ -82,10 +83,24 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
     let config_ok = matches!(&loaded, Some(Ok(_)));
     let cfg = loaded.and_then(Result::ok);
     let client = client_info(cfg.as_ref());
-    let mode = state::load_mode(&layout);
+    let (mode, mode_error) = match state::load_mode(&layout) {
+        Ok(mode) => (mode, None),
+        Err(error) => (Mode::Shared, Some(error.to_string())),
+    };
     let action = platform::env_action(mode, port);
-    let observation = platform::read_managed_env(&action);
-    let env = env_status(mode, &action, observation);
+    let env = if let Some(error) = &mode_error {
+        EnvStatus {
+            key: None,
+            expected: None,
+            actual: None,
+            applied: None,
+            state: "unsupported".to_string(),
+            detail: format!("companion 状态文件不可用：{error}"),
+        }
+    } else {
+        let observation = platform::read_managed_env(&action);
+        env_status(mode, &action, observation)
+    };
     let pid = super::running_supervisor_pid();
     let supervisor = SupervisorInfo {
         registered: crate::autostart::is_registered(),
@@ -121,7 +136,12 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
     };
     CompanionStatus {
         version: crate::version::display_version(),
-        mode: mode.as_str().to_string(),
+        mode: if mode_error.is_some() {
+            "unsupported".to_string()
+        } else {
+            mode.as_str().to_string()
+        },
+        mode_error: mode_error.clone(),
         bridge_url: bridge::shared_url(port),
         log_path: layout.companion_log().display().to_string(),
         config_path: config_path.map(|path| path.display().to_string()),
@@ -375,6 +395,9 @@ pub(crate) fn render_status(status: &CompanionStatus) -> String {
     let mut out = String::new();
     out.push_str(&format!("cola companion — {}\n", status.version));
     out.push_str(&format!("模式: {} → {}\n", status.mode, status.bridge_url));
+    if let Some(error) = &status.mode_error {
+        out.push_str(&format!("状态文件错误: {error}\n"));
+    }
     out.push_str(&format!(
         "配置: {}\n",
         match &status.config_path {
@@ -483,6 +506,12 @@ fn config_check(status: &CompanionStatus) -> Check {
 }
 
 fn mode_check(status: &CompanionStatus) -> Check {
+    if let Some(error) = &status.mode_error {
+        return Check::fail(
+            "Companion 模式",
+            format!("{error}；请使用匹配的 cola 版本或删除 `~/.cola/companion.json`"),
+        );
+    }
     if !status.client.codex {
         return Check::pass("Companion 模式", "当前客户端不是 Codex，跳过 Desktop 传输模式");
     }
@@ -685,6 +714,7 @@ mod tests {
         CompanionStatus {
             version: "cola 0.17.1".to_string(),
             mode: "shared".to_string(),
+            mode_error: None,
             bridge_url: "ws://127.0.0.1:4500".to_string(),
             log_path: "/home/u/.cola/companion.log".to_string(),
             config_path: Some("/home/u/.cola/cola.toml".to_string()),
@@ -821,6 +851,17 @@ mod tests {
         status.desktop.attached = Some(true);
         let checks = doctor_checks(&status);
         assert_eq!(check(&checks, "ChatGPT Desktop").status, CheckStatus::Warn);
+    }
+
+    #[test]
+    fn a_newer_companion_state_fails_the_mode_check() {
+        let mut status = sample_status();
+        status.mode = "unsupported".to_string();
+        status.mode_error = Some("companion.json 的格式版本 99 高于当前支持的版本 1".to_string());
+        let checks = doctor_checks(&status);
+        let mode = check(&checks, "Companion 模式");
+        assert_eq!(mode.status, CheckStatus::Fail);
+        assert!(mode.detail.contains("版本 99"), "{}", mode.detail);
     }
 
     #[test]

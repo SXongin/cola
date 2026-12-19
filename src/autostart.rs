@@ -692,6 +692,33 @@ mod linux {
         }
 
         #[test]
+        fn declined_disable_still_stops_the_companion_supervisor() {
+            use std::cell::Cell;
+
+            let companion = Cell::new(false);
+            let unregistered = Cell::new(false);
+            super::super::disable_with(
+                false,
+                || Ok(false),
+                |_| Ok(crate::StopOutcome::Declined),
+                || {
+                    companion.set(true);
+                    Ok(())
+                },
+                || {
+                    unregistered.set(true);
+                    Ok(())
+                },
+            )
+            .expect("disable with declined stop");
+            assert!(
+                companion.get(),
+                "a declined stop must still stop the companion supervisor"
+            );
+            assert!(unregistered.get(), "autostart must still be unregistered");
+        }
+
+        #[test]
         fn parse_environment_path_is_none_without_an_assignment() {
             assert_eq!(
                 crate::autostart::parse_environment_path("[Service]\nExecStart=/usr/bin/cola\n"),
@@ -1125,16 +1152,39 @@ fn enable() -> anyhow::Result<()> {
 /// supervisor stop (ADR-0039 update). A live holder goes through the first
 /// half only: it already runs the supervisor itself.
 fn disable(assume_yes: bool) -> anyhow::Result<()> {
-    let supervised = crate::stop_supervised_without_holder();
-    let stopped = crate::stop_running_cola(assume_yes);
-    platform::disable()?;
+    disable_with(
+        assume_yes,
+        crate::stop_supervised_without_holder,
+        crate::stop_running_cola,
+        crate::companion::stop_runtime,
+        platform::disable,
+    )
+}
+
+fn disable_with(
+    assume_yes: bool,
+    stop_supervised: impl FnOnce() -> anyhow::Result<bool>,
+    stop_running: impl FnOnce(bool) -> anyhow::Result<crate::StopOutcome>,
+    stop_companion: impl FnOnce() -> anyhow::Result<()>,
+    unregister: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let supervised = stop_supervised();
+    let stopped = stop_running(assume_yes);
+    // A declined stop leaves cola alive, but the registration still goes away:
+    // the companion supervisor must not survive to revive cola after logout or
+    // a crash, and Windows has no OS supervisor stop command of its own.
+    let companion = match &stopped {
+        Ok(crate::StopOutcome::Declined) | Err(_) => stop_companion(),
+        Ok(_) => Ok(()),
+    };
+    unregister()?;
     match stopped {
         Ok(crate::StopOutcome::Stopped { pid }) => {
             println!("已停止运行中的 cola (PID {pid})。");
         }
         // The user declined the stop but asked to unregister: honor both halves.
         Ok(crate::StopOutcome::Declined) => {
-            println!("保留运行中的 cola 实例（自启动已注销）。");
+            println!("保留运行中的 cola 实例（自启动与 companion supervisor 已注销）。");
         }
         Ok(crate::StopOutcome::NotRunning) => {}
         Err(e) => anyhow::bail!("自启动已注销，但停止运行中的 cola 失败：{e}"),
@@ -1144,6 +1194,7 @@ fn disable(assume_yes: bool) -> anyhow::Result<()> {
         Ok(false) => {}
         Err(e) => anyhow::bail!("自启动已注销，但停止 supervisor 启动的 cola 失败：{e}"),
     }
+    companion.map_err(|e| anyhow::anyhow!("自启动已注销，但停止 companion supervisor 失败：{e}"))?;
     Ok(())
 }
 

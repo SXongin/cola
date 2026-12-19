@@ -36,21 +36,36 @@ struct CompanionFile {
     mode: Option<Mode>,
 }
 
-/// Read the persisted mode. A missing or unreadable file defaults to `shared`,
-/// which makes a fresh Windows install attach Desktop to the shared daemon.
-pub(crate) fn load_mode(layout: &StateLayout) -> Mode {
-    std::fs::read_to_string(layout.companion_state())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<CompanionFile>(&raw).ok())
-        .and_then(|file| file.mode)
-        .unwrap_or_default()
+/// Read the persisted mode. A missing or malformed file defaults to `shared`;
+/// a file written by a newer state format is refused before its contents are
+/// interpreted (ADR-0091).
+pub(crate) fn load_mode(layout: &StateLayout) -> anyhow::Result<Mode> {
+    let path = layout.companion_state();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Mode::default()),
+        Err(error) => return Err(error.into()),
+    };
+    let Ok(file) = serde_json::from_str::<CompanionFile>(&raw) else {
+        return Ok(Mode::default());
+    };
+    if file.version > STATE_FORMAT_VERSION {
+        anyhow::bail!(
+            "{} 的格式版本 {} 高于当前支持的版本 {}，拒绝读取或覆盖",
+            path.display(),
+            file.version,
+            STATE_FORMAT_VERSION
+        );
+    }
+    Ok(file.mode.unwrap_or_default())
 }
 
 /// Persist the mode and return the previous one. The write is a temp-file
 /// rename in the same directory so a crash never leaves a truncated file.
+/// A newer on-disk version is refused before any write (ADR-0091).
 pub(crate) fn save_mode(layout: &StateLayout, mode: Mode) -> anyhow::Result<Mode> {
     let path = layout.companion_state();
-    let previous = load_mode(layout);
+    let previous = load_mode(layout)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -76,7 +91,8 @@ pub(crate) struct SupervisorLock {
 impl SupervisorLock {
     /// Take the lock, or `Ok(None)` when a live supervisor already owns it.
     /// A file naming a dead PID — or a live PID reused by another program — is
-    /// reclaimed.
+    /// reclaimed. Empty locks are retried while fresh (another starter is
+    /// writing its PID) and reclaimed once old enough to be a crash leftover.
     pub(crate) fn acquire(path: PathBuf) -> anyhow::Result<Option<Self>> {
         Self::acquire_with(path, |pid| {
             crate::process::alive(pid) && is_supervisor_process(pid)
@@ -104,18 +120,14 @@ impl SupervisorLock {
                     writeln!(file, "{}", std::process::id())?;
                     return Ok(Some(Self { path }));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match lock_owner(&path) {
-                    Some(pid) if is_live_owner(pid) => return Ok(None),
-                    None => {
-                        let fresh_empty = std::fs::metadata(&path).is_ok_and(|meta| {
-                            meta.len() == 0
-                                && meta
-                                    .modified()
-                                    .ok()
-                                    .and_then(|time| time.elapsed().ok())
-                                    .is_some_and(|age| age < Duration::from_secs(5))
-                        });
-                        if fresh_empty {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Some(pid) = lock_owner(&path)
+                        && is_live_owner(pid)
+                    {
+                        return Ok(None);
+                    }
+                    if lock_owner(&path).is_none() && !empty_lock_is_stale(&path) {
+                        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == 0) {
                             std::thread::sleep(Duration::from_millis(5));
                             continue;
                         }
@@ -124,36 +136,56 @@ impl SupervisorLock {
                             path.display()
                         );
                     }
-                    Some(_) => {
-                        let _guard = match ReclaimGuard::try_acquire(guard_path.clone()) {
-                            Some(guard) => guard,
-                            None => {
-                                std::thread::sleep(Duration::from_millis(10));
-                                continue;
-                            }
-                        };
-                        if lock_owner(&path).is_some_and(|pid| !is_live_owner(pid)) {
-                            let _ = std::fs::remove_file(&path);
+                    let Some(_guard) = ReclaimGuard::try_acquire(guard_path.clone()) else {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    let owner = lock_owner(&path);
+                    let stale = match owner {
+                        Some(pid) => !is_live_owner(pid),
+                        None => {
+                            std::fs::metadata(&path).is_ok_and(|meta| meta.len() == 0)
+                                && empty_lock_is_stale(&path)
                         }
-                        match std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&path)
-                        {
-                            Ok(mut file) => {
-                                use std::io::Write;
-                                writeln!(file, "{}", std::process::id())?;
-                                return Ok(Some(Self { path }));
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                            Err(error) => return Err(error.into()),
+                    };
+                    if !stale {
+                        if owner.is_some_and(&is_live_owner) {
+                            return Ok(None);
                         }
+                        continue;
                     }
-                },
+                    let _ = std::fs::remove_file(&path);
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                    {
+                        Ok(mut file) => {
+                            use std::io::Write;
+                            writeln!(file, "{}", std::process::id())?;
+                            return Ok(Some(Self { path }));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
                 Err(error) => return Err(error.into()),
             }
         }
     }
+}
+
+fn empty_lock_is_stale(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return true;
+    };
+    if meta.len() != 0 {
+        return false;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age >= Duration::from_secs(5))
 }
 
 struct ReclaimGuard(PathBuf);
@@ -213,6 +245,15 @@ pub(crate) fn lock_owner(path: &Path) -> Option<i32> {
         .filter(|pid| *pid > 0)
 }
 
+/// Write a companion-owned pid file (bridge or spawned cola).
+pub(crate) fn write_pid_file(path: &Path, pid: i32) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, format!("{pid}\n"))?;
+    Ok(())
+}
+
 /// The live supervisor PID, if one holds the lock.
 pub(crate) fn supervisor_pid(layout: &StateLayout) -> Option<i32> {
     lock_owner(&layout.companion_lock())
@@ -249,12 +290,28 @@ mod tests {
     fn mode_round_trips_and_defaults_to_shared() {
         let home = tempfile::tempdir().unwrap();
         let layout = StateLayout::for_home(home.path());
-        assert_eq!(load_mode(&layout), Mode::Shared);
+        assert_eq!(load_mode(&layout).unwrap(), Mode::Shared);
 
         assert_eq!(save_mode(&layout, Mode::Standalone).unwrap(), Mode::Shared);
-        assert_eq!(load_mode(&layout), Mode::Standalone);
+        assert_eq!(load_mode(&layout).unwrap(), Mode::Standalone);
         assert_eq!(save_mode(&layout, Mode::Shared).unwrap(), Mode::Standalone);
-        assert_eq!(load_mode(&layout), Mode::Shared);
+        assert_eq!(load_mode(&layout).unwrap(), Mode::Shared);
+    }
+
+    #[test]
+    fn a_newer_mode_file_version_is_refused_and_never_overwritten() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        std::fs::create_dir_all(home.path().join(".cola")).unwrap();
+        let original = r#"{"version":99,"mode":"standalone","future_field":true}"#;
+        std::fs::write(layout.companion_state(), original).unwrap();
+
+        assert!(load_mode(&layout).is_err());
+        assert!(save_mode(&layout, Mode::Shared).is_err());
+        assert_eq!(
+            std::fs::read_to_string(layout.companion_state()).unwrap(),
+            original
+        );
     }
 
     #[test]
@@ -263,7 +320,7 @@ mod tests {
         let layout = StateLayout::for_home(home.path());
         std::fs::create_dir_all(home.path().join(".cola")).unwrap();
         std::fs::write(layout.companion_state(), b"{").unwrap();
-        assert_eq!(load_mode(&layout), Mode::Shared);
+        assert_eq!(load_mode(&layout).unwrap(), Mode::Shared);
     }
 
     #[test]
@@ -288,7 +345,7 @@ mod tests {
             .expect("stale lock reclaimed");
         assert_eq!(lock_owner(&path), Some(std::process::id() as i32));
         drop(reclaimed);
-        assert!(!path.exists());
+        assert!(!path.exists(), "dropping the lock removes companion.lock");
     }
 
     #[test]
@@ -313,7 +370,10 @@ mod tests {
         let locks: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
         assert_eq!(locks.iter().filter(|lock| lock.is_some()).count(), 1);
         drop(locks);
-        assert!(!dir.path().join("companion.lock.reclaim").exists());
+        assert!(
+            !dir.path().join("companion.lock.reclaim").exists(),
+            "the reclaim guard is cleaned up"
+        );
     }
 
     #[test]
@@ -330,6 +390,27 @@ mod tests {
         let lock = SupervisorLock::acquire_with(path, |pid| pid == own)
             .unwrap()
             .expect("stale guard reclaimed");
+        assert_eq!(lock_owner(&dir.path().join("companion.lock")), Some(own));
+        drop(lock);
+    }
+
+    #[test]
+    fn an_old_empty_lock_file_is_reclaimed_after_partial_creation() {
+        use std::fs::File;
+        use std::time::SystemTime;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("companion.lock");
+        std::fs::write(&path, b"").unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+        drop(file);
+
+        let own = std::process::id() as i32;
+        let lock = SupervisorLock::acquire_with(path, |pid| pid == own)
+            .unwrap()
+            .expect("old empty lock reclaimed");
         assert_eq!(lock_owner(&dir.path().join("companion.lock")), Some(own));
         drop(lock);
     }
