@@ -536,7 +536,7 @@ fn daemon_check(status: &CompanionStatus) -> Check {
         "absent" => Check::fail(
             "Codex daemon",
             format!(
-                "未运行：{}；运行 `cola companion repair` 或 `codex app-server daemon start`",
+                "未运行：{}；运行 `codex app-server daemon start`（或把 `start_server` 设为 auto 后运行 `cola companion repair`）",
                 status.daemon.detail
             ),
         ),

@@ -195,27 +195,42 @@ fn set_mode(mode: state::Mode) -> anyhow::Result<()> {
     if matches!(action, platform::EnvAction::Unsupported) {
         println!("提示: 当前平台不管理 Desktop 环境变量；模式仅保存在 ~/.cola/companion.json。");
     }
-    if !bridge::listening(DEFAULT_PORT) {
-        println!(
+    match platform::bridge_listener(DEFAULT_PORT, &layout.companion_bridge_pid()) {
+        platform::BridgeListener::Owned(_) => {}
+        platform::BridgeListener::Absent => println!(
             "提示: bridge 尚未监听 127.0.0.1:{}；运行 `cola companion repair` 或 `cola autostart enable`。",
             DEFAULT_PORT
-        );
+        ),
+        platform::BridgeListener::Foreign(detail) => println!(
+            "提示: 端口 {} 已被其他进程占用（{detail}）；停止该进程后运行 `cola companion repair`。",
+            DEFAULT_PORT
+        ),
     }
     println!("提示: 完全退出并重新打开 ChatGPT Desktop 使新的传输模式生效。");
     Ok(())
 }
 
+fn ensure_shared_bridge(port: u16, layout: &StateLayout) -> anyhow::Result<()> {
+    match platform::bridge_listener(port, &layout.companion_bridge_pid()) {
+        platform::BridgeListener::Owned(_) => Ok(()),
+        platform::BridgeListener::Absent => anyhow::bail!(
+            "共享 bridge 127.0.0.1:{port} 未监听——先运行 `cola companion repair` 或 `cola autostart enable`"
+        ),
+        platform::BridgeListener::Foreign(detail) => anyhow::bail!(
+            "共享 bridge 端口 {port} 已被其他进程占用（{detail}）——停止该进程后运行 `cola companion repair`"
+        ),
+    }
+}
+
 fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
+    let layout = StateLayout::default();
     let mode = if standalone {
         state::Mode::Standalone
     } else {
-        state::load_mode(&StateLayout::default())
+        state::load_mode(&layout)
     };
-    if mode == state::Mode::Shared && !bridge::listening(DEFAULT_PORT) {
-        anyhow::bail!(
-            "共享 bridge 127.0.0.1:{} 未监听——先运行 `cola companion repair` 或 `cola autostart enable`",
-            DEFAULT_PORT
-        );
+    if mode == state::Mode::Shared {
+        ensure_shared_bridge(DEFAULT_PORT, &layout)?;
     }
     platform::launch_desktop(mode == state::Mode::Standalone, DEFAULT_PORT)?;
     println!(
@@ -256,5 +271,15 @@ mod tests {
     fn cli_mode_maps_to_stored_mode() {
         assert_eq!(state::Mode::from(CliMode::Shared), state::Mode::Shared);
         assert_eq!(state::Mode::from(CliMode::Standalone), state::Mode::Standalone);
+    }
+
+    #[test]
+    fn desktop_refuses_a_shared_bridge_owned_by_another_process() {
+        let listener = bridge::bind(0).expect("foreign listener");
+        let port = listener.local_addr().unwrap().port();
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        let error = ensure_shared_bridge(port, &layout).expect_err("foreign listener must refuse");
+        assert!(error.to_string().contains("被其他进程占用"), "{error}");
     }
 }
