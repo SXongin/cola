@@ -1204,20 +1204,25 @@ async fn handle_binary_frame(
         }
         FrameAction::Ack => writer.event_ack(&frame)?,
         FrameAction::StaleMessage { event, age_ms } => {
-            writer.event_ack(&frame)?;
+            let ack = writer.event_ack(&frame);
             handle_stale_message(*event, age_ms, feishu, state.stale_reply_timeout);
+            ack?;
         }
         FrameAction::Message(event) => {
-            // Ack EVERY message event first: at-least-once, an unacked event is
-            // re-delivered forever and a client that never acks is eventually
-            // treated as dead. The ack is queued to the spawned writer, so the
-            // socket write never blocks the read loop.
-            writer.event_ack(&frame)?;
+            // Enqueue the dispatch independently of whether the ack queue has
+            // room: `process_frame` already recorded the event id in the
+            // shared dedupe set, so a replay after the reconnect would be
+            // treated as a duplicate and never dispatched. A failed ack still
+            // returns the error and tears the connection down; the message is
+            // already on its chat worker. The ack is queued to the spawned
+            // writer, so no socket write ever blocks the read loop.
+            let ack = writer.event_ack(&frame);
             // The Event id only names the bot-mention line below; taken out
             // before `event` is consumed so the handling block can take the
             // event body by value.
             let event_id = event.header.as_ref().and_then(|h| h.event_id.clone());
             let Some(event_data) = event.event else {
+                ack?;
                 return Ok(outcome);
             };
             // Who sent the message: needed for the group completion notice.
@@ -1227,6 +1232,7 @@ async fn handle_binary_frame(
                 .and_then(|s| s.sender_id.as_ref())
                 .and_then(|i| i.open_id.clone());
             let Some(msg_data) = event_data.message else {
+                ack?;
                 return Ok(outcome);
             };
             enqueue_message(
@@ -1241,6 +1247,7 @@ async fn handle_binary_frame(
                 feishu,
                 state,
             );
+            ack?;
         }
         FrameAction::CardAction(value) => {
             // Ack ALWAYS — even an unparseable card action must be acked,
@@ -4506,5 +4513,52 @@ mod transport_tests {
         let timed_out =
             crate::bridge::test_support::assert_line_level(&logs, "stale message notice timed out", "WARN");
         assert!(timed_out.contains("om_1"));
+    }
+
+    /// A full writer queue fails the ack but must not skip dispatch: the event
+    /// id is already in the shared dedupe set, so a replay after reconnect is
+    /// acked as a duplicate and would otherwise lose the message forever.
+    #[tokio::test]
+    async fn a_full_writer_queue_still_dispatches_a_message_and_dedupes_its_replay() {
+        let rig = rig().await;
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+        let (tx, _rx) = mpsc::channel(1);
+        let writer = WsWriter { tx };
+        let mut queues = std::collections::HashMap::new();
+        let now = jiff::Timestamp::now().as_millisecond();
+
+        // First event fills the one-slot write queue with its ack.
+        let first = event_bytes(&plain_receive_payload("e_full_1", "oc_1", "first", now));
+        let first_outcome =
+            handle_binary_frame(&first, &writer, &sink, &rig.feishu, &rig.state, &mut queues).await;
+        assert!(first_outcome.is_ok(), "the first message is accepted");
+
+        // The second message's ack cannot be queued, but its dispatch must
+        // still happen before the ack error tears the connection down.
+        let second = event_bytes(&plain_receive_payload("e_full_2", "oc_1", "second", now));
+        let second_outcome =
+            handle_binary_frame(&second, &writer, &sink, &rig.feishu, &rig.state, &mut queues).await;
+        assert!(second_outcome.is_err(), "a full writer queue errors the loop");
+        wait_for_texts(&recorder, 2).await;
+        assert_eq!(
+            recorder.texts.lock().await.as_slice(),
+            ["first".to_string(), "second".to_string()]
+        );
+
+        // Feishu replays the unacked second event on the reconnected socket:
+        // dedupe acks it as a duplicate, and the message is not lost because
+        // it was already dispatched above.
+        let (tx2, _rx2) = mpsc::channel(1);
+        let writer2 = WsWriter { tx: tx2 };
+        let replay =
+            handle_binary_frame(&second, &writer2, &sink, &rig.feishu, &rig.state, &mut queues).await;
+        assert!(replay.is_ok(), "the replay is acked");
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            recorder.texts.lock().await.len(),
+            2,
+            "the replay must not dispatch the message twice"
+        );
     }
 }
