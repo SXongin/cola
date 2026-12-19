@@ -740,6 +740,13 @@ async fn doctor_checks(
 
     let local_agent = crate::preflight::local_preflight(state, client, check_turn, true).await;
     checks.extend(local_agent.checks.clone());
+    if state
+        .active_client()
+        .is_some_and(|active| active.kind == config::ClientKind::Codex)
+        && let Ok(environment) = crate::codex::discovery::Environment::from_env()
+    {
+        checks.push(crate::codex::diagnostics::stale_mcp_path_check(&environment.home));
+    }
 
     checks.push(lock_check(crate::lock_state()));
     checks.push(log_check(log_path));
@@ -1279,6 +1286,7 @@ fn lock_check(state: crate::LockState) -> Check {
 mod tests {
     use super::*;
     use crate::backend::lifecycle::{ClientReport, TurnProbe};
+    use crate::codex::diagnostics::stale_mcp_path_check;
     use crate::codex::preconditions::{Breakaway, Elevation, Preconditions, SocketBudget};
     use crate::preflight::{
         OPENCODE_BIN_NAMES, SearchPath, binary_check_for, codex_checks, codex_client_checks,
@@ -4077,5 +4085,96 @@ generation = "v2"
             "http://localhost:4096"
         );
         assert_eq!(value["checks"][0]["label"], "配置文件");
+    }
+
+    /// Issue #1440 acceptance 2: a filesystem fixture whose
+    /// `mcp_servers.node_repl.command` and plugin `.mcp.json` command point at
+    /// missing files makes doctor warn, naming both stale paths and the
+    /// ChatGPT Desktop refresh remedy.
+    #[test]
+    fn a_stale_node_repl_and_plugin_mcp_command_warn_with_paths_and_remedy() {
+        let home = tempfile::tempdir().unwrap();
+        let missing_repl = home
+            .path()
+            .join("old-runtime/node_repl/node")
+            .display()
+            .to_string();
+        let missing_cua = home
+            .path()
+            .join("old-runtime/cua_node/node")
+            .display()
+            .to_string();
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                "[mcp_servers.node_repl]\ncommand = {:?}\n\n[mcp_servers.other]\ncommand = \"node\"\n",
+                missing_repl
+            ),
+        )
+        .unwrap();
+        let plugin = home
+            .path()
+            .join("plugins/cache/openai-bundled/unified-computer-use/1.0.0");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "cua_repl": { "command": missing_cua, "args": [] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(check.detail.contains(&missing_repl), "{}", check.detail);
+        assert!(check.detail.contains(&missing_cua), "{}", check.detail);
+        assert!(check.detail.contains("node_repl"), "{}", check.detail);
+        assert!(check.detail.contains("cua_repl"), "{}", check.detail);
+        assert!(check.detail.contains("ChatGPT Desktop"), "{}", check.detail);
+        assert!(check.detail.contains("重启"), "{}", check.detail);
+        assert!(
+            doctor_ok(std::slice::from_ref(&check)),
+            "a stale path is a warning, not a doctor failure"
+        );
+    }
+
+    #[test]
+    fn existing_commands_pass_and_bare_path_names_are_not_checked() {
+        let home = tempfile::tempdir().unwrap();
+        let repl_bin = home.path().join("current/node_repl/node");
+        std::fs::create_dir_all(repl_bin.parent().unwrap()).unwrap();
+        std::fs::write(&repl_bin, b"fixture").unwrap();
+        let cua_bin = home.path().join("current/cua_node/node");
+        std::fs::create_dir_all(cua_bin.parent().unwrap()).unwrap();
+        std::fs::write(&cua_bin, b"fixture").unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                "[mcp_servers.node_repl]\ncommand = {:?}\n\n[mcp_servers.other]\ncommand = \"node\"\n",
+                repl_bin.display().to_string()
+            ),
+        )
+        .unwrap();
+        let plugin = home
+            .path()
+            .join("plugins/cache/openai-bundled/unified-computer-use/1.0.0");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "cua_repl": { "command": cua_bin.display().to_string() },
+                    "bare": { "command": "python3" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let check = stale_mcp_path_check(home.path());
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
     }
 }

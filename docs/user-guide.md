@@ -970,7 +970,11 @@ hint when the client's `start_server` policy allows a start and the required
 binary is present, while an attach-only (`start_server = "never"`) missing
 service, a missing required binary or a failed connection fails. With
 no local client at all (a Feishu-only deployment) the check passes, because
-there is nothing to attach. `cola doctor --json` emits its checks and local
+there is nothing to attach. For a Codex client doctor also checks the runtime
+paths referenced by `mcp_servers.node_repl.command` in `config.toml` and by
+plugin `.mcp.json` commands; a missing path is a warning naming the stale path
+and the remedy (open and restart ChatGPT Desktop once so it refreshes
+runtime/config/plugins). `cola doctor --json` emits its checks and local
 Agent Client verdict as JSON. If the token's elevation cannot be read at all, doctor
 warns rather than passing, runs only the read-only diagnosis, and skips the
 real-turn probe so no provider spend can occur.
@@ -1072,7 +1076,7 @@ detailed help for any of these.
 | `/name <name>` | Rename current session (server-side, visible to all clients; on a pending, set the creation title) |
 | `/stop` | Interrupt execution |
 | `/compact` | Compact context |
-| `/card` | Pull the live card down to the newest position after mid-turn command replies bury it; with nothing rendering the Session, read it once and post a read-only Session card (status, how many requests wait for you, the last four messages), or — when the read is busy/waiting on a run cola did not start — follow that run to its end on the same card. A run cola itself started stays a static read, and a static read never promises refreshes |
+| `/card` | Pull the live card down to the newest position after mid-turn command replies bury it; with nothing rendering the Session, read it once and post a read-only Session card (status, how many requests wait for you, the last four messages), or — when the read is busy/waiting on a run cola did not start — follow that run to its end on the same card. On Codex the card also carries the session's capability summary from `mcpServerStatus/list` (each MCP server's state, a failed server's `runtimeStatus`/`toolsError` reason, and an honest explanation when Desktop-only capabilities such as `artifact_session` or the in-app browser are absent or unavailable; it never claims a pending Desktop approval). A run cola itself started stays a static read, and a static read never promises refreshes |
 | `/agent <name>` | Switch agent (takes effect next message; persisted; `--reset` clears to the server default) |
 | `/model <p/m>` | Switch model (OpenCode: takes effect next message, persisted; Codex: records a one-shot pick for a live thread's next new message, dropped on restart; a Pending Session keeps its creation pick) |
 | `/think [level]` | Set/clear thinking level, per model (OpenCode: next message, persisted; Codex: one-shot for a live thread's next new message, dropped on restart; a Pending Session keeps its creation level) |

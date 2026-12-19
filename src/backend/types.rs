@@ -785,6 +785,23 @@ impl McpServerStatus {
     }
 }
 
+/// One capability server as the session-scoped capability read reports it
+/// (issue #1440), keeping the raw `runtimeStatus` and `toolsError` detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityServer {
+    pub name: String,
+    pub state: McpServerState,
+    pub runtime_status: Option<String>,
+    pub tools_error: Option<String>,
+}
+
+/// What one session's capability read reported (issue #1440): only the
+/// app-server's own `mcpServerStatus/list` rows, never guessed from files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionCapabilities {
+    pub servers: Vec<CapabilityServer>,
+}
+
 /// A session's run state as reported by the server (`GET /session/status`).
 /// cola consumes the server's own status service (ADR-0028): idle/busy/retry
 /// per session. A read this client cannot interpret is never guessed — it

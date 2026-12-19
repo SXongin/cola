@@ -1654,6 +1654,7 @@ fn lead_compaction_text(compaction: &crate::backend::Compaction) -> String {
 pub(crate) struct SessionCardBody<'a> {
     status: Option<String>,
     pending: Option<String>,
+    capability_lines: Vec<String>,
     tail: &'a [TailEntry],
     omitted_tail: usize,
 }
@@ -1683,6 +1684,11 @@ pub(crate) fn session_card_body<'a>(
                 format!("有 {} 个请求等待你处理（见原卡片）", pending.on_card)
             }
         }),
+        capability_lines: data
+            .capabilities
+            .as_ref()
+            .map(super::capability::capability_lines)
+            .unwrap_or_default(),
         tail,
         omitted_tail,
     }
@@ -1840,6 +1846,9 @@ impl SessionCardBody<'_> {
         if let Some(pending) = &self.pending {
             elements.push(json!({ "tag": "markdown", "content": pending }));
         }
+        for line in &self.capability_lines {
+            elements.push(json!({ "tag": "markdown", "content": line }));
+        }
         elements
     }
 
@@ -1928,6 +1937,12 @@ impl SessionCardBody<'_> {
             }
             text.push_str(pending);
         }
+        if !self.capability_lines.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&self.capability_lines.join("\n"));
+        }
         if self.omitted_tail == 0 && self.tail.is_empty() {
             return text;
         }
@@ -1986,6 +2001,7 @@ fn tail_preview(message: &TailMessage) -> (&'static str, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::types::{CapabilityServer, McpServerState, SessionCapabilities};
 
     /// ADR-0025: every Recent Directories row carries both gestures — the
     /// re-root pick and the 建话题 topic opener (each with the routing payload
@@ -3498,6 +3514,7 @@ mod tests {
             tail,
             newest_user_anchor: None,
             newest_user_is_cola_authored: false,
+            capabilities: None,
         }
     }
 
@@ -4199,5 +4216,116 @@ mod tests {
             "the dropped entry is named: {text}"
         );
         assert!(!text.contains(&huge), "the oversized old entry is gone");
+    }
+
+    fn server(
+        name: &str,
+        state: McpServerState,
+        runtime_status: Option<&str>,
+        tools_error: Option<&str>,
+    ) -> CapabilityServer {
+        CapabilityServer {
+            name: name.into(),
+            state,
+            runtime_status: runtime_status.map(str::to_string),
+            tools_error: tools_error.map(str::to_string),
+        }
+    }
+
+    /// Acceptance 1's projection half: connected / failed / disabled rows list
+    /// each server with its state, and the failed row exposes both its
+    /// `runtimeStatus` and its `toolsError` reason (including the stale path).
+    #[test]
+    fn the_summary_lists_each_server_and_exposes_failed_runtime_and_tools_error() {
+        let caps = SessionCapabilities {
+            servers: vec![
+                server("node_repl", McpServerState::Connected, Some("connected"), None),
+                server(
+                    "artifact_session",
+                    McpServerState::Failed,
+                    Some("failed"),
+                    Some("MCP startup failed: spawn /old/runtime/artifact/run: os error 3"),
+                ),
+                server("codex_app", McpServerState::Disabled, Some("disabled"), None),
+            ],
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        assert!(text.contains("`node_repl`") && text.contains("已连接"), "{text}");
+        assert!(
+            text.contains("`artifact_session`")
+                && text.contains("连接失败")
+                && text.contains("runtimeStatus=failed")
+                && text.contains("toolsError=MCP startup failed")
+                && text.contains("/old/runtime/artifact/run"),
+            "the failed row exposes both wire reasons: {text}"
+        );
+        assert!(
+            text.contains("`codex_app`") && text.contains("已禁用"),
+            "the disabled row is marked: {text}"
+        );
+        assert!(
+            text.contains("ChatGPT Desktop"),
+            "the remedy names Desktop: {text}"
+        );
+        assert!(
+            text.contains("runtime/config/plugins"),
+            "the remedy names what to refresh: {text}"
+        );
+    }
+
+    /// Acceptance 3: a Cola-created thread without Desktop-only config gets a
+    /// truthful explanation — missing `artifact_session`, unavailable browser
+    /// access host — not a pending-Desktop-approval claim.
+    #[test]
+    fn a_cola_thread_explains_missing_desktop_capabilities_truthfully() {
+        let caps = SessionCapabilities {
+            servers: vec![server(
+                "node_repl",
+                McpServerState::Connected,
+                Some("connected"),
+                Some("The browser access host is unavailable"),
+            )],
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        assert!(
+            text.contains("artifact_session") && text.contains("缺失"),
+            "the absent Desktop-only server is explained: {text}"
+        );
+        assert!(
+            text.contains("内置浏览器")
+                && text.contains("不可用")
+                && text.contains("The browser access host is unavailable"),
+            "the reported browser failure is quoted, not hidden: {text}"
+        );
+        for forbidden in ["Desktop 批准", "Desktop 审批", "等待 Desktop", "审批中"] {
+            assert!(
+                !text.contains(forbidden),
+                "an unavailable capability is not a pending Desktop approval (`{forbidden}`): {text}"
+            );
+        }
+    }
+
+    /// Without a reported browser failure the card must not claim the browser
+    /// works: it says the app-server did not report it separately.
+    #[test]
+    fn a_connected_node_repl_never_claims_the_browser_works() {
+        let caps = SessionCapabilities {
+            servers: vec![server(
+                "node_repl",
+                McpServerState::Connected,
+                Some("connected"),
+                None,
+            )],
+        };
+        let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
+        assert!(
+            text.contains("内置浏览器") && text.contains("未单独报告"),
+            "the browser row stays honest without a separate report: {text}"
+        );
+        assert!(!text.contains("内置浏览器：✅"), "{text}");
+        assert!(
+            text.contains("artifact_session") && text.contains("缺失"),
+            "{text}"
+        );
     }
 }

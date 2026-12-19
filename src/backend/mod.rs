@@ -48,8 +48,8 @@ use crate::error::Result;
 
 use types::{
     AgentInfo, CreateSessionInput, FormAnswer, McpServerStatus, ModelInfo, ModelSurface, ModelSurfaceQuery,
-    PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionInfo, SessionList,
-    SessionSelection, SessionStatus,
+    PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionCapabilities,
+    SessionInfo, SessionList, SessionSelection, SessionStatus,
 };
 
 /// One skill a caller attaches to a prompt (spec #652): a small generation-neutral
@@ -226,8 +226,8 @@ pub enum SteerOutcome {
 /// [`Self::keeps_session_selection`], [`Self::reuse_continues_an_admitted_turn`],
 /// [`Self::resume_supported`], [`Self::resume`], [`Self::session_diff`],
 /// [`Self::task_runtime`], [`Self::shell_output`], [`Self::child_evidence`],
-/// [`Self::mcp_server_statuses`], [`Self::take_session_moves`] and
-/// [`Self::event_stream_epoch`].
+/// [`Self::mcp_server_statuses`], [`Self::session_capabilities`],
+/// [`Self::take_session_moves`] and [`Self::event_stream_epoch`].
 ///
 /// One more default is structural rather than a missing surface:
 /// [`Self::is_addressable_session_id`] answers the `ses…` id shape both
@@ -837,6 +837,19 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     /// A client with the surface overrides this and still reports a failed
     /// read as `Err`.
     async fn mcp_server_statuses(&self, _directory: Option<&str>) -> Result<Option<Vec<McpServerStatus>>> {
+        Ok(None)
+    }
+
+    /// The per-session capability read the deterministic Session Card surface
+    /// reports (issue #1440). `None` is **not applicable to this client** — the
+    /// default every OpenCode generation keeps; a client that publishes a
+    /// session-scoped capability status overrides it and reports a failed read
+    /// as `Err`, never as an empty list.
+    async fn session_capabilities(
+        &self,
+        _session_id: &str,
+        _directory: Option<&str>,
+    ) -> Result<Option<SessionCapabilities>> {
         Ok(None)
     }
 

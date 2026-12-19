@@ -34,7 +34,7 @@ use crate::backend::lifecycle::{AttachOutcome, EnsureAttached, ServerLifecycle};
 use crate::backend::types::{
     AgentInfo, ChangeScope, CreateSessionInput, FormAnswer, Location, ModelInfo, ModelOption, ModelScope,
     ModelSurface, ModelSurfaceQuery, PermissionRequest, PickKind, PromptFile, ProviderModels,
-    QuestionRequest, Session, SessionInfo, SessionModel, SessionStatus,
+    QuestionRequest, Session, SessionCapabilities, SessionInfo, SessionModel, SessionStatus,
 };
 use crate::backend::{
     Backend, BackendDirectory, ChildEvidence, ModelIdentity, PromptSkill, SessionTranscript, SkillInfo,
@@ -3432,6 +3432,20 @@ impl Backend for CodexClient {
         Ok(self.projections.status(session_id))
     }
 
+    /// The thread's own capability servers from `mcpServerStatus/list`
+    /// (issue #1440). A read failure is an `Err`; it never becomes an empty
+    /// capability list, because "nothing configured" and "could not read" are
+    /// different facts.
+    async fn session_capabilities(
+        &self,
+        session_id: &str,
+        _directory: Option<&str>,
+    ) -> Result<Option<SessionCapabilities>> {
+        super::capabilities::session_capabilities(self, session_id)
+            .await
+            .map(Some)
+    }
+
     fn tasks(&self) -> &TasksHandle {
         &self.tasks
     }
@@ -3962,6 +3976,14 @@ impl Backend for CodexLifecycle {
         directory: Option<&str>,
     ) -> Result<Option<SessionStatus>> {
         Backend::session_status(&self.current().await?, session_id, directory).await
+    }
+
+    async fn session_capabilities(
+        &self,
+        session_id: &str,
+        directory: Option<&str>,
+    ) -> Result<Option<SessionCapabilities>> {
+        Backend::session_capabilities(&self.current().await?, session_id, directory).await
     }
 
     fn tasks(&self) -> &TasksHandle {
@@ -10129,6 +10151,86 @@ mod tests {
             client.mcp_server_statuses(Some("/work")).await.unwrap(),
             None,
             "Codex has no full MCP pull surface"
+        );
+    }
+
+    /// Issue #1440 acceptance 1's wire half: the session-scoped capability read
+    /// asks `mcpServerStatus/list` with the thread id and projects the
+    /// connected / failed / disabled rows into the neutral shape, keeping the
+    /// failed row's `runtimeStatus` and `toolsError` reason.
+    #[tokio::test]
+    async fn session_capabilities_project_the_thread_scoped_mcp_status_fixture() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.set_mcp_server_statuses(json!({
+            "data": [
+                {
+                    "name": "node_repl",
+                    "runtimeStatus": "connected",
+                    "toolsError": null,
+                },
+                {
+                    "name": "artifact_session",
+                    "runtimeStatus": "failed",
+                    "toolsError": "MCP startup failed: spawn /old/runtime/artifact/run: os error 3",
+                },
+                {
+                    "name": "codex_app",
+                    "runtimeStatus": "disabled",
+                    "toolsError": null,
+                }
+            ],
+            "nextCursor": null
+        }));
+        let client = connect(&url).await;
+
+        let capabilities = client
+            .session_capabilities("thread-7", Some("/work"))
+            .await
+            .expect("the status read")
+            .expect("Codex publishes session capabilities");
+
+        assert_eq!(
+            capabilities
+                .servers
+                .iter()
+                .map(|server| (server.name.as_str(), server.state))
+                .collect::<Vec<_>>(),
+            vec![
+                ("node_repl", crate::backend::types::McpServerState::Connected),
+                ("artifact_session", crate::backend::types::McpServerState::Failed),
+                ("codex_app", crate::backend::types::McpServerState::Disabled),
+            ]
+        );
+        let failed = &capabilities.servers[1];
+        assert_eq!(failed.runtime_status.as_deref(), Some("failed"));
+        assert!(
+            failed
+                .tools_error
+                .as_deref()
+                .is_some_and(|error| error.contains("/old/runtime/artifact/run")),
+            "the failed row keeps the stale path: {failed:?}"
+        );
+
+        let params = server.mcp_status_params();
+        assert_eq!(params.len(), 1, "one request for one page: {params:?}");
+        assert_eq!(params[0]["threadId"], "thread-7");
+        assert_eq!(params[0]["detail"], "toolsAndAuthOnly");
+    }
+
+    #[test]
+    fn unknown_codex_capability_status_stays_unknown() {
+        use crate::backend::types::McpServerState;
+        assert_eq!(
+            crate::codex::capabilities::project_state(Some("somethingNew")),
+            McpServerState::Unknown
+        );
+        assert_eq!(
+            crate::codex::capabilities::project_state(None),
+            McpServerState::Unknown
+        );
+        assert_eq!(
+            crate::codex::capabilities::project_state(Some("authenticationRequired")),
+            McpServerState::NeedsAuth
         );
     }
 }

@@ -484,6 +484,72 @@ async fn the_session_card_omits_compaction_when_absent() {
     );
 }
 
+/// Issue #1440 acceptance 3: a `/card` read on a Cola-created Codex thread —
+/// the backend reports `node_repl`/`cua_repl` connected, no `artifact_session`,
+/// and the browser access host unavailable — renders a truthful capability
+/// explanation instead of a pending-Desktop-approval claim.
+#[tokio::test]
+async fn the_session_card_explains_missing_desktop_capabilities_truthfully() {
+    use crate::backend::types::{CapabilityServer, McpServerState, SessionCapabilities};
+    let transcript = crate::backend::SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "做点活"),
+        assistant(2_000, "答案。"),
+    ]);
+    let caps = SessionCapabilities {
+        servers: vec![
+            CapabilityServer {
+                name: "node_repl".into(),
+                state: McpServerState::Connected,
+                runtime_status: Some("connected".into()),
+                tools_error: Some("The browser access host is unavailable".into()),
+            },
+            CapabilityServer {
+                name: "cua_repl".into(),
+                state: McpServerState::Connected,
+                runtime_status: Some("connected".into()),
+                tools_error: None,
+            },
+        ],
+    };
+    let (_dir, app, _backend, platform) = scripted_app_prepared(
+        vec![transcript],
+        Some(SessionStatus::Idle),
+        |_| {},
+        move |backend| {
+            backend.given_session_capabilities("ses_test", caps);
+        },
+    )
+    .await;
+    send_command(&app, "/card", "msg_card").await;
+    let cards = posted_cards(&platform).await;
+    let card = cards.last().expect("the Session Card is posted");
+    let text = card_text(card);
+    assert!(
+        text.contains("**能力**"),
+        "the capability section is on /card: {text}"
+    );
+    assert!(
+        text.contains("node_repl") && text.contains("已连接"),
+        "each capability server and its state is listed: {text}"
+    );
+    assert!(
+        text.contains("artifact_session") && text.contains("缺失"),
+        "the absent Desktop-only server is explained: {text}"
+    );
+    assert!(
+        text.contains("内置浏览器")
+            && text.contains("不可用")
+            && text.contains("The browser access host is unavailable"),
+        "the reported browser failure is named truthfully: {text}"
+    );
+    for forbidden in ["Desktop 批准", "Desktop 审批", "等待 Desktop", "审批中"] {
+        assert!(
+            !text.contains(forbidden),
+            "the card must not claim a pending Desktop approval (`{forbidden}`): {text}"
+        );
+    }
+}
+
 /// A client that claims `background_runs` but reports no launch renders no
 /// ledger rows — the honest empty answer, never an invented task — and logs the
 /// unsubstantiated claim once (ADR-0106's diagnosable failure). The empty read
