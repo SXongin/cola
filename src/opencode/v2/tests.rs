@@ -495,7 +495,8 @@ async fn session_info_unwraps_the_data_envelope_and_sends_no_directory_scope() {
                 "id": "ses_child",
                 "parentID": "ses_parent",
                 "title": "子会话",
-                "model": {"providerID": "opencode-go", "id": "deepseek-v4-flash"},
+                "agent": "build",
+                "model": {"providerID": "opencode-go", "id": "deepseek-v4-flash", "variant": "high"},
                 "location": {"directory": "/work/cola"},
                 "time": {"created": 1, "updated": 2},
             },
@@ -516,9 +517,12 @@ async fn session_info_unwraps_the_data_envelope_and_sends_no_directory_scope() {
         "location.directory decodes onto SessionInfo"
     );
     assert_eq!(info.title.as_deref(), Some("子会话"));
+    assert_eq!(info.agent.as_deref(), Some("build"));
+    assert_eq!(info.time.as_ref().map(|time| time.updated), Some(2));
     let model = info.model.as_ref().expect("model should parse");
     assert_eq!(model.provider_id, "opencode-go");
     assert_eq!(model.id, "deepseek-v4-flash");
+    assert_eq!(model.variant.as_deref(), Some("high"));
 
     let request = last_request(&server);
     assert_eq!(request.method, "GET");

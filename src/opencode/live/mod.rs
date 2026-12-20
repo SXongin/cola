@@ -965,7 +965,7 @@ async fn live_v2_scripted_selection_chain() {
     store.activate(entry).expect("seed the live mapping");
     let sessions = SessionsHandle::new(
         std::sync::Arc::new(tokio::sync::Mutex::new(store)),
-        std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+        std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         false,
         crate::bridge::session_gates::SessionGates::default(),
     );

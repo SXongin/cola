@@ -3641,6 +3641,7 @@ impl Backend for CodexClient {
         let model = self.projections.model(&thread.id).map(|model| SessionModel {
             provider_id: model.provider_id,
             id: model.model_id,
+            variant: None,
         });
         let title = (!thread.title().is_empty()).then(|| thread.title().to_string());
         Ok(SessionInfo {
@@ -3648,7 +3649,13 @@ impl Backend for CodexClient {
             parent_id: thread.parent_thread_id,
             directory: thread.cwd,
             title,
+            agent: None,
             model,
+            time: Some(crate::backend::types::SessionTime {
+                created: thread.created_at,
+                updated: thread.updated_at,
+                archived: None,
+            }),
         })
     }
 

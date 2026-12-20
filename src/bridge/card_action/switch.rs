@@ -25,6 +25,66 @@ use crate::bridge::handler::{
 };
 use crate::config::ThreadKey;
 
+/// Resolve a card's target row: the single-session read first (so a row outside
+/// a truncated list still resolves), bounded by the click's deadline and
+/// passing a directory hint for V1's instance routing; falls back to the cached
+/// full list when the read fails (e.g. a V1 instance-routed read without a
+/// directory scope).
+async fn switch_card_target(
+    core: &Arc<SharedCore>,
+    thread_key: &ThreadKey,
+    session_id: &str,
+    deadline: Instant,
+) -> Option<crate::backend::types::SessionListInfo> {
+    // The card was rendered from a warmed list; serve the displayed row from
+    // the fresh cache first so a stalled network read cannot starve the click.
+    if let Some(info) = core.cached_session_by_id(session_id).await {
+        return Some(info);
+    }
+    let mapped = {
+        let store = core.sessions.lock().await;
+        store.directory_for_session(session_id)
+    };
+    let hint = match mapped {
+        Some(directory) => Some(directory),
+        None => {
+            let store = core.sessions.lock().await;
+            store.current_directory(thread_key)
+        }
+    };
+    if let Some(directory) = hint.as_deref()
+        && let Ok(Ok(info)) = tokio::time::timeout_at(
+            deadline,
+            crate::bridge::command::fetch_session_list_info(&core.client, session_id, Some(directory)),
+        )
+        .await
+        && info.id == session_id
+        && crate::bridge::command::session_row_has_facts(&info)
+    {
+        return Some(info);
+    }
+    if let Ok(Ok(info)) = tokio::time::timeout_at(
+        deadline,
+        crate::bridge::command::fetch_session_list_info(&core.client, session_id, None),
+    )
+    .await
+        && info.id == session_id
+        && crate::bridge::command::session_row_has_facts(&info)
+    {
+        return Some(info);
+    }
+    tokio::time::timeout_at(
+        deadline,
+        core.cached_session_list(crate::backend::types::SessionListQuery::default()),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .sessions
+    .into_iter()
+    .find(|s| s.id == session_id)
+}
+
 /// The `/switch` card's callback. The body parses `op` and dispatches its nine
 /// shapes; a click naming no known op (or a target the session list no longer
 /// holds) stays unanswered.
@@ -101,8 +161,7 @@ impl App {
                 // one, and the general surfaces never adopt a child (spec
                 // #344; the sanctioned path is `/sub attach`).
                 let force = op == "force_adopt";
-                let sessions = core.cached_session_list().await.ok()?;
-                let target = sessions.sessions.iter().find(|s| s.id == session_id)?.clone();
+                let target = switch_card_target(core, &thread_key, session_id, deadline).await?;
                 let child_refusal = {
                     let store = core.sessions.lock().await;
                     command::child_adoption_refusal(&store, &thread_key, &target)
@@ -260,8 +319,7 @@ impl App {
                     });
                 };
                 let open_message_id = open_message_id.to_string();
-                let sessions = core.cached_session_list().await.ok()?;
-                let target = sessions.sessions.iter().find(|s| s.id == session_id)?.clone();
+                let target = switch_card_target(core, &thread_key, session_id, deadline).await?;
                 if target.is_child() {
                     return Some(CardActionResult {
                         card: None,

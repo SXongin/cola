@@ -58,14 +58,6 @@ pub(crate) async fn switch_card_data(
     Option<String>,
     bool,
 ) {
-    let list = handles
-        .flow
-        .sessions
-        .cached_session_list(&handles.flow.backend)
-        .await
-        .unwrap_or_default();
-    let truncated = list.truncated;
-    let sessions = list.sessions;
     // Pending-first (ADR-0041): a declared Pending Session defines the current
     // directory even though `get_active` is `None` for the thread.
     let current_dir = handles
@@ -82,6 +74,33 @@ pub(crate) async fn switch_card_data(
     } else {
         SwitchScope::All
     };
+    // Empty keyword = bounded recent roots (directory-scoped when active);
+    // explicit keyword = the full list (directory-scoped when active) with
+    // keyword matching applied locally after the cached read.
+    let query = if keyword.trim().is_empty() {
+        crate::backend::types::SessionListQuery {
+            parent: crate::backend::types::ParentFilter::RootsOnly,
+            directory: (scope == SwitchScope::Directory)
+                .then(|| current_dir.clone())
+                .flatten(),
+            limit: Some(200),
+        }
+    } else {
+        crate::backend::types::SessionListQuery {
+            directory: (scope == SwitchScope::Directory)
+                .then(|| current_dir.clone())
+                .flatten(),
+            ..Default::default()
+        }
+    };
+    let list = handles
+        .flow
+        .sessions
+        .cached_session_list(&handles.flow.backend, query)
+        .await
+        .unwrap_or_default();
+    let truncated = list.truncated;
+    let sessions = list.sessions;
     let lower = keyword.to_lowercase();
     let mut shown: Vec<crate::backend::types::SessionListInfo> = sessions
         .into_iter()
@@ -203,7 +222,14 @@ pub(crate) async fn child_card_data(
     let list = handles
         .flow
         .sessions
-        .cached_session_list(&handles.flow.backend)
+        .cached_session_list(
+            &handles.flow.backend,
+            crate::backend::types::SessionListQuery {
+                parent: crate::backend::types::ParentFilter::ChildrenOf(active_id.clone()),
+                directory: None,
+                limit: Some(200),
+            },
+        )
         .await
         .unwrap_or_default();
     let truncated = list.truncated;
@@ -335,7 +361,10 @@ pub(crate) async fn dir_card_data(
     let list = handles
         .flow
         .sessions
-        .cached_session_list(&handles.flow.backend)
+        .cached_session_list(
+            &handles.flow.backend,
+            crate::backend::types::SessionListQuery::default(),
+        )
         .await
         .unwrap_or_default();
     let truncated = list.truncated;
@@ -1444,8 +1473,16 @@ mod tests {
         )
         .await;
 
-        let first = app.core.cached_session_list().await.unwrap();
-        let second = app.core.cached_session_list().await.unwrap();
+        let first = app
+            .core
+            .cached_session_list(crate::backend::types::SessionListQuery::default())
+            .await
+            .unwrap();
+        let second = app
+            .core
+            .cached_session_list(crate::backend::types::SessionListQuery::default())
+            .await
+            .unwrap();
         assert!(
             first.truncated && second.truncated,
             "the truncated flag is retained in the cache"

@@ -83,6 +83,7 @@ impl crate::backend::Backend for MockBackend {
         hang_if_scripted(&self.hang_list_sessions).await;
         self.list_sessions_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.session_list_queries.lock().await.push(query.clone());
         Ok(query.apply_locally(crate::backend::types::SessionList::new(
             self.session_list.clone(),
             self.session_list_truncated,
@@ -932,7 +933,7 @@ impl crate::backend::Backend for MockBackend {
     async fn session_info(
         &self,
         session_id: &str,
-        _d: Option<&str>,
+        directory: Option<&str>,
     ) -> crate::error::Result<crate::backend::types::SessionInfo> {
         self.session_info_calls.lock().await.push(session_id.to_string());
         let call = self.session_info_calls.lock().await.len();
@@ -955,19 +956,54 @@ impl crate::backend::Backend for MockBackend {
             ));
         }
         hang_if_scripted(&self.hang_session_info).await;
-        let directory = self
-            .session_directories
-            .lock()
-            .expect("session directories lock")
+        if let Some(required) = self.session_info_required_directories.get(session_id)
+            && directory != Some(required.as_str())
+        {
+            return Err(crate::error::BridgeError::OpenCode(format!(
+                "session not found in directory scope: {session_id}"
+            )));
+        }
+        let row = self
+            .session_infos
             .get(session_id)
             .cloned()
-            .unwrap_or_default();
+            .or_else(|| self.session_list.iter().find(|row| row.id == session_id).cloned());
+        let explicit = self.session_directories.lock().expect("session directories lock");
+        if let Some(row) = row {
+            let directory = explicit.get(session_id).cloned().unwrap_or(row.directory);
+            let parent_id = self.session_parents.get(session_id).cloned().or(row.parent_id);
+            let title = self
+                .session_titles
+                .lock()
+                .unwrap()
+                .get(session_id)
+                .cloned()
+                .or_else(|| (!row.title.is_empty()).then_some(row.title));
+            let model = self.session_model.clone().or_else(|| {
+                row.model
+                    .clone()
+                    .and_then(|model| serde_json::from_value(model).ok())
+            });
+            return Ok(crate::backend::types::SessionInfo {
+                id: row.id,
+                parent_id,
+                directory,
+                title,
+                agent: row.agent,
+                model,
+                time: row.time,
+            });
+        }
+        let directory = explicit.get(session_id).cloned().unwrap_or_default();
+        drop(explicit);
         Ok(crate::backend::types::SessionInfo {
             id: session_id.to_string(),
             parent_id: self.session_parents.get(session_id).cloned(),
             directory,
             title: self.session_titles.lock().unwrap().get(session_id).cloned(),
+            agent: None,
             model: self.session_model.clone(),
+            time: None,
         })
     }
 

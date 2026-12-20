@@ -64,10 +64,11 @@ pub(crate) struct SessionsHandle {
     /// the `/model` and `/think` writes take their session's gate and re-read
     /// before writing, so a delayed pick cannot overwrite a switch's model.
     pub(crate) session_gates: crate::bridge::session_gates::SessionGates,
-    /// The 30 s session-list cache (`/switch`/`/attach`), invalidated by
-    /// the write paths below. Private: [`Self::cached_session_list`] and
-    /// [`Self::invalidate_cache`] are the accessors.
-    cache: Arc<Mutex<Option<SessionListCache>>>,
+    /// The 30 s query-keyed session-list cache (`/switch`/`/attach`/`/sub`),
+    /// invalidated by the write paths below. Private:
+    /// [`Self::cached_session_list`] and [`Self::invalidate_cache`] are the
+    /// accessors.
+    cache: Arc<Mutex<HashMap<crate::backend::types::SessionListQuery, SessionListCache>>>,
     /// `[bridge] default_auto_accept` (#513): the Auto-Accept flag every
     /// session cola CREATES starts with. Adoption paths never read it — an
     /// existing session keeps its own state.
@@ -288,7 +289,7 @@ pub(crate) enum ModelPickDecision {
 impl SessionsHandle {
     pub(crate) fn new(
         store: Arc<Mutex<SessionStore>>,
-        cache: Arc<Mutex<Option<SessionListCache>>>,
+        cache: Arc<Mutex<HashMap<crate::backend::types::SessionListQuery, SessionListCache>>>,
         default_auto_accept: bool,
         session_gates: crate::bridge::session_gates::SessionGates,
     ) -> Self {
@@ -661,7 +662,7 @@ impl SessionsHandle {
         entry: SessionEntry,
     ) -> crate::error::Result<(Option<String>, bool)> {
         let result = self.store.lock().await.activate_with_displacements(entry);
-        *self.cache.lock().await = None;
+        self.cache.lock().await.clear();
         result
     }
 
@@ -676,7 +677,7 @@ impl SessionsHandle {
         session_id: &str,
     ) -> crate::error::Result<Option<SessionEntry>> {
         let result = self.store.lock().await.remove_persist(session_id);
-        *self.cache.lock().await = None;
+        self.cache.lock().await.clear();
         result
     }
 
@@ -689,7 +690,7 @@ impl SessionsHandle {
         key: &ThreadKey,
     ) -> crate::error::Result<Vec<SessionEntry>> {
         let result = self.store.lock().await.remove_thread_persist(key);
-        *self.cache.lock().await = None;
+        self.cache.lock().await.clear();
         result
     }
 
@@ -707,39 +708,58 @@ impl SessionsHandle {
             .collect()
     }
 
-    /// Drop the session-list cache. Called whenever cola creates, adopts, forgets or
-    /// renames a session, so the next `/switch`/`/attach` is fresh.
+    /// Drop every session-list cache entry. Called whenever cola creates,
+    /// adopts, forgets, renames or moves a session, so the next discovery read
+    /// is fresh for every query.
     pub(crate) async fn invalidate_cache(&self) {
-        *self.cache.lock().await = None;
+        self.cache.lock().await.clear();
     }
 
-    /// The current `GET /session` snapshot, fetching (and caching for 30 s) when
-    /// missing or stale. Used by `/switch` and `/attach` so rapid
-    /// reuse stays off the wire.
+    /// A session row already present in a fresh cached query entry, without
+    /// touching the backend. A card callback uses this first: the card was
+    /// rendered from a warmed list, so its row answers off the cache even when
+    /// the click's deadline cannot fit another network read.
+    pub(crate) async fn cached_session_by_id(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::backend::types::SessionListInfo> {
+        let mut cache = self.cache.lock().await;
+        cache.retain(|_, cached| cached.fresh());
+        cache
+            .values()
+            .flat_map(|cached| cached.sessions.iter())
+            .find(|session| session.id == session_id)
+            .cloned()
+    }
+
+    /// The current session-list snapshot for `query`, fetching (and caching for
+    /// 30 s per structural query) when missing or stale. Keyword filtering
+    /// stays outside the cache key and operates on the cached result.
     pub(crate) async fn cached_session_list(
         &self,
         backend: &Arc<dyn crate::backend::Backend>,
+        query: crate::backend::types::SessionListQuery,
     ) -> crate::error::Result<crate::backend::types::SessionList> {
         let now = std::time::Instant::now();
         {
-            let cache = self.cache.lock().await;
-            if let Some(c) = cache.as_ref()
-                && c.fresh()
-            {
+            let mut cache = self.cache.lock().await;
+            cache.retain(|_, cached| cached.fresh());
+            if let Some(cached) = cache.get(&query) {
                 return Ok(crate::backend::types::SessionList::new(
-                    c.sessions.clone(),
-                    c.truncated,
+                    cached.sessions.clone(),
+                    cached.truncated,
                 ));
             }
         }
-        let list = backend
-            .list_sessions(crate::backend::types::SessionListQuery::default())
-            .await?;
-        *self.cache.lock().await = Some(SessionListCache {
-            fetched_at: now,
-            sessions: list.sessions.clone(),
-            truncated: list.truncated,
-        });
+        let list = backend.list_sessions(query.clone()).await?;
+        self.cache.lock().await.insert(
+            query,
+            SessionListCache {
+                fetched_at: now,
+                sessions: list.sessions.clone(),
+                truncated: list.truncated,
+            },
+        );
         Ok(list)
     }
 
@@ -1234,7 +1254,7 @@ impl SessionsHandle {
     ) -> crate::error::Result<bool> {
         let mut store = self.store.lock().await;
         let activated = store.activate_created(entry, generation)?;
-        *self.cache.lock().await = None;
+        self.cache.lock().await.clear();
         Ok(activated)
     }
 

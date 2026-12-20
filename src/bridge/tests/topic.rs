@@ -2794,3 +2794,51 @@ async fn the_switch_topic_adopt_clicks_pin_their_payload_keys_and_exact_results(
         "the steal maps the occupied session to the new topic"
     );
 }
+
+/// #1436: exact-id `/topic --adopt` resolves through the single-session read
+/// even when the full list is truncated and omits the target.
+#[tokio::test]
+async fn topic_adopt_exact_id_resolves_outside_truncated_list_via_single_read() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_truncated_sessions(vec![list_session("ses_other", "其他会话", "/work/other", 100)]);
+    backend.given_session_info(list_session("ses_old", "旧会话", "/work/old", 50));
+    backend.requiring_session_info_directory("ses_old", "/work/old");
+    let info_calls = backend.session_info_calls.clone();
+    let list_calls = backend.list_sessions_calls.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+    let old_owner = crate::config::ThreadKey::new("chat_old".into(), "chat_old".into());
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(old_owner.clone(), "ses_old", "/work/old"),
+    )
+    .await;
+
+    send_command(&app, "/topic --adopt ses_old --force", "msg_topic_adopt").await;
+
+    let topic_key = crate::config::ThreadKey::new("chat_1".into(), "omt_created_topic".into());
+    let entry = app
+        .sessions
+        .lock()
+        .await
+        .get_active(&topic_key)
+        .cloned()
+        .expect("the exact-id adoption opens the topic around the session");
+    assert_eq!(entry.session_id, "ses_old");
+    assert_eq!(entry.directory, "/work/old");
+    assert!(
+        app.sessions.lock().await.get_active(&old_owner).is_none(),
+        "the forced topic adoption steals the old mapping"
+    );
+    assert_eq!(
+        list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the exact-id topic adoption does not depend on the session list"
+    );
+    assert!(
+        info_calls.lock().await.iter().any(|id| id == "ses_old"),
+        "the single-session read resolved the id"
+    );
+}

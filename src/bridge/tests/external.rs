@@ -3093,7 +3093,10 @@ async fn session_sync_applies_event_moves_without_list_or_session_info() {
         .insert("ses_moved".into(), now_ms());
     // Warm the shared list cache at the pre-move location: a move must drop
     // it so discovery cannot adopt a stale row (review on #1430).
-    app.core.cached_session_list().await.unwrap();
+    app.core
+        .cached_session_list(crate::backend::types::SessionListQuery::default())
+        .await
+        .unwrap();
     assert_eq!(
         list_calls.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -3128,7 +3131,10 @@ async fn session_sync_applies_event_moves_without_list_or_session_info() {
         app.sessions.lock().await.entry_for_session("ses_ghost").is_none(),
         "an unmapped session's move creates no mapping"
     );
-    app.core.cached_session_list().await.unwrap();
+    app.core
+        .cached_session_list(crate::backend::types::SessionListQuery::default())
+        .await
+        .unwrap();
     assert_eq!(
         list_calls.load(std::sync::atomic::Ordering::SeqCst),
         2,

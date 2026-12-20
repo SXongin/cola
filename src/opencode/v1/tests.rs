@@ -861,7 +861,9 @@ async fn session_info_sends_the_directory_scope_and_parses_the_parent_chain() {
             "parentID": "ses_parent",
             "directory": "/work/cola",
             "title": "子会话",
-            "model": {"providerID": "opencode-go", "id": "deepseek-v4-flash"},
+            "agent": "build",
+            "model": {"providerID": "opencode-go", "id": "deepseek-v4-flash", "variant": "high"},
+            "time": {"created": 1, "updated": 2},
         })
         .to_string(),
     );
@@ -876,9 +878,12 @@ async fn session_info_sends_the_directory_scope_and_parses_the_parent_chain() {
     assert_eq!(info.parent_id.as_deref(), Some("ses_parent"));
     assert_eq!(info.directory, "/work/cola", "top-level V1 directory decodes");
     assert_eq!(info.title.as_deref(), Some("子会话"));
+    assert_eq!(info.agent.as_deref(), Some("build"));
+    assert_eq!(info.time.as_ref().map(|time| time.updated), Some(2));
     let model = info.model.as_ref().expect("model should parse");
     assert_eq!(model.provider_id, "opencode-go");
     assert_eq!(model.id, "deepseek-v4-flash");
+    assert_eq!(model.variant.as_deref(), Some("high"));
 
     let request = last_request(&server);
     assert_eq!(request.method, "GET");
@@ -887,6 +892,10 @@ async fn session_info_sends_the_directory_scope_and_parses_the_parent_chain() {
 
     client.session_info("ses_child", None).await.unwrap();
     assert_eq!(request_at(&server, 1).query, "", "no directory means no query");
+    // The unscoped GET /session/{id} is resolved by V1's workspace-routing
+    // middleware from the session id's own directory, so it reads a session in
+    // another project without a caller-supplied directory.
+    assert_eq!(request_at(&server, 1).path, "/session/ses_child");
 }
 
 #[tokio::test]

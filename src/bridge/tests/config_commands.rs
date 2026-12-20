@@ -153,6 +153,7 @@ async fn model_card_falls_back_to_the_server_recorded_model() {
     backend.with_session_model(crate::backend::types::SessionModel {
         provider_id: "opencode".into(),
         id: "gpt-4o".into(),
+        variant: None,
     });
     let (app, platform) = build_app(cfg, backend).await;
     let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
@@ -437,6 +438,7 @@ async fn drilled_model_page_does_not_resolve_the_current_selection() {
     backend.with_session_model(crate::backend::types::SessionModel {
         provider_id: "opencode".into(),
         id: "gpt-4o".into(),
+        variant: None,
     });
     let session_info_calls = backend.session_info_calls.clone();
     let (app, _platform) = build_app(cfg, backend).await;
@@ -554,6 +556,7 @@ async fn a_stalled_selection_ladder_still_returns_the_root_page_inside_the_ack_b
     backend.with_session_model(crate::backend::types::SessionModel {
         provider_id: "opencode".into(),
         id: "gpt-4o".into(),
+        variant: None,
     });
     backend.hang_session_info_reads(1);
     let queries = backend.model_surface_queries.clone();
@@ -627,6 +630,7 @@ async fn a_card_callback_charges_pre_dispatch_store_time_to_the_budget() {
     backend.with_session_model(crate::backend::types::SessionModel {
         provider_id: "opencode".into(),
         id: "gpt-4o".into(),
+        variant: None,
     });
     let queries = backend.model_surface_queries.clone();
     let (app, _platform) = build_app(cfg, backend).await;
