@@ -373,8 +373,11 @@ impl OpenCodeBackend {
         Ok(body.data)
     }
 
-    pub async fn list_sessions(&self) -> crate::error::Result<SessionList> {
-        self.strategy().list_sessions(&self.transport).await
+    pub async fn list_sessions(
+        &self,
+        query: crate::backend::types::SessionListQuery,
+    ) -> crate::error::Result<SessionList> {
+        self.strategy().list_sessions(&self.transport, query).await
     }
 
     /// Session locations observed on the live event stream since the last

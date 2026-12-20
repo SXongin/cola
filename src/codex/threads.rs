@@ -457,9 +457,10 @@ impl Threads {
         })
     }
 
-    /// Every thread the server lists, with no cwd filter. The neutral
-    /// `Backend::list_sessions` read has no directory argument; a Codex thread
-    /// carries its cwd on the row for the caller to filter.
+    /// Every thread the server lists, with no cwd filter. Codex emulates the
+    /// neutral query's parent/directory/limit filters locally after this read
+    /// (spec #1429): `thread/list` only carries the interactive source kinds
+    /// and cursor here, never structural query parameters.
     pub(crate) async fn list_all_any(&self) -> Result<Vec<SessionListInfo>> {
         self.list_all_page(None).await
     }
@@ -1188,6 +1189,114 @@ mod tests {
         assert!(params[0].get("cursor").is_none(), "the first page has no cursor");
         assert_eq!(params[1]["cursor"], "2");
         assert_eq!(params[2]["cursor"], "4");
+    }
+
+    /// #1435: Codex's neutral list applies parent/directory/limit locally and
+    /// never sends unsupported query parameters on `thread/list`.
+    #[tokio::test]
+    async fn list_sessions_applies_structural_query_locally_without_wire_filters() {
+        use crate::backend::Backend;
+        use crate::backend::types::{ParentFilter, SessionListQuery};
+
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-a",
+            "session-a",
+            "/work/cola",
+            "root a",
+        ));
+        let mut child = ScriptedThread::adopted("thread-child", "session-child", "/work/cola", "child");
+        child.parent_thread_id = Some("thread-a".to_string());
+        server.seed_thread(child);
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-b",
+            "session-b",
+            "/work/other",
+            "root b",
+        ));
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-c",
+            "session-c",
+            "/work/cola",
+            "root c",
+        ));
+        let client = connect(&url).await;
+
+        let ids = |list: &crate::backend::types::SessionList| {
+            list.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>()
+        };
+
+        let roots = Backend::list_sessions(
+            &client,
+            SessionListQuery {
+                parent: ParentFilter::RootsOnly,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("roots list");
+        assert_eq!(ids(&roots), ["thread-a", "thread-b", "thread-c"]);
+        assert!(!roots.truncated);
+
+        let children = Backend::list_sessions(
+            &client,
+            SessionListQuery {
+                parent: ParentFilter::ChildrenOf("thread-a".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("children list");
+        assert_eq!(ids(&children), ["thread-child"]);
+
+        let directory = Backend::list_sessions(
+            &client,
+            SessionListQuery {
+                directory: Some("/work/cola".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("directory list");
+        assert_eq!(ids(&directory), ["thread-a", "thread-child", "thread-c"]);
+
+        let limited = Backend::list_sessions(
+            &client,
+            SessionListQuery {
+                directory: Some("/work/cola".to_string()),
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("limited list");
+        assert_eq!(ids(&limited), ["thread-a", "thread-child"]);
+        assert!(
+            limited.truncated,
+            "more matching threads than the limit is truncated"
+        );
+
+        let exact = Backend::list_sessions(
+            &client,
+            SessionListQuery {
+                limit: Some(4),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("exact limit list");
+        assert_eq!(ids(&exact).len(), 4);
+        assert!(!exact.truncated, "keeping every matching thread is not truncated");
+
+        for params in server.list_params() {
+            assert!(
+                params.get("parentID").is_none()
+                    && params.get("directory").is_none()
+                    && params.get("limit").is_none()
+                    && params.get("order").is_none(),
+                "Codex emulates the structural query locally: {params:?}"
+            );
+        }
     }
 
     /// Issue #962: a sub-agent thread is a thread's child, not a session the

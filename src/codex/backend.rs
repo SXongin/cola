@@ -2910,9 +2910,12 @@ impl Backend for CodexClient {
         })
     }
 
-    async fn list_sessions(&self) -> Result<crate::backend::types::SessionList> {
+    async fn list_sessions(
+        &self,
+        query: crate::backend::types::SessionListQuery,
+    ) -> Result<crate::backend::types::SessionList> {
         let sessions = self.threads().list_all_any().await.map_err(client_error)?;
-        Ok(crate::backend::types::SessionList::new(sessions, false))
+        Ok(query.apply_locally(crate::backend::types::SessionList::new(sessions, false)))
     }
 
     async fn update_session_title(&self, session_id: &str, title: &str) -> Result<()> {
@@ -3845,8 +3848,11 @@ impl Backend for CodexLifecycle {
         Backend::create_session(&self.current().await?, input).await
     }
 
-    async fn list_sessions(&self) -> Result<crate::backend::types::SessionList> {
-        Backend::list_sessions(&self.current().await?).await
+    async fn list_sessions(
+        &self,
+        query: crate::backend::types::SessionListQuery,
+    ) -> Result<crate::backend::types::SessionList> {
+        Backend::list_sessions(&self.current().await?, query).await
     }
 
     async fn update_session_title(&self, session_id: &str, title: &str) -> Result<()> {
@@ -4622,7 +4628,10 @@ mod tests {
         ));
         let client = connect(&url).await;
 
-        let list = client.list_sessions().await.expect("the thread list read");
+        let list = client
+            .list_sessions(crate::backend::types::SessionListQuery::default())
+            .await
+            .expect("the thread list read");
         assert!(!list.truncated, "Codex has no page cap to truncate the list");
         assert_eq!(list.sessions.len(), 1);
         assert_eq!(list.sessions[0].directory, "/work/cola");

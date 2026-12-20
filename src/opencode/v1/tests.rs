@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::backend::parsing::parse_model;
+use crate::backend::types::{ParentFilter, SessionListQuery};
 use crate::bridge::test_support::{assert_line_level, capture_logs, level_count};
 use crate::error::BridgeError;
 use crate::opencode::client::OpenCodeBackend;
@@ -504,7 +505,7 @@ async fn list_sessions_gets_the_experimental_route_and_parses_camelcase_entries(
     );
     let client = v1_wire_client(&server, None);
 
-    let list = client.list_sessions().await.unwrap();
+    let list = client.list_sessions(SessionListQuery::default()).await.unwrap();
     assert!(!list.truncated, "a single terminating page is not truncated");
     let sessions = list.sessions;
 
@@ -558,7 +559,7 @@ async fn list_sessions_follows_the_cursor_to_the_end() {
     );
     let client = v1_wire_client(&server, None);
 
-    let list = client.list_sessions().await.unwrap();
+    let list = client.list_sessions(SessionListQuery::default()).await.unwrap();
     assert!(!list.truncated, "a terminating second page is not truncated");
     let sessions = list.sessions;
 
@@ -601,7 +602,7 @@ async fn list_sessions_reports_truncation_at_the_page_cap() {
     });
     let client = v1_wire_client(&server, None);
 
-    let list = client.list_sessions().await.unwrap();
+    let list = client.list_sessions(SessionListQuery::default()).await.unwrap();
 
     assert!(list.truncated, "a next cursor after the page cap means truncated");
     assert_eq!(list.sessions.len(), 100, "every fetched row is returned");
@@ -611,6 +612,163 @@ async fn list_sessions_reports_truncation_at_the_page_cap() {
         server.request_count(),
         100,
         "the follow stops at exactly MAX_SESSION_PAGES requests"
+    );
+}
+
+/// V1 has no structural query parameters on the wire: parent, directory and
+/// limit are applied locally after the full read, preserving server order.
+#[tokio::test]
+async fn list_sessions_applies_structural_query_locally_without_wire_filters() {
+    let server = TestHttpServer::start().await;
+    server.route(
+        "GET",
+        "/experimental/session",
+        200,
+        serde_json::json!([
+            {
+                "id": "ses_root_a",
+                "title": "root a",
+                "directory": "/work/cola",
+                "time": {"created": 1, "updated": 4},
+            },
+            {
+                "id": "ses_child",
+                "title": "child",
+                "directory": "/work/cola",
+                "parentID": "ses_root_a",
+                "time": {"created": 1, "updated": 3},
+            },
+            {
+                "id": "ses_root_b",
+                "title": "root b",
+                "directory": "/work/other",
+                "time": {"created": 1, "updated": 2},
+            },
+            {
+                "id": "ses_root_c",
+                "title": "root c",
+                "directory": "/work/cola",
+                "time": {"created": 1, "updated": 1},
+            },
+        ])
+        .to_string(),
+    );
+    let client = v1_wire_client(&server, None);
+
+    let ids = |list: &crate::backend::types::SessionList| {
+        list.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>()
+    };
+
+    let roots = client
+        .list_sessions(SessionListQuery {
+            parent: ParentFilter::RootsOnly,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(&roots), ["ses_root_a", "ses_root_b", "ses_root_c"]);
+    assert!(!roots.truncated);
+
+    let children = client
+        .list_sessions(SessionListQuery {
+            parent: ParentFilter::ChildrenOf("ses_root_a".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(&children), ["ses_child"]);
+
+    let directory = client
+        .list_sessions(SessionListQuery {
+            directory: Some("/work/cola".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(&directory), ["ses_root_a", "ses_child", "ses_root_c"]);
+
+    let limited = client
+        .list_sessions(SessionListQuery {
+            directory: Some("/work/cola".to_string()),
+            limit: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(&limited), ["ses_root_a", "ses_child"]);
+    assert!(
+        limited.truncated,
+        "more matching rows than the limit is truncated"
+    );
+
+    let exact = client
+        .list_sessions(SessionListQuery {
+            limit: Some(4),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(&exact).len(), 4);
+    assert!(!exact.truncated, "keeping every matching row is not truncated");
+
+    let above = client
+        .list_sessions(SessionListQuery {
+            limit: Some(5),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(&above).len(), 4);
+    assert!(!above.truncated);
+
+    assert!(
+        server.requests().iter().all(|request| request.query.is_empty()),
+        "V1 sends no unsupported parent/directory/limit/order parameters"
+    );
+}
+
+/// A source-truncated V1 read stays truncated even when the local query kept
+/// fewer rows than its limit.
+#[tokio::test]
+async fn list_sessions_propagates_source_truncation_into_a_local_query() {
+    let server = TestHttpServer::start().await;
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = served.clone();
+    server.route_dynamic("GET", "/experimental/session", move |_| {
+        let page = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let body = serde_json::json!([{
+            "id": format!("ses_{page}"),
+            "title": format!("page {page}"),
+            "directory": "/work/cola",
+            "time": {"created": 1, "updated": 2},
+        }])
+        .to_string();
+        DynamicResponse::new(200, "application/json", body).header("x-next-cursor", format!("cursor-{page}"))
+    });
+    let client = v1_wire_client(&server, None);
+
+    let list = client
+        .list_sessions(SessionListQuery {
+            parent: ParentFilter::RootsOnly,
+            limit: Some(200),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(list.sessions.len(), 100);
+    assert!(
+        list.truncated,
+        "the source page cap propagates even though fewer than the limit matched"
+    );
+    assert!(
+        server.requests().iter().all(|request| {
+            request.query_param("parentID").is_none()
+                && request.query_param("directory").is_none()
+                && request.query_param("limit").is_none()
+                && request.query_param("order").is_none()
+        }),
+        "no structural parameters are sent on the wire"
     );
 }
 
@@ -632,7 +790,7 @@ async fn list_sessions_falls_back_to_the_project_scoped_route_on_404() {
     );
     let client = v1_wire_client(&server, None);
 
-    let list = client.list_sessions().await.unwrap();
+    let list = client.list_sessions(SessionListQuery::default()).await.unwrap();
     assert!(!list.truncated, "the fallback list has no cursor follow");
     let sessions = list.sessions;
 
@@ -649,7 +807,10 @@ async fn list_sessions_only_falls_back_on_404() {
     server.route("GET", "/experimental/session", 500, r#"{"error":"boom"}"#);
     let client = v1_wire_client(&server, None);
 
-    let err = client.list_sessions().await.unwrap_err();
+    let err = client
+        .list_sessions(SessionListQuery::default())
+        .await
+        .unwrap_err();
 
     assert!(matches!(err, BridgeError::Http(_)), "unexpected: {err:?}");
     assert_eq!(server.request_count(), 1, "a 500 must not fall back to /session");

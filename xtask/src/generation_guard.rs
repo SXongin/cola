@@ -57,7 +57,13 @@ pub(crate) const FORBIDDEN: &[(&str, &str)] = &[
     ("\"/provider", "V1 route literal"),
     ("\"/prompt_async", "V1 route literal"),
     ("url(\"/agent\")", "V1 route literal"),
-    ("append_pair(\"directory\"", "V1 instance-routing query"),
+    // V1's per-call instance routing appends `directory` to an already-built
+    // URL; V2's native structural session-list filter also spells `directory=`
+    // (spec #1429), so only the V1 call form is a coupling finding.
+    (
+        "url.query_pairs_mut().append_pair(\"directory\"",
+        "V1 instance-routing query",
+    ),
     ("\"callID\"", "V1 wire field name"),
     ("\"modelID\"", "V1 wire field name"),
     ("\"step-start\"", "V1 wire part type"),
@@ -180,7 +186,18 @@ mod tests {
         );
         assert_eq!(findings[0].pattern, "\"callID\"");
         assert_eq!(findings[1].pattern, "\"modelID\"");
-        assert_eq!(findings[2].pattern, "append_pair(\"directory\"");
+        assert_eq!(
+            findings[2].pattern,
+            "url.query_pairs_mut().append_pair(\"directory\""
+        );
+    }
+
+    /// V2's native structural session-list query carries a flat `directory=`
+    /// filter too (spec #1429); it is not V1's per-call instance routing.
+    #[test]
+    fn v2_structural_directory_filter_does_not_trip_the_guard() {
+        let content = "pairs.append_pair(\"directory\", directory);\n";
+        assert_eq!(scan_source("src/opencode/v2/mod.rs", content), Vec::new());
     }
 
     #[test]

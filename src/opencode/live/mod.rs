@@ -2262,7 +2262,12 @@ async fn wait_for_ready(backend: &OpenCodeBackend, server: &LiveServer) {
     poll_until(
         "the child V1 server to answer",
         POLL_TIMEOUT,
-        || async { backend.list_sessions().await.map(|_| Some(())) },
+        || async {
+            backend
+                .list_sessions(crate::backend::types::SessionListQuery::default())
+                .await
+                .map(|_| Some(()))
+        },
         || server.stderr(),
     )
     .await;

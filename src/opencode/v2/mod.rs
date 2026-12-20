@@ -75,8 +75,9 @@ use crate::error::Result;
 use super::strategy::GenerationStrategy;
 use super::transport::{Transport, body_preview, read_failure, read_failure_quiet};
 use crate::backend::types::{
-    AgentInfo, FormAnswer, FormValue, McpServerStatus, ModelInfo, PermissionRequest, PromptFile,
-    ProviderModels, QuestionRequest, SessionInfo, SessionList, SessionSelection, SessionStatus,
+    AgentInfo, FormAnswer, FormValue, McpServerStatus, ModelInfo, ParentFilter, PermissionRequest,
+    PromptFile, ProviderModels, QuestionRequest, SessionInfo, SessionList, SessionListQuery,
+    SessionSelection, SessionStatus,
 };
 
 /// The session root: list, get, update (PATCH), delete, and the per-session
@@ -207,6 +208,39 @@ pub(crate) struct V2Strategy {
     /// builds a fresh strategy, and a session's own rows never leak to
     /// another.
     jobs: Mutex<HashMap<String, CachedJobRows>>,
+}
+
+/// One session-list page URL: the structural query mapped onto V2's native
+/// filters, in a fixed parameter order, repeated unchanged on cursor pages.
+fn session_list_url(
+    http: &Transport,
+    query: &SessionListQuery,
+    cursor: Option<&str>,
+) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(&http.url(SESSION))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        match &query.parent {
+            ParentFilter::Any => {}
+            ParentFilter::RootsOnly => {
+                pairs.append_pair("parentID", "null");
+            }
+            ParentFilter::ChildrenOf(id) => {
+                pairs.append_pair("parentID", id);
+            }
+        }
+        if let Some(directory) = &query.directory {
+            pairs.append_pair("directory", directory);
+        }
+        if let Some(limit) = query.limit {
+            pairs.append_pair("limit", &limit.to_string());
+        }
+        pairs.append_pair("order", "desc");
+        if let Some(cursor) = cursor {
+            pairs.append_pair("cursor", cursor);
+        }
+    }
+    Ok(url)
 }
 
 /// The location-scoped list URL: V2 selects an instance/workspace with the
@@ -411,25 +445,36 @@ impl GenerationStrategy for V2Strategy {
     /// there is no 404 fallback: a server with no `/api/session` is not a V2
     /// server, and attach detection already decided the generation.
     ///
-    /// Children stay in the returned set — the child policy belongs to each
-    /// caller (ADR-0008) — and no `parentID` filter is sent.
-    async fn list_sessions(&self, http: &Transport) -> Result<SessionList> {
+    /// The structural query maps onto the server's native filters (`parentID`,
+    /// `directory`, `limit`, `order=desc`), repeated unchanged on cursor pages.
+    /// Children stay in the returned set unless the query asks for a parent
+    /// relation — the child policy belongs to each caller (ADR-0008). A limited
+    /// read is reported as truncated when it kept exactly `limit` rows, because
+    /// the server emits `cursor.next` for every non-empty page and more rows may
+    /// exist beyond the cap (spec #1429).
+    async fn list_sessions(&self, http: &Transport, query: SessionListQuery) -> Result<SessionList> {
         let mut sessions = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_SESSION_PAGES {
-            let mut url = reqwest::Url::parse(&http.url(SESSION))?;
-            if let Some(cursor) = &cursor {
-                url.query_pairs_mut().append_pair("cursor", cursor);
-            }
+            let url = session_list_url(http, &query, cursor.as_deref())?;
             let resp = http.client().get(url).send().await?;
             let page: wire::SessionListPage = resp.error_for_status()?.json().await?;
             let next = page.cursor.next.clone();
             let empty = page.data.is_empty();
             sessions.extend(page.data.into_iter().map(wire::RawSessionInfo::into_list_info));
+            if let Some(limit) = query.limit
+                && sessions.len() >= limit
+            {
+                sessions.truncate(limit);
+                return Ok(SessionList::new(sessions, true));
+            }
             match next {
                 Some(next) if !empty => cursor = Some(next),
                 _ => return Ok(SessionList::new(sessions, false)),
             }
+        }
+        if let Some(limit) = query.limit {
+            sessions.truncate(limit);
         }
         tracing::warn!(
             "session list: cursor.next still present after {MAX_SESSION_PAGES} pages; \

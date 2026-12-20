@@ -54,6 +54,65 @@ pub struct SessionListInfo {
     pub time: Option<SessionTime>,
 }
 
+/// The structural filter a session-list read asks for. It carries only facts a
+/// backend can answer without interpreting keywords: the parent relation, an
+/// optional directory, and an optional newest-first row limit. Keyword matching
+/// stays in the bridge layer (spec #1429).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionListQuery {
+    pub parent: ParentFilter,
+    pub directory: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Which sessions in the store a list read keeps by their parent relation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ParentFilter {
+    /// Every session, including child sessions.
+    #[default]
+    Any,
+    /// Top-level sessions only (`parentID` absent/null).
+    RootsOnly,
+    /// Direct children of this session id.
+    ChildrenOf(String),
+}
+
+impl SessionListQuery {
+    /// Apply this query to a list already read in full. The local fallback for
+    /// backends that cannot filter or limit server-side (V1, Codex): filter by
+    /// parent and directory in the existing order, then cap at `limit` and
+    /// report truncation when the source was truncated or more matching rows
+    /// existed than the limit kept.
+    pub fn apply_locally(self, list: SessionList) -> SessionList {
+        let mut sessions: Vec<SessionListInfo> = list
+            .sessions
+            .into_iter()
+            .filter(|session| self.matches(session))
+            .collect();
+        let mut truncated = list.truncated;
+        if let Some(limit) = self.limit
+            && sessions.len() > limit
+        {
+            truncated = true;
+            sessions.truncate(limit);
+        }
+        SessionList::new(sessions, truncated)
+    }
+
+    fn matches(&self, session: &SessionListInfo) -> bool {
+        let parent_matches = match &self.parent {
+            ParentFilter::Any => true,
+            ParentFilter::RootsOnly => !session.is_child(),
+            ParentFilter::ChildrenOf(id) => session.is_child_of(id),
+        };
+        parent_matches
+            && self
+                .directory
+                .as_deref()
+                .is_none_or(|directory| session.directory == directory)
+    }
+}
+
 /// One session-list read: the fetched rows and whether the backend stopped
 /// following pages before the store was exhausted (the page cap was hit while a
 /// next cursor was still present). Callers that search for a session must not
@@ -1554,5 +1613,51 @@ mod tests {
             crate::backend::TurnSettle::Complete,
             "a background-only client's terminal child run settles"
         );
+    }
+
+    #[test]
+    fn local_session_query_filters_caps_and_propagates_source_truncation() {
+        fn session(id: &str, directory: &str, parent: Option<&str>) -> SessionListInfo {
+            SessionListInfo {
+                id: id.into(),
+                title: id.into(),
+                directory: directory.into(),
+                parent_id: parent.map(str::to_string),
+                agent: None,
+                model: None,
+                time: None,
+            }
+        }
+        let source = SessionList::new(
+            vec![
+                session("a", "/work/cola", None),
+                session("child", "/work/cola", Some("a")),
+                session("b", "/work/other", None),
+            ],
+            true,
+        );
+        let roots = SessionListQuery {
+            parent: ParentFilter::RootsOnly,
+            directory: Some("/work/cola".into()),
+            limit: Some(5),
+        }
+        .apply_locally(source.clone());
+        assert_eq!(
+            roots.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert!(roots.truncated, "source truncation propagates");
+
+        let limited = SessionListQuery {
+            parent: ParentFilter::Any,
+            directory: None,
+            limit: Some(1),
+        }
+        .apply_locally(SessionList::new(source.sessions, false));
+        assert_eq!(
+            limited.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert!(limited.truncated, "more locally matching rows than the limit");
     }
 }
