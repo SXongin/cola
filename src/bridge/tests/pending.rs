@@ -1073,9 +1073,17 @@ async fn materialisation_drops_the_session_list_cache() {
     let list_calls = backend.list_sessions_calls.clone();
     let (app, _platform) = build_app(cfg, backend).await;
 
-    app.core.cached_session_list().await.unwrap();
+    app.core
+        .cached_session_list(crate::backend::types::SessionListQuery::default())
+        .await
+        .unwrap();
+    let query_a = crate::backend::types::SessionListQuery {
+        directory: Some("/work/a".into()),
+        ..Default::default()
+    };
+    app.core.cached_session_list(query_a.clone()).await.unwrap();
     let warm = list_calls.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(warm, 1, "first read fetches");
+    assert_eq!(warm, 2, "two query entries are warmed");
 
     seed_pending(&app, PendingEntry::new(key(), fixture_dir("work/proj"))).await;
     app.handle_message(incoming(
@@ -1089,11 +1097,15 @@ async fn materialisation_drops_the_session_list_cache() {
     .await;
     assert!(app.sessions.lock().await.get_active(&key()).is_some());
 
-    app.core.cached_session_list().await.unwrap();
+    app.core
+        .cached_session_list(crate::backend::types::SessionListQuery::default())
+        .await
+        .unwrap();
+    app.core.cached_session_list(query_a).await.unwrap();
     assert_eq!(
         list_calls.load(std::sync::atomic::Ordering::SeqCst),
-        warm + 1,
-        "materialisation drops the session-list cache"
+        warm + 2,
+        "materialisation drops every session-list cache entry"
     );
 }
 
@@ -1668,6 +1680,7 @@ async fn variant_only_pending_switches_the_creates_recorded_model() {
     backend.with_session_model(crate::backend::types::SessionModel {
         provider_id: "p".into(),
         id: "plain".into(),
+        variant: None,
     });
     let switch_calls = backend.switch_model_calls.clone();
     let (app, _platform) = build_app(cfg, backend).await;

@@ -2915,6 +2915,7 @@ async fn status_after_an_accepted_pick_reports_the_thread_model() {
         .with_session_model(crate::backend::types::SessionModel {
             provider_id: "openai".into(),
             id: "gpt-accepted".into(),
+            variant: None,
         });
     let (app, platform) = build_app(cfg, backend).await;
     let mut entry = entry();

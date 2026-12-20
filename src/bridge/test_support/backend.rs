@@ -376,6 +376,12 @@ pub struct MockBackend {
     /// The shared store served by `list_sessions` (for `/attach` and
     /// `/switch` tests).
     pub session_list: Vec<crate::backend::types::SessionListInfo>,
+    /// Per-session single-read rows served by `session_info`, for exact-id
+    /// resolution outside the (possibly truncated) list.
+    pub session_infos: std::collections::HashMap<String, crate::backend::types::SessionListInfo>,
+    /// Optional required directory scope per session for `session_info`: a
+    /// read with another scope 404s, modelling V1's instance routing.
+    pub session_info_required_directories: std::collections::HashMap<String, String>,
     /// Whether `list_sessions` reports its result as truncated at the page cap.
     pub session_list_truncated: bool,
     /// session_id → directory returned by `session_info` (the Session Sync
@@ -391,8 +397,10 @@ pub struct MockBackend {
     /// When true, `update_session_title` fails — materialisation must keep the
     /// created session (never orphan it) and warn.
     pub fail_title_patch: bool,
-    /// Counts `list_sessions` invocations (asserts the 30 s cache).
+    /// Counts `list_sessions` invocations (asserts the query-keyed cache).
     pub list_sessions_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Records every structural query `list_sessions` received, in call order.
+    pub session_list_queries: Arc<tokio::sync::Mutex<Vec<crate::backend::types::SessionListQuery>>>,
     /// Available agents served by `list_agents` (for the `/agent` card).
     pub agents: Vec<crate::backend::types::AgentInfo>,
     /// Registered skills served by `list_skills` (for the `/skill` picker and
@@ -784,6 +792,8 @@ impl MockBackend {
             session_parents: std::collections::HashMap::new(),
             fail_session_info_count: std::sync::atomic::AtomicUsize::new(0).into(),
             session_list: Vec::new(),
+            session_infos: std::collections::HashMap::new(),
+            session_info_required_directories: std::collections::HashMap::new(),
             session_list_truncated: false,
             session_directories: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_session_moves: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -791,6 +801,7 @@ impl MockBackend {
             update_title_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_title_patch: false,
             list_sessions_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_list_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             agents: Vec::new(),
             skills: Vec::new(),
             list_skills_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -899,6 +910,25 @@ impl MockBackend {
     ) -> &mut Self {
         self.session_list = sessions;
         self.session_list_truncated = true;
+        self
+    }
+
+    /// Scenario: `session_info` serves this row for an exact-id read (e.g. a
+    /// session outside a truncated full list).
+    pub(crate) fn given_session_info(&mut self, info: crate::backend::types::SessionListInfo) -> &mut Self {
+        self.session_infos.insert(info.id.clone(), info);
+        self
+    }
+
+    /// Scenario: an exact-id `session_info` read for `session_id` succeeds only
+    /// with this directory scope (models V1's instance routing).
+    pub(crate) fn requiring_session_info_directory(
+        &mut self,
+        session_id: &str,
+        directory: &str,
+    ) -> &mut Self {
+        self.session_info_required_directories
+            .insert(session_id.to_string(), directory.to_string());
         self
     }
 

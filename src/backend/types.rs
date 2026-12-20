@@ -58,7 +58,7 @@ pub struct SessionListInfo {
 /// backend can answer without interpreting keywords: the parent relation, an
 /// optional directory, and an optional newest-first row limit. Keyword matching
 /// stays in the bridge layer (spec #1429).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct SessionListQuery {
     pub parent: ParentFilter,
     pub directory: Option<String>,
@@ -66,7 +66,7 @@ pub struct SessionListQuery {
 }
 
 /// Which sessions in the store a list read keeps by their parent relation.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum ParentFilter {
     /// Every session, including child sessions.
     #[default]
@@ -385,10 +385,45 @@ pub struct SessionInfo {
     /// The server-managed session title (what OpenChamber shows).
     #[serde(default)]
     pub title: Option<String>,
+    /// The session's selected agent, when the backend reports one.
+    #[serde(default)]
+    pub agent: Option<String>,
     /// The model the server has recorded for the session
     /// (`Session.Info.model`: `{id, providerID, variant?}`).
     #[serde(default)]
     pub model: Option<SessionModel>,
+    /// The session's server timestamps, when the backend reports them.
+    #[serde(default)]
+    pub time: Option<SessionTime>,
+}
+
+impl SessionInfo {
+    /// The list row shape of this single-session read, for discovery/adoption
+    /// paths that resolve one exact id without walking the session list.
+    pub fn into_list_info(self) -> SessionListInfo {
+        SessionListInfo {
+            id: self.id,
+            title: self.title.unwrap_or_default(),
+            directory: self.directory,
+            parent_id: self.parent_id,
+            agent: self.agent,
+            model: self.model.map(|model| {
+                let mut value = serde_json::Map::new();
+                value.insert("id".to_string(), serde_json::Value::String(model.id));
+                value.insert(
+                    "providerID".to_string(),
+                    serde_json::Value::String(model.provider_id),
+                );
+                // The server's internal `"default"` spelling means unset and
+                // is never a real variant on the neutral row (ADR-0020).
+                if let Some(variant) = model.variant.filter(|variant| variant != "default") {
+                    value.insert("variant".to_string(), serde_json::Value::String(variant));
+                }
+                serde_json::Value::Object(value)
+            }),
+            time: self.time,
+        }
+    }
 }
 
 /// The model reference on a session (`Session.Info.model`).
@@ -397,6 +432,8 @@ pub struct SessionModel {
     #[serde(rename = "providerID")]
     pub provider_id: String,
     pub id: String,
+    #[serde(default)]
+    pub variant: Option<String>,
 }
 
 /// A session's durable model/agent selection — V2's session-scoped switches
@@ -1659,5 +1696,60 @@ mod tests {
             ["a"]
         );
         assert!(limited.truncated, "more locally matching rows than the limit");
+    }
+
+    #[test]
+    fn session_info_into_list_info_drops_the_reserved_default_variant() {
+        let info = SessionInfo {
+            id: "ses_1".into(),
+            parent_id: None,
+            directory: "/work/cola".into(),
+            title: Some("标题".into()),
+            agent: None,
+            model: Some(SessionModel {
+                provider_id: "opencode-go".into(),
+                id: "deepseek-v4-flash".into(),
+                variant: Some("default".into()),
+            }),
+            time: None,
+        };
+        let row = info.into_list_info();
+        assert_eq!(
+            crate::bridge::display::model_display(row.model.as_ref()).as_deref(),
+            Some("opencode-go/deepseek-v4-flash"),
+            "the reserved `default` sentinel is unset, never rendered as a variant"
+        );
+    }
+
+    #[test]
+    fn session_info_into_list_info_carries_agent_model_and_time() {
+        let info = SessionInfo {
+            id: "ses_1".into(),
+            parent_id: Some("ses_parent".into()),
+            directory: "/work/cola".into(),
+            title: Some("标题".into()),
+            agent: Some("build".into()),
+            model: Some(SessionModel {
+                provider_id: "opencode-go".into(),
+                id: "deepseek-v4-flash".into(),
+                variant: Some("high".into()),
+            }),
+            time: Some(SessionTime {
+                created: 1,
+                updated: 2,
+                archived: None,
+            }),
+        };
+        let row = info.into_list_info();
+        assert_eq!(row.id, "ses_1");
+        assert_eq!(row.title, "标题");
+        assert_eq!(row.directory, "/work/cola");
+        assert_eq!(row.parent_id.as_deref(), Some("ses_parent"));
+        assert_eq!(row.agent.as_deref(), Some("build"));
+        assert_eq!(row.time.as_ref().map(|time| time.updated), Some(2));
+        assert_eq!(
+            crate::bridge::display::model_display(row.model.as_ref()).as_deref(),
+            Some("opencode-go/deepseek-v4-flash@high")
+        );
     }
 }

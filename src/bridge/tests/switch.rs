@@ -3344,3 +3344,250 @@ async fn switch_card_adoption_refusals_pin_their_exact_toasts() {
         "an adoption of an unlisted session answers nothing"
     );
 }
+
+/// #1436: `/switch` (no keyword) directory scope captures a roots-only,
+/// directory-scoped, limit-200 query and finds an old session in that
+/// directory even when newer roots elsewhere would fill the global window.
+#[tokio::test]
+async fn switch_directory_scope_queries_bounded_roots_and_finds_old_session() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    let mut sessions: Vec<_> = (0..205)
+        .map(|i| {
+            list_session(
+                &format!("ses_new_{i}"),
+                &format!("新会话{i}"),
+                "/work/other",
+                10_000 + i,
+            )
+        })
+        .collect();
+    sessions.push(list_session("ses_old", "旧目录会话", "/work/old", 1));
+    backend.given_sessions(sessions);
+    let queries = backend.session_list_queries.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key, "ses_active", "/work/old"),
+    )
+    .await;
+
+    send_command(&app, "/switch", "m1").await;
+    let card = platform
+        .replied_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("the /switch card replies");
+    assert!(
+        card_text(&card).contains("旧目录会话"),
+        "the old session in the current directory is listed: {}",
+        card_text(&card)
+    );
+    let captured = queries.lock().await.clone();
+    assert_eq!(
+        captured,
+        vec![crate::backend::types::SessionListQuery {
+            parent: crate::backend::types::ParentFilter::RootsOnly,
+            directory: Some("/work/old".into()),
+            limit: Some(200),
+        }],
+        "the directory-scoped switch card uses the bounded structural query"
+    );
+}
+
+/// #1436: `/switch <keyword>` reads the full list (not the 200-row window)
+/// and keeps the thread's own mapped hit first.
+#[tokio::test]
+async fn switch_keyword_reads_full_list_and_prefers_thread_hits() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_sessions(vec![
+        list_session("ses_mine", "mine mapped", "/work/a", 100),
+        list_session("ses_other", "mine foreign", "/work/a", 200),
+    ]);
+    let queries = backend.session_list_queries.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+    let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key.clone(), "ses_mine", "/work/a"),
+    )
+    .await;
+
+    send_command(&app, "/switch mine", "m1").await;
+    assert_eq!(
+        app.sessions.lock().await.get_active(&key).unwrap().session_id,
+        "ses_mine",
+        "the thread's own mapped session wins"
+    );
+    assert_eq!(
+        *queries.lock().await,
+        vec![crate::backend::types::SessionListQuery::default()],
+        "the explicit keyword reads the full list"
+    );
+}
+
+/// #1436: an exact-id `/attach` (`--force` form) and `/switch <id>` resolve
+/// through the single-session read even when the full list is truncated and
+/// does not carry the target.
+#[tokio::test]
+async fn exact_id_attach_resolves_outside_a_truncated_full_list_via_single_read() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_truncated_sessions(vec![list_session("ses_other", "其他会话", "/work/other", 100)]);
+    backend.given_session_info(list_session("ses_old", "旧会话", "/work/old", 50));
+    backend.requiring_session_info_directory("ses_old", "/work/old");
+    let info_calls = backend.session_info_calls.clone();
+    let list_calls = backend.list_sessions_calls.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+    let old_owner = crate::config::ThreadKey::new("chat_old".into(), "chat_old".into());
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(old_owner.clone(), "ses_old", "/work/old"),
+    )
+    .await;
+    let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+
+    // The mapped owner's directory supplies the V1 single-read scope hint;
+    // `--force` steals the mapping into this chat without walking the list.
+    send_command(&app, "/switch ses_old --force", "m1").await;
+    let entry = app.sessions.lock().await.get_active(&key).cloned().unwrap();
+    assert_eq!(entry.session_id, "ses_old");
+    assert_eq!(entry.directory, "/work/old");
+    assert!(
+        app.sessions.lock().await.get_active(&old_owner).is_none(),
+        "the forced adoption steals the mapping"
+    );
+    assert_eq!(
+        list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the exact-id attach path never walks the session list"
+    );
+    assert!(
+        info_calls.lock().await.iter().any(|id| id == "ses_old"),
+        "the single-session read resolved the id: {:?}",
+        *info_calls.lock().await
+    );
+}
+
+/// #1436: a stalled exact-session read is bounded and falls back to the full
+/// list instead of hanging `/attach`.
+#[tokio::test]
+async fn exact_id_attach_times_out_to_the_full_list_fallback() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_sessions(vec![list_session("ses_slow", "慢会话", "/work/slow", 100)]);
+    backend.hang_session_info_reads(1);
+    let (app, _platform) = build_app(cfg, backend).await;
+    app.external
+        .request_timeout_ms
+        .store(20, std::sync::atomic::Ordering::Relaxed);
+    let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+
+    send_command(&app, "/switch ses_slow --force", "m1").await;
+    let entry = app.sessions.lock().await.get_active(&key).cloned().unwrap();
+    assert_eq!(entry.session_id, "ses_slow");
+    assert_eq!(entry.directory, "/work/slow");
+}
+
+/// #1436: `/name` rename clears every cached structural query, not only the
+/// default one.
+#[tokio::test]
+async fn rename_invalidates_every_session_list_query() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_sessions(vec![list_session("ses_a", "旧名", "/work/a", 100)]);
+    let calls = backend.list_sessions_calls.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+    let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key.clone(), "ses_a", "/work/a"),
+    )
+    .await;
+    let query_a = crate::backend::types::SessionListQuery {
+        directory: Some("/work/a".into()),
+        ..Default::default()
+    };
+    let query_b = crate::backend::types::SessionListQuery {
+        directory: Some("/work/b".into()),
+        ..Default::default()
+    };
+
+    app.core.cached_session_list(query_a.clone()).await.unwrap();
+    app.core.cached_session_list(query_b.clone()).await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    send_command(&app, "/name 新名字", "m1").await;
+    app.core.cached_session_list(query_a).await.unwrap();
+    app.core.cached_session_list(query_b).await.unwrap();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "rename clears every cached structural query"
+    );
+}
+
+/// #1436: a /switch card click resolves its displayed row from the warmed
+/// query cache without waiting on a stalled single-session read.
+#[tokio::test]
+async fn switch_card_adopt_uses_the_warmed_query_cache_without_a_stalled_read() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_sessions(vec![
+        list_session("ses_home", "家", "/work/home", 100),
+        list_session("ses_target", "目标", "/work/home", 200),
+    ]);
+    let info_calls = backend.session_info_calls.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key.clone(), "ses_home", "/work/home"),
+    )
+    .await;
+    send_command(&app, "/switch", "m_card").await;
+    let card = platform
+        .replied_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("the /switch card replies");
+    let mut adopt = card_buttons(&card)
+        .into_iter()
+        .find(|b| b["value"]["op"] == "adopt" && b["value"]["session_id"] == "ses_target")
+        .expect("the target row has an adopt button")["value"]
+        .clone();
+    adopt["operator_open_id"] = serde_json::json!(crate::bridge::test_support::TEST_HOST);
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        app.handle_card_action(adopt),
+    )
+    .await
+    .expect("the card click answers from the warmed cache")
+    .expect("the adopt returns a result");
+    assert!(result.card.is_some(), "the adoption patches the card");
+    assert_eq!(
+        app.sessions.lock().await.get_active(&key).unwrap().session_id,
+        "ses_target"
+    );
+    assert!(
+        info_calls.lock().await.is_empty(),
+        "the displayed row resolves from the warmed query cache with no network read"
+    );
+}

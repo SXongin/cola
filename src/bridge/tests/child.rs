@@ -3,7 +3,7 @@
 //! live status read per rendered row), the `/sub attach` takeover, and the
 //! child policy that keeps the general session surfaces roots-only.
 
-use crate::backend::types::SessionStatus;
+use crate::backend::types::{ParentFilter, SessionListQuery, SessionStatus};
 use crate::bridge::test_support::*;
 use crate::feishu::card::session::{CHILD_IDLE, CHILD_RUNNING};
 
@@ -1444,5 +1444,226 @@ async fn sub_card_controls_pin_their_payload_keys_and_exact_results() {
     assert!(
         app.host_action(unknown).await.is_none(),
         "no /sub op outside search/page is answered"
+    );
+}
+
+/// #1436: `/sub` queries direct children of the active session with the
+/// bounded limit, so a child older than the newest 200 roots is still listed
+/// (the query captures ChildrenOf + limit 200).
+#[tokio::test]
+async fn sub_queries_children_of_active_with_bounded_limit_and_finds_old_child() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    let mut sessions: Vec<_> = (0..205)
+        .map(|i| {
+            list_session(
+                &format!("ses_new_root_{i}"),
+                &format!("新根{i}"),
+                "/work/other",
+                10_000 + i,
+            )
+        })
+        .collect();
+    sessions.push(list_session("ses_active", "当前", "/work/root", 500));
+    sessions.push(child_of(
+        "ses_old_child",
+        "老孩子",
+        "/work/root",
+        1,
+        "ses_active",
+        "build",
+    ));
+    backend.given_sessions(sessions);
+    let queries = backend.session_list_queries.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key(), "ses_active", "/work/root"),
+    )
+    .await;
+
+    send_command(&app, "/sub", "m1").await;
+    let card = first_card(&platform).await;
+    let text = card_text(&card);
+    assert!(text.contains("老孩子"), "the old child is listed: {text}");
+    let captured = queries.lock().await.clone();
+    assert!(
+        captured.iter().any(|query| *query
+            == SessionListQuery {
+                parent: ParentFilter::ChildrenOf("ses_active".into()),
+                directory: None,
+                limit: Some(200),
+            }),
+        "the /sub read is ChildrenOf(active) limited to 200: {captured:?}"
+    );
+}
+
+/// #1436: the bounded children query carries its truncation flag onto the
+/// `/sub` card when it caps at 200 rows.
+#[tokio::test]
+async fn sub_card_carries_truncation_when_children_query_is_capped() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    let mut sessions = vec![list_session("ses_root", "根会话", "/work/root", 100_000)];
+    for i in 1..=201 {
+        sessions.push(child_of(
+            &format!("ses_c{i}"),
+            &format!("子{i}"),
+            "/work/root",
+            100_000 - i,
+            "ses_root",
+            "build",
+        ));
+    }
+    backend.given_sessions(sessions);
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key(), "ses_root", "/work/root"),
+    )
+    .await;
+
+    send_command(&app, "/sub", "m1").await;
+    let card = first_card(&platform).await;
+    assert!(
+        card_text(&card).contains(crate::feishu::card::session::TRUNCATED_LIST_NOTICE),
+        "the capped children card shows the truncation notice: {}",
+        card_text(&card)
+    );
+}
+
+/// #1436: `/sub attach` issues only the bounded children query on a hit; a
+/// miss performs the broader full-list confirmation to keep out-of-scope
+/// refusals distinct from no-match.
+#[tokio::test]
+async fn sub_attach_broadens_to_the_full_list_only_on_a_miss() {
+    // Hit: only the children query.
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_sessions(vec![
+        list_session("ses_root", "根会话", "/work/root", 100),
+        child_of("ses_c1", "重写渲染", "/work/root", 300, "ses_root", "build"),
+    ]);
+    let queries = backend.session_list_queries.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key(), "ses_root", "/work/root"),
+    )
+    .await;
+    send_command(&app, "/sub attach ses_c1", "m1").await;
+    let hit_queries = queries.lock().await.clone();
+    assert_eq!(
+        hit_queries,
+        vec![SessionListQuery {
+            parent: ParentFilter::ChildrenOf("ses_root".into()),
+            directory: None,
+            limit: Some(200),
+        }],
+        "a hit never walks the broader full list"
+    );
+
+    // Miss: children query first, then the broader full list.
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_sessions(vec![
+        list_session("ses_root", "根会话", "/work/root", 100),
+        child_of("ses_c1", "重写渲染", "/work/root", 300, "ses_root", "build"),
+        list_session("ses_other", "别的根", "/work/other", 400),
+    ]);
+    let queries = backend.session_list_queries.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key(), "ses_root", "/work/root"),
+    )
+    .await;
+    send_command(&app, "/sub attach ses_other", "m1").await;
+    let miss_queries = queries.lock().await.clone();
+    assert_eq!(
+        miss_queries,
+        vec![
+            SessionListQuery {
+                parent: ParentFilter::ChildrenOf("ses_root".into()),
+                directory: None,
+                limit: Some(200),
+            },
+            SessionListQuery::default(),
+        ],
+        "a miss broadens to the full list after the children query"
+    );
+    let text = platform.texts().await.join("\n");
+    assert!(text.contains("不是当前会话的直接子会话"), "{text}");
+}
+
+/// #1436: when the bounded children query is capped, a non-exact hit does not
+/// walk the broader full list (that confirmation stays miss-only); it also
+/// never silently adopts a visible match that an omitted child could shadow.
+#[tokio::test]
+async fn truncated_sub_attach_non_exact_hit_refuses_partial_adoption() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    let mut sessions = vec![list_session("ses_root", "根会话", "/work/root", 100_000)];
+    for i in 1..=200 {
+        sessions.push(child_of(
+            &format!("ses_c{i}"),
+            if i == 1 { "build worker alpha" } else { "其他子" },
+            "/work/root",
+            100_000 - i,
+            "ses_root",
+            "build",
+        ));
+    }
+    sessions.push(child_of(
+        "ses_old_match",
+        "build worker beta",
+        "/work/root",
+        1,
+        "ses_root",
+        "build",
+    ));
+    backend.given_sessions(sessions);
+    let queries = backend.session_list_queries.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key(), "ses_root", "/work/root"),
+    )
+    .await;
+
+    send_command(&app, "/sub attach build worker", "m1").await;
+    let text = platform.texts().await.join("\n");
+    assert!(
+        text.contains("子会话列表已截断") && text.contains("build worker alpha"),
+        "the capped partial hit asks for an exact id: {text}"
+    );
+    assert_eq!(
+        app.sessions
+            .lock()
+            .await
+            .get_active(&key())
+            .map(|entry| entry.session_id.as_str()),
+        Some("ses_root"),
+        "no partial adoption happens"
+    );
+    let captured = queries.lock().await.clone();
+    assert_eq!(
+        captured,
+        vec![SessionListQuery {
+            parent: ParentFilter::ChildrenOf("ses_root".into()),
+            directory: None,
+            limit: Some(200),
+        }],
+        "a capped non-exact hit keeps the broader full-list check miss-only"
     );
 }

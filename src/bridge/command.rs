@@ -2853,10 +2853,38 @@ async fn handle_switch(
     message_id: &str,
     kind: ConversationKind,
 ) -> crate::error::Result<()> {
+    // An exact id resolves through the single-session read first, so it works
+    // even when the full list is truncated or the target lies outside it.
+    // Mapped hits still switch; unmapped roots adopt; unmapped children fall
+    // through to the full-list child policy below.
+    if let Some(hit) = exact_session_read(handles, thread_key, keyword).await {
+        let entry = {
+            let store = handles.flow.sessions.store.lock().await;
+            store
+                .list_thread(thread_key)
+                .into_iter()
+                .find(|e| e.session_id == hit.id)
+                .cloned()
+        };
+        if let Some(entry) = entry {
+            handles.flow.activate(entry).await?;
+            let line =
+                crate::bridge::snapshot::adoption_line(&handles.snapshot_handles(), "切换", &hit).await;
+            handles.flow.platform.reply_text(message_id, &line).await?;
+            return Ok(());
+        }
+        if !hit.is_child() {
+            adopt_session(handles, thread_key, &hit, message_id, kind, false, "/switch").await?;
+            return Ok(());
+        }
+    }
     let list = handles
         .flow
         .sessions
-        .cached_session_list(&handles.flow.backend)
+        .cached_session_list(
+            &handles.flow.backend,
+            crate::backend::types::SessionListQuery::default(),
+        )
         .await?;
     let sessions = list.sessions;
     let lower = keyword.to_lowercase();
@@ -2949,6 +2977,168 @@ enum SessionResolution<'a> {
     Ambiguous(Vec<&'a crate::backend::types::SessionListInfo>),
     /// Nothing matched.
     None,
+}
+
+/// The owned resolution `/attach` and `/topic --adopt` act on: exact ids come
+/// from a single-session read (working outside a truncated list); non-exact
+/// queries come from the full list with its truncation flag.
+enum ResolvedSession {
+    Hit(crate::backend::types::SessionListInfo),
+    Ambiguous(Vec<crate::backend::types::SessionListInfo>),
+    None { truncated: bool },
+}
+
+/// Owned resolution for `/sub attach`, where the child set is rebuilt from a
+/// broader list and the borrowed [`SessionResolution`] cannot outlive it.
+enum OwnedResolution {
+    Hit(crate::backend::types::SessionListInfo),
+    Ambiguous(Vec<crate::backend::types::SessionListInfo>),
+    None,
+}
+
+fn resolve_owned_session(
+    sessions: &[crate::backend::types::SessionListInfo],
+    query: &str,
+) -> OwnedResolution {
+    match resolve_session(sessions, query) {
+        SessionResolution::Hit(session) => OwnedResolution::Hit(session.clone()),
+        SessionResolution::Ambiguous(hits) => OwnedResolution::Ambiguous(hits.into_iter().cloned().collect()),
+        SessionResolution::None => OwnedResolution::None,
+    }
+}
+
+/// Fetch one session's neutral list row through a single-session read.
+pub(crate) async fn fetch_session_list_info(
+    backend: &std::sync::Arc<dyn crate::backend::Backend>,
+    session_id: &str,
+    directory: Option<&str>,
+) -> crate::error::Result<crate::backend::types::SessionListInfo> {
+    let info = backend.session_info(session_id, directory).await?;
+    Ok(info.into_list_info())
+}
+
+/// Whether a query is a full session id (OpenCode's `ses_...`, Codex's UUID
+/// thread id, or a test/fixture `thread-...` id) — the form that resolves
+/// through the single-session read instead of the full list.
+fn looks_like_session_id(query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed != query || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if trimmed.starts_with("ses_") || trimmed.starts_with("thread-") {
+        return true;
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    matches!(
+        parts.as_slice(),
+        [a, b, c, d, e]
+            if a.len() == 8
+                && b.len() == 4
+                && c.len() == 4
+                && d.len() == 4
+                && e.len() == 12
+                && trimmed.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-')
+    )
+}
+
+/// Whether a single-session read carries any real session fact (not just the
+/// echoed id). A synthetic/empty row — the MockBackend's unscripted default —
+/// must not make an unknown exact id look adoptable.
+pub(crate) fn session_row_has_facts(info: &crate::backend::types::SessionListInfo) -> bool {
+    !info.directory.is_empty()
+        || !info.title.is_empty()
+        || info.parent_id.is_some()
+        || info.agent.is_some()
+        || info.model.is_some()
+        || info.time.is_some()
+}
+
+/// Try the single-session read for an exact id query: `Some(row)` only when
+/// the query looks like a full id, the read succeeds with a real session row,
+/// and the server answers the same id. Any other query (or a failed read)
+/// returns `None` so the caller falls back to the full-list resolution.
+async fn exact_session_read(
+    handles: &CommandHandles,
+    thread_key: &ThreadKey,
+    query: &str,
+) -> Option<crate::backend::types::SessionListInfo> {
+    if !looks_like_session_id(query) {
+        return None;
+    }
+    // A V1 server routes `GET /session/{id}` by directory when one is scoped,
+    // so pass the known mapping's directory (or the conversation's current
+    // project) first; V2 and Codex ignore it. The final attempt is the
+    // unscoped server-global session read, which V1's workspace routing
+    // resolves to the target's own directory for an exact id — so an unmapped
+    // session in another project still resolves without the full list.
+    let mapped = {
+        let store = handles.flow.sessions.store.lock().await;
+        store.directory_for_session(query)
+    };
+    let hint = match mapped {
+        Some(directory) => Some(directory),
+        None => handles.flow.sessions.current_directory(thread_key).await,
+    };
+    let timeout_ms = handles
+        .external
+        .request_timeout_ms
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    if let Some(directory) = hint.as_deref()
+        && let Some(info) = exact_session_read_attempt(handles, query, Some(directory), deadline).await
+    {
+        return Some(info);
+    }
+    exact_session_read_attempt(handles, query, None, deadline).await
+}
+
+/// One bounded attempt at the exact-session read; a timeout or failure is a
+/// miss so the caller can still fall back to the full list.
+async fn exact_session_read_attempt(
+    handles: &CommandHandles,
+    query: &str,
+    directory: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> Option<crate::backend::types::SessionListInfo> {
+    let directory = directory.map(str::to_string);
+    let read = tokio::time::timeout_at(
+        deadline,
+        fetch_session_list_info(&handles.flow.backend, query, directory.as_deref()),
+    )
+    .await;
+    read.ok()?
+        .ok()
+        .filter(|info| info.id == query && session_row_has_facts(info))
+}
+
+/// Resolve a `/attach` or `/topic --adopt` query: an exact id tries the
+/// single-session read first (so a session outside a truncated full list still
+/// resolves), falling back to the full list when the read fails or the id is
+/// not an exact hit; every non-exact query reads the full list and keeps its
+/// truncation flag for the miss wording.
+async fn resolve_session_for_adopt(
+    handles: &CommandHandles,
+    thread_key: &ThreadKey,
+    query: &str,
+) -> crate::error::Result<ResolvedSession> {
+    if let Some(info) = exact_session_read(handles, thread_key, query).await {
+        return Ok(ResolvedSession::Hit(info));
+    }
+    let list = handles
+        .flow
+        .sessions
+        .cached_session_list(
+            &handles.flow.backend,
+            crate::backend::types::SessionListQuery::default(),
+        )
+        .await?;
+    let truncated = list.truncated;
+    let sessions = list.sessions;
+    Ok(match resolve_session(&sessions, query) {
+        SessionResolution::Hit(s) => ResolvedSession::Hit(s.clone()),
+        SessionResolution::Ambiguous(hits) => ResolvedSession::Ambiguous(hits.into_iter().cloned().collect()),
+        SessionResolution::None => ResolvedSession::None { truncated },
+    })
 }
 
 /// Resolve a session keyword against the shared store: exact id → unique id
@@ -3062,31 +3252,25 @@ async fn handle_attach(
     message_id: &str,
     kind: ConversationKind,
 ) -> crate::error::Result<()> {
-    let list = handles
-        .flow
-        .sessions
-        .cached_session_list(&handles.flow.backend)
-        .await?;
-    let truncated = list.truncated;
-    let sessions = list.sessions;
-    match resolve_session(&sessions, query) {
-        SessionResolution::Hit(s) => {
+    match resolve_session_for_adopt(handles, thread_key, query).await? {
+        ResolvedSession::Hit(s) => {
             let refusal = {
                 let store = handles.flow.sessions.store.lock().await;
-                child_adoption_refusal(&store, thread_key, s)
+                child_adoption_refusal(&store, thread_key, &s)
             };
             if let Some(refusal) = refusal {
                 handles.flow.platform.reply_text(message_id, &refusal).await?;
                 return Ok(());
             }
-            adopt_session(handles, thread_key, s, message_id, kind, force, "/switch").await
+            adopt_session(handles, thread_key, &s, message_id, kind, force, "/switch").await
         }
-        SessionResolution::Ambiguous(hits) => {
-            let list = candidates_list("找到多个会话，请用完整 ID：", &hits);
+        ResolvedSession::Ambiguous(hits) => {
+            let refs: Vec<&crate::backend::types::SessionListInfo> = hits.iter().collect();
+            let list = candidates_list("找到多个会话，请用完整 ID：", &refs);
             handles.flow.platform.reply_text(message_id, &list).await?;
             Ok(())
         }
-        SessionResolution::None => {
+        ResolvedSession::None { truncated } => {
             let reply = session_miss_reply(query, truncated);
             handles.flow.platform.reply_text(message_id, &reply).await?;
             Ok(())
@@ -3138,18 +3322,6 @@ async fn handle_sub_attach(
             .await?;
         return Ok(());
     };
-    let list = handles
-        .flow
-        .sessions
-        .cached_session_list(&handles.flow.backend)
-        .await?;
-    let truncated = list.truncated;
-    let sessions = list.sessions;
-    let children: Vec<crate::backend::types::SessionListInfo> = sessions
-        .iter()
-        .filter(|s| s.is_child_of(&active_id) && !s.is_archived())
-        .cloned()
-        .collect();
     // A child-only run (a Codex collaboration child) has no session-list row:
     // its child id is still a direct child the attach may name. Union it in,
     // de-duped by id so OpenCode's session rows are unchanged. A run with no
@@ -3168,47 +3340,64 @@ async fn handle_sub_attach(
         .current_directory(thread_key)
         .await
         .unwrap_or_default();
-    let mut children = children;
-    for run in &runs {
-        let Some(child_id) = run.child_id.as_deref() else {
-            continue;
-        };
-        if children.iter().any(|child| child.id == child_id) {
-            continue;
-        }
-        children.push(crate::backend::types::SessionListInfo {
-            id: child_id.to_string(),
-            title: run.label.clone(),
-            // The run lives in the parent Session's project (ADR-0010).
-            directory: active_directory.clone(),
-            parent_id: Some(active_id.clone()),
-            agent: run.agent.clone(),
-            model: None,
-            time: run.started_at.map(|at| crate::backend::types::SessionTime {
-                created: at,
-                updated: at,
-                archived: None,
-            }),
-        });
+    let build_children = |sessions: &[crate::backend::types::SessionListInfo]| {
+        sub_attach_children(sessions, &active_id, &active_directory, &runs)
+    };
+    let list = handles
+        .flow
+        .sessions
+        .cached_session_list(
+            &handles.flow.backend,
+            crate::backend::types::SessionListQuery {
+                parent: crate::backend::types::ParentFilter::ChildrenOf(active_id.clone()),
+                directory: None,
+                limit: Some(200),
+            },
+        )
+        .await?;
+    let children_truncated = list.truncated;
+    let mut sessions = list.sessions;
+    let mut truncated = children_truncated;
+    let mut resolution = resolve_owned_session(&build_children(&sessions), query);
+    let mut broadened = false;
+    // Only a miss walks the broader full list (issue #1436), to distinguish an
+    // out-of-scope session from no match.
+    if matches!(resolution, OwnedResolution::None) {
+        broadened = true;
+        let full = handles
+            .flow
+            .sessions
+            .cached_session_list(
+                &handles.flow.backend,
+                crate::backend::types::SessionListQuery::default(),
+            )
+            .await?;
+        truncated = children_truncated || full.truncated;
+        sessions = full.sessions;
+        resolution = resolve_owned_session(&build_children(&sessions), query);
     }
-    match resolve_session(&children, query) {
-        SessionResolution::Hit(s) => {
-            adopt_session(handles, thread_key, s, message_id, kind, force, "/sub attach").await
+    match resolution {
+        OwnedResolution::Hit(s) => {
+            // A capped child window cannot prove a non-exact query has no
+            // second match beyond the cap. Never silently adopt a partial hit
+            // from the truncated window; ask for the exact id instead.
+            if children_truncated && !broadened && s.id != query {
+                let list = candidates_list(
+                    "子会话列表已截断，无法确认唯一匹配；请用 `/sub attach <完整ID>` 指定：",
+                    &[&s],
+                );
+                handles.flow.platform.reply_text(message_id, &list).await?;
+                return Ok(());
+            }
+            adopt_session(handles, thread_key, &s, message_id, kind, force, "/sub attach").await
         }
-        SessionResolution::Ambiguous(hits) => {
-            let list = candidates_list("找到多个子会话，请用完整 ID：", &hits);
+        OwnedResolution::Ambiguous(hits) => {
+            let refs: Vec<&crate::backend::types::SessionListInfo> = hits.iter().collect();
+            let list = candidates_list("找到多个子会话，请用完整 ID：", &refs);
             handles.flow.platform.reply_text(message_id, &list).await?;
             Ok(())
         }
-        SessionResolution::None => {
-            // The already-active child can never appear in its own children
-            // list, so re-running `/sub attach` on it must be caught here. The
-            // fallback is ONLY for a child the server reports: an active ROOT
-            // named by the query is a non-child and must fall through to the
-            // scope refusal, and a stale mapping absent from the fetched list
-            // is not in scope either — fabricating a record would bypass the
-            // scope gate. It goes through the same adoption path, whose
-            // already-active branch writes nothing and sends no card.
+        OwnedResolution::None => {
             if let Some(active_info) = sessions.iter().find(|s| s.id == active_id && s.is_child())
                 && matches!(
                     resolve_session(std::slice::from_ref(active_info), query),
@@ -3238,6 +3427,48 @@ async fn handle_sub_attach(
             reply_sub_attach_scope_miss(handles, query, message_id, &out_of_scope, truncated).await
         }
     }
+}
+
+/// The direct-child rows `/sub attach` resolves against: the session rows
+/// under `active_id`, plus child-only collaboration runs unioned in by child
+/// id (a call-keyed run has no child id and is never an attach target).
+fn sub_attach_children(
+    sessions: &[crate::backend::types::SessionListInfo],
+    active_id: &str,
+    active_directory: &str,
+    runs: &[crate::backend::AgentRun],
+) -> Vec<crate::backend::types::SessionListInfo> {
+    // A child-only run (a Codex collaboration child) has no session-list row:
+    // its child id is still a direct child the attach may name. Union it in,
+    // de-duped by id so OpenCode's session rows are unchanged.
+    let mut children: Vec<crate::backend::types::SessionListInfo> = sessions
+        .iter()
+        .filter(|s| s.is_child_of(active_id) && !s.is_archived())
+        .cloned()
+        .collect();
+    for run in runs {
+        let Some(child_id) = run.child_id.as_deref() else {
+            continue;
+        };
+        if children.iter().any(|child| child.id == child_id) {
+            continue;
+        }
+        children.push(crate::backend::types::SessionListInfo {
+            id: child_id.to_string(),
+            title: run.label.clone(),
+            // The run lives in the parent Session's project (ADR-0010).
+            directory: active_directory.to_string(),
+            parent_id: Some(active_id.to_string()),
+            agent: run.agent.clone(),
+            model: None,
+            time: run.started_at.map(|at| crate::backend::types::SessionTime {
+                created: at,
+                updated: at,
+                archived: None,
+            }),
+        });
+    }
+    children
 }
 
 /// Reply to a `/sub attach` miss after it was also not found among the rest of
@@ -3296,21 +3527,15 @@ async fn handle_topic_adopt(
     force: bool,
     message_id: &str,
 ) -> crate::error::Result<()> {
-    let list = handles
-        .flow
-        .sessions
-        .cached_session_list(&handles.flow.backend)
-        .await?;
-    let truncated = list.truncated;
-    let sessions = list.sessions;
-    let info = match resolve_session(&sessions, keyword) {
-        SessionResolution::Hit(s) => s.clone(),
-        SessionResolution::Ambiguous(hits) => {
-            let list = candidates_list("找到多个会话，请用完整 ID：", &hits);
+    let info = match resolve_session_for_adopt(handles, thread_key, keyword).await? {
+        ResolvedSession::Hit(info) => info,
+        ResolvedSession::Ambiguous(hits) => {
+            let refs: Vec<&crate::backend::types::SessionListInfo> = hits.iter().collect();
+            let list = candidates_list("找到多个会话，请用完整 ID：", &refs);
             handles.flow.platform.reply_text(message_id, &list).await?;
             return Ok(());
         }
-        SessionResolution::None => {
+        ResolvedSession::None { truncated } => {
             let reply = session_miss_reply(keyword, truncated);
             handles.flow.platform.reply_text(message_id, &reply).await?;
             return Ok(());

@@ -7,8 +7,8 @@ use crate::config::{SessionEntry, ThreadKey};
 use crate::feishu;
 
 /// A cached session-list snapshot (cross-store, most recently active first)
-/// with its fetch time. The 30 s TTL keeps `/switch`/`/attach` off the
-/// wire for rapid reuse; cola invalidates it immediately on create/adopt/rename.
+/// with its fetch time. The 30 s TTL keeps `/switch`/`/attach` off the wire;
+/// every query entry is invalidated immediately on create/adopt/rename/move.
 #[derive(Clone)]
 pub struct SessionListCache {
     pub fetched_at: std::time::Instant,
@@ -250,10 +250,10 @@ pub struct SharedCore {
     /// list, so the reminder's list-level nudge leads to the waiting message.
     /// Same `[bridge] instant_reminder` opt-in as the reminder itself.
     pub message_pins: Arc<crate::bridge::message_pins::MessagePins>,
-    /// Cached session-list snapshot for `/switch`, `/attach`
-    /// (30 s TTL; invalidated on create/adopt/rename). Private: the core's
+    /// Query-keyed session-list cache for discovery commands (30 s TTL; every
+    /// entry cleared on create/adopt/forget/rename/move). Private: the core's
     /// write wrappers and `invalidate_session_list_cache` own it.
-    session_list_cache: Arc<Mutex<Option<SessionListCache>>>,
+    session_list_cache: Arc<Mutex<HashMap<crate::backend::types::SessionListQuery, SessionListCache>>>,
     /// The active agent client (spec #860): the [`crate::backend::Backend`]
     /// every bridge path talks to. Named `client`, not `opencode`: the seam is
     /// a client, and the active one becomes a choice (#872). Today it is always
@@ -481,7 +481,7 @@ impl SharedCore {
             message_pins: Arc::new(crate::bridge::message_pins::MessagePins::new(
                 cfg.bridge.instant_reminder,
             )),
-            session_list_cache: Arc::new(Mutex::new(None)),
+            session_list_cache: Arc::new(Mutex::new(HashMap::new())),
             client,
             feishu,
             card_write_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -736,17 +736,26 @@ impl SharedCore {
         self.sessions_handle().get_session_id(thread_key).await
     }
 
-    /// The current `GET /session` snapshot, fetching (and caching for 30 s) when
-    /// missing or stale. Used by `/switch` and `/attach` so rapid
-    /// reuse stays off the wire.
-    pub(crate) async fn cached_session_list(
+    /// One row already cached by a fresh structural query, without network.
+    pub(crate) async fn cached_session_by_id(
         &self,
-    ) -> crate::error::Result<crate::backend::types::SessionList> {
-        self.sessions_handle().cached_session_list(&self.client).await
+        session_id: &str,
+    ) -> Option<crate::backend::types::SessionListInfo> {
+        self.sessions_handle().cached_session_by_id(session_id).await
     }
 
-    /// Drop the session-list cache. Called whenever cola creates, adopts, forgets or
-    /// renames a session, so the next `/switch`/`/attach` is fresh.
+    /// The current session-list snapshot for `query`, fetching (and caching
+    /// for 30 s per structural query) when missing or stale.
+    pub(crate) async fn cached_session_list(
+        &self,
+        query: crate::backend::types::SessionListQuery,
+    ) -> crate::error::Result<crate::backend::types::SessionList> {
+        self.sessions_handle()
+            .cached_session_list(&self.client, query)
+            .await
+    }
+
+    /// Drop every session-list cache entry on create/adopt/forget/rename/move.
     pub(crate) async fn invalidate_session_list_cache(&self) {
         self.sessions_handle().invalidate_cache().await;
     }
@@ -840,9 +849,13 @@ mod tests {
         let (app, _platform) = build_app(cfg, backend).await;
         let key = ThreadKey::new("chat_1".into(), "chat_1".into());
 
-        app.cached_session_list().await.unwrap();
+        app.cached_session_list(crate::backend::types::SessionListQuery::default())
+            .await
+            .unwrap();
         assert_eq!(sessions_fetches.load(Ordering::SeqCst), 1);
-        app.cached_session_list().await.unwrap();
+        app.cached_session_list(crate::backend::types::SessionListQuery::default())
+            .await
+            .unwrap();
         assert_eq!(
             sessions_fetches.load(Ordering::SeqCst),
             1,
@@ -852,7 +865,9 @@ mod tests {
         app.activate_session(SessionEntry::new(key, "ses_x", "/work/x"))
             .await
             .unwrap();
-        app.cached_session_list().await.unwrap();
+        app.cached_session_list(crate::backend::types::SessionListQuery::default())
+            .await
+            .unwrap();
         assert_eq!(sessions_fetches.load(Ordering::SeqCst), 2, "activate invalidates");
 
         let updated = app
@@ -862,7 +877,9 @@ mod tests {
             .unwrap()
             .expect("mapped session");
         assert_eq!(updated.agent.as_deref(), Some("build"));
-        app.cached_session_list().await.unwrap();
+        app.cached_session_list(crate::backend::types::SessionListQuery::default())
+            .await
+            .unwrap();
         assert_eq!(
             sessions_fetches.load(Ordering::SeqCst),
             2,
@@ -870,8 +887,153 @@ mod tests {
         );
 
         assert!(app.flow_handles().unmap("ses_x").await.unwrap().is_some());
-        app.cached_session_list().await.unwrap();
+        app.cached_session_list(crate::backend::types::SessionListQuery::default())
+            .await
+            .unwrap();
         assert_eq!(sessions_fetches.load(Ordering::SeqCst), 3, "remove invalidates");
+    }
+
+    /// The cache is keyed by structural query: two different queries never
+    /// alias, the same query reuses its own entry, and `truncated` survives.
+    #[tokio::test]
+    async fn session_list_cache_is_keyed_by_structural_query() {
+        let _wd = test_work_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let mut backend = MockBackend::new(realistic_parts());
+        backend.given_truncated_sessions(vec![
+            crate::bridge::test_support::list_session("ses_a", "A", "/work/a", 100),
+            crate::bridge::test_support::list_session("ses_b", "B", "/work/b", 200),
+        ]);
+        let sessions_fetches = backend.list_sessions_calls.clone();
+        let (app, _platform) = build_app(cfg, backend).await;
+        let query_a = crate::backend::types::SessionListQuery {
+            directory: Some("/work/a".into()),
+            limit: Some(200),
+            ..Default::default()
+        };
+        let query_b = crate::backend::types::SessionListQuery {
+            directory: Some("/work/b".into()),
+            limit: Some(200),
+            ..Default::default()
+        };
+
+        let a = app.cached_session_list(query_a.clone()).await.unwrap();
+        let b = app.cached_session_list(query_b.clone()).await.unwrap();
+        assert_eq!(
+            a.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["ses_a"]
+        );
+        assert_eq!(
+            b.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["ses_b"]
+        );
+        assert!(a.truncated && b.truncated, "truncation survives the cache");
+        assert_eq!(sessions_fetches.load(Ordering::SeqCst), 2, "queries do not alias");
+
+        let a_again = app.cached_session_list(query_a).await.unwrap();
+        assert_eq!(
+            a_again.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["ses_a"]
+        );
+        assert!(a_again.truncated, "the cached query keeps its own truncation");
+        assert_eq!(
+            sessions_fetches.load(Ordering::SeqCst),
+            2,
+            "the same query reuses its cached entry"
+        );
+    }
+
+    /// Every invalidation clears all query entries, not just the default one.
+    #[tokio::test]
+    async fn session_list_cache_invalidation_clears_every_query() {
+        let _wd = test_work_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let mut backend = MockBackend::new(realistic_parts());
+        backend.given_sessions(vec![
+            crate::bridge::test_support::list_session("ses_a", "A", "/work/a", 100),
+            crate::bridge::test_support::list_session("ses_b", "B", "/work/b", 200),
+        ]);
+        let sessions_fetches = backend.list_sessions_calls.clone();
+        let (app, _platform) = build_app(cfg, backend).await;
+        let key = ThreadKey::new("chat_1".into(), "chat_1".into());
+        let query_a = crate::backend::types::SessionListQuery {
+            directory: Some("/work/a".into()),
+            ..Default::default()
+        };
+        let query_b = crate::backend::types::SessionListQuery {
+            directory: Some("/work/b".into()),
+            ..Default::default()
+        };
+        let warm = || {
+            let app = Arc::clone(&app);
+            let query_a = query_a.clone();
+            let query_b = query_b.clone();
+            async move {
+                app.cached_session_list(query_a).await.unwrap();
+                app.cached_session_list(query_b).await.unwrap();
+            }
+        };
+
+        warm().await;
+        assert_eq!(sessions_fetches.load(Ordering::SeqCst), 2);
+        app.activate_session(SessionEntry::new(key.clone(), "ses_x", "/work/x"))
+            .await
+            .unwrap();
+        warm().await;
+        assert_eq!(
+            sessions_fetches.load(Ordering::SeqCst),
+            4,
+            "activate clears every entry"
+        );
+
+        app.flow_handles().unmap("ses_x").await.unwrap();
+        warm().await;
+        assert_eq!(
+            sessions_fetches.load(Ordering::SeqCst),
+            6,
+            "unmap clears every entry"
+        );
+
+        app.activate_session(SessionEntry::new(key.clone(), "ses_x", "/work/x"))
+            .await
+            .unwrap();
+        app.flow_handles().unmap_thread(&key).await.unwrap();
+        warm().await;
+        assert_eq!(
+            sessions_fetches.load(Ordering::SeqCst),
+            8,
+            "/switch forget (remove_thread_sessions) clears every entry"
+        );
+
+        app.activate_session(SessionEntry::new(key.clone(), "ses_x", "/work/x"))
+            .await
+            .unwrap();
+        warm().await;
+        let moved = app
+            .sessions_handle()
+            .follow_locations(&[("ses_x".to_string(), "/work/moved".to_string())])
+            .await
+            .unwrap();
+        assert!(
+            !moved.is_empty(),
+            "follow_locations reports that ses_x moved to /work/moved: {moved:?}"
+        );
+        warm().await;
+        assert_eq!(
+            sessions_fetches.load(Ordering::SeqCst),
+            12,
+            "a session move clears every entry"
+        );
+
+        app.invalidate_session_list_cache().await;
+        warm().await;
+        assert_eq!(
+            sessions_fetches.load(Ordering::SeqCst),
+            14,
+            "the explicit/rename/search invalidation clears every entry"
+        );
     }
 
     /// A settlement claim older than the TTL is abandoned: the sweep must not

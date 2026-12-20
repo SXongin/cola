@@ -1319,7 +1319,9 @@ mod core_only_client {
                 parent_id: None,
                 directory: String::new(),
                 title: None,
+                agent: None,
                 model: None,
+                time: None,
             })
         }
 

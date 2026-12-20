@@ -303,6 +303,12 @@ impl GenerationStrategy for V1Strategy {
     /// Fetch a session's info (canonical: `GET /session/{id}`), used to resolve
     /// a sub-task (child) session's parent chain so permission cards for subtask
     /// sessions can be routed to the chat the parent is mapped to.
+    ///
+    /// The unscoped `GET /session/{id}` is server-global for a session route:
+    /// V1's workspace-routing middleware resolves the session's own directory
+    /// from the id before dispatching (`getWorkspaceRouteSessionID` ->
+    /// `Session.get`), so an exact-id read across projects needs no caller
+    /// directory. A supplied `directory` is an explicit instance scope.
     async fn session_info(
         &self,
         http: &Transport,

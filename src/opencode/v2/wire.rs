@@ -148,7 +148,9 @@ impl RawSessionInfo {
                 .map(|location| location.directory)
                 .unwrap_or_default(),
             title: self.title,
+            agent: self.agent,
             model: decode_model_ref(self.model)?.map(RawModelRef::into_session_model),
+            time: self.time,
         })
     }
 
@@ -181,12 +183,15 @@ struct RawModelRef {
 }
 
 impl RawModelRef {
-    /// The neutral session-info model (the variant-blind DTO the parent-chain
-    /// and display readers consume).
+    /// The neutral session-info model, variant included when the server
+    /// reported a real one (the single-session read feeds topic-cover display
+    /// too); V2's reserved `"default"` sentinel is never a real variant
+    /// (ADR-0020).
     fn into_session_model(self) -> SessionModel {
         SessionModel {
             provider_id: self.provider_id,
             id: self.id,
+            variant: real_variant(self.variant),
         }
     }
 
@@ -1994,6 +1999,16 @@ mod tests {
         let model = info.model.expect("the model must survive the envelope");
         assert_eq!(model.provider_id, "opencode-go");
         assert_eq!(model.id, "deepseek-v4-flash");
+
+        let raw: RawSessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "ses_default_variant",
+            "model": {"id": "deepseek-v4-flash", "providerID": "opencode-go", "variant": "default"},
+        }))
+        .unwrap();
+        assert!(
+            raw.into_session_info().unwrap().model.unwrap().variant.is_none(),
+            "V2's reserved `default` sentinel is never a real variant"
+        );
     }
 
     /// A missing title/location reads empty, like every tolerant session row;
