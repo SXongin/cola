@@ -62,7 +62,7 @@ A spec is an issue; its tickets are standalone issues linked back to it by a `##
 
 **Every acceptance criterion names what decides it** — a code symbol, a wire field, a recorded fixture, or a command the reviewer can run. A criterion that names a lifecycle word — *accepted*, *delivered*, *rendered*, *committed* — cites its predicate (`FlushOutcome::accepted`, or the shape in words: "a delivered-only drain"), never the word alone: "persist only after the write is **accepted** … a write still owed a retry by the outbox does not record" is self-contradictory where `accepted` already includes owed, and it costs a review round to untangle (#1105: all four spec gaps in the sample were criteria that named nothing decidable).
 
-`ready-for-agent` is reserved for an issue whose criteria meet that; one that does not is not fully specified (`triage-labels.md`) and stays `needs-triage`. Finding a criterion undecidable mid-flight is free to fix — the gate re-runs on the PR body's `edited`, never on an issue edit.
+`ready-for-agent` is reserved for an issue whose criteria meet that; one that does not is not fully specified (`triage-labels.md`) and stays `needs-triage`. Finding a criterion undecidable mid-flight is free to fix — correct the issue, then carry the fix into the next review round (convert the PR to draft, push, and mark it ready); the gate re-reads linked issues every round, never on an issue edit alone, and an unchanged head is not re-reviewed.
 
 ## Wayfinding operations
 

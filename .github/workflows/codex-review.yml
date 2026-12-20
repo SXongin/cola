@@ -58,8 +58,11 @@
 # like the verdict parser. A PR that references nothing, or whose reference
 # cannot be fetched, fails the prompt step before Codex runs: the sandboxed
 # reviewer can fetch nothing itself, and a review that never saw a spec must
-# not look complete. `edited` sits in the trigger types so a body correction
-# that adds a missing reference re-runs the gate by itself.
+# not look complete. `edited` stays in the trigger types so a body correction
+# that adds a missing reference re-runs the gate by itself (#555), but only
+# when no Codex review has yet been posted for the head: the guard skips any
+# event for a head that already has a review comment, so an unchanged head is
+# never re-reviewed and body edits after a review spend no quota.
 #
 # Robustness (#530): the Codex action can hang AFTER Codex has written its
 # complete output — a surviving descendant keeps the runner's stdio open, so
@@ -110,15 +113,19 @@
 #
 # Requires the repository setting Actions -> General -> "Allow GitHub Actions
 # to create and approve pull requests". `require_last_push_approval` on the
-# `main: review` ruleset means every synchronize must approve the newest
-# commit; the last step skips the approval when the PR head moved mid-run.
+# `main: review` ruleset means every push must approve the newest commit; the
+# last step skips the approval when the PR head moved mid-run. A push does not
+# trigger this workflow: a draft waits for ready_for_review, and after a review
+# a fix round converts the PR back to draft, pushes, then marks it ready to
+# request exactly one fresh round on the new head.
 name: Codex Review
 
 on:
   pull_request:
-    # `edited` so a body correction that adds a missing issue reference
-    # re-runs the gate by itself (#555); body edits fire no `synchronize`.
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    # No `synchronize`: the expensive gate runs on a deliberate review request
+    # (draft -> ready, opened, reopened) or an `edited` body correction before
+    # any review exists for the head, never on every push.
+    types: [opened, reopened, ready_for_review, edited]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
@@ -132,9 +139,9 @@ jobs:
     # Fork PRs never see secrets, so the model would have no API key to run
     # with. Dependabot PRs are skipped for the same reason: their runs get no
     # repository secrets, so `GATE_KEY`/`OPENCODE_API_KEY` would be empty. Drafts wait for
-    # ready_for_review. Release PRs are skipped: their diff is a version bump
-    # of code already reviewed on main, and the cut merges with the admin
-    # bypass.
+    # ready_for_review; pushes to a ready PR fire no `synchronize` event here.
+    # Release PRs are skipped: their diff is a version bump of code already
+    # reviewed on main, and the cut merges with the admin bypass.
     if: >-
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -166,7 +173,35 @@ jobs:
       GATE_ENDPOINT: ${{ vars.GATE_ENDPOINT || 'https://opencode.ai/zen/go/v1/responses' }}
       GATE_MODEL: ${{ vars.GATE_MODEL || 'gpt-6-luna' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A head gets one review. `edited` and `reopened` can fire on a head that
+      # already has a posted review; skipping here keeps body edits and reruns
+      # from spending another gate round on an unchanged diff.
+      - name: Skip a head that already has a Codex review
+        id: head_review
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          marker="_Reviewed commit: \`$REVIEWED_SHA\`._"
+          existing=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
+            | jq -r --arg marker "$marker" '
+                flatten
+                | map(select((.body | startswith("## Codex review")) and (.body | contains($marker))))
+                | first
+                | .id // empty
+              ')
+          if [ -n "$existing" ]; then
+            echo "::notice title=Codex review skipped::Head $REVIEWED_SHA already has Codex review comment $existing; an unchanged head is never re-reviewed."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the reviewed head
+        if: steps.head_review.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Review the PR's head commit, not the synthetic merge ref, so the
           # comment and the approval both name a real commit.
@@ -183,6 +218,7 @@ jobs:
       # it; xtask extracts these heredocs and tests them (`cargo test -p xtask
       # codex_gate`), keeping one definition.
       - name: Write the workflow scripts
+        if: steps.head_review.outputs.skip != 'true'
         run: |
           cat > "$RUNNER_TEMP/codex-verdict.sh" <<'VERDICT_SH'
           # Shared verdict parsing for the Codex review gate (#530).
@@ -286,6 +322,7 @@ jobs:
       # a review that never saw a spec must not look complete. GH_TOKEN stays
       # on this step (and the posting steps) only.
       - name: Build the review prompt
+        if: steps.head_review.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -355,6 +392,7 @@ jobs:
       # post step only sees an empty output file. One minimal request, and any
       # status but 200 names the endpoint, the status and the body.
       - name: Check the gate credential
+        if: steps.head_review.outputs.skip != 'true'
         env:
           GATE_KEY: ${{ secrets.GATE_KEY || secrets.OPENCODE_API_KEY }}
         run: |
@@ -403,6 +441,7 @@ jobs:
       # review is still published if the step is cancelled at its bound; a cut
       # stream (no verdict) fails the post step instead of being published.
       - name: Run Codex (read-only)
+        if: steps.head_review.outputs.skip != 'true'
         id: codex
         continue-on-error: true
         timeout-minutes: 45
@@ -420,6 +459,7 @@ jobs:
       # anchors the readback: only this run's comment can decide this run's
       # approval, so no other comment can shadow or forge the verdict.
       - name: Post the review as a comment
+        if: steps.head_review.outputs.skip != 'true'
         id: review-comment
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -473,6 +513,7 @@ jobs:
       # not request changes, because they cannot dismiss their own review and
       # would lock the PR. Approval remains the merge gate.
       - name: Approve when the verdict is clean
+        if: steps.head_review.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMENT_ID: ${{ steps.review-comment.outputs.comment_id }}

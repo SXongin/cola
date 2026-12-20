@@ -16,6 +16,7 @@
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
@@ -685,6 +686,122 @@ mod tests {
         assert!(
             approve.contains("exit 1"),
             "a non-PASS verdict must fail the approve step (#555)"
+        );
+    }
+
+    #[test]
+    fn the_gate_runs_on_review_requests_not_every_push() {
+        let workflow = workflow();
+        let trigger = workflow
+            .split("on:\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\nconcurrency:").next())
+            .expect("the workflow declares its pull_request triggers");
+        let types = trigger
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("types:"))
+            .expect("the trigger types are declared");
+        assert_eq!(
+            types.trim(),
+            "[opened, reopened, ready_for_review, edited]",
+            "a push must not spend a review round; ready_for_review requests one"
+        );
+        let guard = step(&workflow, "Skip a head that already has a Codex review");
+        for needle in [
+            "id: head_review",
+            "REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}",
+            "## Codex review",
+            "_Reviewed commit:",
+            "skip=true",
+            "GITHUB_OUTPUT",
+        ] {
+            assert!(guard.contains(needle), "the head-review guard must use {needle}");
+        }
+        let guard_at = workflow
+            .find("- name: Skip a head that already has a Codex review")
+            .unwrap();
+        let checkout_at = workflow.find("- name: Check out the reviewed head").unwrap();
+        assert!(
+            guard_at < checkout_at,
+            "the guard must run before checkout and Codex"
+        );
+        for name in [
+            "Check out the reviewed head",
+            "Write the workflow scripts",
+            "Build the review prompt",
+            "Check the gate credential",
+            "Run Codex (read-only)",
+            "Post the review as a comment",
+            "Approve when the verdict is clean",
+        ] {
+            let body = step(&workflow, name);
+            assert!(
+                body.contains("if: steps.head_review.outputs.skip != 'true'"),
+                "the {name} step must be skipped when the head already has a review"
+            );
+        }
+    }
+
+    #[test]
+    fn the_head_review_guard_skips_a_reviewed_head() {
+        fn run(comments: &str, sha: &str) -> String {
+            let workflow = workflow();
+            let script = run_block(step(&workflow, "Skip a head that already has a Codex review"));
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "cola-codex-head-review-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let gh = bin.join("gh");
+            std::fs::write(&gh, "#!/bin/sh\ncat \"$STUB_COMMENTS\"\n").unwrap();
+            let mut perms = std::fs::metadata(&gh).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&gh, perms).unwrap();
+            let comments_path = dir.join("comments.json");
+            std::fs::write(&comments_path, comments).unwrap();
+            let output_path = dir.join("github-output");
+            std::fs::write(&output_path, "").unwrap();
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg(script)
+                .env("PATH", path)
+                .env("STUB_COMMENTS", &comments_path)
+                .env("GITHUB_REPOSITORY", "owner/repo")
+                .env("PR", "1")
+                .env("REVIEWED_SHA", sha)
+                .env("GITHUB_OUTPUT", &output_path)
+                .output()
+                .expect("bash runs");
+            assert!(
+                out.status.success(),
+                "the head-review guard failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let written = std::fs::read_to_string(&output_path).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            written
+        }
+
+        let sha = "1111111111111111111111111111111111111111";
+        let reviewed = format!(
+            "[{{\"id\":7,\"body\":\"## Codex review\\n\\n_Reviewed commit: `{sha}`._\\n\\nCODEX_REVIEW_VERDICT: PASS\"}}]"
+        );
+        assert!(
+            run(&reviewed, sha).contains("skip=true"),
+            "a head with a posted Codex review must be skipped"
+        );
+        assert!(
+            run(&reviewed, "2222222222222222222222222222222222222222").contains("skip=false"),
+            "a new head must run even when another head has a review"
+        );
+        let quoted = format!("[{{\"id\":9,\"body\":\"> _Reviewed commit: `{sha}`._\"}}]");
+        assert!(
+            run(&quoted, sha).contains("skip=false"),
+            "a quoted marker in another comment must not suppress the review"
         );
     }
 
