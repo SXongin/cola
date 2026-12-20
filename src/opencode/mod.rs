@@ -79,8 +79,8 @@ impl Backend for OpenCodeBackend {
         OpenCodeBackend::create_session(self, input).await
     }
 
-    async fn list_sessions(&self) -> Result<SessionList> {
-        OpenCodeBackend::list_sessions(self).await
+    async fn list_sessions(&self, query: crate::backend::types::SessionListQuery) -> Result<SessionList> {
+        OpenCodeBackend::list_sessions(self, query).await
     }
 
     fn take_session_moves(&self) -> Vec<(String, String)> {

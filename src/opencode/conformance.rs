@@ -346,7 +346,7 @@ async fn list_sessions_yields_the_same_neutral_view_on_every_generation() {
         let backend = case.backend(&server);
 
         let list = backend
-            .list_sessions()
+            .list_sessions(crate::backend::types::SessionListQuery::default())
             .await
             .unwrap_or_else(|e| panic!("{generation}: list_sessions failed: {e}"));
         assert!(
@@ -404,6 +404,83 @@ async fn list_sessions_yields_the_same_neutral_view_on_every_generation() {
             Some(fixture.provider),
             "{generation}: the row's model survives for display"
         );
+    }
+}
+
+/// The structural session-list query yields the same neutral view on both
+/// generations: parent filter, directory scope and limit applied natively by
+/// V2 and emulated locally by V1.
+#[tokio::test]
+async fn structural_session_list_queries_yield_the_same_neutral_view_on_every_generation() {
+    use crate::backend::types::{ParentFilter, SessionListQuery};
+
+    let fixture = SessionReadFixture::default();
+    let scenarios = [
+        (
+            "roots-only",
+            SessionListQuery {
+                parent: ParentFilter::RootsOnly,
+                ..Default::default()
+            },
+            vec![fixture.newest, fixture.oldest],
+            false,
+        ),
+        (
+            "children",
+            SessionListQuery {
+                parent: ParentFilter::ChildrenOf(fixture.parent.to_string()),
+                ..Default::default()
+            },
+            vec![fixture.child],
+            false,
+        ),
+        (
+            "directory",
+            SessionListQuery {
+                directory: Some(fixture.directory.to_string()),
+                ..Default::default()
+            },
+            vec![fixture.newest, fixture.child],
+            false,
+        ),
+        (
+            "limit below the matching count",
+            SessionListQuery {
+                limit: Some(1),
+                ..Default::default()
+            },
+            vec![fixture.newest],
+            true,
+        ),
+        (
+            "limit above the matching count",
+            SessionListQuery {
+                limit: Some(5),
+                ..Default::default()
+            },
+            vec![fixture.newest, fixture.child, fixture.oldest],
+            false,
+        ),
+    ];
+
+    for case in cases() {
+        let generation = case.generation.as_str();
+        for (label, query, expected_ids, expected_truncated) in &scenarios {
+            let server = TestHttpServer::start().await;
+            (case.mount)(&server, &fixture);
+            let backend = case.backend(&server);
+
+            let list = backend
+                .list_sessions(query.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{generation}/{label}: list_sessions failed: {e}"));
+            let ids: Vec<&str> = list.sessions.iter().map(|s| s.id.as_str()).collect();
+            assert_eq!(ids, *expected_ids, "{generation}/{label}: rows");
+            assert_eq!(
+                list.truncated, *expected_truncated,
+                "{generation}/{label}: truncation"
+            );
+        }
     }
 }
 

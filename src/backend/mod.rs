@@ -49,7 +49,7 @@ use crate::error::Result;
 use types::{
     AgentInfo, CreateSessionInput, FormAnswer, McpServerStatus, ModelInfo, ModelSurface, ModelSurfaceQuery,
     PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionCapabilities,
-    SessionInfo, SessionList, SessionSelection, SessionStatus,
+    SessionInfo, SessionList, SessionListQuery, SessionSelection, SessionStatus,
 };
 
 /// One skill a caller attaches to a prompt (spec #652): a small generation-neutral
@@ -268,9 +268,11 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     /// at its first turn (spec #922).
     async fn create_session(&self, input: &CreateSessionInput) -> Result<Session>;
 
-    /// List sessions in the shared store (canonical `GET /session`), reporting
-    /// whether the page cap stopped the read before the store was exhausted.
-    async fn list_sessions(&self) -> Result<SessionList>;
+    /// List sessions in the shared store, applying the structural query:
+    /// parent relation, optional directory and optional newest-first limit.
+    /// Reports whether the read stopped before the store was exhausted or a
+    /// limit kept only a prefix.
+    async fn list_sessions(&self, query: SessionListQuery) -> Result<SessionList>;
 
     /// Session locations observed on the backend's live event stream since the
     /// last drain, as `(session_id, directory)` pairs. The default is empty:
@@ -1204,7 +1206,7 @@ mod core_only_client {
             })
         }
 
-        async fn list_sessions(&self) -> Result<SessionList> {
+        async fn list_sessions(&self, _query: SessionListQuery) -> Result<SessionList> {
             Ok(SessionList::default())
         }
 

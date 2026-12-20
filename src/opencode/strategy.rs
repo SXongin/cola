@@ -25,7 +25,7 @@ use crate::error::Result;
 use super::transport::Transport;
 use crate::backend::types::{
     AgentInfo, FormAnswer, McpServerStatus, ModelInfo, PermissionRequest, PromptFile, ProviderModels,
-    QuestionRequest, SessionInfo, SessionList, SessionSelection, SessionStatus,
+    QuestionRequest, SessionInfo, SessionList, SessionListQuery, SessionSelection, SessionStatus,
 };
 
 /// One protocol generation's wire contract.
@@ -37,7 +37,7 @@ use crate::backend::types::{
 /// trait by forwarding here.
 #[async_trait]
 pub(crate) trait GenerationStrategy: Send + Sync {
-    async fn list_sessions(&self, http: &Transport) -> Result<SessionList>;
+    async fn list_sessions(&self, http: &Transport, query: SessionListQuery) -> Result<SessionList>;
 
     /// Session locations observed on this generation's live event stream since
     /// the last drain. V1 has no such stream, so the default is empty.

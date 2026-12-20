@@ -159,50 +159,71 @@ fn mount_selection(server: &TestHttpServer, fixture: &SessionReadFixture) {
 }
 
 fn mount(server: &TestHttpServer, fixture: &SessionReadFixture) {
-    // Two pages plus the terminating empty page: V2 emits `cursor.next` for
-    // every non-empty page, so the follow-up always sees an end-of-list page.
-    server.route_sequence(
-        "GET",
-        "/api/session",
-        vec![
-            MockResponse::json(
-                json!({
-                    "data": [
-                        {
-                            "id": fixture.newest,
-                            "title": fixture.title,
-                            "agent": fixture.agent,
-                            "model": {"id": fixture.model, "providerID": fixture.provider},
-                            "location": {"directory": fixture.directory},
-                            "time": {"created": 1, "updated": 3},
-                        },
-                        {
-                            "id": fixture.child,
-                            "title": fixture.child_title,
-                            "parentID": fixture.parent,
-                            "location": {"directory": fixture.directory},
-                            "time": {"created": 1, "updated": 2},
-                        }
-                    ],
-                    "cursor": {"next": "c1"},
-                })
-                .to_string(),
-            ),
-            MockResponse::json(
-                json!({
-                    "data": [{
-                        "id": fixture.oldest,
-                        "title": fixture.other_title,
-                        "location": {"directory": fixture.other_directory},
-                        "time": {"created": 1, "updated": 1},
-                    }],
-                    "cursor": {"next": "c2"},
-                })
-                .to_string(),
-            ),
-            MockResponse::json(json!({"data": [], "cursor": {}}).to_string()),
-        ],
-    );
+    // A dynamic list route: the fake server honors the structural filters and
+    // limit the way V2's native query does (two-row pages, a `cursor.next` on
+    // every non-empty page, and the terminating empty page). The payload
+    // values come from the shared fixture, so both generations see one store.
+    let newest = json!({
+        "id": fixture.newest,
+        "title": fixture.title,
+        "agent": fixture.agent,
+        "model": {"id": fixture.model, "providerID": fixture.provider},
+        "location": {"directory": fixture.directory},
+        "time": {"created": 1, "updated": 3},
+    });
+    let child = json!({
+        "id": fixture.child,
+        "title": fixture.child_title,
+        "parentID": fixture.parent,
+        "location": {"directory": fixture.directory},
+        "time": {"created": 1, "updated": 2},
+    });
+    let oldest = json!({
+        "id": fixture.oldest,
+        "title": fixture.other_title,
+        "location": {"directory": fixture.other_directory},
+        "time": {"created": 1, "updated": 1},
+    });
+    let rows = vec![newest, child, oldest];
+    server.route_dynamic("GET", "/api/session", move |request| {
+        let mut matching = rows.clone();
+        if let Some(parent) = request.query_param("parentID") {
+            matching.retain(|row| match parent.as_str() {
+                "null" => row.get("parentID").is_none_or(serde_json::Value::is_null),
+                id => row.get("parentID").and_then(serde_json::Value::as_str) == Some(id),
+            });
+        }
+        if let Some(directory) = request.query_param("directory") {
+            matching.retain(|row| {
+                row.pointer("/location/directory")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(directory.as_str())
+            });
+        }
+        let page_size = request
+            .query_param("limit")
+            .and_then(|limit| limit.parse::<usize>().ok())
+            .filter(|limit| *limit > 0)
+            .map(|limit| limit.min(2))
+            .unwrap_or(2);
+        let offset = request
+            .query_param("cursor")
+            .and_then(|cursor| cursor.strip_prefix('c').and_then(|n| n.parse::<usize>().ok()))
+            .unwrap_or(0)
+            .min(matching.len());
+        let end = (offset + page_size).min(matching.len());
+        let data = matching[offset..end].to_vec();
+        let cursor = if data.is_empty() {
+            json!({})
+        } else {
+            json!({"next": format!("c{end}")})
+        };
+        DynamicResponse::new(
+            200,
+            "application/json",
+            json!({"data": data, "cursor": cursor}).to_string(),
+        )
+    });
     server.route(
         "GET",
         &format!("/api/session/{}", fixture.child),

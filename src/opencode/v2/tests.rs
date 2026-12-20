@@ -6,7 +6,7 @@
 //! 204 mutations, the run-state derivation, the admit-then-return prompt, the
 //! session-scoped switches, and the permission/form surface.
 
-use crate::backend::types::{McpServerState, PromptFile, SessionStatus};
+use crate::backend::types::{McpServerState, ParentFilter, PromptFile, SessionListQuery, SessionStatus};
 use crate::backend::{ChildEvidence, ChildRuntime, ShellEnd, ShellRuntime, TurnDiff, TurnDiffFile};
 use crate::bridge::test_support::{assert_line_level, capture_logs, level_count};
 use crate::error::BridgeError;
@@ -204,7 +204,7 @@ async fn list_sessions_unwraps_the_data_envelope_and_follows_the_body_cursor() {
     );
     let client = v2_wire_client(&server);
 
-    let list = client.list_sessions().await.unwrap();
+    let list = client.list_sessions(SessionListQuery::default()).await.unwrap();
     assert!(!list.truncated, "a terminating empty page is not truncated");
     let sessions = list.sessions;
 
@@ -236,8 +236,8 @@ async fn list_sessions_unwraps_the_data_envelope_and_follows_the_body_cursor() {
     assert_eq!(request_at(&server, 0).path, "/api/session");
     assert_eq!(
         request_at(&server, 0).query,
-        "",
-        "the first page carries no cursor"
+        "order=desc",
+        "the default query asks for newest-first order and no filters"
     );
     assert_eq!(
         request_at(&server, 1).query_param("cursor").as_deref(),
@@ -245,8 +245,170 @@ async fn list_sessions_unwraps_the_data_envelope_and_follows_the_body_cursor() {
         "the follow-up sends the body cursor"
     );
     assert_eq!(
+        request_at(&server, 1).query_param("order").as_deref(),
+        Some("desc"),
+        "cursor pages repeat the ordering"
+    );
+    assert_eq!(
         request_at(&server, 2).query_param("cursor").as_deref(),
         Some("c2")
+    );
+}
+
+/// The structural query maps onto V2's native parameters, in a fixed order,
+/// and every cursor page repeats the same filters.
+#[tokio::test]
+async fn list_sessions_encodes_structural_filters_and_repeats_them_on_cursor_pages() {
+    let server = TestHttpServer::start().await;
+    server.route_sequence(
+        "GET",
+        "/api/session",
+        vec![
+            MockResponse::json(
+                serde_json::json!({
+                    "data": [
+                        {
+                            "id": "ses_a",
+                            "location": {"directory": "/work/cola"},
+                            "time": {"created": 1, "updated": 3},
+                        },
+                        {
+                            "id": "ses_b",
+                            "location": {"directory": "/work/cola"},
+                            "time": {"created": 1, "updated": 2},
+                        }
+                    ],
+                    "cursor": {"next": "c1"},
+                })
+                .to_string(),
+            ),
+            MockResponse::json(serde_json::json!({"data": [], "cursor": {}}).to_string()),
+        ],
+    );
+    let client = v2_wire_client(&server);
+    let query = SessionListQuery {
+        parent: ParentFilter::RootsOnly,
+        directory: Some("/work/cola".to_string()),
+        limit: Some(5),
+    };
+
+    let list = client.list_sessions(query).await.unwrap();
+
+    assert!(!list.truncated, "fewer rows than the limit terminate untruncated");
+    assert_eq!(
+        list.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["ses_a", "ses_b"]
+    );
+    let requests = wired_requests(&server);
+    assert_eq!(requests.len(), 2, "the first page plus the terminating page");
+    assert_eq!(
+        requests[0].query,
+        "parentID=null&directory=%2Fwork%2Fcola&limit=5&order=desc"
+    );
+    assert_eq!(
+        requests[1].query,
+        "parentID=null&directory=%2Fwork%2Fcola&limit=5&order=desc&cursor=c1"
+    );
+
+    let child_server = TestHttpServer::start().await;
+    child_server.route(
+        "GET",
+        "/api/session",
+        200,
+        serde_json::json!({"data": [], "cursor": {}}).to_string(),
+    );
+    let child_client = v2_wire_client(&child_server);
+    child_client
+        .list_sessions(SessionListQuery {
+            parent: ParentFilter::ChildrenOf("ses_parent".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        last_request(&child_server).query,
+        "parentID=ses_parent&order=desc",
+        "a children query sends the parent id directly"
+    );
+}
+
+/// A limited query that keeps exactly `limit` rows is conservatively reported
+/// as truncated: the server emits `cursor.next` for every non-empty page, so
+/// more rows may exist beyond the cap.
+#[tokio::test]
+async fn list_sessions_limited_query_at_the_limit_is_truncated() {
+    let server = TestHttpServer::start().await;
+    server.route(
+        "GET",
+        "/api/session",
+        200,
+        serde_json::json!({
+            "data": [
+                {"id": "ses_a", "location": {"directory": "/work/cola"}},
+                {"id": "ses_b", "location": {"directory": "/work/cola"}},
+            ],
+            "cursor": {"next": "c1"},
+        })
+        .to_string(),
+    );
+    let client = v2_wire_client(&server);
+
+    let list = client
+        .list_sessions(SessionListQuery {
+            limit: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(list.sessions.len(), 2);
+    assert!(list.truncated, "rows.len() == limit is conservatively truncated");
+    assert_eq!(
+        wired_requests(&server).len(),
+        1,
+        "the client stops as soon as the limit is met"
+    );
+    assert_eq!(last_request(&server).query, "limit=2&order=desc");
+}
+
+/// A limited query that returns fewer rows than the limit and reaches the
+/// terminating empty page is not truncated.
+#[tokio::test]
+async fn list_sessions_limited_query_below_the_limit_terminates_untruncated() {
+    let server = TestHttpServer::start().await;
+    server.route_sequence(
+        "GET",
+        "/api/session",
+        vec![
+            MockResponse::json(
+                serde_json::json!({
+                    "data": [
+                        {"id": "ses_a", "location": {"directory": "/work/cola"}},
+                        {"id": "ses_b", "location": {"directory": "/work/cola"}},
+                    ],
+                    "cursor": {"next": "c1"},
+                })
+                .to_string(),
+            ),
+            MockResponse::json(serde_json::json!({"data": [], "cursor": {}}).to_string()),
+        ],
+    );
+    let client = v2_wire_client(&server);
+
+    let list = client
+        .list_sessions(SessionListQuery {
+            limit: Some(5),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(list.sessions.len(), 2);
+    assert!(!list.truncated, "fewer than the limit is not truncated");
+    assert_eq!(
+        wired_requests(&server).len(),
+        2,
+        "the cursor is followed until the terminating page"
     );
 }
 
@@ -274,7 +436,7 @@ async fn list_sessions_reports_truncation_at_the_page_cap() {
     });
     let client = v2_wire_client(&server);
 
-    let list = client.list_sessions().await.unwrap();
+    let list = client.list_sessions(SessionListQuery::default()).await.unwrap();
 
     assert!(list.truncated, "a next cursor after the page cap means truncated");
     assert_eq!(list.sessions.len(), 100, "every fetched row is returned");
@@ -285,6 +447,7 @@ async fn list_sessions_reports_truncation_at_the_page_cap() {
         100,
         "the follow stops at exactly MAX_SESSION_PAGES requests"
     );
+    assert_eq!(request_at(&server, 0).query, "order=desc");
 }
 
 /// The V2 list read has no fallback: a missing route is a loud error, and a
@@ -301,7 +464,7 @@ async fn list_sessions_does_not_fall_back_on_404_or_accept_a_bare_array() {
     );
     let client = v2_wire_client(&server);
 
-    assert!(client.list_sessions().await.is_err());
+    assert!(client.list_sessions(SessionListQuery::default()).await.is_err());
     assert_eq!(
         wired_requests(&server).len(),
         1,
@@ -312,7 +475,7 @@ async fn list_sessions_does_not_fall_back_on_404_or_accept_a_bare_array() {
     bare.route("GET", "/api/session", 200, "[]");
     let client = v2_wire_client(&bare);
     assert!(
-        client.list_sessions().await.is_err(),
+        client.list_sessions(SessionListQuery::default()).await.is_err(),
         "V2 wraps the list in {{data}}; a bare array is a decode error"
     );
 }

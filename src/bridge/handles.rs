@@ -732,7 +732,9 @@ impl SessionsHandle {
                 ));
             }
         }
-        let list = backend.list_sessions().await?;
+        let list = backend
+            .list_sessions(crate::backend::types::SessionListQuery::default())
+            .await?;
         *self.cache.lock().await = Some(SessionListCache {
             fetched_at: now,
             sessions: list.sessions.clone(),

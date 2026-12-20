@@ -57,7 +57,7 @@ use super::transport::{REPLY_TIMEOUT, Transport, read_failure, read_failure_quie
 use crate::backend::types::{
     AgentInfo, FormAnswer, FormFieldKind, ModelInfo, ModelOption, PermissionRequest, PromptFile,
     ProviderModels, QuestionInfo, QuestionOption, QuestionRequest, SessionInfo, SessionList, SessionListInfo,
-    SessionSelection, SessionStatus,
+    SessionListQuery, SessionSelection, SessionStatus,
 };
 
 /// Hard stop for the `x-next-cursor` follow in [`V1Strategy::list_sessions`]: a
@@ -150,15 +150,16 @@ impl GenerationStrategy for V1Strategy {
     /// cursor is followed to the end, so the limit can never hide rows —
     /// recently updated sub-task children used to fill the newest page and
     /// crowd roots out of the window (issue #325). Children stay in the
-    /// returned set — the child policy belongs to each caller (ADR-0008), so a
-    /// roots-only view is a per-surface filter, not this listing's job.
+    /// returned set — the child policy belongs to each caller (ADR-0008); the
+    /// structural query's parent, directory and limit are applied locally
+    /// after this read because V1 has no native query parameters (spec #1429).
     ///
     /// The plain `GET /session` is PROJECT-scoped: it only returns the server's
     /// *own* directory's project (the instance's cwd), so cola's sessions in
     /// another project never appear — the "recent" list instead shows stale
     /// sessions from the server's project. We fall back to it only for servers
     /// too old to expose the experimental route.
-    async fn list_sessions(&self, http: &Transport) -> Result<SessionList> {
+    async fn list_sessions(&self, http: &Transport, query: SessionListQuery) -> Result<SessionList> {
         let mut sessions = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_SESSION_PAGES {
@@ -177,7 +178,8 @@ impl GenerationStrategy for V1Strategy {
                     .send()
                     .await?
                     .error_for_status()?;
-                return Ok(SessionList::new(resp.json().await?, false));
+                let list = SessionList::new(resp.json().await?, false);
+                return Ok(query.apply_locally(list));
             }
             let next = resp
                 .headers()
@@ -190,7 +192,7 @@ impl GenerationStrategy for V1Strategy {
             sessions.extend(page);
             match next {
                 Some(next) if !empty => cursor = Some(next),
-                _ => return Ok(SessionList::new(sessions, false)),
+                _ => return Ok(query.apply_locally(SessionList::new(sessions, false))),
             }
         }
         tracing::warn!(
@@ -198,7 +200,7 @@ impl GenerationStrategy for V1Strategy {
              returning the {} sessions fetched so far",
             sessions.len()
         );
-        Ok(SessionList::new(sessions, true))
+        Ok(query.apply_locally(SessionList::new(sessions, true)))
     }
 
     /// Rename a session server-side (canonical: `PATCH /session/{id}` with

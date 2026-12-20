@@ -368,7 +368,12 @@ where
 {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        match tokio::time::timeout(Duration::from_millis(1500), backend.list_sessions()).await {
+        match tokio::time::timeout(
+            Duration::from_millis(1500),
+            backend.list_sessions(crate::backend::types::SessionListQuery::default()),
+        )
+        .await
+        {
             Ok(Ok(_)) => return Ok(()),
             Ok(Err(error)) if answered(&error) => return Ok(()),
             Ok(Err(_)) | Err(_) => {

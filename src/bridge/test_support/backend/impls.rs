@@ -76,14 +76,17 @@ impl crate::backend::Backend for MockBackend {
         })
     }
 
-    async fn list_sessions(&self) -> crate::error::Result<crate::backend::types::SessionList> {
+    async fn list_sessions(
+        &self,
+        query: crate::backend::types::SessionListQuery,
+    ) -> crate::error::Result<crate::backend::types::SessionList> {
         hang_if_scripted(&self.hang_list_sessions).await;
         self.list_sessions_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(crate::backend::types::SessionList::new(
+        Ok(query.apply_locally(crate::backend::types::SessionList::new(
             self.session_list.clone(),
             self.session_list_truncated,
-        ))
+        )))
     }
 
     fn take_session_moves(&self) -> Vec<(String, String)> {
