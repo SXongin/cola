@@ -3391,7 +3391,10 @@ mod tests {
             .has_bot_message_with_marker("chat", "oc_1", "cola-sync-deadbeef", 1_700_000_000_000)
             .await
             .unwrap();
-        assert!(!found);
+        assert!(
+            !found,
+            "a user's quoted marker and a row older than the claim are not a delivered card"
+        );
         let list_calls = server
             .requests()
             .iter()

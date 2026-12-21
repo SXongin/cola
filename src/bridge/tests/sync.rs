@@ -719,6 +719,137 @@ async fn sync_follow_enable_persist_failure_reports_not_enabled() {
     );
 }
 
+/// A hung `thread/list` is bounded, so the follow poller returns and a later
+/// poll after the server answers still delivers the notification.
+#[tokio::test]
+async fn sync_follow_hung_list_times_out_and_next_poll_notifies() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-hung-list-work");
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![codex_thread(COLA, "旧会话", &work, now - 600_000, "cola")]);
+    let snapshots = backend.session_list_sequence.clone();
+    let hang = backend.hang_list_sessions.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_active(&app, COLA, &work).await;
+    send_command(&app, "/sync follow", "m_follow").await;
+    app.sync
+        .read_timeout_ms
+        .store(20, std::sync::atomic::Ordering::Relaxed);
+    hang.store(1, std::sync::atomic::Ordering::SeqCst);
+    snapshots.lock().await.push_back(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app.sync.poll_once(&app.flow_handles()),
+    )
+    .await
+    .expect("a hung thread/list times out instead of stalling the poller");
+    assert!(
+        sync_cards(platform.sent_cards().await).is_empty(),
+        "nothing is notified while the list read is unreadable"
+    );
+
+    app.sync.poll_once(&app.flow_handles()).await;
+    assert_eq!(
+        sync_cards(platform.sent_cards().await).len(),
+        1,
+        "the next poll after the hung read notifies once"
+    );
+}
+
+/// A hung pending-recovery `session_info` read is bounded too, so the poller
+/// returns and a later poll still delivers the pending notification.
+#[tokio::test]
+async fn sync_follow_hung_pending_recovery_times_out_and_next_poll_notifies() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-hung-recovery-work");
+    let desktop = codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop");
+    let mut pending = serde_json::Map::new();
+    pending.insert(DESKTOP.into(), serde_json::json!(now));
+    let sidecar = serde_json::json!({
+        "version": crate::state::STATE_FORMAT_VERSION,
+        "follows": [{
+            "thread_key": {"chat_id": "chat_1", "thread_id": "chat_1"},
+            "directory": work,
+            "seen": [COLA],
+            "pending": pending,
+        }],
+    });
+    std::fs::write(
+        dir.path().join("codex_sync_follows.json"),
+        serde_json::to_string(&sidecar).unwrap(),
+    )
+    .unwrap();
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![codex_thread(COLA, "旧会话", &work, now - 600_000, "cola")]);
+    backend.given_session_info(desktop);
+    backend.hang_session_info_reads(1);
+    let (app, platform) = build_app(cfg, backend).await;
+    app.sync
+        .read_timeout_ms
+        .store(20, std::sync::atomic::Ordering::Relaxed);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app.sync.poll_once(&app.flow_handles()),
+    )
+    .await
+    .expect("a hung session_info times out instead of stalling the poller");
+    assert!(
+        sync_cards(platform.sent_cards().await).is_empty(),
+        "nothing is notified while the recovery read is unreadable"
+    );
+
+    app.sync.poll_once(&app.flow_handles()).await;
+    assert_eq!(
+        sync_cards(platform.sent_cards().await).len(),
+        1,
+        "the next poll recovers the pending id and notifies once"
+    );
+}
+
+/// A hung baseline list during `/sync follow` replies with a timeout and does
+/// not enable an empty follow.
+#[tokio::test]
+async fn sync_follow_hung_baseline_reports_timeout_without_enabling() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-hung-baseline-work");
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![codex_thread(COLA, "旧会话", &work, now - 600_000, "cola")]);
+    backend.hang_session_lists(1);
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_active(&app, COLA, &work).await;
+    app.sync
+        .read_timeout_ms
+        .store(20, std::sync::atomic::Ordering::Relaxed);
+
+    send_command(&app, "/sync follow", "m_follow").await;
+
+    let texts = platform.texts().await;
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("超时") && text.contains(&work)),
+        "the baseline timeout names the directory: {texts:?}"
+    );
+    assert!(
+        app.sync.status(&lobby_key()).is_none(),
+        "a timed-out baseline does not enable following"
+    );
+}
+
 /// `/sync` is a Codex-client surface and reports itself unavailable on another
 /// Agent Client without touching the session list.
 #[tokio::test]

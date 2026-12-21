@@ -28,6 +28,10 @@ pub(crate) const FOLLOW_POLL_INTERVAL_MS: u64 = 8_000;
 /// Feishu's message `uuid` dedupe window (one hour).
 const UUID_DEDUPE_WINDOW_MS: i64 = 60 * 60 * 1000;
 
+/// Bound one follow backend read so a wedged Codex connection cannot stall the
+/// poll loop or a `/sync follow` reply forever.
+const FOLLOW_READ_TIMEOUT_MS: u64 = 3_000;
+
 /// How far before a pending claim's local timestamp the history lookup still
 /// accepts a notification's Feishu `create_time` (clock skew between cola and
 /// the Feishu server).
@@ -80,6 +84,8 @@ pub struct SyncFlow {
     state: Mutex<SyncFile>,
     /// Poll cadence (ms); injectable so tests do not sleep production seconds.
     pub poll_interval_ms: AtomicU64,
+    /// Bound one backend read (ms); injectable for timeout tests.
+    pub read_timeout_ms: AtomicU64,
 }
 
 impl SyncFlow {
@@ -91,6 +97,7 @@ impl SyncFlow {
             path,
             state: Mutex::new(state),
             poll_interval_ms: AtomicU64::new(FOLLOW_POLL_INTERVAL_MS),
+            read_timeout_ms: AtomicU64::new(FOLLOW_READ_TIMEOUT_MS),
         })
     }
 
@@ -169,21 +176,30 @@ impl SyncFlow {
             return;
         }
         let by_directory = self.followed_directories();
+        let read_timeout_ms = self.read_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
         for (directory, keys) in by_directory {
             let query = SessionListQuery {
                 parent: ParentFilter::RootsOnly,
                 directory: Some(directory.clone()),
                 limit: Some(RECENT_SESSION_WINDOW),
             };
-            let list = match handles.backend.list_sessions(query).await {
-                Ok(list) => list,
-                Err(error) => {
+            let what = format!("Codex follow thread list ({directory})");
+            let list = match crate::bridge::bounded_call(
+                &what,
+                read_timeout_ms,
+                handles.backend.list_sessions(query),
+            )
+            .await
+            {
+                Some(Ok(list)) => list,
+                Some(Err(error)) => {
                     tracing::warn!(
                         directory = %directory,
                         "Codex follow poll could not list threads: {error}"
                     );
                     continue;
                 }
+                None => continue,
             };
             let observed = dedupe_by_id(list.sessions);
             for key in keys {
@@ -233,17 +249,26 @@ impl SyncFlow {
                 }
                 continue;
             }
-            match handles.backend.session_info(id, Some(directory)).await {
-                Ok(info) => {
+            let what = format!("Codex follow pending session_info ({id})");
+            let read_timeout_ms = self.read_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
+            match crate::bridge::bounded_call(
+                &what,
+                read_timeout_ms,
+                handles.backend.session_info(id, Some(directory)),
+            )
+            .await
+            {
+                Some(Ok(info)) => {
                     let session = info.into_list_info();
                     if !session.is_child() && !session.is_archived() && session.directory == directory {
                         to_deliver.push((session, history_since));
                     }
                 }
-                Err(error) => tracing::warn!(
+                Some(Err(error)) => tracing::warn!(
                     session = %id,
                     "Codex follow recovery read failed: {error}"
                 ),
+                None => {}
             }
         }
         let observed_seen: Vec<String> = observed
@@ -620,15 +645,36 @@ async fn toggle_sync_follow(
         directory: Some(directory.clone()),
         limit: Some(crate::feishu::card::list_notice::RECENT_SESSION_WINDOW),
     };
-    let list = match handles.flow.backend.list_sessions(query).await {
-        Ok(list) => list,
-        Err(error) => {
+    let timeout_ms = handles
+        .sync
+        .read_timeout_ms
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let list = match crate::bridge::bounded_call(
+        "Codex sync follow baseline",
+        timeout_ms,
+        handles.flow.backend.list_sessions(query),
+    )
+    .await
+    {
+        Some(Ok(list)) => list,
+        Some(Err(error)) => {
             handles
                 .flow
                 .platform
                 .reply_text(
                     message_id,
                     &format!("⚠️ 无法读取当前目录的 Codex 会话列表：{error}"),
+                )
+                .await?;
+            return Ok(());
+        }
+        None => {
+            handles
+                .flow
+                .platform
+                .reply_text(
+                    message_id,
+                    &format!("⚠️ 读取当前目录的 Codex 会话列表超时（目录 `{directory}`），请稍后重试。"),
                 )
                 .await?;
             return Ok(());
