@@ -825,6 +825,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_gate_pins_checkout_and_publication_to_the_event_head() {
+        let workflow = workflow();
+        let checkout = step(&workflow, "Check out the reviewed head");
+        assert!(
+            checkout.contains("ref: ${{ github.event.pull_request.head.sha }}"),
+            "checkout must pin the event head SHA, not the mutable PR ref"
+        );
+        assert!(
+            !checkout.contains("refs/pull/"),
+            "a racing push must not change the reviewed commit"
+        );
+        let post = step(&workflow, "Post the review as a comment");
+        assert!(
+            post.contains("REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}"),
+            "the post step must know the event head SHA"
+        );
+        assert!(
+            post.contains(r#"if [ "$reviewed" != "$REVIEWED_SHA" ]; then"#),
+            "a checkout that is not the event head must refuse to publish"
+        );
+    }
+
     /// The YAML text of the step named `name`, up to the next step.
     fn step<'a>(workflow: &'a str, name: &str) -> &'a str {
         workflow

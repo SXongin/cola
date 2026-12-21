@@ -207,15 +207,16 @@ jobs:
         if: steps.head_review.outputs.skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Review the PR's head commit, not the synthetic merge ref, so the
-          # comment and the approval both name a real commit.
-          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          # Review the exact commit the event names, never the mutable branch
+          # ref: a push racing the run must not let the review name a head the
+          # approval step will not match (and the head guard would then skip).
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       # The gate's scripts (#530, #555) are written from THIS workflow, not
       # sourced from the reviewed tree: the post, approve and prompt steps run
-      # against `refs/pull/N/head`, a checkout that may predate them (a PR
+      # against the event head SHA, a checkout that may predate them (a PR
       # branched before it failed with "verdict.sh: No such file or directory"
       # — #527 did, discarding a completed PASS review). The workflow
       # definition always comes from the merge ref, so the scripts travel with
@@ -468,6 +469,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CODEX_OUTCOME: ${{ steps.codex.outcome }}
+          REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           . "$RUNNER_TEMP/codex-verdict.sh"
@@ -490,6 +492,10 @@ jobs:
           # A review of a commit the PR has moved past is noise on the PR;
           # refuse it rather than posting a stale comment.
           reviewed=$(git rev-parse HEAD)
+          if [ "$reviewed" != "$REVIEWED_SHA" ]; then
+            echo "Checked-out head $reviewed is not the event head $REVIEWED_SHA; refusing to publish." >&2
+            exit 1
+          fi
           current=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
           if [ "$current" != "$reviewed" ]; then
             echo "PR head moved from $reviewed to $current; not posting a stale review." >&2
