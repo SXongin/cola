@@ -852,7 +852,7 @@ impl Projections {
     /// consumes; it owns no thread and sends no request.
     fn spawn_reattach(threads: Threads, projections: Arc<Self>, thread_id: String) {
         tokio::spawn(async move {
-            if let Err(error) = ensure_subscription_with(&threads, &projections, &thread_id).await {
+            if let Err(error) = ensure_subscription_with(&threads, &projections, &thread_id, true).await {
                 tracing::debug!(
                     thread = %thread_id,
                     "could not re-attach a detached codex thread: {error}"
@@ -2034,15 +2034,15 @@ impl CodexClient {
     /// otherwise returns what is cached, explicitly truncated; the task keeps
     /// paging and the next read sees the complete history.
     pub(crate) async fn ensure_subscription(&self, thread_id: &str) -> CodexResult<()> {
-        ensure_subscription_with(self.threads(), &self.projections, thread_id).await
+        ensure_subscription_with(self.threads(), &self.projections, thread_id, false).await
     }
 
     /// Best-effort on-demand re-attach when a status broadcast reports an
     /// active turn on a detached thread (issue #1442).
-    async fn reattach_if_active(&self, session_id: &str, fresh_active: bool) {
-        if self.projections.is_detached(session_id)
-            && (fresh_active || self.projections.observed_status(session_id) == Some(ThreadStatus::Active))
-            && let Err(error) = self.ensure_subscription(session_id).await
+    async fn reattach_if_active(&self, session_id: &str) {
+        if super::detach::is_active_detached(&self.projections, session_id)
+            && let Err(error) =
+                ensure_subscription_with(self.threads(), &self.projections, session_id, true).await
         {
             tracing::debug!(
                 thread = %session_id,
@@ -2104,7 +2104,11 @@ async fn ensure_subscription_with(
     threads: &Threads,
     projections: &Arc<Projections>,
     thread_id: &str,
+    require_active: bool,
 ) -> CodexResult<()> {
+    if require_active && !super::detach::is_active_detached(projections, thread_id) {
+        return Ok(());
+    }
     let detached = projections.is_detached(thread_id);
     match projections.state(thread_id) {
         Some(SubscriptionState::Live) if !detached => return Ok(()),
@@ -2122,6 +2126,9 @@ async fn ensure_subscription_with(
     }
     let adoption = projections.adoption_lock(thread_id);
     let adopting = adoption.lock().await;
+    if require_active && !super::detach::is_active_detached(projections, thread_id) {
+        return Ok(());
+    }
     let detached = projections.is_detached(thread_id);
     match projections.state(thread_id) {
         Some(SubscriptionState::Live) if !detached => return Ok(()),
@@ -3645,18 +3652,17 @@ impl Backend for CodexClient {
     async fn transcript(&self, session_id: &str) -> Result<SessionTranscript> {
         if self.projections.is_detached(session_id) {
             let mut synced = false;
-            let mut fresh_active = false;
             if self.projections.status_lost(session_id) {
-                fresh_active = self.refresh_detached(session_id).await;
+                self.refresh_detached(session_id).await;
                 synced = true;
             }
             // An external Desktop turn became active: re-attach best-effort so
             // live events and new requests reach the mirror, backfilling
             // history from `thread/resume`.
-            self.reattach_if_active(session_id, fresh_active).await;
+            self.reattach_if_active(session_id).await;
             if self.projections.is_detached(session_id) && !synced {
-                fresh_active = self.refresh_detached(session_id).await;
-                self.reattach_if_active(session_id, fresh_active).await;
+                self.refresh_detached(session_id).await;
+                self.reattach_if_active(session_id).await;
             }
         } else {
             self.ensure_subscription(session_id).await.map_err(client_error)?;
@@ -3704,11 +3710,10 @@ impl Backend for CodexClient {
         // (which seeds its live turn from the resume history); a never-run
         // thread then genuinely has no live run.
         if self.projections.is_detached(session_id) {
-            let mut fresh_active = false;
             if self.projections.status_lost(session_id) {
-                fresh_active = self.refresh_detached(session_id).await;
+                self.refresh_detached(session_id).await;
             }
-            self.reattach_if_active(session_id, fresh_active).await;
+            self.reattach_if_active(session_id).await;
             if self.projections.is_detached(session_id) {
                 if self.projections.status_lost(session_id) {
                     return Ok(None);
@@ -10397,6 +10402,56 @@ mod tests {
         assert!(
             client.projections.is_detached("thread-1"),
             "the newer idle broadcast keeps the thread detached"
+        );
+    }
+
+    /// Issue #1442 review: an active broadcast queued behind an idle release
+    /// must not re-attach after a newer idle broadcast supersedes it.
+    #[tokio::test]
+    async fn a_queued_active_reattach_skips_after_a_newer_idle_broadcast() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        assert!(client.release_idle_session("thread-1").await.expect("detach"));
+        server.wait_for_subscribers("thread-1", 0).await;
+        let adoption = client.projections.adoption_lock("thread-1");
+        let guard = adoption.lock().await;
+        let projection = client.projections.projection("thread-1");
+        projection
+            .lock()
+            .expect("projection")
+            .set_observed_status_at(Some(ThreadStatus::Active), u64::MAX - 1);
+        Projections::spawn_reattach(
+            client.threads().clone(),
+            Arc::clone(&client.projections),
+            "thread-1".to_string(),
+        );
+        tokio::task::yield_now().await;
+        projection
+            .lock()
+            .expect("projection")
+            .set_observed_status_at(Some(ThreadStatus::Idle), u64::MAX);
+        drop(guard);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        while tokio::time::Instant::now() < deadline {
+            assert_eq!(
+                server.resume_calls(),
+                1,
+                "the stale queued reattach did not resume"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(server.subscribers("thread-1"), 0, "no subscriber was restored");
+        assert!(
+            client.projections.is_detached("thread-1"),
+            "the queued stale reattach keeps the thread detached"
         );
     }
 
