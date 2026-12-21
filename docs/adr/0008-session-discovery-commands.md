@@ -3,6 +3,12 @@
 How a user finds and takes over sessions that were not created in Feishu
 (OpenChamber, CLI), and how the session-selection commands behave.
 
+> **Amended by ADR-0137**: discovery card reads use the backend-neutral
+> structural query — unfiltered `/switch` and `/dir` read the bounded recent
+> 200 roots, `/switch` keywords search the full list within the safety cap, and
+> exact ids use a single-session read; the expected recent-window boundary is
+> no longer shown as an incomplete-read warning.
+
 ## Context
 
 - Users cannot see or adopt sessions created outside Feishu even though they

@@ -121,7 +121,7 @@ async fn truncated_list_misses_do_not_claim_the_session_is_absent() {
         .expect("the truncated miss opens the switch card");
     let text = card_text(&card);
     assert!(
-        text.contains(crate::feishu::card::session::TRUNCATED_LIST_NOTICE),
+        text.contains(crate::feishu::card::list_notice::TRUNCATED_LIST_NOTICE),
         "the card carries the truncation notice: {text}"
     );
     assert!(
@@ -154,7 +154,7 @@ async fn truncated_list_misses_do_not_claim_the_session_is_absent() {
     assert!(
         full_text.contains("无匹配会话")
             && !full_text.contains("may be outside the truncated list")
-            && !full_text.contains(crate::feishu::card::session::TRUNCATED_LIST_NOTICE),
+            && !full_text.contains(crate::feishu::card::list_notice::TRUNCATED_LIST_NOTICE),
         "an untruncated miss keeps the ordinary empty result: {full_text}"
     );
     send_command(&app2, "/switch missing --force", "m_attach").await;
@@ -3396,6 +3396,93 @@ async fn switch_directory_scope_queries_bounded_roots_and_finds_old_session() {
             limit: Some(200),
         }],
         "the directory-scoped switch card uses the bounded structural query"
+    );
+}
+
+/// #1437: an unfiltered `/switch` card reads only the bounded recent-200 root
+/// window; hitting that expected boundary shows neutral wording on earlier
+/// pages and the older-sessions reminder only on the last page, never the
+/// warning notice.
+#[tokio::test]
+async fn switch_recent_window_is_neutral_and_reminds_only_on_last_page() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_sessions(
+        (0..205)
+            .map(|i| {
+                list_session(
+                    &format!("ses_recent_{i}"),
+                    &format!("新会话{i}"),
+                    "/work/recent",
+                    10_000 + i,
+                )
+            })
+            .collect(),
+    );
+    let queries = backend.session_list_queries.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+
+    send_command(&app, "/switch", "m_recent").await;
+    let card = platform
+        .replied_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("the /switch card replies");
+    let text = card_text(&card);
+    assert!(
+        text.contains(crate::feishu::card::list_notice::SWITCH_RECENT_WINDOW_NOTICE),
+        "a capped recent window gets neutral wording: {text}"
+    );
+    assert!(
+        !text.contains(crate::feishu::card::list_notice::TRUNCATED_LIST_NOTICE),
+        "the expected window boundary is not the warning notice: {text}"
+    );
+    assert!(
+        !text.contains(crate::feishu::card::list_notice::SWITCH_RECENT_WINDOW_LAST_PAGE_HINT),
+        "the older-sessions reminder waits for the last page: {text}"
+    );
+    assert_eq!(
+        *queries.lock().await,
+        vec![crate::backend::types::SessionListQuery {
+            parent: crate::backend::types::ParentFilter::RootsOnly,
+            directory: None,
+            limit: Some(200),
+        }],
+        "the unfiltered /switch card reads only the bounded recent-roots query"
+    );
+
+    let flip = serde_json::json!({
+        "action": "switch",
+        "op": "page",
+        "chat_id": "chat_1",
+        "thread_id": "chat_1",
+        "keyword": "",
+        "scope": "all",
+        "page": 34,
+    });
+    let last = app
+        .host_action(flip)
+        .await
+        .expect("switch page should return a result")
+        .card
+        .expect("a page flip refreshes the card");
+    let last_text = card_text(&last);
+    assert!(
+        last_text.contains(crate::feishu::card::list_notice::SWITCH_RECENT_WINDOW_NOTICE)
+            && last_text.contains(crate::feishu::card::list_notice::SWITCH_RECENT_WINDOW_LAST_PAGE_HINT),
+        "the last page keeps the neutral wording and shows the reminder: {last_text}"
+    );
+    assert!(
+        !last_text.contains(crate::feishu::card::list_notice::TRUNCATED_LIST_NOTICE),
+        "the last page still carries no warning: {last_text}"
+    );
+    assert_eq!(
+        queries.lock().await.len(),
+        1,
+        "the page flip reuses the bounded query and never calls the full list"
     );
 }
 

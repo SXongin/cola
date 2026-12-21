@@ -378,7 +378,7 @@ impl App {
         scope: crate::feishu::card::session::SwitchScope,
         page: usize,
     ) -> serde_json::Value {
-        let (shown, active_id, mapped_ids, scope, current_dir, truncated) =
+        let (shown, active_id, mapped_ids, scope, current_dir, boundary) =
             crate::feishu::card::command::switch_card_data(
                 &core.command_handles(),
                 thread_key,
@@ -395,7 +395,7 @@ impl App {
             current_dir.as_deref(),
             active_id.as_deref(),
             &mapped_ids,
-            truncated,
+            boundary,
         )
     }
 

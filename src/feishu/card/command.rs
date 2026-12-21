@@ -31,8 +31,31 @@ use crate::config::ThreadKey;
 use super::budget::SurfaceBudget;
 use crate::error::Result;
 
-use super::session::BrowseView;
-use super::session::SwitchScope;
+use super::list_notice::{ListBoundary, RECENT_SESSION_WINDOW};
+use super::session::{BrowseView, SwitchScope};
+
+/// Classify a bounded recent query's result: hitting the requested window is
+/// the expected `RecentWindow` boundary; a source cut short of the window is
+/// a genuinely incomplete read (spec #1437).
+fn recent_window_boundary(list: &crate::backend::types::SessionList) -> ListBoundary {
+    if !list.truncated {
+        ListBoundary::Complete
+    } else if list.sessions.len() >= RECENT_SESSION_WINDOW {
+        ListBoundary::RecentWindow
+    } else {
+        ListBoundary::Truncated
+    }
+}
+
+/// Classify a full-list search read: any truncation means matches may lie
+/// outside the safety cap, so it keeps the warning-style notice.
+fn full_list_boundary(list: &crate::backend::types::SessionList) -> ListBoundary {
+    if list.truncated {
+        ListBoundary::Truncated
+    } else {
+        ListBoundary::Complete
+    }
+}
 
 /// Fetch + shape the data the `/switch` card renders: the session list
 /// (children and archived excluded, filtered by `keyword`, sorted by last
@@ -40,11 +63,13 @@ use super::session::SwitchScope;
 /// by `scope` (ADR-0022): `Directory` filters to the current directory (the
 /// Pending Session's when one exists, else the active session's — ADR-0041),
 /// falling back to the whole store when the thread has neither; `All` shows
-/// everything. Returns the effective scope (the fallback may downgrade
-/// `Directory` to `All`) and the current directory, so the card can render the
-/// right header and toggle. Shared by the text send path (`send_switch_card`)
-/// and the card ack refresh (`App::build_switch_card_for`) so both render from
-/// one source of truth.
+/// everything. An empty keyword reads the bounded recent-200 root window; an
+/// explicit keyword reads the full list within its safety cap (spec #1429).
+/// Returns the effective scope (the fallback may downgrade `Directory` to
+/// `All`), the current directory, and the list boundary, so the card can render
+/// the right header, toggle and notice. Shared by the text send path
+/// (`send_switch_card`) and the card ack refresh (`App::build_switch_card_for`)
+/// so both render from one source of truth.
 pub(crate) async fn switch_card_data(
     handles: &CommandHandles,
     thread_key: &ThreadKey,
@@ -56,7 +81,7 @@ pub(crate) async fn switch_card_data(
     Vec<String>,
     SwitchScope,
     Option<String>,
-    bool,
+    ListBoundary,
 ) {
     // Pending-first (ADR-0041): a declared Pending Session defines the current
     // directory even though `get_active` is `None` for the thread.
@@ -77,13 +102,14 @@ pub(crate) async fn switch_card_data(
     // Empty keyword = bounded recent roots (directory-scoped when active);
     // explicit keyword = the full list (directory-scoped when active) with
     // keyword matching applied locally after the cached read.
-    let query = if keyword.trim().is_empty() {
+    let recent_window = keyword.trim().is_empty();
+    let query = if recent_window {
         crate::backend::types::SessionListQuery {
             parent: crate::backend::types::ParentFilter::RootsOnly,
             directory: (scope == SwitchScope::Directory)
                 .then(|| current_dir.clone())
                 .flatten(),
-            limit: Some(200),
+            limit: Some(RECENT_SESSION_WINDOW),
         }
     } else {
         crate::backend::types::SessionListQuery {
@@ -99,7 +125,11 @@ pub(crate) async fn switch_card_data(
         .cached_session_list(&handles.flow.backend, query)
         .await
         .unwrap_or_default();
-    let truncated = list.truncated;
+    let boundary = if recent_window {
+        recent_window_boundary(&list)
+    } else {
+        full_list_boundary(&list)
+    };
     let sessions = list.sessions;
     let lower = keyword.to_lowercase();
     let mut shown: Vec<crate::backend::types::SessionListInfo> = sessions
@@ -130,7 +160,7 @@ pub(crate) async fn switch_card_data(
             .collect();
         (active, mapped)
     };
-    (shown, active_id, mapped_ids, scope, current_dir, truncated)
+    (shown, active_id, mapped_ids, scope, current_dir, boundary)
 }
 
 /// Build and send the interactive `/switch` session card (ADR-0012, issue 04,
@@ -143,7 +173,7 @@ pub(crate) async fn send_switch_card(
     scope: SwitchScope,
     message_id: &str,
 ) -> Result<()> {
-    let (shown, active_id, mapped_ids, scope, current_dir, truncated) =
+    let (shown, active_id, mapped_ids, scope, current_dir, boundary) =
         switch_card_data(handles, thread_key, keyword, scope).await;
     let card = super::session::build_switch_card(
         thread_key,
@@ -154,7 +184,7 @@ pub(crate) async fn send_switch_card(
         current_dir.as_deref(),
         active_id.as_deref(),
         &mapped_ids,
-        truncated,
+        boundary,
     );
     handles.flow.platform.reply_card(message_id, &card).await?;
     Ok(())
@@ -343,31 +373,36 @@ pub(crate) async fn send_child_card(
 }
 
 /// Fetch + shape the data the `/dir` Recent Directories card renders: distinct
-/// directories of recently-active sessions (children and archived excluded,
-/// deduped by directory, sorted by last activity), unioned with the
-/// directories cola has mapped, plus the thread's current directory. The
-/// session list alone loses a directory as soon as its last session is
-/// deleted or archived (OpenChamber's retention, `opencode session delete`),
-/// while the SessionStore is cola's own file and keeps its mappings. A
-/// non-empty `keyword` then narrows the union to paths matching it (ADR-0051),
-/// current directory included. Shared by the text send path (`send_dir_card`)
-/// and the card ack refresh (`App::build_dir_card_for`) so both render from
-/// one source of truth.
+/// directories of recently-active root sessions (children and archived
+/// excluded, deduped by directory, sorted by last activity), read from the
+/// bounded recent-200 root window and unioned with the directories cola has
+/// mapped plus the thread's current directory. The recent window is the
+/// expected browsing boundary, not an incomplete read; older unmapped
+/// directories stay reachable through the Directory Browser and `/dir <path>`.
+/// The SessionStore keeps a mapped directory after the server drops its last
+/// session. A non-empty `keyword` narrows the union locally to paths matching
+/// it (ADR-0051), current directory included. Shared by the text send path
+/// (`send_dir_card`) and the card ack refresh (`App::build_dir_card_for`) so
+/// both render from one source of truth.
 pub(crate) async fn dir_card_data(
     handles: &CommandHandles,
     thread_key: &ThreadKey,
     keyword: &str,
-) -> (Vec<String>, Option<String>, bool) {
+) -> (Vec<String>, Option<String>, ListBoundary) {
     let list = handles
         .flow
         .sessions
         .cached_session_list(
             &handles.flow.backend,
-            crate::backend::types::SessionListQuery::default(),
+            crate::backend::types::SessionListQuery {
+                parent: crate::backend::types::ParentFilter::RootsOnly,
+                directory: None,
+                limit: Some(RECENT_SESSION_WINDOW),
+            },
         )
         .await
         .unwrap_or_default();
-    let truncated = list.truncated;
+    let boundary = recent_window_boundary(&list);
     let sessions = list.sessions;
     // Directory -> latest activity. A directory's freshness is its most
     // recently active session's `time.updated`.
@@ -412,7 +447,7 @@ pub(crate) async fn dir_card_data(
         let lower = keyword.to_lowercase();
         dirs.retain(|dir| matches_directory(dir, &lower));
     }
-    (dirs, current_dir, truncated)
+    (dirs, current_dir, boundary)
 }
 
 /// Case-insensitive token-AND match on a directory path (ADR-0051): the
@@ -431,8 +466,8 @@ pub(crate) async fn send_dir_card(
     thread_key: &ThreadKey,
     message_id: &str,
 ) -> Result<()> {
-    let (dirs, current_dir, truncated) = dir_card_data(handles, thread_key, "").await;
-    let card = super::session::build_dir_card(thread_key, &dirs, current_dir.as_deref(), "", 1, truncated);
+    let (dirs, current_dir, boundary) = dir_card_data(handles, thread_key, "").await;
+    let card = super::session::build_dir_card(thread_key, &dirs, current_dir.as_deref(), "", 1, boundary);
     handles.flow.platform.reply_card(message_id, &card).await?;
     Ok(())
 }
@@ -1498,12 +1533,140 @@ mod tests {
         assert_eq!(children.len(), 1);
         assert!(child_truncated, "the /sub card data carries truncation");
 
-        let (dirs, _current, dir_truncated) = dir_card_data(&app.command_handles(), &key(), "").await;
+        let (dirs, _current, dir_boundary) = dir_card_data(&app.command_handles(), &key(), "").await;
         assert_eq!(dirs, vec!["/work/a".to_string()]);
-        assert!(dir_truncated, "the /dir card data carries truncation");
+        assert_eq!(
+            dir_boundary,
+            ListBoundary::Truncated,
+            "a bounded /dir read cut short of the window is an incomplete read"
+        );
 
-        let (_shown, _active, _mapped, _scope, _current, switch_truncated) =
+        let (_shown, _active, _mapped, _scope, _current, switch_boundary) =
             switch_card_data(&app.command_handles(), &key(), "", SwitchScope::All).await;
-        assert!(switch_truncated, "the /switch card data carries truncation");
+        assert_eq!(
+            switch_boundary,
+            ListBoundary::Truncated,
+            "a bounded /switch read cut short of the window is an incomplete read"
+        );
+    }
+
+    /// #1437: `/dir` derives Recent Directories from the bounded recent-200
+    /// root window unioned with cola's mappings and the current directory: an
+    /// old mapped directory survives, an old unmapped directory outside the
+    /// window is absent, and keyword filtering stays local over the same read.
+    #[tokio::test]
+    async fn dir_card_data_reads_bounded_recent_roots_and_drops_old_unmapped_directory() {
+        let _wd = test_work_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let mut backend = MockBackend::new(realistic_parts());
+        let mut sessions: Vec<_> = (0..200)
+            .map(|i| {
+                list_session(
+                    &format!("ses_recent_{i}"),
+                    &format!("最近{i}"),
+                    "/work/recent",
+                    10_000 + i,
+                )
+            })
+            .collect();
+        sessions.push(list_session(
+            "ses_old_mapped",
+            "旧映射目录",
+            "/work/old_mapped",
+            2,
+        ));
+        sessions.push(list_session(
+            "ses_old_unmapped",
+            "旧未映射目录",
+            "/work/old_unmapped",
+            1,
+        ));
+        backend.given_sessions(sessions);
+        let queries = backend.session_list_queries.clone();
+        let (app, _platform) = build_app(cfg, backend).await;
+        seed_entry(
+            &app,
+            crate::config::SessionEntry::new(key(), "ses_old_mapped", "/work/old_mapped"),
+        )
+        .await;
+
+        let (dirs, current, boundary) = dir_card_data(&app.command_handles(), &key(), "").await;
+        assert_eq!(
+            boundary,
+            ListBoundary::RecentWindow,
+            "hitting the recent-200 root window is the expected boundary"
+        );
+        assert_eq!(
+            dirs,
+            vec!["/work/recent".to_string(), "/work/old_mapped".to_string()],
+            "old mapped directory survives, old unmapped directory is outside the window"
+        );
+        assert_eq!(current.as_deref(), Some("/work/old_mapped"));
+        assert_eq!(
+            *queries.lock().await,
+            vec![crate::backend::types::SessionListQuery {
+                parent: crate::backend::types::ParentFilter::RootsOnly,
+                directory: None,
+                limit: Some(RECENT_SESSION_WINDOW),
+            }],
+            "the /dir card uses only the bounded recent-roots query"
+        );
+
+        let (filtered, _, filtered_boundary) =
+            dir_card_data(&app.command_handles(), &key(), "old mapped").await;
+        assert_eq!(filtered, vec!["/work/old_mapped".to_string()]);
+        assert_eq!(filtered_boundary, ListBoundary::RecentWindow);
+        assert_eq!(
+            queries.lock().await.len(),
+            1,
+            "keyword filtering reuses the same cached bounded query"
+        );
+    }
+
+    /// #1437: a keyword `/switch` card reads the full list (never the 200-row
+    /// window), scopes the directory when selected, filters locally, and keeps
+    /// the warning boundary when the full-list safety cap truncates the read.
+    #[tokio::test]
+    async fn switch_card_keyword_queries_full_list_in_directory_scope() {
+        let _wd = test_work_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let mut backend = MockBackend::new(realistic_parts());
+        backend.given_truncated_sessions(vec![
+            list_session("ses_a_match", "Match A", "/work/a", 100),
+            list_session("ses_a_other", "Other A", "/work/a", 200),
+            list_session("ses_b_match", "Match B", "/work/b", 300),
+        ]);
+        let queries = backend.session_list_queries.clone();
+        let (app, _platform) = build_app(cfg, backend).await;
+        seed_entry(
+            &app,
+            crate::config::SessionEntry::new(key(), "ses_a_other", "/work/a"),
+        )
+        .await;
+
+        let (shown, _active, _mapped, scope, _current, boundary) =
+            switch_card_data(&app.command_handles(), &key(), "match", SwitchScope::Directory).await;
+        assert_eq!(scope, SwitchScope::Directory);
+        assert_eq!(
+            shown.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["ses_a_match"],
+            "keyword matching is local and directory-scoped"
+        );
+        assert_eq!(
+            *queries.lock().await,
+            vec![crate::backend::types::SessionListQuery {
+                parent: crate::backend::types::ParentFilter::Any,
+                directory: Some("/work/a".into()),
+                limit: None,
+            }],
+            "keyword search reads the full list, directory-scoped, with no 200-row limit"
+        );
+        assert_eq!(
+            boundary,
+            ListBoundary::Truncated,
+            "a safety-cap truncated full search keeps the warning boundary"
+        );
     }
 }

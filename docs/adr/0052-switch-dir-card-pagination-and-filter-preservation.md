@@ -4,6 +4,13 @@
 > **Supersedes** ADR-0046 (the union) and ADR-0051 (the search); amends
 > ADR-0100's 返回列表 rule (2026-11-06).
 
+> **Amended by ADR-0137**: the `/dir` union is now derived from the bounded
+> recent 200 root-session window plus cola's mappings and the current
+> directory; a keyword still filters paths locally. The expected recent-window
+> boundary uses neutral wording and a last-page hint, while only a genuinely
+> incomplete read shows the warning-style truncation notice. Pagination and
+> filter preservation below are unchanged.
+
 The `/switch` and `/dir` cards cap their rows at six (`MAX_SWITCH_ROWS`). Both
 now paginate six rows per page, and the active filter — keyword, scope, page —
 rides every button on the card, so any rebuild (page flip, row action, scope

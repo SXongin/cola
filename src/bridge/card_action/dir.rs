@@ -52,7 +52,7 @@ impl App {
         keyword: &str,
         page: usize,
     ) -> serde_json::Value {
-        let (dirs, current_dir, truncated) =
+        let (dirs, current_dir, boundary) =
             crate::feishu::card::command::dir_card_data(&core.command_handles(), thread_key, keyword).await;
         crate::feishu::card::session::build_dir_card(
             thread_key,
@@ -60,7 +60,7 @@ impl App {
             current_dir.as_deref(),
             keyword,
             page,
-            truncated,
+            boundary,
         )
     }
 

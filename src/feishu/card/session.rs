@@ -4,6 +4,10 @@ use crate::backend::{MessageRole, TailEntry, TailMessage};
 use crate::bridge::snapshot::SnapshotData;
 
 use super::CardState;
+use super::list_notice::{
+    DIR_RECENT_WINDOW_LAST_PAGE_HINT, DIR_RECENT_WINDOW_NOTICE, ListBoundary,
+    SWITCH_RECENT_WINDOW_LAST_PAGE_HINT, SWITCH_RECENT_WINDOW_NOTICE, neutral_list_notice, truncation_notice,
+};
 use super::sanitize::CardMarkdown;
 use super::shell::{CardBuilder, card_shell};
 use super::{budget, clip};
@@ -365,21 +369,6 @@ pub(super) fn pager_element(
     }))
 }
 
-/// The visible notice every session-list card carries when the backend's list
-/// read stopped at its page cap: the displayed rows are only the newest
-/// subset, so a missing session may still exist beyond the read range.
-pub const TRUNCATED_LIST_NOTICE: &str =
-    "⚠️ 会话列表已截断，仅显示已读取到的最近部分会话；更早的会话可能未列出。";
-
-/// The markdown element for [`TRUNCATED_LIST_NOTICE`], present only when the
-/// list read was truncated.
-fn truncation_notice() -> serde_json::Value {
-    json!({
-        "tag": "markdown",
-        "content": crate::feishu::card::sanitize::sanitize_markdown(TRUNCATED_LIST_NOTICE)
-    })
-}
-
 /// The `/switch` card's empty-result line: on a truncated list a keyword miss
 /// names the truncation so it never claims the target does not exist.
 fn push_switch_miss_hint(elements: &mut Vec<serde_json::Value>, keyword: &str, truncated: bool) {
@@ -425,8 +414,10 @@ fn push_switch_header(
 /// active filter (empty = all); `page` is 1-based and clamped into
 /// `[1, total_pages]`, so a stale page lands on the last page instead of
 /// springing back to the first (ADR-0052); `active_id`/`mapped_ids` drive the
-/// row labels and buttons. `truncated` adds the list-truncation notice and
-/// turns an empty search result into a may-be-outside-the-list hint.
+/// row labels and buttons. `boundary` distinguishes the expected recent-200
+/// window from an incomplete read: only `Truncated` shows the warning notice
+/// and the may-be-outside-the-list miss hint; `RecentWindow` shows neutral
+/// wording and a last-page reminder.
 #[allow(clippy::too_many_arguments)] // card builder: every knob is a first-class card axis
 pub fn build_switch_card(
     thread_key: &crate::config::ThreadKey,
@@ -437,7 +428,7 @@ pub fn build_switch_card(
     current_dir: Option<&str>,
     active_id: Option<&str>,
     mapped_ids: &[String],
-    truncated: bool,
+    boundary: ListBoundary,
 ) -> serde_json::Value {
     let total = sessions.len();
     let window = page_window(total, page);
@@ -479,10 +470,14 @@ pub fn build_switch_card(
     if scope == SwitchScope::Directory || current_dir.is_some() {
         elements.push(toggle_btn);
     }
-    elements.extend(truncated.then(truncation_notice));
+    match boundary {
+        ListBoundary::Complete => {}
+        ListBoundary::RecentWindow => elements.push(neutral_list_notice(SWITCH_RECENT_WINDOW_NOTICE)),
+        ListBoundary::Truncated => elements.push(truncation_notice()),
+    }
 
     if sessions.is_empty() {
-        push_switch_miss_hint(&mut elements, keyword, truncated);
+        push_switch_miss_hint(&mut elements, keyword, boundary == ListBoundary::Truncated);
     } else {
         push_switch_header(&mut elements, keyword, scope, current_dir);
         for s in &sessions[window.start..window.end] {
@@ -527,6 +522,9 @@ pub fn build_switch_card(
         &[],
     ) {
         elements.push(pager);
+    }
+    if boundary == ListBoundary::RecentWindow && page == window.total_pages {
+        elements.push(neutral_list_notice(SWITCH_RECENT_WINDOW_LAST_PAGE_HINT));
     }
 
     // Search form last (issue #917): the Feishu Android client scrolls the
@@ -833,14 +831,15 @@ pub fn build_force_confirm_card(
 ///
 /// ADR-0051: a search form over the paths renders when the list outgrows a
 /// page or `keyword` is non-empty (so a narrowed result stays refinable); the
-/// header and the empty state follow the keyword.
+/// header and the empty state follow the keyword. `boundary` distinguishes an
+/// expected recent-200 window from an incomplete read, like the `/switch` card.
 pub fn build_dir_card(
     thread_key: &crate::config::ThreadKey,
     dirs: &[String],
     current_dir: Option<&str>,
     keyword: &str,
     page: usize,
-    truncated: bool,
+    boundary: ListBoundary,
 ) -> serde_json::Value {
     let total = dirs.len();
     let window = page_window(total, page);
@@ -850,8 +849,10 @@ pub fn build_dir_card(
     // ADR-0078: the entry point to the filesystem browse card — the way to
     // reach a directory the Recent Directories union does not carry.
     elements.push(browse_entry_button(thread_key));
-    if truncated {
-        elements.push(truncation_notice());
+    match boundary {
+        ListBoundary::Complete => {}
+        ListBoundary::RecentWindow => elements.push(neutral_list_notice(DIR_RECENT_WINDOW_NOTICE)),
+        ListBoundary::Truncated => elements.push(truncation_notice()),
     }
 
     if dirs.is_empty() {
@@ -899,6 +900,9 @@ pub fn build_dir_card(
         &[],
     ) {
         elements.push(pager);
+    }
+    if boundary == ListBoundary::RecentWindow && page == window.total_pages {
+        elements.push(neutral_list_notice(DIR_RECENT_WINDOW_LAST_PAGE_HINT));
     }
 
     // Search form last (ADR-0051, issue #917): the Feishu Android client
@@ -1991,6 +1995,7 @@ fn tail_preview(message: &TailMessage) -> (&'static str, String) {
 mod tests {
     use super::*;
     use crate::backend::types::{CapabilityServer, McpServerState, SessionCapabilities};
+    use crate::feishu::card::list_notice::TRUNCATED_LIST_NOTICE;
 
     /// ADR-0025: every Recent Directories row carries both gestures — the
     /// re-root pick and the 建话题 topic opener (each with the routing payload
@@ -1998,7 +2003,14 @@ mod tests {
     #[test]
     fn dir_card_rows_carry_pick_and_topic_buttons() {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
-        let card = build_dir_card(&key, &["/work/a".to_string()], None, "", 1, false);
+        let card = build_dir_card(
+            &key,
+            &["/work/a".to_string()],
+            None,
+            "",
+            1,
+            ListBoundary::Complete,
+        );
         let s = card.to_string();
         assert!(s.contains("切换到这里"), "left button re-roots: {s}");
         assert!(s.contains("建话题"), "right button opens a topic: {s}");
@@ -2041,7 +2053,7 @@ mod tests {
             Some("/work/auth"),
             None,
             &[],
-            false,
+            ListBoundary::Complete,
         );
         let text = card.to_string();
         assert!(
@@ -2087,7 +2099,7 @@ mod tests {
             Some("/work/auth"),
             None,
             &[],
-            false,
+            ListBoundary::Complete,
         );
         let elements = card["body"]["elements"].as_array().unwrap();
         let form = elements
@@ -2119,7 +2131,17 @@ mod tests {
     fn switch_card_page_two_windows_the_rows_and_labels_the_pager() {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let sessions = switch_sessions(13);
-        let card = build_switch_card(&key, &sessions, "", SwitchScope::All, 2, None, None, &[], false);
+        let card = build_switch_card(
+            &key,
+            &sessions,
+            "",
+            SwitchScope::All,
+            2,
+            None,
+            None,
+            &[],
+            ListBoundary::Complete,
+        );
         let text = card.to_string();
         for i in 2..=7 {
             assert!(
@@ -2177,7 +2199,7 @@ mod tests {
             None,
             None,
             &[],
-            false,
+            ListBoundary::Complete,
         ))
         .unwrap();
         let columns = first["columns"].as_array().unwrap();
@@ -2200,7 +2222,7 @@ mod tests {
             None,
             None,
             &[],
-            false,
+            ListBoundary::Complete,
         ))
         .unwrap();
         let columns = last["columns"].as_array().unwrap();
@@ -2229,7 +2251,7 @@ mod tests {
                 None,
                 None,
                 &[],
-                false
+                ListBoundary::Complete
             ))
             .is_none(),
             "exactly one page hides the pager"
@@ -2245,7 +2267,7 @@ mod tests {
                 None,
                 None,
                 &[],
-                false
+                ListBoundary::Complete
             ))
             .is_some(),
             "over one page the pager appears"
@@ -2260,7 +2282,7 @@ mod tests {
                 None,
                 None,
                 &[],
-                false
+                ListBoundary::Complete
             ))
             .is_none(),
             "the empty list has nothing to page through"
@@ -2274,7 +2296,17 @@ mod tests {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let sessions = switch_sessions(13);
 
-        let stale = build_switch_card(&key, &sessions, "", SwitchScope::All, 99, None, None, &[], false);
+        let stale = build_switch_card(
+            &key,
+            &sessions,
+            "",
+            SwitchScope::All,
+            99,
+            None,
+            None,
+            &[],
+            ListBoundary::Complete,
+        );
         let text = stale.to_string();
         assert!(
             text.contains("项目1 ·") && !text.contains("项目7 ·"),
@@ -2286,7 +2318,17 @@ mod tests {
             "the clamped page is reported: {text}"
         );
 
-        let zero = build_switch_card(&key, &sessions, "", SwitchScope::All, 0, None, None, &[], false);
+        let zero = build_switch_card(
+            &key,
+            &sessions,
+            "",
+            SwitchScope::All,
+            0,
+            None,
+            None,
+            &[],
+            ListBoundary::Complete,
+        );
         let text = zero.to_string();
         assert!(
             text.contains("项目13 ·") && !text.contains("项目7 ·"),
@@ -2314,7 +2356,7 @@ mod tests {
             None,
             None,
             &[],
-            false,
+            ListBoundary::Complete,
         );
         let row = switch_row(&card, "ses_p7").expect("page 2 holds the seventh session");
         for (i, op) in ["adopt", "topic_adopt"].iter().enumerate() {
@@ -2342,7 +2384,7 @@ mod tests {
             None,
             None,
             &[],
-            false,
+            ListBoundary::Complete,
         );
         let pager = switch_pager(&card).unwrap();
         let columns = pager["columns"].as_array().unwrap();
@@ -2376,7 +2418,7 @@ mod tests {
             None,
             None,
             &[],
-            false,
+            ListBoundary::Complete,
         );
         let new_btn = card["body"]["elements"]
             .as_array()
@@ -2804,7 +2846,7 @@ mod tests {
     fn dir_card_has_no_schema_v2_unsupported_action_container() {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let dirs = vec!["/work/auth".to_string(), "/work/billing".to_string()];
-        let card = build_dir_card(&key, &dirs, Some("/work/auth"), "", 1, false);
+        let card = build_dir_card(&key, &dirs, Some("/work/auth"), "", 1, ListBoundary::Complete);
         let text = card.to_string();
         assert!(
             !text.contains("\"tag\":\"action\"") && !text.contains("\"tag\": \"action\""),
@@ -2847,7 +2889,7 @@ mod tests {
     #[test]
     fn dir_card_empty_state_is_a_hint_plus_the_browse_entry() {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
-        let card = build_dir_card(&key, &[], None, "", 1, false);
+        let card = build_dir_card(&key, &[], None, "", 1, ListBoundary::Complete);
         let text = card.to_string();
         assert!(text.contains("还没有最近目录"), "empty hint: {text}");
         assert_eq!(
@@ -2864,7 +2906,7 @@ mod tests {
     fn dir_card_page_two_windows_the_rows_and_labels_the_pager() {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let dirs: Vec<String> = (1..=13).map(|i| format!("/work/proj{i}")).collect();
-        let card = build_dir_card(&key, &dirs, None, "", 2, false);
+        let card = build_dir_card(&key, &dirs, None, "", 2, ListBoundary::Complete);
         let text = card.to_string();
         for i in 7..=12 {
             assert!(
@@ -2895,7 +2937,7 @@ mod tests {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let dirs: Vec<String> = (1..=13).map(|i| format!("/work/proj{i}")).collect();
 
-        let first = dir_pager(&build_dir_card(&key, &dirs, None, "", 1, false)).unwrap();
+        let first = dir_pager(&build_dir_card(&key, &dirs, None, "", 1, ListBoundary::Complete)).unwrap();
         let columns = first["columns"].as_array().unwrap();
         assert_eq!(columns[0]["elements"][0]["text"]["content"], "上一页");
         assert_eq!(
@@ -2907,7 +2949,7 @@ mod tests {
             "page 1 keeps 下一页 live"
         );
 
-        let last = dir_pager(&build_dir_card(&key, &dirs, None, "", 3, false)).unwrap();
+        let last = dir_pager(&build_dir_card(&key, &dirs, None, "", 3, ListBoundary::Complete)).unwrap();
         let columns = last["columns"].as_array().unwrap();
         assert_eq!(
             columns[0]["elements"][0]["disabled"], false,
@@ -2925,16 +2967,16 @@ mod tests {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let six: Vec<String> = (1..=6).map(|i| format!("/work/p{i}")).collect();
         assert!(
-            dir_pager(&build_dir_card(&key, &six, None, "", 1, false)).is_none(),
+            dir_pager(&build_dir_card(&key, &six, None, "", 1, ListBoundary::Complete)).is_none(),
             "exactly one page hides the pager"
         );
         let seven: Vec<String> = (1..=7).map(|i| format!("/work/p{i}")).collect();
         assert!(
-            dir_pager(&build_dir_card(&key, &seven, None, "", 1, false)).is_some(),
+            dir_pager(&build_dir_card(&key, &seven, None, "", 1, ListBoundary::Complete)).is_some(),
             "over one page the pager appears"
         );
         assert!(
-            dir_pager(&build_dir_card(&key, &[], None, "", 1, false)).is_none(),
+            dir_pager(&build_dir_card(&key, &[], None, "", 1, ListBoundary::Complete)).is_none(),
             "the empty list has nothing to page through"
         );
     }
@@ -2946,7 +2988,7 @@ mod tests {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let dirs: Vec<String> = (1..=13).map(|i| format!("/work/proj{i}")).collect();
 
-        let stale = build_dir_card(&key, &dirs, None, "", 99, false);
+        let stale = build_dir_card(&key, &dirs, None, "", 99, ListBoundary::Complete);
         let text = stale.to_string();
         assert!(
             text.contains("/work/proj13") && !text.contains("/work/proj12"),
@@ -2958,7 +3000,7 @@ mod tests {
             "the clamped page is reported: {text}"
         );
 
-        let zero = build_dir_card(&key, &dirs, None, "", 0, false);
+        let zero = build_dir_card(&key, &dirs, None, "", 0, ListBoundary::Complete);
         let text = zero.to_string();
         assert!(
             text.contains("/work/proj1") && !text.contains("/work/proj7"),
@@ -2977,7 +3019,7 @@ mod tests {
     fn dir_card_row_buttons_carry_the_keyword_and_page() {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let dirs: Vec<String> = (1..=7).map(|i| format!("/work/proj{i}")).collect();
-        let card = build_dir_card(&key, &dirs, None, "proj", 2, false);
+        let card = build_dir_card(&key, &dirs, None, "proj", 2, ListBoundary::Complete);
         let row = dir_row(&card, "/work/proj7").expect("page 2 holds the seventh directory");
         for (i, op) in ["pick", "topic"].iter().enumerate() {
             let btn = &row["columns"][i]["elements"][0];
@@ -2994,7 +3036,7 @@ mod tests {
     fn dir_card_pager_buttons_carry_the_filter_and_target_page() {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let dirs: Vec<String> = (1..=13).map(|i| format!("/work/proj{i}")).collect();
-        let card = build_dir_card(&key, &dirs, None, "proj", 2, false);
+        let card = build_dir_card(&key, &dirs, None, "proj", 2, ListBoundary::Complete);
         let pager = dir_pager(&card).unwrap();
         let columns = pager["columns"].as_array().unwrap();
 
@@ -3016,12 +3058,12 @@ mod tests {
     fn dir_card_paginates_instead_of_hinting_at_overflow() {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let dirs: Vec<String> = (1..=13).map(|i| format!("/work/proj{i}")).collect();
-        let unfiltered = build_dir_card(&key, &dirs, None, "", 1, false).to_string();
+        let unfiltered = build_dir_card(&key, &dirs, None, "", 1, ListBoundary::Complete).to_string();
         assert!(
             !unfiltered.contains("还有") && !unfiltered.contains("未显示"),
             "the overflow hint is gone: {unfiltered}"
         );
-        let filtered = build_dir_card(&key, &dirs, None, "work", 1, false).to_string();
+        let filtered = build_dir_card(&key, &dirs, None, "work", 1, ListBoundary::Complete).to_string();
         assert!(
             !filtered.contains("请细化关键词"),
             "the refine hint is gone: {filtered}"
@@ -3038,7 +3080,7 @@ mod tests {
     fn dir_card_under_cap_has_no_truncation_hint() {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let dirs = vec!["/work/auth".to_string(), "/work/billing".to_string()];
-        let card = build_dir_card(&key, &dirs, None, "", 1, false);
+        let card = build_dir_card(&key, &dirs, None, "", 1, ListBoundary::Complete);
         let text = card.to_string();
         assert!(
             !text.contains("还有") && !text.contains("未显示"),
@@ -3059,15 +3101,23 @@ mod tests {
         let short: Vec<String> = (1..=2).map(|i| format!("/work/p{i}")).collect();
         let long: Vec<String> = (1..=7).map(|i| format!("/work/p{i}")).collect();
         assert!(
-            dir_search_form(&build_dir_card(&key, &short, None, "", 1, false)).is_none(),
+            dir_search_form(&build_dir_card(&key, &short, None, "", 1, ListBoundary::Complete)).is_none(),
             "two directories do not need a search box"
         );
         assert!(
-            dir_search_form(&build_dir_card(&key, &long, None, "", 1, false)).is_some(),
+            dir_search_form(&build_dir_card(&key, &long, None, "", 1, ListBoundary::Complete)).is_some(),
             "over the cap the search box appears"
         );
         assert!(
-            dir_search_form(&build_dir_card(&key, &short, None, "p1", 1, false)).is_some(),
+            dir_search_form(&build_dir_card(
+                &key,
+                &short,
+                None,
+                "p1",
+                1,
+                ListBoundary::Complete
+            ))
+            .is_some(),
             "an active keyword keeps the box under the cap"
         );
     }
@@ -3083,7 +3133,7 @@ mod tests {
 
         // `/dir`: nothing follows the search box.
         let dirs: Vec<String> = (1..=7).map(|i| format!("/work/p{i}")).collect();
-        let card = build_dir_card(&key, &dirs, None, "", 1, false);
+        let card = build_dir_card(&key, &dirs, None, "", 1, ListBoundary::Complete);
         let elements = card["body"]["elements"].as_array().unwrap();
         assert_eq!(
             elements.last().unwrap()["name"],
@@ -3101,7 +3151,17 @@ mod tests {
             model: None,
             time: None,
         }];
-        let card = build_switch_card(&key, &sessions, "", SwitchScope::All, 1, None, None, &[], false);
+        let card = build_switch_card(
+            &key,
+            &sessions,
+            "",
+            SwitchScope::All,
+            1,
+            None,
+            None,
+            &[],
+            ListBoundary::Complete,
+        );
         let elements = card["body"]["elements"].as_array().unwrap();
         assert_eq!(
             elements[elements.len() - 2]["name"],
@@ -3131,7 +3191,14 @@ mod tests {
     #[test]
     fn dir_card_search_input_echoes_keyword_and_encodes_routing() {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
-        let card = build_dir_card(&key, &["/work/auth".to_string()], None, "auth\nwork", 1, false);
+        let card = build_dir_card(
+            &key,
+            &["/work/auth".to_string()],
+            None,
+            "auth\nwork",
+            1,
+            ListBoundary::Complete,
+        );
         let form = dir_search_form(&card).expect("keyword keeps the form");
         assert_eq!(form["name"], "dir_search");
         let input = form["elements"]
@@ -3166,7 +3233,7 @@ mod tests {
     #[test]
     fn dir_card_search_empty_state_and_header() {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
-        let empty = build_dir_card(&key, &[], None, "nope", 1, false);
+        let empty = build_dir_card(&key, &[], None, "nope", 1, ListBoundary::Complete);
         let text = empty.to_string();
         assert!(text.contains("无匹配目录"), "no-match hint: {text}");
         assert!(
@@ -3174,7 +3241,14 @@ mod tests {
             "the first-run hint is not reused for a search: {text}"
         );
 
-        let hit = build_dir_card(&key, &["/work/auth".to_string()], None, "auth", 1, false);
+        let hit = build_dir_card(
+            &key,
+            &["/work/auth".to_string()],
+            None,
+            "auth",
+            1,
+            ListBoundary::Complete,
+        );
         let text = hit.to_string();
         assert!(
             text.contains("匹配 `auth` 的目录"),
@@ -4112,23 +4186,63 @@ mod tests {
     fn truncated_list_cards_carry_the_truncation_notice() {
         let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
         let sessions = switch_sessions(2);
-        let truncated = build_switch_card(&key, &sessions, "", SwitchScope::All, 1, None, None, &[], true);
+        let truncated = build_switch_card(
+            &key,
+            &sessions,
+            "",
+            SwitchScope::All,
+            1,
+            None,
+            None,
+            &[],
+            ListBoundary::Truncated,
+        );
         assert!(
             crate::bridge::test_support::card_text(&truncated).contains(TRUNCATED_LIST_NOTICE),
             "the /switch card names the truncation: {truncated}"
         );
-        let full = build_switch_card(&key, &sessions, "", SwitchScope::All, 1, None, None, &[], false);
+        let full = build_switch_card(
+            &key,
+            &sessions,
+            "",
+            SwitchScope::All,
+            1,
+            None,
+            None,
+            &[],
+            ListBoundary::Complete,
+        );
         assert!(
             !crate::bridge::test_support::card_text(&full).contains(TRUNCATED_LIST_NOTICE),
             "an untruncated /switch card carries no notice: {full}"
         );
-        let miss = build_switch_card(&key, &[], "missing", SwitchScope::All, 1, None, None, &[], true);
+        let miss = build_switch_card(
+            &key,
+            &[],
+            "missing",
+            SwitchScope::All,
+            1,
+            None,
+            None,
+            &[],
+            ListBoundary::Truncated,
+        );
         let miss_text = crate::bridge::test_support::card_text(&miss);
         assert!(
             miss_text.contains("may be outside the truncated list"),
             "a truncated miss says the target may be outside the read range: {miss_text}"
         );
-        let plain_miss = build_switch_card(&key, &[], "missing", SwitchScope::All, 1, None, None, &[], false);
+        let plain_miss = build_switch_card(
+            &key,
+            &[],
+            "missing",
+            SwitchScope::All,
+            1,
+            None,
+            None,
+            &[],
+            ListBoundary::Complete,
+        );
         let plain_text = crate::bridge::test_support::card_text(&plain_miss);
         assert!(
             plain_text.contains("无匹配会话") && !plain_text.contains("may be outside the truncated list"),
@@ -4148,15 +4262,96 @@ mod tests {
         );
 
         let dirs = vec!["/work/a".to_string()];
-        let truncated_dir = build_dir_card(&key, &dirs, None, "", 1, true);
+        let truncated_dir = build_dir_card(&key, &dirs, None, "", 1, ListBoundary::Truncated);
         assert!(
             crate::bridge::test_support::card_text(&truncated_dir).contains(TRUNCATED_LIST_NOTICE),
             "the /dir card names the truncation: {truncated_dir}"
         );
-        let full_dir = build_dir_card(&key, &dirs, None, "", 1, false);
+        let full_dir = build_dir_card(&key, &dirs, None, "", 1, ListBoundary::Complete);
         assert!(
             !crate::bridge::test_support::card_text(&full_dir).contains(TRUNCATED_LIST_NOTICE),
             "an untruncated /dir card carries no notice: {full_dir}"
+        );
+    }
+
+    /// #1437: an expected recent-200 window gets neutral wording on every
+    /// page and the older-sessions reminder only on the last page — never the
+    /// warning-style truncation notice.
+    #[test]
+    fn recent_window_cards_use_neutral_wording_and_last_page_reminder() {
+        let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+        let sessions = switch_sessions(200);
+        let first = build_switch_card(
+            &key,
+            &sessions,
+            "",
+            SwitchScope::All,
+            1,
+            None,
+            None,
+            &[],
+            ListBoundary::RecentWindow,
+        );
+        let first_text = crate::bridge::test_support::card_text(&first);
+        assert!(
+            first_text.contains(SWITCH_RECENT_WINDOW_NOTICE),
+            "the recent-window wording names the 200-root window and search: {first_text}"
+        );
+        assert!(
+            !first_text.contains(TRUNCATED_LIST_NOTICE),
+            "an expected window boundary is not a warning: {first_text}"
+        );
+        assert!(
+            !first_text.contains(SWITCH_RECENT_WINDOW_LAST_PAGE_HINT),
+            "the last-page reminder waits for the last page: {first_text}"
+        );
+        let last = build_switch_card(
+            &key,
+            &sessions,
+            "",
+            SwitchScope::All,
+            34,
+            None,
+            None,
+            &[],
+            ListBoundary::RecentWindow,
+        );
+        let last_text = crate::bridge::test_support::card_text(&last);
+        assert!(
+            last_text.contains(SWITCH_RECENT_WINDOW_NOTICE)
+                && last_text.contains(SWITCH_RECENT_WINDOW_LAST_PAGE_HINT),
+            "the last page keeps the neutral wording and adds the reminder: {last_text}"
+        );
+        assert!(
+            !last_text.contains(TRUNCATED_LIST_NOTICE),
+            "the last page still carries no warning: {last_text}"
+        );
+
+        let dirs: Vec<String> = (1..=200).map(|i| format!("/work/proj{i}")).collect();
+        let first_dir = build_dir_card(&key, &dirs, None, "", 1, ListBoundary::RecentWindow);
+        let first_dir_text = crate::bridge::test_support::card_text(&first_dir);
+        assert!(
+            first_dir_text.contains(DIR_RECENT_WINDOW_NOTICE),
+            "the /dir recent-window wording names the 200-root window and escape hatches: {first_dir_text}"
+        );
+        assert!(
+            !first_dir_text.contains(TRUNCATED_LIST_NOTICE),
+            "an expected /dir window boundary is not a warning: {first_dir_text}"
+        );
+        assert!(
+            !first_dir_text.contains(DIR_RECENT_WINDOW_LAST_PAGE_HINT),
+            "the /dir last-page hint waits for the last page: {first_dir_text}"
+        );
+        let last_dir = build_dir_card(&key, &dirs, None, "", 34, ListBoundary::RecentWindow);
+        let last_dir_text = crate::bridge::test_support::card_text(&last_dir);
+        assert!(
+            last_dir_text.contains(DIR_RECENT_WINDOW_NOTICE)
+                && last_dir_text.contains(DIR_RECENT_WINDOW_LAST_PAGE_HINT),
+            "the /dir last page keeps the neutral wording and adds the hint: {last_dir_text}"
+        );
+        assert!(
+            !last_dir_text.contains(TRUNCATED_LIST_NOTICE),
+            "the /dir last page still carries no warning: {last_dir_text}"
         );
     }
 
