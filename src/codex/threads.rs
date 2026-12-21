@@ -29,6 +29,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -50,6 +51,10 @@ pub(crate) const INTERACTIVE_SOURCE_KINDS: &[&str] = &["cli", "vscode", "appServ
 /// How many thread events one subscriber may fall behind before the broadcast
 /// drops the oldest (reported as [`CodexError::SubscriptionLagged`]).
 const EVENT_CAPACITY: usize = 1024;
+
+/// How long a release waits for the server's `thread/unsubscribe` answer
+/// before reporting a timeout; the local handle is gone either way.
+const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The `-32600` detail `thread/resume` returns for a thread with no rollout
 /// (ADR-0090's amendment, question 2): `no rollout found for thread id <id>`.
@@ -273,10 +278,13 @@ impl ThreadSubscription {
         if !self.guard.take() {
             return Ok(None);
         }
-        let result = self
-            .connection
-            .request("thread/unsubscribe", json!({ "threadId": self.thread.id }))
-            .await?;
+        let result = tokio::time::timeout(
+            UNSUBSCRIBE_TIMEOUT,
+            self.connection
+                .request("thread/unsubscribe", json!({ "threadId": self.thread.id })),
+        )
+        .await
+        .map_err(|_| CodexError::Timeout(UNSUBSCRIBE_TIMEOUT))??;
         let response: UnsubscribeResponse = decode("thread/unsubscribe", result)?;
         Ok(Some(response.status))
     }

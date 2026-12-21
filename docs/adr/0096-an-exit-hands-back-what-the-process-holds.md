@@ -1,5 +1,9 @@
 # An exit hands back what the process holds, best-effort
 
+> **Amended by ADR-0138**: idle mapped Codex subscriptions now release on a
+> short idle grace as well as on exit, through the same last-local-handle
+> `thread/unsubscribe` path.
+
 ## Context
 
 cola attaches to runtimes it does not own (ADR-0013, ADR-0090). Some of those

@@ -1259,8 +1259,9 @@ impl Projections {
     /// A subscription's release ack: drop the live state only while it still
     /// belongs to that subscription's epoch (issue #910). An idle detach keeps
     /// the projection as the read-only cache; the other release paths still
-    /// evict the transcript.
-    fn released(&self, thread_id: &str, epoch: u64, keep_cache: bool) {
+    /// evict the transcript. Only a successful unsubscribe marks the thread
+    /// detached (a failure leaves it re-adoptable and retryable).
+    fn released(&self, thread_id: &str, epoch: u64, keep_cache: bool, ok: bool) {
         let current = self
             .epochs
             .lock()
@@ -1287,7 +1288,11 @@ impl Projections {
                 .lock()
                 .expect("codex release channels")
                 .remove(thread_id);
-            self.mark_detached(thread_id);
+            if ok {
+                self.mark_detached(thread_id);
+            } else {
+                self.clear_detached(thread_id);
+            }
             self.notify_ready(thread_id);
             return;
         }
@@ -1860,9 +1865,10 @@ impl CodexClient {
     /// otherwise returns what is cached, explicitly truncated; the task keeps
     /// paging and the next read sees the complete history.
     pub(crate) async fn ensure_subscription(&self, thread_id: &str) -> CodexResult<()> {
+        let detached = self.projections.is_detached(thread_id);
         match self.projections.state(thread_id) {
-            Some(SubscriptionState::Live) => return Ok(()),
-            Some(SubscriptionState::PagingIncomplete { .. }) => {
+            Some(SubscriptionState::Live) if !detached => return Ok(()),
+            Some(SubscriptionState::PagingIncomplete { .. }) if !detached => {
                 // A read never pages. It signals the subscriber, which is the
                 // only consumer, so no event can be held across a page.
                 self.projections.request_resync(thread_id);
@@ -1872,13 +1878,14 @@ impl CodexClient {
                 self.wait_for_initial(thread_id).await;
                 return Ok(());
             }
-            None => {}
+            _ => {}
         }
         let adoption = self.projections.adoption_lock(thread_id);
         let adopting = adoption.lock().await;
+        let detached = self.projections.is_detached(thread_id);
         match self.projections.state(thread_id) {
-            Some(SubscriptionState::Live) => return Ok(()),
-            Some(SubscriptionState::PagingIncomplete { .. }) => {
+            Some(SubscriptionState::Live) if !detached => return Ok(()),
+            Some(SubscriptionState::PagingIncomplete { .. }) if !detached => {
                 self.projections.request_resync(thread_id);
                 return Ok(());
             }
@@ -1887,7 +1894,7 @@ impl CodexClient {
                 self.wait_for_initial(thread_id).await;
                 return Ok(());
             }
-            None => {
+            _ => {
                 let was_detached = self.projections.is_detached(thread_id);
                 self.projections.clear_detached(thread_id);
                 // Register the release channel before spawning: a release that
@@ -2224,7 +2231,7 @@ async fn consume(
     // `thread/unsubscribe` is sent.
     let result = subscription.release().await.map(|_| ());
     if let Some(projections) = projections.upgrade() {
-        projections.released(&thread_id, epoch, command.keep_cache);
+        projections.released(&thread_id, epoch, command.keep_cache, result.is_ok());
     }
     // The caller may have bounded its wait and gone (a slow server, a
     // cancelled command): the release still happened, so a dropped ack is not
@@ -10464,6 +10471,104 @@ mod tests {
         server.wait_for_subscribers("thread-1", 1).await;
     }
 
+    /// Issue #1442 review: a rejected idle detach does not leave the thread
+    /// detached; a later read re-adopts and a later idle sweep retries and
+    /// succeeds.
+    #[tokio::test]
+    async fn a_rejected_idle_detach_stays_retryable() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+        server.reject_unsubscribe(1);
+
+        let error = client
+            .release_idle_session("thread-1")
+            .await
+            .expect_err("the rejection is reported");
+        assert!(error.to_string().contains("thread unsubscribe failed"), "{error}");
+        assert!(
+            !client.projections.is_detached("thread-1"),
+            "a failed release must not leave the thread detached"
+        );
+        assert_eq!(
+            client.projections.state("thread-1"),
+            None,
+            "the failed release dropped the local handle"
+        );
+
+        client
+            .transcript("thread-1")
+            .await
+            .expect("re-adopt after refusal");
+        assert!(
+            client
+                .release_idle_session("thread-1")
+                .await
+                .expect("retry detach"),
+            "the retry releases the re-adopted idle subscription"
+        );
+        assert!(client.projections.is_detached("thread-1"));
+        assert_eq!(server.unsubscribe_calls(), 2);
+    }
+
+    /// Issue #1442 review: a prompt's `ensure_subscription` must not return
+    /// through the Live fast path while an idle unsubscribe is still queued;
+    /// it waits for that release to finish and then attaches afresh.
+    #[tokio::test]
+    async fn ensure_subscription_waits_while_an_idle_release_is_in_flight() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+        server.silence_unsubscribe(1);
+
+        let releasing = tokio::spawn({
+            let client = client.clone();
+            async move { client.release_idle_session("thread-1").await }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.unsubscribe_calls() == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "release never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let early =
+            tokio::time::timeout(Duration::from_millis(20), client.ensure_subscription("thread-1")).await;
+        assert!(
+            early.is_err(),
+            "ensure_subscription must wait out an in-flight release"
+        );
+        let error = releasing
+            .await
+            .expect("join")
+            .expect_err("the silent unsubscribe times out");
+        assert!(error.to_string().contains("did not answer"), "{error}");
+        assert!(!client.projections.is_detached("thread-1"));
+
+        client
+            .ensure_subscription("thread-1")
+            .await
+            .expect("re-attach after the timed-out release");
+        assert!(!client.projections.is_detached("thread-1"));
+        assert!(
+            client.projections.is_seeded("thread-1"),
+            "the re-attach seeds a live subscription"
+        );
+    }
+
     /// A server that refuses `thread/unsubscribe` reports the failure to the
     /// caller, but the local teardown already happened: the next read adopts
     /// again rather than sitting on a phantom subscription.
@@ -10550,7 +10655,7 @@ mod tests {
         projections.set_state("thread-1", SubscriptionState::Live);
 
         // A late ack from the evicted subscription is ignored.
-        projections.released("thread-1", first, false);
+        projections.released("thread-1", first, false, true);
         assert_eq!(
             projections.state("thread-1"),
             Some(SubscriptionState::Live),
