@@ -545,6 +545,8 @@ pub(crate) struct ScriptedThread {
     /// The `modelProvider` beside it (nullable), so a test can prove cola
     /// shows the real provider rather than a fabricated one.
     pub(crate) model_provider: Option<String>,
+    /// `thread/read` and `thread/resume` status override (default notLoaded).
+    pub(crate) status: Option<Value>,
 }
 
 impl ScriptedThread {
@@ -568,6 +570,7 @@ impl ScriptedThread {
             turns_page_delay_ms: 0,
             model: None,
             model_provider: None,
+            status: None,
         }
     }
 
@@ -1372,6 +1375,20 @@ impl FakeServer {
             .find(|thread| thread.id == thread_id)
         {
             thread.has_history = true;
+        }
+    }
+
+    /// Change a seeded thread's reported status.
+    pub(crate) fn set_thread_status(&self, thread_id: &str, status: Value) {
+        if let Some(thread) = self
+            .state
+            .threads
+            .lock()
+            .expect("scripted threads")
+            .iter_mut()
+            .find(|thread| thread.id == thread_id)
+        {
+            thread.status = Some(status);
         }
     }
 
@@ -2774,7 +2791,7 @@ fn thread_json(thread: &ScriptedThread) -> Value {
         "ephemeral": false,
         "projectId": null,
         "source": thread.source,
-        "status": { "type": "notLoaded" },
+        "status": thread.status.clone().unwrap_or_else(|| json!({ "type": "notLoaded" })),
         "turns": turns,
     })
 }
