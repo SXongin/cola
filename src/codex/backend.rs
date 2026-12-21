@@ -455,10 +455,8 @@ pub(crate) struct Projections {
     /// mapping: reads stay read-only (no `thread/resume`) until a Feishu
     /// interaction explicitly re-attaches them (issue #1442).
     detached: Mutex<HashSet<String>>,
-    /// In-flight prompts/steers per thread; an idle detach never races a turn
-    /// cola is about to start.
+    /// In-flight prompts/steers per thread; an idle detach never races one.
     interactions: Arc<super::detach::Interactions>,
-    /// Threads whose status cache a lagged/closed stream cleared.
     status_lost: Mutex<HashSet<String>>,
     /// Each thread's working directory, learned when it is created or adopted.
     /// The prompt axis carries no directory, so this is where a skill resolves
@@ -1319,7 +1317,7 @@ impl Projections {
     /// the projection as the read-only cache; the other release paths still
     /// evict the transcript. Only a successful unsubscribe marks the thread
     /// detached (a failure leaves it re-adoptable and retryable).
-    fn released(&self, thread_id: &str, epoch: u64, keep_cache: bool, ok: bool) {
+    fn released(&self, thread_id: &str, epoch: u64, keep_cache: bool, result: &CodexResult<()>) {
         let current = self
             .epochs
             .lock()
@@ -1346,7 +1344,7 @@ impl Projections {
                 .lock()
                 .expect("codex release channels")
                 .remove(thread_id);
-            if ok {
+            if result.is_ok() || matches!(result, Err(CodexError::Timeout(_))) {
                 self.mark_detached(thread_id);
             } else {
                 self.clear_detached(thread_id);
@@ -1507,7 +1505,9 @@ impl CodexClient {
                 Ok(false)
             }
             Err(error) => {
-                self.projections.clear_detached(thread_id);
+                if !matches!(error, CodexError::Timeout(_)) {
+                    self.projections.clear_detached(thread_id);
+                }
                 Err(error)
             }
         }
@@ -2026,7 +2026,6 @@ async fn ensure_subscription_with(
         _ => {
             let was_detached = projections.is_detached(thread_id);
             projections.clear_detached(thread_id);
-            projections.mark_status_known(thread_id);
             let (release, releases) = tokio::sync::mpsc::unbounded_channel();
             projections.watch_release(thread_id, release);
             projections.set_state(thread_id, SubscriptionState::Adopting);
@@ -2163,6 +2162,7 @@ async fn run_thread(
     match paged {
         Ok(turns) => {
             cache.resync(&thread_id, &turns, boundary);
+            cache.mark_status_known(&thread_id);
             cache.set_state(&thread_id, SubscriptionState::Live);
         }
         Err(error) => {
@@ -2172,6 +2172,7 @@ async fn run_thread(
                  page is explicitly incomplete: {error}"
             );
             cache.seed(&thread_id, &subscription.thread().turns, boundary);
+            cache.mark_status_known(&thread_id);
             cache.mark_incomplete(&thread_id);
             cache.set_state(
                 &thread_id,
@@ -2279,7 +2280,7 @@ async fn consume(
                 }
                 let result = subscription.release().await.map(|_| ());
                 if let Some(projections) = projections.upgrade() {
-                    projections.released(&thread_id, epoch, command.keep_cache, result.is_ok());
+                    projections.released(&thread_id, epoch, command.keep_cache, &result);
                 }
                 let _ = command.ack.send(result.map(|_| true));
                 return;
@@ -10359,6 +10360,93 @@ mod tests {
         prompting.await.expect("join").expect("the prompt completes");
     }
 
+    /// Issue #1442 review: an ambiguous timed-out unsubscribe keeps the
+    /// detached mark so the next resume carries no config overrides.
+    #[tokio::test]
+    async fn an_ambiguous_unsubscribe_timeout_preserves_the_desktop_config() {
+        use crate::config::ReasoningSummary;
+
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect_summary(&url, ReasoningSummary::Concise).await;
+        client.transcript("thread-1").await.expect("initial attach");
+        server.wait_for_subscribers("thread-1", 1).await;
+        assert_eq!(
+            server.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "concise" }))
+        );
+
+        server.silence_unsubscribe(1);
+        assert!(
+            client
+                .release_idle_session("thread-1")
+                .await
+                .expect_err("timeout is reported")
+                .to_string()
+                .contains("did not answer"),
+            "the timeout names the unanswered unsubscribe"
+        );
+        assert!(
+            client.projections.is_detached("thread-1"),
+            "an ambiguous timeout keeps detached"
+        );
+        client
+            .ensure_subscription("thread-1")
+            .await
+            .expect("re-attach after the ambiguous timeout");
+        let last = server.resume_params().pop().expect("reattach resume");
+        assert!(
+            last.get("config").is_none(),
+            "the retry carries no config override: {last:?}"
+        );
+        assert_eq!(
+            server.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "concise" })),
+            "the Desktop config is preserved"
+        );
+    }
+
+    /// Issue #1442 review: clearing status while detached stays unknown if
+    /// the recovery resume fails; the status read must not claim Idle.
+    #[tokio::test]
+    async fn a_failed_status_recovery_keeps_the_status_unknown() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        assert!(client.release_idle_session("thread-1").await.expect("detach"));
+        server.wait_for_subscribers("thread-1", 0).await;
+        client.projections.clear_statuses(client.threads().inbound_seq());
+        server.reject_resume(1);
+
+        assert_eq!(
+            client
+                .session_status("thread-1", None)
+                .await
+                .expect("status read"),
+            None,
+            "unknown status must not report Idle when recovery resume fails"
+        );
+        assert!(
+            client.projections.is_detached("thread-1"),
+            "the failed recovery keeps detached"
+        );
+        assert!(
+            client.projections.status_lost("thread-1"),
+            "the failed recovery keeps status unknown"
+        );
+    }
+
     /// Issue #1442 review: a fresh server read closes the stale-status race;
     /// an in-progress turn the client has not folded yet blocks the detach.
     #[tokio::test]
@@ -10602,7 +10690,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        assert!(!client.release_idle_session("thread-1").await.expect("check"));
+        assert!(
+            !client.release_idle_session("thread-1").await.expect("check"),
+            "a pending approval keeps the subscription"
+        );
         assert_eq!(server.unsubscribe_calls(), 0);
         assert_eq!(server.subscribers("thread-1"), 1);
     }
@@ -10636,7 +10727,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        assert!(!client.release_idle_session("thread-1").await.expect("check"));
+        assert!(
+            !client.release_idle_session("thread-1").await.expect("check"),
+            "a pending question keeps the subscription"
+        );
         assert_eq!(server.unsubscribe_calls(), 0);
         assert_eq!(server.subscribers("thread-1"), 1);
     }
@@ -10663,7 +10757,10 @@ mod tests {
         );
         wait_for_observed_status(&client, "thread-1", Some(ThreadStatus::Active)).await;
 
-        assert!(!client.release_idle_session("thread-1").await.expect("check"));
+        assert!(
+            !client.release_idle_session("thread-1").await.expect("check"),
+            "an active status keeps the subscription"
+        );
         assert_eq!(server.unsubscribe_calls(), 0);
         assert_eq!(server.subscribers("thread-1"), 1);
     }
@@ -10924,8 +11021,8 @@ mod tests {
             .expect_err("the silent unsubscribe times out");
         assert!(error.to_string().contains("did not answer"), "{error}");
         assert!(
-            !client.projections.is_detached("thread-1"),
-            "a timed-out release clears the detached mark"
+            client.projections.is_detached("thread-1"),
+            "an ambiguous timed-out release stays detached to preserve config"
         );
 
         client
@@ -11028,7 +11125,7 @@ mod tests {
         projections.set_state("thread-1", SubscriptionState::Live);
 
         // A late ack from the evicted subscription is ignored.
-        projections.released("thread-1", first, false, true);
+        projections.released("thread-1", first, false, &Ok(()));
         assert_eq!(
             projections.state("thread-1"),
             Some(SubscriptionState::Live),
