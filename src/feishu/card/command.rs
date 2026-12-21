@@ -31,31 +31,8 @@ use crate::config::ThreadKey;
 use super::budget::SurfaceBudget;
 use crate::error::Result;
 
-use super::list_notice::{ListBoundary, RECENT_SESSION_WINDOW};
+use super::list_notice::{ListBoundary, RECENT_SESSION_WINDOW, full_list_boundary, recent_window_boundary};
 use super::session::{BrowseView, SwitchScope};
-
-/// Classify a bounded recent query's result: hitting the requested window is
-/// the expected `RecentWindow` boundary; a source cut short of the window is
-/// a genuinely incomplete read (spec #1437).
-fn recent_window_boundary(list: &crate::backend::types::SessionList) -> ListBoundary {
-    if !list.truncated {
-        ListBoundary::Complete
-    } else if list.sessions.len() >= RECENT_SESSION_WINDOW {
-        ListBoundary::RecentWindow
-    } else {
-        ListBoundary::Truncated
-    }
-}
-
-/// Classify a full-list search read: any truncation means matches may lie
-/// outside the safety cap, so it keeps the warning-style notice.
-fn full_list_boundary(list: &crate::backend::types::SessionList) -> ListBoundary {
-    if list.truncated {
-        ListBoundary::Truncated
-    } else {
-        ListBoundary::Complete
-    }
-}
 
 /// Fetch + shape the data the `/switch` card renders: the session list
 /// (children and archived excluded, filtered by `keyword`, sorted by last
@@ -408,7 +385,7 @@ pub(crate) async fn dir_card_data(
     // recently active session's `time.updated`.
     let mut by_dir: Vec<(String, i64)> = Vec::new();
     for s in sessions {
-        if s.is_child() || s.is_archived() {
+        if s.is_archived() {
             continue;
         }
         let updated = s.time.as_ref().map(|t| t.updated).unwrap_or(0);

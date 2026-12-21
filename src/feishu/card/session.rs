@@ -6,7 +6,8 @@ use crate::bridge::snapshot::SnapshotData;
 use super::CardState;
 use super::list_notice::{
     DIR_RECENT_WINDOW_LAST_PAGE_HINT, DIR_RECENT_WINDOW_NOTICE, ListBoundary,
-    SWITCH_RECENT_WINDOW_LAST_PAGE_HINT, SWITCH_RECENT_WINDOW_NOTICE, neutral_list_notice, truncation_notice,
+    SWITCH_RECENT_WINDOW_LAST_PAGE_HINT, SWITCH_RECENT_WINDOW_NOTICE, push_last_page_hint,
+    push_list_boundary_notice, truncation_notice,
 };
 use super::sanitize::CardMarkdown;
 use super::shell::{CardBuilder, card_shell};
@@ -371,8 +372,8 @@ pub(super) fn pager_element(
 
 /// The `/switch` card's empty-result line: on a truncated list a keyword miss
 /// names the truncation so it never claims the target does not exist.
-fn push_switch_miss_hint(elements: &mut Vec<serde_json::Value>, keyword: &str, truncated: bool) {
-    let hint = if truncated && !keyword.is_empty() {
+fn push_switch_miss_hint(elements: &mut Vec<serde_json::Value>, keyword: &str, boundary: ListBoundary) {
+    let hint = if boundary == ListBoundary::Truncated && !keyword.is_empty() {
         "_(无匹配会话：列表已截断，目标可能位于截断范围之外 / may be outside the truncated list)_"
     } else {
         "_(无匹配会话)_"
@@ -470,14 +471,10 @@ pub fn build_switch_card(
     if scope == SwitchScope::Directory || current_dir.is_some() {
         elements.push(toggle_btn);
     }
-    match boundary {
-        ListBoundary::Complete => {}
-        ListBoundary::RecentWindow => elements.push(neutral_list_notice(SWITCH_RECENT_WINDOW_NOTICE)),
-        ListBoundary::Truncated => elements.push(truncation_notice()),
-    }
+    push_list_boundary_notice(&mut elements, boundary, SWITCH_RECENT_WINDOW_NOTICE);
 
     if sessions.is_empty() {
-        push_switch_miss_hint(&mut elements, keyword, boundary == ListBoundary::Truncated);
+        push_switch_miss_hint(&mut elements, keyword, boundary);
     } else {
         push_switch_header(&mut elements, keyword, scope, current_dir);
         for s in &sessions[window.start..window.end] {
@@ -523,9 +520,13 @@ pub fn build_switch_card(
     ) {
         elements.push(pager);
     }
-    if boundary == ListBoundary::RecentWindow && page == window.total_pages {
-        elements.push(neutral_list_notice(SWITCH_RECENT_WINDOW_LAST_PAGE_HINT));
-    }
+    push_last_page_hint(
+        &mut elements,
+        boundary,
+        page,
+        window.total_pages,
+        SWITCH_RECENT_WINDOW_LAST_PAGE_HINT,
+    );
 
     // Search form last (issue #917): the Feishu Android client scrolls the
     // message's bottom to the keyboard's top when an input takes focus, so an
@@ -849,11 +850,7 @@ pub fn build_dir_card(
     // ADR-0078: the entry point to the filesystem browse card — the way to
     // reach a directory the Recent Directories union does not carry.
     elements.push(browse_entry_button(thread_key));
-    match boundary {
-        ListBoundary::Complete => {}
-        ListBoundary::RecentWindow => elements.push(neutral_list_notice(DIR_RECENT_WINDOW_NOTICE)),
-        ListBoundary::Truncated => elements.push(truncation_notice()),
-    }
+    push_list_boundary_notice(&mut elements, boundary, DIR_RECENT_WINDOW_NOTICE);
 
     if dirs.is_empty() {
         let hint = if keyword.is_empty() {
@@ -901,9 +898,13 @@ pub fn build_dir_card(
     ) {
         elements.push(pager);
     }
-    if boundary == ListBoundary::RecentWindow && page == window.total_pages {
-        elements.push(neutral_list_notice(DIR_RECENT_WINDOW_LAST_PAGE_HINT));
-    }
+    push_last_page_hint(
+        &mut elements,
+        boundary,
+        page,
+        window.total_pages,
+        DIR_RECENT_WINDOW_LAST_PAGE_HINT,
+    );
 
     // Search form last (ADR-0051, issue #917): the Feishu Android client
     // scrolls the message's bottom to the keyboard's top when an input takes
