@@ -1397,20 +1397,6 @@ impl FakeServer {
         }
     }
 
-    /// Delay the next `thread/turns/list` replies for a seeded thread.
-    pub(crate) fn set_turns_page_delay(&self, thread_id: &str, delay_ms: u64) {
-        if let Some(thread) = self
-            .state
-            .threads
-            .lock()
-            .expect("scripted threads")
-            .iter_mut()
-            .find(|thread| thread.id == thread_id)
-        {
-            thread.turns_page_delay_ms = delay_ms;
-        }
-    }
-
     /// Replace a thread's persisted turns, as a later server write would.
     pub(crate) fn set_turns(&self, thread_id: &str, turns: Vec<Value>) {
         if let Some(thread) = self

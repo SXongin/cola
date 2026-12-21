@@ -406,6 +406,10 @@ impl PendingSelections {
     }
 }
 
+/// Threads detached by an idle release, shared by one lifecycle's connections
+/// so a replacement attachment preserves Desktop-owned config across re-attach.
+pub(crate) type DetachedThreads = Arc<Mutex<HashSet<String>>>;
+
 /// One thread's projection and the state of its subscription.
 #[derive(Default)]
 pub(crate) struct Projections {
@@ -454,7 +458,7 @@ pub(crate) struct Projections {
     /// Threads whose subscription was released deliberately as an idle
     /// mapping: reads stay read-only (no `thread/resume`) until a Feishu
     /// interaction explicitly re-attaches them (issue #1442).
-    detached: Mutex<HashSet<String>>,
+    detached: DetachedThreads,
     /// In-flight prompts/steers per thread; an idle detach never races one.
     interactions: Arc<super::detach::Interactions>,
     status_lost: Mutex<HashSet<String>>,
@@ -544,6 +548,24 @@ impl Projections {
     pub(crate) fn with_pending(mut self, pending: Option<Arc<PendingSelections>>) -> Self {
         if let Some(pending) = pending {
             self.pending = pending;
+        }
+        self
+    }
+
+    /// Share the lifecycle's detached-thread set with this connection. Every
+    /// detached thread starts with unknown status on a fresh connection, so its
+    /// first detached read observes the server without subscribing.
+    pub(crate) fn with_detached(mut self, detached: Option<DetachedThreads>) -> Self {
+        if let Some(detached) = detached {
+            let ids: Vec<String> = detached
+                .lock()
+                .expect("codex detached threads")
+                .iter()
+                .cloned()
+                .collect();
+            let mut lost = self.status_lost.lock().expect("codex lost statuses");
+            lost.extend(ids);
+            self.detached = detached;
         }
         self
     }
@@ -2042,6 +2064,12 @@ impl CodexClient {
             }
             Err(_) => None,
         };
+        if status == Some(ThreadStatus::Active) {
+            self.projections.apply_read_status(thread_id, status, boundary);
+            if self.projections.observed_status(thread_id) == Some(ThreadStatus::Active) {
+                return true;
+            }
+        }
         let turns = match self.threads().all_turns(thread_id).await {
             Ok(turns) => turns,
             Err(error) => {
@@ -2057,9 +2085,6 @@ impl CodexClient {
             }
         };
         self.projections.resync(thread_id, &turns, boundary);
-        if status == Some(ThreadStatus::Active) {
-            self.projections.apply_read_status(thread_id, status, boundary);
-        }
         let live = self.projections.live_turn(thread_id).is_some();
         let observed = self.projections.observed_status(thread_id);
         if observed == Some(ThreadStatus::Active) || (live && observed != Some(ThreadStatus::Idle)) {
@@ -2548,19 +2573,10 @@ impl SkillCatalog {
         self.scopes
             .lock()
             .expect("codex skill catalog")
-            .get(&scope_key(Some(directory)))
+            .get(&super::detach::scope_key(Some(directory)))
             .and_then(|scope| scope.get(name))
             .cloned()
     }
-}
-
-/// The catalog's key for a directory: trailing separators removed, so a
-/// configured `/work/cola` and a server `cwd` of `/work/cola/` meet.
-fn scope_key(directory: Option<&str>) -> String {
-    directory
-        .unwrap_or_default()
-        .trim_end_matches(['/', '\\'])
-        .to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2662,16 +2678,6 @@ fn definitely_refused(error: &CodexError) -> bool {
     matches!(error, CodexError::Rpc { .. })
 }
 
-/// The wall-clock second a `turn/start` left this process, compared against the
-/// response's `startedAt` (also epoch seconds) to recognise a fold into a turn
-/// that already existed (spec #922).
-fn unix_now_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 pub(crate) fn client_error(error: CodexError) -> BridgeError {
     BridgeError::Client {
         client: "codex",
@@ -2720,13 +2726,6 @@ fn thread_evidence(turns: &[Value]) -> ChildEvidence {
             .get("startedAt")
             .and_then(Value::as_i64)
             .map(|seconds| seconds.saturating_mul(1000)),
-    }
-}
-
-fn not_attached() -> BridgeError {
-    BridgeError::Client {
-        client: "codex",
-        detail: "not attached to a codex app-server daemon".to_string(),
     }
 }
 
@@ -3376,7 +3375,7 @@ impl Backend for CodexClient {
         // fold (the protocol's `startedAt` is epoch seconds), and a future
         // dropped while the answer is outstanding must drop the selection that
         // was actually sent — never one recorded meanwhile.
-        let sent_at = unix_now_seconds();
+        let sent_at = super::detach::unix_now_seconds();
         let mut pending_guard = pending
             .as_ref()
             .map(|sent| PendingGuard::arm(Arc::clone(&self.projections.pending), session_id, sent));
@@ -4396,7 +4395,9 @@ impl Backend for CodexLifecycle {
 
 impl CodexLifecycle {
     async fn current(&self) -> Result<CodexClient> {
-        self.attached_client().await.ok_or_else(not_attached)
+        self.attached_client()
+            .await
+            .ok_or_else(super::detach::not_attached)
     }
 }
 
@@ -10340,9 +10341,8 @@ mod tests {
         );
     }
 
-    /// Issue #1442 review: a fresh active read with no live turn must not
-    /// re-attach when a newer idle status broadcast arrived while the turn
-    /// page was in flight.
+    /// Issue #1442 review: a newer idle broadcast arriving during the fresh
+    /// active read wins, so the stale read does not re-attach.
     #[tokio::test]
     async fn a_newer_idle_broadcast_overrides_a_stale_active_read() {
         let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
@@ -10357,35 +10357,27 @@ mod tests {
         assert!(client.release_idle_session("thread-1").await.expect("detach"));
         server.wait_for_subscribers("thread-1", 0).await;
         server.set_thread_status("thread-1", json!({ "type": "active", "activeFlags": [] }));
-        server.set_turns_page_delay("thread-1", 500);
         client.projections.clear_statuses(client.threads().inbound_seq());
-        let before = server.turns_calls();
+        let gate = server.hold_next_thread_read_response();
         let reading = tokio::spawn({
             let client = client.clone();
             async move { client.session_status("thread-1", None).await }
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while server.turns_calls() == before {
+        while server.thread_read_gate_entered() == 0 {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the fresh read never reached the turn page"
+                "the fresh read never reached the gate"
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        server.push_notification(
-            "thread/status/changed",
-            json!({
-                "threadId": "thread-1",
-                "status": { "type": "idle", "activeFlags": [] },
-            }),
-        );
-        while client.projections.observed_status("thread-1") != Some(ThreadStatus::Idle) {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the newer idle broadcast never reached the projection"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        client
+            .projections
+            .projection("thread-1")
+            .lock()
+            .expect("projection")
+            .set_observed_status_at(Some(ThreadStatus::Idle), u64::MAX);
+        gate.add_permits(1);
 
         assert_eq!(
             reading.await.expect("join").expect("status read"),

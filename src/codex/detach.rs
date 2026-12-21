@@ -215,3 +215,24 @@ pub(crate) fn neutral_session_input(directory: Option<&str>) -> crate::backend::
         }),
     }
 }
+
+pub(crate) fn scope_key(directory: Option<&str>) -> String {
+    directory
+        .unwrap_or_default()
+        .trim_end_matches(['/', '\\'])
+        .to_string()
+}
+
+pub(crate) fn unix_now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn not_attached() -> crate::error::BridgeError {
+    crate::error::BridgeError::Client {
+        client: "codex",
+        detail: "not attached to a codex app-server daemon".to_string(),
+    }
+}
