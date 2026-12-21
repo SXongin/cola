@@ -1922,6 +1922,13 @@ impl App {
                 tracing::error!("External message poller: {}", e);
             }
         });
+        let control_core = Arc::downgrade(&self.core);
+        let control_layout = self.layout.clone();
+        let control_task = tokio::spawn(async move {
+            if let Err(e) = crate::bridge::control::serve_handoff(control_core, control_layout).await {
+                tracing::error!("Companion handoff control: {}", e);
+            }
+        });
         // The OpenCode server cola attaches to is managed by another tool that
         // can restart it (new pid/port/password). Re-detect a changed server so
         // cola reconnects instead of 502ing against the dead port forever.
@@ -1933,7 +1940,14 @@ impl App {
         let shutdown_handles = self.flow_handles();
         tokio::select! {
             joined = async {
-                tokio::try_join!(ws_task, perm_task, question_task, external_task, reconnect_task)
+                tokio::try_join!(
+                    ws_task,
+                    perm_task,
+                    question_task,
+                    external_task,
+                    reconnect_task,
+                    control_task
+                )
             } => {
                 joined?;
             }

@@ -614,9 +614,24 @@ app-server, or a listener exposed beyond loopback, naming the remedy.
 autostart registration, and clears the shared environment.
 
 The companion never copies or fabricates Desktop's per-thread capability config
-or environment; capability diagnostics and subscription handoff remain tracked
-by #1295/#1440/#1441/#1442. The bridge is a temporary compatibility shim for
-the undocumented `CODEX_APP_SERVER_WS_URL` override (#986): it binds loopback
+or environment. cola now holds Codex `thread/resume` subscriptions only while
+they are needed (its own active turn, a pending permission/question, or a live
+card renderer); an idle mapped session releases its subscription after a short
+grace and is observed read-only through `thread/status/changed`, `thread/read`
+and `thread/turns/list`. The next Feishu message re-subscribes without carrying
+config overrides, preserving any per-thread config Desktop applied while the
+thread had no subscriber. Before launching Desktop in shared mode the companion
+first ensures the daemon and bridge are ready, then asks a running cola through
+an internal handoff channel to release its idle mapped subscriptions (mappings
+and cards stay), so Desktop's first resume reaches the thread at zero
+subscribers and applies fresh config immediately without waiting for the 60 s
+unload grace. Active turns and pending requests are never released. A pending
+permission/question raised before cola re-subscribes is not replayed (#1298),
+and a thread that did unload cold loses Desktop's per-thread config (for
+example `artifact_session` or in-app browser environment); capability
+diagnostics report that absence honestly (#1440/#1295). The bridge is a
+temporary compatibility shim for the undocumented `CODEX_APP_SERVER_WS_URL`
+override (#986): it binds loopback
 only, rejects connections from other local users on Windows, and caps concurrent
 connections.
 

@@ -641,6 +641,8 @@ struct State {
     /// Answer `thread/resume` without a response, so a test can cancel a
     /// pending adopt.
     silent_resume: std::sync::atomic::AtomicBool,
+    /// Fail this many upcoming `thread/resume` calls with a JSON-RPC error.
+    reject_resume: AtomicUsize,
     /// Every client→server method, in arrival order (issue #910's sequence
     /// assertions: unsubscribe → resume → read).
     calls: std::sync::Mutex<Vec<String>>,
@@ -757,6 +759,11 @@ struct State {
     start_params: std::sync::Mutex<Vec<Value>>,
     /// Every `thread/resume` request's params, in send order.
     resume_params: std::sync::Mutex<Vec<Value>>,
+    /// Applied per-thread config override (issue #1442): a resume with config
+    /// updates it only with zero subscribers and no live turn.
+    thread_configs: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    /// Resume config overrides the loaded-thread rule ignored.
+    ignored_overrides: AtomicUsize,
     /// Server-initiated requests the fake server broadcast, in send order.
     server_requests: std::sync::Mutex<Vec<ServerRequest>>,
     /// Every answer a client sent to one of them.
@@ -787,6 +794,7 @@ impl Default for State {
             reject_unsubscribe: AtomicUsize::new(0),
             silent_unsubscribe: AtomicUsize::new(0),
             silent_resume: std::sync::atomic::AtomicBool::new(false),
+            reject_resume: AtomicUsize::new(0),
             calls: std::sync::Mutex::new(Vec::new()),
             fail_turns_pages: AtomicUsize::new(0),
             scripted_turns: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -842,6 +850,8 @@ impl Default for State {
             page_size: 2,
             start_params: std::sync::Mutex::new(Vec::new()),
             resume_params: std::sync::Mutex::new(Vec::new()),
+            thread_configs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ignored_overrides: AtomicUsize::new(0),
             server_requests: std::sync::Mutex::new(Vec::new()),
             server_request_replies: std::sync::Mutex::new(Vec::new()),
             next_server_request: AtomicUsize::new(1000),
@@ -1162,11 +1172,32 @@ impl FakeServer {
         self.state.resume_params.lock().expect("resume params").clone()
     }
 
+    /// The config override a thread last applied through `thread/resume`.
+    pub(crate) fn thread_config(&self, thread_id: &str) -> Option<Value> {
+        self.state
+            .thread_configs
+            .lock()
+            .expect("thread configs")
+            .get(thread_id)
+            .cloned()
+    }
+
+    /// How many `thread/resume` config overrides were ignored because the
+    /// thread was loaded or had a subscriber.
+    pub(crate) fn ignored_overrides(&self) -> usize {
+        self.state.ignored_overrides.load(Ordering::SeqCst)
+    }
+
     /// Leave the next `thread/resume` unanswered (the connection stays open),
     /// so a test can cancel the adopt future mid-await. One-shot: the resume
     /// after it answers normally.
     pub(crate) fn silence_next_resume(&self) {
         self.state.silent_resume.store(true, Ordering::SeqCst);
+    }
+
+    /// Fail the next `count` `thread/resume` calls with a JSON-RPC error.
+    pub(crate) fn reject_resume(&self, count: usize) {
+        self.state.reject_resume.store(count, Ordering::SeqCst);
     }
 
     /// Every client→server method, in arrival order. Empty it with
@@ -2321,6 +2352,10 @@ where
             if state.silent_resume.swap(false, Ordering::SeqCst) {
                 return true;
             }
+            if state.reject_resume.load(Ordering::SeqCst) > 0 {
+                state.reject_resume.fetch_sub(1, Ordering::SeqCst);
+                return reply_error(sink, id, -32600, "thread resume failed transiently").await;
+            }
             let thread_id = params.get("threadId").and_then(Value::as_str).unwrap_or("");
             let Some(thread) = find_thread(state, thread_id) else {
                 return reply_error(sink, id, -32600, &format!("thread not found: {thread_id}")).await;
@@ -2334,6 +2369,28 @@ where
                     &format!("no rollout found for thread id {thread_id}"),
                 )
                 .await;
+            }
+            let had_subscribers = state
+                .subscribers
+                .lock()
+                .expect("subscribers")
+                .get(thread_id)
+                .is_some_and(|streams| !streams.is_empty());
+            let live_turn = state
+                .live_turns
+                .lock()
+                .expect("live turns")
+                .contains_key(thread_id);
+            if let Some(config) = params.get("config").filter(|config| !config.is_null()) {
+                if had_subscribers || live_turn {
+                    state.ignored_overrides.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    state
+                        .thread_configs
+                        .lock()
+                        .expect("thread configs")
+                        .insert(thread_id.to_string(), config.clone());
+                }
             }
             {
                 let mut subscribers = state.subscribers.lock().expect("subscribers");

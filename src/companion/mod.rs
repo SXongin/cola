@@ -266,6 +266,15 @@ async fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
     };
     if mode == state::Mode::Shared {
         ensure_shared_services(DEFAULT_PORT, &layout, None).await?;
+        let cola_running = matches!(crate::lock_state(), crate::LockState::Held(_));
+        if let Some(ack) =
+            handoff_before_desktop(cola_running, &layout, crate::bridge::control::HANDOFF_TIMEOUT).await?
+        {
+            println!(
+                "已通知 cola 释放空闲的 Codex 订阅：释放 {}，跳过 {}，失败 {}",
+                ack.released, ack.skipped, ack.failed
+            );
+        }
     }
     platform::launch_desktop(mode == state::Mode::Standalone, DEFAULT_PORT)?;
     println!(
@@ -277,6 +286,22 @@ async fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
         }
     );
     Ok(())
+}
+
+async fn handoff_before_desktop(
+    cola_running: bool,
+    layout: &StateLayout,
+    timeout: std::time::Duration,
+) -> anyhow::Result<Option<crate::bridge::control::HandoffAck>> {
+    if !cola_running {
+        return Ok(None);
+    }
+    crate::bridge::control::request_handoff(layout, timeout)
+        .await
+        .map(Some)
+        .map_err(|error| {
+            anyhow::anyhow!("无法通知运行中的 cola 释放映射的 Codex 订阅（未启动 Desktop）：{error}")
+        })
 }
 
 fn uninstall(yes: bool) -> anyhow::Result<()> {
@@ -371,5 +396,48 @@ mod tests {
         let layout = StateLayout::for_home(home.path());
         let error = ensure_shared_bridge(port, &layout).expect_err("foreign listener must refuse");
         assert!(error.to_string().contains("被其他进程占用"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn desktop_launch_hands_off_to_a_running_cola_before_spawning() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        assert!(
+            handoff_before_desktop(false, &layout, std::time::Duration::from_millis(20))
+                .await
+                .expect("no running cola")
+                .is_none(),
+            "an absent cola has no subscriptions to release"
+        );
+        let responder_layout = layout.clone();
+        let responder = tokio::spawn(async move {
+            loop {
+                let Ok(raw) = std::fs::read_to_string(responder_layout.handoff_request()) else {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    continue;
+                };
+                let request: crate::bridge::control::HandoffRequest =
+                    serde_json::from_str(&raw).expect("request JSON");
+                let ack = crate::bridge::control::HandoffAck {
+                    version: request.version,
+                    id: request.id,
+                    released: 3,
+                    skipped: 0,
+                    failed: 0,
+                };
+                std::fs::write(
+                    responder_layout.handoff_ack(),
+                    serde_json::to_vec(&ack).expect("ack JSON"),
+                )
+                .expect("write ack");
+                return ack.id;
+            }
+        });
+        let ack = handoff_before_desktop(true, &layout, std::time::Duration::from_secs(1))
+            .await
+            .expect("acknowledged handoff")
+            .expect("handoff ran");
+        assert_eq!(ack.released, 3);
+        assert_eq!(ack.id, responder.await.unwrap());
     }
 }

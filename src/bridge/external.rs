@@ -59,6 +59,8 @@ pub struct ExternalFlow {
     /// through `session_info` (issue #1392). Defaults to 30 s; tests store a
     /// small value so the throttle branch runs without sleeping.
     pub location_reconcile_interval_ms: std::sync::atomic::AtomicU64,
+    /// Idle temporary-subscription reclaim (issue #1442).
+    pub(crate) idle_release: crate::bridge::idle_release::IdleRelease,
     /// The last backend event-stream reconnect epoch this flow observed, and
     /// when the last location reconcile ran.
     location_reconcile: std::sync::Mutex<LocationReconcile>,
@@ -134,6 +136,7 @@ impl ExternalFlow {
             render_idle_timeout_ms: std::sync::atomic::AtomicU64::new(600_000),
             wake_settle_grace_ms: std::sync::atomic::AtomicU64::new(600_000),
             location_reconcile_interval_ms: std::sync::atomic::AtomicU64::new(30_000),
+            idle_release: crate::bridge::idle_release::IdleRelease::new(),
             location_reconcile: std::sync::Mutex::new(LocationReconcile::default()),
             notice,
             #[cfg(test)]
@@ -253,6 +256,7 @@ impl ExternalFlow {
                 .instrument(span)
                 .await;
         }
+        self.idle_release.sweep_mapped(handles).await;
         // The durable Live Card reap (ADR-0063): every record is reconciled
         // against its Session's own reads on EVERY pass, after the sessions'
         // own steps — so a Wake continuation this pass posted is already

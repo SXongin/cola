@@ -290,6 +290,16 @@ impl StateLayout {
         self.home_state_dir_or_cwd().join("companion-cola.pid")
     }
 
+    /// The companion → cola internal handoff request (issue #1442).
+    pub(crate) fn handoff_request(&self) -> PathBuf {
+        self.home_state_dir_or_cwd().join("companion-handoff.json")
+    }
+
+    /// Cola's acknowledgement of the internal handoff request.
+    pub(crate) fn handoff_ack(&self) -> PathBuf {
+        self.home_state_dir_or_cwd().join("companion-handoff-ack.json")
+    }
+
     /// The production **Terminal Log** root, `~/.cola/terminal` (ADR-0086 §7).
     /// `None` without a home: the caller refuses rather than inventing a
     /// relative path that could place command output in an unrelated tree.
@@ -417,6 +427,14 @@ mod tests {
         assert_eq!(
             layout.companion_cola_pid(),
             Path::new("/home/u/.cola/companion-cola.pid")
+        );
+        assert_eq!(
+            layout.handoff_request(),
+            Path::new("/home/u/.cola/companion-handoff.json")
+        );
+        assert_eq!(
+            layout.handoff_ack(),
+            Path::new("/home/u/.cola/companion-handoff-ack.json")
         );
         assert_eq!(
             layout.terminal_root().as_deref(),

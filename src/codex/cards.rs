@@ -126,6 +126,20 @@ fn spawn_sync(app: &Arc<App>) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Mark the session active and wait until Session Sync re-attaches its
+/// temporary subscription: an idle mapped thread is detached unless a live
+/// turn or card needs the stream (issue #1442).
+async fn wait_for_sync_subscription(server: &FakeServer) {
+    server.push_notification(
+        "thread/status/changed",
+        json!({
+            "threadId": THREAD,
+            "status": { "type": "active", "activeFlags": [] },
+        }),
+    );
+    server.wait_for_subscribers(THREAD, 1).await;
+}
+
 fn recording() -> Vec<Value> {
     serde_json::from_str(include_str!("fixtures/turn-recording.json")).expect("the recording is JSON")
 }
@@ -191,7 +205,7 @@ async fn a_turn_started_on_another_connection_renders_on_the_feishu_card() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     // The user's own client: a second connection subscribed to the same thread.
     let tui = connect(&url).await;
@@ -306,7 +320,7 @@ async fn update_plan_replaces_the_card_tail_todo_panel() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), now - 60_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     server.push_to_thread(
         THREAD,
@@ -459,7 +473,7 @@ async fn a_terminal_error_notification_settles_the_card_with_its_text() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), now - 60_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     let started = now / 1_000;
     server.push_to_thread(
@@ -565,7 +579,7 @@ async fn a_retrying_error_keeps_the_card_live_and_off_the_error_ending() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), now - 60_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     server.push_to_thread(
         THREAD,
@@ -687,7 +701,7 @@ async fn a_terminal_error_before_any_assistant_item_still_settles_with_its_text(
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), now - 60_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     let started = now / 1_000;
     server.push_to_thread(
@@ -762,7 +776,7 @@ async fn a_compaction_renders_once_and_survives_a_restart() {
     // The first cola process.
     let (first, first_platform, first_client) = build_bridge(&url, &session_file, turn_one - 60_000).await;
     let first_sync = spawn_sync(&first);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
     push_turn_with_compaction(&server, "turn-1", "item-user-1", turn_one, "first", true);
     wait_for_card_update(&first_platform, "the first answer", CardUpdates::Any, |card| {
         card_text(card).contains("first answer")
@@ -1115,6 +1129,97 @@ async fn a_feishu_prompt_becomes_a_user_message_and_completes() {
         .collect();
     assert_eq!(user.len(), 1, "one user message for one prompt");
     assert_eq!(user[0].text(), "please help");
+}
+
+/// Issue #1442 acceptance: an idle mapped session auto-detaches its
+/// subscription while keeping the mapping; the next Feishu prompt re-attaches
+/// the same thread without config and renders on one card.
+#[tokio::test]
+async fn an_idle_mapping_releases_then_resumes_on_the_next_prompt() {
+    let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+    server.seed_thread(ScriptedThread::adopted(
+        THREAD,
+        "session-root",
+        work(),
+        "a real thread",
+    ));
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (app, platform, _client) = build_bridge(&url, &directory.path().join("sessions.json"), 0).await;
+    app.external.idle_release.grace_ms.store(0, Ordering::Relaxed);
+    let sync = spawn_sync(&app);
+
+    let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
+    while server.unsubscribe_calls() == 0 || server.subscribers(THREAD) != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the idle subscription was never released"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(server.resume_calls(), 1, "the first sync pass subscribed once");
+    let key = crate::config::ThreadKey::new(CHAT.into(), CHAT.into());
+    assert_eq!(
+        app.sessions
+            .lock()
+            .await
+            .get_active(&key)
+            .map(|entry| entry.session_id.clone()),
+        Some(THREAD.to_string()),
+        "detaching keeps the session mapping"
+    );
+
+    server.echo_prompts(THREAD);
+    let now = jiff::Timestamp::now().as_second();
+    server.script_turn(
+        THREAD,
+        vec![
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": THREAD,
+                    "turnId": "turn-1",
+                    "completedAtMs": now * 1000,
+                    "item": { "type": "agentMessage", "id": "agent-1", "text": "resumed answer" },
+                },
+            }),
+            json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": THREAD,
+                    "turn": { "id": "turn-1", "status": "completed", "startedAt": now, "completedAt": now + 1 },
+                },
+            }),
+        ],
+    );
+    let handler = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.handle_message(prompt_message("after detach", "om_prompt_after_detach"))
+                .await
+        }
+    });
+    wait_for_card_update(&platform, "the resumed answer", CardUpdates::Any, |card| {
+        card_text(card).contains("resumed answer")
+    })
+    .await;
+    wait_for_handler(handler, "the resumed prompt", SETTLE_DEADLINE).await;
+
+    assert_eq!(server.resume_calls(), 2, "the prompt re-attached once");
+    let resume = server.resume_params().pop().expect("reattach resume");
+    assert!(
+        resume.get("config").is_none(),
+        "the prompt re-attach carries no config: {resume:?}"
+    );
+    assert_eq!(
+        app.sessions
+            .lock()
+            .await
+            .get_active(&key)
+            .map(|entry| entry.session_id.clone()),
+        Some(THREAD.to_string()),
+        "the resumed prompt stays on the same mapped thread"
+    );
+    sync.abort();
 }
 
 /// Issue #962 / spec #1057's P4: a V2 collaboration LAUNCH reaches the card as
@@ -2976,7 +3081,7 @@ async fn a_steered_supplement_is_never_an_external_message() {
     )
     .await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     // The user's own client starts the turn; its message carries no client id.
     let tui = connect(&url).await;
@@ -3119,7 +3224,7 @@ async fn a_cola_turn_is_never_an_external_message_after_a_restart() {
     )
     .await;
     let sync = spawn_sync(&second);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     assert!(
         !second_platform
@@ -3252,7 +3357,7 @@ async fn a_tui_command_approval_is_answered_from_the_feishu_card() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     // The user's own client: a second connection subscribed to the thread.
     let tui = connect(&url).await;
@@ -3365,7 +3470,7 @@ async fn an_approval_survives_a_notification_burst_larger_than_the_broadcast() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     // The request arrives first; the burst then outruns the broadcast's
     // capacity before the poller has read anything.
@@ -3575,7 +3680,7 @@ async fn a_permission_grant_offers_only_what_cola_can_express() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     server.request_to_subscribers(
         THREAD,
@@ -3649,7 +3754,7 @@ async fn a_child_session_approval_reaches_the_parents_chat() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     // The server delivers a subagent's approval to the parent turn's
     // subscribers (the child has no subscription of its own in cola); the
@@ -3710,7 +3815,7 @@ async fn two_fast_clicks_send_one_decision() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     server.request_to_subscribers(
         THREAD,
@@ -3776,7 +3881,7 @@ async fn a_user_input_question_is_answered_from_the_feishu_card() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     server.request_to_subscribers(
         THREAD,
@@ -3834,7 +3939,7 @@ async fn a_form_elicitation_is_answered_with_typed_content() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     server.request_to_subscribers(
         THREAD,
@@ -3894,7 +3999,7 @@ async fn question_titles_and_refusals_render_inline() {
     let (app, _platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     // A live cola turn owns the streaming card the question blocks join.
     let handler = tokio::spawn({
@@ -3998,7 +4103,7 @@ async fn a_url_elicitation_is_declined_explicitly() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     server.request_to_subscribers(
         THREAD,
@@ -4075,7 +4180,7 @@ async fn a_secret_question_is_refused_at_the_card_not_collected() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     server.request_to_subscribers(
         THREAD,
@@ -4140,7 +4245,7 @@ async fn a_profile_with_a_hidden_grant_is_declined() {
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     server.request_to_subscribers(
         THREAD,
@@ -4197,7 +4302,7 @@ async fn an_over_budget_profile_takes_the_companion_instead_of_a_silent_decline(
     let (app, platform, _client) =
         build_bridge(&url, &directory.path().join("sessions.json"), 1_600_000_000_000).await;
     let sync = spawn_sync(&app);
-    server.wait_for_subscribers(THREAD, 1).await;
+    wait_for_sync_subscription(&server).await;
 
     // Two individually-fitting paths whose sum is over the one display budget.
     server.request_to_subscribers(

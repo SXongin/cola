@@ -124,6 +124,9 @@ struct Pending {
     /// verbatim (a string id stays a string, a number stays a number).
     id: Value,
     method: String,
+    /// The thread whose turn is blocked on this request (issue #1442): an idle
+    /// detach must not release a subscription with a decision still pending.
+    thread_id: Option<String>,
     /// The thread's working directory when the adapter knew it. The bridge
     /// lists pending requests per known directory; an unknown directory is
     /// surfaced under the first one that asks, never dropped.
@@ -351,6 +354,16 @@ impl Approvals {
         self.pending.lock().expect("pending approvals").clear();
     }
 
+    /// Whether `thread_id` has any unresolved server request on this
+    /// connection (including one whose reply is in flight).
+    pub(crate) fn has_pending_for_thread(&self, thread_id: &str) -> bool {
+        self.pending
+            .lock()
+            .expect("pending approvals")
+            .values()
+            .any(|pending| pending.thread_id.as_deref() == Some(thread_id))
+    }
+
     /// The diagnostic half of [`Self::ingest`]: one `session` span, the trace
     /// line, and the decode-outcome line, returned for the caller to store (or
     /// ignore, on the close path).
@@ -497,6 +510,7 @@ impl Approvals {
         let pending = Pending {
             id,
             method,
+            thread_id: decoded.thread_id,
             directory: decoded.directory,
             params,
             permission: decoded.permission,
@@ -1086,6 +1100,7 @@ fn decode_outcome(result: &std::result::Result<Decoded, Decode>) -> String {
 }
 
 struct Decoded {
+    thread_id: Option<String>,
     directory: Option<String>,
     permission: Option<PermissionRequest>,
     question: Option<QuestionRequest>,
@@ -1101,6 +1116,7 @@ fn decode_request(
         "item/commandExecution/requestApproval" => {
             let approval: CommandApproval = decode(method, params)?;
             Decoded {
+                thread_id: Some(approval.thread_id.clone()),
                 directory: approval.cwd.clone(),
                 permission: Some(permission_from_command(&approval)),
                 question: None,
@@ -1109,6 +1125,7 @@ fn decode_request(
         "execCommandApproval" => {
             let approval: ExecCommandApproval = decode(method, params)?;
             Decoded {
+                thread_id: Some(approval.conversation_id.clone()),
                 directory: Some(approval.cwd.clone()),
                 permission: Some(permission_from_exec(&approval)),
                 question: None,
@@ -1118,6 +1135,7 @@ fn decode_request(
             let approval: FileChangeApproval = decode(method, params)?;
             let directory = projections.cwd(&approval.thread_id);
             Decoded {
+                thread_id: Some(approval.thread_id.clone()),
                 directory,
                 permission: Some(permission_from_file_change(&approval)),
                 question: None,
@@ -1127,6 +1145,7 @@ fn decode_request(
             let approval: PatchApproval = decode(method, params)?;
             let directory = projections.cwd(&approval.conversation_id);
             Decoded {
+                thread_id: Some(approval.conversation_id.clone()),
                 directory,
                 permission: Some(permission_from_patch(&approval)),
                 question: None,
@@ -1138,6 +1157,7 @@ fn decode_request(
             // not be granted behind the user's back.
             expressible_permission_profile(&approval.permissions)?;
             Decoded {
+                thread_id: Some(approval.thread_id.clone()),
                 directory: Some(approval.cwd.clone()),
                 permission: Some(permission_from_permissions(&approval)),
                 question: None,
@@ -1147,6 +1167,7 @@ fn decode_request(
             let input: ToolInput = decode(method, params)?;
             let directory = projections.cwd(&input.thread_id);
             Decoded {
+                thread_id: Some(input.thread_id.clone()),
                 directory,
                 permission: None,
                 question: Some(question_from_tool_input(&input)?),
@@ -1156,6 +1177,7 @@ fn decode_request(
             let elicitation = super::elicitation::decode(params)?;
             let directory = projections.cwd(&elicitation.thread_id);
             Decoded {
+                thread_id: Some(elicitation.thread_id.clone()),
                 directory,
                 permission: elicitation.permission,
                 question: elicitation.question,
@@ -1867,6 +1889,7 @@ mod tests {
         Pending {
             id: json!(1),
             method: method.to_string(),
+            thread_id: None,
             directory: None,
             params,
             permission: Some(permissions),
@@ -1890,6 +1913,7 @@ mod tests {
         Pending {
             id: json!(2),
             method: "item/tool/requestUserInput".into(),
+            thread_id: None,
             directory: None,
             params: json!({}),
             permission: None,
@@ -2624,6 +2648,7 @@ mod tests {
         let pending = Pending {
             id: json!(1),
             method: "item/tool/requestUserInput".into(),
+            thread_id: None,
             directory: None,
             params: json!({}),
             permission: None,

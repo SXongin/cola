@@ -490,9 +490,19 @@ cola companion logs -f
 给出修复建议。`cola companion uninstall --yes` 会停止 companion 与 cola、移除
 自启动注册并清除共享环境变量。
 
-companion 绝不复制或伪造 Desktop 的线程级能力配置/环境变量；能力诊断与订阅
-交接仍由 #1295/#1440/#1441/#1442 跟踪。bridge 是针对未文档化
-`CODEX_APP_SERVER_WS_URL` 覆盖的临时兼容层（#986）：只绑定回环，在 Windows 上
+companion 绝不复制或伪造 Desktop 的线程级能力配置/环境变量。cola 现在只在需要
+时保持 Codex 的 `thread/resume` 订阅（自己的活跃回合、待回答的权限/问题，或
+正在渲染的实时卡片）；空闲的映射会话在短暂宽限期后释放订阅，之后通过
+`thread/status/changed`、`thread/read` 与 `thread/turns/list` 只读观察。下一条
+飞书消息会重新订阅且不携带 config 覆盖，因此保留 Desktop 在线程无订阅者期间
+应用的线程级配置。共享模式下 companion 启动 Desktop 前会先确认 daemon 与
+bridge 已就绪，再通过内部交接通道通知运行中的 cola 释放空闲映射订阅（保留映射
+与卡片），使 Desktop 首次 resume 时零订阅者、立即应用新配置而不必等 60 秒卸载
+宽限期。活跃回合与待处理请求期间绝不释放。在 cola 重新订阅前已经挂起的权限/
+问题请求不会重放（#1298）；真正冷卸载后的线程会丢失 Desktop 的线程级配置
+（例如 `artifact_session` 或内置浏览器环境），能力诊断会如实报告这一缺失
+（#1440/#1295）。bridge 是针对未文档化 `CODEX_APP_SERVER_WS_URL` 覆盖的临时
+兼容层（#986）：只绑定回环，在 Windows 上
 拒绝其他本地用户进程的连接，并限制并发连接数。
 
 ### `[bridge]` —— 全部可选

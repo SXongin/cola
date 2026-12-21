@@ -326,6 +326,20 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         Ok(())
     }
 
+    /// Release one mapped session's live subscription **only while it is
+    /// idle**: no active turn, no pending approval/question and no queued
+    /// submission. The mapping, card and cached transcript stay; later reads
+    /// observe the session read-only, and the next interaction re-subscribes
+    /// without carrying config overrides (issue #1442).
+    ///
+    /// Returns whether a live subscription was actually released. The default
+    /// answers `false`: a client that retains no releasable subscription has
+    /// nothing to do, which is not applicable to this client, never a failed
+    /// release.
+    async fn release_idle_session(&self, _session_id: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Submit one prompt: the message is persisted and a run is scheduled,
     /// then the call returns — it does NOT block until the turn finishes. How
     /// a generation sends a prompt does not change the contract: V1 uses the

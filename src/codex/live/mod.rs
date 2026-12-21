@@ -107,6 +107,15 @@ async fn connect(endpoint: crate::codex::transport::Endpoint, binary: &Path) -> 
         .expect("attach cola through the codex proxy")
 }
 
+/// Attach with the generated-schema probe so the suite also runs against a
+/// newer desktop-bundled codex binary (the detached-handoff live test is the
+/// caller).
+async fn connect_any(endpoint: crate::codex::transport::Endpoint, binary: &Path) -> CodexClient {
+    CodexClient::connect(&options(endpoint, binary), &AutoProbe::new(binary.to_path_buf()))
+        .await
+        .expect("attach cola through the codex proxy with surface probing")
+}
+
 /// The tier-1 listener is a standalone `app-server --listen`, not a managed
 /// daemon, so its `daemon version` report may name no binary. Probe the binary
 /// the suite launched: it is the server that answers on the listener.
@@ -536,6 +545,133 @@ async fn live_codex_tier1_scripted_transport() {
         );
     }
     assert_path_gone(&socket_path).await;
+}
+
+/// Issue #1442 live: an idle subscribed thread detaches at zero subscribers,
+/// detached reads still return history, another client resumes it at zero
+/// subscribers, and its active turn broadcast re-attaches cola on demand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live codex: set COLA_LIVE_CODEX_BIN (or put codex on PATH)"]
+async fn live_codex_idle_detach_and_active_reattach() {
+    let _serial = LIVE_SUITE_LOCK.lock().await;
+    let binary = codex_binary();
+    let provider = ScriptedProvider::start().await;
+    let mut server = LiveAppServer::start(&binary, &provider.base_url()).await;
+    record_cleanup_marker(
+        &server.pid().into_iter().collect::<Vec<_>>(),
+        &server.runtime_paths(),
+    );
+    let work_text = server.work().to_string_lossy().to_string();
+    let home = server.home().to_path_buf();
+    let work = server.work().to_path_buf();
+    let socket = server.socket().to_path_buf();
+    let endpoint = server.endpoint();
+    let client_a = connect_any(endpoint.clone(), &binary).await;
+    let client_b = connect_any(endpoint, &binary).await;
+    let proxy_pids: Vec<u32> = [&client_a, &client_b]
+        .into_iter()
+        .filter_map(|client| client.connection().proxy_pid())
+        .collect();
+    let cleanup_pids: Vec<u32> = server
+        .pid()
+        .into_iter()
+        .chain(proxy_pids.iter().copied())
+        .collect();
+    let cleanup_paths = server.runtime_paths();
+    record_cleanup_marker(&cleanup_pids, &cleanup_paths);
+
+    let thread = client_a
+        .threads()
+        .start(Some(&work_text), ThreadModel::default())
+        .await
+        .expect("thread/start");
+    let mut events = client_a.connection().inbound();
+    let turn = start_turn(&client_a, &thread.id, TEXT_PROMPT).await;
+    let (completed, _) = wait_for_turn(&mut events, &turn).await;
+    assert_eq!(completed["turn"]["status"], "completed");
+
+    client_a
+        .ensure_subscription(&thread.id)
+        .await
+        .expect("subscribe the thread");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !client_a.projections.is_seeded(&thread.id) {
+        assert!(Instant::now() < deadline, "the thread never seeded");
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        client_a
+            .release_idle_session(&thread.id)
+            .await
+            .expect("idle detach"),
+        "the idle subscribed thread detached"
+    );
+    assert!(client_a.projections.is_detached(&thread.id));
+    let detached = client_a.transcript(&thread.id).await.expect("detached read");
+    assert!(
+        detached
+            .messages
+            .iter()
+            .any(|message| message.text().contains(TEXT)),
+        "the detached read still sees the persisted history"
+    );
+
+    let adoption = adopt_with_history(&client_b, &thread.id).await;
+    let mut events_b = client_b.connection().inbound();
+    let active_turn = start_turn(&client_b, &thread.id, INTERRUPT_PROMPT).await;
+    tokio::time::timeout(Duration::from_secs(30), provider.blocked())
+        .await
+        .expect("the external model call reached the provider");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client_a.projections.observed_status(&thread.id)
+        != Some(crate::codex::read_model::ThreadStatus::Active)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the detached client never observed the active status broadcast"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    let _ = client_a.transcript(&thread.id).await.expect("reattach read");
+    assert!(
+        !client_a.projections.is_detached(&thread.id),
+        "an active external turn re-attached the detached client"
+    );
+
+    provider.release();
+    let (completed, _) = wait_for_turn(&mut events_b, &active_turn).await;
+    assert_eq!(completed["turn"]["status"], "completed");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let transcript = client_a.transcript(&thread.id).await.expect("history");
+        if transcript
+            .messages
+            .iter()
+            .any(|message| message.text().contains("interrupted"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the re-attached client never received the external turn result"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    drop(adoption);
+    drop(client_b);
+    drop(client_a);
+    server.shutdown().await;
+    for pid in cleanup_pids {
+        wait_until_dead(pid).await;
+    }
+    drop(server);
+    for path in &cleanup_paths {
+        assert_path_gone(path).await;
+    }
+    assert_path_gone(&home).await;
+    assert_path_gone(&work).await;
+    assert_path_gone(&socket).await;
 }
 
 /// tier-2: the real managed daemon. The `never` refusal is asserted as a
