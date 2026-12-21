@@ -5,7 +5,7 @@ use crate::bridge::snapshot::SnapshotData;
 
 use super::CardState;
 use super::list_notice::{
-    DIR_RECENT_WINDOW_LAST_PAGE_HINT, DIR_RECENT_WINDOW_NOTICE, ListBoundary,
+    DIR_RECENT_WINDOW_LAST_PAGE_HINT, DIR_RECENT_WINDOW_NOTICE, ListBoundary, RECENT_SESSION_WINDOW,
     SWITCH_RECENT_WINDOW_LAST_PAGE_HINT, SWITCH_RECENT_WINDOW_NOTICE, push_last_page_hint,
     push_list_boundary_notice, truncation_notice,
 };
@@ -522,7 +522,7 @@ pub fn build_switch_card(
     }
     push_last_page_hint(
         &mut elements,
-        boundary,
+        boundary == ListBoundary::RecentWindow && total >= RECENT_SESSION_WINDOW,
         page,
         window.total_pages,
         SWITCH_RECENT_WINDOW_LAST_PAGE_HINT,
@@ -900,7 +900,7 @@ pub fn build_dir_card(
     }
     push_last_page_hint(
         &mut elements,
-        boundary,
+        boundary == ListBoundary::RecentWindow && total >= RECENT_SESSION_WINDOW,
         page,
         window.total_pages,
         DIR_RECENT_WINDOW_LAST_PAGE_HINT,
@@ -4353,6 +4353,24 @@ mod tests {
         assert!(
             !last_dir_text.contains(TRUNCATED_LIST_NOTICE),
             "the /dir last page still carries no warning: {last_dir_text}"
+        );
+    }
+
+    /// #1437: a capped session window whose directories all fit the card does
+    /// not claim the directory list reached the window edge.
+    #[test]
+    fn dir_recent_window_with_few_directories_has_no_last_page_hint() {
+        let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
+        let dirs = vec!["/work/a".to_string(), "/work/b".to_string()];
+        let card = build_dir_card(&key, &dirs, None, "", 1, ListBoundary::RecentWindow);
+        let text = crate::bridge::test_support::card_text(&card);
+        assert!(
+            text.contains(DIR_RECENT_WINDOW_NOTICE),
+            "the neutral recent-window wording still renders: {text}"
+        );
+        assert!(
+            !text.contains(DIR_RECENT_WINDOW_LAST_PAGE_HINT),
+            "the last-page edge hint only appears when directories reach the window edge: {text}"
         );
     }
 

@@ -81,15 +81,16 @@ pub(super) fn push_list_boundary_notice(
     }
 }
 
-/// Push a recent-window last-page reminder when the clamped page is last.
+/// Push a recent-window last-page reminder when the list reached the window
+/// edge and the clamped page is last.
 pub(super) fn push_last_page_hint(
     elements: &mut Vec<serde_json::Value>,
-    boundary: ListBoundary,
+    reached_window_edge: bool,
     page: usize,
     total_pages: usize,
     hint: &str,
 ) {
-    if boundary == ListBoundary::RecentWindow && page == total_pages {
+    if reached_window_edge && page == total_pages {
         elements.push(neutral_list_notice(hint));
     }
 }
