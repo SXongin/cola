@@ -4648,6 +4648,24 @@ mod tests {
         assert_eq!(list.sessions[0].directory, "/work/cola");
     }
 
+    /// The single-session read carries the thread's wire originator, not only
+    /// the list row: exact-id discovery surfaces (the notification adopt card)
+    /// read through `session_info`.
+    #[tokio::test]
+    async fn session_info_carries_the_thread_originator() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "a thread")
+            .with_originator("Codex Desktop");
+        server.seed_thread(thread);
+        let client = connect(&url).await;
+
+        let info = client
+            .session_info("thread-1", Some("/work/cola"))
+            .await
+            .expect("the session read");
+        assert_eq!(info.originator.as_deref(), Some("Codex Desktop"));
+    }
+
     /// The wire's `modelProvider` is nullable, and cola must not turn "the
     /// server named no provider" into a false one: the neutral `codex` bucket
     /// is the documented fallback (`model/list` names no provider either), and

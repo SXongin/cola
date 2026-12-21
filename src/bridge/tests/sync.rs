@@ -385,6 +385,171 @@ async fn sync_follow_background_loop_polls_and_notifies_once() {
     );
 }
 
+/// A new notification is claimed in the pending set before the send; the
+/// confirmation moves it to seen, so a crash anywhere around the send has a
+/// durable retry point.
+#[tokio::test]
+async fn sync_follow_persists_pending_before_send_and_confirms_after() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let sync_file = dir.path().join("codex_sync_follows.json");
+    let cfg = test_config(&session_file);
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-claim-work");
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![codex_thread(COLA, "旧会话", &work, now - 600_000, "cola")]);
+    let snapshots = backend.session_list_sequence.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_active(&app, COLA, &work).await;
+    send_command(&app, "/sync follow", "m_follow").await;
+    snapshots.lock().await.push_back(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+
+    let (entered, release) = platform.pause("send", "chat_1");
+    let sync = Arc::clone(&app.sync);
+    let handles = app.flow_handles();
+    let task = tokio::spawn(async move {
+        sync.poll_once(&handles).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the send pauses after the pending claim is persisted");
+    let sidecar: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sync_file).unwrap()).unwrap();
+    let entry = &sidecar["follows"][0];
+    assert!(
+        entry["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == DESKTOP),
+        "the id is durable while the send is in flight: {sidecar}"
+    );
+    assert!(
+        !entry["seen"].as_array().unwrap().iter().any(|id| id == DESKTOP),
+        "the pending id is not confirmed before send returns: {sidecar}"
+    );
+    release.notify_one();
+    task.await.unwrap();
+
+    let sidecar: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sync_file).unwrap()).unwrap();
+    let entry = &sidecar["follows"][0];
+    assert!(
+        entry["pending"].as_array().unwrap().is_empty(),
+        "the confirmed id leaves pending: {sidecar}"
+    );
+    assert!(
+        entry["seen"].as_array().unwrap().iter().any(|id| id == DESKTOP),
+        "the confirmed id is recorded as seen: {sidecar}"
+    );
+    assert_eq!(sync_cards(platform.sent_cards().await).len(), 1);
+}
+
+/// A restart after Feishu accepted the card but before local confirmation
+/// retries the same deterministic UUID; Feishu's dedupe answers the prior
+/// message id, so no second card is posted and the pending claim clears.
+#[tokio::test]
+async fn sync_follow_restart_after_send_retries_same_uuid_without_duplicate() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let cfg = test_config(&session_file);
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-recover-work");
+    let key = lobby_key();
+    let uuid = crate::bridge::sync::follow_notification_uuid(&key, DESKTOP);
+    let sidecar = serde_json::json!({
+        "version": crate::state::STATE_FORMAT_VERSION,
+        "follows": [{
+            "thread_key": {"chat_id": "chat_1", "thread_id": "chat_1"},
+            "directory": work,
+            "seen": [COLA],
+            "pending": [DESKTOP],
+        }],
+    });
+    std::fs::write(
+        dir.path().join("codex_sync_follows.json"),
+        serde_json::to_string(&sidecar).unwrap(),
+    )
+    .unwrap();
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    let platform = Arc::new(RecordingPlatform::new());
+    platform.given_sent_uuid(&uuid, "om_already_sent");
+    let app = Arc::new(App::new(cfg, Arc::new(backend), platform.clone()).unwrap());
+
+    app.sync.poll_once(&app.flow_handles()).await;
+
+    assert!(
+        sync_cards(platform.sent_cards().await).is_empty(),
+        "the deduped retry does not post a second card"
+    );
+    let sidecar: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("codex_sync_follows.json")).unwrap())
+            .unwrap();
+    let entry = &sidecar["follows"][0];
+    assert!(
+        entry["pending"].as_array().unwrap().is_empty(),
+        "the retry confirms the pending claim: {sidecar}"
+    );
+    assert!(
+        entry["seen"].as_array().unwrap().iter().any(|id| id == DESKTOP),
+        "the confirmed id moves to seen: {sidecar}"
+    );
+}
+
+/// A failed send keeps the claim pending, and the next poll retries it.
+#[tokio::test]
+async fn sync_follow_failed_send_stays_pending_and_retries() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-retry-work");
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![codex_thread(COLA, "旧会话", &work, now - 600_000, "cola")]);
+    let snapshots = backend.session_list_sequence.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_active(&app, COLA, &work).await;
+    send_command(&app, "/sync follow", "m_follow").await;
+    snapshots.lock().await.push_back(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    platform.fail_send_card(1);
+
+    app.sync.poll_once(&app.flow_handles()).await;
+    assert!(sync_cards(platform.sent_cards().await).is_empty());
+    let sidecar: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("codex_sync_follows.json")).unwrap())
+            .unwrap();
+    assert!(
+        sidecar["follows"][0]["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == DESKTOP),
+        "a failed send stays pending for retry: {sidecar}"
+    );
+    snapshots.lock().await.push_back(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    app.sync.poll_once(&app.flow_handles()).await;
+    assert_eq!(
+        sync_cards(platform.sent_cards().await).len(),
+        1,
+        "the next poll retries the pending id once"
+    );
+}
+
 /// `/sync` is a Codex-client surface and reports itself unavailable on another
 /// Agent Client without touching the session list.
 #[tokio::test]

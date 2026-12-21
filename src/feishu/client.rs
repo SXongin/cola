@@ -421,10 +421,32 @@ impl Client {
         message_id: &str,
         card: &serde_json::Value,
     ) -> crate::error::Result<String> {
-        let body = serde_json::json!({
+        self.reply_card_with_uuid_opt(message_id, card, None).await
+    }
+
+    /// Reply with a card under Feishu's message-dedupe `uuid` (≤50 chars).
+    pub async fn reply_card_with_uuid(
+        &self,
+        message_id: &str,
+        card: &serde_json::Value,
+        uuid: &str,
+    ) -> crate::error::Result<String> {
+        self.reply_card_with_uuid_opt(message_id, card, Some(uuid)).await
+    }
+
+    async fn reply_card_with_uuid_opt(
+        &self,
+        message_id: &str,
+        card: &serde_json::Value,
+        uuid: Option<&str>,
+    ) -> crate::error::Result<String> {
+        let mut body = serde_json::json!({
             "msg_type": "interactive",
             "content": card.to_string()
         });
+        if let Some(uuid) = uuid {
+            body["uuid"] = serde_json::json!(uuid);
+        }
 
         let text = self
             .send_with_token(
@@ -574,11 +596,37 @@ impl Client {
         receive_id: &str,
         card: &serde_json::Value,
     ) -> crate::error::Result<String> {
-        let body = serde_json::json!({
+        self.send_card_with_uuid_opt(receive_id_type, receive_id, card, None)
+            .await
+    }
+
+    /// Send a card under Feishu's message-dedupe `uuid` (≤50 chars).
+    pub async fn send_card_with_uuid(
+        &self,
+        receive_id_type: &str,
+        receive_id: &str,
+        card: &serde_json::Value,
+        uuid: &str,
+    ) -> crate::error::Result<String> {
+        self.send_card_with_uuid_opt(receive_id_type, receive_id, card, Some(uuid))
+            .await
+    }
+
+    async fn send_card_with_uuid_opt(
+        &self,
+        receive_id_type: &str,
+        receive_id: &str,
+        card: &serde_json::Value,
+        uuid: Option<&str>,
+    ) -> crate::error::Result<String> {
+        let mut body = serde_json::json!({
             "receive_id": receive_id,
             "msg_type": "interactive",
             "content": card.to_string()
         });
+        if let Some(uuid) = uuid {
+            body["uuid"] = serde_json::json!(uuid);
+        }
 
         let text = self
             .send_with_token(
@@ -2566,6 +2614,46 @@ mod tests {
             error.to_string().contains("edit message HTTP 400"),
             "the error keeps the edit endpoint context: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn send_card_with_uuid_puts_the_dedupe_key_on_the_wire() {
+        let (server, client) = wire_client().await;
+        server.route(
+            "POST",
+            "/open-apis/im/v1/messages",
+            200,
+            r#"{"code":0,"msg":"ok","data":{"message_id":"om_sent"}}"#,
+        );
+        let card = serde_json::json!({"elements": []});
+
+        let id = client
+            .send_card_with_uuid("chat_id", "oc_123", &card, "cola-sync-abc")
+            .await
+            .unwrap();
+        assert_eq!(id, "om_sent");
+        let body = body_json(&last_request(&server));
+        assert_eq!(body["uuid"], "cola-sync-abc");
+    }
+
+    #[tokio::test]
+    async fn reply_card_with_uuid_puts_the_dedupe_key_on_the_wire() {
+        let (server, client) = wire_client().await;
+        server.route(
+            "POST",
+            "/open-apis/im/v1/messages/om_1/reply",
+            200,
+            r#"{"code":0,"msg":"ok","data":{"message_id":"om_reply"}}"#,
+        );
+        let card = serde_json::json!({"elements": []});
+
+        let id = client
+            .reply_card_with_uuid("om_1", &card, "cola-sync-def")
+            .await
+            .unwrap();
+        assert_eq!(id, "om_reply");
+        let body = body_json(&last_request(&server));
+        assert_eq!(body["uuid"], "cola-sync-def");
     }
 
     #[tokio::test]

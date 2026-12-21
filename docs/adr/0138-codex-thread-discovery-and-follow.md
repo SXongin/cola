@@ -40,8 +40,15 @@ window established by ADR-0137.
   conversation is following. It re-reads the bounded recent-200 root window per
   followed directory, deduplicates repeated ids/pages and sends at most one
   notification card per new Desktop/CLI thread. Cola-created threads and
-  unknown originators do not notify. A delivered id is recorded as seen; a
-  failed delivery stays unseen so a later poll retries it.
+  unknown originators do not notify.
+- Delivery is a two-phase durable claim: a new external id is written to the
+  follow entry's `pending` set before the card is sent, then sent with a
+  deterministic Feishu message `uuid` (≤50 chars) derived from the conversation
+  and thread id, and only a confirmed response moves it from `pending` to
+  `seen`. A crash before the send retries the pending claim; a crash after
+  Feishu accepted the card but before the local confirmation retries the same
+  uuid, which Feishu deduplicates for one hour, then confirms it. A failed send
+  stays pending for the next poll.
 - The notification card shows the same discovery fields and one 接管 button
   carrying the existing switch-card adopt action. Following never changes the
   Active Session: only an explicit click or `/switch <id>` adopts the thread.
@@ -58,4 +65,6 @@ window established by ADR-0137.
   truncation and pagination behavior remain unchanged.
 - The follow sidecar adds one small durable file per state directory. Its
   `version` follows ADR-0091 and a missing, unreadable or corrupt file fails
-  open as no follows.
+  open as no follows. The one-hour UUID dedupe window bounds exactly-once
+  delivery across an immediate restart; notifications are reminder cards, not
+  ledger entries, so a longer outage may re-offer a still-recent thread.

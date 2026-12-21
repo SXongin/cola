@@ -310,6 +310,10 @@ pub struct RecordingPlatform {
     /// Message ids a test deleted: `get_card_view` reports Feishu's
     /// `230002: message not found` for them, the proven-gone signal.
     pub deleted_messages: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Feishu message-dedupe ids already accepted, mapped to the returned
+    /// message id. Re-sending the same uuid returns this id without recording
+    /// a second message, matching Feishu's 1-hour dedupe contract.
+    pub sent_uuids: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// One-shot mid-send pause installed by a concurrency test (absent in
     /// every other test). Taken by the first matching call.
     pub pause_call: std::sync::Mutex<Option<CallGate>>,
@@ -399,6 +403,7 @@ impl RecordingPlatform {
             card_view_reads: std::sync::Mutex::new(Vec::new()),
             fail_card_view_transport_count: std::sync::atomic::AtomicUsize::new(0),
             deleted_messages: std::sync::Mutex::new(std::collections::HashSet::new()),
+            sent_uuids: std::sync::Mutex::new(std::collections::HashMap::new()),
             pause_call: std::sync::Mutex::new(None),
             reply_ids: std::sync::Mutex::new(std::collections::VecDeque::new()),
             keyed_ticket_await: std::sync::Mutex::new(crate::feishu::delivery::KEYED_TICKET_AWAIT),
@@ -438,6 +443,15 @@ impl RecordingPlatform {
     /// Queue the id the next `reply_message` call returns.
     pub fn given_message_reply_id(&self, id: &str) {
         self.message_reply_ids.lock().unwrap().push_back(id.to_string());
+    }
+
+    /// Simulate a Feishu session-dedupe entry from an earlier process: a
+    /// resend carrying `uuid` answers `message_id` without recording a card.
+    pub fn given_sent_uuid(&self, uuid: &str, message_id: &str) {
+        self.sent_uuids
+            .lock()
+            .unwrap()
+            .insert(uuid.to_string(), message_id.to_string());
     }
 
     /// Set the `image_key` every `upload_image` returns (ADR-0076).

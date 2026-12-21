@@ -53,7 +53,27 @@ pub trait Platform: Send + Sync {
 
     async fn reply_card(&self, reply_to: &str, card: &Value) -> Result<String>;
 
+    /// Reply with a card under a Feishu dedupe `uuid` (≤50 chars): requests
+    /// carrying the same `uuid` produce at most one message within one hour.
+    /// Platforms without concrete dedupe support fall back to an ordinary reply.
+    async fn reply_card_with_uuid(&self, reply_to: &str, card: &Value, _uuid: &str) -> Result<String> {
+        self.reply_card(reply_to, card).await
+    }
+
     async fn send_card(&self, receive_id_type: &str, receive_id: &str, card: &Value) -> Result<String>;
+
+    /// Send a card under a Feishu dedupe `uuid` (≤50 chars): requests carrying
+    /// the same `uuid` produce at most one message within one hour. Platforms
+    /// without concrete dedupe support fall back to an ordinary send.
+    async fn send_card_with_uuid(
+        &self,
+        receive_id_type: &str,
+        receive_id: &str,
+        card: &Value,
+        _uuid: &str,
+    ) -> Result<String> {
+        self.send_card(receive_id_type, receive_id, card).await
+    }
 
     /// Send a message of an arbitrary `msg_type` into a chat (or user),
     /// mirroring [`Self::send_card`]'s `receive_id_type`/`receive_id` request
@@ -260,8 +280,22 @@ impl Platform for Client {
         Client::reply_card(self, reply_to, card).await
     }
 
+    async fn reply_card_with_uuid(&self, reply_to: &str, card: &Value, uuid: &str) -> Result<String> {
+        Client::reply_card_with_uuid(self, reply_to, card, uuid).await
+    }
+
     async fn send_card(&self, receive_id_type: &str, receive_id: &str, card: &Value) -> Result<String> {
         Client::send_card(self, receive_id_type, receive_id, card).await
+    }
+
+    async fn send_card_with_uuid(
+        &self,
+        receive_id_type: &str,
+        receive_id: &str,
+        card: &Value,
+        uuid: &str,
+    ) -> Result<String> {
+        Client::send_card_with_uuid(self, receive_id_type, receive_id, card, uuid).await
     }
 
     async fn send_message(

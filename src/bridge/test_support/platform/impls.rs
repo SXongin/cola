@@ -171,6 +171,41 @@ impl feishu::Platform for RecordingPlatform {
         Ok(reply_id)
     }
 
+    async fn reply_card_with_uuid(
+        &self,
+        reply_to: &str,
+        card: &serde_json::Value,
+        uuid: &str,
+    ) -> crate::error::Result<String> {
+        if let Some(message_id) = self.sent_uuids.lock().unwrap().get(uuid).cloned() {
+            return Ok(message_id);
+        }
+        let message_id = feishu::Platform::reply_card(self, reply_to, card).await?;
+        self.sent_uuids
+            .lock()
+            .unwrap()
+            .insert(uuid.to_string(), message_id.clone());
+        Ok(message_id)
+    }
+
+    async fn send_card_with_uuid(
+        &self,
+        receive_id_type: &str,
+        receive_id: &str,
+        card: &serde_json::Value,
+        uuid: &str,
+    ) -> crate::error::Result<String> {
+        if let Some(message_id) = self.sent_uuids.lock().unwrap().get(uuid).cloned() {
+            return Ok(message_id);
+        }
+        let message_id = feishu::Platform::send_card(self, receive_id_type, receive_id, card).await?;
+        self.sent_uuids
+            .lock()
+            .unwrap()
+            .insert(uuid.to_string(), message_id.clone());
+        Ok(message_id)
+    }
+
     async fn send_card(
         &self,
         _receive_id_type: &str,

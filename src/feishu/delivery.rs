@@ -1636,8 +1636,24 @@ impl Platform for CardDelivery {
         self.inner.reply_card(reply_to, card).await
     }
 
+    async fn reply_card_with_uuid(&self, reply_to: &str, card: &Value, uuid: &str) -> Result<String> {
+        self.inner.reply_card_with_uuid(reply_to, card, uuid).await
+    }
+
     async fn send_card(&self, receive_id_type: &str, receive_id: &str, card: &Value) -> Result<String> {
         self.inner.send_card(receive_id_type, receive_id, card).await
+    }
+
+    async fn send_card_with_uuid(
+        &self,
+        receive_id_type: &str,
+        receive_id: &str,
+        card: &Value,
+        uuid: &str,
+    ) -> Result<String> {
+        self.inner
+            .send_card_with_uuid(receive_id_type, receive_id, card, uuid)
+            .await
     }
 
     async fn send_message(

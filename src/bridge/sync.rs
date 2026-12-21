@@ -33,6 +33,11 @@ pub(crate) struct FollowEntry {
     pub(crate) directory: String,
     #[serde(default)]
     pub(crate) seen: BTreeSet<String>,
+    /// External ids claimed before sending and not yet confirmed delivered.
+    /// Persisted before the send so a restart retries the same idempotent UUID
+    /// instead of losing the notification or posting it twice.
+    #[serde(default)]
+    pub(crate) pending: BTreeSet<String>,
 }
 
 /// The persisted sidecar shape.
@@ -112,6 +117,7 @@ impl SyncFlow {
             thread_key: key.clone(),
             directory,
             seen: baseline.iter().cloned().collect(),
+            pending: BTreeSet::new(),
         });
         if !self.persist(&next) {
             return false;
@@ -194,30 +200,64 @@ impl SyncFlow {
         directory: &str,
         observed: &[SessionListInfo],
     ) {
-        let Some(seen) = self.seen_for(key) else {
+        let Some(snapshot) = self.snapshot(key) else {
             return;
         };
         let now_ms = jiff::Timestamp::now().as_millisecond();
-        let candidates: Vec<SessionListInfo> = observed
+        let new_candidates: Vec<SessionListInfo> = observed
             .iter()
             .filter(|session| {
-                !seen.contains(&session.id)
-                    && !session.is_child()
-                    && !session.is_archived()
-                    && session.directory == directory
+                is_deliverable(session, directory, &snapshot.seen, &snapshot.pending)
                     && is_external_originator(session.originator.as_deref())
             })
             .cloned()
             .collect();
-        let mut delivered = BTreeSet::new();
-        for session in candidates {
-            if self.seen_for(key).is_none() {
+        let new_ids: Vec<String> = new_candidates.iter().map(|session| session.id.clone()).collect();
+        let mut to_deliver: Vec<SessionListInfo> = Vec::new();
+        for id in &snapshot.pending {
+            if let Some(session) = observed.iter().find(|session| &session.id == id) {
+                if !session.is_child() && !session.is_archived() && session.directory == directory {
+                    to_deliver.push(session.clone());
+                }
+                continue;
+            }
+            match handles.backend.session_info(id, Some(directory)).await {
+                Ok(info) => {
+                    let session = info.into_list_info();
+                    if !session.is_child() && !session.is_archived() && session.directory == directory {
+                        to_deliver.push(session);
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    session = %id,
+                    "Codex follow recovery read failed: {error}"
+                ),
+            }
+        }
+        let observed_seen: Vec<String> = observed
+            .iter()
+            .filter(|session| {
+                !snapshot.seen.contains(&session.id) && !is_external_originator(session.originator.as_deref())
+            })
+            .map(|session| session.id.clone())
+            .collect();
+        if !self.claim_deliveries(key, &new_ids, &observed_seen) {
+            return;
+        }
+        to_deliver.extend(new_candidates);
+        let mut seen_deliver = BTreeSet::new();
+        for session in to_deliver {
+            if !seen_deliver.insert(session.id.clone()) {
+                continue;
+            }
+            if !self.is_following(key) {
                 break;
             }
             let card = crate::feishu::card::thread_row::build_sync_notification_card(key, &session, now_ms);
-            match deliver_follow_card(handles, key, &card).await {
+            let uuid = follow_notification_uuid(key, &session.id);
+            match deliver_follow_card(handles, key, &card, &uuid).await {
                 Ok(()) => {
-                    delivered.insert(session.id.clone());
+                    self.confirm_delivery(key, &session.id);
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -227,40 +267,114 @@ impl SyncFlow {
                 }
             }
         }
-        self.record_observed(key, observed, &delivered);
     }
 
-    fn seen_for(&self, key: &ThreadKey) -> Option<BTreeSet<String>> {
+    fn snapshot(&self, key: &ThreadKey) -> Option<FollowSnapshot> {
         self.lock()
             .follows
             .iter()
             .find(|entry| &entry.thread_key == key)
-            .map(|entry| entry.seen.clone())
+            .map(|entry| FollowSnapshot {
+                seen: entry.seen.clone(),
+                pending: entry.pending.clone(),
+            })
     }
 
-    /// Record every observed id that is either not an external thread or was
-    /// actually notified this pass. A failed notification stays unseen so the
-    /// next poll retries it.
-    fn record_observed(&self, key: &ThreadKey, observed: &[SessionListInfo], delivered: &BTreeSet<String>) {
+    fn is_following(&self, key: &ThreadKey) -> bool {
+        self.lock().follows.iter().any(|entry| &entry.thread_key == key)
+    }
+
+    /// Persist new pending claims and non-external seen ids before any send.
+    /// Returns false when the sidecar write failed, so the caller sends nothing
+    /// that a crash could leave unrecorded.
+    fn claim_deliveries(&self, key: &ThreadKey, pending_ids: &[String], seen_ids: &[String]) -> bool {
         let mut state = self.lock();
-        let Some(entry) = state.follows.iter_mut().find(|entry| &entry.thread_key == key) else {
+        let Some(index) = state.follows.iter().position(|entry| &entry.thread_key == key) else {
+            return false;
+        };
+        let mut next = state.clone();
+        let entry = &mut next.follows[index];
+        let mut changed = false;
+        for id in pending_ids {
+            changed |= entry.pending.insert(id.clone());
+        }
+        for id in seen_ids {
+            changed |= entry.seen.insert(id.clone());
+        }
+        if !changed {
+            return true;
+        }
+        if !self.persist(&next) {
+            tracing::warn!("Codex follow state could not persist pending claims; not sending");
+            return false;
+        }
+        *state = next;
+        true
+    }
+
+    /// Move a delivered pending id to the confirmed seen set and persist it.
+    /// A failed persist leaves the pending claim on disk for an idempotent retry.
+    fn confirm_delivery(&self, key: &ThreadKey, id: &str) {
+        let mut state = self.lock();
+        let Some(index) = state.follows.iter().position(|entry| &entry.thread_key == key) else {
             return;
         };
-        let mut changed = false;
-        for session in observed {
-            let record =
-                !is_external_originator(session.originator.as_deref()) || delivered.contains(&session.id);
-            if record {
-                changed |= entry.seen.insert(session.id.clone());
-            }
+        let mut next = state.clone();
+        let entry = &mut next.follows[index];
+        let mut changed = entry.pending.remove(id);
+        changed |= entry.seen.insert(id.to_string());
+        if !changed {
+            return;
         }
-        if changed {
-            let next = state.clone();
-            if !self.persist(&next) {
-                tracing::warn!("Codex follow state could not be persisted after a poll");
-            }
+        if !self.persist(&next) {
+            tracing::warn!(
+                session = %id,
+                "Codex follow delivery could not be persisted; the pending claim stays for an idempotent retry"
+            );
+            return;
         }
+        *state = next;
     }
+}
+
+#[derive(Debug, Clone)]
+struct FollowSnapshot {
+    seen: BTreeSet<String>,
+    pending: BTreeSet<String>,
+}
+
+fn is_deliverable(
+    session: &SessionListInfo,
+    directory: &str,
+    seen: &BTreeSet<String>,
+    pending: &BTreeSet<String>,
+) -> bool {
+    !seen.contains(&session.id)
+        && !pending.contains(&session.id)
+        && !session.is_child()
+        && !session.is_archived()
+        && session.directory == directory
+}
+
+/// A deterministic Feishu message-dedupe UUID (≤50 chars) for one followed
+/// thread's notification: retries in a later poll or after a restart reuse it,
+/// so Feishu's 1-hour UUID dedupe window prevents a second card.
+pub(crate) fn follow_notification_uuid(key: &ThreadKey, thread_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"cola-codex-sync-follow:");
+    hasher.update(key.chat_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(key.thread_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(thread_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::from("cola-sync-");
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn load_state(path: &std::path::Path) -> SyncFile {
@@ -317,15 +431,19 @@ async fn deliver_follow_card(
     handles: &FlowHandles,
     key: &ThreadKey,
     card: &serde_json::Value,
+    uuid: &str,
 ) -> crate::error::Result<()> {
     if key.thread_id != key.chat_id
         && let Some(anchor) =
             crate::bridge::pollers::resolve_topic_anchor(&handles.sessions, &handles.platform, key).await
     {
-        handles.platform.reply_card(&anchor, card).await?;
+        handles.platform.reply_card_with_uuid(&anchor, card, uuid).await?;
         return Ok(());
     }
-    handles.platform.send_card("chat_id", &key.chat_id, card).await?;
+    handles
+        .platform
+        .send_card_with_uuid("chat_id", &key.chat_id, card, uuid)
+        .await?;
     Ok(())
 }
 
