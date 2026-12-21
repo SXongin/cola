@@ -1505,6 +1505,28 @@ impl CodexClient {
         Ok(result.get("status").and_then(Value::as_str) == Some("unsubscribed"))
     }
 
+    fn idle_to_detach(&self, thread_id: &str) -> bool {
+        self.projections.is_idle(thread_id)
+            && !self.projections.interactions.has(thread_id)
+            && !self.approvals.has_pending_for_thread(thread_id)
+            && !self.authored.is_pending(thread_id)
+    }
+
+    async fn direct_release(&self, thread_id: &str) -> CodexResult<bool> {
+        match self.direct_unsubscribe(thread_id).await {
+            Ok(released) => {
+                self.projections.clear_may_hold(thread_id);
+                Ok(released)
+            }
+            Err(error) => {
+                if !matches!(error, CodexError::Timeout(_)) {
+                    self.projections.clear_detached(thread_id);
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Release an idle mapped thread's subscription while keeping its
     /// mapping, card and transcript cache: the thread stays detached and reads
     /// observe it read-only until the next interaction re-subscribes without
@@ -1513,26 +1535,17 @@ impl CodexClient {
         let adoption = self.projections.adoption_lock(thread_id);
         let _adopting = adoption.lock().await;
         if self.projections.is_detached(thread_id) {
-            if !self.projections.may_hold(thread_id) {
+            if !self.projections.may_hold(thread_id)
+                || !self.idle_to_detach(thread_id)
+                || !super::detach::confirm_idle(self.threads(), thread_id).await
+                || !self.idle_to_detach(thread_id)
+            {
                 return Ok(false);
             }
-            return match self.direct_unsubscribe(thread_id).await {
-                Ok(released) => {
-                    self.projections.clear_may_hold(thread_id);
-                    Ok(released)
-                }
-                Err(error) => {
-                    if !matches!(error, CodexError::Timeout(_)) {
-                        self.projections.clear_detached(thread_id);
-                    }
-                    Err(error)
-                }
-            };
+            self.projections.mark_status_known(thread_id);
+            return self.direct_release(thread_id).await;
         }
-        if !self.projections.is_idle(thread_id)
-            || self.approvals.has_pending_for_thread(thread_id)
-            || self.authored.is_pending(thread_id)
-        {
+        if !self.idle_to_detach(thread_id) {
             return Ok(false);
         }
         // Mark detached atomically with a prompt's interaction guard so
@@ -1543,7 +1556,7 @@ impl CodexClient {
             return Ok(false);
         }
         let had = self.projections.has_release(thread_id);
-        if !super::detach::confirm_idle(self.threads(), thread_id).await {
+        if !super::detach::confirm_idle(self.threads(), thread_id).await || !self.idle_to_detach(thread_id) {
             self.projections.clear_detached(thread_id);
             return Ok(false);
         }
@@ -1553,18 +1566,7 @@ impl CodexClient {
                 self.projections.clear_detached(thread_id);
                 return Ok(false);
             }
-            return match self.direct_unsubscribe(thread_id).await {
-                Ok(released) => {
-                    self.projections.clear_may_hold(thread_id);
-                    Ok(released)
-                }
-                Err(error) => {
-                    if !matches!(error, CodexError::Timeout(_)) {
-                        self.projections.clear_detached(thread_id);
-                    }
-                    Err(error)
-                }
-            };
+            return self.direct_release(thread_id).await;
         }
         match self.release_thread_locked(thread_id, true).await {
             Ok(true) => Ok(true),
@@ -10541,6 +10543,50 @@ mod tests {
             server.thread_config("thread-1"),
             Some(json!({ "model_reasoning_summary": "concise" })),
             "the Desktop config is preserved"
+        );
+    }
+
+    /// Issue #1442 review: a later direct-unsubscribe retry after a timeout
+    /// rechecks the fresh status, so an active Desktop turn is not unsubscribed.
+    #[tokio::test]
+    async fn a_direct_release_retry_keeps_an_active_turn_subscribed() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+        server.silence_unsubscribe(1);
+        client
+            .release_idle_session("thread-1")
+            .await
+            .expect_err("the unanswered unsubscribe times out");
+        server.set_thread_status("thread-1", json!({ "type": "active", "activeFlags": [] }));
+
+        assert!(
+            !client
+                .release_idle_session("thread-1")
+                .await
+                .expect("the retry check is not an error"),
+            "the retry skips release while the fresh read reports active"
+        );
+        assert_eq!(
+            server.unsubscribe_calls(),
+            1,
+            "the active turn prevents a second unsubscribe"
+        );
+        assert_eq!(
+            server.subscribers("thread-1"),
+            1,
+            "the server subscriber stays alive"
+        );
+        assert!(
+            client.projections.is_detached("thread-1"),
+            "the skipped retry keeps the detached mark for the re-attach"
         );
     }
 
