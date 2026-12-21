@@ -175,7 +175,9 @@ jobs:
     steps:
       # A head gets one review. `edited` and `reopened` can fire on a head that
       # already has a posted review; skipping here keeps body edits and reruns
-      # from spending another gate round on an unchanged diff.
+      # from spending another gate round on an unchanged diff. Only the bot's
+      # own comment with the exact posted prefix counts: a quoted marker in a
+      # human comment, or in another bot comment, must not suppress the gate.
       - name: Skip a head that already has a Codex review
         id: head_review
         env:
@@ -183,12 +185,14 @@ jobs:
           REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          marker="_Reviewed commit: \`$REVIEWED_SHA\`._"
           existing=$(gh api --paginate --slurp \
             "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
-            | jq -r --arg marker "$marker" '
+            | jq -r --arg sha "$REVIEWED_SHA" '
                 flatten
-                | map(select((.body | startswith("## Codex review")) and (.body | contains($marker))))
+                | map(select(
+                    (.user.login == "github-actions[bot]")
+                    and (.body | startswith("## Codex review\n\n_Reviewed commit: `" + $sha + "`._\n"))
+                  ))
                 | first
                 | .id // empty
               ')

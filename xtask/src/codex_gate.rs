@@ -710,8 +710,8 @@ mod tests {
         for needle in [
             "id: head_review",
             "REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}",
-            "## Codex review",
-            "_Reviewed commit:",
+            "github-actions[bot]",
+            "## Codex review\\n\\n_Reviewed commit: `",
             "skip=true",
             "GITHUB_OUTPUT",
         ] {
@@ -742,67 +742,87 @@ mod tests {
         }
     }
 
+    fn run_head_review_guard(comments: &str, sha: &str) -> String {
+        let workflow = workflow();
+        let script = run_block(step(&workflow, "Skip a head that already has a Codex review"));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cola-codex-head-review-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(&gh, "#!/bin/sh\ncat \"$STUB_COMMENTS\"\n").unwrap();
+        let mut perms = std::fs::metadata(&gh).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gh, perms).unwrap();
+        let comments_path = dir.join("comments.json");
+        std::fs::write(&comments_path, comments).unwrap();
+        let output_path = dir.join("github-output");
+        std::fs::write(&output_path, "").unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .env("PATH", path)
+            .env("STUB_COMMENTS", &comments_path)
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env("PR", "1")
+            .env("REVIEWED_SHA", sha)
+            .env("GITHUB_OUTPUT", &output_path)
+            .output()
+            .expect("bash runs");
+        assert!(
+            out.status.success(),
+            "the head-review guard failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let written = std::fs::read_to_string(&output_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        written
+    }
+
     #[test]
     fn the_head_review_guard_skips_a_reviewed_head() {
-        fn run(comments: &str, sha: &str) -> String {
-            let workflow = workflow();
-            let script = run_block(step(&workflow, "Skip a head that already has a Codex review"));
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "cola-codex-head-review-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            let bin = dir.join("bin");
-            std::fs::create_dir_all(&bin).unwrap();
-            let gh = bin.join("gh");
-            std::fs::write(&gh, "#!/bin/sh\ncat \"$STUB_COMMENTS\"\n").unwrap();
-            let mut perms = std::fs::metadata(&gh).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&gh, perms).unwrap();
-            let comments_path = dir.join("comments.json");
-            std::fs::write(&comments_path, comments).unwrap();
-            let output_path = dir.join("github-output");
-            std::fs::write(&output_path, "").unwrap();
-            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-            let out = Command::new("bash")
-                .arg("-c")
-                .arg(script)
-                .env("PATH", path)
-                .env("STUB_COMMENTS", &comments_path)
-                .env("GITHUB_REPOSITORY", "owner/repo")
-                .env("PR", "1")
-                .env("REVIEWED_SHA", sha)
-                .env("GITHUB_OUTPUT", &output_path)
-                .output()
-                .expect("bash runs");
-            assert!(
-                out.status.success(),
-                "the head-review guard failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let written = std::fs::read_to_string(&output_path).unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
-            written
-        }
-
         let sha = "1111111111111111111111111111111111111111";
         let reviewed = format!(
-            "[{{\"id\":7,\"body\":\"## Codex review\\n\\n_Reviewed commit: `{sha}`._\\n\\nCODEX_REVIEW_VERDICT: PASS\"}}]"
+            "[{{\"user\":{{\"login\":\"github-actions[bot]\"}},\"id\":7,\"body\":\"## Codex review\\n\\n_Reviewed commit: `{sha}`._\\n\\nCODEX_REVIEW_VERDICT: PASS\"}}]"
         );
         assert!(
-            run(&reviewed, sha).contains("skip=true"),
+            run_head_review_guard(&reviewed, sha).contains("skip=true"),
             "a head with a posted Codex review must be skipped"
         );
         assert!(
-            run(&reviewed, "2222222222222222222222222222222222222222").contains("skip=false"),
+            run_head_review_guard(&reviewed, "2222222222222222222222222222222222222222")
+                .contains("skip=false"),
             "a new head must run even when another head has a review"
         );
-        let quoted = format!("[{{\"id\":9,\"body\":\"> _Reviewed commit: `{sha}`._\"}}]");
-        assert!(
-            run(&quoted, sha).contains("skip=false"),
-            "a quoted marker in another comment must not suppress the review"
-        );
+    }
+
+    #[test]
+    fn the_head_review_guard_ignores_quoted_or_spoofed_markers() {
+        let sha = "1111111111111111111111111111111111111111";
+        // Another comment can quote the marker, with or without the heading,
+        // and even a bot comment with the heading but not the posted prefix
+        // must not suppress the review.
+        for comments in [
+            format!(
+                "[{{\"user\":{{\"login\":\"author\"}},\"id\":8,\"body\":\"## Codex review\\n\\n_Reviewed commit: `{sha}`._\\n\\nlooks reviewed\"}}]"
+            ),
+            format!(
+                "[{{\"user\":{{\"login\":\"author\"}},\"id\":9,\"body\":\"> _Reviewed commit: `{sha}`._\"}}]"
+            ),
+            format!(
+                "[{{\"user\":{{\"login\":\"github-actions[bot]\"}},\"id\":10,\"body\":\"## Codex review\\n\\nQuoted _Reviewed commit: `{sha}`._\"}}]"
+            ),
+        ] {
+            assert!(
+                run_head_review_guard(&comments, sha).contains("skip=false"),
+                "a quoted or spoofed marker must not suppress the review: {comments}"
+            );
+        }
     }
 
     /// The YAML text of the step named `name`, up to the next step.
