@@ -114,18 +114,18 @@
 # Requires the repository setting Actions -> General -> "Allow GitHub Actions
 # to create and approve pull requests". `require_last_push_approval` on the
 # `main: review` ruleset means every push must approve the newest commit; the
-# last step skips the approval when the PR head moved mid-run. A push does not
-# trigger this workflow: a draft waits for ready_for_review, and after a review
-# a fix round converts the PR back to draft, pushes, then marks it ready to
-# request exactly one fresh round on the new head.
+# last step skips the approval when the PR head moved mid-run. Draft PRs are
+# skipped, so the draft -> ready flow spends no round on WIP pushes; a push to
+# a ready PR is its new head and triggers one round, cancelling an in-flight
+# run for the old head.
 name: Codex Review
 
 on:
   pull_request:
-    # No `synchronize`: the expensive gate runs on a deliberate review request
-    # (draft -> ready, opened, reopened) or an `edited` body correction before
-    # any review exists for the head, never on every push.
-    types: [opened, reopened, ready_for_review, edited]
+    # `synchronize` so a ready PR's new head always gets its own round (and
+    # cancels an in-flight review of the old head); drafts are skipped by the
+    # job condition. `edited` re-runs only when no review exists for the head.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
@@ -139,9 +139,10 @@ jobs:
     # Fork PRs never see secrets, so the model would have no API key to run
     # with. Dependabot PRs are skipped for the same reason: their runs get no
     # repository secrets, so `GATE_KEY`/`OPENCODE_API_KEY` would be empty. Drafts wait for
-    # ready_for_review; pushes to a ready PR fire no `synchronize` event here.
-    # Release PRs are skipped: their diff is a version bump of code already
-    # reviewed on main, and the cut merges with the admin bypass.
+    # ready_for_review; pushes to a draft are skipped, while a push to a ready
+    # PR runs the gate for its new head. Release PRs are skipped: their diff is
+    # a version bump of code already reviewed on main, and the cut merges with
+    # the admin bypass.
     if: >-
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -519,6 +520,15 @@ jobs:
           } > comment.md
           comment_id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
             -F body=@comment.md --jq .id)
+          # The head can move between the check above and the POST. Re-check
+          # after posting and remove the stale comment; otherwise a later
+          # event's guard would treat the moved head as already reviewed.
+          current=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
+          if [ "$current" != "$reviewed" ]; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id" >/dev/null
+            echo "PR head moved from $reviewed to $current while posting; deleted review comment $comment_id." >&2
+            exit 1
+          fi
           echo "comment_id=$comment_id" >> "$GITHUB_OUTPUT"
 
       # The approve step reads back exactly the comment posted above — or,

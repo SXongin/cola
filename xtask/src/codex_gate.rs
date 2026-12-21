@@ -690,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_runs_on_review_requests_not_every_push() {
+    fn the_gate_triggers_on_ready_pushes_and_skips_drafts() {
         let workflow = workflow();
         let trigger = workflow
             .split("on:\n")
@@ -703,8 +703,16 @@ mod tests {
             .expect("the trigger types are declared");
         assert_eq!(
             types.trim(),
-            "[opened, reopened, ready_for_review, edited]",
-            "a push must not spend a review round; ready_for_review requests one"
+            "[opened, synchronize, reopened, ready_for_review, edited]",
+            "ready pushes get a new round while the job condition skips drafts"
+        );
+        let job = workflow
+            .split("jobs:\n")
+            .nth(1)
+            .expect("the workflow declares its review job");
+        assert!(
+            job.contains("github.event.pull_request.draft == false"),
+            "the review job must skip draft PRs so WIP pushes spend no round"
         );
         let guard = step(&workflow, "Skip a head that already has a Codex review");
         for needle in [
@@ -972,6 +980,154 @@ esac
         assert!(
             post.contains(r#"if [ "$reviewed" != "$REVIEWED_SHA" ]; then"#),
             "a checkout that is not the event head must refuse to publish"
+        );
+        assert!(
+            post.contains("gh api -X DELETE") && post.contains("while posting; deleted review comment"),
+            "a head that moves before the comment POST must have the stale comment deleted"
+        );
+    }
+
+    fn run_post_step(race_head: Option<&str>) -> (bool, String, String, String) {
+        let workflow = workflow();
+        let script = run_block(step(&workflow, "Post the review as a comment"));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cola-codex-post-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "test"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(repo.join("file"), "x").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "file"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "test"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let actual = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let actual = actual.trim();
+        std::fs::write(repo.join("codex-output.md"), "ok\nCODEX_REVIEW_VERDICT: PASS\n").unwrap();
+        let runner_temp = dir.join("temp");
+        std::fs::create_dir_all(&runner_temp).unwrap();
+        std::fs::copy(parser_file(), runner_temp.join("codex-verdict.sh")).unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let gh = bin.join("gh");
+        let stub = r#"#!/bin/sh
+case "$1" in
+  pr)
+    n=0
+    [ -f "$STUB_COUNT" ] && n=$(cat "$STUB_COUNT")
+    n=$((n + 1))
+    printf '%s\n' "$n" > "$STUB_COUNT"
+    sed -n "${n}p" "$STUB_HEADS"
+    ;;
+  api)
+    case "$*" in
+      *"-X DELETE"*) printf '%s\n' "$*" >> "$STUB_LOG" ;;
+      *"-F body=@comment.md"*) printf '%s\n' "$*" >> "$STUB_LOG"; printf '999\n' ;;
+    esac ;;
+esac
+"#;
+        std::fs::write(&gh, stub).unwrap();
+        let mut perms = std::fs::metadata(&gh).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gh, perms).unwrap();
+        let heads_path = dir.join("heads");
+        let heads_text = match race_head {
+            Some(head) => format!("{actual}\n{head}\n"),
+            None => format!("{actual}\n{actual}\n"),
+        };
+        std::fs::write(&heads_path, &heads_text).unwrap();
+        let log_path = dir.join("gh.log");
+        std::fs::write(&log_path, "").unwrap();
+        let output_path = dir.join("github-output");
+        std::fs::write(&output_path, "").unwrap();
+        let summary_path = dir.join("summary");
+        std::fs::write(&summary_path, "").unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .current_dir(&repo)
+            .env("PATH", path)
+            .env("RUNNER_TEMP", &runner_temp)
+            .env("GITHUB_STEP_SUMMARY", &summary_path)
+            .env("GITHUB_OUTPUT", &output_path)
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env("PR", "1")
+            .env("CODEX_OUTCOME", "success")
+            .env("REVIEWED_SHA", actual)
+            .env("STUB_HEADS", &heads_path)
+            .env("STUB_COUNT", dir.join("count"))
+            .env("STUB_LOG", &log_path)
+            .output()
+            .expect("bash runs");
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let output = std::fs::read_to_string(&output_path).unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let _ = std::fs::remove_dir_all(&dir);
+        (out.status.success(), log, output, stderr)
+    }
+
+    #[test]
+    fn the_post_step_posts_the_review_when_the_head_stays() {
+        let (ok, log, output, stderr) = run_post_step(None);
+        assert!(ok, "a stable head must post its review: {stderr}");
+        assert!(
+            log.contains("-F body=@comment.md") && !log.contains("-X DELETE"),
+            "the review comment must be posted and kept: {log}"
+        );
+        assert!(
+            output.contains("comment_id=999"),
+            "the posted comment id must reach the approval step: {output}"
+        );
+    }
+
+    #[test]
+    fn the_post_step_deletes_a_review_when_the_head_moves_while_posting() {
+        let (ok, log, output, stderr) = run_post_step(Some("moved"));
+        assert!(!ok, "a head moved during the POST must fail the step: {stderr}");
+        assert!(
+            log.contains("-X DELETE") && log.contains("repos/owner/repo/issues/comments/999"),
+            "the stale review comment must be deleted: {log}"
+        );
+        assert!(
+            !output.contains("comment_id="),
+            "a deleted comment must not be handed to approval: {output}"
         );
     }
 

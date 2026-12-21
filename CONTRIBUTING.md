@@ -420,11 +420,13 @@ macOS and Windows run on the non-draft `release/*` PR (ADR-0134).
 
    A skipped check reports success, so **a draft's green required set means
    "nothing ran yet"**, not "it passed". Mark ready only when the local loop is
-   green and the code is final, and treat that run as the gate. Pushes do not
-   trigger the Codex gate: after a review round, convert the PR back to draft
+   green and the code is final, and treat that run as the gate. The Codex gate
+   also skips drafts, so a fix push costs no review round while the PR is
+   draft: after a review round, convert the PR back to draft
    (`gh pr ready <n> --undo`), push the fix, and flip it ready again to request
-   the next round. Opening a PR non-draft is still legal — it runs the gate on
-   `opened`.
+   the next round. A push to a ready PR is treated as its new head and runs
+   one round (cancelling an in-flight one). Opening a PR non-draft is still
+   legal — it runs the gate on `opened`.
 
 The `main: CI` ruleset requires seven checks: `Format`, `Check`,
 `Test (macos-latest)`, `Test (windows-latest)`, `Live OpenCode`,
@@ -530,9 +532,10 @@ silently overriding it.
 
 Every non-draft in-repo PR gets a Codex review, except the skips noted below
 (`.github/workflows/codex-review.yml`, ADR-0034). It runs on `opened`,
-`reopened`, `ready_for_review` and `edited` — not on `synchronize`, so a push
-to a ready PR spends no review round; after a FAIL, convert the PR back to
-draft, push the fix, and flip it ready to request the next round. It reviews
+`synchronize`, `reopened`, `ready_for_review` and `edited` — drafts are
+skipped until `ready_for_review`, so convert the PR back to draft before a fix
+push and flip it ready to request the next round (a push to a ready PR is its
+new head and spends one round, cancelling an in-flight older run). It reviews
 the diff read-only on the two axes above plus an adversarial correctness/test-adequacy pass
 (`.github/codex/prompts/review.md`), and — when it finds
 nothing blocking — `github-actions[bot]` approves. The prompt embeds every
@@ -579,16 +582,17 @@ data-loss finding the PR introduces or makes newly reachable, marking it
 diff, or an in-scope claimed criterion (one the diff, the PR metadata or the
 appended issues can decide) that the review could not check — is blocking too.
 
-**A ready-for-review flip the gate reviews is a new review round.** The approval is pinned to
+**A ready head the gate reviews is a new review round.** The approval is pinned to
 the reviewed commit and `main: review` requires the last push to be approved,
 so a fix, a rebase, or any later commit needs its own PASS. Batch the blocking
 findings a round raised — and answer each non-blocking one and carry it to the
 PR's deferred list rather than fixing it — re-run the local pair at the same
 scope, convert the PR back to draft, push once, then flip it ready to spend
-one new round. Once the gate passes, push again only for a real finding
-(yours or the user's) or a required rebase (draft, push, ready), and wait for
-that round's PASS; never merge on a stale approval. That ready flip is a new
-round like any other.
+one new round. A push made while the PR is ready also runs a round for the new
+head (and cancels the in-flight run for the old head). Once the gate passes,
+push again only for a real finding (yours or the user's) or a required rebase
+(draft, push, ready), and wait for that round's PASS; never merge on a stale
+approval. That reviewed head is a new round like any other.
 
 **Gate rounds run autonomously until a stop predicate.** Round 1 is broad
 discovery; every later round verifies the remediation and the paths it directly
@@ -633,10 +637,10 @@ dossier, leave the PR at its last head, and notify the user; each further gate
 round, merging with the admin bypass, or closing the PR is theirs to decide,
 never the agent's, and a further round needs a change to the head — an unchanged
 head is never re-reviewed. The backstop counts every gate run that posts a
-review — a non-draft `opened`, a `reopened` run, a `ready_for_review` flip
-(first or later), or an `edited` run before any review exists for the head. A
-push while ready triggers no run, and a head with a review comment is skipped
-on every later event. A run that fails before the model (an unfetchable reference, a credential
+review — a non-draft `opened`, a non-draft `synchronize` push, a `reopened`
+run, a `ready_for_review` flip (first or later), or an `edited` run before any
+review exists for the head. A draft push triggers no run, and a head with a
+review comment is skipped on every later event. A run that fails before the model (an unfetchable reference, a credential
 failure) posts none and is not a round, and the agent never re-runs the gate on
 an unchanged head to fish for a different verdict. The local pair still runs
 until no blocking finding remains (`docs/agents/flow.md`).
