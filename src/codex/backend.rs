@@ -2050,17 +2050,17 @@ impl CodexClient {
                 self.projections.mark_incomplete(thread_id);
                 if status == Some(ThreadStatus::Active) {
                     self.projections.apply_read_status(thread_id, status, boundary);
-                    return true;
                 }
-                return false;
+                return self.projections.observed_status(thread_id) == Some(ThreadStatus::Active);
             }
         };
         self.projections.resync(thread_id, &turns, boundary);
+        if status == Some(ThreadStatus::Active) {
+            self.projections.apply_read_status(thread_id, status, boundary);
+        }
         let live = self.projections.live_turn(thread_id).is_some();
-        if status == Some(ThreadStatus::Active) || live {
-            if status == Some(ThreadStatus::Active) {
-                self.projections.apply_read_status(thread_id, status, boundary);
-            }
+        let observed = self.projections.observed_status(thread_id);
+        if observed == Some(ThreadStatus::Active) || (live && observed != Some(ThreadStatus::Idle)) {
             return true;
         }
         if status.is_some() || !self.projections.status_lost(thread_id) {
@@ -3971,6 +3971,7 @@ impl Backend for CodexClient {
     }
 
     async fn compact(&self, session_id: &str) -> Result<()> {
+        let _interaction = self.projections.interactions.begin(session_id);
         self.ensure_subscription(session_id).await.map_err(client_error)?;
         // Mark the request before it goes out: the compaction's item can reach
         // the subscription before this task processes the response.
@@ -10335,6 +10336,120 @@ mod tests {
             client.projections.is_detached("thread-1"),
             "an idle thread stays detached across status-cache recovery"
         );
+    }
+
+    /// Issue #1442 review: a fresh active read with no live turn must not
+    /// re-attach when a newer idle status broadcast arrived while the turn
+    /// page was in flight.
+    #[tokio::test]
+    async fn a_newer_idle_broadcast_overrides_a_stale_active_read() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        assert!(client.release_idle_session("thread-1").await.expect("detach"));
+        server.wait_for_subscribers("thread-1", 0).await;
+        server.set_thread_status("thread-1", json!({ "type": "active", "activeFlags": [] }));
+        server.set_turns_page_delay("thread-1", 500);
+        client.projections.clear_statuses(client.threads().inbound_seq());
+        let before = server.turns_calls();
+        let reading = tokio::spawn({
+            let client = client.clone();
+            async move { client.session_status("thread-1", None).await }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.turns_calls() == before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the fresh read never reached the turn page"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        server.push_notification(
+            "thread/status/changed",
+            json!({
+                "threadId": "thread-1",
+                "status": { "type": "idle", "activeFlags": [] },
+            }),
+        );
+        while client.projections.observed_status("thread-1") != Some(ThreadStatus::Idle) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the newer idle broadcast never reached the projection"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert_eq!(
+            reading.await.expect("join").expect("status read"),
+            Some(crate::backend::types::SessionStatus::Idle),
+            "the newer idle broadcast wins over the stale active read"
+        );
+        assert_eq!(
+            server.resume_calls(),
+            1,
+            "the stale active read did not re-attach"
+        );
+        assert_eq!(
+            server.subscribers("thread-1"),
+            0,
+            "the detached thread stayed at zero subscribers"
+        );
+        assert!(
+            client.projections.is_detached("thread-1"),
+            "the newer idle broadcast keeps the thread detached"
+        );
+    }
+
+    /// Issue #1442 review: `/compact` holds the interaction guard from before
+    /// its subscription check until the request is sent, so an idle release
+    /// cannot detach underneath it.
+    #[tokio::test]
+    async fn an_in_flight_compact_blocks_idle_detach() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+        let gate = server.hold_next_compact_response();
+        let compacting = tokio::spawn({
+            let client = client.clone();
+            async move { client.compact("thread-1").await }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.compact_gate_entered() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the compact request never reached the gate"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert!(
+            !client
+                .release_idle_session("thread-1")
+                .await
+                .expect("the detach check is not an error"),
+            "an in-flight compact keeps the live subscription"
+        );
+        assert_eq!(server.unsubscribe_calls(), 0, "the compact prevents unsubscribe");
+        assert_eq!(server.subscribers("thread-1"), 1, "the subscriber stays live");
+        gate.add_permits(1);
+        compacting
+            .await
+            .expect("join")
+            .expect("the compact request completes");
+        assert_eq!(server.resume_calls(), 1, "compact did not re-subscribe");
     }
 
     /// Issue #1442 review: an in-flight prompt holds the interaction guard so
