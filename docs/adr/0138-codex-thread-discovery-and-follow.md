@@ -62,8 +62,9 @@ window established by ADR-0137.
 - The notification card shows the same discovery fields and one 接管 button
   carrying the existing switch-card adopt action. Following never changes the
   Active Session: only an explicit click or `/switch <id>` adopts the thread.
-  `/sync off` (or a second `/sync follow`) removes the follow and stops
-  notifications.
+  `/sync off` (or a second `/sync follow`) waits for any in-flight delivery
+  attempt to settle before removing the follow and replying, so a notification
+  cannot land after the disable confirmation.
 
 ## Consequences
 

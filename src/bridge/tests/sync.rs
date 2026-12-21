@@ -719,6 +719,85 @@ async fn sync_follow_enable_persist_failure_reports_not_enabled() {
     );
 }
 
+/// `/sync off` waits for an in-flight send to settle before replying, so no
+/// notification can arrive after the disabling confirmation.
+#[tokio::test]
+async fn sync_off_waits_for_in_flight_send_and_prevents_later_notifications() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-off-race-work");
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![codex_thread(COLA, "旧会话", &work, now - 600_000, "cola")]);
+    let snapshots = backend.session_list_sequence.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_active(&app, COLA, &work).await;
+    send_command(&app, "/sync follow", "m_follow").await;
+    let (entered, release) = platform.pause("send", "chat_1");
+    snapshots.lock().await.push_back(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    let sync = Arc::clone(&app.sync);
+    let handles = app.flow_handles();
+    let poll = tokio::spawn(async move {
+        sync.poll_once(&handles).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the poll reached the paused send");
+    let off_app = Arc::clone(&app);
+    let off = tokio::spawn(async move {
+        send_command(&off_app, "/sync off", "m_off").await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let texts = platform.texts().await;
+    assert!(
+        !texts.iter().any(|text| text.contains("已关闭")),
+        "the off reply waits for the in-flight send: {texts:?}"
+    );
+
+    release.notify_one();
+    poll.await.unwrap();
+    off.await.unwrap();
+    assert_eq!(
+        sync_cards(platform.sent_cards().await).len(),
+        1,
+        "the in-flight card landed before the disable completed"
+    );
+    let calls = platform.calls.lock().await.clone();
+    let send_position = calls
+        .iter()
+        .position(|call| {
+            matches!(call, PlatformCall::SendCard { card, .. }
+                if card_header(card).contains("发现新的 Codex 会话"))
+        })
+        .expect("the notification send is recorded");
+    let off_position = calls
+        .iter()
+        .position(|call| {
+            matches!(call, PlatformCall::ReplyText { text, .. }
+                if text.contains("已关闭 Codex 新会话跟随"))
+        })
+        .expect("the off reply is recorded");
+    assert!(
+        send_position < off_position,
+        "the off reply does not precede the in-flight send"
+    );
+
+    snapshots.lock().await.push_back(vec![
+        codex_thread(CLI, "终端任务", &work, now - 10_000, "codex-tui"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    app.sync.poll_once(&app.flow_handles()).await;
+    assert_eq!(
+        sync_cards(platform.sent_cards().await).len(),
+        1,
+        "no notification arrives after /sync off"
+    );
+}
+
 /// A hung `thread/list` is bounded, so the follow poller returns and a later
 /// poll after the server answers still delivers the notification.
 #[tokio::test]

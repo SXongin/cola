@@ -82,6 +82,10 @@ pub(crate) struct FollowStatus {
 pub struct SyncFlow {
     path: PathBuf,
     state: Mutex<SyncFile>,
+    /// Serializes a notification delivery attempt with disabling following, so
+    /// `/sync off` waits for an in-flight send to settle and no card can be
+    /// accepted after the disabling reply.
+    delivery_lock: tokio::sync::Mutex<()>,
     /// Poll cadence (ms); injectable so tests do not sleep production seconds.
     pub poll_interval_ms: AtomicU64,
     /// Bound one follow backend or Feishu call (ms); injectable for timeout
@@ -97,6 +101,7 @@ impl SyncFlow {
         Ok(Self {
             path,
             state: Mutex::new(state),
+            delivery_lock: tokio::sync::Mutex::new(()),
             poll_interval_ms: AtomicU64::new(FOLLOW_POLL_INTERVAL_MS),
             call_timeout_ms: AtomicU64::new(FOLLOW_CALL_TIMEOUT_MS),
         })
@@ -144,9 +149,12 @@ impl SyncFlow {
         true
     }
 
-    /// Disable following for `key`. Returns the removed directory and whether
-    /// the removal was persisted; `None` when `key` was not following.
-    pub(crate) fn disable(&self, key: &ThreadKey) -> Option<(String, bool)> {
+    /// Disable following for `key`, waiting for any in-flight delivery attempt
+    /// to settle first so a notification can never land after the disabling
+    /// reply. Returns the removed directory and whether the removal was
+    /// persisted; `None` when `key` was not following.
+    pub(crate) async fn disable(&self, key: &ThreadKey) -> Option<(String, bool)> {
+        let _delivery = self.delivery_lock.lock().await;
         let mut state = self.lock();
         let index = state.follows.iter().position(|entry| &entry.thread_key == key)?;
         let mut next = state.clone();
@@ -260,6 +268,7 @@ impl SyncFlow {
             if !seen_deliver.insert(session.id.clone()) {
                 continue;
             }
+            let _delivery = self.delivery_lock.lock().await;
             if !self.is_following(key) {
                 break;
             }
@@ -656,6 +665,7 @@ async fn toggle_sync_follow(
         let (directory, saved) = handles
             .sync
             .disable(thread_key)
+            .await
             .unwrap_or((status.directory, true));
         let prefix = if saved {
             "已关闭 Codex 新会话跟随"
@@ -745,7 +755,7 @@ async fn stop_sync_follow(
     thread_key: &ThreadKey,
     message_id: &str,
 ) -> crate::error::Result<()> {
-    let Some((directory, saved)) = handles.sync.disable(thread_key) else {
+    let Some((directory, saved)) = handles.sync.disable(thread_key).await else {
         handles
             .flow
             .platform
