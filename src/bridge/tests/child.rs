@@ -1530,7 +1530,7 @@ async fn sub_card_carries_truncation_when_children_query_is_capped() {
     send_command(&app, "/sub", "m1").await;
     let card = first_card(&platform).await;
     assert!(
-        card_text(&card).contains(crate::feishu::card::session::TRUNCATED_LIST_NOTICE),
+        card_text(&card).contains(crate::feishu::card::list_notice::TRUNCATED_LIST_NOTICE),
         "the capped children card shows the truncation notice: {}",
         card_text(&card)
     );

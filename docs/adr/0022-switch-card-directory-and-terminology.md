@@ -5,6 +5,11 @@ shared store, and the word 「会话」 meant both the Feishu conversation and t
 OpenCode session. Users reported two problems: "why are so many sessions all
 本会话?" and "I want to see the sessions of the directory I'm working in."
 
+> **Amended by ADR-0137**: the `/switch` card's unfiltered view now reads the
+> bounded recent 200 root window (directory-scoped when active), while its
+> keyword search reads the full list within the safety cap; an expected
+> recent-window boundary uses neutral wording, not the warning-style notice.
+
 > **Amended by ADR-0041**: the switch card's default scope falls back to the
 > Pending Session's directory when one exists (a conversation with a pending has
 > no active session). The terminology rule stands: 会话 stays reserved for a real

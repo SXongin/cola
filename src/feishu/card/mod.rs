@@ -7,6 +7,7 @@ pub(crate) mod element;
 pub(crate) mod help;
 pub(crate) mod lang;
 pub(crate) mod ledger;
+pub(crate) mod list_notice;
 pub(crate) mod mcp;
 pub(crate) mod notify;
 pub(crate) mod picker;

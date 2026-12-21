@@ -944,6 +944,95 @@ async fn dir_card_topic_preserves_the_keyword_and_page() {
     );
 }
 
+/// #1437: `/dir` reads only the bounded recent-200 root window; its expected
+/// boundary uses neutral wording and the last-page escape-hatch hint rather
+/// than the warning-style truncation notice, and an old unmapped directory
+/// outside the window is absent.
+#[tokio::test]
+async fn dir_recent_window_is_bounded_and_neutral_not_warning() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    let mut sessions: Vec<_> = (0..200)
+        .map(|i| {
+            list_session(
+                &format!("ses_proj_{i}"),
+                &format!("项目{i}"),
+                &format!("/work/proj{i}"),
+                10_000 + i,
+            )
+        })
+        .collect();
+    sessions.push(list_session("ses_old_unmapped", "旧目录", "/work/old", 1));
+    backend.given_sessions(sessions);
+    let queries = backend.session_list_queries.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+
+    send_command(&app, "/dir", "m_dir_recent").await;
+    let card = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .find_map(|c| match c {
+            PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
+            _ => None,
+        })
+        .expect("the /dir command replies with a card");
+    let text = card_text(&card);
+    assert!(
+        text.contains(crate::feishu::card::list_notice::DIR_RECENT_WINDOW_NOTICE),
+        "a capped recent /dir window gets neutral wording: {text}"
+    );
+    assert!(
+        !text.contains(crate::feishu::card::list_notice::TRUNCATED_LIST_NOTICE),
+        "the expected /dir window boundary is not the warning notice: {text}"
+    );
+    assert!(
+        !text.contains(crate::feishu::card::list_notice::DIR_RECENT_WINDOW_LAST_PAGE_HINT),
+        "the /dir last-page hint waits for the last page: {text}"
+    );
+    assert!(
+        !text.contains("/work/old"),
+        "an old unmapped directory outside the window is absent: {text}"
+    );
+    assert_eq!(
+        *queries.lock().await,
+        vec![crate::backend::types::SessionListQuery {
+            parent: crate::backend::types::ParentFilter::RootsOnly,
+            directory: None,
+            limit: Some(200),
+        }],
+        "the /dir card reads only the bounded recent-roots query"
+    );
+
+    let flip = serde_json::json!({
+        "action": "dir",
+        "op": "page",
+        "chat_id": "chat_1",
+        "thread_id": "chat_1",
+        "keyword": "",
+        "page": 34,
+    });
+    let last = app
+        .host_action(flip)
+        .await
+        .expect("dir page should return a result")
+        .card
+        .expect("a page flip refreshes the card");
+    let last_text = card_text(&last);
+    assert!(
+        last_text.contains(crate::feishu::card::list_notice::DIR_RECENT_WINDOW_NOTICE)
+            && last_text.contains(crate::feishu::card::list_notice::DIR_RECENT_WINDOW_LAST_PAGE_HINT),
+        "the /dir last page keeps the neutral wording and adds the hint: {last_text}"
+    );
+    assert!(
+        !last_text.contains(crate::feishu::card::list_notice::TRUNCATED_LIST_NOTICE),
+        "the /dir last page still carries no warning: {last_text}"
+    );
+}
+
 /// The text `/dir` entry opens on page 1 (ADR-0052), not on some remembered
 /// page — the cards are stateless.
 #[tokio::test]
