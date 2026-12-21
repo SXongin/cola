@@ -727,12 +727,10 @@ mod tests {
         );
         for name in [
             "Check out the reviewed head",
-            "Write the workflow scripts",
             "Build the review prompt",
             "Check the gate credential",
             "Run Codex (read-only)",
             "Post the review as a comment",
-            "Approve when the verdict is clean",
         ] {
             let body = step(&workflow, name);
             assert!(
@@ -784,20 +782,149 @@ mod tests {
         written
     }
 
+    fn run_approve_step(
+        comment_body: &str,
+        head: &str,
+        event_sha: &str,
+        reviews: &str,
+    ) -> (bool, String, String) {
+        let workflow = workflow();
+        let script = run_block(step(&workflow, "Approve when the verdict is clean"));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cola-codex-approve-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let runner_temp = dir.join("temp");
+        std::fs::create_dir_all(&runner_temp).unwrap();
+        std::fs::copy(parser_file(), runner_temp.join("codex-verdict.sh")).unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let gh = bin.join("gh");
+        let stub = r#"#!/bin/sh
+case "$1" in
+  pr) printf '%s\n' "$STUB_HEAD" ;;
+  api)
+    case "$*" in
+      *"-X POST"*) printf '%s\n' "$*" >> "$STUB_LOG"; printf '{"id":123}\n' ;;
+      *"/reviews?per_page=100"*) cat "$STUB_REVIEWS_FILE" ;;
+      *"/comments/"*) cat "$STUB_BODY_FILE" ;;
+      *) printf '[]\n' ;;
+    esac ;;
+esac
+"#;
+        std::fs::write(&gh, stub).unwrap();
+        let mut perms = std::fs::metadata(&gh).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gh, perms).unwrap();
+        let body_path = dir.join("body.md");
+        std::fs::write(&body_path, comment_body).unwrap();
+        let reviews_path = dir.join("reviews.json");
+        std::fs::write(&reviews_path, reviews).unwrap();
+        let log_path = dir.join("gh.log");
+        std::fs::write(&log_path, "").unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .env("PATH", path)
+            .env("RUNNER_TEMP", &runner_temp)
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env("PR", "1")
+            .env("COMMENT_ID", "7")
+            .env("REVIEWED_SHA", event_sha)
+            .env("STUB_HEAD", head)
+            .env("STUB_BODY_FILE", &body_path)
+            .env("STUB_REVIEWS_FILE", &reviews_path)
+            .env("STUB_LOG", &log_path)
+            .output()
+            .expect("bash runs");
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let _ = std::fs::remove_dir_all(&dir);
+        (out.status.success(), log, stderr)
+    }
+
+    #[test]
+    fn the_approve_step_approves_a_pass_review() {
+        let sha = "1111111111111111111111111111111111111111";
+        let body = format!("## Codex review\n\n_Reviewed commit: `{sha}`._\n\nCODEX_REVIEW_VERDICT: PASS\n");
+        let (ok, log, stderr) = run_approve_step(&body, sha, sha, "[]\n");
+        assert!(ok, "a PASS review must approve: {stderr}");
+        assert!(
+            log.contains("-X POST") && log.contains(&format!("commit_id={sha}")),
+            "approval must post on the reviewed commit: {log}"
+        );
+    }
+
+    #[test]
+    fn the_approve_step_is_idempotent_for_an_existing_approval() {
+        let sha = "1111111111111111111111111111111111111111";
+        let body = format!("## Codex review\n\n_Reviewed commit: `{sha}`._\n\nCODEX_REVIEW_VERDICT: PASS\n");
+        let reviews = format!(
+            "[{{\"id\":55,\"state\":\"APPROVED\",\"commit_id\":\"{sha}\",\"user\":{{\"login\":\"github-actions[bot]\"}}}}]\n"
+        );
+        let (ok, log, stderr) = run_approve_step(&body, sha, sha, &reviews);
+        assert!(ok, "an existing approval is success: {stderr}");
+        assert!(
+            log.trim().is_empty(),
+            "a head already approved by the bot must not post again: {log}"
+        );
+    }
+
+    #[test]
+    fn the_approve_step_rejects_a_fail_verdict() {
+        let sha = "1111111111111111111111111111111111111111";
+        let body = format!("## Codex review\n\n_Reviewed commit: `{sha}`._\n\nCODEX_REVIEW_VERDICT: FAIL\n");
+        let (ok, log, _) = run_approve_step(&body, sha, sha, "[]\n");
+        assert!(!ok, "a FAIL review must fail the check");
+        assert!(log.trim().is_empty(), "a FAIL review must not approve: {log}");
+    }
+
     #[test]
     fn the_head_review_guard_skips_a_reviewed_head() {
         let sha = "1111111111111111111111111111111111111111";
         let reviewed = format!(
             "[{{\"user\":{{\"login\":\"github-actions[bot]\"}},\"id\":7,\"body\":\"## Codex review\\n\\n_Reviewed commit: `{sha}`._\\n\\nCODEX_REVIEW_VERDICT: PASS\"}}]"
         );
+        let output = run_head_review_guard(&reviewed, sha);
         assert!(
-            run_head_review_guard(&reviewed, sha).contains("skip=true"),
+            output.contains("skip=true"),
             "a head with a posted Codex review must be skipped"
         );
         assert!(
-            run_head_review_guard(&reviewed, "2222222222222222222222222222222222222222")
-                .contains("skip=false"),
+            output.contains("comment_id=7"),
+            "the guard must hand the existing comment to the approval step: {output}"
+        );
+        let fresh = run_head_review_guard(&reviewed, "2222222222222222222222222222222222222222");
+        assert!(
+            fresh.contains("skip=false"),
             "a new head must run even when another head has a review"
+        );
+        assert!(
+            fresh.contains("comment_id=\n"),
+            "a fresh head must not reuse another head's comment: {fresh}"
+        );
+    }
+
+    #[test]
+    fn the_gate_reuses_a_posted_review_to_finish_approval() {
+        let workflow = workflow();
+        let write = step(&workflow, "Write the workflow scripts");
+        assert!(
+            !write.contains("if: steps.head_review.outputs.skip"),
+            "the verdict script must still be written so a skipped run can approve its existing review"
+        );
+        let approve = step(&workflow, "Approve when the verdict is clean");
+        assert!(
+            !approve.contains("if: steps.head_review.outputs.skip"),
+            "approval must run when the head guard skipped the re-review"
+        );
+        assert!(
+            approve
+                .contains("steps.review-comment.outputs.comment_id || steps.head_review.outputs.comment_id"),
+            "approval must fall back to the reviewed head's existing comment"
         );
     }
 

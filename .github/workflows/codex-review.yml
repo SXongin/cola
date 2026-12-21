@@ -174,10 +174,13 @@ jobs:
       GATE_MODEL: ${{ vars.GATE_MODEL || 'gpt-6-luna' }}
     steps:
       # A head gets one review. `edited` and `reopened` can fire on a head that
-      # already has a posted review; skipping here keeps body edits and reruns
-      # from spending another gate round on an unchanged diff. Only the bot's
-      # own comment with the exact posted prefix counts: a quoted marker in a
-      # human comment, or in another bot comment, must not suppress the gate.
+      # already has a posted review; skipping the model keeps body edits and
+      # reruns from spending another gate round on an unchanged diff. The
+      # approve step still runs against that existing comment, so cancelling a
+      # run after it posted PASS, or retrying a failed approval, can finish the
+      # approval without a new review. Only the bot's own comment with the
+      # exact posted prefix counts: a quoted marker in a human comment, or in
+      # another bot comment, must not suppress the gate.
       - name: Skip a head that already has a Codex review
         id: head_review
         env:
@@ -199,8 +202,10 @@ jobs:
           if [ -n "$existing" ]; then
             echo "::notice title=Codex review skipped::Head $REVIEWED_SHA already has Codex review comment $existing; an unchanged head is never re-reviewed."
             echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "comment_id=$existing" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "comment_id=" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Check out the reviewed head
@@ -223,7 +228,6 @@ jobs:
       # it; xtask extracts these heredocs and tests them (`cargo test -p xtask
       # codex_gate`), keeping one definition.
       - name: Write the workflow scripts
-        if: steps.head_review.outputs.skip != 'true'
         run: |
           cat > "$RUNNER_TEMP/codex-verdict.sh" <<'VERDICT_SH'
           # Shared verdict parsing for the Codex review gate (#530).
@@ -517,16 +521,17 @@ jobs:
             -F body=@comment.md --jq .id)
           echo "comment_id=$comment_id" >> "$GITHUB_OUTPUT"
 
-      # The approve step reads back exactly the comment posted above. A
-      # non-PASS verdict fails this step so `gh pr checks`'s red/green mirrors
+      # The approve step reads back exactly the comment posted above — or,
+      # when the head guard skipped a re-review, the existing comment the guard
+      # found — so a cancelled or retried run can still finish the approval.
+      # A non-PASS verdict fails this step so `gh pr checks`'s red/green mirrors
       # the verdict (#555), but posts no review event: GitHub Actions bots may
       # not request changes, because they cannot dismiss their own review and
       # would lock the PR. Approval remains the merge gate.
       - name: Approve when the verdict is clean
-        if: steps.head_review.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          COMMENT_ID: ${{ steps.review-comment.outputs.comment_id }}
+          COMMENT_ID: ${{ steps.review-comment.outputs.comment_id || steps.head_review.outputs.comment_id }}
           REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
@@ -545,6 +550,22 @@ jobs:
           if [ "$verdict" != "PASS" ]; then
             echo "::error title=Codex review::Verdict: ${verdict:-incomplete}; not approving. The findings are in this run's review comment."
             exit 1
+          fi
+          existing_approval=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" \
+            | jq -r --arg sha "$REVIEWED_SHA" --arg login "github-actions[bot]" '
+                flatten
+                | map(select(
+                    (.user.login == $login)
+                    and (.state == "APPROVED")
+                    and (.commit_id == $sha)
+                  ))
+                | first
+                | .id // empty
+              ')
+          if [ -n "$existing_approval" ]; then
+            echo "Head $REVIEWED_SHA already has an approving review $existing_approval; nothing to post."
+            exit 0
           fi
           # Pin the approval to the reviewed commit, so a push racing this call
           # cannot land an approval on a commit no review has seen.
