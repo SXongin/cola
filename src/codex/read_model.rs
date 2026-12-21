@@ -303,6 +303,15 @@ impl ThreadProjection {
         self.status
     }
 
+    /// Apply a fresh status learned from `thread/read` at the connection's
+    /// current receipt sequence; a later broadcast (higher sequence) wins.
+    pub(crate) fn apply_read_status(&mut self, status: Option<ThreadStatus>, seq: u64) {
+        if seq >= self.status_seq {
+            self.status = status;
+            self.status_seq = seq;
+        }
+    }
+
     /// Record a `thread/status/changed` broadcast for this thread from a
     /// direct feed (tests): it takes the next local sequence.
     #[cfg(test)]

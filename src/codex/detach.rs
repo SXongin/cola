@@ -7,13 +7,15 @@
 //! against a stale folded status broadcast before any unsubscribe.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use super::backend::{Projections, SubscriptionState};
+use super::error::{CodexError, Result as CodexResult};
 use super::read_model::{ThreadStatus, decode_thread_status};
-use super::threads::Threads;
+use super::threads::{Adoption, Threads};
 
 /// Bound the fresh `thread/read` that confirms idleness before an idle detach.
 const RELEASE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(500);
@@ -103,5 +105,113 @@ pub(crate) async fn confirm_idle(threads: &Threads, thread_id: &str) -> bool {
             );
             false
         }
+    }
+}
+
+pub(crate) async fn adopt_thread(
+    threads: &Threads,
+    thread_id: &str,
+    apply_settings: bool,
+) -> CodexResult<Adoption> {
+    if apply_settings {
+        threads.adopt(thread_id).await
+    } else {
+        threads.adopt_preserving_config(thread_id).await
+    }
+}
+
+fn restore_detached(cache: &Projections, thread_id: &str, apply_settings: bool) {
+    if !apply_settings {
+        cache.mark_detached(thread_id);
+    }
+}
+
+pub(crate) fn no_history_yet(projections: &Weak<Projections>, thread_id: &str, apply_settings: bool) {
+    if let Some(cache) = projections.upgrade() {
+        restore_detached(&cache, thread_id, apply_settings);
+        cache.clear_state(thread_id);
+        cache.clear_incomplete(thread_id);
+    }
+}
+
+pub(crate) fn adoption_failed(
+    projections: &Weak<Projections>,
+    thread_id: &str,
+    apply_settings: bool,
+    error: &CodexError,
+) {
+    tracing::warn!(thread = %thread_id, "could not adopt the codex thread: {error}");
+    if let Some(cache) = projections.upgrade() {
+        restore_detached(&cache, thread_id, apply_settings);
+        cache.forget(thread_id);
+    }
+}
+
+pub(crate) async fn wait_for_initial(projections: &Projections, thread_id: &str, bound: Duration) {
+    if !projections.is_adopting(thread_id) {
+        return;
+    }
+    let ready = projections.ready_signal(thread_id);
+    let _ = tokio::time::timeout(bound, async {
+        loop {
+            if !projections.is_adopting(thread_id) {
+                break;
+            }
+            ready.notified().await;
+        }
+    })
+    .await;
+    projections.mark_incomplete_if_adopting(thread_id);
+}
+
+pub(crate) async fn resync(
+    threads: &Threads,
+    projections: &Weak<Projections>,
+    thread_id: &str,
+    retry: Duration,
+) {
+    if let Some(projections) = projections.upgrade() {
+        projections.mark_incomplete(thread_id);
+    }
+    let boundary = threads.inbound_seq();
+    match threads.all_turns(thread_id).await {
+        Ok(turns) => {
+            if let Some(projections) = projections.upgrade() {
+                projections.resync(thread_id, &turns, boundary);
+                projections.set_state(thread_id, SubscriptionState::Live);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                thread = %thread_id,
+                "could not resync the codex projection from thread/turns/list: {error}"
+            );
+            if let Some(projections) = projections.upgrade() {
+                projections.mark_incomplete(thread_id);
+                projections.set_state(
+                    thread_id,
+                    SubscriptionState::PagingIncomplete {
+                        retry_at: Instant::now() + retry,
+                    },
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn apply_resumed_status(cache: &Projections, thread: &super::threads::Thread, seq: u64) {
+    if decode_thread_status(&thread.status) == Some(ThreadStatus::Active) {
+        cache.apply_read_status(&thread.id, Some(ThreadStatus::Active), seq);
+    }
+}
+
+pub(crate) fn neutral_session_input(directory: Option<&str>) -> crate::backend::types::CreateSessionInput {
+    crate::backend::types::CreateSessionInput {
+        id: None,
+        agent: None,
+        model: None,
+        location: directory.map(|directory| crate::backend::types::Location {
+            directory: directory.to_string(),
+        }),
     }
 }
