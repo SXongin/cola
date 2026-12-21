@@ -27,6 +27,7 @@ pub(crate) mod authorship;
 pub(crate) mod backend;
 pub(crate) mod capabilities;
 pub(crate) mod client;
+pub(crate) mod detach;
 pub(crate) mod diagnostics;
 pub(crate) mod discovery;
 mod elicitation;
