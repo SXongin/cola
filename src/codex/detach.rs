@@ -240,3 +240,14 @@ pub(crate) fn not_attached() -> crate::error::BridgeError {
 pub(crate) fn is_active_detached(projections: &Projections, thread_id: &str) -> bool {
     projections.is_detached(thread_id) && projections.observed_status(thread_id) == Some(ThreadStatus::Active)
 }
+
+pub(crate) fn thread_has_no_history(error: &CodexError, child_id: &str) -> bool {
+    matches!(
+        error,
+        CodexError::Rpc { code, detail, .. } if crate::codex::threads::is_no_rollout(*code, child_id, detail)
+    )
+}
+
+pub(crate) fn codable_thread_id(id: &str) -> bool {
+    !id.trim().is_empty()
+}
