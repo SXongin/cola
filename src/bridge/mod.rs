@@ -27,6 +27,7 @@ pub mod snapshot;
 pub mod span;
 pub(crate) mod store_writer;
 pub(crate) mod surfaces;
+pub mod sync;
 pub(crate) mod tasks;
 pub(crate) mod terminal;
 pub(crate) mod terminal_record;

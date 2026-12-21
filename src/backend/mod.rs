@@ -1322,6 +1322,7 @@ mod core_only_client {
                 agent: None,
                 model: None,
                 time: None,
+                originator: None,
             })
         }
 

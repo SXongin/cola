@@ -19,6 +19,7 @@ pub(crate) mod session;
 pub(crate) mod shell;
 pub(crate) mod skill;
 pub(crate) mod terminal;
+pub(crate) mod thread_row;
 pub(crate) mod tool_render;
 pub(crate) mod tool_view;
 pub(crate) mod turn_diff;

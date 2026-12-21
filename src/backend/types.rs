@@ -52,6 +52,11 @@ pub struct SessionListInfo {
     pub model: Option<serde_json::Value>,
     #[serde(default)]
     pub time: Option<SessionTime>,
+    /// The client-side originator recorded for a Codex thread (for example
+    /// `cola`, `Codex Desktop` or `codex-tui`); `None` when the backend has no
+    /// such fact. Display mapping lives in `bridge::display`.
+    #[serde(default)]
+    pub originator: Option<String>,
 }
 
 /// The structural filter a session-list read asks for. It carries only facts a
@@ -99,7 +104,7 @@ impl SessionListQuery {
         SessionList::new(sessions, truncated)
     }
 
-    fn matches(&self, session: &SessionListInfo) -> bool {
+    pub(crate) fn matches(&self, session: &SessionListInfo) -> bool {
         let parent_matches = match &self.parent {
             ParentFilter::Any => true,
             ParentFilter::RootsOnly => !session.is_child(),
@@ -395,6 +400,9 @@ pub struct SessionInfo {
     /// The session's server timestamps, when the backend reports them.
     #[serde(default)]
     pub time: Option<SessionTime>,
+    /// The originator recorded for a Codex thread, when the backend reports one.
+    #[serde(default)]
+    pub originator: Option<String>,
 }
 
 impl SessionInfo {
@@ -422,6 +430,7 @@ impl SessionInfo {
                 serde_json::Value::Object(value)
             }),
             time: self.time,
+            originator: self.originator,
         }
     }
 }
@@ -1663,6 +1672,7 @@ mod tests {
                 agent: None,
                 model: None,
                 time: None,
+                originator: None,
             }
         }
         let source = SessionList::new(
@@ -1712,6 +1722,7 @@ mod tests {
                 variant: Some("default".into()),
             }),
             time: None,
+            originator: None,
         };
         let row = info.into_list_info();
         assert_eq!(
@@ -1739,6 +1750,7 @@ mod tests {
                 updated: 2,
                 archived: None,
             }),
+            originator: None,
         };
         let row = info.into_list_info();
         assert_eq!(row.id, "ses_1");

@@ -275,6 +275,9 @@ pub struct MockBackend {
     /// Records every `prompt` call's text (the main dispatch and a Supplement
     /// go through the same submit, ADR-0056).
     pub prompt_calls: Arc<tokio::sync::Mutex<Vec<String>>>,
+    /// Records each `prompt` call's target session id (the adopted Codex
+    /// thread a follow notification routes the next prompt to).
+    pub prompt_sessions: Arc<tokio::sync::Mutex<Vec<String>>>,
     /// Records the number of images attached to each `prompt` call.
     pub prompt_files: Arc<tokio::sync::Mutex<Vec<usize>>>,
     /// Every prompt's attached file parts as `(mime, name, data_base64)`, in
@@ -376,6 +379,10 @@ pub struct MockBackend {
     /// The shared store served by `list_sessions` (for `/attach` and
     /// `/switch` tests).
     pub session_list: Vec<crate::backend::types::SessionListInfo>,
+    /// Optional per-call list snapshots consumed before `session_list` falls
+    /// back; a sequence fixture for polls that must observe a changing store.
+    pub session_list_sequence:
+        Arc<tokio::sync::Mutex<std::collections::VecDeque<Vec<crate::backend::types::SessionListInfo>>>>,
     /// Per-session single-read rows served by `session_info`, for exact-id
     /// resolution outside the (possibly truncated) list.
     pub session_infos: std::collections::HashMap<String, crate::backend::types::SessionListInfo>,
@@ -552,6 +559,9 @@ pub struct MockBackend {
     /// script a shell the runtime reports ended/missing, or a child session it
     /// reports inactive. Empty by default — no evidence, exactly like V1.
     pub task_runtime: Arc<std::sync::Mutex<crate::backend::TaskRuntime>>,
+    /// The active client kind served by `Backend::client_kind`; tests that
+    /// exercise Codex-only surfaces select `Codex`.
+    pub client_kind: crate::config::ClientKind,
     /// The client's capability declaration (ADR-0106). The V2-shaped full
     /// surface by default — the client every card test drives — with the two
     /// task-surface scenarios folded in by [`Self::without_task_surface`] and
@@ -763,6 +773,7 @@ impl MockBackend {
             fail_interrupt_count: std::sync::atomic::AtomicUsize::new(0).into(),
             fail_interrupt_message: None,
             prompt_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            prompt_sessions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             prompt_files: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             prompt_file_parts: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             prompt_skills: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -791,7 +802,9 @@ impl MockBackend {
             stale_session_404: false,
             session_parents: std::collections::HashMap::new(),
             fail_session_info_count: std::sync::atomic::AtomicUsize::new(0).into(),
+            client_kind: crate::config::ClientKind::Opencode,
             session_list: Vec::new(),
+            session_list_sequence: Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::new())),
             session_infos: std::collections::HashMap::new(),
             session_info_required_directories: std::collections::HashMap::new(),
             session_list_truncated: false,
@@ -1141,6 +1154,13 @@ impl MockBackend {
     /// scopes — a client shape other than OpenCode's provider tree.
     pub(crate) fn with_model_surface(&mut self, surface: crate::backend::types::ModelSurface) -> &mut Self {
         self.model_surface = Some(surface);
+        self
+    }
+
+    /// Scenario: the active client kind is `kind` (the `/sync` command is
+    /// Codex-only).
+    pub(crate) fn with_client_kind(&mut self, kind: crate::config::ClientKind) -> &mut Self {
+        self.client_kind = kind;
         self
     }
 

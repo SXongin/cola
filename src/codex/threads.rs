@@ -35,7 +35,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::backend::types::{SessionListInfo, SessionTime};
+use crate::backend::types::{SessionList, SessionListInfo, SessionListQuery, SessionTime};
 use crate::config::{ApprovalPolicy, ReasoningSummary, SandboxMode};
 
 use super::error::{CodexError, Result};
@@ -56,6 +56,10 @@ const EVENT_CAPACITY: usize = 1024;
 /// Matched together with the code and this thread's id, never on the phrase
 /// alone.
 const NO_ROLLOUT: &str = "no rollout found for thread id ";
+
+/// Safety cap for a bounded recent-list read when the server keeps handing
+/// out cursors without filling the requested window.
+const RECENT_LIST_MAX_PAGES: usize = 100;
 
 /// The most `thread/list` pages the child-absence probe will scan. The probe
 /// runs only after a failed child read (not on every reconcile), stops at the
@@ -104,6 +108,10 @@ pub(crate) struct Thread {
     pub(crate) created_at: i64,
     #[serde(default)]
     pub(crate) updated_at: i64,
+    /// Originator recorded when the thread was created (0.166 wire field);
+    /// null on older threads.
+    #[serde(default)]
+    pub(crate) originator: Option<String>,
     #[serde(default)]
     pub(crate) source: Value,
     #[serde(default)]
@@ -144,9 +152,15 @@ impl Thread {
             agent: None,
             model: None,
             time: Some(SessionTime {
-                created: self.created_at,
-                updated: self.updated_at,
+                created: self.created_at.saturating_mul(1000),
+                updated: self.updated_at.saturating_mul(1000),
                 archived: None,
+            }),
+            originator: self.originator.clone().or_else(|| {
+                self.source
+                    .as_str()
+                    .filter(|source| !source.is_empty())
+                    .map(str::to_string)
             }),
         }
     }
@@ -457,14 +471,6 @@ impl Threads {
         })
     }
 
-    /// Every thread the server lists, with no cwd filter. Codex emulates the
-    /// neutral query's parent/directory/limit filters locally after this read
-    /// (spec #1429): `thread/list` only carries the interactive source kinds
-    /// and cursor here, never structural query parameters.
-    pub(crate) async fn list_all_any(&self) -> Result<Vec<SessionListInfo>> {
-        self.list_all_page(None).await
-    }
-
     /// Whether the server still holds `thread_id` at all — any source kind.
     /// This is the definitive absence [`crate::backend::ChildEvidence::Gone`]
     /// needs: a child thread is excluded from the interactive session list, so
@@ -497,7 +503,50 @@ impl Threads {
         })
     }
 
-    async fn list_all_page(&self, cwd: Option<&str>) -> Result<Vec<SessionListInfo>> {
+    /// A bounded recent-list read: walk pages (never asking `thread/list` for
+    /// unsupported filters) until the window is full or the store ends, then
+    /// apply the structural query locally.  The safety page cap mirrors the
+    /// other backends and reports a truncated read rather than walking forever.
+    pub(crate) async fn list_recent(&self, query: &SessionListQuery) -> Result<SessionList> {
+        let cap = query.limit.unwrap_or(200);
+        let mut sessions = Vec::with_capacity(cap.min(200));
+        let mut cursor: Option<String> = None;
+        let mut seen = HashSet::new();
+        for _ in 0..RECENT_LIST_MAX_PAGES {
+            let page = self.list_page(None, cursor.as_deref(), None).await?;
+            let next = page.next_cursor;
+            let mut more_matches = false;
+            for row in page.sessions {
+                if !query.matches(&row) {
+                    continue;
+                }
+                if sessions.len() < cap {
+                    sessions.push(row);
+                } else {
+                    more_matches = true;
+                    break;
+                }
+            }
+            if sessions.len() == cap {
+                return Ok(SessionList::new(sessions, next.is_some() || more_matches));
+            }
+            match next {
+                None => return Ok(SessionList::new(sessions, false)),
+                Some(next) => {
+                    if !seen.insert(next.clone()) {
+                        return Err(CodexError::Protocol {
+                            method: "thread/list".to_string(),
+                            detail: format!("the server repeated pagination cursor `{next}`"),
+                        });
+                    }
+                    cursor = Some(next);
+                }
+            }
+        }
+        Ok(SessionList::new(sessions, true))
+    }
+
+    pub(crate) async fn list_all_page(&self, cwd: Option<&str>) -> Result<Vec<SessionListInfo>> {
         let mut sessions = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen = HashSet::new();
@@ -1175,7 +1224,7 @@ mod tests {
         assert_eq!(sessions[3].directory, "/work/cola");
         assert_eq!(
             sessions[0].time.as_ref().map(|time| time.updated),
-            Some(1_700_000_000)
+            Some(1_700_000_000_000)
         );
         assert_eq!(server.list_calls(), 3, "6 threads at 2 per page is 3 calls");
 
@@ -1199,12 +1248,10 @@ mod tests {
         use crate::backend::types::{ParentFilter, SessionListQuery};
 
         let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
-        server.seed_thread(ScriptedThread::adopted(
-            "thread-a",
-            "session-a",
-            "/work/cola",
-            "root a",
-        ));
+        server.seed_thread(
+            ScriptedThread::adopted("thread-a", "session-a", "/work/cola", "root a")
+                .with_originator("Codex Desktop"),
+        );
         let mut child = ScriptedThread::adopted("thread-child", "session-child", "/work/cola", "child");
         child.parent_thread_id = Some("thread-a".to_string());
         server.seed_thread(child);
@@ -1237,6 +1284,16 @@ mod tests {
         .expect("roots list");
         assert_eq!(ids(&roots), ["thread-a", "thread-b", "thread-c"]);
         assert!(!roots.truncated);
+        assert_eq!(
+            roots.sessions[0].originator.as_deref(),
+            Some("Codex Desktop"),
+            "thread/list carries the wire originator onto the neutral row"
+        );
+        assert_eq!(
+            roots.sessions[0].time.as_ref().map(|time| time.updated),
+            Some(1_700_000_000_000),
+            "thread timestamps normalize from seconds to milliseconds"
+        );
 
         let children = Backend::list_sessions(
             &client,

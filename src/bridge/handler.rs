@@ -1889,10 +1889,12 @@ impl App {
         let perm_handles = self.flow_handles();
         let question_handles = self.flow_handles();
         let external_handles = self.flow_handles();
+        let sync_handles = self.flow_handles();
         let poll_handles = self.flow_handles();
         let perm_app = Arc::clone(&self);
         let question_app = Arc::clone(&self);
         let external_app = Arc::clone(&self);
+        let sync_app = Arc::clone(&self);
         let ws_task = tokio::spawn(async move {
             let sink: Arc<dyn crate::bridge::EventSink> = ws;
             if let Err(e) = feishu::ws::event_loop(&sink, &ws_feishu, &ws_state).await {
@@ -1922,6 +1924,14 @@ impl App {
                 tracing::error!("External message poller: {}", e);
             }
         });
+        // Followed Codex threads: poll the bounded recent window for new
+        // Desktop/CLI threads and notify once. No-op on other clients and when
+        // no conversation is following.
+        let sync_task = tokio::spawn(async move {
+            if let Err(e) = sync_app.sync.poll_loop(&sync_handles).await {
+                tracing::error!("Codex follow poller: {}", e);
+            }
+        });
         // The OpenCode server cola attaches to is managed by another tool that
         // can restart it (new pid/port/password). Re-detect a changed server so
         // cola reconnects instead of 502ing against the dead port forever.
@@ -1933,7 +1943,14 @@ impl App {
         let shutdown_handles = self.flow_handles();
         tokio::select! {
             joined = async {
-                tokio::try_join!(ws_task, perm_task, question_task, external_task, reconnect_task)
+                tokio::try_join!(
+                    ws_task,
+                    perm_task,
+                    question_task,
+                    external_task,
+                    sync_task,
+                    reconnect_task
+                )
             } => {
                 joined?;
             }

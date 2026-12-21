@@ -1,0 +1,412 @@
+//! `/sync` Codex thread discovery and `/sync follow` notifications (#1441).
+
+use std::sync::Arc;
+
+use crate::backend::types::SessionListInfo;
+use crate::bridge::test_support::*;
+use crate::config::{ClientKind, ThreadKey};
+
+const COLA: &str = "111111aa-1111-4111-8111-111111111111";
+const DESKTOP: &str = "222222bb-2222-4222-8222-222222222222";
+const CLI: &str = "333333cc-3333-4333-8333-333333333333";
+const OTHER_COLA: &str = "444444dd-4444-4444-8444-444444444444";
+
+fn codex_backend() -> MockBackend {
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_client_kind(ClientKind::Codex);
+    backend
+}
+
+fn codex_thread(id: &str, title: &str, directory: &str, updated: i64, originator: &str) -> SessionListInfo {
+    let mut row = list_session(id, title, directory, updated);
+    row.originator = Some(originator.to_string());
+    row
+}
+
+fn lobby_key() -> ThreadKey {
+    ThreadKey::new("chat_1".into(), "chat_1".into())
+}
+
+fn sync_cards(cards: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    cards
+        .into_iter()
+        .filter(|card| card_header(card).contains("发现新的 Codex 会话"))
+        .collect()
+}
+
+async fn seed_active(app: &Arc<App>, session_id: &str, directory: &str) {
+    seed_session(app, session_id, directory).await;
+}
+
+/// `/sync` lists the mapped project's recent Codex threads with title,
+/// directory, short id, originator and last activity; clicking 接管 maps the
+/// thread and the next Feishu prompt targets it.
+#[tokio::test]
+async fn sync_card_shows_codex_originator_and_id_and_adopts_next_prompt() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-card-work");
+    let other = fixture_dir("sync-card-other");
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![
+        codex_thread(COLA, "旧会话", &work, now - 300_000, "cola"),
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 120_000, "Codex Desktop"),
+        codex_thread(CLI, "终端任务", &other, now - 60_000, "codex-tui"),
+    ]);
+    let queries = backend.session_list_queries.clone();
+    let prompts = backend.prompt_sessions.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_active(&app, COLA, &work).await;
+
+    send_command(&app, "/sync", "m_sync").await;
+    let card = platform
+        .replied_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("/sync replies with the discovery card");
+    let text = card_text(&card);
+    assert!(text.contains("桌面新任务"), "title shown: {text}");
+    assert!(text.contains(&work), "directory shown: {text}");
+    assert!(text.contains("222222b"), "short thread id shown: {text}");
+    assert!(text.contains("Desktop"), "originator shown: {text}");
+    assert!(text.contains("2m"), "last activity shown: {text}");
+    assert!(
+        !text.contains("终端任务"),
+        "directory scope hides other directories: {text}"
+    );
+    let queries = queries.lock().await.clone();
+    assert!(
+        queries.iter().any(|query| {
+            query.parent == crate::backend::types::ParentFilter::RootsOnly
+                && query.directory.as_deref() == Some(work.as_str())
+                && query.limit == Some(crate::feishu::card::list_notice::RECENT_SESSION_WINDOW)
+        }),
+        "the card uses the bounded recent query: {queries:?}"
+    );
+
+    let value = click_value(&card, "adopt", Some(DESKTOP));
+    app.host_action_on_message(value, "om_sync_card")
+        .await
+        .expect("adopt answers the click");
+    let key = lobby_key();
+    assert_eq!(
+        app.sessions
+            .lock()
+            .await
+            .get_active(&key)
+            .expect("thread mapped")
+            .session_id,
+        DESKTOP
+    );
+
+    app.handle_message(incoming(
+        "m_after_sync".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "继续这个任务".into(),
+        None,
+    ))
+    .await;
+    wait_for(
+        "the next Feishu prompt targets the adopted Codex thread",
+        || async {
+            prompts
+                .lock()
+                .await
+                .iter()
+                .any(|session| session == DESKTOP)
+                .then_some(())
+        },
+    )
+    .await;
+}
+
+/// Existing `/switch` cards carry the same Codex originator/id/activity fields
+/// while keeping the bounded recent query (#1437).
+#[tokio::test]
+async fn switch_card_carries_codex_originator_and_short_id() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-switch-work");
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![
+        codex_thread(COLA, "旧会话", &work, now - 300_000, "cola"),
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 120_000, "Codex Desktop"),
+    ]);
+    let queries = backend.session_list_queries.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_active(&app, COLA, &work).await;
+
+    send_command(&app, "/switch", "m_switch").await;
+    let card = platform
+        .replied_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("/switch replies with its card");
+    let text = card_text(&card);
+    assert!(text.contains("桌面新任务"), "title shown: {text}");
+    assert!(text.contains("222222b"), "short id shown: {text}");
+    assert!(text.contains("Desktop"), "originator shown: {text}");
+    assert!(text.contains("2m"), "last activity shown: {text}");
+    assert!(text.contains("Cola"), "cola-created originator shown: {text}");
+    let queries = queries.lock().await.clone();
+    assert!(
+        queries.iter().all(|query| {
+            query.limit == Some(crate::feishu::card::list_notice::RECENT_SESSION_WINDOW)
+                && query.directory.as_deref() == Some(work.as_str())
+        }),
+        "the switch card still reads the bounded recent window: {queries:?}"
+    );
+}
+
+/// `/sync follow` baselines the project directory, notifies once for a new
+/// Desktop/CLI thread across repeated polls and a restart, and leaves the
+/// Active Session unchanged until the adopt button is clicked.
+#[tokio::test]
+async fn sync_follow_notifies_once_across_polls_restart_and_adopts_only_on_click() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let cfg = test_config(&session_file);
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-follow-work");
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![codex_thread(COLA, "旧会话", &work, now - 600_000, "cola")]);
+    backend.given_session_info(codex_thread(
+        DESKTOP,
+        "桌面新任务",
+        &work,
+        now - 30_000,
+        "Codex Desktop",
+    ));
+    let snapshots = backend.session_list_sequence.clone();
+    let prompts = backend.prompt_sessions.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_active(&app, COLA, &work).await;
+    let key = lobby_key();
+
+    send_command(&app, "/sync follow", "m_follow").await;
+    let replies = platform.texts().await;
+    assert!(
+        replies
+            .iter()
+            .any(|text| text.contains("已开启") && text.contains(&work)),
+        "enabling follow names the directory: {replies:?}"
+    );
+
+    snapshots.lock().await.push_back(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    app.sync.poll_once(&app.flow_handles()).await;
+    let cards = sync_cards(platform.sent_cards().await);
+    assert_eq!(cards.len(), 1, "one notification for the new thread");
+    let notice = &cards[0];
+    let text = card_text(notice);
+    assert!(text.contains("桌面新任务"), "title in notification: {text}");
+    assert!(text.contains("Desktop"), "originator in notification: {text}");
+    assert!(text.contains("222222b"), "short id in notification: {text}");
+    assert!(
+        card_buttons(notice)
+            .iter()
+            .any(|button| button["value"]["op"] == "adopt" && button["value"]["session_id"] == DESKTOP),
+        "the notification carries one adopt action: {notice}"
+    );
+    assert_eq!(
+        app.sessions.lock().await.get_active(&key).unwrap().session_id,
+        COLA,
+        "a notification never replaces the Active Session without a click"
+    );
+
+    snapshots.lock().await.push_back(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    app.sync.poll_once(&app.flow_handles()).await;
+    assert_eq!(
+        sync_cards(platform.sent_cards().await).len(),
+        1,
+        "a repeated poll does not notify again"
+    );
+
+    // Restart against the same state directory: the persisted seen set keeps
+    // the already-notified thread silent.
+    let cfg2 = test_config(&session_file);
+    let mut backend2 = codex_backend();
+    backend2.given_sessions(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    let (restarted, restarted_platform) = build_app(cfg2, backend2).await;
+    restarted.sync.poll_once(&restarted.flow_handles()).await;
+    assert!(
+        sync_cards(restarted_platform.sent_cards().await).is_empty(),
+        "restart does not repeat the notification"
+    );
+    assert_eq!(
+        restarted
+            .sessions
+            .lock()
+            .await
+            .get_active(&key)
+            .unwrap()
+            .session_id,
+        COLA,
+        "the restarted process keeps the Active Session too"
+    );
+
+    let value = click_value(notice, "adopt", Some(DESKTOP));
+    app.host_action_on_message(value, "om_follow_notice")
+        .await
+        .expect("the adopt click answers");
+    assert_eq!(
+        app.sessions.lock().await.get_active(&key).unwrap().session_id,
+        DESKTOP,
+        "clicking adopt maps the new thread"
+    );
+    app.handle_message(incoming(
+        "m_follow_prompt".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "接着做".into(),
+        None,
+    ))
+    .await;
+    wait_for("the next Feishu prompt targets the followed thread", || async {
+        prompts
+            .lock()
+            .await
+            .iter()
+            .any(|session| session == DESKTOP)
+            .then_some(())
+    })
+    .await;
+}
+
+/// `/sync off` stops notifications; repeated rows/pages and Cola-created
+/// threads never produce a notification.
+#[tokio::test]
+async fn sync_off_stops_notifications_and_duplicate_pages_do_not_notify_twice() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-off-work");
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![codex_thread(COLA, "旧会话", &work, now - 600_000, "cola")]);
+    let snapshots = backend.session_list_sequence.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_active(&app, COLA, &work).await;
+
+    send_command(&app, "/sync follow", "m_follow").await;
+    snapshots.lock().await.push_back(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(OTHER_COLA, "新建的 Cola 会话", &work, now - 20_000, "cola"),
+    ]);
+    app.sync.poll_once(&app.flow_handles()).await;
+    let cards = sync_cards(platform.sent_cards().await);
+    assert_eq!(
+        cards.len(),
+        1,
+        "duplicate rows and Cola threads notify only the Desktop thread once"
+    );
+    assert!(
+        !card_text(&cards[0]).contains("新建的 Cola 会话"),
+        "a Cola-created thread is not an external notification"
+    );
+
+    send_command(&app, "/sync off", "m_off").await;
+    let replies = platform.texts().await;
+    assert!(
+        replies
+            .iter()
+            .any(|text| text.contains("已关闭 Codex 新会话跟随")),
+        "/sync off confirms: {replies:?}"
+    );
+    assert!(app.sync.status(&lobby_key()).is_none(), "following is disabled");
+
+    snapshots.lock().await.push_back(vec![
+        codex_thread(CLI, "终端任务", &work, now - 10_000, "codex-tui"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    app.sync.poll_once(&app.flow_handles()).await;
+    assert_eq!(
+        sync_cards(platform.sent_cards().await).len(),
+        1,
+        "no notification arrives after /sync off"
+    );
+}
+
+/// The background poll loop runs on its injected cadence and delivers the same
+/// single notification a direct pass does.
+#[tokio::test]
+async fn sync_follow_background_loop_polls_and_notifies_once() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-loop-work");
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![codex_thread(COLA, "旧会话", &work, now - 600_000, "cola")]);
+    let snapshots = backend.session_list_sequence.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_active(&app, COLA, &work).await;
+    send_command(&app, "/sync follow", "m_follow").await;
+    snapshots.lock().await.push_back(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    app.sync
+        .poll_interval_ms
+        .store(10, std::sync::atomic::Ordering::Relaxed);
+    let sync = Arc::clone(&app.sync);
+    let handles = app.flow_handles();
+    let task = tokio::spawn(async move {
+        let _ = sync.poll_loop(&handles).await;
+    });
+    wait_for("the background follow loop notifies", || async {
+        (!platform.sent_cards().await.is_empty()).then_some(())
+    })
+    .await;
+    task.abort();
+    assert_eq!(
+        sync_cards(platform.sent_cards().await).len(),
+        1,
+        "the background loop notifies once"
+    );
+}
+
+/// `/sync` is a Codex-client surface and reports itself unavailable on another
+/// Agent Client without touching the session list.
+#[tokio::test]
+async fn sync_is_unavailable_on_a_non_codex_client() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    let calls = backend.list_sessions_calls.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+
+    send_command(&app, "/sync", "m_sync").await;
+    let texts = platform.texts().await;
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("/sync") && text.contains("不可用")),
+        "the refusal names the command and its unavailable state: {texts:?}"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no session-list read runs for an unsupported client"
+    );
+}

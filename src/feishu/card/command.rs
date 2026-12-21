@@ -193,6 +193,7 @@ fn run_child_row(
             updated: at,
             archived: None,
         }),
+        originator: None,
     }
 }
 

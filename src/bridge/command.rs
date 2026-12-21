@@ -37,6 +37,9 @@ pub enum Command {
     /// Session management (`/switch ...`): match, forget, adopt, or the
     /// interactive card. Absorbed the old `/attach` and `/forget`.
     Switch(SwitchAction),
+    /// Codex external-thread discovery (`/sync ...`): the recent-thread card,
+    /// following the current directory for new Desktop/CLI threads, or off.
+    Sync(SyncAction),
     /// Child-session family (`/sub ...`, spec #344): the Active Session's
     /// direct child sessions — the read-only list, or the explicit takeover of
     /// one of them into this chat.
@@ -216,12 +219,16 @@ impl Command {
     ///   main conversation cannot do it: its `forget` unmaps its own key.
     /// - Every other command passes.
     pub(crate) fn topic_rejection(&self, has_session: bool) -> Option<&'static str> {
-        // The one `/switch` form that is NOT a selection: `forget` drops the
-        // mapping and leaves the server session alone, so a bound topic may
-        // always run it (#997). Stated ahead of the table so the exception is
-        // visible, and so a future `SwitchAction` variant is refused by
-        // default rather than silently allowed.
-        if matches!(self, Command::Switch(SwitchAction::Forget)) {
+        // Forms that are NOT session selection: `/switch forget` drops the
+        // mapping and leaves the server session alone (#997); `/sync
+        // follow`/`off` only toggle or stop notifications and never map a
+        // session. A bound topic may always run them. Stated ahead of the table
+        // so the exception is visible, and a future `SwitchAction`/`SyncAction`
+        // variant is refused by default rather than silently allowed.
+        if matches!(
+            self,
+            Command::Switch(SwitchAction::Forget) | Command::Sync(SyncAction::Follow | SyncAction::Off)
+        ) {
             return None;
         }
         match self {
@@ -231,6 +238,7 @@ impl Command {
             | Command::DirCard
             | Command::DirClean { .. }
             | Command::Switch(_)
+            | Command::Sync(_)
             | Command::Sub(SubAction::Attach { .. })
             | Command::New(_)
             | Command::NewWorktree { .. }
@@ -318,6 +326,8 @@ pub enum SwitchAction {
     Attach { query: String, force: bool },
 }
 
+pub use crate::bridge::sync::SyncAction;
+
 /// What `/sub` should do (spec #344): the read-only view of the Active
 /// Session's direct children and the explicit takeover of one of them.
 #[derive(Debug, Clone, PartialEq)]
@@ -340,6 +350,37 @@ pub enum AutoAcceptAction {
     Status,
     /// `on` / `off` — switch the flag.
     Set(bool),
+}
+
+/// Parse the `/switch` argument grammar (card, forget, force attach, match).
+fn parse_switch_command(arg: Option<&str>) -> Option<Command> {
+    match arg {
+        // `/switch` (no args) — the interactive session card.
+        None => Some(Command::Switch(SwitchAction::Card)),
+        Some(a) => {
+            let mut words: Vec<&str> = Vec::new();
+            let mut force = false;
+            for w in a.split_whitespace() {
+                if w == "--force" {
+                    force = true;
+                } else {
+                    words.push(w);
+                }
+            }
+            // `/switch forget` — the old `/forget`.
+            if words.first().map(|w| w.to_lowercase()) == Some("forget".into()) && words.len() == 1 {
+                return Some(Command::Switch(SwitchAction::Forget));
+            }
+            let query = words.join(" ");
+            if query.is_empty() {
+                Some(Command::Switch(SwitchAction::Card))
+            } else if force {
+                Some(Command::Switch(SwitchAction::Attach { query, force }))
+            } else {
+                Some(Command::Switch(SwitchAction::Match(query)))
+            }
+        }
+    }
 }
 
 /// Parse a command from message text. A `/`-leading message is a slash command;
@@ -374,33 +415,9 @@ pub fn parse_command(text: &str) -> Option<Command> {
         // Commands that need an arg show their own help when the arg is missing,
         // instead of silently becoming an AI prompt.
         "/dir" => Some(parse_dir_command(arg)),
-        "/switch" => match arg {
-            // `/switch` (no args) — the interactive session card.
-            None => Some(Command::Switch(SwitchAction::Card)),
-            Some(a) => {
-                let mut words: Vec<&str> = Vec::new();
-                let mut force = false;
-                for w in a.split_whitespace() {
-                    if w == "--force" {
-                        force = true;
-                    } else {
-                        words.push(w);
-                    }
-                }
-                // `/switch forget` — the old `/forget`.
-                if words.first().map(|w| w.to_lowercase()) == Some("forget".into()) && words.len() == 1 {
-                    return Some(Command::Switch(SwitchAction::Forget));
-                }
-                let query = words.join(" ");
-                if query.is_empty() {
-                    Some(Command::Switch(SwitchAction::Card))
-                } else if force {
-                    Some(Command::Switch(SwitchAction::Attach { query, force }))
-                } else {
-                    Some(Command::Switch(SwitchAction::Match(query)))
-                }
-            }
-        },
+        "/switch" => parse_switch_command(arg),
+        // `/sync [follow|off]` — Codex thread discovery and follow.
+        "/sync" => Some(crate::bridge::sync::parse_sync_command(arg)),
         // `/sub [list [keyword]]` / `/sub attach <query> [--force]` — the
         // Active Session's direct children, read-only or taken over (spec
         // #344). The grammar is exactly the sanctioned forms: no-arg, `list`,
@@ -855,6 +872,9 @@ pub fn help_text() -> String {
 `/switch <kw>` · Switch to a session by name/dir/id (adopts foreign ones)
 `/switch <id> [--force]` · Take over a session by id/title
 `/switch forget` · Un-map this chat's session (server session stays)
+`/sync` · Codex thread discovery card: recent threads with originator / short id / last activity
+`/sync follow` · Toggle following new Desktop/CLI Codex threads in the current project directory (notifies once with an adopt button)
+`/sync off` · Stop Codex thread-follow notifications
 `/sub [list [kw]]` · Child sessions of the current session, read-only (运行中/空闲)
 `/sub attach <id|title> [--force]` · Take over one of the current session's direct child sessions into this chat
 `/new [name]` · Declare a new session in the current project (created by the next message; no session → default dir)
@@ -903,6 +923,9 @@ pub fn command_help(name: &str) -> Option<String> {
         }
         "switch" => {
             "/switch [action]\nSession management card and text forms.\n- `/switch` (no arg) — interactive session card (browse / search / adopt / new)\n- `/switch <keyword>` — switch by title/directory/id; the current chat's sessions win, otherwise a unique global match is adopted. Ambiguous keywords list candidates; no match opens the card pre-filtered by the keyword.\n- `/switch <id|title> [--force]` — take over a session (exact id → id-prefix → title; the card's short hash works too; reject if owned by another chat unless `--force`, or use the card's 强制接管 button)\n- `/switch forget` — un-map this chat's session (server session stays); this is the one `/switch` form a bound topic accepts, because it unbinds instead of selecting\nExamples: `/switch backend`, `/switch ses_abc --force`"
+        }
+        "sync" => {
+            "/sync [follow|off]\nDiscover and follow Codex threads created in ChatGPT Desktop or the Codex CLI.\n- `/sync` — open the recent-thread card scoped to the current project directory (use the card's 全部 toggle to widen); each row carries title, directory, short thread id, originator and last activity, and its 接管 button adopts the thread into this chat.\n- `/sync follow` — toggle following new Desktop/CLI threads in the current project directory (or the chat's default directory). Enabling records a baseline; each new thread notified once with an adopt button, across polls and restarts. Following never changes the Active Session — only a click or a switch command adopts.\n- `/sync off` — stop follow notifications.\nOnly available on a Codex client.\nExamples: `/sync`, `/sync follow`, `/sync off`"
         }
         "sub" => {
             "/sub [list [keyword]] | /sub attach <id|id-prefix|title> [--force]\nShow the child sessions of the current Active Session, read-only: each row carries the child's title, id tail, agent, last activity and live run state (运行中 when Busy/Retry, 空闲 when Idle — one status read per listed row). The view is scoped to THIS session: children of other sessions never appear, and only direct children are listed (no nested descendants, no transcripts).\n- `/sub` / `/sub list` — the child-session card\n- `/sub list <keyword>` — the same card pre-filtered (title/directory/id, whitespace-token AND)\n- `/sub attach <id|id-prefix|title> [--force]` — take over one of the current session's DIRECT children into this chat (the child becomes the Active Session and the takeover confirms in ONE text line carrying its status — no card; pending permissions/questions surface as their own cards). The query resolves like `/switch` (exact id → unique id-prefix → title substring) but only among this session's direct children: an unknown or ambiguous query is reported, and a session that is not a direct child is refused. If the child is mapped to another chat, the owner is named and it is refused unless `--force` (which steals the mapping). Taking over a running child is allowed and the line shows its live state; re-running it for the already-active child changes nothing. The parent stays mapped — `/switch` switches back to it.\nThe card's search box and pagination keep the active keyword/page through every rebuild (six rows per page, ADR-0052). Without an Active Session (a fresh chat, or a Pending Session declared by `/new`/`/dir`/`/topic`) the card opens with a plain empty state.\nExamples: `/sub`, `/sub list 渲染`, `/sub attach 1a2b3c4`, `/sub attach 渲染 --force`"
@@ -1809,6 +1832,9 @@ pub(crate) async fn handle_command(
         }
         Command::Switch(action) => {
             handle_switch_action(handles, &thread_key, action, message_id, kind).await?;
+        }
+        Command::Sync(action) => {
+            crate::bridge::sync::handle_sync_action(handles, &thread_key, action, message_id).await?;
         }
         Command::Sub(action) => match action {
             SubAction::List(keyword) => {
@@ -3466,6 +3492,7 @@ fn sub_attach_children(
                 updated: at,
                 archived: None,
             }),
+            originator: None,
         });
     }
     children
@@ -3956,6 +3983,7 @@ mod tests {
             agent: None,
             model: None,
             time: None,
+            originator: None,
         }
     }
 
@@ -4148,6 +4176,20 @@ mod tests {
         assert_eq!(
             parse_command("/switch forget"),
             Some(Command::Switch(SwitchAction::Forget))
+        );
+    }
+
+    #[test]
+    fn parse_sync_forms() {
+        assert_eq!(parse_command("/sync"), Some(Command::Sync(SyncAction::Card)));
+        assert_eq!(
+            parse_command("/sync follow"),
+            Some(Command::Sync(SyncAction::Follow))
+        );
+        assert_eq!(parse_command("/SYNC OFF"), Some(Command::Sync(SyncAction::Off)));
+        assert_eq!(
+            parse_command("/sync unknown"),
+            Some(Command::Help(Some("sync".into())))
         );
     }
 
@@ -4932,6 +4974,8 @@ mod tests {
             "the command index lists `/mcp`: {}",
             help_text()
         );
+        assert!(command_help("sync").unwrap().contains("/sync follow"));
+        assert!(help_text().contains("/sync follow"));
         assert!(command_help("sub").unwrap().contains("/sub list"));
         assert!(
             command_help("sub").unwrap().contains("/sub attach"),

@@ -225,6 +225,11 @@ impl StateLayout {
         self.state_dir.join("authored_turns.json")
     }
 
+    /// The `/sync follow` baselines and delivered-thread records.
+    pub(crate) fn codex_sync_follows(&self) -> PathBuf {
+        self.state_dir.join("codex_sync_follows.json")
+    }
+
     // ---- Process-owned files: under `~/.cola` ----
 
     /// The default append log (`~/.cola/cola.log`); `--log-file` overrides it.

@@ -33,6 +33,56 @@ pub(crate) fn dir_basename(dir: &str) -> String {
         .unwrap_or_else(|| dir.to_string())
 }
 
+/// Which client created a Codex thread, from the thread's wire `originator`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OriginatorClass {
+    Cola,
+    Desktop,
+    Cli,
+    Other,
+}
+
+/// Classify a Codex thread originator (`cola`, `Codex Desktop`, `codex-tui`, …)
+/// into the user-facing originator classes. Unknown strings stay Other so the
+/// caller can still display the raw value instead of inventing a source.
+pub(crate) fn classify_originator(originator: &str) -> OriginatorClass {
+    let raw = originator.trim();
+    if raw.is_empty() {
+        return OriginatorClass::Other;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower == "cola" {
+        OriginatorClass::Cola
+    } else if lower.contains("desktop") || lower == "codex_chatgpt_desktop" || lower == "codex_atlas" {
+        OriginatorClass::Desktop
+    } else if lower == "cli"
+        || lower == "vscode"
+        || lower == "codex_exec"
+        || lower == "codex-tui"
+        || lower == "codex_vscode"
+        || lower.starts_with("codex-")
+        || lower.starts_with("codex_")
+    {
+        OriginatorClass::Cli
+    } else {
+        OriginatorClass::Other
+    }
+}
+
+/// The compact label a card shows for a thread originator.
+pub(crate) fn originator_label(originator: &str) -> Option<String> {
+    let raw = originator.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(match classify_originator(raw) {
+        OriginatorClass::Cola => "Cola".to_string(),
+        OriginatorClass::Desktop => "Desktop".to_string(),
+        OriginatorClass::Cli => "CLI".to_string(),
+        OriginatorClass::Other => raw.to_string(),
+    })
+}
+
 /// A session's display title, falling back to the id-tail when the title is a
 /// meaningless default (`New session - ...`, `sess-<uuid>`, etc.).
 pub(crate) fn title_or_id_tail(s: &crate::backend::types::SessionListInfo) -> String {
@@ -92,6 +142,26 @@ mod tests {
 
     /// The `/sub` row's last-activity age: one unit, floor-rounded; a future
     /// timestamp (clock skew) clamps to `0s` instead of going negative.
+    /// Codex originator values map to the three user-facing classes; an
+    /// unknown string keeps its raw spelling rather than being guessed.
+    #[test]
+    fn originator_labels_map_desktop_cli_cola_and_keep_unknown() {
+        assert_eq!(originator_label("cola").as_deref(), Some("Cola"));
+        assert_eq!(originator_label("Codex Desktop").as_deref(), Some("Desktop"));
+        assert_eq!(
+            originator_label("codex_chatgpt_desktop").as_deref(),
+            Some("Desktop")
+        );
+        assert_eq!(originator_label("codex-tui").as_deref(), Some("CLI"));
+        assert_eq!(originator_label("codex_cli_rs").as_deref(), Some("CLI"));
+        assert_eq!(originator_label("cli").as_deref(), Some("CLI"));
+        assert_eq!(originator_label("  "), None);
+        assert_eq!(
+            originator_label("future-client").as_deref(),
+            Some("future-client")
+        );
+    }
+
     #[test]
     fn relative_time_labels_each_magnitude() {
         let now = 1_700_000_000_000;

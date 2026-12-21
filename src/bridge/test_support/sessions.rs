@@ -326,6 +326,7 @@ pub(crate) fn list_session(
             updated,
             archived: None,
         }),
+        originator: None,
     }
 }
 

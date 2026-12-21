@@ -519,6 +519,8 @@ pub(crate) struct ScriptedThread {
     pub(crate) preview: String,
     pub(crate) cwd: String,
     pub(crate) source: String,
+    /// The wire `originator` (0.166 field); `None` models an older thread.
+    pub(crate) originator: Option<String>,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
     pub(crate) has_history: bool,
@@ -558,6 +560,7 @@ impl ScriptedThread {
             preview: name.to_string(),
             cwd: cwd.to_string(),
             source: "cli".to_string(),
+            originator: Some("codex-tui".to_string()),
             created_at: 1_700_000_000,
             updated_at: 1_700_000_000,
             has_history: true,
@@ -579,6 +582,13 @@ impl ScriptedThread {
             name: None,
             ..Self::adopted(id, session_id, cwd, "")
         }
+    }
+
+    /// Override the originator recorded on the thread (Desktop/CLI/Cola
+    /// distinction in `/sync` and the discovery card).
+    pub(crate) fn with_originator(mut self, originator: &str) -> Self {
+        self.originator = Some(originator.to_string());
+        self
     }
 }
 
@@ -2694,6 +2704,7 @@ fn thread_json(thread: &ScriptedThread) -> Value {
         "ephemeral": false,
         "projectId": null,
         "source": thread.source,
+        "originator": thread.originator,
         "status": { "type": "notLoaded" },
         "turns": turns,
     })

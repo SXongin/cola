@@ -2903,8 +2903,8 @@ impl Backend for CodexClient {
             location: Some(json!({ "directory": thread.cwd })),
             cost: None,
             time: Some(crate::backend::types::SessionTime {
-                created: thread.created_at,
-                updated: thread.updated_at,
+                created: thread.created_at.saturating_mul(1000),
+                updated: thread.updated_at.saturating_mul(1000),
                 archived: None,
             }),
         })
@@ -2914,7 +2914,10 @@ impl Backend for CodexClient {
         &self,
         query: crate::backend::types::SessionListQuery,
     ) -> Result<crate::backend::types::SessionList> {
-        let sessions = self.threads().list_all_any().await.map_err(client_error)?;
+        if query.limit.is_some() {
+            return self.threads().list_recent(&query).await.map_err(client_error);
+        }
+        let sessions = self.threads().list_all_page(None).await.map_err(client_error)?;
         Ok(query.apply_locally(crate::backend::types::SessionList::new(sessions, false)))
     }
 
@@ -3652,10 +3655,11 @@ impl Backend for CodexClient {
             agent: None,
             model,
             time: Some(crate::backend::types::SessionTime {
-                created: thread.created_at,
-                updated: thread.updated_at,
+                created: thread.created_at.saturating_mul(1000),
+                updated: thread.updated_at.saturating_mul(1000),
                 archived: None,
             }),
+            originator: thread.originator,
         })
     }
 

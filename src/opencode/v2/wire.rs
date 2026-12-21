@@ -134,6 +134,7 @@ impl RawSessionInfo {
             agent: self.agent,
             model: self.model,
             time: self.time,
+            originator: None,
         }
     }
 
@@ -151,6 +152,7 @@ impl RawSessionInfo {
             agent: self.agent,
             model: decode_model_ref(self.model)?.map(RawModelRef::into_session_model),
             time: self.time,
+            originator: None,
         })
     }
 

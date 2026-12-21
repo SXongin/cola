@@ -46,6 +46,7 @@ pub(crate) mod subtask;
 pub(crate) mod supplement;
 pub(crate) mod surfaces;
 pub(crate) mod switch;
+pub(crate) mod sync;
 pub(crate) mod terminal;
 pub(crate) mod terminal_controls;
 pub(crate) mod topic;

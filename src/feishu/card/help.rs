@@ -29,11 +29,9 @@ pub fn build_help_card() -> serde_json::Value {
                     "/worktree",
                     "查看待建检出意图（目标 · 分支 · base @ sha）；--branch / --base 可改；已有检出用 /run git worktree list",
                 ),
-                (
-                    "/cat <路径>",
-                    "查看宿主机上的文件（相对路径按当前会话目录解析；目录则打开浏览卡）",
-                ),
+                ("/cat <路径>", "查看宿主机上的文件（相对路径；目录则打开浏览卡）"),
                 ("/switch [关键字]", "会话卡片，或按名称/目录/ID 切换（含 forget）"),
+                ("/sync [follow|off]", "Codex 线程发现与跟随"),
                 ("/sub [list [关键字]]", "本会话的子会话（只读，含运行状态）"),
                 (
                     "/sub attach <ID|标题> [--force]",
@@ -130,6 +128,7 @@ mod tests {
             "/diff",
             "/run",
             "/switch",
+            "/sync",
             "/sub",
             "/topic",
             "/name",

@@ -109,7 +109,10 @@ pub fn build_switched_state_card(
     let title = display_title(title, session_id);
     let mut elements = vec![json!({
         "tag": "markdown",
-        "content": format!("已切换到该会话（目录 `{directory}`）。")
+        "content": format!(
+            "已切换到该会话（目录 `{directory}` · 会话 `{}`）。",
+            crate::bridge::display::id_tail(session_id)
+        )
     })];
     if let Some(back) = back {
         elements.push(back_to_list_button(back));
@@ -477,22 +480,15 @@ pub fn build_switch_card(
         push_switch_miss_hint(&mut elements, keyword, boundary);
     } else {
         push_switch_header(&mut elements, keyword, scope, current_dir);
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         for s in &sessions[window.start..window.end] {
-            let label = crate::bridge::display::title_or_id_tail(s);
+            let row = super::thread_row::switch_row_text(s, now_ms);
             // ADR-0022: only the active session is marked; the 本会话 ownership
             // marker on mapped-but-not-active rows is dropped.
             let text = if active_id == Some(s.id.as_str()) {
-                format!(
-                    "{label} · {} · {}\n_(active)_",
-                    s.directory,
-                    crate::bridge::display::id_tail(&s.id)
-                )
+                format!("{row}\n_(active)_")
             } else {
-                format!(
-                    "{label} · {} · {}",
-                    s.directory,
-                    crate::bridge::display::id_tail(&s.id)
-                )
+                row
             };
             let btn = if active_id == Some(s.id.as_str()) {
                 "✅ 当前"
@@ -2044,6 +2040,7 @@ mod tests {
             agent: None,
             model: None,
             time: None,
+            originator: None,
         }];
         let card = build_switch_card(
             &key,
@@ -2478,6 +2475,7 @@ mod tests {
                 agent: None,
                 model: None,
                 time: None,
+                originator: None,
             })
             .collect()
     }
@@ -2822,6 +2820,7 @@ mod tests {
                 updated,
                 archived: None,
             }),
+            originator: None,
         }
     }
 
@@ -3151,6 +3150,7 @@ mod tests {
             agent: None,
             model: None,
             time: None,
+            originator: None,
         }];
         let card = build_switch_card(
             &key,

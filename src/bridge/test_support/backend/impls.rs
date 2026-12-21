@@ -15,7 +15,7 @@ impl crate::backend::Backend for MockBackend {
     /// OpenCode-shaped by default, like the rest of the mock's defaults; a test
     /// that needs Codex copy sets it.
     fn client_kind(&self) -> crate::config::ClientKind {
-        crate::config::ClientKind::Opencode
+        self.client_kind
     }
 
     fn new_session_input(&self, directory: Option<&str>) -> crate::backend::types::CreateSessionInput {
@@ -84,8 +84,14 @@ impl crate::backend::Backend for MockBackend {
         self.list_sessions_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.session_list_queries.lock().await.push(query.clone());
+        let sessions = self
+            .session_list_sequence
+            .lock()
+            .await
+            .pop_front()
+            .unwrap_or_else(|| self.session_list.clone());
         Ok(query.apply_locally(crate::backend::types::SessionList::new(
-            self.session_list.clone(),
+            sessions,
             self.session_list_truncated,
         )))
     }
@@ -145,7 +151,10 @@ impl crate::backend::Backend for MockBackend {
     /// The mock is OpenCode-shaped unless a test opts into the provider axis;
     /// its lifecycle messages keep naming OpenCode, like the real default.
     fn client_name(&self) -> &'static str {
-        "OpenCode"
+        match self.client_kind {
+            crate::config::ClientKind::Opencode => "OpenCode",
+            crate::config::ClientKind::Codex => "Codex",
+        }
     }
 
     fn start_hint(&self) -> &'static str {
@@ -295,6 +304,7 @@ impl crate::backend::Backend for MockBackend {
         message_id: Option<&str>,
     ) -> crate::error::Result<()> {
         self.prompt_calls.lock().await.push(text.to_string());
+        self.prompt_sessions.lock().await.push(session_id.to_string());
         self.prompt_files.lock().await.push(files.len());
         self.prompt_file_parts.lock().await.push(
             files
@@ -992,6 +1002,7 @@ impl crate::backend::Backend for MockBackend {
                 agent: row.agent,
                 model,
                 time: row.time,
+                originator: row.originator,
             });
         }
         let directory = explicit.get(session_id).cloned().unwrap_or_default();
@@ -1004,6 +1015,7 @@ impl crate::backend::Backend for MockBackend {
             agent: None,
             model: self.session_model.clone(),
             time: None,
+            originator: None,
         })
     }
 

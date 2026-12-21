@@ -97,6 +97,8 @@ pub struct SharedCore {
     /// external-reply renderers — including the follow a busy Session Card read
     /// hands its run to (ADR-0100).
     pub external: Arc<crate::bridge::external::ExternalFlow>,
+    /// `/sync follow` state and the Codex thread-follow poller.
+    pub sync: Arc<crate::bridge::sync::SyncFlow>,
     /// request ids already answered on the permission/question cards. Guards
     /// against double-click races (two card callbacks before the result card
     /// replaces the buttons): a second click on the same request is ignored
@@ -432,6 +434,7 @@ impl SharedCore {
             permission,
             question,
             external: Arc::new(crate::bridge::external::ExternalFlow::new(notice_rules)),
+            sync: Arc::new(crate::bridge::sync::SyncFlow::open(layout.codex_sync_follows())),
             answered_requests: Arc::new(Mutex::new(HashSet::new())),
             settling_requests: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),
@@ -566,6 +569,7 @@ impl SharedCore {
             question: Arc::clone(&self.question),
             config: self.turn_config(),
             external: Arc::clone(&self.external),
+            sync: Arc::clone(&self.sync),
             diff_cooldown: Arc::clone(&self.diff_cooldown),
             terminal_runs: Arc::clone(&self.terminal_runs),
             terminal_records: Arc::clone(&self.terminal_records),
