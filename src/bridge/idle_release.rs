@@ -50,6 +50,10 @@ impl IdleRelease {
         let grace =
             std::time::Duration::from_millis(self.grace_ms.load(std::sync::atomic::Ordering::Relaxed));
         let report = release_idle_settled(handles, &session_ids, &self.since, grace).await;
+        self.since
+            .lock()
+            .expect("idle release tracker")
+            .retain(|session_id, _| session_ids.contains(session_id));
         if report.released > 0 || report.failed > 0 {
             tracing::info!(
                 released = report.released,

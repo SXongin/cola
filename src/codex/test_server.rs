@@ -731,6 +731,9 @@ struct State {
     hide_live_turns: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     /// One-shot: leave the next `thread/read` unanswered (a stalled read).
     silent_thread_read: std::sync::atomic::AtomicBool,
+    /// One-shot: hold the next `thread/read` reply behind a gate.
+    thread_read_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    thread_read_gate_entered: AtomicUsize,
     /// Answer the next `thread/read` with THIS thread instead of the requested
     /// one, modelling a response that names another thread.
     read_returns: std::sync::Mutex<Option<String>>,
@@ -835,6 +838,8 @@ impl Default for State {
             drop_on_compact: std::sync::atomic::AtomicBool::new(false),
             hide_live_turns: std::sync::Mutex::new(std::collections::HashMap::new()),
             silent_thread_read: std::sync::atomic::AtomicBool::new(false),
+            thread_read_gate: std::sync::Mutex::new(None),
+            thread_read_gate_entered: AtomicUsize::new(0),
             read_returns: std::sync::Mutex::new(None),
             read_no_rollout: std::sync::Mutex::new(None),
             reject_thread_read: std::sync::atomic::AtomicBool::new(false),
@@ -1588,6 +1593,19 @@ impl FakeServer {
         self.state.silent_thread_read.store(true, Ordering::SeqCst);
     }
 
+    /// Hold the next `thread/read` reply behind the returned gate.
+    pub(crate) fn hold_next_thread_read_response(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.state.thread_read_gate.lock().expect("thread read gate") = Some(Arc::clone(&gate));
+        self.state.thread_read_gate_entered.store(0, Ordering::SeqCst);
+        gate
+    }
+
+    /// How many held `thread/read` replies have reached the gate.
+    pub(crate) fn thread_read_gate_entered(&self) -> usize {
+        self.state.thread_read_gate_entered.load(Ordering::SeqCst)
+    }
+
     /// Answer the next `thread/read` with `thread_id`'s payload whatever was
     /// asked for: a response that names another thread than the request.
     pub(crate) fn answer_next_thread_read_with(&self, thread_id: &str) {
@@ -1840,6 +1858,11 @@ where
             }
             if state.reject_thread_read.swap(false, Ordering::SeqCst) {
                 return reply_error(sink, id, -32000, "the thread store is unavailable").await;
+            }
+            let gate = state.thread_read_gate.lock().expect("thread read gate").take();
+            if let Some(gate) = gate {
+                state.thread_read_gate_entered.fetch_add(1, Ordering::SeqCst);
+                let _permit = gate.acquire().await.expect("thread read gate");
             }
             let requested = params.get("threadId").and_then(Value::as_str).unwrap_or("");
             let substituted = state.read_returns.lock().expect("read returns").take();
