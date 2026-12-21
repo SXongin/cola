@@ -736,7 +736,7 @@ async fn sync_follow_hung_list_times_out_and_next_poll_notifies() {
     seed_active(&app, COLA, &work).await;
     send_command(&app, "/sync follow", "m_follow").await;
     app.sync
-        .read_timeout_ms
+        .call_timeout_ms
         .store(20, std::sync::atomic::Ordering::Relaxed);
     hang.store(1, std::sync::atomic::Ordering::SeqCst);
     snapshots.lock().await.push_back(vec![
@@ -795,7 +795,7 @@ async fn sync_follow_hung_pending_recovery_times_out_and_next_poll_notifies() {
     backend.hang_session_info_reads(1);
     let (app, platform) = build_app(cfg, backend).await;
     app.sync
-        .read_timeout_ms
+        .call_timeout_ms
         .store(20, std::sync::atomic::Ordering::Relaxed);
 
     tokio::time::timeout(
@@ -817,6 +817,120 @@ async fn sync_follow_hung_pending_recovery_times_out_and_next_poll_notifies() {
     );
 }
 
+/// A hung Feishu history lookup is bounded too: the poller defers without
+/// sending, and the next poll after Feishu answers sends the one card.
+#[tokio::test]
+async fn sync_follow_hung_history_lookup_times_out_without_sending() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-hung-history-work");
+    let mut pending = serde_json::Map::new();
+    pending.insert(DESKTOP.into(), serde_json::json!(now - 2 * 60 * 60 * 1000));
+    let sidecar = serde_json::json!({
+        "version": crate::state::STATE_FORMAT_VERSION,
+        "follows": [{
+            "thread_key": {"chat_id": "chat_1", "thread_id": "chat_1"},
+            "directory": work,
+            "seen": [COLA],
+            "pending": pending,
+        }],
+    });
+    let sync_file = dir.path().join("codex_sync_follows.json");
+    std::fs::write(&sync_file, serde_json::to_string(&sidecar).unwrap()).unwrap();
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    let (app, platform) = build_app(cfg, backend).await;
+    app.sync
+        .call_timeout_ms
+        .store(20, std::sync::atomic::Ordering::Relaxed);
+    platform
+        .hang_topic_messages
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app.sync.poll_once(&app.flow_handles()),
+    )
+    .await
+    .expect("a hung Feishu history lookup times out instead of stalling the poller");
+    assert!(
+        sync_cards(platform.sent_cards().await).is_empty(),
+        "an unreadable history defers without sending"
+    );
+    let sidecar: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sync_file).unwrap()).unwrap();
+    assert!(
+        sidecar["follows"][0]["pending"]
+            .as_object()
+            .unwrap()
+            .contains_key(DESKTOP),
+        "the pending claim remains after the timeout: {sidecar}"
+    );
+
+    app.sync.poll_once(&app.flow_handles()).await;
+    assert_eq!(
+        sync_cards(platform.sent_cards().await).len(),
+        1,
+        "the next poll sends the notification once"
+    );
+}
+
+/// A hung Feishu send is bounded and leaves the pending claim for the next
+/// poll, which sends once.
+#[tokio::test]
+async fn sync_follow_hung_send_times_out_and_next_poll_notifies() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-hung-send-work");
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![codex_thread(COLA, "旧会话", &work, now - 600_000, "cola")]);
+    let snapshots = backend.session_list_sequence.clone();
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_active(&app, COLA, &work).await;
+    send_command(&app, "/sync follow", "m_follow").await;
+    app.sync
+        .call_timeout_ms
+        .store(20, std::sync::atomic::Ordering::Relaxed);
+    let (entered, release) = platform.pause("send", "chat_1");
+    snapshots.lock().await.push_back(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app.sync.poll_once(&app.flow_handles()),
+    )
+    .await
+    .expect("a hung Feishu send times out instead of stalling the poller");
+    tokio::time::timeout(std::time::Duration::from_millis(200), entered.notified())
+        .await
+        .expect("the send reached the hang gate");
+    release.notify_one();
+    assert!(
+        sync_cards(platform.sent_cards().await).is_empty(),
+        "the timed-out send recorded no card"
+    );
+
+    snapshots.lock().await.push_back(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    app.sync.poll_once(&app.flow_handles()).await;
+    assert_eq!(
+        sync_cards(platform.sent_cards().await).len(),
+        1,
+        "the next poll sends the notification once"
+    );
+}
+
 /// A hung baseline list during `/sync follow` replies with a timeout and does
 /// not enable an empty follow.
 #[tokio::test]
@@ -832,7 +946,7 @@ async fn sync_follow_hung_baseline_reports_timeout_without_enabling() {
     let (app, platform) = build_app(cfg, backend).await;
     seed_active(&app, COLA, &work).await;
     app.sync
-        .read_timeout_ms
+        .call_timeout_ms
         .store(20, std::sync::atomic::Ordering::Relaxed);
 
     send_command(&app, "/sync follow", "m_follow").await;

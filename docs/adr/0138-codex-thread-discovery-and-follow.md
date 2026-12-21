@@ -39,10 +39,11 @@ window established by ADR-0137.
 - The background poller runs only on an attached Codex client and only while a
   conversation is following. It re-reads the bounded recent-200 root window per
   followed directory, deduplicates repeated ids/pages and sends at most one
-  notification card per new Desktop/CLI thread. Each list read and pending
-  recovery read is bounded, so a wedged app-server connection cannot stall
-  the only follow poller; the next tick retries. Cola-created threads and
-  unknown originators do not notify.
+  notification card per new Desktop/CLI thread. Each backend read, Feishu
+  history lookup and notification send is bounded, so a wedged app-server or
+  Feishu connection cannot stall the only follow poller; a timed-out send or
+  lookup keeps the claim pending and the next tick retries. Cola-created
+  threads and unknown originators do not notify.
 - Delivery is a two-phase durable claim: a new external id is written to the
   follow entry's `pending` map before the card is sent, keyed to the claim's
   millisecond timestamp; only a confirmed response moves it from `pending` to

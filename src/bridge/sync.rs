@@ -28,9 +28,9 @@ pub(crate) const FOLLOW_POLL_INTERVAL_MS: u64 = 8_000;
 /// Feishu's message `uuid` dedupe window (one hour).
 const UUID_DEDUPE_WINDOW_MS: i64 = 60 * 60 * 1000;
 
-/// Bound one follow backend read so a wedged Codex connection cannot stall the
-/// poll loop or a `/sync follow` reply forever.
-const FOLLOW_READ_TIMEOUT_MS: u64 = 3_000;
+/// Bound one follow backend or Feishu call so a wedged connection cannot stall
+/// the poll loop or a `/sync follow` reply forever.
+const FOLLOW_CALL_TIMEOUT_MS: u64 = 3_000;
 
 /// How far before a pending claim's local timestamp the history lookup still
 /// accepts a notification's Feishu `create_time` (clock skew between cola and
@@ -84,8 +84,9 @@ pub struct SyncFlow {
     state: Mutex<SyncFile>,
     /// Poll cadence (ms); injectable so tests do not sleep production seconds.
     pub poll_interval_ms: AtomicU64,
-    /// Bound one backend read (ms); injectable for timeout tests.
-    pub read_timeout_ms: AtomicU64,
+    /// Bound one follow backend or Feishu call (ms); injectable for timeout
+    /// tests.
+    pub call_timeout_ms: AtomicU64,
 }
 
 impl SyncFlow {
@@ -97,7 +98,7 @@ impl SyncFlow {
             path,
             state: Mutex::new(state),
             poll_interval_ms: AtomicU64::new(FOLLOW_POLL_INTERVAL_MS),
-            read_timeout_ms: AtomicU64::new(FOLLOW_READ_TIMEOUT_MS),
+            call_timeout_ms: AtomicU64::new(FOLLOW_CALL_TIMEOUT_MS),
         })
     }
 
@@ -176,7 +177,7 @@ impl SyncFlow {
             return;
         }
         let by_directory = self.followed_directories();
-        let read_timeout_ms = self.read_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let call_timeout_ms = self.call_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
         for (directory, keys) in by_directory {
             let query = SessionListQuery {
                 parent: ParentFilter::RootsOnly,
@@ -186,7 +187,7 @@ impl SyncFlow {
             let what = format!("Codex follow thread list ({directory})");
             let list = match crate::bridge::bounded_call(
                 &what,
-                read_timeout_ms,
+                call_timeout_ms,
                 handles.backend.list_sessions(query),
             )
             .await
@@ -230,6 +231,7 @@ impl SyncFlow {
             return;
         };
         let now_ms = jiff::Timestamp::now().as_millisecond();
+        let call_timeout_ms = self.call_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
         let new_candidates: Vec<SessionListInfo> = observed
             .iter()
             .filter(|session| {
@@ -239,38 +241,9 @@ impl SyncFlow {
             .cloned()
             .collect();
         let new_ids: Vec<String> = new_candidates.iter().map(|session| session.id.clone()).collect();
-        let mut to_deliver: Vec<(SessionListInfo, Option<i64>)> = Vec::new();
-        for (id, claimed_at) in &snapshot.pending {
-            let history_since = (now_ms.saturating_sub(*claimed_at) >= UUID_DEDUPE_WINDOW_MS)
-                .then(|| claimed_at.saturating_sub(HISTORY_CLOCK_SKEW_MS).max(0));
-            if let Some(session) = observed.iter().find(|session| &session.id == id) {
-                if !session.is_child() && !session.is_archived() && session.directory == directory {
-                    to_deliver.push((session.clone(), history_since));
-                }
-                continue;
-            }
-            let what = format!("Codex follow pending session_info ({id})");
-            let read_timeout_ms = self.read_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
-            match crate::bridge::bounded_call(
-                &what,
-                read_timeout_ms,
-                handles.backend.session_info(id, Some(directory)),
-            )
-            .await
-            {
-                Some(Ok(info)) => {
-                    let session = info.into_list_info();
-                    if !session.is_child() && !session.is_archived() && session.directory == directory {
-                        to_deliver.push((session, history_since));
-                    }
-                }
-                Some(Err(error)) => tracing::warn!(
-                    session = %id,
-                    "Codex follow recovery read failed: {error}"
-                ),
-                None => {}
-            }
-        }
+        let mut to_deliver = self
+            .pending_deliveries(handles, directory, observed, &snapshot, now_ms, call_timeout_ms)
+            .await;
         let observed_seen: Vec<String> = observed
             .iter()
             .filter(|session| {
@@ -292,35 +265,95 @@ impl SyncFlow {
             }
             let uuid = follow_notification_uuid(key, &session.id);
             if let Some(since_ms) = history_since {
-                match notification_already_delivered(handles, key, &uuid, since_ms).await {
-                    Ok(true) => {
+                match crate::bridge::bounded_call(
+                    "Codex follow history reconciliation",
+                    call_timeout_ms,
+                    notification_already_delivered(handles, key, &uuid, since_ms),
+                )
+                .await
+                {
+                    Some(Ok(true)) => {
                         self.confirm_delivery(key, &session.id);
                         continue;
                     }
-                    Ok(false) => {}
-                    Err(error) => {
+                    Some(Ok(false)) => {}
+                    Some(Err(error)) => {
                         tracing::warn!(
                             session = %session.id,
                             "Codex follow history reconciliation failed: {error}"
                         );
                         continue;
                     }
+                    None => continue,
                 }
             }
             let card =
                 crate::feishu::card::thread_row::build_sync_notification_card(key, &session, now_ms, &uuid);
-            match deliver_follow_card(handles, key, &card, &uuid).await {
-                Ok(()) => {
+            match crate::bridge::bounded_call(
+                "Codex follow notification send",
+                call_timeout_ms,
+                deliver_follow_card(handles, key, &card, &uuid),
+            )
+            .await
+            {
+                Some(Ok(())) => {
                     self.confirm_delivery(key, &session.id);
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     tracing::warn!(
                         session = %session.id,
                         "Codex follow notification failed: {error}"
                     );
                 }
+                None => {}
             }
         }
+    }
+
+    /// Recover still-pending notifications: use the current window row when
+    /// present, else a bounded single-session read. Each keeps its claim
+    /// timestamp so an over-one-hour claim reconciles history before resending.
+    async fn pending_deliveries(
+        &self,
+        handles: &FlowHandles,
+        directory: &str,
+        observed: &[SessionListInfo],
+        snapshot: &FollowSnapshot,
+        now_ms: i64,
+        call_timeout_ms: u64,
+    ) -> Vec<(SessionListInfo, Option<i64>)> {
+        let mut to_deliver = Vec::new();
+        for (id, claimed_at) in &snapshot.pending {
+            let history_since = (now_ms.saturating_sub(*claimed_at) >= UUID_DEDUPE_WINDOW_MS)
+                .then(|| claimed_at.saturating_sub(HISTORY_CLOCK_SKEW_MS).max(0));
+            if let Some(session) = observed.iter().find(|session| &session.id == id) {
+                if !session.is_child() && !session.is_archived() && session.directory == directory {
+                    to_deliver.push((session.clone(), history_since));
+                }
+                continue;
+            }
+            let what = format!("Codex follow pending session_info ({id})");
+            match crate::bridge::bounded_call(
+                &what,
+                call_timeout_ms,
+                handles.backend.session_info(id, Some(directory)),
+            )
+            .await
+            {
+                Some(Ok(info)) => {
+                    let session = info.into_list_info();
+                    if !session.is_child() && !session.is_archived() && session.directory == directory {
+                        to_deliver.push((session, history_since));
+                    }
+                }
+                Some(Err(error)) => tracing::warn!(
+                    session = %id,
+                    "Codex follow recovery read failed: {error}"
+                ),
+                None => {}
+            }
+        }
+        to_deliver
     }
 
     fn snapshot(&self, key: &ThreadKey) -> Option<FollowSnapshot> {
@@ -647,7 +680,7 @@ async fn toggle_sync_follow(
     };
     let timeout_ms = handles
         .sync
-        .read_timeout_ms
+        .call_timeout_ms
         .load(std::sync::atomic::Ordering::Relaxed);
     let list = match crate::bridge::bounded_call(
         "Codex sync follow baseline",
