@@ -1180,6 +1180,7 @@ impl Client {
         since_ms: i64,
     ) -> crate::error::Result<bool> {
         let mut page_token: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
         loop {
             let mut query: Vec<(&str, String)> = vec![
                 ("container_id_type", container_id_type.to_string()),
@@ -1211,7 +1212,7 @@ impl Client {
                     "list messages reported more pages without a page_token".to_string(),
                 ));
             };
-            if page_token.as_deref() == Some(next.as_str()) {
+            if !seen.insert(next.clone()) {
                 return Err(crate::error::BridgeError::Feishu(format!(
                     "list messages repeated page_token `{next}`"
                 )));
@@ -3436,6 +3437,55 @@ mod tests {
             error.to_string().contains("repeated page_token"),
             "the repeated cursor is an error: {error}"
         );
+    }
+
+    /// A cursor cycle longer than one step (`A → B → A`) is caught too, so a
+    /// stuck history read cannot stall the follow poller forever.
+    #[tokio::test]
+    async fn has_bot_message_with_marker_refuses_a_cycling_page_token() {
+        use crate::test_http::MockResponse;
+        let (server, client) = wire_client().await;
+        let page = |token: &str| {
+            MockResponse::json(
+                serde_json::json!({
+                    "code": 0,
+                    "msg": "ok",
+                    "data": {
+                        "has_more": true,
+                        "page_token": token,
+                        "items": [{
+                            "message_id": "om_1",
+                            "msg_type": "interactive",
+                            "create_time": "1700000010000",
+                            "chat_id": "oc_1",
+                            "sender": {"id": "cli_bot", "sender_type": "app"},
+                            "body": {"content": "no marker yet"},
+                        }],
+                    },
+                })
+                .to_string(),
+            )
+        };
+        server.route_sequence(
+            "GET",
+            "/open-apis/im/v1/messages",
+            vec![page("cursor-a"), page("cursor-b"), page("cursor-a")],
+        );
+
+        let error = client
+            .has_bot_message_with_marker("chat", "oc_1", "cola-sync-deadbeef", 1_700_000_000_000)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("repeated page_token `cursor-a`"),
+            "the cycle is an error: {error}"
+        );
+        let list_calls = server
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/open-apis/im/v1/messages")
+            .count();
+        assert_eq!(list_calls, 3, "the reader stops on the repeated token");
     }
 
     #[tokio::test]

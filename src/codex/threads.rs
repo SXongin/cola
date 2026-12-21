@@ -533,17 +533,18 @@ impl Threads {
                     break;
                 }
             }
-            if sessions.len() == cap {
-                return Ok(SessionList::new(sessions, next.is_some() || more_matches));
-            }
+            let filled = sessions.len() == cap;
             match next {
-                None => return Ok(SessionList::new(sessions, false)),
+                None => return Ok(SessionList::new(sessions, more_matches)),
                 Some(next) => {
                     if !seen.insert(next.clone()) {
                         return Err(CodexError::Protocol {
                             method: "thread/list".to_string(),
                             detail: format!("the server repeated pagination cursor `{next}`"),
                         });
+                    }
+                    if filled {
+                        return Ok(SessionList::new(sessions, true));
                     }
                     cursor = Some(next);
                 }
@@ -1396,6 +1397,47 @@ mod tests {
             server.list_calls(),
             1,
             "the read stops on the page that fills the 2-row window"
+        );
+    }
+
+    /// A server repeating the first page's cursor fails the read even when
+    /// that second page would fill the requested window: otherwise duplicate
+    /// rows would be shown and later unique threads omitted.
+    #[tokio::test]
+    async fn list_sessions_refuses_a_repeated_cursor_that_fills_the_window() {
+        use crate::backend::Backend;
+        use crate::backend::types::{ParentFilter, SessionListQuery};
+
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        for i in 0..5 {
+            server.seed_thread(ScriptedThread::adopted(
+                &format!("thread-{i}"),
+                &format!("session-{i}"),
+                "/work/window",
+                &format!("root {i}"),
+            ));
+        }
+        server.repeat_list_cursor();
+        let client = connect(&url).await;
+
+        let error = Backend::list_sessions(
+            &client,
+            SessionListQuery {
+                parent: ParentFilter::RootsOnly,
+                directory: Some("/work/window".to_string()),
+                limit: Some(4),
+            },
+        )
+        .await
+        .expect_err("the repeated cursor is a protocol error");
+        assert!(
+            error.to_string().contains("repeated pagination cursor"),
+            "the repeated cursor is named: {error}"
+        );
+        assert_eq!(
+            server.list_calls(),
+            2,
+            "the second page is refused instead of filling the window"
         );
     }
 

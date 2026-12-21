@@ -763,6 +763,9 @@ struct State {
     mcp_status_params: std::sync::Mutex<Vec<Value>>,
     /// The page size `thread/list` uses when the caller sends no `limit`.
     page_size: usize,
+    /// When true, every `thread/list` page after the first answers the first
+    /// page again with the same `nextCursor`, exercising cursor-cycle guards.
+    repeat_list_cursor: std::sync::atomic::AtomicBool,
     /// Every `thread/start` request's params, in send order (issue #898).
     start_params: std::sync::Mutex<Vec<Value>>,
     /// Every `thread/resume` request's params, in send order.
@@ -850,6 +853,7 @@ impl Default for State {
             mcp_status_pages: std::sync::Mutex::new(std::collections::VecDeque::new()),
             mcp_status_params: std::sync::Mutex::new(Vec::new()),
             page_size: 2,
+            repeat_list_cursor: std::sync::atomic::AtomicBool::new(false),
             start_params: std::sync::Mutex::new(Vec::new()),
             resume_params: std::sync::Mutex::new(Vec::new()),
             server_requests: std::sync::Mutex::new(Vec::new()),
@@ -1155,6 +1159,12 @@ impl FakeServer {
     /// `thread/list` calls received so far.
     pub(crate) fn list_calls(&self) -> usize {
         self.state.list_calls.load(Ordering::SeqCst)
+    }
+
+    /// Make every `thread/list` call after the first repeat the first page
+    /// (same rows and `nextCursor`), so a reader must reject the cursor cycle.
+    pub(crate) fn repeat_list_cursor(&self) {
+        self.state.repeat_list_cursor.store(true, Ordering::SeqCst);
     }
 
     /// Every `thread/list` params object, in call order.
@@ -2664,12 +2674,17 @@ fn list_threads(state: &State, params: &Value) -> Value {
         .cloned()
         .collect();
 
-    let offset = params
-        .get("cursor")
-        .and_then(Value::as_str)
-        .and_then(|cursor| cursor.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(matching.len());
+    let repeat_first_page = state.repeat_list_cursor.load(Ordering::SeqCst) && params.get("cursor").is_some();
+    let offset = if repeat_first_page {
+        0
+    } else {
+        params
+            .get("cursor")
+            .and_then(Value::as_str)
+            .and_then(|cursor| cursor.parse::<usize>().ok())
+            .unwrap_or(0)
+    }
+    .min(matching.len());
     let limit = params
         .get("limit")
         .and_then(Value::as_u64)
