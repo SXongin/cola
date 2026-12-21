@@ -412,7 +412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn desktop_launch_hands_off_to_a_running_cola_before_spawning() {
+    async fn desktop_launch_skips_handoff_when_cola_is_absent() {
         let home = tempfile::tempdir().unwrap();
         let layout = StateLayout::for_home(home.path());
         assert!(
@@ -422,6 +422,12 @@ mod tests {
                 .is_none(),
             "an absent cola has no subscriptions to release"
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_launch_hands_off_to_a_running_cola_before_spawning() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
         let responder_layout = layout.clone();
         let responder = tokio::spawn(async move {
             loop {
@@ -465,10 +471,16 @@ mod tests {
         };
         let error = handoff_releases_ok(&failed).expect_err("failed releases block launch");
         assert!(error.to_string().contains("2 个"), "{error}");
+    }
+
+    #[test]
+    fn busy_sessions_do_not_block_desktop_launch() {
         let busy = crate::bridge::control::HandoffAck {
-            failed: 0,
+            version: crate::bridge::control::VERSION,
+            id: "h".into(),
+            released: 1,
             skipped: 3,
-            ..failed
+            failed: 0,
         };
         handoff_releases_ok(&busy).expect("busy sessions do not block launch");
     }

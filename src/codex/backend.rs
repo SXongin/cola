@@ -867,10 +867,6 @@ impl Projections {
                         );
                         if let Some(projections) = projections.upgrade() {
                             projections.clear_statuses(connection.inbound_seq());
-                            // Unknown state: re-attach every detached thread.
-                            for thread_id in projections.detached_threads() {
-                                Self::spawn_reattach(threads.clone(), Arc::clone(&projections), thread_id);
-                            }
                         }
                     }
                     _ => {}
@@ -1247,15 +1243,6 @@ impl Projections {
             .lock()
             .expect("codex detached threads")
             .remove(thread_id);
-    }
-
-    pub(crate) fn detached_threads(&self) -> Vec<String> {
-        self.detached
-            .lock()
-            .expect("codex detached threads")
-            .iter()
-            .cloned()
-            .collect()
     }
 
     fn cancel_idle_release(&self, thread_id: &str) -> bool {
@@ -1949,8 +1936,7 @@ impl CodexClient {
     /// active turn on a detached thread (issue #1442).
     async fn reattach_if_active(&self, session_id: &str) {
         if self.projections.is_detached(session_id)
-            && (self.projections.status_lost(session_id)
-                || self.projections.observed_status(session_id) == Some(ThreadStatus::Active))
+            && self.projections.observed_status(session_id) == Some(ThreadStatus::Active)
             && let Err(error) = self.ensure_subscription(session_id).await
         {
             tracing::debug!(
@@ -3670,11 +3656,16 @@ impl Backend for CodexClient {
 
     async fn transcript(&self, session_id: &str) -> Result<SessionTranscript> {
         if self.projections.is_detached(session_id) {
+            let mut synced = false;
+            if self.projections.status_lost(session_id) {
+                self.refresh_detached(session_id).await;
+                synced = true;
+            }
             // An external Desktop turn became active: re-attach best-effort so
             // live events and new requests reach the mirror, backfilling
             // history from `thread/resume`.
             self.reattach_if_active(session_id).await;
-            if self.projections.is_detached(session_id) {
+            if self.projections.is_detached(session_id) && !synced {
                 self.refresh_detached(session_id).await;
             }
         } else {
@@ -3723,6 +3714,9 @@ impl Backend for CodexClient {
         // (which seeds its live turn from the resume history); a never-run
         // thread then genuinely has no live run.
         if self.projections.is_detached(session_id) {
+            if self.projections.status_lost(session_id) {
+                self.refresh_detached(session_id).await;
+            }
             self.reattach_if_active(session_id).await;
             if self.projections.is_detached(session_id) {
                 if self.projections.status_lost(session_id) {
@@ -10319,6 +10313,40 @@ mod tests {
         );
     }
 
+    /// Issue #1442 review: clearing status for an idle detached thread is
+    /// resolved by a read-only fresh read, not a subscription that would
+    /// block Desktop's config refresh.
+    #[tokio::test]
+    async fn a_cleared_status_cache_keeps_an_idle_thread_detached() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        assert!(client.release_idle_session("thread-1").await.expect("detach"));
+        server.wait_for_subscribers("thread-1", 0).await;
+        client.projections.clear_statuses(client.threads().inbound_seq());
+
+        assert_eq!(
+            client
+                .session_status("thread-1", None)
+                .await
+                .expect("status read"),
+            Some(crate::backend::types::SessionStatus::Idle),
+            "the fresh read proves idle without re-subscribing"
+        );
+        assert_eq!(server.resume_calls(), 1);
+        assert_eq!(server.subscribers("thread-1"), 0);
+        assert!(
+            client.projections.is_detached("thread-1"),
+            "an idle thread stays detached across status-cache recovery"
+        );
+    }
+
     /// Issue #1442 review: an in-flight prompt holds the interaction guard so
     /// idle detach cannot release the subscription it is about to use.
     #[tokio::test]
@@ -10427,7 +10455,7 @@ mod tests {
         assert!(client.release_idle_session("thread-1").await.expect("detach"));
         server.wait_for_subscribers("thread-1", 0).await;
         client.projections.clear_statuses(client.threads().inbound_seq());
-        server.reject_resume(1);
+        server.fail_turns_pages(1);
 
         assert_eq!(
             client
@@ -10435,7 +10463,7 @@ mod tests {
                 .await
                 .expect("status read"),
             None,
-            "unknown status must not report Idle when recovery resume fails"
+            "unknown status must not report Idle when the fresh read fails"
         );
         assert!(
             client.projections.is_detached("thread-1"),
