@@ -1131,19 +1131,24 @@ impl Client {
         container_id_type: &str,
         container_id: &str,
     ) -> crate::error::Result<Vec<ChatMessage>> {
+        let query = [
+            ("container_id_type", container_id_type.to_string()),
+            ("container_id", container_id.to_string()),
+            // Newest first, so the newest cola message is on the first page
+            // even once a topic passes 50 messages.
+            ("sort_type", "ByCreateTimeDesc".to_string()),
+            ("page_size", "50".to_string()),
+        ];
+        Ok(self.list_messages_page(&query).await?.items)
+    }
+
+    async fn list_messages_page(&self, query: &[(&str, String)]) -> crate::error::Result<MessagesData> {
         let text = self
             .send_with_token(
                 |token| {
                     self.http
                         .get(self.endpoint("/open-apis/im/v1/messages"))
-                        .query(&[
-                            ("container_id_type", container_id_type),
-                            ("container_id", container_id),
-                            // Newest first, so the newest cola message is on the
-                            // first page even once a topic passes 50 messages.
-                            ("sort_type", "ByCreateTimeDesc"),
-                            ("page_size", "50"),
-                        ])
+                        .query(query)
                         .bearer_auth(token)
                 },
                 "list messages",
@@ -1157,7 +1162,61 @@ impl Client {
                 resp.code, resp.msg
             )))
         } else {
-            Ok(resp.data.items)
+            Ok(resp.data)
+        }
+    }
+
+    /// Whether a bot `interactive` message whose `user_card_content` contains
+    /// `marker` exists in the conversation at or after `since_ms`. Pages
+    /// newest-first, stopping once a row is older than the cutoff; the chat
+    /// container also asks Feishu for `start_time` (its API accepts a time
+    /// range, while the thread container does not). Used to reconcile a follow
+    /// notification after the one-hour message-`uuid` dedupe window expires.
+    pub async fn has_bot_message_with_marker(
+        &self,
+        container_id_type: &str,
+        container_id: &str,
+        marker: &str,
+        since_ms: i64,
+    ) -> crate::error::Result<bool> {
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut query: Vec<(&str, String)> = vec![
+                ("container_id_type", container_id_type.to_string()),
+                ("container_id", container_id.to_string()),
+                ("sort_type", "ByCreateTimeDesc".to_string()),
+                ("page_size", "50".to_string()),
+                ("card_msg_content_type", "user_card_content".to_string()),
+            ];
+            if container_id_type == "chat" {
+                query.push(("start_time", (since_ms.max(0) / 1000).to_string()));
+            }
+            if let Some(token) = &page_token {
+                query.push(("page_token", token.clone()));
+            }
+            let page = self.list_messages_page(&query).await?;
+            for message in &page.items {
+                if message.contains_marker(marker) {
+                    return Ok(true);
+                }
+                if message.create_time_ms().is_some_and(|created| created < since_ms) {
+                    return Ok(false);
+                }
+            }
+            if !page.has_more {
+                return Ok(false);
+            }
+            let Some(next) = page.page_token.filter(|token| !token.is_empty()) else {
+                return Err(crate::error::BridgeError::Feishu(
+                    "list messages reported more pages without a page_token".to_string(),
+                ));
+            };
+            if page_token.as_deref() == Some(next.as_str()) {
+                return Err(crate::error::BridgeError::Feishu(format!(
+                    "list messages repeated page_token `{next}`"
+                )));
+            }
+            page_token = Some(next);
         }
     }
 
@@ -1738,6 +1797,33 @@ pub struct ChatMessage {
     pub body: Option<serde_json::Value>,
 }
 
+impl ChatMessage {
+    fn create_time_ms(&self) -> Option<i64> {
+        self.create_time.parse().ok()
+    }
+
+    /// Whether this is a bot interactive card whose returned content carries
+    /// `marker`. The sender check rejects a user text quoting a marker, and
+    /// `msg_type` rejects non-card messages.
+    pub fn contains_marker(&self, marker: &str) -> bool {
+        if self.msg_type != "interactive"
+            || self
+                .sender
+                .as_ref()
+                .and_then(|sender| sender.sender_type.as_deref())
+                != Some("app")
+        {
+            return false;
+        }
+        self.body.as_ref().is_some_and(|body| {
+            body.get("content")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|content| content.contains(marker))
+                || body.as_str().is_some_and(|content| content.contains(marker))
+        })
+    }
+}
+
 /// A message fetched by id (`get_message`), carrying the fields cola needs for
 /// quote injection: the message type, raw content and mentions. `items` carries
 /// the whole `data.items` response: one row for an ordinary message, and the
@@ -1846,6 +1932,10 @@ struct MessagesResponse {
 struct MessagesData {
     #[serde(default)]
     items: Vec<ChatMessage>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    page_token: Option<String>,
 }
 
 #[cfg(test)]
@@ -3177,6 +3267,175 @@ mod tests {
         );
         assert_eq!(request.query_param("page_size").as_deref(), Some("50"));
         assert_eq!(request.header("authorization"), Some("Bearer t-abc"));
+    }
+
+    /// A follow-reconciliation lookup asks for `user_card_content`, bounds a
+    /// chat by the claim time, and pages until the marker-bearing bot card.
+    #[tokio::test]
+    async fn has_bot_message_with_marker_pages_user_card_content_to_the_marker() {
+        use crate::test_http::MockResponse;
+        let (server, client) = wire_client().await;
+        server.route_sequence(
+            "GET",
+            "/open-apis/im/v1/messages",
+            vec![
+                MockResponse::json(
+                    serde_json::json!({
+                        "code": 0,
+                        "msg": "ok",
+                        "data": {
+                            "has_more": true,
+                            "page_token": "page-2",
+                            "items": [{
+                                "message_id": "om_1",
+                                "msg_type": "interactive",
+                                "create_time": "1700000010000",
+                                "chat_id": "oc_1",
+                                "sender": {"id": "cli_bot", "sender_type": "app"},
+                                "body": {"content": "no marker yet"},
+                            }],
+                        },
+                    })
+                    .to_string(),
+                ),
+                MockResponse::json(
+                    serde_json::json!({
+                        "code": 0,
+                        "msg": "ok",
+                        "data": {
+                            "has_more": false,
+                            "items": [{
+                                "message_id": "om_2",
+                                "msg_type": "interactive",
+                                "create_time": "1700000005000",
+                                "chat_id": "oc_1",
+                                "sender": {"id": "cli_bot", "sender_type": "app"},
+                                "body": {"content": r#"{"elements":[{"value":{"follow_uuid":"cola-sync-deadbeef"}}]}"#},
+                            }],
+                        },
+                    })
+                    .to_string(),
+                ),
+            ],
+        );
+
+        let found = client
+            .has_bot_message_with_marker("chat", "oc_1", "cola-sync-deadbeef", 1_700_000_000_000)
+            .await
+            .unwrap();
+        assert!(found);
+
+        let requests = server.requests();
+        let list_requests: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path == "/open-apis/im/v1/messages")
+            .collect();
+        assert_eq!(list_requests.len(), 2);
+        let first = list_requests[0];
+        assert_eq!(
+            first.query_param("card_msg_content_type").as_deref(),
+            Some("user_card_content")
+        );
+        assert_eq!(first.query_param("start_time").as_deref(), Some("1700000000"));
+        assert_eq!(
+            first.query_param("sort_type").as_deref(),
+            Some("ByCreateTimeDesc")
+        );
+        assert!(first.query_param("page_token").is_none());
+        assert_eq!(
+            list_requests[1].query_param("page_token").as_deref(),
+            Some("page-2")
+        );
+    }
+
+    /// A non-bot message quoting the marker does not count, and reaching a row
+    /// older than the claim stops without following `has_more`.
+    #[tokio::test]
+    async fn has_bot_message_with_marker_stops_at_the_claim_time() {
+        let (server, client) = wire_client().await;
+        server.route(
+            "GET",
+            "/open-apis/im/v1/messages",
+            200,
+            serde_json::json!({
+                "code": 0,
+                "msg": "ok",
+                "data": {
+                    "has_more": true,
+                    "page_token": "unused-page",
+                    "items": [
+                        {
+                            "message_id": "om_user",
+                            "msg_type": "interactive",
+                            "create_time": "1700000010000",
+                            "chat_id": "oc_1",
+                            "sender": {"id": "ou_1", "sender_type": "user"},
+                            "body": {"content": "cola-sync-deadbeef"},
+                        },
+                        {
+                            "message_id": "om_old",
+                            "msg_type": "interactive",
+                            "create_time": "1699999999000",
+                            "chat_id": "oc_1",
+                            "sender": {"id": "cli_bot", "sender_type": "app"},
+                            "body": {"content": "older"},
+                        },
+                    ],
+                },
+            })
+            .to_string(),
+        );
+
+        let found = client
+            .has_bot_message_with_marker("chat", "oc_1", "cola-sync-deadbeef", 1_700_000_000_000)
+            .await
+            .unwrap();
+        assert!(!found);
+        let list_calls = server
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/open-apis/im/v1/messages")
+            .count();
+        assert_eq!(list_calls, 1, "the older row stops pagination");
+    }
+
+    /// A malformed cursor loop is a failed history read, never a confident
+    /// "not delivered" that could post a duplicate.
+    #[tokio::test]
+    async fn has_bot_message_with_marker_refuses_a_repeated_page_token() {
+        use crate::test_http::MockResponse;
+        let (server, client) = wire_client().await;
+        let page = serde_json::json!({
+            "code": 0,
+            "msg": "ok",
+            "data": {
+                "has_more": true,
+                "page_token": "same-page",
+                "items": [{
+                    "message_id": "om_1",
+                    "msg_type": "interactive",
+                    "create_time": "1700000010000",
+                    "chat_id": "oc_1",
+                    "sender": {"id": "cli_bot", "sender_type": "app"},
+                    "body": {"content": "no marker yet"},
+                }],
+            },
+        })
+        .to_string();
+        server.route_sequence(
+            "GET",
+            "/open-apis/im/v1/messages",
+            vec![MockResponse::json(page.clone()), MockResponse::json(page)],
+        );
+
+        let error = client
+            .has_bot_message_with_marker("chat", "oc_1", "cola-sync-deadbeef", 1_700_000_000_000)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("repeated page_token"),
+            "the repeated cursor is an error: {error}"
+        );
     }
 
     #[tokio::test]

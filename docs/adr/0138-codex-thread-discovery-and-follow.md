@@ -42,13 +42,20 @@ window established by ADR-0137.
   notification card per new Desktop/CLI thread. Cola-created threads and
   unknown originators do not notify.
 - Delivery is a two-phase durable claim: a new external id is written to the
-  follow entry's `pending` set before the card is sent, then sent with a
-  deterministic Feishu message `uuid` (≤50 chars) derived from the conversation
-  and thread id, and only a confirmed response moves it from `pending` to
-  `seen`. A crash before the send retries the pending claim; a crash after
-  Feishu accepted the card but before the local confirmation retries the same
-  uuid, which Feishu deduplicates for one hour, then confirms it. A failed send
-  stays pending for the next poll.
+  follow entry's `pending` map before the card is sent, keyed to the claim's
+  millisecond timestamp; only a confirmed response moves it from `pending` to
+  `seen`. The card is sent with a deterministic Feishu message `uuid` (≤50
+  chars) derived from the conversation and thread id. A crash before the send
+  retries the same pending claim. A crash after Feishu accepted the card but
+  before the local confirmation retries the same uuid: within Feishu's
+  one-hour dedupe window the resend resolves to the existing message, and
+  after that window recovery pages the conversation's history newest-first
+  (`card_msg_content_type=user_card_content`) from the claim time until it
+  finds the deterministic uuid embedded in the notification card, then
+  confirms it without posting a second card. A history read failure defers the
+  retry without sending. A failed send stays pending for the next poll. The
+  card carries the uuid marker in its hidden button value, so it never appears
+  in the visible text.
 - The notification card shows the same discovery fields and one 接管 button
   carrying the existing switch-card adopt action. Following never changes the
   Active Session: only an explicit click or `/switch <id>` adopts the thread.
@@ -66,7 +73,7 @@ window established by ADR-0137.
 - The follow sidecar adds one small durable file per state directory. Its
   `version` follows ADR-0091: a missing, unreadable or corrupt file fails open
   as no follows, while an unsupported declared version refuses startup rather
-  than being silently overwritten. The one-hour UUID dedupe window bounds
-  exactly-once delivery across an immediate restart; notifications are reminder
-  cards, not ledger entries, so a longer outage may re-offer a still-recent
-  thread.
+  than being silently overwritten. Exactly-once delivery holds across repeated
+  polls and restarts: within Feishu's one-hour dedupe window the deterministic
+  message uuid absorbs a retry, and after it the history lookup confirms a
+  card Feishu already accepted before sending another.

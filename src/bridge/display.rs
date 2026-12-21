@@ -55,14 +55,10 @@ pub(crate) fn classify_originator(originator: &str) -> OriginatorClass {
         OriginatorClass::Cola
     } else if lower.contains("desktop") || lower == "codex_chatgpt_desktop" || lower == "codex_atlas" {
         OriginatorClass::Desktop
-    } else if lower == "cli"
-        || lower == "vscode"
-        || lower == "codex_exec"
-        || lower == "codex-tui"
-        || lower == "codex_vscode"
-        || lower.starts_with("codex-")
-        || lower.starts_with("codex_")
-    {
+    } else if matches!(
+        lower.as_str(),
+        "cli" | "vscode" | "codex_exec" | "codex-tui" | "codex_cli_rs" | "codex_vscode"
+    ) {
         OriginatorClass::Cli
     } else {
         OriginatorClass::Other
@@ -140,8 +136,6 @@ pub(crate) fn model_display(model: Option<&serde_json::Value>) -> Option<String>
 mod tests {
     use super::*;
 
-    /// The `/sub` row's last-activity age: one unit, floor-rounded; a future
-    /// timestamp (clock skew) clamps to `0s` instead of going negative.
     /// Codex originator values map to the three user-facing classes; an
     /// unknown string keeps its raw spelling rather than being guessed.
     #[test]
@@ -160,8 +154,15 @@ mod tests {
             originator_label("future-client").as_deref(),
             Some("future-client")
         );
+        assert_eq!(
+            classify_originator("codex_future_client"),
+            OriginatorClass::Other,
+            "an unknown codex_* originator is never guessed to be CLI"
+        );
     }
 
+    /// The `/sub` row's last-activity age: one unit, floor-rounded; a future
+    /// timestamp (clock skew) clamps to `0s` instead of going negative.
     #[test]
     fn relative_time_labels_each_magnitude() {
         let now = 1_700_000_000_000;

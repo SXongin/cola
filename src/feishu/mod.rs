@@ -162,6 +162,22 @@ pub trait Platform: Send + Sync {
         container_id: &str,
     ) -> Result<Vec<client::ChatMessage>>;
 
+    /// Whether the container history holds a bot interactive card carrying
+    /// `marker`, created at or after `since_ms`. Used to reconcile a follow
+    /// notification whose one-hour message-`uuid` dedupe window has expired.
+    /// The default checks the single page [`Self::list_messages`] returns;
+    /// the Feishu client pages `user_card_content` newest-first.
+    async fn has_bot_message_with_marker(
+        &self,
+        container_id_type: &str,
+        container_id: &str,
+        marker: &str,
+        _since_ms: i64,
+    ) -> Result<bool> {
+        let messages = self.list_messages(container_id_type, container_id).await?;
+        Ok(messages.iter().any(|message| message.contains_marker(marker)))
+    }
+
     /// Fetch a message by id (`GET /im/v1/messages/{id}`), used to build the
     /// Quoted Context for a reply. Best-effort for the bridge: callers degrade
     /// to text-only on any error (e.g. the `im:message` permission missing).
@@ -357,6 +373,16 @@ impl Platform for Client {
         container_id: &str,
     ) -> Result<Vec<client::ChatMessage>> {
         Client::list_messages(self, container_id_type, container_id).await
+    }
+
+    async fn has_bot_message_with_marker(
+        &self,
+        container_id_type: &str,
+        container_id: &str,
+        marker: &str,
+        since_ms: i64,
+    ) -> Result<bool> {
+        Client::has_bot_message_with_marker(self, container_id_type, container_id, marker, since_ms).await
     }
 
     async fn get_message(&self, message_id: &str) -> Result<client::FeishuMessage> {

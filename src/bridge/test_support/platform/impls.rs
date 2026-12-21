@@ -524,10 +524,19 @@ impl feishu::Platform for RecordingPlatform {
 
     async fn list_messages(
         &self,
-        _container_id_type: &str,
-        _container_id: &str,
+        container_id_type: &str,
+        container_id: &str,
     ) -> crate::error::Result<Vec<crate::feishu::client::ChatMessage>> {
         hang_if_scripted(&self.hang_topic_messages).await;
+        if let Some(messages) = self
+            .message_history
+            .lock()
+            .unwrap()
+            .get(&(container_id_type.to_string(), container_id.to_string()))
+            .cloned()
+        {
+            return Ok(messages);
+        }
         if self.no_topic_messages.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(Vec::new());
         }

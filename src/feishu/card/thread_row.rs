@@ -48,6 +48,7 @@ pub(crate) fn build_sync_notification_card(
     thread_key: &crate::config::ThreadKey,
     session: &crate::backend::types::SessionListInfo,
     now_ms: i64,
+    uuid: &str,
 ) -> serde_json::Value {
     let title = crate::bridge::display::title_or_id_tail(session);
     let details = switch_row_details(session, now_ms).join(" · ");
@@ -62,6 +63,7 @@ pub(crate) fn build_sync_notification_card(
             "chat_id": thread_key.chat_id,
             "thread_id": thread_key.thread_id,
             "session_id": session.id,
+            "follow_uuid": uuid,
             "scope": "dir",
             "keyword": "",
             "page": 1,

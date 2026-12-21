@@ -25,6 +25,14 @@ use crate::feishu::card::list_notice::RECENT_SESSION_WINDOW;
 /// How often the follow poller re-reads the bounded recent window.
 pub(crate) const FOLLOW_POLL_INTERVAL_MS: u64 = 8_000;
 
+/// Feishu's message `uuid` dedupe window (one hour).
+const UUID_DEDUPE_WINDOW_MS: i64 = 60 * 60 * 1000;
+
+/// How far before a pending claim's local timestamp the history lookup still
+/// accepts a notification's Feishu `create_time` (clock skew between cola and
+/// the Feishu server).
+const HISTORY_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
+
 /// One followed conversation: its directory and every thread id it has seen
 /// (the baseline at enable time plus every id observed or notified since).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,11 +41,13 @@ pub(crate) struct FollowEntry {
     pub(crate) directory: String,
     #[serde(default)]
     pub(crate) seen: BTreeSet<String>,
-    /// External ids claimed before sending and not yet confirmed delivered.
-    /// Persisted before the send so a restart retries the same idempotent UUID
-    /// instead of losing the notification or posting it twice.
+    /// External ids claimed before sending and not yet confirmed delivered,
+    /// mapped to the millisecond at which the claim was written. Persisted
+    /// before the send so a restart retries the same idempotent UUID instead of
+    /// losing the notification or posting it twice; once Feishu's UUID dedupe
+    /// window expires, recovery checks the conversation history first.
     #[serde(default)]
-    pub(crate) pending: BTreeSet<String>,
+    pub(crate) pending: BTreeMap<String, i64>,
 }
 
 /// The persisted sidecar shape.
@@ -117,7 +127,7 @@ impl SyncFlow {
             thread_key: key.clone(),
             directory,
             seen: baseline.iter().cloned().collect(),
-            pending: BTreeSet::new(),
+            pending: BTreeMap::new(),
         });
         if !self.persist(&next) {
             return false;
@@ -213,11 +223,13 @@ impl SyncFlow {
             .cloned()
             .collect();
         let new_ids: Vec<String> = new_candidates.iter().map(|session| session.id.clone()).collect();
-        let mut to_deliver: Vec<SessionListInfo> = Vec::new();
-        for id in &snapshot.pending {
+        let mut to_deliver: Vec<(SessionListInfo, Option<i64>)> = Vec::new();
+        for (id, claimed_at) in &snapshot.pending {
+            let history_since = (now_ms.saturating_sub(*claimed_at) >= UUID_DEDUPE_WINDOW_MS)
+                .then(|| claimed_at.saturating_sub(HISTORY_CLOCK_SKEW_MS).max(0));
             if let Some(session) = observed.iter().find(|session| &session.id == id) {
                 if !session.is_child() && !session.is_archived() && session.directory == directory {
-                    to_deliver.push(session.clone());
+                    to_deliver.push((session.clone(), history_since));
                 }
                 continue;
             }
@@ -225,7 +237,7 @@ impl SyncFlow {
                 Ok(info) => {
                     let session = info.into_list_info();
                     if !session.is_child() && !session.is_archived() && session.directory == directory {
-                        to_deliver.push(session);
+                        to_deliver.push((session, history_since));
                     }
                 }
                 Err(error) => tracing::warn!(
@@ -241,20 +253,37 @@ impl SyncFlow {
             })
             .map(|session| session.id.clone())
             .collect();
-        if !self.claim_deliveries(key, &new_ids, &observed_seen) {
+        if !self.claim_deliveries(key, &new_ids, &observed_seen, now_ms) {
             return;
         }
-        to_deliver.extend(new_candidates);
+        to_deliver.extend(new_candidates.into_iter().map(|session| (session, None)));
         let mut seen_deliver = BTreeSet::new();
-        for session in to_deliver {
+        for (session, history_since) in to_deliver {
             if !seen_deliver.insert(session.id.clone()) {
                 continue;
             }
             if !self.is_following(key) {
                 break;
             }
-            let card = crate::feishu::card::thread_row::build_sync_notification_card(key, &session, now_ms);
             let uuid = follow_notification_uuid(key, &session.id);
+            if let Some(since_ms) = history_since {
+                match notification_already_delivered(handles, key, &uuid, since_ms).await {
+                    Ok(true) => {
+                        self.confirm_delivery(key, &session.id);
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            session = %session.id,
+                            "Codex follow history reconciliation failed: {error}"
+                        );
+                        continue;
+                    }
+                }
+            }
+            let card =
+                crate::feishu::card::thread_row::build_sync_notification_card(key, &session, now_ms, &uuid);
             match deliver_follow_card(handles, key, &card, &uuid).await {
                 Ok(()) => {
                     self.confirm_delivery(key, &session.id);
@@ -287,7 +316,13 @@ impl SyncFlow {
     /// Persist new pending claims and non-external seen ids before any send.
     /// Returns false when the sidecar write failed, so the caller sends nothing
     /// that a crash could leave unrecorded.
-    fn claim_deliveries(&self, key: &ThreadKey, pending_ids: &[String], seen_ids: &[String]) -> bool {
+    fn claim_deliveries(
+        &self,
+        key: &ThreadKey,
+        pending_ids: &[String],
+        seen_ids: &[String],
+        now_ms: i64,
+    ) -> bool {
         let mut state = self.lock();
         let Some(index) = state.follows.iter().position(|entry| &entry.thread_key == key) else {
             return false;
@@ -296,7 +331,7 @@ impl SyncFlow {
         let entry = &mut next.follows[index];
         let mut changed = false;
         for id in pending_ids {
-            changed |= entry.pending.insert(id.clone());
+            changed |= entry.pending.insert(id.clone(), now_ms).is_none();
         }
         for id in seen_ids {
             changed |= entry.seen.insert(id.clone());
@@ -321,7 +356,7 @@ impl SyncFlow {
         };
         let mut next = state.clone();
         let entry = &mut next.follows[index];
-        let mut changed = entry.pending.remove(id);
+        let mut changed = entry.pending.remove(id).is_some();
         changed |= entry.seen.insert(id.to_string());
         if !changed {
             return;
@@ -340,17 +375,17 @@ impl SyncFlow {
 #[derive(Debug, Clone)]
 struct FollowSnapshot {
     seen: BTreeSet<String>,
-    pending: BTreeSet<String>,
+    pending: BTreeMap<String, i64>,
 }
 
 fn is_deliverable(
     session: &SessionListInfo,
     directory: &str,
     seen: &BTreeSet<String>,
-    pending: &BTreeSet<String>,
+    pending: &BTreeMap<String, i64>,
 ) -> bool {
     !seen.contains(&session.id)
-        && !pending.contains(&session.id)
+        && !pending.contains_key(&session.id)
         && !session.is_child()
         && !session.is_archived()
         && session.directory == directory
@@ -426,6 +461,45 @@ pub(crate) fn is_external_originator(originator: Option<&str>) -> bool {
         originator.map(classify_originator),
         Some(OriginatorClass::Desktop | OriginatorClass::Cli)
     )
+}
+
+/// Whether the conversation history already holds this follow notification
+/// (identified by its deterministic uuid marker), used only after Feishu's
+/// one-hour uuid dedupe window has elapsed.
+async fn notification_already_delivered(
+    handles: &FlowHandles,
+    key: &ThreadKey,
+    uuid: &str,
+    since_ms: i64,
+) -> crate::error::Result<bool> {
+    let containers: Vec<(&str, &str)> = if key.thread_id != key.chat_id {
+        vec![("thread", key.thread_id.as_str()), ("chat", key.chat_id.as_str())]
+    } else {
+        vec![("chat", key.chat_id.as_str())]
+    };
+    let mut any_ok = false;
+    let mut last_error = None;
+    for (container_type, container_id) in containers {
+        match handles
+            .platform
+            .has_bot_message_with_marker(container_type, container_id, uuid, since_ms)
+            .await
+        {
+            Ok(true) => return Ok(true),
+            Ok(false) => any_ok = true,
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if let Some(error) = last_error {
+        return Err(error);
+    }
+    if any_ok {
+        Ok(false)
+    } else {
+        Err(crate::error::BridgeError::Feishu(
+            "follow reconciliation read failed".to_string(),
+        ))
+    }
 }
 
 async fn deliver_follow_card(

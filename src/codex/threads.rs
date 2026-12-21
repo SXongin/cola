@@ -1362,6 +1362,43 @@ mod tests {
         }
     }
 
+    /// A limited query stops after the page that fills its window instead of
+    /// fetching every remaining page first.
+    #[tokio::test]
+    async fn list_sessions_stops_paging_once_the_requested_limit_is_filled() {
+        use crate::backend::Backend;
+        use crate::backend::types::{ParentFilter, SessionListQuery};
+
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        for i in 0..6 {
+            server.seed_thread(ScriptedThread::adopted(
+                &format!("thread-{i}"),
+                &format!("session-{i}"),
+                "/work/window",
+                &format!("root {i}"),
+            ));
+        }
+        let client = connect(&url).await;
+
+        let limited = Backend::list_sessions(
+            &client,
+            SessionListQuery {
+                parent: ParentFilter::RootsOnly,
+                directory: Some("/work/window".to_string()),
+                limit: Some(2),
+            },
+        )
+        .await
+        .expect("limited list");
+        assert_eq!(limited.sessions.len(), 2);
+        assert!(limited.truncated);
+        assert_eq!(
+            server.list_calls(),
+            1,
+            "the read stops on the page that fills the 2-row window"
+        );
+    }
+
     /// Issue #962: a sub-agent thread is a thread's child, not a session the
     /// session list offers. `thread/list` filters by `sourceKinds`, so this
     /// pins the constant the request sends — the one place a future change

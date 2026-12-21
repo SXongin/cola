@@ -1737,6 +1737,18 @@ impl Platform for CardDelivery {
         self.inner.list_messages(container_id_type, container_id).await
     }
 
+    async fn has_bot_message_with_marker(
+        &self,
+        container_id_type: &str,
+        container_id: &str,
+        marker: &str,
+        since_ms: i64,
+    ) -> Result<bool> {
+        self.inner
+            .has_bot_message_with_marker(container_id_type, container_id, marker, since_ms)
+            .await
+    }
+
     async fn get_message(&self, message_id: &str) -> Result<FeishuMessage> {
         self.inner.get_message(message_id).await
     }

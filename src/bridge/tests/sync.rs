@@ -23,6 +23,20 @@ fn codex_thread(id: &str, title: &str, directory: &str, updated: i64, originator
     row
 }
 
+fn history_card_message(card: &serde_json::Value, created_ms: i64) -> crate::feishu::client::ChatMessage {
+    crate::feishu::client::ChatMessage {
+        message_id: "om_follow_history".into(),
+        msg_type: "interactive".into(),
+        create_time: created_ms.to_string(),
+        chat_id: "chat_1".into(),
+        sender: Some(crate::feishu::client::ChatMessageSender {
+            id: Some("cli_bot".into()),
+            sender_type: Some("app".into()),
+        }),
+        body: Some(serde_json::json!({"content": card.to_string()})),
+    }
+}
+
 fn lobby_key() -> ThreadKey {
     ThreadKey::new("chat_1".into(), "chat_1".into())
 }
@@ -421,11 +435,7 @@ async fn sync_follow_persists_pending_before_send_and_confirms_after() {
         serde_json::from_str(&std::fs::read_to_string(&sync_file).unwrap()).unwrap();
     let entry = &sidecar["follows"][0];
     assert!(
-        entry["pending"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|id| id == DESKTOP),
+        entry["pending"].as_object().unwrap().contains_key(DESKTOP),
         "the id is durable while the send is in flight: {sidecar}"
     );
     assert!(
@@ -439,7 +449,7 @@ async fn sync_follow_persists_pending_before_send_and_confirms_after() {
         serde_json::from_str(&std::fs::read_to_string(&sync_file).unwrap()).unwrap();
     let entry = &sidecar["follows"][0];
     assert!(
-        entry["pending"].as_array().unwrap().is_empty(),
+        entry["pending"].as_object().unwrap().is_empty(),
         "the confirmed id leaves pending: {sidecar}"
     );
     assert!(
@@ -462,13 +472,15 @@ async fn sync_follow_restart_after_send_retries_same_uuid_without_duplicate() {
     let work = fixture_dir("sync-recover-work");
     let key = lobby_key();
     let uuid = crate::bridge::sync::follow_notification_uuid(&key, DESKTOP);
+    let mut pending = serde_json::Map::new();
+    pending.insert(DESKTOP.into(), serde_json::json!(now));
     let sidecar = serde_json::json!({
         "version": crate::state::STATE_FORMAT_VERSION,
         "follows": [{
             "thread_key": {"chat_id": "chat_1", "thread_id": "chat_1"},
             "directory": work,
             "seen": [COLA],
-            "pending": [DESKTOP],
+            "pending": pending,
         }],
     });
     std::fs::write(
@@ -496,13 +508,110 @@ async fn sync_follow_restart_after_send_retries_same_uuid_without_duplicate() {
             .unwrap();
     let entry = &sidecar["follows"][0];
     assert!(
-        entry["pending"].as_array().unwrap().is_empty(),
+        entry["pending"].as_object().unwrap().is_empty(),
         "the retry confirms the pending claim: {sidecar}"
     );
     assert!(
         entry["seen"].as_array().unwrap().iter().any(|id| id == DESKTOP),
         "the confirmed id moves to seen: {sidecar}"
     );
+}
+
+/// A pending claim whose one-hour UUID dedupe window has expired scans the
+/// conversation history for its embedded marker; a found card is confirmed
+/// without posting a second one.
+#[tokio::test]
+async fn sync_follow_restart_after_uuid_window_reconciles_history_without_duplicate() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let cfg = test_config(&session_file);
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-history-work");
+    let key = lobby_key();
+    let desktop = codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop");
+    let uuid = crate::bridge::sync::follow_notification_uuid(&key, DESKTOP);
+    let card = crate::feishu::card::thread_row::build_sync_notification_card(&key, &desktop, now, &uuid);
+    let mut pending = serde_json::Map::new();
+    pending.insert(DESKTOP.into(), serde_json::json!(now - 2 * 60 * 60 * 1000));
+    let sidecar = serde_json::json!({
+        "version": crate::state::STATE_FORMAT_VERSION,
+        "follows": [{
+            "thread_key": {"chat_id": "chat_1", "thread_id": "chat_1"},
+            "directory": work,
+            "seen": [COLA],
+            "pending": pending,
+        }],
+    });
+    let sync_file = dir.path().join("codex_sync_follows.json");
+    std::fs::write(&sync_file, serde_json::to_string(&sidecar).unwrap()).unwrap();
+
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![
+        desktop,
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    let platform = Arc::new(RecordingPlatform::new());
+    platform.given_message_history("chat", "chat_1", vec![history_card_message(&card, now)]);
+    let app = Arc::new(App::new(cfg, Arc::new(backend), platform.clone()).unwrap());
+
+    app.sync.poll_once(&app.flow_handles()).await;
+
+    assert!(
+        sync_cards(platform.sent_cards().await).is_empty(),
+        "the history marker confirms the earlier card without posting another"
+    );
+    let sidecar: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sync_file).unwrap()).unwrap();
+    let entry = &sidecar["follows"][0];
+    assert!(entry["pending"].as_object().unwrap().is_empty());
+    assert!(entry["seen"].as_array().unwrap().iter().any(|id| id == DESKTOP));
+}
+
+/// With no matching card in history, a pending claim older than the UUID
+/// window sends its one notification and confirms it.
+#[tokio::test]
+async fn sync_follow_restart_after_uuid_window_sends_when_history_is_missing() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let cfg = test_config(&session_file);
+    let now = jiff::Timestamp::now().as_millisecond();
+    let work = fixture_dir("sync-history-missing-work");
+    let mut pending = serde_json::Map::new();
+    pending.insert(DESKTOP.into(), serde_json::json!(now - 2 * 60 * 60 * 1000));
+    let sidecar = serde_json::json!({
+        "version": crate::state::STATE_FORMAT_VERSION,
+        "follows": [{
+            "thread_key": {"chat_id": "chat_1", "thread_id": "chat_1"},
+            "directory": work,
+            "seen": [COLA],
+            "pending": pending,
+        }],
+    });
+    let sync_file = dir.path().join("codex_sync_follows.json");
+    std::fs::write(&sync_file, serde_json::to_string(&sidecar).unwrap()).unwrap();
+
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![
+        codex_thread(DESKTOP, "桌面新任务", &work, now - 30_000, "Codex Desktop"),
+        codex_thread(COLA, "旧会话", &work, now - 600_000, "cola"),
+    ]);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, Arc::new(backend), platform.clone()).unwrap());
+
+    app.sync.poll_once(&app.flow_handles()).await;
+
+    assert_eq!(
+        sync_cards(platform.sent_cards().await).len(),
+        1,
+        "the missing notification is sent once"
+    );
+    let sidecar: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sync_file).unwrap()).unwrap();
+    let entry = &sidecar["follows"][0];
+    assert!(entry["pending"].as_object().unwrap().is_empty());
+    assert!(entry["seen"].as_array().unwrap().iter().any(|id| id == DESKTOP));
 }
 
 /// A failed send keeps the claim pending, and the next poll retries it.
@@ -532,10 +641,9 @@ async fn sync_follow_failed_send_stays_pending_and_retries() {
             .unwrap();
     assert!(
         sidecar["follows"][0]["pending"]
-            .as_array()
+            .as_object()
             .unwrap()
-            .iter()
-            .any(|id| id == DESKTOP),
+            .contains_key(DESKTOP),
         "a failed send stays pending for retry: {sidecar}"
     );
     snapshots.lock().await.push_back(vec![

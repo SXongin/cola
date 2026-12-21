@@ -251,6 +251,11 @@ pub struct RecordingPlatform {
     /// anchor (a Location Form push defers rather than falling back to the
     /// Chat lobby).
     pub no_topic_messages: std::sync::atomic::AtomicBool,
+    /// Scripted `list_messages` history per `(container_id_type, container_id)`,
+    /// layered over the default topic-anchor row for follow reconciliation.
+    pub message_history: std::sync::Mutex<
+        std::collections::HashMap<(String, String), Vec<crate::feishu::client::ChatMessage>>,
+    >,
     /// The next N `list_messages` calls hang: the Location Form target walk
     /// must be bounded like every other sweep read.
     pub hang_topic_messages: std::sync::atomic::AtomicUsize,
@@ -389,6 +394,7 @@ impl RecordingPlatform {
             fail_send_card: std::sync::atomic::AtomicUsize::new(0),
             fail_reply_in_thread: std::sync::atomic::AtomicUsize::new(0),
             no_topic_messages: std::sync::atomic::AtomicBool::new(false),
+            message_history: std::sync::Mutex::new(std::collections::HashMap::new()),
             hang_topic_messages: std::sync::atomic::AtomicUsize::new(0),
             fail_update: std::sync::Mutex::new(None),
             reply_card_outcomes: std::sync::Mutex::new(std::collections::VecDeque::new()),
@@ -452,6 +458,20 @@ impl RecordingPlatform {
             .lock()
             .unwrap()
             .insert(uuid.to_string(), message_id.to_string());
+    }
+
+    /// Script the `list_messages` history of one container for follow
+    /// reconciliation after the one-hour UUID dedupe window.
+    pub fn given_message_history(
+        &self,
+        container_type: &str,
+        container_id: &str,
+        messages: Vec<crate::feishu::client::ChatMessage>,
+    ) {
+        self.message_history
+            .lock()
+            .unwrap()
+            .insert((container_type.to_string(), container_id.to_string()), messages);
     }
 
     /// Set the `image_key` every `upload_image` returns (ADR-0076).
