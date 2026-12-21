@@ -4,9 +4,8 @@ use serde_json::json;
 
 /// Complete read, expected recent-200 window, or incomplete read (ADR-0137).
 /// Only `Truncated` renders the warning-style notice.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListBoundary {
-    #[default]
     Complete,
     RecentWindow,
     Truncated,
@@ -47,4 +46,50 @@ pub(super) fn neutral_list_notice(text: &str) -> serde_json::Value {
         "tag": "markdown",
         "content": crate::feishu::card::sanitize::sanitize_markdown(&format!("_({text})_"))
     })
+}
+
+/// Classify a bounded recent query: a full window is the expected boundary.
+pub(super) fn recent_window_boundary(list: &crate::backend::types::SessionList) -> ListBoundary {
+    if !list.truncated {
+        ListBoundary::Complete
+    } else if list.sessions.len() == RECENT_SESSION_WINDOW {
+        ListBoundary::RecentWindow
+    } else {
+        ListBoundary::Truncated
+    }
+}
+
+/// Classify a full-list search: any truncation is an incomplete read.
+pub(super) fn full_list_boundary(list: &crate::backend::types::SessionList) -> ListBoundary {
+    if list.truncated {
+        ListBoundary::Truncated
+    } else {
+        ListBoundary::Complete
+    }
+}
+
+/// Push the boundary notice for a list card.
+pub(super) fn push_list_boundary_notice(
+    elements: &mut Vec<serde_json::Value>,
+    boundary: ListBoundary,
+    recent_notice: &str,
+) {
+    match boundary {
+        ListBoundary::Complete => {}
+        ListBoundary::RecentWindow => elements.push(neutral_list_notice(recent_notice)),
+        ListBoundary::Truncated => elements.push(truncation_notice()),
+    }
+}
+
+/// Push a recent-window last-page reminder when the clamped page is last.
+pub(super) fn push_last_page_hint(
+    elements: &mut Vec<serde_json::Value>,
+    boundary: ListBoundary,
+    page: usize,
+    total_pages: usize,
+    hint: &str,
+) {
+    if boundary == ListBoundary::RecentWindow && page == total_pages {
+        elements.push(neutral_list_notice(hint));
+    }
 }
