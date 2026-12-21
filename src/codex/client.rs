@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::bridge::tasks::TasksHandle;
 
-use super::backend::{ConfiguredProviderFact, Projections, SkillCatalog};
+use super::backend::{ConfiguredProviderFact, DetachedThreads, Projections, SkillCatalog};
 use super::error::{CodexError, Result};
 use super::schema::{PINNED_VERSION, SurfaceProbe};
 use super::threads::{ThreadSettings, Threads};
@@ -79,6 +79,8 @@ pub(crate) struct CodexOptions {
     /// lifecycle builds (spec #930). A bare client leaves it `None` and gets
     /// its own cache.
     pub(crate) configured_provider_fact: Option<Arc<ConfiguredProviderFact>>,
+    /// The detached-thread markers shared across attachments (issue #1442).
+    pub(crate) detached: Option<DetachedThreads>,
 }
 
 impl CodexOptions {
@@ -92,6 +94,7 @@ impl CodexOptions {
             thread_settings: ThreadSettings::default(),
             pending: None,
             configured_provider_fact: None,
+            detached: None,
         }
     }
 
@@ -136,6 +139,14 @@ impl CodexOptions {
         configured_provider_fact: Arc<ConfiguredProviderFact>,
     ) -> Self {
         self.configured_provider_fact = Some(configured_provider_fact);
+        self
+    }
+
+    /// Carry the lifecycle's detached-thread markers into this connection
+    /// (issue #1442), so reconnects keep read-only observation and preserve
+    /// Desktop's per-thread config until an explicit re-attach.
+    pub(crate) fn with_detached(mut self, detached: DetachedThreads) -> Self {
+        self.detached = Some(detached);
         self
     }
 }
@@ -385,7 +396,11 @@ impl CodexClient {
         // same broadcast: `thread/status/changed` is server-broadcast, so
         // Session Sync must read it even for a thread this connection never
         // resumes.
-        let projections = Arc::new(Projections::default().with_pending(options.pending.clone()));
+        let projections = Arc::new(
+            Projections::default()
+                .with_pending(options.pending.clone())
+                .with_detached(options.detached.clone()),
+        );
         let threads = Threads::new(connection.clone(), options.thread_settings);
         projections.watch_thread_status(&connection, threads.clone());
 

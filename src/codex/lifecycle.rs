@@ -229,6 +229,9 @@ pub(crate) struct CodexLifecycle {
     /// connection this lifecycle attaches, so a liveness-probe replacement
     /// keeps a pick the user just made. A process restart drops it.
     pub(crate) pending: Arc<super::backend::PendingSelections>,
+    /// Idle-released threads shared across attachments (issue #1442), so a
+    /// replacement connection preserves Desktop-owned config on first resume.
+    detached: super::backend::DetachedThreads,
     /// The `model_provider` each successful `config/read` named, keyed by the
     /// read's exact directory (spec #930). The attached connection gets a
     /// snapshot Arc; invalidation replaces this Arc whenever that connection is
@@ -269,6 +272,7 @@ impl CodexLifecycle {
             tasks: TasksHandle::new(),
             authored: super::authorship::Authorship::in_memory(),
             pending: Arc::new(super::backend::PendingSelections::default()),
+            detached: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             configured_provider_fact: std::sync::RwLock::new(Arc::new(
                 super::backend::ConfiguredProviderFact::default(),
             )),
@@ -480,6 +484,7 @@ impl CodexLifecycle {
                 .with_tasks(self.tasks.clone())
                 .with_authorship(self.authored.clone())
                 .with_pending(self.pending.clone())
+                .with_detached(self.detached.clone())
                 .with_configured_provider_fact(self.configured_provider_fact_snapshot())
                 .with_thread_settings(super::threads::ThreadSettings::from(&self.settings));
             let dialed = CodexClient::connect(&options, probe.as_ref()).await;
@@ -2586,6 +2591,143 @@ mod tests {
             crate::backend::Backend::pending_model(&lifecycle, "thread-1").await,
             None,
             "the new turn consumes the shared pending"
+        );
+    }
+
+    /// Issue #1442 review: a detached marker survives attachment replacement,
+    /// so the new connection's first explicit re-attach preserves Desktop's
+    /// per-thread config instead of carrying cola's config overrides.
+    #[tokio::test]
+    async fn a_detached_thread_preserves_desktop_config_across_attachment_replacement() {
+        use crate::codex::client::{CodexClient, CodexOptions};
+        use crate::codex::threads::ThreadSettings;
+        use crate::codex::transport::Endpoint;
+        use crate::config::ReasoningSummary;
+
+        let fixture = Fixture::new();
+        let first = FakeServer::unix(&fixture.daemon_socket, "codex-tui/0.166.0 (test)").await;
+        first.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        fixture.link_daemon();
+        let lifecycle = fixture.lifecycle_with(CodexConfig {
+            start_server: crate::config::ServerStartPolicy::Never,
+            apply_on_adopt: true,
+            reasoning_summary: ReasoningSummary::Concise,
+            ..CodexConfig::default()
+        });
+        let never_busy = || false;
+        assert_eq!(
+            lifecycle
+                .ensure_attached(request(&never_busy))
+                .await
+                .expect("attached"),
+            AttachOutcome::Attached
+        );
+        crate::backend::Backend::transcript(&lifecycle, "thread-1")
+            .await
+            .expect("initial adopt");
+        assert_eq!(
+            first.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "concise" }))
+        );
+        assert!(
+            crate::backend::Backend::release_idle_session(&lifecycle, "thread-1")
+                .await
+                .expect("idle release"),
+            "the idle thread detaches"
+        );
+        first.wait_for_subscribers("thread-1", 0).await;
+
+        let replacement_path = fixture.root.path().join("daemon-1").join("app-server-control");
+        std::fs::create_dir_all(replacement_path.parent().expect("dir")).expect("dir");
+        let second = FakeServer::unix(&replacement_path, "codex-tui/0.166.0 (test)").await;
+        second.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let desktop = CodexClient::connect(
+            &CodexOptions::new(Endpoint::Unix(replacement_path.clone()))
+                .with_proxy_binary(crate::codex::test_server::proxy_helper())
+                .with_thread_settings(ThreadSettings {
+                    apply_on_adopt: true,
+                    reasoning_summary: Some(ReasoningSummary::Detailed),
+                    ..ThreadSettings::default()
+                }),
+            &PinnedProbe,
+        )
+        .await
+        .expect("desktop connection");
+        crate::backend::Backend::transcript(&desktop, "thread-1")
+            .await
+            .expect("desktop applies fresh config at zero subscribers");
+        assert_eq!(
+            second.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "detailed" }))
+        );
+        crate::backend::Backend::release_session(&desktop, "thread-1")
+            .await
+            .expect("desktop releases its subscription");
+        second.wait_for_subscribers("thread-1", 0).await;
+        let desktop_resumes = second.resume_calls();
+
+        std::fs::remove_file(fixture.environment.socket()).expect("remove link");
+        std::os::unix::fs::symlink(&replacement_path, fixture.environment.socket())
+            .expect("re-point the link");
+        assert_eq!(
+            lifecycle
+                .ensure_attached(request(&never_busy))
+                .await
+                .expect("reattached"),
+            AttachOutcome::Attached
+        );
+        let replacement = lifecycle.attached_client().await.expect("replacement client");
+        assert!(
+            replacement.projections.is_detached("thread-1"),
+            "the detached marker survives the replacement connection"
+        );
+        assert_eq!(
+            crate::backend::Backend::session_status(&lifecycle, "thread-1", None)
+                .await
+                .expect("detached status read"),
+            Some(crate::backend::types::SessionStatus::Idle),
+            "the detached thread is observed read-only after replacement"
+        );
+        assert_eq!(
+            second.resume_calls(),
+            desktop_resumes,
+            "the status read did not resume"
+        );
+
+        crate::backend::Backend::prompt(
+            &lifecycle,
+            "thread-1",
+            "continue",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the explicit prompt re-attaches");
+        let resumes = second.resume_params();
+        assert_eq!(resumes.len(), desktop_resumes + 1);
+        assert!(
+            resumes.last().expect("reattach resume").get("config").is_none(),
+            "the replacement's first re-attach carries no config override: {:?}",
+            resumes.last()
+        );
+        assert_eq!(
+            second.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "detailed" })),
+            "Desktop's fresh config is preserved across the replacement"
         );
     }
 
