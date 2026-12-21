@@ -6,6 +6,10 @@
 > **Amended by ADR-0128**: decision 3 is unchanged — cola never restarts the
 > user's app-server daemon — and is now what `/restart-runtime` reports as
 > `NotOwned` on a `codex` client.
+> **Amended by ADR-0138**: Codex's `thread/resume` subscription is now a
+> releasable temporary attachment; idle mapped threads detach with their cache
+> retained and re-attach without config overrides, and the companion handoff
+> releases them before Desktop launch.
 > The body below is the historical record and is not rewritten; this banner is
 > authoritative (convention: #1065).
 

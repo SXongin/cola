@@ -6,7 +6,7 @@
 use crate::bridge::handles::FlowHandles;
 use crate::bridge::turn::Turn;
 
-const RELEASE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+const RELEASE_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IdleReleaseReport {

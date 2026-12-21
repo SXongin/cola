@@ -270,6 +270,7 @@ async fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
         if let Some(ack) =
             handoff_before_desktop(cola_running, &layout, crate::bridge::control::HANDOFF_TIMEOUT).await?
         {
+            handoff_releases_ok(&ack)?;
             println!(
                 "已通知 cola 释放空闲的 Codex 订阅：释放 {}，跳过 {}，失败 {}",
                 ack.released, ack.skipped, ack.failed
@@ -285,6 +286,18 @@ async fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
             "shared"
         }
     );
+    Ok(())
+}
+
+fn handoff_releases_ok(ack: &crate::bridge::control::HandoffAck) -> anyhow::Result<()> {
+    if ack.failed > 0 {
+        anyhow::bail!(
+            "cola 报告 {} 个空闲 Codex 订阅释放失败（释放 {}，跳过 {}）；未启动 Desktop，请重试 `cola companion desktop`",
+            ack.failed,
+            ack.released,
+            ack.skipped
+        );
+    }
     Ok(())
 }
 
@@ -439,5 +452,24 @@ mod tests {
             .expect("handoff ran");
         assert_eq!(ack.released, 3);
         assert_eq!(ack.id, responder.await.unwrap());
+    }
+
+    #[test]
+    fn a_handoff_with_failed_releases_blocks_desktop_launch() {
+        let failed = crate::bridge::control::HandoffAck {
+            version: crate::bridge::control::VERSION,
+            id: "h".into(),
+            released: 1,
+            skipped: 0,
+            failed: 2,
+        };
+        let error = handoff_releases_ok(&failed).expect_err("failed releases block launch");
+        assert!(error.to_string().contains("2 个"), "{error}");
+        let busy = crate::bridge::control::HandoffAck {
+            failed: 0,
+            skipped: 3,
+            ..failed
+        };
+        handoff_releases_ok(&busy).expect("busy sessions do not block launch");
     }
 }
