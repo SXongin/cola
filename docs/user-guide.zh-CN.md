@@ -495,7 +495,7 @@ companion 绝不复制或伪造 Desktop 的线程级能力配置/环境变量。
 正在渲染的实时卡片）；空闲的映射会话在短暂宽限期后释放订阅，之后通过
 `thread/status/changed`、`thread/read` 与 `thread/turns/list` 只读观察。下一条
 飞书消息会重新订阅且不携带 config 覆盖，因此保留 Desktop 在线程无订阅者期间
-应用的线程级配置。共享模式下 companion 启动 Desktop 前会先确认 daemon 与
+应用的线程级配置。共享模式下 companion 启动 Desktop 前会先确认 app-server daemon 与
 bridge 已就绪，再通过内部交接通道通知运行中的 cola 释放空闲映射订阅（保留映射
 与卡片），使 Desktop 首次 resume 时零订阅者、立即应用新配置而不必等 60 秒卸载
 宽限期。活跃回合与待处理请求期间绝不释放。在 cola 重新订阅前已经挂起的权限/
