@@ -681,6 +681,9 @@ struct State {
     turn_start_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// How many held `turn/start` replies have reached the gate.
     turn_start_gate_entered: AtomicUsize,
+    /// One-shot: hold the next `thread/compact/start` reply behind this gate.
+    compact_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    compact_gate_entered: AtomicUsize,
     /// The next turn/item id the server assigns, as the real server does.
     next_turn: AtomicUsize,
     next_item: AtomicUsize,
@@ -815,6 +818,8 @@ impl Default for State {
             omit_fold_started_at: std::sync::atomic::AtomicBool::new(false),
             turn_start_gate: std::sync::Mutex::new(None),
             turn_start_gate_entered: AtomicUsize::new(0),
+            compact_gate: std::sync::Mutex::new(None),
+            compact_gate_entered: AtomicUsize::new(0),
             next_turn: AtomicUsize::new(1),
             next_item: AtomicUsize::new(1),
             next_thread: AtomicUsize::new(1),
@@ -1392,6 +1397,20 @@ impl FakeServer {
         }
     }
 
+    /// Delay the next `thread/turns/list` replies for a seeded thread.
+    pub(crate) fn set_turns_page_delay(&self, thread_id: &str, delay_ms: u64) {
+        if let Some(thread) = self
+            .state
+            .threads
+            .lock()
+            .expect("scripted threads")
+            .iter_mut()
+            .find(|thread| thread.id == thread_id)
+        {
+            thread.turns_page_delay_ms = delay_ms;
+        }
+    }
+
     /// Replace a thread's persisted turns, as a later server write would.
     pub(crate) fn set_turns(&self, thread_id: &str, turns: Vec<Value>) {
         if let Some(thread) = self
@@ -1592,6 +1611,19 @@ impl FakeServer {
     /// was lost.
     pub(crate) fn drop_next_turn_start_response(&self) {
         self.state.drop_on_turn_start.store(true, Ordering::SeqCst);
+    }
+
+    /// Hold the next `thread/compact/start` reply behind the returned gate.
+    pub(crate) fn hold_next_compact_response(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.state.compact_gate.lock().expect("compact gate") = Some(Arc::clone(&gate));
+        self.state.compact_gate_entered.store(0, Ordering::SeqCst);
+        gate
+    }
+
+    /// How many held `thread/compact/start` replies have reached the gate.
+    pub(crate) fn compact_gate_entered(&self) -> usize {
+        self.state.compact_gate_entered.load(Ordering::SeqCst)
     }
 
     /// Answer the next `thread/compact/start` with a JSON-RPC error.
@@ -2204,6 +2236,11 @@ where
                 .lock()
                 .expect("compact params")
                 .push(params.clone());
+            let gate = state.compact_gate.lock().expect("compact gate").take();
+            if let Some(gate) = gate {
+                state.compact_gate_entered.fetch_add(1, Ordering::SeqCst);
+                let _permit = gate.acquire().await.expect("compact gate");
+            }
             if state.reject_compact.swap(false, Ordering::SeqCst) {
                 return reply_error(sink, id, -32000, "compaction refused").await;
             }
