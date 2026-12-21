@@ -3647,6 +3647,7 @@ impl Backend for CodexClient {
             variant: None,
         });
         let title = (!thread.title().is_empty()).then(|| thread.title().to_string());
+        let originator = thread.wire_originator();
         Ok(SessionInfo {
             id: thread.id,
             parent_id: thread.parent_thread_id,
@@ -3659,7 +3660,7 @@ impl Backend for CodexClient {
                 updated: thread.updated_at.saturating_mul(1000),
                 archived: None,
             }),
-            originator: thread.originator,
+            originator,
         })
     }
 
@@ -4664,6 +4665,29 @@ mod tests {
             .await
             .expect("the session read");
         assert_eq!(info.originator.as_deref(), Some("Codex Desktop"));
+
+        let (legacy_server, legacy_url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut legacy = ScriptedThread::adopted("thread-2", "session-two", "/work/cola", "legacy");
+        legacy.originator = None;
+        legacy.source = "cli".to_string();
+        legacy_server.seed_thread(legacy);
+        let legacy_client = connect(&legacy_url).await;
+        let info = legacy_client
+            .session_info("thread-2", Some("/work/cola"))
+            .await
+            .expect("the legacy session read");
+        assert_eq!(
+            info.originator.as_deref(),
+            Some("cli"),
+            "a legacy thread falls back to its string source"
+        );
+        let list = crate::backend::Backend::list_sessions(
+            &legacy_client,
+            crate::backend::types::SessionListQuery::default(),
+        )
+        .await
+        .expect("the legacy list read");
+        assert_eq!(list.sessions[0].originator.as_deref(), Some("cli"));
     }
 
     /// The wire's `modelProvider` is nullable, and cola must not turn "the

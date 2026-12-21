@@ -64,7 +64,9 @@ window established by ADR-0137.
   `/sync` uses the same query/card as `/switch`, so ADR-0137's window boundary,
   truncation and pagination behavior remain unchanged.
 - The follow sidecar adds one small durable file per state directory. Its
-  `version` follows ADR-0091 and a missing, unreadable or corrupt file fails
-  open as no follows. The one-hour UUID dedupe window bounds exactly-once
-  delivery across an immediate restart; notifications are reminder cards, not
-  ledger entries, so a longer outage may re-offer a still-recent thread.
+  `version` follows ADR-0091: a missing, unreadable or corrupt file fails open
+  as no follows, while an unsupported declared version refuses startup rather
+  than being silently overwritten. The one-hour UUID dedupe window bounds
+  exactly-once delivery across an immediate restart; notifications are reminder
+  cards, not ledger entries, so a longer outage may re-offer a still-recent
+  thread.

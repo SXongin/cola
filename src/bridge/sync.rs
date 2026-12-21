@@ -74,14 +74,14 @@ pub struct SyncFlow {
 
 impl SyncFlow {
     /// Load the persisted follow state from `path`, failing open on a missing
-    /// or unreadable sidecar and logging an unsupported version.
-    pub(crate) fn open(path: PathBuf) -> Self {
-        let state = load_state(&path);
-        Self {
+    /// or unreadable sidecar and refusing an unsupported declared version.
+    pub(crate) fn open(path: PathBuf) -> anyhow::Result<Self> {
+        let state = load_state(&path)?;
+        Ok(Self {
             path,
             state: Mutex::new(state),
             poll_interval_ms: AtomicU64::new(FOLLOW_POLL_INTERVAL_MS),
-        }
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, SyncFile> {
@@ -377,31 +377,32 @@ pub(crate) fn follow_notification_uuid(key: &ThreadKey, thread_id: &str) -> Stri
     out
 }
 
-fn load_state(path: &std::path::Path) -> SyncFile {
-    match crate::bridge::sidecar::read_versioned(path, "Codex sync follow state") {
-        crate::bridge::sidecar::VersionedRead::Missing
-        | crate::bridge::sidecar::VersionedRead::Unreadable
-        | crate::bridge::sidecar::VersionedRead::Corrupt => SyncFile::default(),
-        crate::bridge::sidecar::VersionedRead::Unsupported(version) => {
-            tracing::error!(
-                "{} declares unsupported format version {version} (this build writes {}); \
+fn load_state(path: &std::path::Path) -> anyhow::Result<SyncFile> {
+    Ok(
+        match crate::bridge::sidecar::read_versioned(path, "Codex sync follow state") {
+            crate::bridge::sidecar::VersionedRead::Missing
+            | crate::bridge::sidecar::VersionedRead::Unreadable
+            | crate::bridge::sidecar::VersionedRead::Corrupt => SyncFile::default(),
+            crate::bridge::sidecar::VersionedRead::Unsupported(version) => {
+                anyhow::bail!(
+                    "{} declares unsupported format version {version} (this build writes {}); \
                  refusing to read it as version 0",
-                path.display(),
-                crate::state::STATE_FORMAT_VERSION
-            );
-            SyncFile::default()
-        }
-        crate::bridge::sidecar::VersionedRead::Legacy(raw)
-        | crate::bridge::sidecar::VersionedRead::Current(raw)
-        | crate::bridge::sidecar::VersionedRead::Previous(raw) => serde_json::from_str::<SyncFile>(&raw)
-            .unwrap_or_else(|error| {
-                tracing::warn!(
-                    "could not parse {} ({error}); starting with an empty Codex sync follow state",
-                    path.display()
+                    path.display(),
+                    crate::state::STATE_FORMAT_VERSION
                 );
-                SyncFile::default()
-            }),
-    }
+            }
+            crate::bridge::sidecar::VersionedRead::Legacy(raw)
+            | crate::bridge::sidecar::VersionedRead::Current(raw)
+            | crate::bridge::sidecar::VersionedRead::Previous(raw) => serde_json::from_str::<SyncFile>(&raw)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        "could not parse {} ({error}); starting with an empty Codex sync follow state",
+                        path.display()
+                    );
+                    SyncFile::default()
+                }),
+        },
+    )
 }
 
 fn dedupe_by_id(sessions: Vec<SessionListInfo>) -> Vec<SessionListInfo> {
@@ -567,7 +568,7 @@ async fn toggle_sync_follow(
             .platform
             .reply_text(
                 message_id,
-                &format!("⚠️ 已开启 Codex 新会话跟随，但保存失败（重启后会丢失）：目录 `{directory}`"),
+                &format!("⚠️ 未能开启 Codex 新会话跟随：保存跟随状态失败（目录 `{directory}`）。"),
             )
             .await?;
         return Ok(());

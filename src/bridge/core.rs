@@ -434,7 +434,7 @@ impl SharedCore {
             permission,
             question,
             external: Arc::new(crate::bridge::external::ExternalFlow::new(notice_rules)),
-            sync: Arc::new(crate::bridge::sync::SyncFlow::open(layout.codex_sync_follows())),
+            sync: Arc::new(crate::bridge::sync::SyncFlow::open(layout.codex_sync_follows())?),
             answered_requests: Arc::new(Mutex::new(HashSet::new())),
             settling_requests: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),

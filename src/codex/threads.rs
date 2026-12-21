@@ -130,6 +130,17 @@ impl Thread {
             .unwrap_or(&self.preview)
     }
 
+    /// The originator value a discovery row reports: the recorded wire field,
+    /// falling back to a string `source` on legacy threads that predate it.
+    pub(crate) fn wire_originator(&self) -> Option<String> {
+        self.originator.clone().or_else(|| {
+            self.source
+                .as_str()
+                .filter(|source| !source.is_empty())
+                .map(str::to_string)
+        })
+    }
+
     /// The neutral row the session list consumes (spec #860, #870). `id` is the
     /// **thread** id — the identity every thread-scoped call takes — while the
     /// session tree root stays on [`Thread::session_id`], where `/attach` reads
@@ -156,12 +167,7 @@ impl Thread {
                 updated: self.updated_at.saturating_mul(1000),
                 archived: None,
             }),
-            originator: self.originator.clone().or_else(|| {
-                self.source
-                    .as_str()
-                    .filter(|source| !source.is_empty())
-                    .map(str::to_string)
-            }),
+            originator: self.wire_originator(),
         }
     }
 }

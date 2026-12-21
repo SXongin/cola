@@ -550,6 +550,67 @@ async fn sync_follow_failed_send_stays_pending_and_retries() {
     );
 }
 
+/// An unsupported newer sidecar version refuses startup and is never
+/// rewritten by this build (ADR-0091 decision 5).
+#[tokio::test]
+async fn sync_refuses_unsupported_sidecar_version_without_rewriting() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let sync_file = dir.path().join("codex_sync_follows.json");
+    let newer = serde_json::json!({
+        "version": crate::state::STATE_FORMAT_VERSION + 1,
+        "follows": [],
+    });
+    let raw = serde_json::to_string(&newer).unwrap();
+    std::fs::write(&sync_file, &raw).unwrap();
+    let backend = codex_backend();
+    let platform = Arc::new(RecordingPlatform::new());
+
+    let err = match App::new(test_config(&session_file), Arc::new(backend), platform) {
+        Ok(_) => panic!("an unsupported sync sidecar version must refuse startup"),
+        Err(error) => error,
+    };
+    assert!(
+        err.to_string().contains("unsupported format version"),
+        "the failure names the unsupported version: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sync_file).unwrap(),
+        raw,
+        "the newer sidecar stays untouched"
+    );
+}
+
+/// A failed write of the enable baseline reports that following was not
+/// enabled instead of claiming success while memory has no follow entry.
+#[tokio::test]
+async fn sync_follow_enable_persist_failure_reports_not_enabled() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let work = fixture_dir("sync-enable-fail-work");
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut backend = codex_backend();
+    backend.given_sessions(vec![codex_thread(COLA, "旧会话", &work, now - 600_000, "cola")]);
+    // A non-empty directory at the sidecar path makes the atomic rename fail.
+    let blocked = dir.path().join("codex_sync_follows.json");
+    std::fs::create_dir_all(blocked.join("blocker")).unwrap();
+    let (app, platform) = build_app(test_config(&session_file), backend).await;
+    seed_active(&app, COLA, &work).await;
+
+    send_command(&app, "/sync follow", "m_follow").await;
+    let texts = platform.texts().await;
+    assert!(
+        texts.iter().any(|text| text.contains("未能开启")),
+        "the reply says following was not enabled: {texts:?}"
+    );
+    assert!(
+        app.sync.status(&lobby_key()).is_none(),
+        "no in-memory follow exists when the baseline cannot persist"
+    );
+}
+
 /// `/sync` is a Codex-client surface and reports itself unavailable on another
 /// Agent Client without touching the session list.
 #[tokio::test]
