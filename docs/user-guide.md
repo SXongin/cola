@@ -621,7 +621,8 @@ grace and is observed read-only through `thread/status/changed`, `thread/read`
 and `thread/turns/list`. The next Feishu message re-subscribes without carrying
 config overrides, preserving any per-thread config Desktop applied while the
 thread had no subscriber. Before launching Desktop in shared mode the companion
-first ensures the daemon and bridge are ready, then asks a running cola through
+first ensures the app-server daemon and bridge are ready, then asks a running cola
+through
 an internal handoff channel to release its idle mapped subscriptions (mappings
 and cards stay), so Desktop's first resume reaches the thread at zero
 subscribers and applies fresh config immediately without waiting for the 60 s

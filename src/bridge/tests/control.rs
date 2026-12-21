@@ -139,8 +139,14 @@ async fn handle_handoff_releases_idle_mappings_and_keeps_them_mapped() {
         core.sessions.lock().await.get_active(&thread_key).is_some(),
         "handoff keeps the session mapping"
     );
-    assert!(!layout.handoff_request().exists());
-    assert!(layout.handoff_ack().exists());
+    assert!(
+        !layout.handoff_request().exists(),
+        "the processed request file is removed"
+    );
+    assert!(
+        layout.handoff_ack().exists(),
+        "the acknowledgement file is written"
+    );
 }
 
 /// A session holding an in-flight turn is counted skipped without asking

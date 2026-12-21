@@ -1,7 +1,7 @@
 //! Idle subscription release (issue #1442): a mapped session keeps its
 //! mapping, card and cached transcript, while an idle Backend subscription is
-//! dropped so another client (ChatGPT Desktop) can resume the thread at zero
-//! subscribers and apply fresh per-thread config.
+//! dropped so another client (the Codex desktop app) can resume the thread at
+//! zero subscribers and apply fresh per-thread config.
 
 use crate::bridge::handles::FlowHandles;
 use crate::bridge::turn::Turn;

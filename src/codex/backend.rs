@@ -77,6 +77,9 @@ const ADOPTION_DRAIN_LIMIT: usize = 1024;
 /// feeds [`Projections`] without a subscription.
 const THREAD_STATUS_CHANGED: &str = "thread/status/changed";
 
+/// Bound the fresh `thread/read` that confirms idleness before an idle detach.
+const RELEASE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// The image mimes Codex's own image pipeline decodes. `UserInput` has no
 /// document/file variant, so a prompt attachment outside this set is a named
 /// refusal, never a silently missing part (issue #1055).
@@ -1410,6 +1413,37 @@ impl CodexClient {
         self.release_thread_locked(thread_id, false).await
     }
 
+    /// Confirm idleness with a fresh server read before unsubscribing, not the
+    /// cached projection alone: a `thread/status/changed` broadcast could still
+    /// be queued when the cached status says idle. A failed/unanswered read is
+    /// conservative (not idle) so an unknown state is never released.
+    async fn confirm_idle(&self, thread_id: &str) -> bool {
+        match tokio::time::timeout(RELEASE_CONFIRM_TIMEOUT, self.threads().read(thread_id, true)).await {
+            Ok(Ok(thread)) => {
+                let active = decode_thread_status(&thread.status) == Some(ThreadStatus::Active);
+                let turn_live = thread
+                    .turns
+                    .iter()
+                    .any(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"));
+                !active && !turn_live
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    thread = %thread_id,
+                    "idle release skipped: fresh thread/read failed: {error}"
+                );
+                false
+            }
+            Err(_) => {
+                tracing::debug!(
+                    thread = %thread_id,
+                    "idle release skipped: fresh thread/read timed out"
+                );
+                false
+            }
+        }
+    }
+
     /// Release an idle mapped thread's subscription while keeping its
     /// mapping, card and transcript cache: the thread stays detached and reads
     /// observe it read-only until the next interaction re-subscribes without
@@ -1423,6 +1457,7 @@ impl CodexClient {
         if self.projections.is_idle(thread_id)
             && !self.approvals.has_pending_for_thread(thread_id)
             && !self.authored.is_pending(thread_id)
+            && self.confirm_idle(thread_id).await
         {
             self.projections.mark_detached(thread_id);
             let had = self.projections.has_release(thread_id);
@@ -10070,6 +10105,43 @@ mod tests {
         wait_for_text(&client, "thread-1", "after re-adoption").await;
     }
 
+    /// Issue #1442 review: a fresh server read closes the stale-status race;
+    /// an in-progress turn the client has not folded yet blocks the detach.
+    #[tokio::test]
+    async fn a_fresh_read_of_an_active_turn_blocks_idle_detach() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+        assert!(
+            client.projections.observed_status("thread-1") != Some(ThreadStatus::Active),
+            "the client's cached status is not active"
+        );
+        server.set_turns(
+            "thread-1",
+            vec![scripted_turn(
+                "turn-live",
+                "inProgress",
+                1_700_000_000,
+                "item-live",
+                "working",
+            )],
+        );
+
+        assert!(
+            !client.release_idle_session("thread-1").await.expect("check"),
+            "the fresh read sees the live turn despite the cached idle state"
+        );
+        assert_eq!(server.unsubscribe_calls(), 0);
+        assert_eq!(server.subscribers("thread-1"), 1);
+    }
+
     /// Issue #1442: an idle mapped thread detaches with its cache retained;
     /// detached reads fetch persisted history through `thread/read` and
     /// `thread/turns/list` without sending `thread/resume`.
@@ -10178,7 +10250,10 @@ mod tests {
         );
         assert_eq!(server.resume_calls(), 2, "the active broadcast reattached");
         server.wait_for_subscribers("thread-1", 1).await;
-        assert!(!client.projections.is_detached("thread-1"));
+        assert!(
+            !client.projections.is_detached("thread-1"),
+            "the re-attached thread is no longer detached"
+        );
     }
 
     /// Issue #1442: a live turn blocks idle detach.
@@ -10556,13 +10631,19 @@ mod tests {
             .expect("join")
             .expect_err("the silent unsubscribe times out");
         assert!(error.to_string().contains("did not answer"), "{error}");
-        assert!(!client.projections.is_detached("thread-1"));
+        assert!(
+            !client.projections.is_detached("thread-1"),
+            "a timed-out release clears the detached mark"
+        );
 
         client
             .ensure_subscription("thread-1")
             .await
             .expect("re-attach after the timed-out release");
-        assert!(!client.projections.is_detached("thread-1"));
+        assert!(
+            !client.projections.is_detached("thread-1"),
+            "the re-attach clears the detached mark"
+        );
         assert!(
             client.projections.is_seeded("thread-1"),
             "the re-attach seeds a live subscription"
