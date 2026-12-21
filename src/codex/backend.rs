@@ -2064,6 +2064,9 @@ impl CodexClient {
             }
             Err(_) => None,
         };
+        if !self.projections.is_detached(thread_id) {
+            return false;
+        }
         if status == Some(ThreadStatus::Active) {
             self.projections.apply_read_status(thread_id, status, boundary);
             if self.projections.observed_status(thread_id) == Some(ThreadStatus::Active) {
@@ -2077,6 +2080,11 @@ impl CodexClient {
                     thread = %thread_id,
                     "detached codex read failed; keeping the retained cache marked incomplete: {error}"
                 );
+                let adoption = self.projections.adoption_lock(thread_id);
+                let _guard = adoption.lock().await;
+                if !self.projections.is_detached(thread_id) {
+                    return false;
+                }
                 self.projections.mark_incomplete(thread_id);
                 if status == Some(ThreadStatus::Active) {
                     self.projections.apply_read_status(thread_id, status, boundary);
@@ -2084,6 +2092,11 @@ impl CodexClient {
                 return self.projections.observed_status(thread_id) == Some(ThreadStatus::Active);
             }
         };
+        let adoption = self.projections.adoption_lock(thread_id);
+        let _guard = adoption.lock().await;
+        if !self.projections.is_detached(thread_id) {
+            return false;
+        }
         self.projections.resync(thread_id, &turns, boundary);
         let live = self.projections.live_turn(thread_id).is_some();
         let observed = self.projections.observed_status(thread_id);
@@ -2692,21 +2705,6 @@ pub(crate) fn client_error(error: CodexError) -> BridgeError {
     }
 }
 
-/// Whether a `thread/read` failure is the recorded **no-rollout** answer for
-/// this child: code `-32600` and `no rollout found for thread id <id>`
-/// (`threads::is_no_rollout`, shared with `thread/resume`'s no-history state).
-///
-/// This is NOT absence: a thread created by `thread/start` answers it until it
-/// has run a turn, and a child `spawnAgent` just created is exactly such a
-/// thread. It is `Unfinished` — a healthy child with no turn yet — never
-/// `Gone`.
-fn thread_has_no_history(error: &CodexError, child_id: &str) -> bool {
-    matches!(
-        error,
-        CodexError::Rpc { code, detail, .. } if crate::codex::threads::is_no_rollout(*code, child_id, detail)
-    )
-}
-
 /// The evidence a child thread's own persisted turns carry (spec #1057's P4,
 /// ADR-0080): its newest turn is the terminal item. A turn still `inProgress`
 /// (or one with no completion clock) is no evidence — the run stays exactly as
@@ -2734,13 +2732,6 @@ fn thread_evidence(turns: &[Value]) -> ChildEvidence {
             .and_then(Value::as_i64)
             .map(|seconds| seconds.saturating_mul(1000)),
     }
-}
-
-/// Whether an id can name a Codex thread. Thread ids are UUIDs, not OpenCode
-/// `ses…` handles; only an empty id (a request that named no thread) is
-/// unaddressable. Shared by the client and the lifecycle's static answer.
-fn codable_thread_id(id: &str) -> bool {
-    !id.trim().is_empty()
 }
 
 #[async_trait]
@@ -3646,7 +3637,7 @@ impl Backend for CodexClient {
     }
 
     fn is_addressable_session_id(&self, id: &str) -> bool {
-        codable_thread_id(id)
+        super::detach::codable_thread_id(id)
     }
 
     async fn transcript(&self, session_id: &str) -> Result<SessionTranscript> {
@@ -3797,7 +3788,7 @@ impl Backend for CodexClient {
         match self.threads().read(child_id, false).await {
             Ok(_) => {}
             Err(error) => {
-                let no_history = thread_has_no_history(&error, child_id);
+                let no_history = super::detach::thread_has_no_history(&error, child_id);
                 return match self.threads().child_exists(child_id).await {
                     Ok(false) => Ok(ChildEvidence::Gone),
                     Ok(true) if no_history => Ok(ChildEvidence::Unfinished),
@@ -4275,7 +4266,7 @@ impl Backend for CodexLifecycle {
     }
 
     fn is_addressable_session_id(&self, id: &str) -> bool {
-        codable_thread_id(id)
+        super::detach::codable_thread_id(id)
     }
 
     async fn transcript(&self, session_id: &str) -> Result<SessionTranscript> {
@@ -10402,6 +10393,86 @@ mod tests {
         assert!(
             client.projections.is_detached("thread-1"),
             "the newer idle broadcast keeps the thread detached"
+        );
+    }
+
+    /// Issue #1442 review: a re-attach during a delayed detached history read
+    /// must not let the stale history page overwrite the live projection.
+    #[tokio::test]
+    async fn a_reattach_during_a_delayed_history_read_keeps_the_live_turn() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "idle");
+        thread.turns = vec![scripted_turn(
+            "turn-1",
+            "completed",
+            1_700_000_000,
+            "item-1",
+            "old",
+        )];
+        server.seed_thread(thread);
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        assert!(client.release_idle_session("thread-1").await.expect("detach"));
+        server.wait_for_subscribers("thread-1", 0).await;
+        server.set_turns_page_delay("thread-1", 500);
+        let before = server.turns_calls();
+        let reading = tokio::spawn({
+            let client = client.clone();
+            async move { client.transcript("thread-1").await }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.turns_calls() == before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the detached history read never reached its turn page"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        server.set_turns_page_delay("thread-1", 0);
+        server.set_turns(
+            "thread-1",
+            vec![
+                scripted_turn("turn-1", "completed", 1_700_000_000, "item-1", "old"),
+                scripted_turn("turn-2", "completed", 1_700_000_010, "item-2", "new"),
+            ],
+        );
+        server.push_notification(
+            "thread/status/changed",
+            json!({
+                "threadId": "thread-1",
+                "status": { "type": "active", "activeFlags": [] },
+            }),
+        );
+        loop {
+            let live = client.projections.transcript("thread-1");
+            if !client.projections.is_detached("thread-1")
+                && live.messages.iter().any(|message| message.text().contains("new"))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the active broadcast never re-attached and folded the new turn"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let original = reading.await.expect("join").expect("the detached read completes");
+        assert!(
+            original
+                .messages
+                .iter()
+                .any(|message| message.text().contains("new")),
+            "the reattached live projection keeps the new turn: {:?}",
+            original.messages
+        );
+        let after = client.transcript("thread-1").await.expect("live transcript");
+        assert!(
+            after
+                .messages
+                .iter()
+                .any(|message| message.text().contains("new")),
+            "the delayed history page did not overwrite the live turn: {:?}",
+            after.messages
         );
     }
 
