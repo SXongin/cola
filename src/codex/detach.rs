@@ -236,3 +236,7 @@ pub(crate) fn not_attached() -> crate::error::BridgeError {
         detail: "not attached to a codex app-server daemon".to_string(),
     }
 }
+
+pub(crate) fn is_active_detached(projections: &Projections, thread_id: &str) -> bool {
+    projections.is_detached(thread_id) && projections.observed_status(thread_id) == Some(ThreadStatus::Active)
+}
