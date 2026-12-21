@@ -816,7 +816,7 @@ impl Projections {
     /// family is server-broadcast (ADR-0090's amendment), so this is a second,
     /// subscription-free reader of the same broadcast the thread dispatcher
     /// consumes; it owns no thread and sends no request.
-    pub(crate) fn watch_thread_status(self: &Arc<Self>, connection: &RpcConnection) {
+    pub(crate) fn watch_thread_status(self: &Arc<Self>, connection: &RpcConnection, threads: Threads) {
         let mut inbound = connection.inbound();
         let connection = connection.clone();
         let projections = Arc::downgrade(self);
@@ -827,7 +827,26 @@ impl Projections {
                         let Some(projections) = projections.upgrade() else {
                             return;
                         };
+                        let thread_id = params.get("threadId").and_then(Value::as_str).map(str::to_string);
+                        let active =
+                            params.get("status").and_then(decode_thread_status) == Some(ThreadStatus::Active);
+                        let reattach =
+                            active && thread_id.as_deref().is_some_and(|id| projections.is_detached(id));
                         projections.ingest_status(&params, seq);
+                        if reattach && let Some(thread_id) = thread_id {
+                            let threads = threads.clone();
+                            let projections = Arc::clone(&projections);
+                            tokio::spawn(async move {
+                                if let Err(error) =
+                                    ensure_subscription_with(&threads, &projections, &thread_id).await
+                                {
+                                    tracing::debug!(
+                                        thread = %thread_id,
+                                        "could not re-attach a detached codex thread after its active status: {error}"
+                                    );
+                                }
+                            });
+                        }
                     }
                     Ok(Inbound::Closed) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         // The socket is gone: a cached run state can no longer
@@ -1900,60 +1919,7 @@ impl CodexClient {
     /// otherwise returns what is cached, explicitly truncated; the task keeps
     /// paging and the next read sees the complete history.
     pub(crate) async fn ensure_subscription(&self, thread_id: &str) -> CodexResult<()> {
-        let detached = self.projections.is_detached(thread_id);
-        match self.projections.state(thread_id) {
-            Some(SubscriptionState::Live) if !detached => return Ok(()),
-            Some(SubscriptionState::PagingIncomplete { .. }) if !detached => {
-                // A read never pages. It signals the subscriber, which is the
-                // only consumer, so no event can be held across a page.
-                self.projections.request_resync(thread_id);
-                return Ok(());
-            }
-            Some(SubscriptionState::Adopting) => {
-                self.wait_for_initial(thread_id).await;
-                return Ok(());
-            }
-            _ => {}
-        }
-        let adoption = self.projections.adoption_lock(thread_id);
-        let adopting = adoption.lock().await;
-        let detached = self.projections.is_detached(thread_id);
-        match self.projections.state(thread_id) {
-            Some(SubscriptionState::Live) if !detached => return Ok(()),
-            Some(SubscriptionState::PagingIncomplete { .. }) if !detached => {
-                self.projections.request_resync(thread_id);
-                return Ok(());
-            }
-            Some(SubscriptionState::Adopting) => {
-                drop(adopting);
-                self.wait_for_initial(thread_id).await;
-                return Ok(());
-            }
-            _ => {
-                let was_detached = self.projections.is_detached(thread_id);
-                self.projections.clear_detached(thread_id);
-                // Register the release channel before spawning: a release that
-                // arrives while `thread/resume` is in flight is queued for the
-                // task instead of being lost.
-                let (release, releases) = tokio::sync::mpsc::unbounded_channel();
-                self.projections.watch_release(thread_id, release);
-                self.projections.set_state(thread_id, SubscriptionState::Adopting);
-                let epoch = self.projections.begin_subscription(thread_id);
-                let task = tokio::spawn(run_thread(
-                    self.threads().clone(),
-                    Arc::downgrade(&self.projections),
-                    thread_id.to_string(),
-                    self.projections.resync_signal(thread_id),
-                    releases,
-                    epoch,
-                    !was_detached,
-                ));
-                self.projections.track(task);
-            }
-        }
-        drop(adopting);
-        self.wait_for_initial(thread_id).await;
-        Ok(())
+        ensure_subscription_with(self.threads(), &self.projections, thread_id).await
     }
 
     /// Best-effort on-demand re-attach when a status broadcast reports an
@@ -1991,26 +1957,87 @@ impl CodexClient {
             }
         }
     }
+}
 
-    /// Wait a bounded time for the subscriber to leave `Adopting`. On expiry
-    /// the current projection is marked truncated (empty is acceptable) and
-    /// the task keeps paging in the background.
-    async fn wait_for_initial(&self, thread_id: &str) {
-        if !self.projections.is_adopting(thread_id) {
-            return;
+/// Subscribe `thread_id` on `threads`, serialized with detach by the per-thread
+/// adoption lock. Shared by the client read path and the status watcher's
+/// detached-active re-attach.
+async fn ensure_subscription_with(
+    threads: &Threads,
+    projections: &Arc<Projections>,
+    thread_id: &str,
+) -> CodexResult<()> {
+    let detached = projections.is_detached(thread_id);
+    match projections.state(thread_id) {
+        Some(SubscriptionState::Live) if !detached => return Ok(()),
+        Some(SubscriptionState::PagingIncomplete { .. }) if !detached => {
+            // A read never pages. It signals the subscriber, which is the
+            // only consumer, so no event can be held across a page.
+            projections.request_resync(thread_id);
+            return Ok(());
         }
-        let ready = self.projections.ready_signal(thread_id);
-        let _ = tokio::time::timeout(INITIAL_READ_BOUND, async {
-            loop {
-                if !self.projections.is_adopting(thread_id) {
-                    break;
-                }
-                ready.notified().await;
-            }
-        })
-        .await;
-        self.projections.mark_incomplete_if_adopting(thread_id);
+        Some(SubscriptionState::Adopting) => {
+            wait_for_initial(projections, thread_id).await;
+            return Ok(());
+        }
+        _ => {}
     }
+    let adoption = projections.adoption_lock(thread_id);
+    let adopting = adoption.lock().await;
+    let detached = projections.is_detached(thread_id);
+    match projections.state(thread_id) {
+        Some(SubscriptionState::Live) if !detached => return Ok(()),
+        Some(SubscriptionState::PagingIncomplete { .. }) if !detached => {
+            projections.request_resync(thread_id);
+            return Ok(());
+        }
+        Some(SubscriptionState::Adopting) => {
+            drop(adopting);
+            wait_for_initial(projections, thread_id).await;
+            return Ok(());
+        }
+        _ => {
+            let was_detached = projections.is_detached(thread_id);
+            projections.clear_detached(thread_id);
+            let (release, releases) = tokio::sync::mpsc::unbounded_channel();
+            projections.watch_release(thread_id, release);
+            projections.set_state(thread_id, SubscriptionState::Adopting);
+            let epoch = projections.begin_subscription(thread_id);
+            let task = tokio::spawn(run_thread(
+                threads.clone(),
+                Arc::downgrade(projections),
+                thread_id.to_string(),
+                projections.resync_signal(thread_id),
+                releases,
+                epoch,
+                !was_detached,
+            ));
+            projections.track(task);
+        }
+    }
+    drop(adopting);
+    wait_for_initial(projections, thread_id).await;
+    Ok(())
+}
+
+/// Wait a bounded time for the subscriber to leave `Adopting`. On expiry the
+/// current projection is marked truncated (empty is acceptable) and the task
+/// keeps paging in the background.
+async fn wait_for_initial(projections: &Projections, thread_id: &str) {
+    if !projections.is_adopting(thread_id) {
+        return;
+    }
+    let ready = projections.ready_signal(thread_id);
+    let _ = tokio::time::timeout(INITIAL_READ_BOUND, async {
+        loop {
+            if !projections.is_adopting(thread_id) {
+                break;
+            }
+            ready.notified().await;
+        }
+    })
+    .await;
+    projections.mark_incomplete_if_adopting(thread_id);
 }
 
 async fn adopt_thread(threads: &Threads, thread_id: &str, apply_settings: bool) -> CodexResult<Adoption> {
@@ -10238,22 +10265,60 @@ mod tests {
                 "status": { "type": "active", "activeFlags": [] },
             }),
         );
-        wait_for_observed_status(&client, "thread-1", Some(ThreadStatus::Active)).await;
-
-        let backfilled = client.transcript("thread-1").await.expect("reattach");
-        assert!(
-            backfilled
-                .messages
-                .iter()
-                .any(|message| message.text().contains("two")),
-            "the reattach pages the history that changed while detached"
-        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let backfilled = client.transcript("thread-1").await.expect("reattach");
+            if !client.projections.is_detached("thread-1")
+                && backfilled
+                    .messages
+                    .iter()
+                    .any(|message| message.text().contains("two"))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the reattach never backfilled the history that changed while detached"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(server.resume_calls(), 2, "the active broadcast reattached");
         server.wait_for_subscribers("thread-1", 1).await;
-        assert!(
-            !client.projections.is_detached("thread-1"),
-            "the re-attached thread is no longer detached"
+    }
+
+    /// Issue #1442: an active status broadcast on a detached thread triggers
+    /// the best-effort re-attach itself, without waiting for a later read.
+    #[tokio::test]
+    async fn an_active_broadcast_reattaches_without_a_read() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        assert!(client.release_idle_session("thread-1").await.expect("detach"));
+        server.wait_for_subscribers("thread-1", 0).await;
+
+        server.push_notification(
+            "thread/status/changed",
+            json!({
+                "threadId": "thread-1",
+                "status": { "type": "active", "activeFlags": [] },
+            }),
         );
+        server.wait_for_subscribers("thread-1", 1).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while client.projections.is_detached("thread-1") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the active broadcast never re-attached the detached thread"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(server.resume_calls(), 2);
     }
 
     /// Issue #1442: a live turn blocks idle detach.

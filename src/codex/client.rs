@@ -386,7 +386,8 @@ impl CodexClient {
         // Session Sync must read it even for a thread this connection never
         // resumes.
         let projections = Arc::new(Projections::default().with_pending(options.pending.clone()));
-        projections.watch_thread_status(&connection);
+        let threads = Threads::new(connection.clone(), options.thread_settings);
+        projections.watch_thread_status(&connection, threads.clone());
 
         // Record server-initiated requests before any subscription can produce
         // one: an approval is answered on this connection's inbound stream, and
@@ -397,7 +398,7 @@ impl CodexClient {
         approvals.watch(&connection, &projections);
 
         Ok(Self {
-            threads: Threads::new(connection.clone(), options.thread_settings),
+            threads,
             connection,
             endpoint: options.endpoint.clone(),
             projections,
