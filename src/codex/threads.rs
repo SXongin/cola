@@ -600,6 +600,17 @@ impl Threads {
     /// client, so adopting alone must not change their session (issues #898,
     /// #900).
     pub(crate) async fn adopt(&self, thread_id: &str) -> Result<Adoption> {
+        self.adopt_with_settings(thread_id, true).await
+    }
+
+    /// Re-attach an idle thread after cola released its subscription: the
+    /// resume carries **no settings overrides**, so a per-thread config another
+    /// client (Desktop) applied while cola was detached stays in force.
+    pub(crate) async fn adopt_preserving_config(&self, thread_id: &str) -> Result<Adoption> {
+        self.adopt_with_settings(thread_id, false).await
+    }
+
+    async fn adopt_with_settings(&self, thread_id: &str, apply_settings: bool) -> Result<Adoption> {
         // The holder is counted before the await and released by `guard`'s
         // `Drop` on every exit that does not hand it to a returned
         // subscription — including a caller cancelling this future while
@@ -615,7 +626,7 @@ impl Threads {
         let mut params = json!({ "threadId": thread_id });
         // Opt-in: adopting a thread the user's own client may share must not
         // silently reconfigure it (issue #898).
-        if self.settings.apply_on_adopt {
+        if apply_settings && self.settings.apply_on_adopt {
             self.settings.add_overrides(&mut params);
         }
         let result = self.connection.request("thread/resume", params).await;

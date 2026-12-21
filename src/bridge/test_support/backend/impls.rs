@@ -142,6 +142,11 @@ impl crate::backend::Backend for MockBackend {
         Ok(())
     }
 
+    async fn release_idle_session(&self, session_id: &str) -> crate::error::Result<bool> {
+        self.release_idle_calls.lock().await.push(session_id.to_string());
+        Ok(true)
+    }
+
     /// The mock is OpenCode-shaped unless a test opts into the provider axis;
     /// its lifecycle messages keep naming OpenCode, like the real default.
     fn client_name(&self) -> &'static str {

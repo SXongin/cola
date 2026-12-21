@@ -21,7 +21,7 @@
 //! first marks the projection incomplete (so the read states the gap) and then
 //! resyncs from `thread/read` with persisted turns.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -451,6 +451,10 @@ pub(crate) struct Projections {
     /// Taking the entry here makes a second release of the same thread a
     /// no-op instead of a second unsubscribe.
     releases: Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<ReleaseCommand>>>,
+    /// Threads whose subscription was released deliberately as an idle
+    /// mapping: reads stay read-only (no `thread/resume`) until a Feishu
+    /// interaction explicitly re-attaches them (issue #1442).
+    detached: Mutex<HashSet<String>>,
     /// Each thread's working directory, learned when it is created or adopted.
     /// The prompt axis carries no directory, so this is where a skill resolves
     /// against the session's own project first.
@@ -490,6 +494,9 @@ impl Drop for Projections {
 /// `thread/resume` cannot race the teardown.
 struct ReleaseCommand {
     ack: tokio::sync::oneshot::Sender<CodexResult<()>>,
+    /// Idle detach keeps the retained transcript cache; the explicit release
+    /// paths (exit, switch-away, retired child) still evict it as before.
+    keep_cache: bool,
 }
 
 /// What one exit-time release pass managed (issue #918): how many held
@@ -1185,6 +1192,54 @@ impl Projections {
             .remove(thread_id)
     }
 
+    fn has_release(&self, thread_id: &str) -> bool {
+        self.releases
+            .lock()
+            .expect("codex release channels")
+            .contains_key(thread_id)
+    }
+
+    pub(crate) fn is_detached(&self, thread_id: &str) -> bool {
+        self.detached
+            .lock()
+            .expect("codex detached threads")
+            .contains(thread_id)
+    }
+
+    fn mark_detached(&self, thread_id: &str) {
+        self.detached
+            .lock()
+            .expect("codex detached threads")
+            .insert(thread_id.to_string());
+    }
+
+    fn clear_detached(&self, thread_id: &str) {
+        self.detached
+            .lock()
+            .expect("codex detached threads")
+            .remove(thread_id);
+    }
+
+    /// Whether an idle subscription may be released: no live turn, no active
+    /// status broadcast, and no adoption still in flight. An unread thread has
+    /// no cached live state, so it is idle without creating a projection.
+    fn is_idle(&self, thread_id: &str) -> bool {
+        if matches!(self.state(thread_id), Some(SubscriptionState::Adopting)) {
+            return false;
+        }
+        let projection = self
+            .threads
+            .lock()
+            .expect("codex projections")
+            .get(thread_id)
+            .cloned();
+        let Some(projection) = projection else {
+            return true;
+        };
+        let projection = projection.lock().expect("codex projection");
+        projection.live_turn().is_none() && projection.observed_status() != Some(ThreadStatus::Active)
+    }
+
     /// Drop a released thread's live state and evict its transcript. Only the
     /// small Turn Diff snapshot survives, so an in-flight diff card can still
     /// resolve; re-adoption pages the history again.
@@ -1201,9 +1256,11 @@ impl Projections {
         epoch
     }
 
-    /// A subscription's release ack: evict the live state only while it still
-    /// belongs to that subscription's epoch (issue #910).
-    fn released(&self, thread_id: &str, epoch: u64) {
+    /// A subscription's release ack: drop the live state only while it still
+    /// belongs to that subscription's epoch (issue #910). An idle detach keeps
+    /// the projection as the read-only cache; the other release paths still
+    /// evict the transcript.
+    fn released(&self, thread_id: &str, epoch: u64, keep_cache: bool) {
         let current = self
             .epochs
             .lock()
@@ -1217,12 +1274,33 @@ impl Projections {
             );
             return;
         }
+        if keep_cache {
+            self.epochs
+                .lock()
+                .expect("codex subscription epochs")
+                .remove(thread_id);
+            self.states
+                .lock()
+                .expect("codex subscription states")
+                .remove(thread_id);
+            self.releases
+                .lock()
+                .expect("codex release channels")
+                .remove(thread_id);
+            self.mark_detached(thread_id);
+            self.notify_ready(thread_id);
+            return;
+        }
         self.evict(thread_id, true);
     }
 
     /// Remove a thread's live state and projection. `keep_diffs` retains the
     /// small Turn Diff snapshot (release); a deleted thread keeps nothing.
     fn evict(&self, thread_id: &str, keep_diffs: bool) {
+        self.detached
+            .lock()
+            .expect("codex detached threads")
+            .remove(thread_id);
         self.epochs
             .lock()
             .expect("codex subscription epochs")
@@ -1324,7 +1402,32 @@ impl CodexClient {
     pub(crate) async fn release_thread(&self, thread_id: &str) -> CodexResult<()> {
         let adoption = self.projections.adoption_lock(thread_id);
         let _adopting = adoption.lock().await;
-        self.release_thread_locked(thread_id).await
+        self.release_thread_locked(thread_id, false).await
+    }
+
+    /// Release an idle mapped thread's subscription while keeping its
+    /// mapping, card and transcript cache: the thread stays detached and reads
+    /// observe it read-only until the next interaction re-subscribes without
+    /// config (issue #1442). Returns whether a live subscription was released.
+    pub(crate) async fn detach_if_idle(&self, thread_id: &str) -> CodexResult<bool> {
+        let adoption = self.projections.adoption_lock(thread_id);
+        let _adopting = adoption.lock().await;
+        if self.projections.is_detached(thread_id) {
+            return Ok(false);
+        }
+        if self.projections.is_idle(thread_id)
+            && !self.approvals.has_pending_for_thread(thread_id)
+            && !self.authored.is_pending(thread_id)
+        {
+            self.projections.mark_detached(thread_id);
+            let had = self.projections.has_release(thread_id);
+            if let Err(error) = self.release_thread_locked(thread_id, true).await {
+                self.projections.clear_detached(thread_id);
+                return Err(error);
+            }
+            return Ok(had);
+        }
+        Ok(false)
     }
 
     /// [`Self::release_thread`] **without** taking the adoption lock: the caller
@@ -1332,16 +1435,18 @@ impl CodexClient {
     /// precedes must be one step — a poll's ordinary adopt between them would
     /// load the thread first and turn the provider resume into a silent no-op
     /// (issue #910).
-    async fn release_thread_locked(&self, thread_id: &str) -> CodexResult<()> {
+    async fn release_thread_locked(&self, thread_id: &str, keep_cache: bool) -> CodexResult<()> {
         let Some(release) = self.projections.take_release(thread_id) else {
             return Ok(());
         };
         // Drop the live state before the unsubscribe can return, so a read
         // arriving while it is in flight re-adopts instead of reading a stream
-        // that is ending.
-        self.projections.forget(thread_id);
+        // that is ending. An idle detach keeps the cache for read-only display.
+        if !keep_cache {
+            self.projections.forget(thread_id);
+        }
         let (ack, answer) = tokio::sync::oneshot::channel();
-        if release.send(ReleaseCommand { ack }).is_err() {
+        if release.send(ReleaseCommand { ack, keep_cache }).is_err() {
             // The consumer already ended (its connection closed), taking the
             // local handle with it; there is nothing left to unsubscribe.
             return Ok(());
@@ -1783,6 +1888,8 @@ impl CodexClient {
                 return Ok(());
             }
             None => {
+                let was_detached = self.projections.is_detached(thread_id);
+                self.projections.clear_detached(thread_id);
                 // Register the release channel before spawning: a release that
                 // arrives while `thread/resume` is in flight is queued for the
                 // task instead of being lost.
@@ -1797,6 +1904,7 @@ impl CodexClient {
                     self.projections.resync_signal(thread_id),
                     releases,
                     epoch,
+                    !was_detached,
                 ));
                 self.projections.track(task);
             }
@@ -1804,6 +1912,42 @@ impl CodexClient {
         drop(adopting);
         self.wait_for_initial(thread_id).await;
         Ok(())
+    }
+
+    /// Best-effort on-demand re-attach when a status broadcast reports an
+    /// active turn on a detached thread (issue #1442).
+    async fn reattach_if_active(&self, session_id: &str) {
+        if self.projections.is_detached(session_id)
+            && self.projections.observed_status(session_id) == Some(ThreadStatus::Active)
+            && let Err(error) = self.ensure_subscription(session_id).await
+        {
+            tracing::debug!(
+                thread = %session_id,
+                "could not re-attach a detached codex thread after it became active: {error}"
+            );
+        }
+    }
+
+    /// Refresh a detached thread's cache from the server's read endpoints
+    /// without subscribing: `thread/read` for metadata and `thread/turns/list`
+    /// for the transcript (issue #1442). A failed read leaves the cache
+    /// explicitly incomplete instead of presenting stale state as current.
+    async fn refresh_detached(&self, thread_id: &str) {
+        let observed = self.projections.next_model_stamp();
+        if let Ok(thread) = self.threads().read(thread_id, false).await {
+            self.projections.remember_thread_metadata(&thread, observed);
+        }
+        let boundary = self.threads().inbound_seq();
+        match self.threads().all_turns(thread_id).await {
+            Ok(turns) => self.projections.resync(thread_id, &turns, boundary),
+            Err(error) => {
+                tracing::debug!(
+                    thread = %thread_id,
+                    "detached codex read failed; keeping the retained cache marked incomplete: {error}"
+                );
+                self.projections.mark_incomplete(thread_id);
+            }
+        }
     }
 
     /// Wait a bounded time for the subscriber to leave `Adopting`. On expiry
@@ -1827,6 +1971,49 @@ impl CodexClient {
     }
 }
 
+async fn adopt_thread(threads: &Threads, thread_id: &str, apply_settings: bool) -> CodexResult<Adoption> {
+    if apply_settings {
+        threads.adopt(thread_id).await
+    } else {
+        threads.adopt_preserving_config(thread_id).await
+    }
+}
+
+fn restore_detached(cache: &Projections, thread_id: &str, apply_settings: bool) {
+    if !apply_settings {
+        cache.mark_detached(thread_id);
+    }
+}
+
+fn no_history_yet(projections: &std::sync::Weak<Projections>, thread_id: &str, apply_settings: bool) {
+    // A thread created by `thread/start` cannot be resumed until it has run a
+    // turn. That turn may be started by the user's own client, so the state is
+    // NOT remembered as terminal: the next read retries, and the subscription
+    // starts the moment the rollout exists (the peer-attachment promise).
+    if let Some(cache) = projections.upgrade() {
+        restore_detached(&cache, thread_id, apply_settings);
+        // A thread with no rollout has an empty, complete history; an earlier
+        // bounded read must not leave it looking truncated. Clear the state
+        // first so a timed-out waiter stops marking; then clear the flag its
+        // earlier mark may have set.
+        cache.clear_state(thread_id);
+        cache.clear_incomplete(thread_id);
+    }
+}
+
+fn adoption_failed(
+    projections: &std::sync::Weak<Projections>,
+    thread_id: &str,
+    apply_settings: bool,
+    error: &CodexError,
+) {
+    tracing::warn!(thread = %thread_id, "could not adopt the codex thread: {error}");
+    if let Some(cache) = projections.upgrade() {
+        restore_detached(&cache, thread_id, apply_settings);
+        cache.forget(thread_id);
+    }
+}
+
 /// Adopt, page, drain and then consume one thread. This runs as the thread's
 /// subscriber task: the read path only signals it, so a slow `thread/resume`
 /// or `thread/turns/list` can never hold a read.
@@ -1837,6 +2024,7 @@ async fn run_thread(
     signal: Arc<tokio::sync::Notify>,
     releases: tokio::sync::mpsc::UnboundedReceiver<ReleaseCommand>,
     epoch: u64,
+    apply_settings: bool,
 ) {
     // The model the resume reports describes the thread as it was when the
     // read started; stamp it BEFORE asking so an accepted pick cannot be
@@ -1845,29 +2033,14 @@ async fn run_thread(
         .upgrade()
         .map(|cache| cache.next_model_stamp())
         .unwrap_or_default();
-    let subscription = match threads.adopt(&thread_id).await {
+    let subscription = match adopt_thread(&threads, &thread_id, apply_settings).await {
         Ok(Adoption::Subscribed(subscription)) => *subscription,
         Ok(Adoption::NoHistoryYet) => {
-            // A thread created by `thread/start` cannot be resumed until it
-            // has run a turn. That turn may be started by the user's own
-            // client, so the state is NOT remembered as terminal: the next
-            // read retries, and the subscription starts the moment the
-            // rollout exists (the peer-attachment promise).
-            if let Some(cache) = projections.upgrade() {
-                // A thread with no rollout has an empty, complete history; an
-                // earlier bounded read must not leave it looking truncated.
-                // Clear the state first so a timed-out waiter stops marking;
-                // then clear the flag its earlier mark may have set.
-                cache.clear_state(&thread_id);
-                cache.clear_incomplete(&thread_id);
-            }
+            no_history_yet(&projections, &thread_id, apply_settings);
             return;
         }
         Err(error) => {
-            tracing::warn!(thread = %thread_id, "could not adopt the codex thread: {error}");
-            if let Some(cache) = projections.upgrade() {
-                cache.forget(&thread_id);
-            }
+            adoption_failed(&projections, &thread_id, apply_settings, &error);
             return;
         }
     };
@@ -2051,7 +2224,7 @@ async fn consume(
     // `thread/unsubscribe` is sent.
     let result = subscription.release().await.map(|_| ());
     if let Some(projections) = projections.upgrade() {
-        projections.released(&thread_id, epoch);
+        projections.released(&thread_id, epoch, command.keep_cache);
     }
     // The caller may have bounded its wait and gone (a slow server, a
     // cancelled command): the release still happened, so a dropped ack is not
@@ -2950,6 +3123,10 @@ impl Backend for CodexClient {
         self.release_thread(session_id).await.map_err(client_error)
     }
 
+    async fn release_idle_session(&self, session_id: &str) -> Result<bool> {
+        self.detach_if_idle(session_id).await.map_err(client_error)
+    }
+
     fn client_name(&self) -> &'static str {
         "Codex"
     }
@@ -3082,6 +3259,9 @@ impl Backend for CodexClient {
         // TUI's own gate and defaults to supported when the model is unknown.
         self.ensure_images_supported(session_id, files, model, pending.as_ref())
             .await?;
+        // A detached idle mapping re-attaches here, without config overrides,
+        // before the prompt can produce live events (issue #1442).
+        self.ensure_subscription(session_id).await.map_err(client_error)?;
         let live_before = self.projections.live_turn(session_id);
         // `turn/start` is the write half of this ticket's read model; a failed
         // submit is its own error, while the Turn's outcome is observed from
@@ -3252,6 +3432,11 @@ impl Backend for CodexClient {
         message_id: Option<&str>,
         may_start_turn: bool,
     ) -> Result<SteerOutcome> {
+        if self.projections.is_detached(session_id)
+            && self.projections.observed_status(session_id) == Some(ThreadStatus::Active)
+        {
+            let _ = self.ensure_subscription(session_id).await;
+        }
         let Some(turn_id) = self.projections.live_turn(session_id) else {
             if !may_start_turn {
                 return Ok(SteerOutcome::RefusedNoLiveRun);
@@ -3381,7 +3566,17 @@ impl Backend for CodexClient {
     }
 
     async fn transcript(&self, session_id: &str) -> Result<SessionTranscript> {
-        self.ensure_subscription(session_id).await.map_err(client_error)?;
+        if self.projections.is_detached(session_id) {
+            // An external Desktop turn became active: re-attach best-effort so
+            // live events and new requests reach the mirror, backfilling
+            // history from `thread/resume`.
+            self.reattach_if_active(session_id).await;
+            if self.projections.is_detached(session_id) {
+                self.refresh_detached(session_id).await;
+            }
+        } else {
+            self.ensure_subscription(session_id).await.map_err(client_error)?;
+        }
         let mut transcript = self.projections.transcript(session_id);
         // The read is where a lost `turn/start` response is reconciled: a
         // pending chosen id binds to the turn whose user item carries it, so
@@ -3424,6 +3619,12 @@ impl Backend for CodexClient {
         // thread just to read its state). Otherwise adopt the thread first
         // (which seeds its live turn from the resume history); a never-run
         // thread then genuinely has no live run.
+        if self.projections.is_detached(session_id) {
+            self.reattach_if_active(session_id).await;
+            if self.projections.is_detached(session_id) {
+                return Ok(self.projections.status(session_id));
+            }
+        }
         if self.projections.observed_status(session_id).is_none() && !self.projections.is_seeded(session_id) {
             self.ensure_subscription(session_id).await.map_err(client_error)?;
         }
@@ -3666,6 +3867,9 @@ impl Backend for CodexClient {
             // exactly as the bridge expects.
             return Ok(());
         };
+        if self.projections.is_detached(session_id) {
+            let _ = self.ensure_subscription(session_id).await;
+        }
         self.connection()
             .request(
                 "turn/interrupt",
@@ -3677,6 +3881,7 @@ impl Backend for CodexClient {
     }
 
     async fn compact(&self, session_id: &str) -> Result<()> {
+        self.ensure_subscription(session_id).await.map_err(client_error)?;
         // Mark the request before it goes out: the compaction's item can reach
         // the subscription before this task processes the response.
         self.projections.mark_manual_compaction(session_id);
@@ -3872,6 +4077,13 @@ impl Backend for CodexLifecycle {
 
     async fn release_session(&self, session_id: &str) -> Result<()> {
         Backend::release_session(&self.current().await?, session_id).await
+    }
+
+    async fn release_idle_session(&self, session_id: &str) -> Result<bool> {
+        match self.attached_client().await {
+            Some(client) => Backend::release_idle_session(&client, session_id).await,
+            None => Ok(false),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9851,6 +10063,407 @@ mod tests {
         wait_for_text(&client, "thread-1", "after re-adoption").await;
     }
 
+    /// Issue #1442: an idle mapped thread detaches with its cache retained;
+    /// detached reads fetch persisted history through `thread/read` and
+    /// `thread/turns/list` without sending `thread/resume`.
+    #[tokio::test]
+    async fn detaching_an_idle_thread_keeps_its_cache_and_reads_without_resubscribing() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "idle");
+        thread.turns = vec![scripted_turn(
+            "turn-1",
+            "completed",
+            1_700_000_000,
+            "item-1",
+            "one",
+        )];
+        server.seed_thread(thread);
+        let client = connect(&url).await;
+        let first = client.transcript("thread-1").await.expect("adopt");
+        assert!(
+            first
+                .messages
+                .iter()
+                .any(|message| message.text().contains("one"))
+        );
+        server.wait_for_subscribers("thread-1", 1).await;
+
+        assert!(
+            client
+                .release_idle_session("thread-1")
+                .await
+                .expect("idle detach"),
+            "an idle subscribed thread is released"
+        );
+        assert_eq!(server.unsubscribe_calls(), 1);
+        server.wait_for_subscribers("thread-1", 0).await;
+        assert!(client.projections.is_detached("thread-1"));
+        assert_eq!(
+            client.projections.projection_count(),
+            1,
+            "the retained cache stays while detached"
+        );
+
+        server.set_turns(
+            "thread-1",
+            vec![
+                scripted_turn("turn-1", "completed", 1_700_000_000, "item-1", "one"),
+                scripted_turn("turn-2", "completed", 1_700_000_010, "item-2", "two"),
+            ],
+        );
+        let observed = client.transcript("thread-1").await.expect("detached read");
+        assert!(
+            observed
+                .messages
+                .iter()
+                .any(|message| message.text().contains("two"))
+        );
+        assert_eq!(
+            server.resume_calls(),
+            1,
+            "a detached read observes history without subscribing"
+        );
+        assert_eq!(server.subscribers("thread-1"), 0);
+    }
+
+    /// Issue #1442: an external turn whose active status broadcast arrives
+    /// while detached re-attaches on demand and backfills the history.
+    #[tokio::test]
+    async fn an_active_broadcast_reattaches_a_detached_thread_and_backfills_history() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "idle");
+        thread.turns = vec![scripted_turn(
+            "turn-1",
+            "completed",
+            1_700_000_000,
+            "item-1",
+            "one",
+        )];
+        server.seed_thread(thread);
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        assert!(client.release_idle_session("thread-1").await.expect("detach"));
+        server.wait_for_subscribers("thread-1", 0).await;
+
+        server.set_turns(
+            "thread-1",
+            vec![
+                scripted_turn("turn-1", "completed", 1_700_000_000, "item-1", "one"),
+                scripted_turn("turn-2", "completed", 1_700_000_010, "item-2", "two"),
+            ],
+        );
+        server.push_notification(
+            "thread/status/changed",
+            json!({
+                "threadId": "thread-1",
+                "status": { "type": "active", "activeFlags": [] },
+            }),
+        );
+        wait_for_observed_status(&client, "thread-1", Some(ThreadStatus::Active)).await;
+
+        let backfilled = client.transcript("thread-1").await.expect("reattach");
+        assert!(
+            backfilled
+                .messages
+                .iter()
+                .any(|message| message.text().contains("two")),
+            "the reattach pages the history that changed while detached"
+        );
+        assert_eq!(server.resume_calls(), 2, "the active broadcast reattached");
+        server.wait_for_subscribers("thread-1", 1).await;
+        assert!(!client.projections.is_detached("thread-1"));
+    }
+
+    /// Issue #1442: a live turn blocks idle detach.
+    #[tokio::test]
+    async fn an_active_turn_keeps_the_subscription() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "busy");
+        thread.turns = vec![scripted_turn(
+            "turn-live",
+            "inProgress",
+            1_700_000_000,
+            "item-live",
+            "working",
+        )];
+        server.seed_thread(thread);
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        assert!(client.projections.live_turn("thread-1").is_some());
+
+        assert!(
+            !client.release_idle_session("thread-1").await.expect("check"),
+            "an active turn must keep its subscription"
+        );
+        assert_eq!(server.unsubscribe_calls(), 0);
+        assert_eq!(server.subscribers("thread-1"), 1);
+    }
+
+    /// Issue #1442: a pending approval blocks idle detach.
+    #[tokio::test]
+    async fn a_pending_approval_keeps_the_subscription() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.request_to_subscribers(
+            "thread-1",
+            "item/commandExecution/requestApproval",
+            json!({
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "itemId": "item-1",
+                "command": "rm -rf build",
+                "cwd": "/work/cola",
+            }),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while client.list_permissions(None).await.expect("list").is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "approval never arrived");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert!(!client.release_idle_session("thread-1").await.expect("check"));
+        assert_eq!(server.unsubscribe_calls(), 0);
+        assert_eq!(server.subscribers("thread-1"), 1);
+    }
+
+    /// Issue #1442: a pending question blocks idle detach.
+    #[tokio::test]
+    async fn a_pending_question_keeps_the_subscription() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.request_to_subscribers(
+            "thread-1",
+            "item/tool/requestUserInput",
+            json!({
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "itemId": "item-1",
+                "isBlocking": true,
+                "questions": [{ "id": "q1", "question": "Continue?" }],
+            }),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while client.list_questions(None).await.expect("list").is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "question never arrived");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert!(!client.release_idle_session("thread-1").await.expect("check"));
+        assert_eq!(server.unsubscribe_calls(), 0);
+        assert_eq!(server.subscribers("thread-1"), 1);
+    }
+
+    /// Issue #1442: an observed active status blocks idle detach before any
+    /// history page arrives.
+    #[tokio::test]
+    async fn an_observed_active_status_keeps_the_subscription() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.push_notification(
+            "thread/status/changed",
+            json!({
+                "threadId": "thread-1",
+                "status": { "type": "active", "activeFlags": [] },
+            }),
+        );
+        wait_for_observed_status(&client, "thread-1", Some(ThreadStatus::Active)).await;
+
+        assert!(!client.release_idle_session("thread-1").await.expect("check"));
+        assert_eq!(server.unsubscribe_calls(), 0);
+        assert_eq!(server.subscribers("thread-1"), 1);
+    }
+
+    async fn connect_summary(url: &str, summary: crate::config::ReasoningSummary) -> CodexClient {
+        let endpoint = Endpoint::parse(url).expect("endpoint");
+        CodexClient::connect(
+            &CodexOptions::new(endpoint).with_thread_settings(crate::codex::threads::ThreadSettings {
+                apply_on_adopt: true,
+                reasoning_summary: Some(summary),
+                ..Default::default()
+            }),
+            &PinnedProbe,
+        )
+        .await
+        .expect("connect with a config override")
+    }
+
+    /// Issue #1442: a zero-subscriber idle resume applies fresh config
+    /// immediately; cola's later re-attach carries no config and preserves it,
+    /// while another configured resume is still ignored behind an active
+    /// subscriber.
+    #[tokio::test]
+    async fn a_zero_subscriber_resume_applies_config_and_cola_reattaches_without_overriding_it() {
+        use crate::config::ReasoningSummary;
+
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let desktop = connect_summary(&url, ReasoningSummary::Detailed).await;
+        desktop.transcript("thread-1").await.expect("desktop adopt");
+        assert_eq!(
+            server.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "detailed" }))
+        );
+        desktop
+            .release_session("thread-1")
+            .await
+            .expect("desktop release");
+        server.wait_for_subscribers("thread-1", 0).await;
+
+        let cola = connect(&url).await;
+        cola.transcript("thread-1").await.expect("cola attach");
+        assert_eq!(
+            server.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "detailed" })),
+            "cola attaching with no config preserves the Desktop config"
+        );
+
+        let newer = connect_summary(&url, ReasoningSummary::Concise).await;
+        newer
+            .transcript("thread-1")
+            .await
+            .expect("subscribed desktop adopt");
+        assert_eq!(
+            server.ignored_overrides(),
+            1,
+            "an override behind an active subscriber is ignored"
+        );
+        assert_eq!(
+            server.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "detailed" }))
+        );
+        newer.release_session("thread-1").await.expect("release desktop");
+
+        assert!(cola.release_idle_session("thread-1").await.expect("detach"));
+        server.wait_for_subscribers("thread-1", 0).await;
+        newer
+            .transcript("thread-1")
+            .await
+            .expect("zero-subscriber resume");
+        assert_eq!(
+            server.ignored_overrides(),
+            1,
+            "zero subscribers let the loaded idle thread apply the override without unload"
+        );
+        assert_eq!(
+            server.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "concise" }))
+        );
+
+        cola.ensure_subscription("thread-1").await.expect("cola reattach");
+        assert_eq!(
+            server.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "concise" })),
+            "cola re-attaching without config preserves the fresh Desktop config"
+        );
+        let last = server.resume_params().pop().expect("cola resume");
+        assert!(
+            last.get("config").is_none(),
+            "cola re-attach sends no config: {last:?}"
+        );
+        assert_eq!(
+            server.subscribers("thread-1"),
+            2,
+            "cola and Desktop now share the thread"
+        );
+
+        let desktop_again = connect_summary(&url, ReasoningSummary::Detailed).await;
+        desktop_again
+            .transcript("thread-1")
+            .await
+            .expect("blocked resume");
+        assert_eq!(
+            server.ignored_overrides(),
+            2,
+            "a new configured resume is still blocked while cola holds a subscriber"
+        );
+        assert_eq!(
+            server.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "concise" }))
+        );
+    }
+
+    /// Issue #1442 review: a failed re-attach after an idle detach must keep
+    /// the detached mark, so the retry still preserves Desktop's config
+    /// instead of falling back to cola's `apply_on_adopt` override.
+    #[tokio::test]
+    async fn a_failed_reattach_after_detach_keeps_config_preservation() {
+        use crate::config::ReasoningSummary;
+
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect_summary(&url, ReasoningSummary::Concise).await;
+        client.transcript("thread-1").await.expect("initial attach");
+        assert_eq!(
+            server.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "concise" }))
+        );
+        assert!(client.release_idle_session("thread-1").await.expect("detach"));
+        server.wait_for_subscribers("thread-1", 0).await;
+
+        server.reject_resume(1);
+        client
+            .ensure_subscription("thread-1")
+            .await
+            .expect("failed re-attach is recorded");
+        assert!(
+            client.projections.is_detached("thread-1"),
+            "a failed re-attach restores the detached mark"
+        );
+        assert_eq!(server.resume_calls(), 2);
+        assert!(
+            server.resume_params()[1].get("config").is_none(),
+            "the failed re-attach itself carried no config"
+        );
+        assert_eq!(server.subscribers("thread-1"), 0);
+
+        client
+            .ensure_subscription("thread-1")
+            .await
+            .expect("retry attach");
+        assert_eq!(server.resume_calls(), 3);
+        assert!(
+            server.resume_params()[2].get("config").is_none(),
+            "the retry after a failed re-attach still sends no config"
+        );
+        assert_eq!(
+            server.thread_config("thread-1"),
+            Some(json!({ "model_reasoning_summary": "concise" })),
+            "the retry preserves the Desktop config instead of overriding it"
+        );
+        server.wait_for_subscribers("thread-1", 1).await;
+    }
+
     /// A server that refuses `thread/unsubscribe` reports the failure to the
     /// caller, but the local teardown already happened: the next read adopts
     /// again rather than sitting on a phantom subscription.
@@ -9937,7 +10550,7 @@ mod tests {
         projections.set_state("thread-1", SubscriptionState::Live);
 
         // A late ack from the evicted subscription is ignored.
-        projections.released("thread-1", first);
+        projections.released("thread-1", first, false);
         assert_eq!(
             projections.state("thread-1"),
             Some(SubscriptionState::Live),

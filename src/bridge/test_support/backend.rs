@@ -123,6 +123,8 @@ pub struct MockBackend {
     /// bridge's mirror teardown (a chat unmapping or switching away from a
     /// session).
     pub release_calls: Arc<tokio::sync::Mutex<Vec<String>>>,
+    /// Records every `release_idle_session` call's session id (issue #1442).
+    pub release_idle_calls: Arc<tokio::sync::Mutex<Vec<String>>>,
     /// Number of initial `release_session` calls to fail; a consumer treats a
     /// failure as best-effort and must not fail the command that dropped the
     /// mapping.
@@ -723,6 +725,7 @@ impl MockBackend {
             interrupt_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             compact_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             release_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            release_idle_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_release_count: std::sync::atomic::AtomicUsize::new(0).into(),
             hang_release: std::sync::atomic::AtomicUsize::new(0).into(),
             replied_permissions: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
