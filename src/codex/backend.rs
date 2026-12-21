@@ -1473,20 +1473,26 @@ impl CodexClient {
         if self.projections.is_detached(thread_id) {
             return Ok(false);
         }
-        if self.projections.is_idle(thread_id)
-            && !self.approvals.has_pending_for_thread(thread_id)
-            && !self.authored.is_pending(thread_id)
-            && self.confirm_idle(thread_id).await
+        if !self.projections.is_idle(thread_id)
+            || self.approvals.has_pending_for_thread(thread_id)
+            || self.authored.is_pending(thread_id)
         {
-            self.projections.mark_detached(thread_id);
-            let had = self.projections.has_release(thread_id);
-            if let Err(error) = self.release_thread_locked(thread_id, true).await {
-                self.projections.clear_detached(thread_id);
-                return Err(error);
-            }
-            return Ok(had);
+            return Ok(false);
         }
-        Ok(false)
+        // Mark detached before the confirmation await so a prompt's
+        // ensure_subscription cannot take the Live fast path while the fresh
+        // read is in flight.
+        self.projections.mark_detached(thread_id);
+        let had = self.projections.has_release(thread_id);
+        if !self.confirm_idle(thread_id).await {
+            self.projections.clear_detached(thread_id);
+            return Ok(false);
+        }
+        if let Err(error) = self.release_thread_locked(thread_id, true).await {
+            self.projections.clear_detached(thread_id);
+            return Err(error);
+        }
+        Ok(had)
     }
 
     /// [`Self::release_thread`] **without** taking the adoption lock: the caller
@@ -10130,6 +10136,57 @@ mod tests {
         server.wait_for_subscribers("thread-1", 1).await;
         assert_eq!(server.push_item("thread-1", "item-2", "after re-adoption"), 1);
         wait_for_text(&client, "thread-1", "after re-adoption").await;
+    }
+
+    /// Issue #1442 review: a prompt arriving while the fresh idle check is in
+    /// flight must wait for the detach decision, not fast-path the cached Live
+    /// subscription that the check may be about to release.
+    #[tokio::test]
+    async fn ensure_subscription_waits_while_the_idle_check_is_in_flight() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "idle",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+        server.clear_calls();
+        server.silence_next_thread_read();
+
+        let releasing = tokio::spawn({
+            let client = client.clone();
+            async move { client.release_idle_session("thread-1").await }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !server.call_log().iter().any(|method| method == "thread/read") {
+            assert!(tokio::time::Instant::now() < deadline, "idle check never read");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let early =
+            tokio::time::timeout(Duration::from_millis(20), client.ensure_subscription("thread-1")).await;
+        assert!(
+            early.is_err(),
+            "ensure_subscription must wait out the in-flight idle check"
+        );
+        assert!(
+            !releasing
+                .await
+                .expect("join")
+                .expect("the timed-out idle check skips release"),
+            "an unanswered idle confirmation does not release"
+        );
+        assert_eq!(server.unsubscribe_calls(), 0);
+        assert!(
+            !client.projections.is_detached("thread-1"),
+            "the skipped release clears the tentative detached mark"
+        );
+        client
+            .ensure_subscription("thread-1")
+            .await
+            .expect("the live subscription remains usable");
     }
 
     /// Issue #1442 review: a fresh server read closes the stale-status race;
