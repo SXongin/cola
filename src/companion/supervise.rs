@@ -165,7 +165,11 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
         .as_ref()
         .map(installation::cli_installed)
         .unwrap_or_else(installation::path_cli_installed);
-    let profile = InstallationProfile::from_installed(detected.installed, cli_installed);
+    let profile = if detected.query_error.is_some() {
+        InstallationProfile::Unknown
+    } else {
+        InstallationProfile::from_installed(detected.installed, cli_installed)
+    };
     let desktop_scope = desktop_scope(profile, detected.query_error.is_some());
 
     if codex {
@@ -708,6 +712,7 @@ mod tests {
     fn supervision_scope_follows_the_installation_profile() {
         assert!(desktop_scope(InstallationProfile::DesktopOnly, false));
         assert!(desktop_scope(InstallationProfile::Both, false));
+        assert!(desktop_scope(InstallationProfile::Unknown, false));
         for profile in [InstallationProfile::CliOnly, InstallationProfile::None] {
             assert!(
                 !desktop_scope(profile, false),

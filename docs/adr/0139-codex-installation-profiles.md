@@ -21,8 +21,10 @@ between the daemon and the Desktop bundle.
 
 1. **Four profiles are detected from the machine:** `desktop-only` (Desktop
    installed, no configured/PATH CLI), `cli-only` (CLI available, Desktop not
-   installed), `both`, and `none`. Companion `status`/`doctor` report the profile
-   and distinguish Desktop installed-but-not-running from not installed.
+   installed), `both`, and `none`; a failed Desktop detection query is reported
+   as `unknown` rather than `none`, keeping Desktop supervision and diagnostics
+   conservative. Companion `status`/`doctor` report the profile and distinguish
+   Desktop installed-but-not-running from not installed.
 2. **Binary selection is fixed and visible:** daemon-reported `managedCodexPath`,
    then the managed package under `CODEX_HOME`, then the configured CLI / `codex`
    on `PATH`, then the ChatGPT Desktop bundled runtime (Windows

@@ -212,6 +212,7 @@ async fn set_mode_at(
     let detected = crate::codex::installation::detect_desktop();
     let profile = match environment {
         Some(environment) => crate::codex::installation::profile_for(environment),
+        None if detected.query_error.is_some() => crate::codex::installation::InstallationProfile::Unknown,
         None => crate::codex::installation::InstallationProfile::from_installed(
             detected.installed,
             crate::codex::installation::path_cli_installed(),

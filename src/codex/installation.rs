@@ -46,6 +46,8 @@ pub(crate) enum InstallationProfile {
     Both,
     #[serde(rename = "none")]
     None,
+    #[serde(rename = "unknown")]
+    Unknown,
 }
 
 impl InstallationProfile {
@@ -64,11 +66,12 @@ impl InstallationProfile {
             Self::CliOnly => "cli-only",
             Self::Both => "both",
             Self::None => "none",
+            Self::Unknown => "unknown",
         }
     }
 
     pub(crate) fn uses_desktop(self) -> bool {
-        matches!(self, Self::DesktopOnly | Self::Both)
+        matches!(self, Self::DesktopOnly | Self::Both | Self::Unknown)
     }
 }
 
@@ -136,6 +139,7 @@ pub(crate) fn installation_check(facts: &InstallationCheckFacts<'_>) -> Check {
         InstallationProfile::DesktopOnly => installation_check_desktop_only(facts),
         InstallationProfile::Both => installation_check_both(facts),
         InstallationProfile::CliOnly => installation_check_cli_only(facts),
+        InstallationProfile::Unknown => installation_check_unknown(facts),
     }
 }
 
@@ -242,6 +246,27 @@ fn installation_check_cli_only(facts: &InstallationCheckFacts<'_>) -> Check {
     )
 }
 
+fn installation_check_unknown(facts: &InstallationCheckFacts<'_>) -> Check {
+    let error = facts
+        .query_error
+        .unwrap_or("Desktop install query failed without a reason");
+    if facts.selected.is_none() {
+        return Check::fail(
+            "Codex 安装画像",
+            format!(
+                "无法确认 ChatGPT Desktop 安装状态：{error}；未找到可执行的 Codex CLI——检查 Appx 包状态，或安装 Codex CLI 到 PATH 后重试"
+            ),
+        );
+    }
+    Check::warn(
+        "Codex 安装画像",
+        format!(
+            "{}；无法确认 ChatGPT Desktop 安装状态：{error}；检查 Appx 包状态或重试",
+            selected_cli_label(facts.selected)
+        ),
+    )
+}
+
 pub(crate) fn path_cli_installed() -> bool {
     which_client(Path::new("codex")).is_some()
 }
@@ -251,6 +276,9 @@ pub(crate) fn cli_installed(environment: &Environment) -> bool {
 }
 
 pub(crate) fn profile_for(environment: &Environment) -> InstallationProfile {
+    if environment.desktop.query_error.is_some() {
+        return InstallationProfile::Unknown;
+    }
     InstallationProfile::from_installed(environment.desktop.installed, cli_installed(environment))
 }
 
