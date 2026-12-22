@@ -88,6 +88,86 @@ fn redact_endpoint(raw: &str) -> String {
     "<invalid endpoint>".to_string()
 }
 
+/// The installation-profile row for top-level `cola doctor`/`setup`. It shares
+/// the companion's detection and reports the exact Desktop bundle path when an
+/// installed Desktop has no usable runtime (#1459).
+fn codex_installation_check() -> Option<Check> {
+    let environment = Environment::from_env().ok()?;
+    let desktop = &environment.desktop;
+    let profile = crate::codex::installation::profile_for(&environment);
+    let selected = crate::codex::discovery::selected_cli(&environment, None)
+        .map(|(source, path)| format!("{} `{}`", source.as_str(), path.display()))
+        .unwrap_or_else(|| "未找到可执行 CLI".to_string());
+    let check = match profile.as_str() {
+        "none" => {
+            let extra = desktop
+                .query_error
+                .as_deref()
+                .map(|error| format!("（且无法确认 ChatGPT Desktop 安装状态：{error}）"))
+                .unwrap_or_default();
+            Check::fail(
+                "Codex 安装画像",
+                format!(
+                    "未检测到 Codex CLI 或 ChatGPT Desktop{extra}——安装 Codex CLI 并加入 PATH，或安装 ChatGPT Desktop"
+                ),
+            )
+        }
+        "desktop-only" => match (&desktop.runtime_error, &desktop.query_error) {
+            (Some(error), _) => Check::fail(
+                "Codex 安装画像",
+                format!(
+                    "Desktop-only：ChatGPT Desktop 已安装，但内置 Codex runtime 不可用：{error}；安装独立 Codex CLI 到 PATH，或修复/重装 ChatGPT Desktop"
+                ),
+            ),
+            (_, Some(error)) => Check::fail(
+                "Codex 安装画像",
+                format!("无法确认 ChatGPT Desktop 安装状态：{error}；检查 Appx 包状态后重试"),
+            ),
+            _ if selected.starts_with("未找到") => Check::fail(
+                "Codex 安装画像",
+                "Desktop-only：未找到可执行的 ChatGPT Desktop 内置 Codex runtime",
+            ),
+            _ => Check::pass(
+                "Codex 安装画像",
+                format!("Desktop-only：选中 {selected}（ChatGPT Desktop 内置 Codex runtime）"),
+            ),
+        },
+        "both" => match (&desktop.runtime_error, &desktop.query_error) {
+            (Some(error), _) => Check::warn(
+                "Codex 安装画像",
+                format!(
+                    "Both：选中 {selected}；ChatGPT Desktop 内置 Codex runtime 不可用：{error}；不会静默切换"
+                ),
+            ),
+            (_, Some(error)) => Check::warn(
+                "Codex 安装画像",
+                format!("Both：选中 {selected}；无法复核 Desktop 内置 runtime：{error}"),
+            ),
+            _ => Check::pass(
+                "Codex 安装画像",
+                format!(
+                    "Both：选中 {selected}；Desktop bundle {}（{}）",
+                    desktop
+                        .bundled_path
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "<unknown>".to_string()),
+                    desktop.bundled_version.as_deref().unwrap_or("版本未知")
+                ),
+            ),
+        },
+        _ => {
+            let extra = desktop
+                .query_error
+                .as_deref()
+                .map(|error| format!("；无法确认 ChatGPT Desktop 是否安装：{error}"))
+                .unwrap_or_default();
+            Check::pass("Codex 安装画像", format!("CLI-only：选中 {selected}{extra}"))
+        }
+    };
+    Some(check)
+}
+
 fn codex_endpoint() -> String {
     Environment::from_env()
         .map(|environment| format!("unix://{}", environment.socket().display()))
@@ -163,6 +243,11 @@ pub(crate) async fn local_preflight(
             checks.extend(
                 client_branch_checks(&active, client, check_turn, include_turn_row, preconditions).await,
             );
+            if matches!(active.kind, config::ClientKind::Codex)
+                && let Some(check) = codex_installation_check()
+            {
+                checks.push(check);
+            }
             PreflightReport::new(Some(active.id.clone()), clients, checks)
         }
     }

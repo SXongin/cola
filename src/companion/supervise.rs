@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::codex::installation::{self, InstallationProfile};
 use crate::config::{self, ClientKind};
 use crate::state::StateLayout;
 
@@ -158,22 +159,26 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
         }
     };
     let port = bridge::DEFAULT_PORT;
+    let profile = crate::codex::discovery::Environment::from_env()
+        .map(|environment| installation::profile_for(&environment))
+        .unwrap_or(InstallationProfile::None);
+    let scope = codex_scope(profile);
 
     if codex {
-        clear_unsafe_shared_env(mode, port, memo, force);
-        if memo.may_attempt(KEY_DAEMON, force) {
-            let result = ensure_daemon(daemon_start_allowed).await;
-            let ready = result
-                .as_ref()
-                .is_ok_and(|detail| !detail.contains("start_server = never"));
-            memo.record(KEY_DAEMON, result);
-            memo.set_ready(KEY_DAEMON, ready);
+        if scope.desktop_env {
+            clear_unsafe_shared_env(mode, port, memo, force);
         }
-        if memo.may_attempt(KEY_BRIDGE, force) {
-            memo.record(KEY_BRIDGE, ensure_bridge(port, &layout));
+        supervise_daemon(daemon_start_allowed, memo, force).await;
+        supervise_bridge(port, &layout, profile, scope, memo, force);
+        if scope.desktop_env {
+            let services_ready = memo.is_ready(KEY_DAEMON) && memo.is_ready(KEY_BRIDGE);
+            maintain_env(mode, port, services_ready, memo, force);
+        } else {
+            memo.note_ok(
+                KEY_ENV,
+                format!("{} 画像不管理 Desktop 传输环境变量", profile.as_str()),
+            );
         }
-        let services_ready = memo.is_ready(KEY_DAEMON) && memo.is_ready(KEY_BRIDGE);
-        maintain_env(mode, port, services_ready, memo, force);
     } else {
         memo.note_ok(KEY_ENV, "当前客户端不是 Codex，跳过".to_string());
         memo.note_ok(KEY_DAEMON, "当前客户端不是 Codex，跳过".to_string());
@@ -186,21 +191,102 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
     }
 
     if codex {
-        let topology = platform::desktop_topology(port);
-        let detail = if mode == Mode::Shared && !topology.embedded.is_empty() {
+        supervise_desktop(mode, port, profile, scope, memo);
+    }
+}
+
+async fn supervise_daemon(daemon_start_allowed: bool, memo: &mut Memo, force: bool) {
+    if !memo.may_attempt(KEY_DAEMON, force) {
+        return;
+    }
+    let result = ensure_daemon(daemon_start_allowed).await;
+    let ready = result
+        .as_ref()
+        .is_ok_and(|detail| !detail.contains("start_server = never"));
+    memo.record(KEY_DAEMON, result);
+    memo.set_ready(KEY_DAEMON, ready);
+}
+
+fn supervise_bridge(
+    port: u16,
+    layout: &StateLayout,
+    profile: InstallationProfile,
+    scope: CodexScope,
+    memo: &mut Memo,
+    force: bool,
+) {
+    if scope.bridge {
+        if memo.may_attempt(KEY_BRIDGE, force) {
+            memo.record(KEY_BRIDGE, ensure_bridge(port, layout));
+        }
+        return;
+    }
+    let skipped = format!("{} 画像不启动 Desktop bridge", profile.as_str());
+    if !matches!(
+        platform::bridge_listener(port, &layout.companion_bridge_pid()),
+        platform::BridgeListener::Owned(_)
+    ) {
+        memo.note_ok(KEY_BRIDGE, skipped);
+        return;
+    }
+    match stop_bridge(layout) {
+        Ok(Some(pid)) => memo.note_ok(
+            KEY_BRIDGE,
             format!(
-                "ChatGPT Desktop 正在使用内嵌 app-server（{}）——完全退出后运行 `cola companion desktop`",
-                topology
-                    .embedded
-                    .iter()
-                    .map(|child| format!("PID {}", child.pid))
-                    .collect::<Vec<_>>()
-                    .join("、")
-            )
-        } else {
-            topology::desktop_detail(mode, &topology, port)
-        };
-        memo.note_ok(KEY_DESKTOP, detail);
+                "{} 画像：已停止不需要的 Desktop bridge (PID {pid})",
+                profile.as_str()
+            ),
+        ),
+        Ok(None) => memo.note_ok(KEY_BRIDGE, skipped),
+        Err(error) => memo.record(KEY_BRIDGE, Err(error.to_string())),
+    }
+}
+
+fn supervise_desktop(
+    mode: Mode,
+    port: u16,
+    profile: InstallationProfile,
+    scope: CodexScope,
+    memo: &mut Memo,
+) {
+    if !scope.desktop_topology {
+        memo.note_ok(
+            KEY_DESKTOP,
+            format!("{} 画像不使用 ChatGPT Desktop 拓扑", profile.as_str()),
+        );
+        return;
+    }
+    let desktop = installation::detect_desktop();
+    let topology = platform::desktop_topology(port);
+    let detail = if mode == Mode::Shared && !topology.embedded.is_empty() {
+        format!(
+            "ChatGPT Desktop 正在使用内嵌 app-server（{}）——完全退出后运行 `cola companion desktop`",
+            topology
+                .embedded
+                .iter()
+                .map(|child| format!("PID {}", child.pid))
+                .collect::<Vec<_>>()
+                .join("、")
+        )
+    } else {
+        topology::desktop_detail(mode, &topology, port, &desktop, profile)
+    };
+    memo.note_ok(KEY_DESKTOP, detail);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CodexScope {
+    bridge: bool,
+    desktop_env: bool,
+    desktop_topology: bool,
+}
+
+fn codex_scope(profile: InstallationProfile) -> CodexScope {
+    let uses_desktop = profile.uses_desktop();
+    CodexScope {
+        bridge: uses_desktop,
+        desktop_env: uses_desktop,
+        desktop_topology: uses_desktop,
     }
 }
 
@@ -621,6 +707,32 @@ mod tests {
             "companion supervisor stopped"
         );
         assert!(cola.try_wait().unwrap().is_some(), "spawned cola stopped");
+    }
+
+    #[test]
+    fn supervision_scope_follows_the_installation_profile() {
+        let desktop_only = codex_scope(InstallationProfile::DesktopOnly);
+        assert!(desktop_only.bridge && desktop_only.desktop_env && desktop_only.desktop_topology);
+        let both = codex_scope(InstallationProfile::Both);
+        assert!(both.bridge && both.desktop_env && both.desktop_topology);
+        for profile in [InstallationProfile::CliOnly, InstallationProfile::None] {
+            let scope = codex_scope(profile);
+            assert!(
+                !scope.bridge,
+                "{} must not start a Desktop bridge",
+                profile.as_str()
+            );
+            assert!(
+                !scope.desktop_env,
+                "{} must not manage Desktop env",
+                profile.as_str()
+            );
+            assert!(
+                !scope.desktop_topology,
+                "{} must not claim Desktop topology",
+                profile.as_str()
+            );
+        }
     }
 
     #[test]

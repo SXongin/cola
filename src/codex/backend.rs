@@ -9920,6 +9920,7 @@ mod tests {
             version_timeout: Duration::from_millis(50),
             start_timeout: Duration::from_millis(50),
             socket_ready_timeout: Duration::from_millis(50),
+            desktop: crate::codex::installation::DesktopInstallation::default(),
         };
         let lifecycle = CodexLifecycle::new(settings, environment, Box::new(crate::codex::ManagedProbe));
         let error = lifecycle
@@ -10118,6 +10119,7 @@ mod tests {
             version_timeout: Duration::from_millis(50),
             start_timeout: Duration::from_millis(50),
             socket_ready_timeout: Duration::from_millis(50),
+            desktop: crate::codex::installation::DesktopInstallation::default(),
         };
         let lifecycle = CodexLifecycle::new(settings, environment, Box::new(crate::codex::ManagedProbe));
         let started = std::time::Instant::now();

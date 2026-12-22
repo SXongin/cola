@@ -15,8 +15,6 @@ use super::state::Mode;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const ENV_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-#[cfg(windows)]
-const DESKTOP_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostPlatform {
@@ -761,29 +759,7 @@ pub(crate) fn launch_desktop(standalone: bool, port: u16) -> anyhow::Result<()> 
 
 #[cfg(windows)]
 fn desktop_executable() -> anyhow::Result<PathBuf> {
-    let output = crate::process::output_with_deadline(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "(Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation",
-        ],
-        DESKTOP_QUERY_TIMEOUT,
-    )
-    .ok_or_else(|| anyhow::anyhow!("querying ChatGPT Desktop install path timed out"))?;
-    let location = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    anyhow::ensure!(
-        output.status.success() && !location.is_empty(),
-        "ChatGPT Desktop (OpenAI.Codex) is not installed"
-    );
-    let exe = PathBuf::from(location).join("app").join("ChatGPT.exe");
-    anyhow::ensure!(
-        exe.is_file(),
-        "ChatGPT Desktop executable is missing: {}",
-        exe.display()
-    );
-    Ok(exe)
+    crate::codex::installation::desktop_executable()
 }
 
 /// Spawn a background helper hidden from the console on Windows / its own

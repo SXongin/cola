@@ -338,15 +338,20 @@ kind = "codex"
 default_client = "ada"
 ```
 
-1. **安装 Codex CLI。** cola 针对 `codex-cli 0.166.0` 编写；更旧的二进制会
-   被拒绝，错误里带着固定版本；更新的二进制会用自己生成的 schema 探测。把
-   `codex` 放到 `PATH`：没有 app-server daemon 在运行时，
-   `start_server = "auto"` 会通过这个 CLI 启动它。托管包
-   `$CODEX_HOME/packages/app-server-daemon/current/bin/codex` 是
-   app-server daemon 已经运行后的 proxy 二进制回退，不是冷启动启动器。
-   代理二进制方面，cola 依次尝试 app-server daemon 报告的
-   `managedCodexPath`、该包路径、`PATH` 上的 `codex`；都不可执行时会把
-   三条路径都列出来。
+1. **安装 Codex runtime。** cola 针对 `codex-cli 0.166.0` 编写；更旧的二进制会
+   被拒绝，错误里带着固定版本；更新的二进制会用自己生成的 schema 探测。
+   检测到的安装画像为 `desktop-only`（只有 ChatGPT Desktop，使用其内置
+   runtime）、`cli-only`（`PATH` 上有独立 `codex`）、`both` 或 `none`；
+   `cola companion status` / `doctor` 会报告画像与选中的 CLI。选择是确定的：
+   先 app-server daemon 报告的 `managedCodexPath`，再
+   `$CODEX_HOME/packages/app-server-daemon/current/bin/codex` 托管包，再配置的
+   CLI / `PATH` 上的 `codex`，最后是 ChatGPT Desktop 内置 runtime（Windows
+   Appx 包里的 `app/resources/codex.exe`，macOS 的
+   `Contents/Resources/codex`）。双装时保留已选中的托管/独立 CLI，
+   status/doctor 会列出 Desktop bundle 版本与不一致，不会静默切换二进制。
+   都不可执行时，错误会列出每一步以及 Desktop 内置 runtime 的确切缺失/不可
+   运行状态。没有 app-server daemon 运行时，`start_server = "auto"` 会通过
+   选中的 CLI（Desktop-only 的 Windows 机器即内置 runtime）启动它。
 2. **用 Codex 自己登录。** 运行一次 `codex login`；凭据保存在 `$CODEX_HOME`
    并与 app-server daemon 共享。cola 从不写这个文件。`CODEX_HOME` 默认
    `~/.codex`；要共享另一个存储时把它设为绝对路径。
@@ -485,9 +490,16 @@ cola companion logs -f
 退避重启失败组件，并在 shared 模式下维护用户环境变量
 `CODEX_APP_SERVER_WS_URL`（standalone 模式下移除它）。仅当活动 Codex 客户端的
 `start_server` 策略允许（默认 `auto`/`eager`）时 supervisor 才会启动 daemon；
-`never` 保持只附加。`cola companion status` 打印模式与拓扑；`cola companion doctor` 在模式环境变量漂移、daemon/bridge/cola
+`never` 保持只附加。`cola companion status` 打印安装画像、选中的 Codex CLI、
+模式与拓扑；`cola companion doctor` 在模式环境变量漂移、daemon/bridge/cola
 缺失、Desktop 仍使用内嵌 app-server，或监听暴露到非回环地址时以非零码退出并
-给出修复建议。`cola companion uninstall --yes` 会停止 companion 与 cola、移除
+给出修复建议。它还会把「Desktop 已安装但未运行」与「Desktop 未安装」区分开，
+双装时列出 Desktop bundle 版本/不一致。CLI-only 画像下 supervisor 不启动也
+不要求 Desktop bridge、Desktop 环境变量或 Desktop 拓扑，`cola companion
+desktop` 会报告 ChatGPT Desktop 未安装。Desktop-only 画像下 supervisor 与
+daemon 启动使用内置 runtime；内置 runtime 缺失或无法运行时，status/doctor
+会报告确切路径与修复建议，而不是泛化的 `codex` 缺失错误。
+`cola companion uninstall --yes` 会停止 companion 与 cola、移除
 自启动注册并清除共享环境变量。
 
 companion 绝不复制或伪造 Desktop 的线程级能力配置/环境变量。cola 现在只在需要

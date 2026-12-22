@@ -278,6 +278,7 @@ impl LiveAppServer {
             version_timeout: Duration::from_secs(15),
             start_timeout: Duration::from_secs(60),
             socket_ready_timeout: Duration::from_secs(20),
+            desktop: crate::codex::installation::DesktopInstallation::default(),
         }
     }
 
@@ -541,6 +542,7 @@ impl LiveDaemon {
             version_timeout: Duration::from_secs(15),
             start_timeout: Duration::from_secs(60),
             socket_ready_timeout: Duration::from_secs(20),
+            desktop: crate::codex::installation::DesktopInstallation::default(),
         }
     }
 

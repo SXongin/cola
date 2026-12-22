@@ -439,16 +439,24 @@ kind = "codex"
 default_client = "ada"
 ```
 
-1. **Install the Codex CLI.** cola is written against `codex-cli 0.166.0`; an
+1. **Install a Codex runtime.** cola is written against `codex-cli 0.166.0`; an
    older binary is refused with the pinned version in the error, and a newer one
-   is probed against its own generated schema. Put `codex` on `PATH`: with no
-   app-server daemon running, `start_server = "auto"` starts it through that
-   CLI. A managed package at
-   `$CODEX_HOME/packages/app-server-daemon/current/bin/codex` is the
-   proxy-binary fallback after an app-server daemon is already running, not a
-   cold-start launcher. For the proxy, cola tries the app-server daemon's
-   reported `managedCodexPath`, then that package, then `codex` on `PATH`, and
-   names all three when none is executable.
+   is probed against its own generated schema. The detected installation profile
+   is `desktop-only` (ChatGPT Desktop only, using its bundled runtime),
+   `cli-only` (a standalone `codex` on `PATH`), `both`, or `none`; `cola
+   companion status` and `doctor` report it with the selected CLI. Selection is
+   deterministic: the app-server daemon's reported `managedCodexPath`, then the
+   managed package at
+   `$CODEX_HOME/packages/app-server-daemon/current/bin/codex`, then the
+   configured CLI / `codex` on `PATH`, then ChatGPT Desktop's bundled runtime
+   (`app/resources/codex.exe` in the Windows Appx package,
+   `Contents/Resources/codex` on macOS). On a dual install the managed or
+   standalone CLI stays selected, and status/doctor name the Desktop bundle
+   version and any drift instead of silently switching binaries. When none is
+   executable, the error names every step and the Desktop bundle's exact
+   missing/unrunnable status. With no app-server daemon running,
+   `start_server = "auto"` starts it through the selected CLI (including the
+   bundled runtime on Desktop-only Windows machines).
 2. **Sign in with Codex itself.** Run `codex login` once; the credentials live
    in `$CODEX_HOME` and are shared with the app-server daemon. cola never writes
    that file. `CODEX_HOME` defaults to `~/.codex`; point it at an absolute path
@@ -607,9 +615,18 @@ bounded backoff, and maintains `CODEX_APP_SERVER_WS_URL` in the user
 environment for shared mode (removing it for standalone mode). The supervisor
 starts the daemon only when the active Codex client's `start_server` policy
 allows it (`auto`/`eager`, the default); `never` keeps the daemon attach-only.
-`cola companion status` prints the mode and topology; `cola companion doctor` exits non-zero on
+`cola companion status` prints the installation profile, selected Codex CLI,
+mode, and topology; `cola companion doctor` exits non-zero on
 a drifted mode environment, a missing daemon/bridge/cola, an embedded Desktop
-app-server, or a listener exposed beyond loopback, naming the remedy.
+app-server, or a listener exposed beyond loopback, naming the remedy. It also
+reports Desktop installed-but-not-running separately from Desktop not installed,
+and names the Desktop bundle version/mismatch on dual installs. In the CLI-only
+profile the supervisor does not start or require the Desktop bridge, Desktop
+environment, or Desktop topology, and `cola companion desktop` reports that
+ChatGPT Desktop is not installed. In the Desktop-only profile the supervisor
+and daemon startup use the bundled runtime; when that runtime is missing or
+cannot run, status/doctor report its exact path and remedy instead of a generic
+`codex` missing error.
 `cola companion uninstall --yes` stops the companion and cola, removes the
 autostart registration, and clears the shared environment.
 
