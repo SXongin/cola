@@ -3,6 +3,10 @@
 > **Amended by ADR-0136**: on Windows the autostart launcher is the sibling
 > `cola-companion.exe` supervisor instead of `cola` directly; the Linux systemd
 > unit and macOS LaunchAgent still launch `cola` directly.
+>
+> **Amended by ADR-0141**: on macOS the LaunchAgent runs `cola companion run`
+> with a PATH/CODEX_HOME snapshot, so login starts the shared Codex daemon
+> before cola and the supervisor owns restart backoff.
 
 > **Amended by ADR-0128**: the restart command is now the neutral
 > `/restart-runtime` (with `/restart-opencode` a hidden alias) and it plans

@@ -31,7 +31,7 @@
 
 每个持久状态附属文件都带有格式 `version`（锁、日志与一次性重启记账除外）。以会话为键的记录还会标明所属的 **agent client**，因此两个客户端的会话可以共存于同一个文件。旧版本写出的文件按版本 0 读取，归入 `default` 客户端，并且只重写一次；来自**更新**版本的文件会被拒绝读取，而不是误读。因此，重命名 `[clients.<id>]` 的 id 属于**状态迁移**而非配置修改：必须把旧 id 下的记录重新键控，否则重命名后的客户端将看不到它们（ADR-0091）。
 
-锁与配置正是 `cola` 在自动启动启动器里不带任何参数的原因：无论工作目录是什么，它都从 `~/.cola` 解析全部信息。
+锁与配置正是自动启动启动器不需要每会话参数的原因：无论工作目录是什么，它都从 `~/.cola` 解析全部信息。
 
 ## 安装
 
@@ -461,17 +461,19 @@ runtime：cola 是其中一个连接，桌面端必须是另一个。这是
   就位于它的环境里：从开始菜单正常启动不会继承它，请使用受控的启动方式。
   之后桌面端不应再有 `codex ... app-server` 子进程，而是到该端口的一条连接。
   参考中继、启动方式与「不受支持」的状态见 #986。
-- **macOS（实验性，未验证）。** 在 app-server daemon 已运行、且 cola 只附加
-  （`start_server = "never"`）的前提下，用
-  `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` 启动桌面端：
-  `launchctl setenv CODEX_APP_SERVER_USE_LOCAL_DAEMON 1`，然后完全退出桌面端
-  （含 helper）再重新打开——`launchctl setenv` 只对之后启动的应用生效。应用会
-  连 daemon 的 control socket，而不是启动 embedded runtime。该开关是从
-  26.1103 的 bundle 中解出的，尚未在 Mac 上实测。
-- **验证。** `cola doctor` 报告 app-server daemon；桌面端没有
-  `codex ... app-server` 子进程；cola 为同一个 socket 打
-  `attached to the codex app-server daemon`。`cola doctor` 目前还不能自行识别
-  桌面端的连接（由 #986 跟踪）；以上检查就是当前证据。
+- **macOS（实验性，未验证）。** 在 app-server daemon 已运行时，
+  `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` 会让桌面端连接 daemon 的 control
+  socket，而不是启动 embedded runtime。companion 负责这套生命周期：它的
+  LaunchAgent 先启动共享 daemon 再启动 cola，在 shared 模式下通过
+  `launchctl setenv` 设置该变量，`cola companion desktop` 则完全退出所有
+  helper 后重启 ChatGPT.app。手动设置变量时仍需要
+  `launchctl setenv CODEX_APP_SERVER_USE_LOCAL_DAEMON 1` 并完全退出再打开
+  ——`launchctl setenv` 只对之后启动的应用生效。该开关是从 bundle 中解出的，
+  尚未在真实 Mac 上针对签名或 App Store 构建实测。
+- **验证。** companion status/doctor 报告 app-server daemon、桌面端是否有
+  `codex ... app-server` 内嵌子进程、是否通过 `lsof` 证明持有到 daemon 控制
+  套接字的连接，以及 `launchctl` 环境是否与保存的模式一致。`cola doctor`
+  报告 app-server daemon 与 cola 自身的连接；这些检查就是当前证据。
 
 **限制。** 中继只绑定回环，且自身没有任何认证——绝不要把端口暴露到网络接口上。
 共享拓扑里仍可能出现 `already has an active writer`：当另一方正在驱动一个活跃
@@ -486,7 +488,7 @@ runtime：cola 是其中一个连接，桌面端必须是另一个。这是
 两个环境变量都未文档化、可能变更，升级桌面端或 Codex 后都需要重新验证中继和
 开关；证据与当前状态由 #986 跟踪。
 
-### 共享 Codex companion（Windows / Linux）
+### 共享 Codex companion（Windows / Linux / macOS）
 
 `cola companion` 无需快捷方式或手写脚本即可托管共享 Desktop/daemon 拓扑：
 
@@ -517,6 +519,25 @@ daemon 启动使用内置 runtime；内置 runtime 缺失或无法运行时，st
 会报告确切路径与修复建议，而不是泛化的 `codex` 缺失错误。
 `cola companion uninstall --yes` 会停止 companion 与 cola、移除
 自启动注册并清除共享环境变量。
+
+**macOS。** 这里没有回环 bridge：桌面端直接连接 daemon 的 AF_UNIX 控制套接字。
+`cola autostart enable` 写入 LaunchAgent
+（`~/Library/LaunchAgents/com.cola.bot.plist`），其 `ProgramArguments` 运行
+`<cola> companion run`，`EnvironmentVariables` 快照 `PATH` 与已设置的
+`CODEX_HOME`。当活动 Codex 客户端与 `start_server` 允许时，supervisor 先启动
+共享 `codex app-server daemon`，再监督 cola；它不创建 Desktop bridge，并会
+停止遗留的自有 bridge。shared 模式通过 `launchctl setenv` 应用
+`CODEX_APP_SERVER_USE_LOCAL_DAEMON=1`，standalone 通过 `launchctl unsetenv`
+移除它。`cola companion status` 与 `doctor` 用 `launchctl getenv` 读回该值，
+报告漂移与旧的仅启动 cola 的 plist（给出 `cola autostart enable` 迁移建议），
+并区分内嵌 `codex app-server` 子进程、已连接共享 daemon 的 Desktop、仍在运行
+但未连接的 Desktop，以及无法观测连接的情况（没有证据绝不声称健康）。
+`cola companion desktop` 应用当前模式的环境变量，通过 `osascript` 完全退出
+运行中的 ChatGPT.app，再用 `open` 重新启动；`cola companion mode` 在应用新
+模式后也会对运行中的 Desktop 做同样的重启。standalone 模式下 cola 的共享
+daemon 保持运行。`cola stop` / `autostart disable` 会 bootout LaunchAgent，
+同时保留共享 Codex daemon；uninstall 还会移除 plist 并清除该变量。签名或
+App Store 版本的真实 Mac GUI 环境继承仍需人工验证。
 
 **Linux。** Linux 没有官方支持的 ChatGPT Desktop；companion 在 Linux 上以无桌面
 模式由 systemd 用户单元运行。`cola autostart enable` 写入带 `KillMode=process`
@@ -804,7 +825,7 @@ true`（OpenCode 自己的设置）会让 cola 跳过启动 service；此时它�
 
 ## 自动启动
 
-把 cola 注册为开机/登录时启动。启动的进程就是 `cola` 二进制本身（OpenCode 服务器由按需启动机制处理），因此不需要任何参数：
+把 cola 注册为开机/登录时启动。每个平台启动的都是 companion supervisor，因此它可以在 cola 之前拉起共享 Codex daemon 并重启崩溃组件：
 
 - **Linux**：`cola autostart enable` 写入一个 systemd **用户**单元
   （`~/.config/systemd/user/cola.service`），其 `ExecStart` 以
@@ -813,8 +834,11 @@ true`（OpenCode 自己的设置）会让 cola 跳过启动 service；此时它�
   `loginctl enable-linger $USER`（会作为提示打印）以便服务在没有登录桌面
   会话时也能运行。已有的直接启动 `cola` 的旧单元会继续工作直到升级；重新运行
   `cola autostart enable`（并重启单元或重新登录）即可迁移。
-- **macOS**：写入并加载 LaunchAgent
-  （`~/Library/LaunchAgents/com.cola.bot.plist`）。
+- **macOS**：写入并重新加载 LaunchAgent
+  （`~/Library/LaunchAgents/com.cola.bot.plist`），其 `ProgramArguments` 运行
+  `cola companion run`，并快照 `PATH`/`CODEX_HOME`，使登录时先启动共享 Codex
+  daemon 再启动 cola。已有的直接启动 `cola` 的旧 plist 会在 companion
+  status/doctor 中被标出；重新运行 `cola autostart enable` 即可迁移。
 - **Windows**：为同目录的 `cola-companion.exe` 写入 `HKCU\...\Run` 注册表值
   （缺失时退回 `cola.exe`），立即以隐藏方式启动 companion supervisor，并监督
   cola 与 Codex daemon/bridge 生命周期（#1048、#1257）。`cola autostart status`
@@ -824,13 +848,13 @@ true`（OpenCode 自己的设置）会让 cola 跳过启动 service；此时它�
 `cola autostart status` 显示是否已安装。
 
 > **重要**：`enable` 会把**当前二进制路径**、你的**当前 PATH**，以及（在
-> Linux 上设置时的）**当前 CODEX_HOME** 快照进自动启动注册。请在安装之后
-> （移动二进制之前）运行它；如果你移动了 cola、`opencode` 或 `CODEX_HOME`，
-> 请重新运行。
+> Linux 与 macOS 上设置时的）**当前 CODEX_HOME** 快照进自动启动注册。请在
+> 安装之后（移动二进制之前）运行它；如果你移动了 cola、`opencode` 或
+> `CODEX_HOME`，请重新运行。
 
 ## 停止
 
-`cola stop` 停止正在运行的 cola 实例；若有 companion supervisor 在运行，会先停止其监督的 cola 与 bridge/helpers，避免 cola 被重新拉起（在 Linux 上共享 Codex daemon 保持运行）：
+`cola stop` 停止正在运行的 cola 实例；若有 companion supervisor 在运行，会先停止其监督的 cola 与 bridge/helpers，避免 cola 被重新拉起（在 Linux 与 macOS 上共享 Codex daemon 保持运行）：
 
 - 已安装自动启动注册时，它先经平台的**监督程序**（systemd `stop` / launchd
   `bootout`）——否则带 `KeepAlive` 的 LaunchAgent 会把直接杀掉的进程重新

@@ -39,8 +39,8 @@ refused rather than misread. Renaming a `[clients.<id>]` id is therefore a
 **state migration**, not a config edit: the old id's records must be re-keyed,
 or they stay invisible to the renamed client (ADR-0091).
 
-The lock and config are why `cola` has no flags in the autostart launcher: it
-resolves everything from `~/.cola` regardless of the working directory.
+The lock and config are why the autostart launcher needs no per-session flags:
+it resolves everything from `~/.cola` regardless of the working directory.
 
 ## Install
 
@@ -579,18 +579,22 @@ broadcast to subscribers and either may answer it, and a `turn/start` or
   inherit it, so use a controlled launcher. The desktop then has no
   `codex ... app-server` child process and holds one connection to that port.
   #986 carries the reference relay, the launcher and the unsupported status.
-- **macOS (experimental, unverified).** With the app-server daemon already
-  running and cola attach-only (`start_server = "never"`), launch the desktop
-  with `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1`:
-  `launchctl setenv CODEX_APP_SERVER_USE_LOCAL_DAEMON 1`, then quit the desktop
-  completely (helpers included) and reopen it — `launchctl setenv` applies to
-  apps started afterwards. The app then connects to the daemon's control
-  socket instead of starting the embedded runtime. The switch is decoded from
-  the 26.1103 bundle, not yet exercised on a Mac.
-- **Verify.** `cola doctor` reports the app-server daemon, the desktop has no
-  `codex ... app-server` child, and cola logs `attached to the codex
-  app-server daemon` for the same socket. `cola doctor` cannot yet identify the
-  desktop attachment itself (tracked in #986); these checks are the current
+- **macOS (experimental, unverified).** With the app-server daemon running,
+  `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` makes the desktop connect to the
+  daemon's control socket instead of starting its embedded runtime. The
+  companion owns this lifecycle: its LaunchAgent starts the shared daemon
+  before cola, sets the variable through `launchctl setenv` in shared mode,
+  and `cola companion desktop` relaunches ChatGPT.app after quitting every
+  helper completely. Setting the variable by hand requires
+  `launchctl setenv CODEX_APP_SERVER_USE_LOCAL_DAEMON 1` and a full quit and
+  reopen — `launchctl setenv` applies only to apps started afterwards. The
+  switch is decoded from the bundle and remains unverified against a signed or
+  App Store build on a real Mac.
+- **Verify.** Companion status/doctor report the app-server daemon, whether the
+  desktop has an embedded `codex ... app-server` child, whether it holds a live
+  `lsof`-proven connection to the daemon control socket, and whether the
+  `launchctl` environment matches the saved mode. `cola doctor` reports the
+  app-server daemon and cola's own attachment; these checks are the current
   evidence.
 
 **Limits.** Bind the relay to loopback only: it has no authentication of its
@@ -611,7 +615,7 @@ survives an app update unverified: revalidate the relay and the switch after
 upgrading the desktop app or Codex. #986 tracks the evidence and the current
 status.
 
-### Shared Codex companion (Windows / Linux)
+### Shared Codex companion (Windows / Linux / macOS)
 
 `cola companion` owns the shared Desktop/daemon setup without a shortcut or a
 user-maintained script:
@@ -648,6 +652,28 @@ cannot run, status/doctor report its exact path and remedy instead of a generic
 `codex` missing error.
 `cola companion uninstall --yes` stops the companion and cola, removes the
 autostart registration, and clears the shared environment.
+
+**macOS.** There is no loopback bridge: Desktop attaches directly to the
+daemon's AF_UNIX control socket. `cola autostart enable` writes a LaunchAgent
+(`~/Library/LaunchAgents/com.cola.bot.plist`) whose `ProgramArguments` run
+`<cola> companion run` and whose `EnvironmentVariables` snapshot `PATH` and a
+set `CODEX_HOME`. The supervisor starts the shared `codex app-server daemon`
+first when the active Codex client and `start_server` allow it, then supervises
+cola; it creates no Desktop bridge and stops any orphaned owned one. Shared
+mode applies `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` with `launchctl setenv`;
+standalone removes it with `launchctl unsetenv`. `cola companion status` and
+`doctor` read the value back with `launchctl getenv`, report drift and legacy
+cola-only plists with `cola autostart enable` migration advice, and
+distinguish an embedded `codex app-server` child, a Desktop connected to the
+shared daemon, a running Desktop that is not connected, and an unobservable
+attachment (never claiming healthy without evidence). `cola companion desktop`
+applies the active mode's environment, quits a running ChatGPT.app completely
+through `osascript`, and relaunches it with `open`; `cola companion mode`
+does the same for a running Desktop after applying the new mode. In standalone
+mode cola's shared daemon is left running. `cola stop` / `autostart disable`
+boot out the LaunchAgent while leaving the shared Codex daemon running, and
+uninstall also removes the plist and clears the variable. A real-Mac check of
+signed/App Store GUI environment inheritance remains manual.
 
 **Linux.** Linux has no supported ChatGPT Desktop; companion runs headless from
 the systemd user unit. `cola autostart enable` writes
@@ -1000,8 +1026,9 @@ glyphs); name the Host（机主）by sending it from a **private chat** with the
 
 ## Autostart
 
-Register cola to start at boot/login. The started process is the `cola` binary
-itself (Lazy Start handles the OpenCode server), so no flags are needed:
+Register cola to start at boot/login. The companion supervisor is the started
+process on every platform, so it can launch the shared Codex daemon before
+cola and restart crashed components:
 
 - **Linux**: `cola autostart enable` writes a systemd **user** unit
   (`~/.config/systemd/user/cola.service`) whose `ExecStart` runs
@@ -1011,7 +1038,12 @@ itself (Lazy Start handles the OpenCode server), so no flags are needed:
   service runs without a logged-in desktop session. A pre-existing unit that
   launches `cola` directly keeps working until upgraded; re-run
   `cola autostart enable` (and restart the unit or sign in again) to migrate.
-- **macOS**: writes and loads a LaunchAgent (`~/Library/LaunchAgents/com.cola.bot.plist`).
+- **macOS**: writes and reloads a LaunchAgent
+  (`~/Library/LaunchAgents/com.cola.bot.plist`) whose `ProgramArguments` run
+  `cola companion run` with a `PATH`/`CODEX_HOME` environment snapshot, so
+  login starts the shared Codex daemon before cola. A pre-existing plist that
+  launches `cola` directly is reported by companion status/doctor; re-run
+  `cola autostart enable` to migrate.
 - **Windows**: writes an `HKCU\...\Run` registry value for the sibling
   `cola-companion.exe` (falling back to `cola.exe` when absent), starts the
   hidden companion supervisor immediately, and supervises cola plus the Codex
@@ -1022,13 +1054,14 @@ itself (Lazy Start handles the OpenCode server), so no flags are needed:
 (see [Stop](#stop)); `cola autostart status` shows whether it is installed.
 
 > **Important**: `enable` snapshots the **current binary path** into the
-> Autostart registration, your **current PATH**, and (on Linux) your **current
-> CODEX_HOME** when set. Run it after installing (and before moving the binary),
-> and re-run it if you ever relocate cola, `opencode`, or `CODEX_HOME`.
+> Autostart registration, your **current PATH**, and (on Linux and macOS) your
+> **current CODEX_HOME** when set. Run it after installing (and before moving
+> the binary), and re-run it if you ever relocate cola, `opencode`, or
+> `CODEX_HOME`.
 
 ## Stop
 
-`cola stop` stops the running cola instance; when a companion supervisor is running it stops the supervised cola and its bridge/helpers first so cola is not revived (on Linux the shared Codex daemon is left running):
+`cola stop` stops the running cola instance; when a companion supervisor is running it stops the supervised cola and its bridge/helpers first so cola is not revived (on Linux and macOS the shared Codex daemon is left running):
 
 - It goes through the platform **supervisor** first (systemd `stop` / launchd
   `bootout`) when an autostart registration is installed — a LaunchAgent with
