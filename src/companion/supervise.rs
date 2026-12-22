@@ -108,23 +108,36 @@ pub(crate) async fn run(config: Option<&str>, interval: Duration) -> anyhow::Res
     let interval = interval.max(Duration::from_secs(1));
     let mut memo = Memo::default();
     let mut shutdown = ShutdownSignals::new()?;
-    cycle(config, &mut memo, false).await;
     loop {
-        tokio::select! {
-            _ = shutdown.recv() => {
-                tracing::info!(
-                    "companion supervisor stopping; stopping supervised cola/helpers and leaving the \
-                     shared Codex daemon running"
-                );
-                let layout = StateLayout::default();
-                stop_supervisor_owned_helpers(&layout);
-                drop(lock);
-                return Ok(());
-            }
-            _ = tokio::time::sleep(interval) => {
-                cycle(config, &mut memo, false).await;
-            }
+        if wait_or_shutdown(cycle(config, &mut memo, false), shutdown.recv()).await {
+            break;
         }
+        if wait_or_shutdown(tokio::time::sleep(interval), shutdown.recv()).await {
+            break;
+        }
+    }
+    tracing::info!(
+        "companion supervisor stopping; stopping supervised cola/helpers and leaving the shared \
+         Codex daemon running"
+    );
+    stop_supervisor_owned_helpers(&layout);
+    drop(lock);
+    Ok(())
+}
+
+/// Await `work` unless a shutdown signal wins first. The biased select makes a
+/// signal that arrived during a synchronous wait take precedence over a work
+/// future that is also ready. Dropping a cancelled cycle leaves the shared
+/// daemon alone; supervisor-owned children are cleaned up by the caller.
+async fn wait_or_shutdown<W, S>(work: W, shutdown: S) -> bool
+where
+    W: std::future::Future<Output = ()>,
+    S: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        _ = shutdown => true,
+        _ = work => false,
     }
 }
 
@@ -731,6 +744,21 @@ mod tests {
             cycle_mode(Ok(Mode::Shared)),
             CycleMode::Full(Mode::Shared)
         ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_an_in_flight_cycle_or_interval() {
+        let shutdown = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_or_shutdown(std::future::pending::<()>(), shutdown),
+        )
+        .await
+        .expect("shutdown must interrupt a slow cycle");
+        assert!(stopped);
+        assert!(!wait_or_shutdown(async {}, std::future::pending::<()>()).await);
     }
 
     #[test]
