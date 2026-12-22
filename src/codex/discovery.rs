@@ -1917,6 +1917,15 @@ async fn collect_lsof_evidence(
 /// the listener's path and both are evidence of this daemon.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 async fn daemon_socket_addresses(daemon: &Path, lsof: &LsofProgram) -> ProbeResult<Vec<String>> {
+    let spellings = daemon_socket_spellings(daemon);
+    let run = run_lsof(lsof, &["-U"]).await?;
+    let output = decode_lsof(&run)?.unwrap_or_default();
+    Ok(lsof_daemon_addresses(&output, &spellings))
+}
+
+/// The control path's published, canonical, and literal-link-target spellings.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn daemon_socket_spellings(daemon: &Path) -> Vec<String> {
     let raw = daemon.to_string_lossy().into_owned();
     let target = std::fs::canonicalize(daemon)
         .unwrap_or_else(|_| daemon.to_path_buf())
@@ -1932,9 +1941,7 @@ async fn daemon_socket_addresses(daemon: &Path, lsof: &LsofProgram) -> ProbeResu
             spellings.push(bound);
         }
     }
-    let run = run_lsof(lsof, &["-U"]).await?;
-    let output = decode_lsof(&run)?.unwrap_or_default();
-    Ok(lsof_daemon_addresses(&output, &spellings))
+    spellings
 }
 
 /// The literal target a symlink stores, with a relative target resolved
@@ -2157,7 +2164,7 @@ fn split_lsof_name(name: &str) -> (&str, Option<&str>) {
 /// Only the right side of a NAME's `->` is a peer. The DEVICE column's `0x…`, a
 /// socket path, and a bound socket's local address must never be read as one.
 #[cfg(any(target_os = "macos", test))]
-fn lsof_peer_addresses(output: &str) -> Vec<String> {
+pub(crate) fn lsof_peer_addresses(output: &str) -> Vec<String> {
     let mut peers = Vec::new();
     for line in output.lines() {
         let Some(row) = lsof_unix_row(line) else {
@@ -2188,7 +2195,7 @@ fn lsof_peer_addresses(output: &str) -> Vec<String> {
 /// the row's NAME canonicalised once, on the doctor/status path, to bridge a
 /// verbatim bind spelling.
 #[cfg(any(target_os = "macos", test))]
-fn lsof_daemon_addresses(output: &str, spellings: &[String]) -> Vec<String> {
+pub(crate) fn lsof_daemon_addresses(output: &str, spellings: &[String]) -> Vec<String> {
     output
         .lines()
         .filter_map(lsof_unix_row)

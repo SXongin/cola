@@ -1,8 +1,9 @@
-//! `cola companion`: the user-scoped supervisor for the shared Codex Desktop
-//! setup on Windows (#1048, design in the issue). It supervises the official
-//! `codex app-server daemon`, the loopback TCP↔AF_UNIX bridge, and cola; owns
-//! the Desktop transport mode (shared vs standalone); and reports the topology
-//! without copying Desktop's per-thread config/env (#1295).
+//! `cola companion`: the user-scoped supervisor for the shared Codex setup on
+//! Windows and macOS (#1048, ADR-0136, ADR-0141), and the headless shared
+//! daemon supervisor on Linux (ADR-0140). It supervises the official `codex
+//! app-server daemon`, the Windows loopback TCP↔AF_UNIX bridge when needed, and
+//! cola; owns the Desktop transport mode (shared vs standalone); and reports the
+//! topology without copying Desktop's per-thread config/env (#1295).
 
 mod bridge;
 mod platform;
@@ -218,7 +219,11 @@ async fn set_mode(mode: state::Mode) -> anyhow::Result<()> {
             host.label()
         );
     }
-    set_mode_at(mode, &StateLayout::default(), DEFAULT_PORT, None).await
+    set_mode_at(mode, &StateLayout::default(), DEFAULT_PORT, None, host).await?;
+    if platform::relaunch_running_desktop_for_mode(mode)? {
+        println!("已重启 ChatGPT Desktop 以应用 {} 模式。", mode.as_str());
+    }
+    Ok(())
 }
 
 async fn set_mode_at(
@@ -226,6 +231,7 @@ async fn set_mode_at(
     layout: &StateLayout,
     port: u16,
     environment: Option<&crate::codex::discovery::Environment>,
+    host: platform::HostPlatform,
 ) -> anyhow::Result<()> {
     let _ = state::load_mode(layout)?;
     let owned;
@@ -250,11 +256,11 @@ async fn set_mode_at(
         .unwrap_or_else(|| detected.query_error.is_some());
     let uses_desktop = profile.uses_desktop() || desktop_uncertain;
     if mode == state::Mode::Shared && uses_desktop {
-        ensure_shared_services(port, layout, environment).await?;
+        ensure_shared_services(host, port, layout, environment).await?;
     }
     println!("Companion 模式: {}", mode.as_str());
     if uses_desktop {
-        let action = platform::env_action(mode, port);
+        let action = platform::env_action_for(host, mode, port);
         platform::apply_env(&action)?;
         let observation = platform::read_managed_env(&action);
         let env = topology::env_status(mode, &action, observation);
@@ -263,7 +269,7 @@ async fn set_mode_at(
         if matches!(action, platform::EnvAction::Unsupported) {
             println!("提示: 当前平台不管理 Desktop 环境变量；模式仅保存在 ~/.cola/companion.json。");
         }
-        if mode == state::Mode::Standalone {
+        if mode == state::Mode::Standalone && host.uses_bridge() {
             match platform::bridge_listener(port, &layout.companion_bridge_pid()) {
                 platform::BridgeListener::Owned(_) => {}
                 platform::BridgeListener::Absent => println!(
@@ -274,7 +280,11 @@ async fn set_mode_at(
                 ),
             }
         }
-        println!("提示: 完全退出并重新打开 ChatGPT Desktop 使新的传输模式生效。");
+        if host == platform::HostPlatform::Macos {
+            println!("提示: 若 ChatGPT Desktop 正在运行，将自动退出并重新打开以应用新的传输模式。");
+        } else {
+            println!("提示: 完全退出并重新打开 ChatGPT Desktop 使新的传输模式生效。");
+        }
     } else {
         state::save_mode(layout, mode)?;
         println!(
@@ -298,11 +308,14 @@ fn ensure_shared_bridge(port: u16, layout: &StateLayout) -> anyhow::Result<()> {
 }
 
 async fn ensure_shared_services(
+    host: platform::HostPlatform,
     port: u16,
     layout: &StateLayout,
     environment: Option<&crate::codex::discovery::Environment>,
 ) -> anyhow::Result<()> {
-    ensure_shared_bridge(port, layout)?;
+    if host.uses_bridge() {
+        ensure_shared_bridge(port, layout)?;
+    }
     let owned;
     let environment = match environment {
         Some(environment) => environment,
@@ -346,7 +359,7 @@ async fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
         state::load_mode(&layout)?
     };
     if mode == state::Mode::Shared {
-        ensure_shared_services(DEFAULT_PORT, &layout, None).await?;
+        ensure_shared_services(platform::host_platform(), DEFAULT_PORT, &layout, None).await?;
         let cola_running = matches!(crate::lock_state(), crate::LockState::Held(_));
         if let Some(ack) =
             handoff_before_desktop(cola_running, &layout, crate::bridge::control::HANDOFF_TIMEOUT).await?
@@ -358,9 +371,10 @@ async fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
             );
         }
     }
-    platform::launch_desktop(mode == state::Mode::Standalone, DEFAULT_PORT)?;
+    let restarted = platform::launch_desktop(mode == state::Mode::Standalone, DEFAULT_PORT)?;
     println!(
-        "已启动 ChatGPT Desktop（{} 模式）",
+        "已{} ChatGPT Desktop（{} 模式）",
+        if restarted { "重启" } else { "启动" },
         if mode == state::Mode::Standalone {
             "standalone"
         } else {
@@ -470,9 +484,15 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let layout = StateLayout::for_home(home.path());
         let environment = desktop_environment(home.path());
-        let error = set_mode_at(state::Mode::Shared, &layout, port, Some(&environment))
-            .await
-            .expect_err("foreign listener must refuse shared mode");
+        let error = set_mode_at(
+            state::Mode::Shared,
+            &layout,
+            port,
+            Some(&environment),
+            platform::HostPlatform::Windows,
+        )
+        .await
+        .expect_err("foreign listener must refuse shared mode");
         assert!(error.to_string().contains("被其他进程占用"), "{error}");
         assert!(
             !layout.companion_state().exists(),
@@ -507,9 +527,15 @@ mod tests {
         let codex_home = home.path().join("codex");
         std::fs::create_dir_all(&codex_home).unwrap();
         let environment = desktop_environment(home.path());
-        let error = set_mode_at(state::Mode::Shared, &layout, port, Some(&environment))
-            .await
-            .expect_err("absent daemon must refuse shared mode");
+        let error = set_mode_at(
+            state::Mode::Shared,
+            &layout,
+            port,
+            Some(&environment),
+            platform::HostPlatform::Windows,
+        )
+        .await
+        .expect_err("absent daemon must refuse shared mode");
         assert!(error.to_string().contains("daemon 未运行"), "{error}");
         assert!(
             !layout.companion_state().exists(),
@@ -517,6 +543,30 @@ mod tests {
         );
         let _ = bridge.kill();
         let _ = bridge.wait();
+    }
+
+    #[tokio::test]
+    async fn macos_shared_mode_uses_direct_daemon_without_requiring_the_bridge() {
+        let _listener = bridge::bind(0).expect("foreign listener on the Windows bridge port");
+        let port = _listener.local_addr().unwrap().port();
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        let environment = desktop_environment(home.path());
+        let error = set_mode_at(
+            state::Mode::Shared,
+            &layout,
+            port,
+            Some(&environment),
+            platform::HostPlatform::Macos,
+        )
+        .await
+        .expect_err("absent daemon must refuse shared mode");
+        let message = error.to_string();
+        assert!(
+            message.contains("daemon 未运行"),
+            "macOS must proceed to the daemon check, not fail on the bridge port: {message}"
+        );
+        assert!(!message.contains("被其他进程占用"), "{message}");
     }
 
     #[tokio::test]
@@ -538,9 +588,15 @@ mod tests {
         };
         let profile = crate::codex::installation::profile_for(&environment);
         assert_eq!(profile.as_str(), "cli-only");
-        set_mode_at(state::Mode::Shared, &layout, port, Some(&environment))
-            .await
-            .expect("CLI-only shared mode must not require the Desktop bridge");
+        set_mode_at(
+            state::Mode::Shared,
+            &layout,
+            port,
+            Some(&environment),
+            platform::HostPlatform::Windows,
+        )
+        .await
+        .expect("CLI-only shared mode must not require the Desktop bridge");
         assert!(layout.companion_state().exists(), "mode is saved");
     }
 

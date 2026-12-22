@@ -128,7 +128,15 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
     };
     let bridge = gather_bridge(host, port, &layout, profile);
     let cola = cola_info(crate::lock_state());
-    let desktop = gather_desktop(host, mode, port, &desktop_install, profile);
+    let daemon_socket = environment.as_ref().map(discovery::Environment::socket);
+    let desktop = gather_desktop(
+        host,
+        mode,
+        port,
+        daemon_socket.as_deref(),
+        &desktop_install,
+        profile,
+    );
     CompanionStatus {
         version: crate::version::display_version(),
         platform: host,
@@ -138,7 +146,7 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
             None => mode.as_str().to_string(),
         },
         mode_error,
-        bridge_url: if host.supports_desktop() {
+        bridge_url: if host.uses_bridge() {
             bridge::shared_url(port)
         } else {
             String::new()
@@ -217,6 +225,15 @@ fn gather_bridge(
             ),
         };
     }
+    if !host.uses_bridge() {
+        return ComponentInfo {
+            state: "skipped".to_string(),
+            detail: format!(
+                "{} 直接通过 AF_UNIX 控制套接字连接共享 daemon，不需要 Desktop bridge",
+                host.label()
+            ),
+        };
+    }
     if !profile.uses_desktop() {
         return ComponentInfo {
             state: "skipped".to_string(),
@@ -254,11 +271,12 @@ fn gather_desktop(
     host: platform::HostPlatform,
     mode: Mode,
     port: u16,
+    daemon_socket: Option<&std::path::Path>,
     desktop_install: &DesktopInstallation,
     profile: InstallationProfile,
 ) -> DesktopInfo {
     let topology = if host.supports_desktop() {
-        platform::desktop_topology(port)
+        platform::desktop_topology(port, daemon_socket)
     } else {
         DesktopTopology {
             processes: Vec::new(),
@@ -547,6 +565,7 @@ pub(crate) fn desktop_detail(
         .map(|process| format!("PID {}", process.pid))
         .collect::<Vec<_>>()
         .join(", ");
+    let transport = connection_transport(host, port);
     match mode {
         Mode::Shared => {
             if !embedded.is_empty() {
@@ -555,25 +574,37 @@ pub(crate) fn desktop_detail(
                     embedded.join(", ")
                 )
             } else if topology.attached == Some(true) {
-                format!("ChatGPT Desktop ({pids}) 已连接到共享 bridge 127.0.0.1:{port}")
+                format!("ChatGPT Desktop ({pids}) 已连接到共享 daemon（{transport}）")
             } else if topology.attached == Some(false) {
-                format!("ChatGPT Desktop ({pids}) 正在运行，但未连接到共享 bridge")
+                format!("ChatGPT Desktop ({pids}) 正在运行，但未连接到共享 daemon（{transport}）")
             } else {
-                format!("ChatGPT Desktop ({pids}) 正在运行；当前平台无法探测 bridge 连接")
+                format!(
+                    "ChatGPT Desktop ({pids}) 正在运行；当前平台无法探测到共享 daemon 的连接（{transport}）"
+                )
             }
         }
         Mode::Standalone => {
             if topology.attached == Some(true) {
-                format!("standalone 模式：ChatGPT Desktop ({pids}) 仍连接到共享 bridge")
+                format!("standalone 模式：ChatGPT Desktop ({pids}) 仍连接到共享 daemon（{transport}）")
             } else if !embedded.is_empty() {
                 format!(
                     "standalone 模式：ChatGPT Desktop ({pids}) 使用内嵌 app-server（{}）",
                     embedded.join(", ")
                 )
             } else {
-                format!("standalone 模式：ChatGPT Desktop ({pids}) 未连接到共享 bridge")
+                format!("standalone 模式：ChatGPT Desktop ({pids}) 未连接到共享 daemon")
             }
         }
+    }
+}
+
+fn connection_transport(host: platform::HostPlatform, port: u16) -> String {
+    if host.uses_bridge() {
+        format!("bridge 127.0.0.1:{port}")
+    } else if host == platform::HostPlatform::Macos {
+        "AF_UNIX 控制套接字直连".to_string()
+    } else {
+        "共享 Codex daemon".to_string()
     }
 }
 
@@ -586,7 +617,16 @@ pub(crate) fn render_status(status: &CompanionStatus) -> String {
             status.platform.label()
         ));
     } else if profile_uses_desktop(status) {
-        out.push_str(&format!("模式: {} → {}\n", status.mode, status.bridge_url));
+        if status.platform.uses_bridge() {
+            out.push_str(&format!("模式: {} → {}\n", status.mode, status.bridge_url));
+        } else {
+            let target = if status.mode == Mode::Standalone.as_str() {
+                "内嵌 app-server（CODEX_APP_SERVER_USE_LOCAL_DAEMON 未设置）"
+            } else {
+                "CODEX_APP_SERVER_USE_LOCAL_DAEMON=1 → AF_UNIX 直连共享 daemon"
+            };
+            out.push_str(&format!("模式: {} → {}\n", status.mode, target));
+        }
     } else {
         out.push_str(&format!(
             "模式: {}（{} 画像不使用 Desktop 传输）\n",
@@ -638,13 +678,20 @@ fn selected_cli_line(status: &CompanionStatus) -> String {
     installation::selected_cli_label(status.installation.selected_cli.as_ref())
 }
 
-fn supervisor_line(status: &CompanionStatus) -> String {
-    if !status.platform.supports_desktop()
-        && status.supervisor.registered == Some(true)
+fn is_legacy_supervisor(status: &CompanionStatus) -> bool {
+    status.supervisor.registered == Some(true)
         && status.supervisor.pid.is_none()
         && status.supervisor.launches_companion == Some(false)
-    {
-        return "⚠️ 已注册旧 systemd 用户单元（直接启动 cola，登录时不先启动共享 daemon）——运行 `cola autostart enable` 更新".to_string();
+}
+
+fn supervisor_line(status: &CompanionStatus) -> String {
+    if is_legacy_supervisor(status) {
+        let unit = if status.platform == platform::HostPlatform::Macos {
+            "旧 LaunchAgent（直接启动 cola，不先启动共享 daemon 与 supervisor）"
+        } else {
+            "旧 systemd 用户单元（直接启动 cola，登录时不先启动共享 daemon）"
+        };
+        return format!("⚠️ 已注册{unit}——运行 `cola autostart enable` 更新");
     }
     match (status.supervisor.pid, status.supervisor.registered) {
         (Some(pid), _) => format!("✅ 运行中 (PID {pid})"),
@@ -821,10 +868,12 @@ fn profile_uses_desktop(status: &CompanionStatus) -> bool {
 fn supervisor_check(status: &CompanionStatus) -> Check {
     match (status.supervisor.pid, status.supervisor.registered) {
         (Some(pid), _) => Check::pass("Companion Supervisor", format!("运行中 (PID {pid})")),
-        (None, Some(true))
-            if !status.platform.supports_desktop() && status.supervisor.launches_companion == Some(false) =>
-        {
-            let detail = "已注册的 systemd 用户单元直接启动 cola（旧拓扑），登录时不会先启动共享 Codex daemon——运行 `cola autostart enable` 更新单元，然后重新登录或 `systemctl --user restart cola.service`".to_string();
+        (None, Some(true)) if is_legacy_supervisor(status) => {
+            let detail = if status.platform == platform::HostPlatform::Macos {
+                "已注册的 LaunchAgent 直接启动 cola（旧拓扑），登录时不会先启动共享 Codex daemon/supervisor——运行 `cola autostart enable` 更新 plist，然后重新登录或 `launchctl kickstart -k gui/$(id -u)/com.cola.bot`".to_string()
+            } else {
+                "已注册的 systemd 用户单元直接启动 cola（旧拓扑），登录时不会先启动共享 Codex daemon——运行 `cola autostart enable` 更新单元，然后重新登录或 `systemctl --user restart cola.service`".to_string()
+            };
             if status.client.codex {
                 Check::fail("Companion Supervisor", detail)
             } else {
@@ -976,6 +1025,15 @@ fn bridge_check(status: &CompanionStatus) -> Check {
             ),
         );
     }
+    if !status.platform.uses_bridge() {
+        return Check::pass(
+            "Companion bridge",
+            format!(
+                "{} 直接通过 AF_UNIX 控制套接字连接共享 daemon，不需要 Desktop bridge",
+                status.platform.label()
+            ),
+        );
+    }
     if !profile_uses_desktop(status) {
         return Check::pass(
             "Companion bridge",
@@ -1057,11 +1115,16 @@ fn desktop_check(status: &CompanionStatus) -> Check {
         );
     }
     let standalone = status.mode == Mode::Standalone.as_str();
+    let shared_link = if status.platform.uses_bridge() {
+        format!("共享 bridge {}", status.bridge_url)
+    } else {
+        "共享 daemon（CODEX_APP_SERVER_USE_LOCAL_DAEMON=1，AF_UNIX 直连）".to_string()
+    };
     if standalone {
         if status.desktop.attached == Some(true) {
             return Check::warn(
                 "ChatGPT Desktop",
-                "standalone 模式但 Desktop 仍连接到共享 bridge——完全退出 Desktop 后运行 `cola companion desktop --standalone`",
+                "standalone 模式但 Desktop 仍连接到共享 daemon/bridge——完全退出 Desktop 后运行 `cola companion desktop --standalone`",
             );
         }
         return Check::pass(
@@ -1089,7 +1152,7 @@ fn desktop_check(status: &CompanionStatus) -> Check {
             "ChatGPT Desktop",
             format!(
                 "{}；打开后通过 {} 连接共享 daemon（共享模式）",
-                status.desktop.detail, status.bridge_url
+                status.desktop.detail, shared_link
             ),
         );
     }
@@ -1097,10 +1160,13 @@ fn desktop_check(status: &CompanionStatus) -> Check {
         return Check::pass("ChatGPT Desktop", status.desktop.detail.clone());
     }
     if status.desktop.attached == Some(false) {
-        return Check::fail(
-            "ChatGPT Desktop",
-            "Desktop 正在运行但未连接共享 bridge；完全退出后运行 `cola companion desktop` 或重新打开",
-        );
+        let detail = if status.platform.uses_bridge() {
+            "Desktop 正在运行但未连接共享 bridge；完全退出后运行 `cola companion desktop` 或重新打开"
+                .to_string()
+        } else {
+            "Desktop 正在运行但未连接共享 daemon（可能仍在用内嵌 server，或 launchctl 环境变量未到达 GUI）；完全退出后运行 `cola companion desktop` 重新启动".to_string()
+        };
+        return Check::fail("ChatGPT Desktop", detail);
     }
     Check::warn("ChatGPT Desktop", status.desktop.detail.clone())
 }
@@ -1743,6 +1809,155 @@ mod tests {
         assert_eq!(check(&checks, "ChatGPT Desktop").status, CheckStatus::Pass);
         let text = render_status(&status);
         assert!(text.contains("未找到可执行的 Codex CLI"), "{text}");
+    }
+
+    fn macos_status() -> CompanionStatus {
+        let mut status = sample_status();
+        status.platform = platform::HostPlatform::Macos;
+        status.bridge_url = String::new();
+        status.env = EnvStatus {
+            key: Some("CODEX_APP_SERVER_USE_LOCAL_DAEMON".to_string()),
+            expected: Some("1".to_string()),
+            actual: Some("1".to_string()),
+            applied: Some(true),
+            state: "applied".to_string(),
+            detail: "CODEX_APP_SERVER_USE_LOCAL_DAEMON=1".to_string(),
+        };
+        status.supervisor = SupervisorInfo {
+            registered: Some(true),
+            binary: Some("/Users/u/.local/bin/cola".to_string()),
+            launches_companion: Some(true),
+            pid: Some(42),
+        };
+        status.bridge = ComponentInfo {
+            state: "skipped".to_string(),
+            detail: "macOS 直接通过 AF_UNIX 控制套接字连接共享 daemon，不需要 Desktop bridge".to_string(),
+        };
+        status.desktop = DesktopInfo {
+            installed: true,
+            package_version: None,
+            bundle_path: Some("/Applications/ChatGPT.app/Contents/Resources/codex".to_string()),
+            bundle_version: Some("0.179.0".to_string()),
+            runtime_error: None,
+            query_error: None,
+            processes: vec![DesktopProcess {
+                pid: 10,
+                name: "ChatGPT".to_string(),
+                exe: Some("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT".to_string()),
+            }],
+            embedded: Vec::new(),
+            connections: Some(vec![10]),
+            attached: Some(true),
+            detail: "ChatGPT Desktop (PID 10) 已连接到共享 daemon（AF_UNIX 控制套接字直连）".to_string(),
+        };
+        status
+    }
+
+    #[test]
+    fn macos_shared_status_passes_with_direct_socket_and_companion_launch_agent() {
+        let status = macos_status();
+        let checks = doctor_checks(&status);
+        assert!(
+            checks.iter().all(|check| check.status == CheckStatus::Pass),
+            "{checks:?}"
+        );
+        let bridge = check(&checks, "Companion bridge");
+        assert!(
+            bridge.detail.contains("不需要 Desktop bridge"),
+            "{}",
+            bridge.detail
+        );
+        let text = render_status(&status);
+        assert!(
+            text.contains("模式: shared → CODEX_APP_SERVER_USE_LOCAL_DAEMON=1"),
+            "{text}"
+        );
+        assert!(!text.contains("ws://127.0.0.1:4500"), "{text}");
+        assert!(text.contains("AF_UNIX 控制套接字直连"), "{text}");
+    }
+
+    #[test]
+    fn macos_running_desktop_that_is_not_attached_fails_doctor() {
+        let mut status = macos_status();
+        status.desktop.attached = Some(false);
+        status.desktop.connections = Some(Vec::new());
+        status.desktop.detail =
+            "ChatGPT Desktop (PID 10) 正在运行，但未连接到共享 daemon（AF_UNIX 控制套接字直连）".to_string();
+        let checks = doctor_checks(&status);
+        let desktop = check(&checks, "ChatGPT Desktop");
+        assert_eq!(desktop.status, CheckStatus::Fail);
+        assert!(desktop.detail.contains("launchctl"), "{}", desktop.detail);
+        assert!(
+            desktop.detail.contains("cola companion desktop"),
+            "{}",
+            desktop.detail
+        );
+    }
+
+    #[test]
+    fn macos_desktop_with_an_embedded_server_fails_with_relaunch_remedy() {
+        let mut status = macos_status();
+        status.desktop.embedded = vec![EmbeddedChild {
+            pid: 11,
+            parent: 10,
+            cmd: "codex app-server".to_string(),
+        }];
+        status.desktop.attached = Some(false);
+        let checks = doctor_checks(&status);
+        let desktop = check(&checks, "ChatGPT Desktop");
+        assert_eq!(desktop.status, CheckStatus::Fail);
+        assert!(desktop.detail.contains("内嵌 app-server"), "{}", desktop.detail);
+        assert!(
+            desktop.detail.contains("cola companion desktop"),
+            "{}",
+            desktop.detail
+        );
+    }
+
+    #[test]
+    fn macos_standalone_desktop_using_embedded_server_passes() {
+        let mut status = macos_status();
+        status.mode = "standalone".to_string();
+        status.env = EnvStatus {
+            key: Some("CODEX_APP_SERVER_USE_LOCAL_DAEMON".to_string()),
+            expected: None,
+            actual: None,
+            applied: Some(true),
+            state: "applied".to_string(),
+            detail: "CODEX_APP_SERVER_USE_LOCAL_DAEMON 未设置（standalone 模式）".to_string(),
+        };
+        status.desktop.embedded = vec![EmbeddedChild {
+            pid: 11,
+            parent: 10,
+            cmd: "codex app-server".to_string(),
+        }];
+        status.desktop.attached = Some(false);
+        status.desktop.detail =
+            "standalone 模式：ChatGPT Desktop (PID 10) 使用内嵌 app-server（PID 11）".to_string();
+        let checks = doctor_checks(&status);
+        assert_eq!(check(&checks, "ChatGPT Desktop").status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn a_legacy_macos_launch_agent_fails_doctor_with_the_migration_remedy() {
+        let mut status = macos_status();
+        status.supervisor = SupervisorInfo {
+            registered: Some(true),
+            binary: Some("/Users/u/.local/bin/cola".to_string()),
+            launches_companion: Some(false),
+            pid: None,
+        };
+        let checks = doctor_checks(&status);
+        let supervisor = check(&checks, "Companion Supervisor");
+        assert_eq!(supervisor.status, CheckStatus::Fail);
+        assert!(
+            supervisor.detail.contains("cola autostart enable"),
+            "{}",
+            supervisor.detail
+        );
+        assert!(supervisor.detail.contains("LaunchAgent"), "{}", supervisor.detail);
+        let text = render_status(&status);
+        assert!(text.contains("旧 LaunchAgent"), "{text}");
     }
 
     #[test]

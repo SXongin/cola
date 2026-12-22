@@ -5,20 +5,22 @@
 //! starting up, or crash-looping; see [`supervisor_is_active`]).
 //!
 //! cola is a long-lived daemon; `autostart` registers the OS launcher that
-//! starts it at boot/login. The launcher runs the `cola` binary itself (Lazy
-//! Start handles server attachment/spawning — there is no separate `serve`
-//! subcommand), so the ExecStart/ProgramArguments/registry value is just the
-//! resolved executable path. Logs and config resolve from `~/.cola`, so the
-//! launcher needs no flags.
+//! starts it at boot/login. Linux and macOS launch the companion supervisor
+//! (`cola companion run`), which starts the shared Codex daemon and supervises
+//! cola; Windows registers the no-console `cola-companion.exe` launcher (or
+//! falls back to `cola` itself). Logs and config resolve from `~/.cola`, so the
+//! launcher needs no per-session flags.
 //!
-//! Per platform (ADR-0013):
+//! Per platform (ADR-0013, ADR-0136, ADR-0140, ADR-0141):
 //! - Linux: a systemd **user** unit (`~/.config/systemd/user/cola.service`),
 //!   enabled with `systemctl --user`, plus a `loginctl enable-linger` hint so
 //!   the service runs without a logged-in desktop session. The installer's PATH
-//!   is snapshotted into the unit because systemd's default PATH omits
-//!   `~/.cargo/bin`, `~/.bun/bin`, etc. where `opencode` may live.
-//! - macOS: a LaunchAgent (`~/Library/LaunchAgents/com.cola.bot.plist`).
-//! - Windows: an `HKCU\...\Run` registry value pointing at the cola binary.
+//!   and set `CODEX_HOME` are snapshotted into the unit because systemd's
+//!   default PATH omits `~/.cargo/bin`, `~/.bun/bin`, etc. where `opencode`
+//!   may live.
+//! - macOS: a LaunchAgent (`~/Library/LaunchAgents/com.cola.bot.plist`) running
+//!   `cola companion run` with a PATH/CODEX_HOME environment snapshot.
+//! - Windows: an `HKCU\...\Run` registry value pointing at `cola-companion.exe`.
 
 use anyhow::Context;
 
@@ -228,16 +230,20 @@ pub(crate) fn supervisor_binary_path() -> Option<std::path::PathBuf> {
     }
 }
 
-/// Whether the installed Linux systemd user unit launches the companion
-/// supervisor (`cola companion run`) rather than cola directly. `None` when no
-/// unit is installed, the unit cannot be parsed, or the platform has no such
-/// unit distinction.
+/// Whether the installed Linux systemd user unit or macOS LaunchAgent launches
+/// the companion supervisor (`cola companion run`) rather than cola directly.
+/// `None` when no registration is installed, it cannot be parsed, or the
+/// platform has no such distinction.
 pub(crate) fn supervisor_launches_companion() -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
         linux::launches_companion()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::launches_companion()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -964,7 +970,8 @@ mod linux {
 // macOS: LaunchAgent
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod macos {
     use super::*;
     use std::path::PathBuf;
@@ -988,13 +995,21 @@ mod macos {
     /// launchd's default `PATH` for an agent whose environment sets none.
     const LAUNCHD_DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
-    /// The PATH the installed agent gives the daemon. `NotRegistered` when no
-    /// plist is installed — the caller's PATH then applies. The launchd user
-    /// domain's own `PATH` (`launchctl setenv PATH=…`) is what the agent
-    /// inherits; the hardcoded default applies only when the domain has none.
+    /// The PATH the installed agent gives the daemon. The plist snapshot wins
+    /// because `enable` writes it explicitly; a legacy hand-written plist with
+    /// no environment falls back to the launchd user domain's own `PATH`
+    /// (`launchctl getenv PATH`), then launchd's built-in default.
     pub(super) fn supervisor_path() -> SupervisorPath {
-        if !plist_path().exists() {
+        let path = plist_path();
+        if !path.exists() {
             return SupervisorPath::NotRegistered;
+        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(_) => return SupervisorPath::Unknown { base: None },
+        };
+        if let Some(snapshot) = parse_plist_environment(&content, "PATH") {
+            return SupervisorPath::Known(snapshot);
         }
         match launchd_environment_path() {
             Some(Some(path)) => SupervisorPath::Known(path),
@@ -1017,14 +1032,55 @@ mod macos {
     }
 
     /// Whether launchd owns `pid`: a job process carries its label in
-    /// `XPC_SERVICE_NAME`.
+    /// `XPC_SERVICE_NAME`, which children spawned by the supervisor inherit.
     pub(super) fn supervisor_owns(pid: i32) -> bool {
         crate::process::environ(pid)
             .is_some_and(|env| env.iter().any(|kv| kv == &format!("XPC_SERVICE_NAME={LABEL}")))
     }
 
-    fn plist_content(exe: &str) -> String {
-        format!(
+    fn xml_escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    fn xml_unescape(value: &str) -> String {
+        value
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
+    }
+
+    fn validate_value(name: &str, value: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !value.contains(['\n', '\r', '\0']),
+            "{name} contains a line break or NUL and cannot be written to a LaunchAgent plist"
+        );
+        Ok(())
+    }
+
+    fn plist_content(exe: &str, path_snapshot: &str, codex_home: Option<&str>) -> anyhow::Result<String> {
+        validate_value("ProgramArguments", exe)?;
+        validate_value("PATH", path_snapshot)?;
+        if let Some(codex_home) = codex_home {
+            validate_value("CODEX_HOME", codex_home)?;
+        }
+        let mut environment = format!(
+            "    <key>PATH</key>\n        <string>{}</string>\n",
+            xml_escape(path_snapshot)
+        );
+        if let Some(codex_home) = codex_home.filter(|value| !value.is_empty()) {
+            environment.push_str(&format!(
+                "        <key>CODEX_HOME</key>\n        <string>{}</string>\n",
+                xml_escape(codex_home)
+            ));
+        }
+        Ok(format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -1034,7 +1090,12 @@ mod macos {
     <key>ProgramArguments</key>
     <array>
         <string>{exe}</string>
+        <string>companion</string>
+        <string>run</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+{environment}    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -1043,8 +1104,61 @@ mod macos {
     <string>Interactive</string>
 </dict>
 </plist>
-"#
-        )
+"#,
+            exe = xml_escape(exe)
+        ))
+    }
+
+    fn program_arguments(content: &str) -> Vec<String> {
+        let Some(start) = content.find("<key>ProgramArguments</key>") else {
+            return Vec::new();
+        };
+        let rest = &content[start..];
+        let Some(open) = rest.find("<array>") else {
+            return Vec::new();
+        };
+        let after_open = &rest[open + "<array>".len()..];
+        let block = after_open.split("</array>").next().unwrap_or(after_open);
+        let mut args = Vec::new();
+        let mut slice = block;
+        while let Some(start) = slice.find("<string>") {
+            let after = &slice[start + "<string>".len()..];
+            let Some(end) = after.find("</string>") else {
+                break;
+            };
+            args.push(xml_unescape(after[..end].trim()));
+            slice = &after[end + "</string>".len()..];
+        }
+        args
+    }
+
+    fn parse_plist_environment(content: &str, name: &str) -> Option<String> {
+        let env_start = content.find("<key>EnvironmentVariables</key>")?;
+        let env_rest = &content[env_start..];
+        let dict_start = env_rest.find("<dict>")?;
+        let env_dict = env_rest[dict_start..].split("</dict>").next()?;
+        let key = format!("<key>{name}</key>");
+        let value_start = env_dict.find(&key)?;
+        let value_rest = &env_dict[value_start + key.len()..];
+        let open = value_rest.find("<string>")?;
+        let after = &value_rest[open + "<string>".len()..];
+        let end = after.find("</string>")?;
+        Some(xml_unescape(after[..end].trim()))
+    }
+
+    fn runs_companion(content: &str) -> bool {
+        let args = program_arguments(content);
+        args.get(1).is_some_and(|arg| arg == "companion") && args.get(2).is_some_and(|arg| arg == "run")
+    }
+
+    fn parse_program_arguments(content: &str) -> Option<String> {
+        program_arguments(content).into_iter().next()
+    }
+
+    /// Whether the installed LaunchAgent launches `cola companion run`.
+    pub(super) fn launches_companion() -> Option<bool> {
+        let raw = std::fs::read_to_string(plist_path()).ok()?;
+        Some(runs_companion(&raw))
     }
 
     fn uid() -> String {
@@ -1060,25 +1174,49 @@ mod macos {
     pub(super) fn enable() -> anyhow::Result<()> {
         let exe = exe_path()?;
         let path = plist_path();
+        let was_legacy = path
+            .exists()
+            .then(|| std::fs::read_to_string(&path).ok())
+            .flatten()
+            .is_some_and(|raw| !runs_companion(&raw));
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).context("create LaunchAgents dir")?;
         }
-        std::fs::write(&path, plist_content(&exe)).with_context(|| format!("write {}", path.display()))?;
+        let path_snapshot = std::env::var("PATH").unwrap_or_default();
+        let codex_home = std::env::var("CODEX_HOME").ok();
+        let content = plist_content(&exe, &path_snapshot, codex_home.as_deref())?;
+        std::fs::write(&path, content).with_context(|| format!("write {}", path.display()))?;
         let target = format!("gui/{}", uid());
         let plist = path.to_string_lossy().into_owned();
-        let status = std::process::Command::new("launchctl")
-            .arg("bootstrap")
-            .arg(&target)
-            .arg(&plist)
+        // A loaded old agent would reject a second bootstrap; boot it out so
+        // the new plist (companion supervisor + environment snapshot) loads.
+        let _ = std::process::Command::new("launchctl")
+            .args(["bootout", &target])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
-        match status {
-            Ok(s) if s.success() => println!("cola autostart enabled: {}", path.display()),
-            Ok(_) => println!(
-                "cola autostart: written {}; `launchctl bootstrap` failed — try `launchctl load {}`",
-                path.display(),
-                path.display()
-            ),
-            Err(e) => anyhow::bail!("cannot run launchctl: {e}"),
+        let status = std::process::Command::new("launchctl")
+            .args(["bootstrap", &target, &plist])
+            .status()
+            .with_context(|| "cannot run `launchctl`")?;
+        if !status.success() {
+            let fallback = std::process::Command::new("launchctl")
+                .args(["load", "-w", &plist])
+                .status();
+            let loaded = matches!(fallback, Ok(status) if status.success());
+            anyhow::ensure!(
+                loaded,
+                "`launchctl bootstrap` failed ({}); try `launchctl load -w {plist}`",
+                status
+            );
+        }
+        println!(
+            "cola autostart enabled: {}\n  launch: {} companion run (登录时先启动共享 Codex daemon，再监督 cola)",
+            path.display(),
+            exe
+        );
+        if was_legacy {
+            println!("提示: 已将旧 LaunchAgent 更新为 companion supervisor，并已重新加载。");
         }
         Ok(())
     }
@@ -1107,10 +1245,29 @@ mod macos {
             return Ok(());
         }
         println!("cola autostart: installed at {}", path.display());
+        match launches_companion() {
+            Some(true) => {
+                println!("  launch: companion supervisor (ProgramArguments runs `cola companion run`)")
+            }
+            Some(false) => println!(
+                "  launch: legacy cola (ProgramArguments does not run `cola companion run`; re-run \
+                 `cola autostart enable` to schedule the shared Codex daemon)"
+            ),
+            None => println!("  launch: could not parse ProgramArguments from the plist"),
+        }
         match supervisor_is_active() {
             Some(true) => println!("  launchd: loaded"),
             Some(false) => println!("  launchd: not loaded — run `cola autostart enable`"),
             None => println!("  launchd: could not query `launchctl print` (timed out)"),
+        }
+        if launches_companion() == Some(true) {
+            match crate::companion::running_supervisor_pid() {
+                Some(pid) => println!("  companion supervisor: running (PID {pid})"),
+                None => println!(
+                    "  companion supervisor: not running — run `launchctl kickstart -k gui/{}/{LABEL}` or sign in again",
+                    uid()
+                ),
+            }
         }
         Ok(())
     }
@@ -1145,17 +1302,6 @@ mod macos {
         Some(out.status.success())
     }
 
-    /// Parse the first `ProgramArguments` string (the executable) from the
-    /// generated plist XML. The plist is machine-written by `plist_content`,
-    /// so a light scan for the block after the `<key>` is enough.
-    fn parse_program_arguments(content: &str) -> Option<String> {
-        let start = content.find("<key>ProgramArguments</key>")?;
-        let rest = &content[start..];
-        let open = rest.find("<string>")? + "<string>".len();
-        let close = rest[open..].find("</string>")? + open;
-        Some(rest[open..close].to_string())
-    }
-
     /// The binary path the installed launchd agent would start.
     pub(super) fn supervisor_binary_path() -> Option<std::path::PathBuf> {
         parse_supervisor_binary(&plist_path(), parse_program_arguments)
@@ -1175,6 +1321,8 @@ mod macos {
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/bin/cola</string>
+        <string>companion</string>
+        <string>run</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -1185,11 +1333,71 @@ mod macos {
                 parse_program_arguments(plist).as_deref(),
                 Some("/usr/local/bin/cola")
             );
+            assert!(runs_companion(plist));
         }
 
         #[test]
         fn parse_program_arguments_missing_key_is_none() {
             assert_eq!(parse_program_arguments("<plist><dict></dict></plist>"), None);
+        }
+
+        #[test]
+        fn legacy_plist_without_companion_args_is_recognized() {
+            let legacy = "<key>ProgramArguments</key><array><string>/usr/local/bin/cola</string></array>";
+            assert!(!runs_companion(legacy));
+        }
+
+        #[test]
+        fn generated_plist_runs_companion_and_snapshots_environment() {
+            let plist = plist_content(
+                "/Applications/cola & tool/cola",
+                "/opt/homebrew/bin:/usr/bin",
+                Some("/data/codex"),
+            )
+            .expect("generated plist");
+            assert!(plist.contains("<string>companion</string>"), "{plist}");
+            assert!(plist.contains("<string>run</string>"), "{plist}");
+            assert!(plist.contains("<key>EnvironmentVariables</key>"), "{plist}");
+            assert!(plist.contains("<key>PATH</key>"), "{plist}");
+            assert!(
+                plist.contains("<string>/opt/homebrew/bin:/usr/bin</string>"),
+                "{plist}"
+            );
+            assert!(plist.contains("<string>/data/codex</string>"), "{plist}");
+            assert!(plist.contains("cola &amp; tool"), "{plist}");
+            assert!(runs_companion(&plist));
+            assert_eq!(
+                parse_program_arguments(&plist).as_deref(),
+                Some("/Applications/cola & tool/cola")
+            );
+            assert_eq!(
+                parse_plist_environment(&plist, "PATH").as_deref(),
+                Some("/opt/homebrew/bin:/usr/bin")
+            );
+            assert_eq!(
+                parse_plist_environment(&plist, "CODEX_HOME").as_deref(),
+                Some("/data/codex")
+            );
+        }
+
+        #[test]
+        fn generated_plist_omits_empty_codex_home() {
+            let plist = plist_content("/usr/local/bin/cola", "/usr/bin", None).expect("generated plist");
+            assert!(!plist.contains("CODEX_HOME"), "{plist}");
+            assert_eq!(parse_plist_environment(&plist, "CODEX_HOME"), None);
+        }
+
+        #[test]
+        fn generated_plist_rejects_line_breaks_in_snapshot_values() {
+            for (path, codex_home) in [
+                ("/usr/bin", Some("/srv/codex\nnext")),
+                ("/usr/bin\nnext", None),
+                ("/usr/bin\0bad", None),
+            ] {
+                let error = plist_content("/usr/bin/cola", path, codex_home)
+                    .expect_err("line breaks must not reach the plist");
+                assert!(error.to_string().contains("line break"), "{error}");
+            }
         }
     }
 }
