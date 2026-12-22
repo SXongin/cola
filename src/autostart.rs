@@ -278,7 +278,7 @@ pub(crate) fn parse_environment_path(content: &str) -> Option<String> {
         };
         for assignment in split_environment_assignments(rest.trim()) {
             if let Some(value) = assignment.strip_prefix("PATH=") {
-                path = Some(value.to_string());
+                path = Some(unescape_systemd_value(value));
             }
         }
     }
@@ -308,6 +308,35 @@ fn split_environment_assignments(text: &str) -> Vec<String> {
         assignments.push(current);
     }
     assignments
+}
+
+/// Decode the systemd escapes this module writes: literal `%%`, plus `\\`
+/// and `\"` inside quoted values.
+#[cfg(target_os = "linux")]
+pub(crate) fn unescape_systemd_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '%' if chars.peek() == Some(&'%') => {
+                chars.next();
+                out.push('%');
+            }
+            '\\' => match chars.peek().copied() {
+                Some('\\') => {
+                    chars.next();
+                    out.push('\\');
+                }
+                Some('"') => {
+                    chars.next();
+                    out.push('"');
+                }
+                _ => out.push('\\'),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -667,7 +696,7 @@ mod linux {
         if !current.is_empty() {
             args.push(current);
         }
-        Some(args)
+        Some(args.into_iter().map(|arg| unescape_systemd_value(&arg)).collect())
     }
 
     /// Whether the unit's `ExecStart=` launches the companion supervisor.
@@ -776,11 +805,20 @@ mod linux {
 
         #[test]
         fn generated_unit_escapes_systemd_specifiers_in_snapshots() {
-            let unit = super::unit_content("/usr/bin/cola", "/usr/bin", Some("/srv/codex/%n"));
+            let unit = super::unit_content("/opt/100%/cola", "/bin/%h/bin", Some("/srv/codex/%n"));
             assert!(unit.contains("Environment=CODEX_HOME=/srv/codex/%%n"), "{unit}");
             assert!(!unit.contains("/srv/codex/%n"), "{unit}");
-            let path = super::unit_content("/usr/bin/cola", "/bin/%h/bin", None);
-            assert!(path.contains("Environment=PATH=/bin/%%h/bin"), "{path}");
+            assert!(unit.contains("Environment=PATH=/bin/%%h/bin"), "{unit}");
+            assert_eq!(
+                parse_exec_start(&unit).as_deref(),
+                Some("/opt/100%/cola"),
+                "ExecStart parser mirrors the writer's percent escaping"
+            );
+            assert_eq!(
+                crate::autostart::parse_environment_path(&unit).as_deref(),
+                Some("/bin/%h/bin"),
+                "PATH parser mirrors the writer's percent escaping"
+            );
         }
 
         #[test]
