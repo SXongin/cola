@@ -4,8 +4,8 @@
 > installation profile (Desktop-only, CLI-only, both, none), selecting a
 > deterministic CLI source and naming the selected CLI and Desktop bundle
 > versions in status/doctor.
->
-> **Amends**: ADR-0013, ADR-0039.
+
+**Amends**: ADR-0013, ADR-0039.
 
 Issue #1048 (design recorded there and in #986/#1295).
 
