@@ -159,18 +159,22 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
         }
     };
     let port = bridge::DEFAULT_PORT;
-    let profile = crate::codex::discovery::Environment::from_env()
-        .map(|environment| installation::profile_for(&environment))
-        .unwrap_or(InstallationProfile::None);
-    let scope = codex_scope(profile);
+    let environment = crate::codex::discovery::Environment::from_env().ok();
+    let detected = installation::detect_desktop();
+    let cli_installed = environment
+        .as_ref()
+        .map(installation::cli_installed)
+        .unwrap_or_else(|| crate::codex::discovery::which_client(std::path::Path::new("codex")).is_some());
+    let profile = InstallationProfile::from_installed(detected.installed, cli_installed);
+    let desktop_scope = desktop_scope(profile, detected.query_error.is_some());
 
     if codex {
-        if scope.desktop_env {
+        if desktop_scope {
             clear_unsafe_shared_env(mode, port, memo, force);
         }
         supervise_daemon(daemon_start_allowed, memo, force).await;
-        supervise_bridge(port, &layout, profile, scope, memo, force);
-        if scope.desktop_env {
+        supervise_bridge(port, &layout, profile, desktop_scope, memo, force);
+        if desktop_scope {
             let services_ready = memo.is_ready(KEY_DAEMON) && memo.is_ready(KEY_BRIDGE);
             maintain_env(mode, port, services_ready, memo, force);
         } else {
@@ -191,7 +195,7 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
     }
 
     if codex {
-        supervise_desktop(mode, port, profile, scope, memo);
+        supervise_desktop(mode, port, profile, desktop_scope, memo);
     }
 }
 
@@ -211,11 +215,11 @@ fn supervise_bridge(
     port: u16,
     layout: &StateLayout,
     profile: InstallationProfile,
-    scope: CodexScope,
+    desktop_scope: bool,
     memo: &mut Memo,
     force: bool,
 ) {
-    if scope.bridge {
+    if desktop_scope {
         if memo.may_attempt(KEY_BRIDGE, force) {
             memo.record(KEY_BRIDGE, ensure_bridge(port, layout));
         }
@@ -246,10 +250,10 @@ fn supervise_desktop(
     mode: Mode,
     port: u16,
     profile: InstallationProfile,
-    scope: CodexScope,
+    desktop_scope: bool,
     memo: &mut Memo,
 ) {
-    if !scope.desktop_topology {
+    if !desktop_scope {
         memo.note_ok(
             KEY_DESKTOP,
             format!("{} 画像不使用 ChatGPT Desktop 拓扑", profile.as_str()),
@@ -274,20 +278,8 @@ fn supervise_desktop(
     memo.note_ok(KEY_DESKTOP, detail);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CodexScope {
-    bridge: bool,
-    desktop_env: bool,
-    desktop_topology: bool,
-}
-
-fn codex_scope(profile: InstallationProfile) -> CodexScope {
-    let uses_desktop = profile.uses_desktop();
-    CodexScope {
-        bridge: uses_desktop,
-        desktop_env: uses_desktop,
-        desktop_topology: uses_desktop,
-    }
+fn desktop_scope(profile: InstallationProfile, desktop_detection_failed: bool) -> bool {
+    desktop_detection_failed || profile.uses_desktop()
 }
 
 fn clear_unsafe_shared_env(mode: Mode, port: u16, memo: &mut Memo, force: bool) {
@@ -711,28 +703,56 @@ mod tests {
 
     #[test]
     fn supervision_scope_follows_the_installation_profile() {
-        let desktop_only = codex_scope(InstallationProfile::DesktopOnly);
-        assert!(desktop_only.bridge && desktop_only.desktop_env && desktop_only.desktop_topology);
-        let both = codex_scope(InstallationProfile::Both);
-        assert!(both.bridge && both.desktop_env && both.desktop_topology);
+        assert!(desktop_scope(InstallationProfile::DesktopOnly, false));
+        assert!(desktop_scope(InstallationProfile::Both, false));
         for profile in [InstallationProfile::CliOnly, InstallationProfile::None] {
-            let scope = codex_scope(profile);
             assert!(
-                !scope.bridge,
-                "{} must not start a Desktop bridge",
+                !desktop_scope(profile, false),
+                "{} must not start Desktop supervision",
                 profile.as_str()
             );
             assert!(
-                !scope.desktop_env,
-                "{} must not manage Desktop env",
-                profile.as_str()
-            );
-            assert!(
-                !scope.desktop_topology,
-                "{} must not claim Desktop topology",
-                profile.as_str()
+                desktop_scope(profile, true),
+                "a failed Desktop detection must not tear down an existing Desktop transport"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_only_supervision_stops_an_orphaned_owned_bridge() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        let listener = bridge::bind(0).expect("owned bridge listener");
+        let port = listener.local_addr().unwrap().port();
+        let link = home.path().join("cola");
+        let mut bridge = spawn_fake_named(&link, "read _line", &["companion", "bridge"]);
+        state::write_pid_file(&layout.companion_bridge_pid(), bridge.id() as i32).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !platform::is_bridge_process(bridge.id() as i32) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(platform::is_bridge_process(bridge.id() as i32));
+
+        let mut memo = Memo::default();
+        supervise_bridge(
+            port,
+            &layout,
+            InstallationProfile::CliOnly,
+            false,
+            &mut memo,
+            true,
+        );
+
+        let detail = memo.last.get(KEY_BRIDGE).expect("bridge detail noted");
+        assert!(detail.contains("已停止不需要的 Desktop bridge"), "{detail}");
+        assert!(!layout.companion_bridge_pid().exists(), "pid file removed");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && bridge.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(bridge.try_wait().unwrap().is_some(), "bridge process stopped");
+        drop(listener);
     }
 
     #[test]

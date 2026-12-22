@@ -95,7 +95,9 @@ fn codex_installation_check() -> Option<Check> {
     let environment = Environment::from_env().ok()?;
     let desktop = &environment.desktop;
     let profile = crate::codex::installation::profile_for(&environment);
-    let selected = crate::codex::discovery::selected_cli(&environment, None)
+    let selected_cli = crate::codex::discovery::selected_cli(&environment, None);
+    let selected = selected_cli
+        .as_ref()
         .map(|(source, path)| format!("{} `{}`", source.as_str(), path.display()))
         .unwrap_or_else(|| "未找到可执行 CLI".to_string());
     let check = match profile.as_str() {
@@ -119,11 +121,7 @@ fn codex_installation_check() -> Option<Check> {
                     "Desktop-only：ChatGPT Desktop 已安装，但内置 Codex runtime 不可用：{error}；安装独立 Codex CLI 到 PATH，或修复/重装 ChatGPT Desktop"
                 ),
             ),
-            (_, Some(error)) => Check::fail(
-                "Codex 安装画像",
-                format!("无法确认 ChatGPT Desktop 安装状态：{error}；检查 Appx 包状态后重试"),
-            ),
-            _ if selected.starts_with("未找到") => Check::fail(
+            _ if selected_cli.is_none() => Check::fail(
                 "Codex 安装画像",
                 "Desktop-only：未找到可执行的 ChatGPT Desktop 内置 Codex runtime",
             ),

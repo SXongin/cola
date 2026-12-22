@@ -719,12 +719,6 @@ fn installation_check_desktop_only(status: &CompanionStatus) -> Check {
             ),
         );
     }
-    if let Some(error) = &status.desktop.query_error {
-        return Check::fail(
-            "Codex 安装画像",
-            format!("无法确认 ChatGPT Desktop 安装状态：{error}；检查 Appx 包状态后重试"),
-        );
-    }
     if status.installation.selected_cli.is_none() {
         return Check::fail(
             "Codex 安装画像",
