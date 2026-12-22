@@ -464,21 +464,26 @@ mod linux {
     /// systemd ExecStart accepts a path unquoted; quote only when it contains
     /// spaces so a relocated binary still parses.
     fn systemd_quote(path: &str) -> String {
+        let escaped = path.replace('%', "%%");
         if path.contains(char::is_whitespace) {
-            format!("\"{}\"", path)
+            format!("\"{escaped}\"")
         } else {
-            path.to_string()
+            escaped
         }
     }
 
     /// Build one `Environment=` line, quoting the assignment when the value
-    /// contains whitespace or systemd quoting characters.
+    /// contains whitespace or systemd quoting characters, and escaping `%`
+    /// because systemd expands specifiers inside `Environment=` values.
     fn environment_line(name: &str, value: &str) -> String {
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%");
         if value.chars().any(char::is_whitespace) || value.contains(['"', '\\']) {
-            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
             format!("Environment=\"{name}={escaped}\"")
         } else {
-            format!("Environment={name}={value}")
+            format!("Environment={name}={escaped}")
         }
     }
 
@@ -767,6 +772,15 @@ mod linux {
             );
             let absent = super::unit_content("/usr/bin/cola", "/usr/bin", None);
             assert!(!absent.contains("CODEX_HOME"), "{absent}");
+        }
+
+        #[test]
+        fn generated_unit_escapes_systemd_specifiers_in_snapshots() {
+            let unit = super::unit_content("/usr/bin/cola", "/usr/bin", Some("/srv/codex/%n"));
+            assert!(unit.contains("Environment=CODEX_HOME=/srv/codex/%%n"), "{unit}");
+            assert!(!unit.contains("/srv/codex/%n"), "{unit}");
+            let path = super::unit_content("/usr/bin/cola", "/bin/%h/bin", None);
+            assert!(path.contains("Environment=PATH=/bin/%%h/bin"), "{path}");
         }
 
         #[test]
