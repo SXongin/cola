@@ -681,12 +681,19 @@ pub(crate) fn marked_helper_pids(supervisor_pid: Option<i32>) -> Vec<i32> {
     pids
 }
 
-/// Whether `pid` carries the companion supervisor marker inherited by every
-/// helper it spawned. The marker is present even after a supervisor restart
-/// adopts an already-running cola from a crashed predecessor.
+/// Whether `pid` carries any companion supervisor marker. Used for a cola that
+/// holds this state home's singleton lock, where an adopted runnable from a
+/// crashed predecessor is still ours to stop.
 pub(crate) fn is_companion_spawned(pid: i32) -> bool {
     let prefix = format!("{SUPERVISOR_ENV}=");
     crate::process::environ(pid).is_some_and(|env| env.iter().any(|entry| entry.starts_with(&prefix)))
+}
+
+/// Whether `pid` was spawned by this specific companion supervisor. Cleanup
+/// must not touch another HOME's supervisor children for the same UID.
+pub(crate) fn is_supervisor_child(pid: i32, supervisor_pid: i32) -> bool {
+    let marker = format!("{SUPERVISOR_ENV}={supervisor_pid}");
+    crate::process::environ(pid).is_some_and(|env| env.iter().any(|entry| entry == &marker))
 }
 
 /// Whether `pid` runs a cola/cola-companion binary (by executable name,
@@ -1063,6 +1070,8 @@ mod tests {
         }
         assert!(is_companion_spawned(pid));
         assert!(!is_companion_spawned(std::process::id() as i32 + 1));
+        assert!(is_supervisor_child(pid, std::process::id() as i32));
+        assert!(!is_supervisor_child(pid, std::process::id() as i32 + 1));
         let _ = child.kill();
         let _ = child.wait();
     }

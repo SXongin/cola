@@ -204,6 +204,7 @@ fn stop_supervisor_owned_helpers(layout: &StateLayout) {
     }
     for pid in platform::marked_helper_pids(Some(supervisor)) {
         if pid != supervisor
+            && platform::is_supervisor_child(pid, supervisor)
             && crate::process::alive(pid)
             && let Err(error) = stop_pid(pid, "companion helper")
         {
