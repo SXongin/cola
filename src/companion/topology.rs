@@ -777,7 +777,7 @@ fn daemon_remedy(status: &CompanionStatus) -> String {
                 "{error}；修复 ChatGPT Desktop 内置 runtime，或安装独立 Codex CLI 到 PATH"
             ),
             None => {
-                "把 `start_server` 设为 auto 后运行 `cola companion repair`（使用 ChatGPT Desktop 内置 Codex runtime）"
+                "把 `start_server` 设为 auto 后运行 `cola companion repair`（使用 ChatGPT Desktop 内置 Codex runtime）；若上游 runtime 报 `no complete local package`，说明该 Desktop bundle 缺少完整 package 布局，需要安装独立 Codex CLI 到 PATH"
                     .to_string()
             }
         },
@@ -1450,6 +1450,26 @@ mod tests {
         let text = render_status(&status);
         assert!(text.contains("安装画像: unknown"), "{text}");
         assert!(text.contains("无法确认 ChatGPT Desktop 安装状态"), "{text}");
+    }
+
+    #[test]
+    fn desktop_only_absent_daemon_names_the_upstream_package_limitation() {
+        let mut status = desktop_only_status();
+        status.daemon = DaemonInfo {
+            state: "absent".to_string(),
+            detail: "no control socket".to_string(),
+            socket: None,
+            app_server_version: None,
+            managed_codex_version: None,
+        };
+        let checks = doctor_checks(&status);
+        let daemon = check(&checks, "Codex daemon");
+        assert_eq!(daemon.status, CheckStatus::Fail);
+        assert!(
+            daemon.detail.contains("no complete local package"),
+            "{}",
+            daemon.detail
+        );
     }
 
     #[test]
