@@ -298,7 +298,7 @@ async fn ensure_shared_services(
             let remedy = match (&profile, &environment.desktop.runtime_error) {
                 (_, Some(error)) => error.to_string(),
                 (crate::codex::installation::InstallationProfile::DesktopOnly, None) => {
-                    "运行 `cola companion repair`（使用 ChatGPT Desktop 内置 Codex runtime）".to_string()
+                    "运行 `cola companion repair`（使用 ChatGPT Desktop 内置 Codex runtime）；若上游 runtime 报 `no complete local package`，说明该 Desktop bundle 缺少完整 package 布局，需要安装独立 Codex CLI 到 PATH".to_string()
                 }
                 _ => "先启动 daemon（`codex app-server daemon start`）或运行 `cola companion repair`"
                     .to_string(),
