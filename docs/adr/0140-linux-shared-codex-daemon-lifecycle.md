@@ -66,6 +66,16 @@ fall back to an embedded server.
    removes the registration. The desktop-only `mode shared|standalone` state
    remains persisted for Desktop platforms only.
 
+## Measurements
+
+- **2026-12-22, Linux x86_64 (WSL2), Codex CLI `0.179.0` (spot-checked
+  `0.166.0`), isolated `CODEX_HOME`:** bare `codex` TUI attaches directly to a
+  running managed daemon over the AF_UNIX control socket, and auto-starts the
+  daemon then attaches when none runs; `--remote unix://` and
+  `--remote unix://PATH` attach explicitly; `--no-daemon` and
+  `--disable daemon_auto_start` stay embedded; no Linux CLI/TUI per-thread
+  capability config overrides are injected. Recorded in #1295.
+
 ## Consequences
 
 - A Linux login starts exactly one managed daemon before cola and before
