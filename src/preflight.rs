@@ -95,75 +95,29 @@ fn codex_installation_check() -> Option<Check> {
     let environment = Environment::from_env().ok()?;
     let desktop = &environment.desktop;
     let profile = crate::codex::installation::profile_for(&environment);
-    let selected_cli = crate::codex::discovery::selected_cli(&environment, None);
-    let selected = selected_cli
+    let selected = crate::codex::discovery::selected_cli(&environment, None).map(|(source, path)| {
+        let version = crate::codex::installation::cli_version(&path);
+        crate::codex::installation::SelectedCliReport {
+            source: source.as_str().to_string(),
+            path: path.display().to_string(),
+            version,
+        }
+    });
+    let bundle_path = desktop
+        .bundled_binary
         .as_ref()
-        .map(|(source, path)| format!("{} `{}`", source.as_str(), path.display()))
-        .unwrap_or_else(|| "未找到可执行 CLI".to_string());
-    let check = match profile.as_str() {
-        "none" => {
-            let extra = desktop
-                .query_error
-                .as_deref()
-                .map(|error| format!("（且无法确认 ChatGPT Desktop 安装状态：{error}）"))
-                .unwrap_or_default();
-            Check::fail(
-                "Codex 安装画像",
-                format!(
-                    "未检测到 Codex CLI 或 ChatGPT Desktop{extra}——安装 Codex CLI 并加入 PATH，或安装 ChatGPT Desktop"
-                ),
-            )
-        }
-        "desktop-only" => match (&desktop.runtime_error, &desktop.query_error) {
-            (Some(error), _) => Check::fail(
-                "Codex 安装画像",
-                format!(
-                    "Desktop-only：ChatGPT Desktop 已安装，但内置 Codex runtime 不可用：{error}；安装独立 Codex CLI 到 PATH，或修复/重装 ChatGPT Desktop"
-                ),
-            ),
-            _ if selected_cli.is_none() => Check::fail(
-                "Codex 安装画像",
-                "Desktop-only：未找到可执行的 ChatGPT Desktop 内置 Codex runtime",
-            ),
-            _ => Check::pass(
-                "Codex 安装画像",
-                format!("Desktop-only：选中 {selected}（ChatGPT Desktop 内置 Codex runtime）"),
-            ),
+        .or(desktop.bundled_path.as_ref())
+        .map(|path| path.display().to_string());
+    Some(crate::codex::installation::installation_check(
+        &crate::codex::installation::InstallationCheckFacts {
+            profile,
+            runtime_error: desktop.runtime_error.as_deref(),
+            query_error: desktop.query_error.as_deref(),
+            bundle_path: bundle_path.as_deref(),
+            bundle_version: desktop.bundled_version.as_deref(),
+            selected: selected.as_ref(),
         },
-        "both" => match (&desktop.runtime_error, &desktop.query_error) {
-            (Some(error), _) => Check::warn(
-                "Codex 安装画像",
-                format!(
-                    "Both：选中 {selected}；ChatGPT Desktop 内置 Codex runtime 不可用：{error}；不会静默切换"
-                ),
-            ),
-            (_, Some(error)) => Check::warn(
-                "Codex 安装画像",
-                format!("Both：选中 {selected}；无法复核 Desktop 内置 runtime：{error}"),
-            ),
-            _ => Check::pass(
-                "Codex 安装画像",
-                format!(
-                    "Both：选中 {selected}；Desktop bundle {}（{}）",
-                    desktop
-                        .bundled_path
-                        .as_ref()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "<unknown>".to_string()),
-                    desktop.bundled_version.as_deref().unwrap_or("版本未知")
-                ),
-            ),
-        },
-        _ => {
-            let extra = desktop
-                .query_error
-                .as_deref()
-                .map(|error| format!("；无法确认 ChatGPT Desktop 是否安装：{error}"))
-                .unwrap_or_default();
-            Check::pass("Codex 安装画像", format!("CLI-only：选中 {selected}{extra}"))
-        }
-    };
-    Some(check)
+    ))
 }
 
 fn codex_endpoint() -> String {

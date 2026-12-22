@@ -164,7 +164,7 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
     let cli_installed = environment
         .as_ref()
         .map(installation::cli_installed)
-        .unwrap_or_else(|| crate::codex::discovery::which_client(std::path::Path::new("codex")).is_some());
+        .unwrap_or_else(installation::path_cli_installed);
     let profile = InstallationProfile::from_installed(detected.installed, cli_installed);
     let desktop_scope = desktop_scope(profile, detected.query_error.is_some());
 
@@ -231,6 +231,9 @@ fn supervise_bridge(
         platform::BridgeListener::Owned(_)
     ) {
         memo.note_ok(KEY_BRIDGE, skipped);
+        return;
+    }
+    if !memo.may_attempt(KEY_BRIDGE, force) {
         return;
     }
     match stop_bridge(layout) {

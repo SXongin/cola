@@ -209,14 +209,23 @@ async fn set_mode_at(
             owned.as_ref()
         }
     };
-    let profile = environment
-        .map(crate::codex::installation::profile_for)
-        .unwrap_or(crate::codex::installation::InstallationProfile::None);
-    if mode == state::Mode::Shared && profile.uses_desktop() {
+    let detected = crate::codex::installation::detect_desktop();
+    let profile = match environment {
+        Some(environment) => crate::codex::installation::profile_for(environment),
+        None => crate::codex::installation::InstallationProfile::from_installed(
+            detected.installed,
+            crate::codex::installation::path_cli_installed(),
+        ),
+    };
+    let desktop_uncertain = environment
+        .map(|environment| environment.desktop.query_error.is_some())
+        .unwrap_or_else(|| detected.query_error.is_some());
+    let uses_desktop = profile.uses_desktop() || desktop_uncertain;
+    if mode == state::Mode::Shared && uses_desktop {
         ensure_shared_services(port, layout, environment).await?;
     }
     println!("Companion 模式: {}", mode.as_str());
-    if profile.uses_desktop() {
+    if uses_desktop {
         let action = platform::env_action(mode, port);
         platform::apply_env(&action)?;
         let observation = platform::read_managed_env(&action);
