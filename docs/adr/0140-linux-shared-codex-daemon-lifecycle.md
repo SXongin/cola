@@ -11,7 +11,7 @@ loopback bridge exist only for Windows/macOS Desktop clients. Codex's
 single-writer thread lock is platform-independent, though: two app-server
 processes over one `$CODEX_HOME` fight `thread-writer-locks/<thread-id>.lock`
 and the second `thread/resume` fails with `already has an active writer`.
-Codex CLI/TUI attaches directly to the managed daemon over the AF_UNIX control
+Codex CLI/TUI attaches directly to the managed app-server daemon over the AF_UNIX control
 socket (`codex --remote unix://[PATH]`, or implicitly), and newer clients even
 auto-start the daemon when none is running; a client forced with `--no-daemon`
 or config that opts out still runs an embedded server and shares nothing.
