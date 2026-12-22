@@ -338,7 +338,7 @@ kind = "codex"
 default_client = "ada"
 ```
 
-1. **安装 Codex runtime。** cola 针对 `codex-cli 0.166.0` 编写；更旧的二进制会
+1. **安装 Codex CLI，或使用 ChatGPT Desktop。** cola 针对 `codex-cli 0.166.0` 编写；更旧的二进制会
    被拒绝，错误里带着固定版本；更新的二进制会用自己生成的 schema 探测。
    检测到的安装画像为 `desktop-only`（只有 ChatGPT Desktop，使用其内置
    runtime）、`cli-only`（`PATH` 上有独立 `codex`）、`both`、`none`，或在
