@@ -443,8 +443,9 @@ default_client = "ada"
    older binary is refused with the pinned version in the error, and a newer one
    is probed against its own generated schema. The detected installation profile
    is `desktop-only` (ChatGPT Desktop only, using its bundled runtime),
-   `cli-only` (a standalone `codex` on `PATH`), `both`, or `none`; `cola
-   companion status` and `doctor` report it with the selected CLI. Selection is
+   `cli-only` (a standalone `codex` on `PATH`), `both`, `none`, or `unknown`
+   when the Desktop detection query fails; `cola companion status` and `doctor`
+   report it with the selected CLI. Selection is
    deterministic: the app-server daemon's reported `managedCodexPath`, then the
    managed package at
    `$CODEX_HOME/packages/app-server-daemon/current/bin/codex`, then the

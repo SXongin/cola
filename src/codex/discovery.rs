@@ -5068,5 +5068,23 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             None,
         ));
         assert!(check.detail.contains("bundle missing"), "{}", check.detail);
+        let check = installation_check(&facts(
+            InstallationProfile::Unknown,
+            None,
+            Some("appx timed out"),
+            Some(&selected),
+        ));
+        assert!(
+            check.detail.contains("无法确认 ChatGPT Desktop"),
+            "{}",
+            check.detail
+        );
+        let check = installation_check(&facts(
+            InstallationProfile::Unknown,
+            None,
+            Some("appx timed out"),
+            None,
+        ));
+        assert!(check.detail.contains("Appx"), "{}", check.detail);
     }
 }

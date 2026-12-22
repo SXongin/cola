@@ -105,7 +105,11 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
         .as_ref()
         .map(installation::cli_installed)
         .unwrap_or_else(installation::path_cli_installed);
-    let profile = InstallationProfile::from_installed(desktop_install.installed, cli_installed);
+    let profile = if desktop_install.query_error.is_some() {
+        InstallationProfile::Unknown
+    } else {
+        InstallationProfile::from_installed(desktop_install.installed, cli_installed)
+    };
     let env = gather_env(mode, port, profile, mode_error.as_deref());
     let supervisor = SupervisorInfo {
         registered: crate::autostart::is_registered(),
@@ -784,6 +788,9 @@ fn daemon_remedy(status: &CompanionStatus) -> String {
         InstallationProfile::CliOnly => {
             "运行 `codex app-server daemon start`（或把 `start_server` 设为 auto 后运行 `cola companion repair`）".to_string()
         }
+        InstallationProfile::Unknown => {
+            "无法确认 ChatGPT Desktop 安装状态——检查 Appx 包/权限后运行 `cola companion repair`".to_string()
+        }
     }
 }
 
@@ -921,6 +928,14 @@ fn cola_check(status: &CompanionStatus) -> Check {
 fn desktop_check(status: &CompanionStatus) -> Check {
     if !status.client.codex {
         return Check::pass("ChatGPT Desktop", "当前客户端不是 Codex，跳过 Desktop 拓扑");
+    }
+    if let Some(error) = &status.desktop.query_error {
+        return Check::warn(
+            "ChatGPT Desktop",
+            format!(
+                "无法确认 ChatGPT Desktop 安装状态：{error}；检查 Appx 包/权限后重试（supervisor 保持现有 Desktop 传输不变）"
+            ),
+        );
     }
     if !profile_uses_desktop(status) {
         return Check::pass(
@@ -1396,6 +1411,45 @@ mod tests {
             text.contains("与 daemon app-server 0.179.0 不一致"),
             "the status surfaces the mismatch: {text}"
         );
+    }
+
+    #[test]
+    fn desktop_query_failure_is_unknown_not_none_or_skipped() {
+        let mut status = sample_status();
+        status.installation = InstallationInfo {
+            profile: InstallationProfile::Unknown,
+            cli_installed: false,
+            selected_cli: None,
+        };
+        status.desktop.installed = false;
+        status.desktop.package_version = None;
+        status.desktop.bundle_path = None;
+        status.desktop.bundle_version = None;
+        status.desktop.query_error = Some("Get-AppxPackage timed out".to_string());
+        status.desktop.detail = "无法确认 ChatGPT Desktop 安装状态：Get-AppxPackage timed out".to_string();
+        status.bridge.state = "down".to_string();
+        status.env.state = "drift".to_string();
+        status.env.applied = Some(false);
+
+        let checks = doctor_checks(&status);
+        let installation = check(&checks, "Codex 安装画像");
+        assert_eq!(installation.status, CheckStatus::Fail);
+        assert!(
+            installation.detail.contains("无法确认 ChatGPT Desktop"),
+            "{}",
+            installation.detail
+        );
+        let desktop = check(&checks, "ChatGPT Desktop");
+        assert_ne!(desktop.status, CheckStatus::Pass);
+        assert!(desktop.detail.contains("无法确认"), "{}", desktop.detail);
+        assert_ne!(
+            check(&checks, "Companion bridge").status,
+            CheckStatus::Pass,
+            "a failed Desktop query must not skip the bridge check"
+        );
+        let text = render_status(&status);
+        assert!(text.contains("安装画像: unknown"), "{text}");
+        assert!(text.contains("无法确认 ChatGPT Desktop 安装状态"), "{text}");
     }
 
     #[test]

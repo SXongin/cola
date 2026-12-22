@@ -341,8 +341,9 @@ default_client = "ada"
 1. **安装 Codex runtime。** cola 针对 `codex-cli 0.166.0` 编写；更旧的二进制会
    被拒绝，错误里带着固定版本；更新的二进制会用自己生成的 schema 探测。
    检测到的安装画像为 `desktop-only`（只有 ChatGPT Desktop，使用其内置
-   runtime）、`cli-only`（`PATH` 上有独立 `codex`）、`both` 或 `none`；
-   `cola companion status` / `doctor` 会报告画像与选中的 CLI。选择是确定的：
+   runtime）、`cli-only`（`PATH` 上有独立 `codex`）、`both`、`none`，或在
+   Desktop 检测查询失败时为 `unknown`；`cola companion status` / `doctor`
+   会报告画像与选中的 CLI。选择是确定的：
    先 app-server daemon 报告的 `managedCodexPath`，再
    `$CODEX_HOME/packages/app-server-daemon/current/bin/codex` 托管包，再配置的
    CLI / `PATH` 上的 `codex`，最后是 ChatGPT Desktop 内置 runtime（Windows
