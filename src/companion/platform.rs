@@ -689,18 +689,32 @@ fn lsof_connection_pids(daemon_output: &str, clients: &[(i32, String)], spelling
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn lsof_output(args: &[&str]) -> Option<String> {
-    for program in ["lsof", "/usr/sbin/lsof", "/usr/bin/lsof"] {
-        let Some(output) = crate::process::output_with_deadline(program, args, QUERY_TIMEOUT) else {
+    lsof_output_with(&["lsof", "/usr/sbin/lsof", "/usr/bin/lsof"], args)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn lsof_output_with(programs: &[&str], args: &[&str]) -> Option<String> {
+    for program in programs {
+        let Some(output) = crate::process::output_with_stderr_with_deadline(program, args, QUERY_TIMEOUT)
+        else {
             continue;
         };
-        if output.status.success() {
-            return Some(String::from_utf8_lossy(&output.stdout).into_owned());
-        }
-        if output.status.code() == Some(1) && output.stdout.iter().all(u8::is_ascii_whitespace) {
-            return Some(String::new());
+        if let Some(text) = interpret_lsof_output(output.status.code(), &output.stdout, &output.stderr) {
+            return Some(text);
         }
     }
     None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn interpret_lsof_output(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Option<String> {
+    if code == Some(0) {
+        return Some(String::from_utf8_lossy(stdout).into_owned());
+    }
+    let silent_no_match = code == Some(1)
+        && stdout.iter().all(u8::is_ascii_whitespace)
+        && stderr.iter().all(u8::is_ascii_whitespace);
+    silent_no_match.then(String::new)
 }
 
 #[cfg(windows)]
@@ -1347,6 +1361,21 @@ mod tests {
         assert!(!HostPlatform::Macos.uses_bridge());
         assert!(!HostPlatform::Linux.uses_bridge());
         assert!(!HostPlatform::Other.uses_bridge());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lsof_probe_separates_clean_no_match_from_stderr_diagnostics() {
+        // Real commands exercise the captured status/stdout/stderr path without
+        // relying on a shell (whose startup can fail when a parallel test leaves
+        // the process cwd deleted): `cat` on a missing file exits 1 with stderr,
+        // `false` exits 1 silently, and `echo` succeeds with stdout.
+        assert_eq!(lsof_output_with(&["cat"], &["-U"]), None);
+        assert_eq!(lsof_output_with(&["false"], &["-U"]), Some(String::new()));
+        assert_eq!(lsof_output_with(&["echo"], &["-U"]), Some("-U\n".to_string()));
+        assert_eq!(interpret_lsof_output(Some(1), b"", b"\n"), Some(String::new()));
+        assert_eq!(interpret_lsof_output(Some(1), b"", b"boom"), None);
+        assert_eq!(interpret_lsof_output(Some(2), b"", b""), None);
     }
 
     #[test]

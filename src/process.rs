@@ -176,20 +176,62 @@ pub(crate) fn output_with_deadline(
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
+    run_with_deadline(program, args, timeout, false)
+}
+
+/// The same bounded capture, also collecting stderr into a private temp file.
+/// `lsof` diagnostics must stay visible because exit 1 with stderr is a probe
+/// failure, not a clean no-match.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn output_with_stderr_with_deadline(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    run_with_deadline(program, args, timeout, true)
+}
+
+fn run_with_deadline(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    capture_stderr: bool,
+) -> Option<std::process::Output> {
     use std::io::{Read, Seek, SeekFrom};
     use std::process::{Command, Output, Stdio};
 
-    let (file, path) = private_temp_file()?;
-    let Ok(writer) = file.try_clone() else {
-        let _ = std::fs::remove_file(&path);
+    let (stdout_reader, stdout_path) = private_temp_file()?;
+    let Ok(stdout_writer) = stdout_reader.try_clone() else {
+        let _ = std::fs::remove_file(&stdout_path);
         return None;
+    };
+    let (stderr_reader, stderr_path, stderr_writer) = if capture_stderr {
+        let (reader, path) = private_temp_file()?;
+        let Ok(writer) = reader.try_clone() else {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&stdout_path);
+            return None;
+        };
+        (Some(reader), Some(path), Some(writer))
+    } else {
+        (None, None, None)
+    };
+    let cleanup = || {
+        let _ = std::fs::remove_file(&stdout_path);
+        if let Some(path) = &stderr_path {
+            let _ = std::fs::remove_file(path);
+        }
     };
     let mut command = Command::new(program);
     command
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(writer))
-        .stderr(Stdio::null());
+        .stdout(Stdio::from(stdout_writer));
+    if let Some(writer) = stderr_writer {
+        command.stderr(Stdio::from(writer));
+    } else {
+        command.stderr(Stdio::null());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -199,7 +241,7 @@ pub(crate) fn output_with_deadline(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
-            let _ = std::fs::remove_file(&path);
+            cleanup();
             return None;
         }
     };
@@ -210,28 +252,32 @@ pub(crate) fn output_with_deadline(
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            // The deadline was reached, or the wait itself failed: kill and
-            // reap, and let the caller read the query as unknown.
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = std::fs::remove_file(&path);
+                cleanup();
                 return None;
             }
         }
     };
-    let mut stdout = Vec::new();
-    let mut reader = file;
-    let read = reader
-        .seek(SeekFrom::Start(0))
-        .and_then(|_| reader.read_to_end(&mut stdout));
-    drop(reader);
-    let _ = std::fs::remove_file(&path);
-    read.ok()?;
+    let read_temp = |mut reader: std::fs::File| -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        reader
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| reader.read_to_end(&mut bytes))
+            .ok()?;
+        Some(bytes)
+    };
+    let stdout = read_temp(stdout_reader);
+    let stderr = match stderr_reader {
+        Some(reader) => read_temp(reader).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    cleanup();
     Some(Output {
         status,
-        stdout,
-        stderr: Vec::new(),
+        stdout: stdout?,
+        stderr,
     })
 }
 
@@ -342,6 +388,26 @@ mod tests {
             .expect("a fast command answers");
         assert!(out.status.success());
         assert_eq!(out.stdout, b"active");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_with_stderr_with_deadline_collects_both_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let present = dir.path().join("present.txt");
+        std::fs::write(&present, b"out").unwrap();
+        let missing = dir.path().join("missing.txt");
+        let present_arg = present.to_string_lossy().into_owned();
+        let missing_arg = missing.to_string_lossy().into_owned();
+        let out = output_with_stderr_with_deadline(
+            "cat",
+            &[&present_arg, &missing_arg],
+            std::time::Duration::from_secs(5),
+        )
+        .expect("command answers");
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stdout, b"out");
+        assert!(!out.stderr.is_empty(), "cat reports the missing file on stderr");
     }
 
     #[cfg(unix)]
