@@ -223,6 +223,14 @@ fn cycle_mode(loaded: anyhow::Result<Mode>) -> CycleMode {
     }
 }
 
+/// When companion mode state is unreadable (for example a downgrade encounters
+/// a newer `companion.json`), Desktop transport supervision is skipped but a
+/// non-Desktop platform still starts the active Codex client's shared daemon
+/// with cola.
+fn cola_only_starts_daemon(host: platform::HostPlatform, codex: bool) -> bool {
+    !host.supports_desktop() && codex
+}
+
 async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
     let layout = StateLayout::default();
     let config_path = config::resolve_path_from_env(config);
@@ -236,10 +244,14 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
         .as_ref()
         .is_some_and(|active| active.kind == ClientKind::Codex);
     let daemon_start_allowed = daemon_start_allowed(active.as_ref());
+    let host = platform::host_platform();
     let mode = match cycle_mode(state::load_mode(&layout)) {
         CycleMode::Full(mode) => mode,
         CycleMode::ColaOnly(error) => {
             memo.record(KEY_ENV, Err(format!("companion 状态文件不可用：{error}")));
+            if cola_only_starts_daemon(host, codex) {
+                supervise_daemon(daemon_start_allowed, memo, force).await;
+            }
             if memo.may_attempt(KEY_COLA, force) {
                 memo.record(KEY_COLA, ensure_cola(config_path.as_deref(), &layout));
             }
@@ -260,7 +272,6 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
     };
     let desktop_scope = desktop_scope(profile, detected.query_error.is_some());
 
-    let host = platform::host_platform();
     if codex {
         if desktop_scope {
             clear_unsafe_shared_env(mode, port, memo, force);
@@ -720,6 +731,14 @@ mod tests {
             cycle_mode(Ok(Mode::Shared)),
             CycleMode::Full(Mode::Shared)
         ));
+    }
+
+    #[test]
+    fn unreadable_mode_still_supervises_the_non_desktop_codex_daemon() {
+        assert!(cola_only_starts_daemon(platform::HostPlatform::Linux, true));
+        assert!(!cola_only_starts_daemon(platform::HostPlatform::Linux, false));
+        assert!(!cola_only_starts_daemon(platform::HostPlatform::Windows, true));
+        assert!(!cola_only_starts_daemon(platform::HostPlatform::Macos, true));
     }
 
     #[test]
