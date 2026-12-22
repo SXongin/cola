@@ -513,10 +513,11 @@ daemon, and when none is running it auto-starts the managed daemon and attaches;
 to the control socket. `--no-daemon` (or `--disable daemon_auto_start` with no
 daemon) keeps an in-process embedded server and shares nothing; `cola doctor`
 reports it as a failure with the attach remedy using `/proc/<pid>/fd` plus
-`ss -x -e` peer evidence. An unofficial Desktop-like or IDE wrapper that only
-speaks WebSocket would need a loopback relay workaround tracked with #986;
-none is required by the supported Linux CLI/TUI topology and no bridge is
-started by default.
+`ss -x -e` peer evidence. No Linux CLI/TUI client injects per-thread capability
+config overrides; their threads use the shared global config and plugins only.
+An unofficial Desktop-like or IDE wrapper that only speaks WebSocket would need
+a loopback relay workaround tracked with #986; none is required by the supported
+Linux CLI/TUI topology and no bridge is started by default.
 
 The Windows "not hard-proven" row is about **proof**, not about the transport.
 The advisory live suite starts a real pinned Codex binary with a standalone
@@ -650,18 +651,23 @@ autostart registration, and clears the shared environment.
 
 **Linux.** Linux has no supported ChatGPT Desktop; companion runs headless from
 the systemd user unit. `cola autostart enable` writes
-`ExecStart=<cola> companion run` with `KillMode=process`, so at login the
-supervisor starts the shared `codex app-server daemon` first (respecting
-`start_server`) and then supervises cola; it creates no Desktop bridge, Desktop
-environment, or Desktop topology. `cola companion status`/`doctor` report the
-direct AF_UNIX topology and mark Desktop mode, bridge, and Desktop checks as
-not applicable instead of claiming a Desktop shared setup; an existing cola-only
-systemd unit is flagged with the `cola autostart enable` migration remedy.
-`cola companion mode` and `cola companion desktop` refuse on Linux and point at
-`codex` or `codex --remote unix://...`. On SIGTERM/SIGINT the supervisor stops
-the cola/bridge it spawned and exits cleanly, leaving the shared Codex daemon
-running; `cola stop`, `systemctl --user restart cola.service`, and updates do
-not stop the user's daemon (`codex app-server daemon stop` stops it).
+`ExecStart=<cola> companion run` with `KillMode=process`, so at login — when the
+active client is Codex and `start_server` allows a start — the supervisor starts
+the shared `codex app-server daemon` first and then supervises cola (a
+non-Codex active client only supervises cola); it creates no Desktop bridge,
+Desktop environment, or Desktop topology. `cola companion status`/`doctor`
+report the direct AF_UNIX topology and mark Desktop mode, bridge, and Desktop
+checks as not applicable instead of claiming a Desktop shared setup; an existing
+cola-only systemd unit is flagged with the `cola autostart enable` migration
+remedy. `cola companion mode` and `cola companion desktop` refuse on Linux and
+point at `codex` or `codex --remote unix://...`. There is no separate
+`cola companion stop` command: `cola stop` (or `systemctl --user stop
+cola.service`) stops the supervised cola/helpers and leaves the shared daemon,
+while `cola companion uninstall --yes` also removes the autostart registration.
+On SIGTERM/SIGINT the supervisor stops the companion-owned cola/bridge/helpers
+and exits cleanly, leaving the shared Codex daemon running; `cola stop`,
+`systemctl --user restart cola.service`, and updates do not stop the user's
+daemon (`codex app-server daemon stop` stops it).
 
 The companion never copies or fabricates Desktop's per-thread capability config
 or environment. cola now holds Codex `thread/resume` subscriptions only while

@@ -27,9 +27,10 @@ fall back to an embedded server.
 
 1. **Linux autostart runs `cola companion run`.** `cola autostart enable`
    writes the systemd user unit with `ExecStart=<cola> companion run` and
-   `KillMode=process` instead of launching `cola` directly. The supervisor
-   starts the shared Codex daemon first (subject to the configured
-   `start_server` policy), then supervises cola. It starts no Desktop bridge,
+   `KillMode=process` instead of launching `cola` directly. When the active
+   client is Codex and the configured `start_server` policy permits a start,
+   the supervisor starts the shared Codex daemon first, then supervises cola
+   (a non-Codex active client supervises cola only). It starts no Desktop bridge,
    manages no Desktop environment variable, and does not judge Desktop
    topology. Existing cola-only units are diagnosed by companion status/doctor
    with the `cola autostart enable` migration remedy.
@@ -44,10 +45,12 @@ fall back to an embedded server.
 3. **Linux topology is the direct AF_UNIX control socket.** No loopback TCP
    bridge is created on Linux: Codex CLI/TUI clients attach to
    `$CODEX_HOME/app-server-control/app-server-control.sock` directly (implicit
-   attachment, `codex --remote unix://` or `codex --remote unix://PATH`).
-   `--no-daemon` remains an embedded client; `cola doctor` diagnoses embedded
-   or unreachable clients with the attach remedy using Linux `/proc` descriptor
-   evidence plus `ss -x -e` peer pairing. An unofficial client that only speaks
+   attachment, `codex --remote unix://` or `codex --remote unix://PATH`). No
+   Linux CLI/TUI client injects per-thread capability config overrides; threads
+   use the global config and plugins only. `--no-daemon` remains an embedded
+   client; `cola doctor` diagnoses embedded or unreachable clients with the
+   attach remedy using Linux `/proc` descriptor evidence plus `ss -x -e` peer
+   pairing. An unofficial client that only speaks
    WebSocket would need a relay workaround tracked with #986 rather than a
    default Linux transport.
 4. **Companion commands report Linux truthfully.** On Linux, companion status
@@ -55,9 +58,11 @@ fall back to an embedded server.
    `ws://127.0.0.1:4500` bridge URL); mode/doctor checks report Desktop
    transport as not applicable, the bridge and Desktop topology as skipped
    with the platform reason, and `cola companion desktop`/`mode` explain that
-   Linux has no ChatGPT Desktop and name the direct Codex attach path. The
-   desktop-only `mode shared|standalone` state remains persisted for Desktop
-   platforms only.
+   Linux has no ChatGPT Desktop and name the direct Codex attach path. There is
+   no separate `cola companion stop` command: `cola stop`/systemd unit stop
+   stops the supervised cola/helpers, and `companion uninstall --yes` also
+   removes the registration. The desktop-only `mode shared|standalone` state
+   remains persisted for Desktop platforms only.
 
 ## Consequences
 

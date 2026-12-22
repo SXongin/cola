@@ -402,9 +402,10 @@ CLI `0.179.0`（并抽测了 `0.166.0`）上，不带参数的 `codex` TUI 会�
 unix://` 与 `codex --remote unix://PATH` 都会显式附加到该控制套接字。
 `--no-daemon`（或没有 daemon 时的 `--disable daemon_auto_start`）会保留进程内
 嵌服务器，不与其他客户端共享；`cola doctor` 会借助 `/proc/<pid>/fd` 与
-`ss -x -e` peer 证据把它报告为失败并给出附加修复建议。只支持 WebSocket 的
-非官方桌面类或 IDE 包装器需要回环中继变通方案（由 #986 跟踪）；受支持的 Linux
-CLI/TUI 拓扑不需要它，默认也不会启动任何 bridge。
+`ss -x -e` peer 证据把它报告为失败并给出附加修复建议。Linux CLI/TUI 客户端
+不会注入线程级能力配置覆盖；它们的线程只使用共享的全局配置与插件。只支持
+WebSocket 的非官方桌面类或 IDE 包装器需要回环中继变通方案（由 #986 跟踪）；
+受支持的 Linux CLI/TUI 拓扑不需要它，默认也不会启动任何 bridge。
 
 Windows 的“未经硬证明”说的是**证明**，不是传输。非强制的 live 套件会用真实
 固定版本的 Codex 二进制启动独立的
@@ -519,16 +520,20 @@ daemon 启动使用内置 runtime；内置 runtime 缺失或无法运行时，st
 
 **Linux。** Linux 没有官方支持的 ChatGPT Desktop；companion 在 Linux 上以无桌面
 模式由 systemd 用户单元运行。`cola autostart enable` 写入带 `KillMode=process`
-的 `ExecStart=<cola> companion run`，因此登录时 supervisor 会先启动共享的
-`codex app-server daemon`（遵守 `start_server`），再监督 cola；它不创建
-Desktop bridge、Desktop 环境变量或 Desktop 拓扑。`cola companion status` /
-`doctor` 报告 AF_UNIX 直连拓扑，并把 Desktop 模式、bridge 与 Desktop 检查标为
-不适用，而不是声称处于 Desktop 共享模式；旧的仅启动 cola 的 systemd 单元会被
-标出并给出 `cola autostart enable` 迁移建议。`cola companion mode` 与
+的 `ExecStart=<cola> companion run`，因此登录时——当活动客户端是 Codex 且
+`start_server` 允许启动时——supervisor 会先启动共享的
+`codex app-server daemon`，再监督 cola（活动客户端不是 Codex 时只监督 cola）；
+它不创建 Desktop bridge、Desktop 环境变量或 Desktop 拓扑。`cola companion
+status` / `doctor` 报告 AF_UNIX 直连拓扑，并把 Desktop 模式、bridge 与 Desktop
+检查标为不适用，而不是声称处于 Desktop 共享模式；旧的仅启动 cola 的 systemd
+单元会被标出并给出 `cola autostart enable` 迁移建议。`cola companion mode` 与
 `cola companion desktop` 在 Linux 上会拒绝执行，并指向 `codex` 或
-`codex --remote unix://...`。收到 SIGTERM/SIGINT 时 supervisor 会停止自己启动的
-cola/bridge 后正常退出，保持共享 Codex daemon 继续运行；`cola stop`、
-`systemctl --user restart cola.service` 与更新都不会停止用户的 daemon（停止它用
+`codex --remote unix://...`。没有单独的 `cola companion stop` 命令：`cola stop`
+（或 `systemctl --user stop cola.service`）会停止受监督的 cola/helpers 并保留
+共享 daemon，`cola companion uninstall --yes` 还会移除自启动注册。收到
+SIGTERM/SIGINT 时 supervisor 会停止 companion 拥有的 cola/bridge/helpers 后正常
+退出，保持共享 Codex daemon 继续运行；`cola stop`、`systemctl --user restart
+cola.service` 与更新都不会停止用户的 daemon（停止它用
 `codex app-server daemon stop`）。
 
 companion 绝不复制或伪造 Desktop 的线程级能力配置/环境变量。cola 现在只在需要
