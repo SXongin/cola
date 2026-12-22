@@ -471,7 +471,23 @@ mod linux {
         }
     }
 
-    fn unit_content(exe: &str, path_snapshot: &str) -> String {
+    /// Build one `Environment=` line, quoting the assignment when the value
+    /// contains whitespace or systemd quoting characters.
+    fn environment_line(name: &str, value: &str) -> String {
+        if value.chars().any(char::is_whitespace) || value.contains(['"', '\\']) {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("Environment=\"{name}={escaped}\"")
+        } else {
+            format!("Environment={name}={value}")
+        }
+    }
+
+    fn unit_content(exe: &str, path_snapshot: &str, codex_home: Option<&str>) -> String {
+        let mut environment = environment_line("PATH", path_snapshot);
+        if let Some(codex_home) = codex_home.filter(|value| !value.is_empty()) {
+            environment.push('\n');
+            environment.push_str(&environment_line("CODEX_HOME", codex_home));
+        }
         format!(
             "[Unit]\n\
              Description=cola companion supervisor (OpenCode/Codex to Feishu)\n\
@@ -482,11 +498,11 @@ mod linux {
              KillMode=process\n\
              Restart=on-failure\n\
              RestartSec=5\n\
-             Environment=PATH={}\n\n\
+             {}\n\n\
              [Install]\n\
              WantedBy=default.target\n",
             systemd_quote(exe),
-            path_snapshot
+            environment
         )
     }
 
@@ -498,13 +514,14 @@ mod linux {
             std::fs::create_dir_all(dir).context("create systemd user dir")?;
         }
         let path_snapshot = std::env::var("PATH").unwrap_or_default();
-        std::fs::write(&path, unit_content(&exe, &path_snapshot))
+        let codex_home = std::env::var("CODEX_HOME").ok();
+        std::fs::write(&path, unit_content(&exe, &path_snapshot, codex_home.as_deref()))
             .with_context(|| format!("write {}", path.display()))?;
         run_ok("systemctl", &["--user", "daemon-reload"], "daemon-reload")?;
         run_ok("systemctl", &["--user", "enable", UNIT_NAME], "enable")?;
         println!(
             "cola autostart enabled: {} (ExecStart={} companion run)\n\
-             supervisor: systemd 用户单元登录时先启动共享 Codex daemon，再监督 cola\n\
+             supervisor: systemd 用户单元登录时先启动共享 Codex app-server daemon，再监督 cola\n\
              提示: 无头环境（无桌面登录）请运行 `loginctl enable-linger $USER` 让用户服务开机即起。",
             path.display(),
             exe
@@ -544,7 +561,7 @@ mod linux {
             Some(true) => println!("  launch: companion supervisor (ExecStart runs `cola companion run`)"),
             Some(false) => println!(
                 "  launch: legacy cola (ExecStart does not run `cola companion run`; re-run \
-                 `cola autostart enable` to schedule the shared Codex daemon)"
+                 `cola autostart enable` to schedule the shared Codex app-server daemon)"
             ),
             None => println!("  launch: could not parse ExecStart from the unit"),
         }
@@ -725,7 +742,7 @@ mod linux {
 
         #[test]
         fn generated_unit_runs_the_companion_supervisor_without_cgroup_killing_daemon() {
-            let unit = super::unit_content("/usr/bin/cola", "/usr/bin");
+            let unit = super::unit_content("/usr/bin/cola", "/usr/bin", None);
             assert!(unit.contains("ExecStart=/usr/bin/cola companion run"), "{unit}");
             assert!(unit.contains("KillMode=process"), "{unit}");
             assert!(runs_companion(&unit));
@@ -736,6 +753,20 @@ mod linux {
         fn legacy_unit_is_not_misread_as_companion_supervisor() {
             let unit = sample_unit("/usr/bin/cola");
             assert!(!runs_companion(&unit));
+        }
+
+        #[test]
+        fn generated_unit_snapshots_codex_home_for_the_supervisor() {
+            let unit = super::unit_content("/usr/bin/cola", "/usr/bin", Some("/data/codex"));
+            assert!(unit.contains("Environment=CODEX_HOME=/data/codex"), "{unit}");
+            assert!(unit.contains("Environment=PATH=/usr/bin"), "{unit}");
+            let quoted = super::unit_content("/usr/bin/cola", "/bin", Some("/data/my codex"));
+            assert!(
+                quoted.contains("Environment=\"CODEX_HOME=/data/my codex\""),
+                "{quoted}"
+            );
+            let absent = super::unit_content("/usr/bin/cola", "/usr/bin", None);
+            assert!(!absent.contains("CODEX_HOME"), "{absent}");
         }
 
         #[test]
@@ -759,7 +790,7 @@ mod linux {
         #[test]
         fn parse_environment_path_reads_the_generated_unit() {
             // What `cola autostart enable` writes: one `Environment=PATH=` line.
-            let unit = super::unit_content("/usr/bin/cola", "/home/u/.bun/bin:/usr/bin");
+            let unit = super::unit_content("/usr/bin/cola", "/home/u/.bun/bin:/usr/bin", None);
             assert_eq!(
                 crate::autostart::parse_environment_path(&unit).as_deref(),
                 Some("/home/u/.bun/bin:/usr/bin")
@@ -815,6 +846,27 @@ mod linux {
                 "a declined stop must still stop the companion supervisor"
             );
             assert!(unregistered.get(), "autostart must still be unregistered");
+        }
+
+        #[test]
+        fn no_holder_disable_still_stops_the_companion_supervisor() {
+            use std::cell::Cell;
+            let companion = Cell::new(false);
+            super::super::disable_with(
+                true,
+                || Ok(true),
+                |_| Ok(crate::StopOutcome::NotRunning),
+                || {
+                    companion.set(true);
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .expect("disable with no holder");
+            assert!(
+                companion.get(),
+                "disable must stop a supervisor in its startup window"
+            );
         }
 
         #[test]
@@ -1273,8 +1325,8 @@ fn disable_with(
     // the companion supervisor must not survive to revive cola after logout or
     // a crash, and Windows has no OS supervisor stop command of its own.
     let companion = match &stopped {
-        Ok(crate::StopOutcome::Declined) | Err(_) => stop_companion(),
-        Ok(_) => Ok(()),
+        Ok(crate::StopOutcome::Stopped { .. }) => Ok(()),
+        Ok(crate::StopOutcome::Declined) | Ok(crate::StopOutcome::NotRunning) | Err(_) => stop_companion(),
     };
     unregister()?;
     match stopped {

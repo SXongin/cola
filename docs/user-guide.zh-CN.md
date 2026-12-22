@@ -823,9 +823,10 @@ true`（OpenCode 自己的设置）会让 cola 跳过启动 service；此时它�
 `cola autostart disable` 停止正在运行的实例并移除注册（见[停止](#停止)）；
 `cola autostart status` 显示是否已安装。
 
-> **重要**：`enable` 会把**当前二进制路径**和你的**当前 PATH** 快照进自动启动
-> 注册。请在安装之后（移动二进制之前）运行它；如果你移动了 cola 或
-> `opencode`，请重新运行。
+> **重要**：`enable` 会把**当前二进制路径**、你的**当前 PATH**，以及（在
+> Linux 上设置时的）**当前 CODEX_HOME** 快照进自动启动注册。请在安装之后
+> （移动二进制之前）运行它；如果你移动了 cola、`opencode` 或 `CODEX_HOME`，
+> 请重新运行。
 
 ## 停止
 

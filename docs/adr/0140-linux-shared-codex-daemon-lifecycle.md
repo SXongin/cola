@@ -27,7 +27,9 @@ fall back to an embedded server.
 
 1. **Linux autostart runs `cola companion run`.** `cola autostart enable`
    writes the systemd user unit with `ExecStart=<cola> companion run` and
-   `KillMode=process` instead of launching `cola` directly. When the active
+   `KillMode=process` instead of launching `cola` directly, snapshotting
+   `PATH` and a set `CODEX_HOME` so the login supervisor reaches the user's
+   store. When the active
    client is Codex and the configured `start_server` policy permits a start,
    the supervisor starts the shared Codex daemon first, then supervises cola
    (a non-Codex active client supervises cola only). It starts no Desktop bridge,
