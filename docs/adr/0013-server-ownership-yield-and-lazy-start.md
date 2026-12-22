@@ -1,17 +1,17 @@
 # Server ownership: yield + lazy start + autostart
 
 > **Amended by ADR-0136**: on Windows the autostart launcher is the sibling
-> `cola-companion.exe` supervisor instead of `cola` directly; the macOS
-> LaunchAgent still launches `cola` directly.
->
-> **Amended by ADR-0140**: on Linux the systemd user unit runs
-> `cola companion run` (with `KillMode=process`) so the shared Codex daemon
-> starts at login before cola and survives cola restarts.
+> `cola-companion.exe` supervisor instead of `cola` directly; the Linux systemd
+> unit and macOS LaunchAgent still launch `cola` directly.
 
 > **Amended by ADR-0128**: the restart command is now the neutral
 > `/restart-runtime` (with `/restart-opencode` a hidden alias) and it plans
 > before it acts. The ownership rule and Lazy Start below are unchanged, and a
 > restart still never starts a server.
+
+> **Amended by ADR-0140**: on Linux the systemd user unit runs
+> `cola companion run` (with `KillMode=process`) so the shared Codex daemon
+> starts at login before cola and survives cola restarts.
 
 cola used to start its own `opencode serve` at boot whenever none was running,
 and blindly attach to the first default-store server. OpenChamber never reuses
