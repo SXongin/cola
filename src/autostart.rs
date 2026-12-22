@@ -1171,6 +1171,22 @@ mod macos {
             .unwrap_or_default()
     }
 
+    fn domain_target(uid: &str) -> String {
+        format!("gui/{uid}")
+    }
+
+    fn service_target(uid: &str) -> String {
+        format!("gui/{uid}/{LABEL}")
+    }
+
+    fn bootout_args(uid: &str) -> Vec<String> {
+        vec!["bootout".to_string(), service_target(uid)]
+    }
+
+    fn bootstrap_args(uid: &str, plist: &str) -> Vec<String> {
+        vec!["bootstrap".to_string(), domain_target(uid), plist.to_string()]
+    }
+
     pub(super) fn enable() -> anyhow::Result<()> {
         let exe = exe_path()?;
         let path = plist_path();
@@ -1186,17 +1202,17 @@ mod macos {
         let codex_home = std::env::var("CODEX_HOME").ok();
         let content = plist_content(&exe, &path_snapshot, codex_home.as_deref())?;
         std::fs::write(&path, content).with_context(|| format!("write {}", path.display()))?;
-        let target = format!("gui/{}", uid());
+        let uid = uid();
         let plist = path.to_string_lossy().into_owned();
-        // A loaded old agent would reject a second bootstrap; boot it out so
-        // the new plist (companion supervisor + environment snapshot) loads.
+        // A loaded old agent would reject a second bootstrap; boot out only
+        // this service (never the GUI domain) so other user jobs stay loaded.
         let _ = std::process::Command::new("launchctl")
-            .args(["bootout", &target])
+            .args(bootout_args(&uid))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
         let status = std::process::Command::new("launchctl")
-            .args(["bootstrap", &target, &plist])
+            .args(bootstrap_args(&uid, &plist))
             .status()
             .with_context(|| "cannot run `launchctl`")?;
         if !status.success() {
@@ -1398,6 +1414,21 @@ mod macos {
                     .expect_err("line breaks must not reach the plist");
                 assert!(error.to_string().contains("line break"), "{error}");
             }
+        }
+
+        #[test]
+        fn bootout_targets_only_the_cola_service_not_the_gui_domain() {
+            assert_eq!(domain_target("501"), "gui/501");
+            assert_eq!(service_target("501"), "gui/501/com.cola.bot");
+            assert_eq!(bootout_args("501"), vec!["bootout", "gui/501/com.cola.bot"]);
+            assert_eq!(
+                bootstrap_args("501", "/Users/u/Library/LaunchAgents/com.cola.bot.plist"),
+                vec![
+                    "bootstrap",
+                    "gui/501",
+                    "/Users/u/Library/LaunchAgents/com.cola.bot.plist"
+                ]
+            );
         }
     }
 }
