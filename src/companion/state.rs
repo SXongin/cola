@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::state::{STATE_FORMAT_VERSION, StateLayout};
 
 /// How ChatGPT Desktop attaches to Codex. `shared` points Desktop at the
-/// app-server daemon through the loopback bridge; `standalone` removes that
-/// redirect so Desktop falls back to its embedded server while cola keeps its
-/// daemon.
+/// app-server daemon (the Windows loopback bridge or macOS direct local-daemon
+/// env); `standalone` removes that redirect so Desktop falls back to its
+/// embedded server while cola keeps its daemon.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Mode {

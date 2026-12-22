@@ -285,15 +285,20 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
         InstallationProfile::from_installed(detected.installed, cli_installed)
     };
     let desktop_scope = desktop_scope(profile, detected.query_error.is_some());
+    let bridge_scope = desktop_scope && host.uses_bridge();
+    let daemon_socket = environment
+        .as_ref()
+        .map(crate::codex::discovery::Environment::socket);
 
     if codex {
         if desktop_scope {
-            clear_unsafe_shared_env(mode, port, memo, force);
+            clear_unsafe_shared_env(mode, port, host.uses_bridge(), memo, force);
         }
         supervise_daemon(daemon_start_allowed, memo, force).await;
-        supervise_bridge(port, &layout, profile, desktop_scope, memo, force);
+        supervise_bridge(port, &layout, profile, bridge_scope, memo, force);
         if desktop_scope {
-            let services_ready = memo.is_ready(KEY_DAEMON) && memo.is_ready(KEY_BRIDGE);
+            let bridge_ready = !host.uses_bridge() || memo.is_ready(KEY_BRIDGE);
+            let services_ready = memo.is_ready(KEY_DAEMON) && bridge_ready;
             maintain_env(mode, port, services_ready, memo, force);
         } else if !host.supports_desktop() {
             memo.note_ok(
@@ -321,7 +326,7 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
     }
 
     if codex {
-        supervise_desktop(mode, port, profile, desktop_scope, memo);
+        supervise_desktop(mode, port, profile, desktop_scope, daemon_socket.as_deref(), memo);
     }
 }
 
@@ -356,6 +361,11 @@ fn supervise_bridge(
             "{} 共享 Codex daemon 拓扑不需要 Desktop bridge（直连 AF_UNIX 控制套接字）",
             platform::host_platform().label()
         )
+    } else if !platform::host_platform().uses_bridge() {
+        format!(
+            "{} 直接通过 AF_UNIX 控制套接字连接共享 daemon，不需要 Desktop bridge",
+            platform::host_platform().label()
+        )
     } else {
         format!("{} 画像不启动 Desktop bridge", profile.as_str())
     };
@@ -387,6 +397,7 @@ fn supervise_desktop(
     port: u16,
     profile: InstallationProfile,
     desktop_scope: bool,
+    daemon_socket: Option<&Path>,
     memo: &mut Memo,
 ) {
     if !desktop_scope {
@@ -402,7 +413,7 @@ fn supervise_desktop(
         return;
     }
     let desktop = installation::detect_desktop();
-    let topology = platform::desktop_topology(port);
+    let topology = platform::desktop_topology(port, daemon_socket);
     let detail = if mode == Mode::Shared && !topology.embedded.is_empty() {
         format!(
             "ChatGPT Desktop 正在使用内嵌 app-server（{}）——完全退出后运行 `cola companion desktop`",
@@ -430,8 +441,9 @@ fn desktop_scope(profile: InstallationProfile, desktop_detection_failed: bool) -
     desktop_detection_failed || profile.uses_desktop()
 }
 
-fn clear_unsafe_shared_env(mode: Mode, port: u16, memo: &mut Memo, force: bool) {
-    if mode != Mode::Shared || memo.is_ready(KEY_BRIDGE) || !memo.may_attempt(KEY_ENV, force) {
+fn clear_unsafe_shared_env(mode: Mode, port: u16, bridge_required: bool, memo: &mut Memo, force: bool) {
+    let ready_key = if bridge_required { KEY_BRIDGE } else { KEY_DAEMON };
+    if mode != Mode::Shared || memo.is_ready(ready_key) || !memo.may_attempt(KEY_ENV, force) {
         return;
     }
     let clear = platform::env_action(Mode::Standalone, port);

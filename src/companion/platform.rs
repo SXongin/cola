@@ -11,7 +11,7 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use super::state::Mode;
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", test))]
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const ENV_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -41,6 +41,13 @@ impl HostPlatform {
     pub(crate) fn supports_desktop(self) -> bool {
         matches!(self, Self::Windows | Self::Macos)
     }
+
+    /// Whether Desktop attaches through the loopback WebSocket bridge. Only
+    /// Windows needs the bridge; macOS attaches to the daemon control socket
+    /// directly with `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1`.
+    pub(crate) fn uses_bridge(self) -> bool {
+        matches!(self, Self::Windows)
+    }
 }
 
 pub(crate) fn host_platform() -> HostPlatform {
@@ -62,10 +69,7 @@ pub(crate) fn desktop_launch_unsupported_message(platform: HostPlatform) -> Stri
             Desktop，共享 Codex daemon 直接使用 AF_UNIX 控制套接字。直接运行 `codex`（已运行 \
             daemon 时自动连接），或使用 `codex --remote unix://<control socket>`"
             .to_string(),
-        HostPlatform::Macos => "`cola companion desktop` currently supports Windows only; on \
-            macOS set CODEX_APP_SERVER_USE_LOCAL_DAEMON=1 and reopen ChatGPT"
-            .to_string(),
-        HostPlatform::Windows | HostPlatform::Other => format!(
+        HostPlatform::Macos | HostPlatform::Windows | HostPlatform::Other => format!(
             "`cola companion desktop` 当前仅支持 Windows/macOS Desktop 拓扑；{} 不支持 ChatGPT \
              Desktop，直接使用 Codex CLI/TUI 连接共享 daemon",
             platform.label()
@@ -81,8 +85,8 @@ pub(crate) enum EnvAction {
 }
 
 /// The Desktop transport variable for a platform and mode. Windows points
-/// Desktop at the loopback bridge; macOS enables the bundle's local-daemon
-/// branch; other platforms are not managed in this phase.
+/// Desktop at the loopback bridge; macOS enables the bundle's direct
+/// local-daemon branch; other platforms are not managed.
 pub(crate) fn env_action_for(platform: HostPlatform, mode: Mode, port: u16) -> EnvAction {
     match (platform, mode) {
         (HostPlatform::Windows, Mode::Shared) => EnvAction::Set {
@@ -318,10 +322,41 @@ pub(crate) struct DesktopTopology {
     pub attached: Option<bool>,
 }
 
-pub(crate) fn desktop_topology(port: u16) -> DesktopTopology {
+pub(crate) fn desktop_topology(port: u16, daemon_socket: Option<&Path>) -> DesktopTopology {
     let processes = process_views();
-    let connections = bridge_connection_pids(port);
+    let connections = desktop_connection_pids(port, &processes, daemon_socket);
     desktop_topology_from(&processes, connections)
+}
+
+fn desktop_connection_pids(
+    port: u16,
+    processes: &[ProcessView],
+    daemon_socket: Option<&Path>,
+) -> Option<Vec<i32>> {
+    #[cfg(windows)]
+    {
+        let _ = (processes, daemon_socket);
+        bridge_connection_pids(port)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = port;
+        let socket = daemon_socket?;
+        let desktop_pids: Vec<i32> = processes
+            .iter()
+            .filter(|process| is_chatgpt_process(process))
+            .map(|process| process.pid)
+            .collect();
+        if desktop_pids.is_empty() {
+            return Some(Vec::new());
+        }
+        macos_socket_connection_pids(socket, &desktop_pids)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (port, processes, daemon_socket);
+        None
+    }
 }
 
 /// Pure projection of the process table and bridge connections, so Desktop
@@ -615,14 +650,62 @@ pub(crate) fn peer_is_current_user(listen_port: u16, peer_port: u16) -> bool {
     }
 }
 
+/// macOS has no bridge: Desktop attaches straight to the daemon control
+/// socket. Use `lsof` (the same kernel-address pairing as the CLI prover) to
+/// list which Desktop PIDs hold a live connection to that socket.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_socket_connection_pids(socket: &Path, pids: &[i32]) -> Option<Vec<i32>> {
+    let spellings = crate::codex::discovery::daemon_socket_spellings(socket);
+    let daemon_output = lsof_output(&["-U"])?;
+    let mut clients = Vec::new();
+    for pid in pids {
+        let pid_arg = pid.to_string();
+        let output = lsof_output(&["-U", "-a", "-p", &pid_arg])?;
+        clients.push((*pid, output));
+    }
+    Some(lsof_connection_pids(&daemon_output, &clients, &spellings))
+}
+
+/// Pure lsof pairing: which candidate PIDs' peer addresses include a socket
+/// bound to one of the daemon path's spellings.
+#[cfg(any(target_os = "macos", test))]
+fn lsof_connection_pids(daemon_output: &str, clients: &[(i32, String)], spellings: &[String]) -> Vec<i32> {
+    let daemon_addresses = crate::codex::discovery::lsof_daemon_addresses(daemon_output, spellings);
+    if daemon_addresses.is_empty() {
+        return Vec::new();
+    }
+    clients
+        .iter()
+        .filter(|(_, output)| {
+            crate::codex::discovery::lsof_peer_addresses(output)
+                .iter()
+                .any(|peer| daemon_addresses.contains(peer))
+        })
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn lsof_output(args: &[&str]) -> Option<String> {
+    for program in ["lsof", "/usr/sbin/lsof", "/usr/bin/lsof"] {
+        let Some(output) = crate::process::output_with_deadline(program, args, QUERY_TIMEOUT) else {
+            continue;
+        };
+        if output.status.success() {
+            return Some(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        if output.status.code() == Some(1) && output.stdout.iter().all(u8::is_ascii_whitespace) {
+            return Some(String::new());
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn bridge_connection_pids(port: u16) -> Option<Vec<i32>> {
     Some(parse_netstat_established(&netstat_tcp()?, port))
-}
-
-#[cfg(not(windows))]
-fn bridge_connection_pids(_port: u16) -> Option<Vec<i32>> {
-    None
 }
 
 /// Whether a listener is bound beyond loopback on `port`, when the platform
@@ -770,9 +853,9 @@ pub(crate) fn bridge_listener(port: u16, pid_file: &Path) -> BridgeListener {
     }
 }
 
-/// Launch ChatGPT Desktop with the transport env for `mode`. Windows only in
-/// Phase 1; returns an actionable error rather than silently doing nothing.
-pub(crate) fn launch_desktop(standalone: bool, port: u16) -> anyhow::Result<()> {
+/// Launch (or on macOS restart) ChatGPT Desktop with the transport env for
+/// `mode`. Returns whether an existing Desktop instance was restarted.
+pub(crate) fn launch_desktop(standalone: bool, port: u16) -> anyhow::Result<bool> {
     #[cfg(windows)]
     {
         if let Some(running) = process_views()
@@ -801,12 +884,146 @@ pub(crate) fn launch_desktop(standalone: bool, port: u16) -> anyhow::Result<()> 
         command
             .spawn()
             .map_err(|error| anyhow::anyhow!("cannot launch ChatGPT Desktop ({}): {error}", exe.display()))?;
-        Ok(())
+        Ok(false)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_desktop::launch_or_relaunch(standalone, port)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (standalone, port);
         anyhow::bail!("{}", desktop_launch_unsupported_message(host_platform()))
+    }
+}
+
+/// Restart a running ChatGPT Desktop so it picks up the saved mode, if macOS
+/// is the host and Desktop is actually running. A no-op elsewhere.
+pub(crate) fn relaunch_running_desktop_for_mode(mode: Mode) -> anyhow::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_desktop::relaunch_if_running(mode)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = mode;
+        Ok(false)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod macos_desktop {
+    use super::*;
+    use crate::companion::state::Mode;
+
+    const QUIT_TIMEOUT: Duration = Duration::from_secs(8);
+    const QUIT_WAIT: Duration = Duration::from_secs(10);
+
+    fn app_bundle() -> anyhow::Result<PathBuf> {
+        let detected = crate::codex::installation::detect_desktop();
+        if let Some(location) = detected.install_location.filter(|path| path.is_dir()) {
+            return Ok(location);
+        }
+        anyhow::bail!(
+            "ChatGPT.app 未找到（检查 /Applications 或 ~/Applications）；`cola companion desktop` 只适用于安装了 ChatGPT Desktop 的 macOS 机器"
+        )
+    }
+
+    fn running() -> Vec<ProcessView> {
+        process_views().into_iter().filter(is_chatgpt_process).collect()
+    }
+
+    fn ensure_transport_env(mode: Mode, port: u16) -> anyhow::Result<()> {
+        let action = env_action_for(HostPlatform::Macos, mode, port);
+        apply_env(&action)?;
+        let observation = read_managed_env(&action);
+        let env = super::super::topology::env_status(mode, &action, observation);
+        if env.state == "applied" {
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "{}；无法通过 launchctl 应用 macOS Desktop 传输环境变量，未启动 ChatGPT Desktop",
+                env.detail
+            )
+        }
+    }
+
+    fn quit_chatgpt() -> anyhow::Result<()> {
+        if running().is_empty() {
+            return Ok(());
+        }
+        let _ = crate::process::output_with_deadline(
+            "osascript",
+            &["-e", r#"tell application "ChatGPT" to quit"#],
+            QUIT_TIMEOUT,
+        );
+        let deadline = std::time::Instant::now() + QUIT_WAIT;
+        while !running().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let remaining = running();
+        if !remaining.is_empty() {
+            for process in &remaining {
+                let _ = crate::process::terminate(process.pid);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !running().is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let remaining = running();
+        if !remaining.is_empty() {
+            let pids = remaining
+                .iter()
+                .map(|process| process.pid.to_string())
+                .collect::<Vec<_>>()
+                .join("、");
+            anyhow::bail!(
+                "ChatGPT Desktop 未完全退出（PID {pids}）；请手动退出（含菜单栏/helper）后重试 `cola companion desktop`"
+            );
+        }
+        Ok(())
+    }
+
+    fn open_bundle(app: &Path) -> anyhow::Result<()> {
+        let path = app.to_string_lossy().into_owned();
+        let status = Command::new("open")
+            .args(["-n", "-a", &path])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| anyhow::anyhow!("cannot run `open -n -a {path}`: {error}"))?;
+        anyhow::ensure!(status.success(), "`open -n -a {path}` failed with {status}");
+        Ok(())
+    }
+
+    pub(super) fn launch_or_relaunch(standalone: bool, port: u16) -> anyhow::Result<bool> {
+        let app = app_bundle()?;
+        let mode = if standalone {
+            Mode::Standalone
+        } else {
+            Mode::Shared
+        };
+        ensure_transport_env(mode, port)?;
+        let restarted = !running().is_empty();
+        if restarted {
+            quit_chatgpt()?;
+        }
+        open_bundle(&app)?;
+        Ok(restarted)
+    }
+
+    pub(super) fn relaunch_if_running(mode: Mode) -> anyhow::Result<bool> {
+        if running().is_empty() {
+            return Ok(false);
+        }
+        let app = app_bundle()?;
+        ensure_transport_env(mode, super::super::bridge::DEFAULT_PORT)?;
+        quit_chatgpt()?;
+        open_bundle(&app)?;
+        Ok(true)
     }
 }
 
@@ -816,7 +1033,9 @@ fn desktop_executable() -> anyhow::Result<PathBuf> {
 }
 
 /// Spawn a background helper hidden from the console on Windows / its own
-/// process group on Unix. Used for the supervisor, bridge, and cola itself.
+/// process group on Unix (except macOS launchd children, which stay in the
+/// job's group so a job restart tears them down). Used for the supervisor,
+/// bridge, and cola itself.
 pub(crate) fn spawn_hidden(
     program: &Path,
     args: &[String],
@@ -846,7 +1065,17 @@ pub(crate) fn spawn_hidden(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        command.process_group(0);
+        // Under launchd the helper must stay in the job's process group so a
+        // `kickstart -k` restart tears down cola with the supervisor instead
+        // of leaving an orphan for the next supervisor to adopt. A manually
+        // started supervisor still detaches helpers into their own group.
+        #[cfg(target_os = "macos")]
+        let under_launchd = std::env::var("XPC_SERVICE_NAME").is_ok_and(|value| value == "com.cola.bot");
+        #[cfg(not(target_os = "macos"))]
+        let under_launchd = false;
+        if !under_launchd {
+            command.process_group(0);
+        }
     }
     let mut child = command.spawn()?;
     let pid = child.id();
@@ -1064,8 +1293,11 @@ mod tests {
             .spawn()
             .expect("spawn marked helper");
         let pid = child.id() as i32;
+        let marker = format!("{SUPERVISOR_ENV}={}", std::process::id());
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < deadline && crate::process::environ(pid).is_none() {
+        while std::time::Instant::now() < deadline
+            && !crate::process::environ(pid).is_some_and(|env| env.iter().any(|entry| entry == &marker))
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(is_companion_spawned(pid));
@@ -1107,6 +1339,33 @@ mod tests {
   TCP    127.0.0.1:4501    0.0.0.0:0    LISTENING    66
 ";
         assert_eq!(parse_netstat_listening(output, 4500), vec![55]);
+    }
+
+    #[test]
+    fn only_windows_uses_the_loopback_desktop_bridge() {
+        assert!(HostPlatform::Windows.uses_bridge());
+        assert!(!HostPlatform::Macos.uses_bridge());
+        assert!(!HostPlatform::Linux.uses_bridge());
+        assert!(!HostPlatform::Other.uses_bridge());
+    }
+
+    #[test]
+    fn lsof_pairs_a_desktop_client_with_the_daemon_control_socket() {
+        let socket = "/Users/u/.codex/app-server-control/app-server-control.sock";
+        let daemon = format!(
+            "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
+             codex 50 u 5u unix 0x1a2b 0t0 {socket}\n\
+             codex 50 u 6u unix 0x3c4d 0t0 {socket}\n\
+             codex 50 u 7u unix 0x9fff 0t0 /tmp/other.sock\n"
+        );
+        let attached = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
+                        ChatGPT 10 u 20u unix 0x55 0t0 ->0x3c4d\n";
+        let other = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
+                     ChatGPT 11 u 21u unix 0x66 0t0 ->0x9fff\n";
+        let spellings = vec![socket.to_string()];
+        let connected =
+            lsof_connection_pids(&daemon, &[(10, attached.into()), (11, other.into())], &spellings);
+        assert_eq!(connected, vec![10]);
     }
 
     #[test]
