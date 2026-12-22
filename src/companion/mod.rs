@@ -176,7 +176,7 @@ fn show_mode() -> anyhow::Result<()> {
     let host = platform::host_platform();
     if !host.supports_desktop() {
         println!(
-            "Companion 拓扑: {} 共享 Codex daemon（AF_UNIX 控制套接字直连，无 Desktop bridge）",
+            "Companion 拓扑: {} 共享 Codex app-server daemon（AF_UNIX 控制套接字直连，无 Desktop bridge）",
             host.label()
         );
         println!(
@@ -213,7 +213,7 @@ async fn set_mode(mode: state::Mode) -> anyhow::Result<()> {
     if !host.supports_desktop() {
         anyhow::bail!(
             "`cola companion mode` 仅设置 ChatGPT Desktop 的传输模式；{} 不支持 ChatGPT \
-             Desktop。Linux 等平台直接通过 AF_UNIX 控制套接字共享 Codex daemon，请使用 \
+             Desktop。Linux 等平台直接通过 AF_UNIX 控制套接字共享 Codex app-server daemon，请使用 \
              `cola companion status` / `repair`",
             host.label()
         );
