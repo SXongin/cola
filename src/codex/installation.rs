@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::status::Check;
+
 use super::discovery::{Environment, which_client};
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,11 +36,15 @@ impl DesktopInstallation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) enum InstallationProfile {
+    #[serde(rename = "desktop-only")]
     DesktopOnly,
+    #[serde(rename = "cli-only")]
     CliOnly,
+    #[serde(rename = "both")]
     Both,
+    #[serde(rename = "none")]
     None,
 }
 
@@ -94,9 +100,141 @@ pub(crate) struct SelectedCliReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct InstallationInfo {
-    pub(crate) profile: String,
+    pub(crate) profile: InstallationProfile,
     pub(crate) cli_installed: bool,
     pub(crate) selected_cli: Option<SelectedCliReport>,
+}
+
+pub(crate) struct InstallationCheckFacts<'a> {
+    pub(crate) profile: InstallationProfile,
+    pub(crate) runtime_error: Option<&'a str>,
+    pub(crate) query_error: Option<&'a str>,
+    pub(crate) bundle_path: Option<&'a str>,
+    pub(crate) bundle_version: Option<&'a str>,
+    pub(crate) selected: Option<&'a SelectedCliReport>,
+}
+
+pub(crate) fn selected_cli_label(selected: Option<&SelectedCliReport>) -> String {
+    match selected {
+        Some(selected) => format!(
+            "✅ {} — {}{}",
+            selected.source,
+            selected.path,
+            selected
+                .version
+                .as_ref()
+                .map(|version| format!("（{version}）"))
+                .unwrap_or_else(|| "（版本未知）".to_string())
+        ),
+        None => "❌ 未找到可执行的 Codex CLI 或 Desktop 内置 runtime".to_string(),
+    }
+}
+
+pub(crate) fn installation_check(facts: &InstallationCheckFacts<'_>) -> Check {
+    match facts.profile {
+        InstallationProfile::None => installation_check_none(facts),
+        InstallationProfile::DesktopOnly => installation_check_desktop_only(facts),
+        InstallationProfile::Both => installation_check_both(facts),
+        InstallationProfile::CliOnly => installation_check_cli_only(facts),
+    }
+}
+
+fn installation_check_none(facts: &InstallationCheckFacts<'_>) -> Check {
+    let extra = facts
+        .query_error
+        .map(|error| format!("（且无法确认 ChatGPT Desktop 安装状态：{error}）"))
+        .unwrap_or_default();
+    Check::fail(
+        "Codex 安装画像",
+        format!(
+            "未检测到 Codex CLI 或 ChatGPT Desktop{extra}——安装 Codex CLI 并加入 PATH，或安装 ChatGPT Desktop"
+        ),
+    )
+}
+
+fn installation_check_desktop_only(facts: &InstallationCheckFacts<'_>) -> Check {
+    if let Some(error) = facts.runtime_error {
+        return Check::fail(
+            "Codex 安装画像",
+            format!(
+                "Desktop-only：ChatGPT Desktop 已安装，但内置 Codex runtime 不可用：{error}；安装独立 Codex CLI 到 PATH，或修复/重装 ChatGPT Desktop"
+            ),
+        );
+    }
+    if facts.selected.is_none() {
+        return Check::fail(
+            "Codex 安装画像",
+            "Desktop-only：未找到可执行的 ChatGPT Desktop 内置 Codex runtime",
+        );
+    }
+    Check::pass(
+        "Codex 安装画像",
+        format!(
+            "Desktop-only：{}；ChatGPT Desktop 内置 Codex runtime {}（{}）",
+            selected_cli_label(facts.selected),
+            facts.bundle_path.unwrap_or("<unknown>"),
+            facts.bundle_version.unwrap_or("版本未知")
+        ),
+    )
+}
+
+fn installation_check_both(facts: &InstallationCheckFacts<'_>) -> Check {
+    if facts.selected.is_none() {
+        return Check::fail(
+            "Codex 安装画像",
+            "Both：未找到可执行的 Codex CLI 或 Desktop 内置 runtime",
+        );
+    }
+    let selected = selected_cli_label(facts.selected);
+    match (facts.runtime_error, facts.query_error) {
+        (Some(error), _) => Check::warn(
+            "Codex 安装画像",
+            format!(
+                "Both：{selected}；ChatGPT Desktop 已安装但内置 Codex runtime 不可用：{error}；不会静默切换到内置 runtime"
+            ),
+        ),
+        (_, Some(error)) => Check::warn(
+            "Codex 安装画像",
+            format!("Both：{selected}；无法复核 ChatGPT Desktop 内置 runtime：{error}"),
+        ),
+        _ => Check::pass(
+            "Codex 安装画像",
+            format!(
+                "Both：{selected}；ChatGPT Desktop 内置 runtime {}（{}）",
+                facts.bundle_path.unwrap_or("<unknown>"),
+                facts.bundle_version.unwrap_or("版本未知")
+            ),
+        ),
+    }
+}
+
+fn installation_check_cli_only(facts: &InstallationCheckFacts<'_>) -> Check {
+    if facts.selected.is_none() {
+        return Check::fail(
+            "Codex 安装画像",
+            "CLI-only：未找到可执行的 Codex CLI——把 `codex` 放到 PATH 或修复安装后重试",
+        );
+    }
+    if let Some(error) = facts.query_error {
+        return Check::warn(
+            "Codex 安装画像",
+            format!(
+                "CLI-only：{}；无法确认 ChatGPT Desktop 是否安装：{error}",
+                selected_cli_label(facts.selected)
+            ),
+        );
+    }
+    Check::pass(
+        "Codex 安装画像",
+        format!(
+            "CLI-only：{}；未安装 ChatGPT Desktop（不需要 Desktop/bridge/Desktop 环境变量）",
+            selected_cli_label(facts.selected)
+        ),
+    )
+}
+
+pub(crate) fn path_cli_installed() -> bool {
+    which_client(Path::new("codex")).is_some()
 }
 
 pub(crate) fn cli_installed(environment: &Environment) -> bool {
@@ -292,6 +430,6 @@ pub(crate) fn parse_version_output(stdout: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stdout);
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     line.split_whitespace()
-        .find(|token| token.starts_with(|c: char| c.is_ascii_digit()) && token.contains('.'))
+        .find(|token| semver::Version::parse(token).is_ok())
         .map(str::to_string)
 }

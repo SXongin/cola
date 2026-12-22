@@ -4902,5 +4902,10 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
         );
         assert_eq!(installation::parse_version_output(b""), None);
         assert_eq!(installation::parse_version_output(b"no version here"), None);
+        assert_eq!(
+            installation::parse_version_output(b"codex 2026.12"),
+            None,
+            "a two-component date is not a semver version"
+        );
     }
 }

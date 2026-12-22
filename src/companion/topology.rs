@@ -5,7 +5,8 @@ use serde::Serialize;
 
 use crate::codex::discovery;
 use crate::codex::installation::{
-    self, CliSource, DesktopInstallation, InstallationInfo, InstallationProfile, SelectedCliReport,
+    self, CliSource, DesktopInstallation, InstallationCheckFacts, InstallationInfo, InstallationProfile,
+    SelectedCliReport,
 };
 use crate::config::{self, ClientKind, Config};
 use crate::status::Check;
@@ -103,7 +104,7 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
     let cli_installed = environment
         .as_ref()
         .map(installation::cli_installed)
-        .unwrap_or_else(|| discovery::which_client(std::path::Path::new("codex")).is_some());
+        .unwrap_or_else(installation::path_cli_installed);
     let profile = InstallationProfile::from_installed(desktop_install.installed, cli_installed);
     let env = gather_env(mode, port, profile, mode_error.as_deref());
     let supervisor = SupervisorInfo {
@@ -113,7 +114,7 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
     };
     let (daemon, daemon_reported) = daemon_info(environment.as_ref()).await;
     let installation_info = InstallationInfo {
-        profile: profile.as_str().to_string(),
+        profile,
         cli_installed,
         selected_cli: gather_selected_cli(environment.as_ref(), daemon_reported.as_ref()),
     };
@@ -525,7 +526,8 @@ pub(crate) fn render_status(status: &CompanionStatus) -> String {
     } else {
         out.push_str(&format!(
             "模式: {}（{} 画像不使用 Desktop 传输）\n",
-            status.mode, status.installation.profile
+            status.mode,
+            status.installation.profile.as_str()
         ));
     }
     if let Some(error) = &status.mode_error {
@@ -546,7 +548,7 @@ pub(crate) fn render_status(status: &CompanionStatus) -> String {
             _ => "未知".to_string(),
         }
     ));
-    out.push_str(&format!("安装画像: {}\n", status.installation.profile));
+    out.push_str(&format!("安装画像: {}\n", status.installation.profile.as_str()));
     out.push_str(&format!("Codex CLI: {}\n", selected_cli_line(status)));
     out.push_str(&format!(
         "Supervisor: {}\n",
@@ -577,19 +579,7 @@ pub(crate) fn render_status(status: &CompanionStatus) -> String {
 }
 
 fn selected_cli_line(status: &CompanionStatus) -> String {
-    match &status.installation.selected_cli {
-        Some(selected) => format!(
-            "✅ {} — {}{}",
-            selected.source,
-            selected.path,
-            selected
-                .version
-                .as_ref()
-                .map(|version| format!("（{version}）"))
-                .unwrap_or_else(|| "（版本未知）".to_string())
-        ),
-        None => "❌ 未找到可执行的 Codex CLI 或 Desktop 内置 runtime".to_string(),
-    }
+    installation::selected_cli_label(status.installation.selected_cli.as_ref())
 }
 
 fn desktop_bundle_line(status: &CompanionStatus) -> String {
@@ -687,108 +677,14 @@ fn installation_check(status: &CompanionStatus) -> Check {
     if !status.client.codex {
         return Check::pass("Codex 安装画像", "当前客户端不是 Codex，跳过安装画像");
     }
-    match status.installation.profile.as_str() {
-        "none" => installation_check_none(status),
-        "desktop-only" => installation_check_desktop_only(status),
-        "both" => installation_check_both(status),
-        _ => installation_check_cli_only(status),
-    }
-}
-
-fn installation_check_none(status: &CompanionStatus) -> Check {
-    let extra = status
-        .desktop
-        .query_error
-        .as_deref()
-        .map(|error| format!("（且无法确认 ChatGPT Desktop 安装状态：{error}）"))
-        .unwrap_or_default();
-    Check::fail(
-        "Codex 安装画像",
-        format!(
-            "未检测到 Codex CLI 或 ChatGPT Desktop{extra}——安装 Codex CLI 并加入 PATH，或安装 ChatGPT Desktop"
-        ),
-    )
-}
-
-fn installation_check_desktop_only(status: &CompanionStatus) -> Check {
-    if let Some(error) = &status.desktop.runtime_error {
-        return Check::fail(
-            "Codex 安装画像",
-            format!(
-                "Desktop-only：ChatGPT Desktop 已安装，但内置 Codex runtime 不可用：{error}；安装独立 Codex CLI 到 PATH，或修复/重装 ChatGPT Desktop"
-            ),
-        );
-    }
-    if status.installation.selected_cli.is_none() {
-        return Check::fail(
-            "Codex 安装画像",
-            "Desktop-only：未找到可执行的 ChatGPT Desktop 内置 Codex runtime",
-        );
-    }
-    Check::pass(
-        "Codex 安装画像",
-        format!(
-            "Desktop-only：{}；ChatGPT Desktop 内置 Codex runtime {}（{}）",
-            selected_cli_line(status),
-            status.desktop.bundle_path.as_deref().unwrap_or("<unknown>"),
-            status.desktop.bundle_version.as_deref().unwrap_or("版本未知")
-        ),
-    )
-}
-
-fn installation_check_both(status: &CompanionStatus) -> Check {
-    if status.installation.selected_cli.is_none() {
-        return Check::fail(
-            "Codex 安装画像",
-            "Both：未找到可执行的 Codex CLI 或 Desktop 内置 runtime",
-        );
-    }
-    let selected = selected_cli_line(status);
-    match (&status.desktop.runtime_error, &status.desktop.query_error) {
-        (Some(error), _) => Check::warn(
-            "Codex 安装画像",
-            format!(
-                "Both：{selected}；ChatGPT Desktop 已安装但内置 Codex runtime 不可用：{error}；不会静默切换到内置 runtime"
-            ),
-        ),
-        (_, Some(error)) => Check::warn(
-            "Codex 安装画像",
-            format!("Both：{selected}；无法复核 ChatGPT Desktop 内置 runtime：{error}"),
-        ),
-        _ => Check::pass(
-            "Codex 安装画像",
-            format!(
-                "Both：{selected}；ChatGPT Desktop 内置 runtime {}（{}）",
-                status.desktop.bundle_path.as_deref().unwrap_or("<unknown>"),
-                status.desktop.bundle_version.as_deref().unwrap_or("版本未知")
-            ),
-        ),
-    }
-}
-
-fn installation_check_cli_only(status: &CompanionStatus) -> Check {
-    if status.installation.selected_cli.is_none() {
-        return Check::fail(
-            "Codex 安装画像",
-            "CLI-only：未找到可执行的 Codex CLI——把 `codex` 放到 PATH 或修复安装后重试",
-        );
-    }
-    if let Some(error) = &status.desktop.query_error {
-        return Check::warn(
-            "Codex 安装画像",
-            format!(
-                "CLI-only：{}；无法确认 ChatGPT Desktop 是否安装：{error}",
-                selected_cli_line(status)
-            ),
-        );
-    }
-    Check::pass(
-        "Codex 安装画像",
-        format!(
-            "CLI-only：{}；未安装 ChatGPT Desktop（不需要 Desktop/bridge/Desktop 环境变量）",
-            selected_cli_line(status)
-        ),
-    )
+    installation::installation_check(&InstallationCheckFacts {
+        profile: status.installation.profile,
+        runtime_error: status.desktop.runtime_error.as_deref(),
+        query_error: status.desktop.query_error.as_deref(),
+        bundle_path: status.desktop.bundle_path.as_deref(),
+        bundle_version: status.desktop.bundle_version.as_deref(),
+        selected: status.installation.selected_cli.as_ref(),
+    })
 }
 
 fn mode_check(status: &CompanionStatus) -> Check {
@@ -804,7 +700,10 @@ fn mode_check(status: &CompanionStatus) -> Check {
     if !profile_uses_desktop(status) {
         return Check::pass(
             "Companion 模式",
-            format!("{} 画像不管理 Desktop 传输模式", status.installation.profile),
+            format!(
+                "{} 画像不管理 Desktop 传输模式",
+                status.installation.profile.as_str()
+            ),
         );
     }
     match status.env.state.as_str() {
@@ -831,7 +730,7 @@ fn mode_check(status: &CompanionStatus) -> Check {
 }
 
 fn profile_uses_desktop(status: &CompanionStatus) -> bool {
-    matches!(status.installation.profile.as_str(), "desktop-only" | "both")
+    status.installation.profile.uses_desktop()
 }
 
 fn supervisor_check(status: &CompanionStatus) -> Check {
@@ -868,8 +767,8 @@ fn daemon_check(status: &CompanionStatus) -> Check {
 }
 
 fn daemon_remedy(status: &CompanionStatus) -> String {
-    match status.installation.profile.as_str() {
-        "desktop-only" => match &status.desktop.runtime_error {
+    match status.installation.profile {
+        InstallationProfile::DesktopOnly => match &status.desktop.runtime_error {
             Some(error) => format!(
                 "{error}；修复 ChatGPT Desktop 内置 runtime，或安装独立 Codex CLI 到 PATH"
             ),
@@ -878,9 +777,11 @@ fn daemon_remedy(status: &CompanionStatus) -> String {
                     .to_string()
             }
         },
-        "both" => "运行 `cola companion repair`（或 `codex app-server daemon start`）".to_string(),
-        "none" => "安装 Codex CLI 并加入 PATH，或安装 ChatGPT Desktop".to_string(),
-        _ => {
+        InstallationProfile::Both => {
+            "运行 `cola companion repair`（或 `codex app-server daemon start`）".to_string()
+        }
+        InstallationProfile::None => "安装 Codex CLI 并加入 PATH，或安装 ChatGPT Desktop".to_string(),
+        InstallationProfile::CliOnly => {
             "运行 `codex app-server daemon start`（或把 `start_server` 设为 auto 后运行 `cola companion repair`）".to_string()
         }
     }
@@ -928,14 +829,6 @@ fn version_check(status: &CompanionStatus) -> Check {
             "选中 CLI {}（{}）{version}",
             selected.source, selected.path
         ));
-        if let (Some(server), Some(version)) = (server, selected.version.as_deref())
-            && version != server
-        {
-            issues.push(format!(
-                "选中 CLI {} 版本 {version} 与 daemon app-server {server} 不一致",
-                selected.path
-            ));
-        }
     }
     if status.desktop.installed {
         match &status.desktop.bundle_version {
@@ -979,7 +872,10 @@ fn bridge_check(status: &CompanionStatus) -> Check {
     if !profile_uses_desktop(status) {
         return Check::pass(
             "Companion bridge",
-            format!("{} 画像不使用 Desktop bridge", status.installation.profile),
+            format!(
+                "{} 画像不使用 Desktop bridge",
+                status.installation.profile.as_str()
+            ),
         );
     }
     match status.bridge.state.as_str() {
@@ -1031,7 +927,8 @@ fn desktop_check(status: &CompanionStatus) -> Check {
             "ChatGPT Desktop",
             format!(
                 "{}（{} 画像不需要 Desktop 拓扑）",
-                status.desktop.detail, status.installation.profile
+                status.desktop.detail,
+                status.installation.profile.as_str()
             ),
         );
     }
@@ -1146,7 +1043,7 @@ mod tests {
                 detail: "ChatGPT Desktop 已安装（版本 26.1215.22330.0），未运行".to_string(),
             },
             installation: InstallationInfo {
-                profile: "both".to_string(),
+                profile: InstallationProfile::Both,
                 cli_installed: true,
                 selected_cli: Some(SelectedCliReport {
                     source: "daemon-managed".to_string(),
@@ -1329,7 +1226,7 @@ mod tests {
     fn cli_only_status() -> CompanionStatus {
         let mut status = sample_status();
         status.installation = InstallationInfo {
-            profile: "cli-only".to_string(),
+            profile: InstallationProfile::CliOnly,
             cli_installed: true,
             selected_cli: Some(SelectedCliReport {
                 source: "cli".to_string(),
@@ -1360,7 +1257,7 @@ mod tests {
     fn desktop_only_status() -> CompanionStatus {
         let mut status = sample_status();
         status.installation = InstallationInfo {
-            profile: "desktop-only".to_string(),
+            profile: InstallationProfile::DesktopOnly,
             cli_installed: false,
             selected_cli: Some(SelectedCliReport {
                 source: "desktop-bundle".to_string(),
@@ -1505,7 +1402,7 @@ mod tests {
     fn neither_installed_fails_with_both_remedies() {
         let mut status = sample_status();
         status.installation = InstallationInfo {
-            profile: "none".to_string(),
+            profile: InstallationProfile::None,
             cli_installed: false,
             selected_cli: None,
         };
