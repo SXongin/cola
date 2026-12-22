@@ -117,9 +117,7 @@ pub(crate) async fn run(config: Option<&str>, interval: Duration) -> anyhow::Res
                      shared Codex daemon running"
                 );
                 let layout = StateLayout::default();
-                if let Err(error) = stop_supervisor_owned_helpers(&layout) {
-                    tracing::warn!("companion supervisor cleanup failed: {error}");
-                }
+                stop_supervisor_owned_helpers(&layout);
                 drop(lock);
                 return Ok(());
             }
@@ -168,29 +166,37 @@ impl ShutdownSignals {
     }
 }
 
-/// Stop only processes this supervisor spawned: a cola that already holds the
-/// singleton lock, a startup-window pid, the bridge, and any other marked
-/// helper. The shared Codex daemon is explicitly not touched.
-fn stop_supervisor_owned_helpers(layout: &StateLayout) -> anyhow::Result<()> {
+/// Stop the companion-owned cola/bridge/helpers (including a runnable recorded
+/// by a crashed predecessor and adopted by this supervisor). Each stop is
+/// best-effort so one unkillable process cannot leave the others running; the
+/// shared Codex daemon is explicitly not touched.
+fn stop_supervisor_owned_helpers(layout: &StateLayout) {
     let supervisor = std::process::id() as i32;
     if let crate::LockState::Held(pid) = crate::lock_state()
         && pid != supervisor
         && platform::is_companion_spawned(pid)
+        && let Err(error) = stop_pid(pid, "companion 启动的 cola")
     {
-        stop_pid(pid, "companion 启动的 cola")?;
+        tracing::warn!("could not stop companion-spawned cola (PID {pid}): {error}");
     }
-    if let Some(pid) = stop_spawned_cola(layout)? {
-        tracing::info!("stopped companion-spawned cola (PID {pid})");
+    match stop_spawned_cola(layout) {
+        Ok(Some(pid)) => tracing::info!("stopped companion-spawned cola (PID {pid})"),
+        Ok(None) => {}
+        Err(error) => tracing::warn!("could not reap companion-cola pid file: {error}"),
     }
-    if let Some(pid) = stop_bridge(layout)? {
-        tracing::info!("stopped companion bridge (PID {pid})");
+    match stop_bridge(layout) {
+        Ok(Some(pid)) => tracing::info!("stopped companion bridge (PID {pid})"),
+        Ok(None) => {}
+        Err(error) => tracing::warn!("could not stop companion bridge: {error}"),
     }
     for pid in platform::marked_helper_pids(Some(supervisor)) {
-        if pid != supervisor && crate::process::alive(pid) {
-            stop_pid(pid, "companion helper")?;
+        if pid != supervisor
+            && crate::process::alive(pid)
+            && let Err(error) = stop_pid(pid, "companion helper")
+        {
+            tracing::warn!("could not stop companion helper (PID {pid}): {error}");
         }
     }
-    Ok(())
 }
 
 /// One forced pass for `cola companion repair`.
