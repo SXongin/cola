@@ -627,7 +627,7 @@ fn client_report_shell(environment: &Environment, endpoint: String) -> ClientRep
         surface_source: None,
         capabilities: Vec::new(),
         user_clients: Vec::new(),
-        client_binary: discovery::which_client(&environment.cli).map(|path| path.display().to_string()),
+        client_binary: discovery::selected_cli(environment, None).map(|(_, path)| path.display().to_string()),
     }
 }
 
@@ -1658,6 +1658,7 @@ mod tests {
                 version_timeout: Duration::from_secs(15),
                 start_timeout: Duration::from_secs(15),
                 socket_ready_timeout: Duration::from_millis(500),
+                desktop: crate::codex::installation::DesktopInstallation::default(),
             };
             Self {
                 root,
@@ -3621,6 +3622,7 @@ mod tests {
                 version_timeout: Duration::from_secs(10),
                 start_timeout: Duration::from_secs(10),
                 socket_ready_timeout: Duration::from_secs(2),
+                desktop: crate::codex::installation::DesktopInstallation::default(),
             },
             Box::new(ManagedProbe),
         );

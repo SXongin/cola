@@ -3,6 +3,10 @@
 
 use serde::Serialize;
 
+use crate::codex::discovery;
+use crate::codex::installation::{
+    self, CliSource, DesktopInstallation, InstallationInfo, InstallationProfile, SelectedCliReport,
+};
 use crate::config::{self, ClientKind, Config};
 use crate::status::Check;
 
@@ -26,6 +30,7 @@ pub(crate) struct CompanionStatus {
     pub bridge: ComponentInfo,
     pub cola: ComponentInfo,
     pub desktop: DesktopInfo,
+    pub installation: InstallationInfo,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +74,12 @@ pub(crate) struct DaemonInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct DesktopInfo {
+    pub installed: bool,
+    pub package_version: Option<String>,
+    pub bundle_path: Option<String>,
+    pub bundle_version: Option<String>,
+    pub runtime_error: Option<String>,
+    pub query_error: Option<String>,
     pub processes: Vec<DesktopProcess>,
     pub embedded: Vec<EmbeddedChild>,
     pub connections: Option<Vec<i32>>,
@@ -87,53 +98,28 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
         Ok(mode) => (mode, None),
         Err(error) => (Mode::Shared, Some(error.to_string())),
     };
-    let action = platform::env_action(mode, port);
-    let env = if let Some(error) = &mode_error {
-        EnvStatus {
-            key: None,
-            expected: None,
-            actual: None,
-            applied: None,
-            state: "unsupported".to_string(),
-            detail: format!("companion 状态文件不可用：{error}"),
-        }
-    } else {
-        let observation = platform::read_managed_env(&action);
-        env_status(mode, &action, observation)
-    };
-    let pid = super::running_supervisor_pid();
+    let desktop_install = installation::detect_desktop();
+    let environment = discovery::Environment::from_env().ok();
+    let cli_installed = environment
+        .as_ref()
+        .map(installation::cli_installed)
+        .unwrap_or_else(|| discovery::which_client(std::path::Path::new("codex")).is_some());
+    let profile = InstallationProfile::from_installed(desktop_install.installed, cli_installed);
+    let env = gather_env(mode, port, profile, mode_error.as_deref());
     let supervisor = SupervisorInfo {
         registered: crate::autostart::is_registered(),
         binary: crate::autostart::supervisor_binary_path().map(|path| path.display().to_string()),
-        pid,
+        pid: super::running_supervisor_pid(),
     };
-    let daemon = daemon_info().await;
-    let exposed = platform::exposes_beyond_loopback(port);
-    let (bridge_state, bridge_detail) = match platform::bridge_listener(port, &layout.companion_bridge_pid())
-    {
-        platform::BridgeListener::Absent => ("down", format!("127.0.0.1:{port} 未监听")),
-        platform::BridgeListener::Owned(_) if exposed == Some(true) => {
-            ("exposed", format!("端口 {port} 还监听在非环回地址（不应发生）"))
-        }
-        platform::BridgeListener::Owned(_) => ("listening", bridge_detail(port, true, exposed)),
-        platform::BridgeListener::Foreign(detail) => (
-            "foreign",
-            format!("端口 {port} 已被其他进程占用（{detail}），不是 companion bridge"),
-        ),
+    let (daemon, daemon_reported) = daemon_info(environment.as_ref()).await;
+    let installation_info = InstallationInfo {
+        profile: profile.as_str().to_string(),
+        cli_installed,
+        selected_cli: gather_selected_cli(environment.as_ref(), daemon_reported.as_ref()),
     };
-    let bridge = ComponentInfo {
-        state: bridge_state.to_string(),
-        detail: bridge_detail,
-    };
+    let bridge = gather_bridge(port, &layout, profile);
     let cola = cola_info(crate::lock_state());
-    let topology = platform::desktop_topology(port);
-    let desktop = DesktopInfo {
-        detail: desktop_detail(mode, &topology, port),
-        processes: topology.processes,
-        embedded: topology.embedded,
-        connections: topology.connections,
-        attached: topology.attached,
-    };
+    let desktop = gather_desktop(mode, port, &desktop_install, profile);
     CompanionStatus {
         version: crate::version::display_version(),
         mode: if mode_error.is_some() {
@@ -141,7 +127,7 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
         } else {
             mode.as_str().to_string()
         },
-        mode_error: mode_error.clone(),
+        mode_error,
         bridge_url: bridge::shared_url(port),
         log_path: layout.companion_log().display().to_string(),
         config_path: config_path.map(|path| path.display().to_string()),
@@ -153,6 +139,107 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
         bridge,
         cola,
         desktop,
+        installation: installation_info,
+    }
+}
+
+fn gather_env(mode: Mode, port: u16, profile: InstallationProfile, mode_error: Option<&str>) -> EnvStatus {
+    if let Some(error) = mode_error {
+        return EnvStatus {
+            key: None,
+            expected: None,
+            actual: None,
+            applied: None,
+            state: "unsupported".to_string(),
+            detail: format!("companion 状态文件不可用：{error}"),
+        };
+    }
+    if !profile.uses_desktop() {
+        return EnvStatus {
+            key: None,
+            expected: None,
+            actual: None,
+            applied: None,
+            state: "skipped".to_string(),
+            detail: format!("{} 画像不管理 Desktop 传输环境变量", profile.as_str()),
+        };
+    }
+    let action = platform::env_action(mode, port);
+    let observation = platform::read_managed_env(&action);
+    env_status(mode, &action, observation)
+}
+
+fn gather_bridge(
+    port: u16,
+    layout: &crate::state::StateLayout,
+    profile: InstallationProfile,
+) -> ComponentInfo {
+    if !profile.uses_desktop() {
+        return ComponentInfo {
+            state: "skipped".to_string(),
+            detail: format!("{} 画像不使用 Desktop bridge", profile.as_str()),
+        };
+    }
+    let exposed = platform::exposes_beyond_loopback(port);
+    let (state, detail) = match platform::bridge_listener(port, &layout.companion_bridge_pid()) {
+        platform::BridgeListener::Absent => ("down", format!("127.0.0.1:{port} 未监听")),
+        platform::BridgeListener::Owned(_) if exposed == Some(true) => {
+            ("exposed", format!("端口 {port} 还监听在非环回地址（不应发生）"))
+        }
+        platform::BridgeListener::Owned(_) => ("listening", bridge_detail(port, true, exposed)),
+        platform::BridgeListener::Foreign(detail) => (
+            "foreign",
+            format!("端口 {port} 已被其他进程占用（{detail}），不是 companion bridge"),
+        ),
+    };
+    ComponentInfo {
+        state: state.to_string(),
+        detail,
+    }
+}
+
+fn gather_selected_cli(
+    environment: Option<&discovery::Environment>,
+    daemon_reported: Option<&discovery::DaemonInfo>,
+) -> Option<SelectedCliReport> {
+    environment
+        .and_then(|environment| discovery::selected_cli(environment, daemon_reported))
+        .map(|(source, path)| selected_cli_report(source, path))
+}
+
+fn gather_desktop(
+    mode: Mode,
+    port: u16,
+    desktop_install: &DesktopInstallation,
+    profile: InstallationProfile,
+) -> DesktopInfo {
+    let topology = platform::desktop_topology(port);
+    let bundle_path = desktop_install
+        .bundled_binary
+        .as_ref()
+        .or(desktop_install.bundled_path.as_ref())
+        .map(|path| path.display().to_string());
+    DesktopInfo {
+        installed: desktop_install.installed,
+        package_version: desktop_install.package_version.clone(),
+        bundle_path,
+        bundle_version: desktop_install.bundled_version.clone(),
+        runtime_error: desktop_install.runtime_error.clone(),
+        query_error: desktop_install.query_error.clone(),
+        detail: desktop_detail(mode, &topology, port, desktop_install, profile),
+        processes: topology.processes,
+        embedded: topology.embedded,
+        connections: topology.connections,
+        attached: topology.attached,
+    }
+}
+
+fn selected_cli_report(source: CliSource, path: std::path::PathBuf) -> SelectedCliReport {
+    let version = installation::cli_version(&path);
+    SelectedCliReport {
+        source: source.as_str().to_string(),
+        path: path.display().to_string(),
+        version,
     }
 }
 
@@ -259,23 +346,30 @@ pub(crate) fn env_status(mode: Mode, action: &EnvAction, observation: EnvObserva
     }
 }
 
-async fn daemon_info() -> DaemonInfo {
-    let environment = match crate::codex::discovery::Environment::from_env() {
-        Ok(environment) => environment,
-        Err(error) => {
-            return DaemonInfo {
+async fn daemon_info(
+    environment: Option<&discovery::Environment>,
+) -> (DaemonInfo, Option<discovery::DaemonInfo>) {
+    let Some(environment) = environment else {
+        let error = discovery::Environment::from_env()
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "cannot resolve Codex environment".to_string());
+        return (
+            DaemonInfo {
                 state: "error".to_string(),
-                detail: error.to_string(),
+                detail: error,
                 socket: None,
                 app_server_version: None,
                 managed_codex_version: None,
-            };
-        }
+            },
+            None,
+        );
     };
     let socket = environment.socket().display().to_string();
-    match crate::codex::discovery::discover(&environment).await {
+    match discovery::discover(environment).await {
         Ok(discovery) => match discovery.daemon {
-            crate::codex::discovery::DaemonState::Running(daemon) => {
+            discovery::DaemonState::Running(daemon) => {
+                let reported = daemon.info.clone();
                 let info = daemon.info.as_ref();
                 let app_server_version = info.and_then(|info| info.app_server_version.clone());
                 let managed_codex_version = info.and_then(|info| info.managed_codex_version.clone());
@@ -283,29 +377,38 @@ async fn daemon_info() -> DaemonInfo {
                 if let Some(version) = &app_server_version {
                     detail.push_str(&format!("（app-server {version}）"));
                 }
-                DaemonInfo {
-                    state: "running".to_string(),
-                    detail,
-                    socket: Some(daemon.socket.display().to_string()),
-                    app_server_version,
-                    managed_codex_version,
-                }
+                (
+                    DaemonInfo {
+                        state: "running".to_string(),
+                        detail,
+                        socket: Some(daemon.socket.display().to_string()),
+                        app_server_version,
+                        managed_codex_version,
+                    },
+                    reported,
+                )
             }
-            crate::codex::discovery::DaemonState::Absent { evidence } => DaemonInfo {
-                state: "absent".to_string(),
-                detail: evidence,
+            discovery::DaemonState::Absent { evidence } => (
+                DaemonInfo {
+                    state: "absent".to_string(),
+                    detail: evidence,
+                    socket: Some(socket),
+                    app_server_version: None,
+                    managed_codex_version: None,
+                },
+                None,
+            ),
+        },
+        Err(error) => (
+            DaemonInfo {
+                state: "error".to_string(),
+                detail: error.to_string(),
                 socket: Some(socket),
                 app_server_version: None,
                 managed_codex_version: None,
             },
-        },
-        Err(error) => DaemonInfo {
-            state: "error".to_string(),
-            detail: error.to_string(),
-            socket: Some(socket),
-            app_server_version: None,
-            managed_codex_version: None,
-        },
+            None,
+        ),
     }
 }
 
@@ -345,15 +448,38 @@ fn cola_info(lock: crate::LockState) -> ComponentInfo {
     }
 }
 
-pub(crate) fn desktop_detail(mode: Mode, topology: &DesktopTopology, port: u16) -> String {
+pub(crate) fn desktop_detail(
+    mode: Mode,
+    topology: &DesktopTopology,
+    port: u16,
+    desktop: &DesktopInstallation,
+    profile: InstallationProfile,
+) -> String {
+    if !desktop.installed
+        && let Some(error) = &desktop.query_error
+    {
+        return format!("无法确认 ChatGPT Desktop 安装状态：{error}");
+    }
+    if !profile.uses_desktop() && !desktop.installed {
+        return format!(
+            "ChatGPT Desktop 未安装（{} 画像，不使用 Desktop）",
+            profile.as_str()
+        );
+    }
     let running = !topology.processes.is_empty();
     let embedded: Vec<String> = topology
         .embedded
         .iter()
         .map(|child| format!("PID {}", child.pid))
         .collect();
+    if !desktop.installed {
+        return "ChatGPT Desktop 未安装".to_string();
+    }
     if !running {
-        return "ChatGPT Desktop 未运行".to_string();
+        return match &desktop.package_version {
+            Some(version) => format!("ChatGPT Desktop 已安装（版本 {version}），未运行"),
+            None => "ChatGPT Desktop 已安装，未运行".to_string(),
+        };
     }
     let pids = topology
         .processes
@@ -394,7 +520,14 @@ pub(crate) fn desktop_detail(mode: Mode, topology: &DesktopTopology, port: u16) 
 pub(crate) fn render_status(status: &CompanionStatus) -> String {
     let mut out = String::new();
     out.push_str(&format!("cola companion — {}\n", status.version));
-    out.push_str(&format!("模式: {} → {}\n", status.mode, status.bridge_url));
+    if profile_uses_desktop(status) {
+        out.push_str(&format!("模式: {} → {}\n", status.mode, status.bridge_url));
+    } else {
+        out.push_str(&format!(
+            "模式: {}（{} 画像不使用 Desktop 传输）\n",
+            status.mode, status.installation.profile
+        ));
+    }
     if let Some(error) = &status.mode_error {
         out.push_str(&format!("状态文件错误: {error}\n"));
     }
@@ -413,6 +546,8 @@ pub(crate) fn render_status(status: &CompanionStatus) -> String {
             _ => "未知".to_string(),
         }
     ));
+    out.push_str(&format!("安装画像: {}\n", status.installation.profile));
+    out.push_str(&format!("Codex CLI: {}\n", selected_cli_line(status)));
     out.push_str(&format!(
         "Supervisor: {}\n",
         match (status.supervisor.pid, status.supervisor.registered) {
@@ -436,8 +571,49 @@ pub(crate) fn render_status(status: &CompanionStatus) -> String {
         component_line(&status.cola.state, &status.cola.detail)
     ));
     out.push_str(&format!("Desktop: {}\n", status.desktop.detail));
+    out.push_str(&format!("Desktop bundle: {}\n", desktop_bundle_line(status)));
     out.push_str(&format!("日志: {}\n", status.log_path));
     out
+}
+
+fn selected_cli_line(status: &CompanionStatus) -> String {
+    match &status.installation.selected_cli {
+        Some(selected) => format!(
+            "✅ {} — {}{}",
+            selected.source,
+            selected.path,
+            selected
+                .version
+                .as_ref()
+                .map(|version| format!("（{version}）"))
+                .unwrap_or_else(|| "（版本未知）".to_string())
+        ),
+        None => "❌ 未找到可执行的 Codex CLI 或 Desktop 内置 runtime".to_string(),
+    }
+}
+
+fn desktop_bundle_line(status: &CompanionStatus) -> String {
+    if !status.desktop.installed {
+        return match &status.desktop.query_error {
+            Some(error) => format!("⚠️ 无法确认 ChatGPT Desktop 安装状态：{error}"),
+            None => "未安装".to_string(),
+        };
+    }
+    if let Some(version) = &status.desktop.bundle_version {
+        let path = status.desktop.bundle_path.as_deref().unwrap_or("<unknown>");
+        let drift = status
+            .daemon
+            .app_server_version
+            .as_deref()
+            .filter(|server| *server != version)
+            .map(|server| format!("（与 daemon app-server {server} 不一致）"))
+            .unwrap_or_default();
+        return format!("✅ {path}（{version}）{drift}");
+    }
+    match &status.desktop.runtime_error {
+        Some(error) => format!("❌ {error}"),
+        None => "版本未知".to_string(),
+    }
 }
 
 fn env_line(env: &EnvStatus) -> String {
@@ -454,6 +630,7 @@ fn component_line(state: &str, detail: &str) -> String {
     let mark = match state {
         "running" | "listening" => "✅",
         "absent" | "down" => "✗",
+        "skipped" => "ℹ️",
         _ => "❌",
     };
     format!("{mark} {detail}")
@@ -477,6 +654,7 @@ pub(crate) fn doctor_json(checks: &[Check]) -> serde_json::Value {
 pub(crate) fn doctor_checks(status: &CompanionStatus) -> Vec<Check> {
     vec![
         config_check(status),
+        installation_check(status),
         mode_check(status),
         supervisor_check(status),
         daemon_check(status),
@@ -505,6 +683,120 @@ fn config_check(status: &CompanionStatus) -> Check {
     }
 }
 
+fn installation_check(status: &CompanionStatus) -> Check {
+    if !status.client.codex {
+        return Check::pass("Codex 安装画像", "当前客户端不是 Codex，跳过安装画像");
+    }
+    match status.installation.profile.as_str() {
+        "none" => installation_check_none(status),
+        "desktop-only" => installation_check_desktop_only(status),
+        "both" => installation_check_both(status),
+        _ => installation_check_cli_only(status),
+    }
+}
+
+fn installation_check_none(status: &CompanionStatus) -> Check {
+    let extra = status
+        .desktop
+        .query_error
+        .as_deref()
+        .map(|error| format!("（且无法确认 ChatGPT Desktop 安装状态：{error}）"))
+        .unwrap_or_default();
+    Check::fail(
+        "Codex 安装画像",
+        format!(
+            "未检测到 Codex CLI 或 ChatGPT Desktop{extra}——安装 Codex CLI 并加入 PATH，或安装 ChatGPT Desktop"
+        ),
+    )
+}
+
+fn installation_check_desktop_only(status: &CompanionStatus) -> Check {
+    if let Some(error) = &status.desktop.runtime_error {
+        return Check::fail(
+            "Codex 安装画像",
+            format!(
+                "Desktop-only：ChatGPT Desktop 已安装，但内置 Codex runtime 不可用：{error}；安装独立 Codex CLI 到 PATH，或修复/重装 ChatGPT Desktop"
+            ),
+        );
+    }
+    if let Some(error) = &status.desktop.query_error {
+        return Check::fail(
+            "Codex 安装画像",
+            format!("无法确认 ChatGPT Desktop 安装状态：{error}；检查 Appx 包状态后重试"),
+        );
+    }
+    if status.installation.selected_cli.is_none() {
+        return Check::fail(
+            "Codex 安装画像",
+            "Desktop-only：未找到可执行的 ChatGPT Desktop 内置 Codex runtime",
+        );
+    }
+    Check::pass(
+        "Codex 安装画像",
+        format!(
+            "Desktop-only：{}；ChatGPT Desktop 内置 Codex runtime {}（{}）",
+            selected_cli_line(status),
+            status.desktop.bundle_path.as_deref().unwrap_or("<unknown>"),
+            status.desktop.bundle_version.as_deref().unwrap_or("版本未知")
+        ),
+    )
+}
+
+fn installation_check_both(status: &CompanionStatus) -> Check {
+    if status.installation.selected_cli.is_none() {
+        return Check::fail(
+            "Codex 安装画像",
+            "Both：未找到可执行的 Codex CLI 或 Desktop 内置 runtime",
+        );
+    }
+    let selected = selected_cli_line(status);
+    match (&status.desktop.runtime_error, &status.desktop.query_error) {
+        (Some(error), _) => Check::warn(
+            "Codex 安装画像",
+            format!(
+                "Both：{selected}；ChatGPT Desktop 已安装但内置 Codex runtime 不可用：{error}；不会静默切换到内置 runtime"
+            ),
+        ),
+        (_, Some(error)) => Check::warn(
+            "Codex 安装画像",
+            format!("Both：{selected}；无法复核 ChatGPT Desktop 内置 runtime：{error}"),
+        ),
+        _ => Check::pass(
+            "Codex 安装画像",
+            format!(
+                "Both：{selected}；ChatGPT Desktop 内置 runtime {}（{}）",
+                status.desktop.bundle_path.as_deref().unwrap_or("<unknown>"),
+                status.desktop.bundle_version.as_deref().unwrap_or("版本未知")
+            ),
+        ),
+    }
+}
+
+fn installation_check_cli_only(status: &CompanionStatus) -> Check {
+    if status.installation.selected_cli.is_none() {
+        return Check::fail(
+            "Codex 安装画像",
+            "CLI-only：未找到可执行的 Codex CLI——把 `codex` 放到 PATH 或修复安装后重试",
+        );
+    }
+    if let Some(error) = &status.desktop.query_error {
+        return Check::warn(
+            "Codex 安装画像",
+            format!(
+                "CLI-only：{}；无法确认 ChatGPT Desktop 是否安装：{error}",
+                selected_cli_line(status)
+            ),
+        );
+    }
+    Check::pass(
+        "Codex 安装画像",
+        format!(
+            "CLI-only：{}；未安装 ChatGPT Desktop（不需要 Desktop/bridge/Desktop 环境变量）",
+            selected_cli_line(status)
+        ),
+    )
+}
+
 fn mode_check(status: &CompanionStatus) -> Check {
     if let Some(error) = &status.mode_error {
         return Check::fail(
@@ -514,6 +806,12 @@ fn mode_check(status: &CompanionStatus) -> Check {
     }
     if !status.client.codex {
         return Check::pass("Companion 模式", "当前客户端不是 Codex，跳过 Desktop 传输模式");
+    }
+    if !profile_uses_desktop(status) {
+        return Check::pass(
+            "Companion 模式",
+            format!("{} 画像不管理 Desktop 传输模式", status.installation.profile),
+        );
     }
     match status.env.state.as_str() {
         "applied" => Check::pass(
@@ -538,6 +836,10 @@ fn mode_check(status: &CompanionStatus) -> Check {
     }
 }
 
+fn profile_uses_desktop(status: &CompanionStatus) -> bool {
+    matches!(status.installation.profile.as_str(), "desktop-only" | "both")
+}
+
 fn supervisor_check(status: &CompanionStatus) -> Check {
     match (status.supervisor.pid, status.supervisor.registered) {
         (Some(pid), _) => Check::pass("Companion Supervisor", format!("运行中 (PID {pid})")),
@@ -560,19 +862,33 @@ fn daemon_check(status: &CompanionStatus) -> Check {
     if !status.client.codex {
         return Check::pass("Codex daemon", "当前客户端不是 Codex，跳过 daemon 生命周期");
     }
+    let remedy = daemon_remedy(status);
     match status.daemon.state.as_str() {
         "running" => Check::pass("Codex daemon", status.daemon.detail.clone()),
         "absent" => Check::fail(
             "Codex daemon",
-            format!(
-                "未运行：{}；运行 `codex app-server daemon start`（或把 `start_server` 设为 auto 后运行 `cola companion repair`）",
-                status.daemon.detail
+            format!("未运行：{}；{remedy}", status.daemon.detail),
+        ),
+        _ => Check::fail("Codex daemon", format!("{}；{remedy}", status.daemon.detail)),
+    }
+}
+
+fn daemon_remedy(status: &CompanionStatus) -> String {
+    match status.installation.profile.as_str() {
+        "desktop-only" => match &status.desktop.runtime_error {
+            Some(error) => format!(
+                "{error}；修复 ChatGPT Desktop 内置 runtime，或安装独立 Codex CLI 到 PATH"
             ),
-        ),
-        _ => Check::fail(
-            "Codex daemon",
-            format!("{}；检查 CODEX_HOME 与 `codex` 可执行文件", status.daemon.detail),
-        ),
+            None => {
+                "把 `start_server` 设为 auto 后运行 `cola companion repair`（使用 ChatGPT Desktop 内置 Codex runtime）"
+                    .to_string()
+            }
+        },
+        "both" => "运行 `cola companion repair`（或 `codex app-server daemon start`）".to_string(),
+        "none" => "安装 Codex CLI 并加入 PATH，或安装 ChatGPT Desktop".to_string(),
+        _ => {
+            "运行 `codex app-server daemon start`（或把 `start_server` 设为 auto 后运行 `cola companion repair`）".to_string()
+        }
     }
 }
 
@@ -583,33 +899,94 @@ fn version_check(status: &CompanionStatus) -> Check {
     if status.daemon.state != "running" {
         return Check::warn(
             "Codex 版本",
-            "daemon 未运行，无法核对 app-server 与 managed binary 版本",
+            "daemon 未运行，无法核对 app-server、选中 CLI 与 Desktop bundle 版本",
         );
     }
-    match (
-        &status.daemon.app_server_version,
-        &status.daemon.managed_codex_version,
-    ) {
-        (Some(server), Some(managed)) if server == managed => Check::pass(
-            "Codex 版本",
-            format!("app-server {server} 与 managed binary {managed} 一致"),
+    let server = status.daemon.app_server_version.as_deref();
+    let managed = status.daemon.managed_codex_version.as_deref();
+    let mut summary = Vec::new();
+    let mut issues = Vec::new();
+    match (server, managed) {
+        (Some(server), Some(managed)) => {
+            summary.push(format!("daemon app-server {server}"));
+            summary.push(format!("managed binary {managed}"));
+            if server != managed {
+                issues.push(format!(
+                    "daemon 报告 app-server {server}，managed binary 为 {managed}"
+                ));
+            }
+        }
+        (Some(server), None) => {
+            summary.push(format!("daemon app-server {server}"));
+            issues.push("daemon 版本报告缺少 managedCodexVersion，无法核对协议兼容性".to_string());
+        }
+        (None, Some(managed)) => {
+            summary.push(format!("managed binary {managed}"));
+            issues.push("daemon 版本报告缺少 appServerVersion，无法核对协议兼容性".to_string());
+        }
+        (None, None) => issues.push(
+            "daemon 版本报告缺少 appServerVersion 或 managedCodexVersion，无法核对协议兼容性".to_string(),
         ),
-        (Some(server), Some(managed)) => Check::warn(
-            "Codex 版本",
-            format!(
-                "daemon 报告 app-server {server}，managed binary 为 {managed}——重启/更新 Codex 使两者一致"
-            ),
-        ),
-        _ => Check::warn(
-            "Codex 版本",
-            "daemon 版本报告缺少 appServerVersion 或 managedCodexVersion，无法核对协议兼容性",
-        ),
+    }
+    if let Some(selected) = &status.installation.selected_cli {
+        let version = selected.version.as_deref().unwrap_or("版本未知");
+        summary.push(format!(
+            "选中 CLI {}（{}）{version}",
+            selected.source, selected.path
+        ));
+        if let (Some(server), Some(version)) = (server, selected.version.as_deref())
+            && version != server
+        {
+            issues.push(format!(
+                "选中 CLI {} 版本 {version} 与 daemon app-server {server} 不一致",
+                selected.path
+            ));
+        }
+    }
+    if status.desktop.installed {
+        match &status.desktop.bundle_version {
+            Some(bundle) => {
+                summary.push(format!("Desktop bundle {bundle}"));
+                if let Some(server) = server
+                    && bundle != server
+                {
+                    issues.push(format!(
+                        "Desktop bundle 版本 {bundle} 与 daemon app-server {server} 不一致"
+                    ));
+                }
+            }
+            None => {
+                issues.push(
+                    status
+                        .desktop
+                        .runtime_error
+                        .clone()
+                        .unwrap_or_else(|| "无法读取 Desktop bundle 版本".to_string()),
+                );
+            }
+        }
+    }
+    if issues.is_empty() {
+        Check::pass("Codex 版本", format!("{} 一致", summary.join("；")))
+    } else {
+        let detail = if summary.is_empty() {
+            issues.join("；")
+        } else {
+            format!("{}；{}", issues.join("；"), summary.join("；"))
+        };
+        Check::warn("Codex 版本", format!("{detail}——重启/更新 Codex 使版本一致"))
     }
 }
 
 fn bridge_check(status: &CompanionStatus) -> Check {
     if !status.client.codex {
         return Check::pass("Companion bridge", "当前客户端不是 Codex，跳过 bridge 生命周期");
+    }
+    if !profile_uses_desktop(status) {
+        return Check::pass(
+            "Companion bridge",
+            format!("{} 画像不使用 Desktop bridge", status.installation.profile),
+        );
     }
     match status.bridge.state.as_str() {
         "listening" => Check::pass("Companion bridge", status.bridge.detail.clone()),
@@ -655,6 +1032,15 @@ fn desktop_check(status: &CompanionStatus) -> Check {
     if !status.client.codex {
         return Check::pass("ChatGPT Desktop", "当前客户端不是 Codex，跳过 Desktop 拓扑");
     }
+    if !profile_uses_desktop(status) {
+        return Check::pass(
+            "ChatGPT Desktop",
+            format!(
+                "{}（{} 画像不需要 Desktop 拓扑）",
+                status.desktop.detail, status.installation.profile
+            ),
+        );
+    }
     let standalone = status.mode == Mode::Standalone.as_str();
     if standalone {
         if status.desktop.attached == Some(true) {
@@ -687,8 +1073,8 @@ fn desktop_check(status: &CompanionStatus) -> Check {
         return Check::pass(
             "ChatGPT Desktop",
             format!(
-                "未运行；打开后通过 {} 连接共享 daemon（共享模式）",
-                status.bridge_url
+                "{}；打开后通过 {} 连接共享 daemon（共享模式）",
+                status.desktop.detail, status.bridge_url
             ),
         );
     }
@@ -739,7 +1125,7 @@ mod tests {
             },
             daemon: DaemonInfo {
                 state: "running".to_string(),
-                detail: "运行中".to_string(),
+                detail: "运行中（app-server 0.179.0）".to_string(),
                 socket: Some("/home/u/.codex/app-server-control/app-server-control.sock".to_string()),
                 app_server_version: Some("0.179.0".to_string()),
                 managed_codex_version: Some("0.179.0".to_string()),
@@ -753,11 +1139,26 @@ mod tests {
                 detail: "运行中 (PID 43)".to_string(),
             },
             desktop: DesktopInfo {
+                installed: true,
+                package_version: Some("26.1215.22330.0".to_string()),
+                bundle_path: Some(r"C:\Apps\OpenAI.Codex\app\resources\codex.exe".to_string()),
+                bundle_version: Some("0.179.0".to_string()),
+                runtime_error: None,
+                query_error: None,
                 processes: Vec::new(),
                 embedded: Vec::new(),
                 connections: Some(Vec::new()),
                 attached: None,
-                detail: "ChatGPT Desktop 未运行".to_string(),
+                detail: "ChatGPT Desktop 已安装（版本 26.1215.22330.0），未运行".to_string(),
+            },
+            installation: InstallationInfo {
+                profile: "both".to_string(),
+                cli_installed: true,
+                selected_cli: Some(SelectedCliReport {
+                    source: "daemon-managed".to_string(),
+                    path: "/home/u/.codex/packages/app-server-daemon/current/bin/codex".to_string(),
+                    version: Some("0.179.0".to_string()),
+                }),
             },
         }
     }
@@ -930,5 +1331,242 @@ mod tests {
         assert_eq!(check(&checks, "Codex daemon").status, CheckStatus::Pass);
         assert_eq!(check(&checks, "Companion bridge").status, CheckStatus::Pass);
         assert_eq!(check(&checks, "ChatGPT Desktop").status, CheckStatus::Pass);
+    }
+    fn cli_only_status() -> CompanionStatus {
+        let mut status = sample_status();
+        status.installation = InstallationInfo {
+            profile: "cli-only".to_string(),
+            cli_installed: true,
+            selected_cli: Some(SelectedCliReport {
+                source: "cli".to_string(),
+                path: "/usr/bin/codex".to_string(),
+                version: Some("0.179.0".to_string()),
+            }),
+        };
+        status.desktop.installed = false;
+        status.desktop.package_version = None;
+        status.desktop.bundle_path = None;
+        status.desktop.bundle_version = None;
+        status.desktop.detail = "ChatGPT Desktop 未安装（cli-only 画像，不使用 Desktop）".to_string();
+        status.bridge = ComponentInfo {
+            state: "skipped".to_string(),
+            detail: "cli-only 画像不使用 Desktop bridge".to_string(),
+        };
+        status.env = EnvStatus {
+            key: None,
+            expected: None,
+            actual: None,
+            applied: None,
+            state: "skipped".to_string(),
+            detail: "cli-only 画像不管理 Desktop 传输环境变量".to_string(),
+        };
+        status
+    }
+
+    fn desktop_only_status() -> CompanionStatus {
+        let mut status = sample_status();
+        status.installation = InstallationInfo {
+            profile: "desktop-only".to_string(),
+            cli_installed: false,
+            selected_cli: Some(SelectedCliReport {
+                source: "desktop-bundle".to_string(),
+                path: r"C:\Apps\OpenAI.Codex\app\resources\codex.exe".to_string(),
+                version: Some("0.179.0".to_string()),
+            }),
+        };
+        status
+    }
+
+    #[test]
+    fn cli_only_profile_passes_without_desktop_bridge_or_env() {
+        let status = cli_only_status();
+        let checks = doctor_checks(&status);
+        assert!(
+            checks.iter().all(|check| check.status == CheckStatus::Pass),
+            "{checks:?}"
+        );
+        let installation = check(&checks, "Codex 安装画像");
+        assert!(
+            installation.detail.contains("CLI-only"),
+            "{}",
+            installation.detail
+        );
+        assert!(
+            installation.detail.contains("/usr/bin/codex"),
+            "{}",
+            installation.detail
+        );
+        let text = render_status(&status);
+        assert!(text.contains("安装画像: cli-only"), "{text}");
+        assert!(
+            text.contains("Codex CLI: ✅ cli — /usr/bin/codex（0.179.0）"),
+            "{text}"
+        );
+        assert!(text.contains("Desktop bundle: 未安装"), "{text}");
+    }
+
+    #[test]
+    fn desktop_only_profile_uses_the_bundled_runtime() {
+        let status = desktop_only_status();
+        let checks = doctor_checks(&status);
+        assert!(
+            checks.iter().all(|check| check.status == CheckStatus::Pass),
+            "{checks:?}"
+        );
+        let installation = check(&checks, "Codex 安装画像");
+        assert!(
+            installation.detail.contains("Desktop-only"),
+            "{}",
+            installation.detail
+        );
+        assert!(
+            installation.detail.contains("内置 Codex runtime"),
+            "{}",
+            installation.detail
+        );
+        let text = render_status(&status);
+        assert!(text.contains("安装画像: desktop-only"), "{text}");
+        assert!(text.contains("desktop-bundle"), "{text}");
+        assert!(text.contains("app-server 0.179.0"), "{text}");
+        assert!(text.contains("Desktop bundle: ✅"), "{text}");
+
+        let mut managed = status;
+        managed.installation.selected_cli = Some(SelectedCliReport {
+            source: "daemon-managed".to_string(),
+            path: r"C:\Apps\OpenAI.Codex\app\resources\codex.exe".to_string(),
+            version: Some("0.179.0".to_string()),
+        });
+        let checks = doctor_checks(&managed);
+        assert_eq!(
+            check(&checks, "Codex 安装画像").status,
+            CheckStatus::Pass,
+            "a Desktop-only daemon-managed runtime is still the bundled Desktop path"
+        );
+    }
+
+    #[test]
+    fn desktop_only_missing_bundle_fails_with_the_exact_runtime_path() {
+        let mut status = desktop_only_status();
+        let missing = r"C:\Apps\OpenAI.Codex\app\resources\codex.exe";
+        status.desktop.bundle_version = None;
+        status.desktop.runtime_error =
+            Some(format!("Desktop bundled Codex runtime is missing at `{missing}`"));
+        status.installation.selected_cli = None;
+        status.daemon = DaemonInfo {
+            state: "absent".to_string(),
+            detail: "no control socket".to_string(),
+            socket: Some("/home/u/.codex/app-server-control/app-server-control.sock".to_string()),
+            app_server_version: None,
+            managed_codex_version: None,
+        };
+        let checks = doctor_checks(&status);
+        let installation = check(&checks, "Codex 安装画像");
+        assert_eq!(installation.status, CheckStatus::Fail);
+        assert!(installation.detail.contains(missing), "{}", installation.detail);
+        assert!(
+            installation.detail.contains("内置 Codex runtime"),
+            "{}",
+            installation.detail
+        );
+        let daemon = check(&checks, "Codex daemon");
+        assert_eq!(daemon.status, CheckStatus::Fail);
+        assert!(daemon.detail.contains(missing), "{}", daemon.detail);
+        let text = render_status(&status);
+        assert!(text.contains(missing), "{text}");
+    }
+
+    #[test]
+    fn both_installed_reports_selected_cli_and_desktop_bundle_drift() {
+        let mut status = sample_status();
+        status.desktop.bundle_version = Some("0.178.0".to_string());
+        let checks = doctor_checks(&status);
+        let version = check(&checks, "Codex 版本");
+        assert_eq!(version.status, CheckStatus::Warn);
+        assert!(
+            version.detail.contains("Desktop bundle 版本 0.178.0"),
+            "{}",
+            version.detail
+        );
+        assert!(
+            version.detail.contains("daemon app-server 0.179.0"),
+            "{}",
+            version.detail
+        );
+        assert!(
+            version.detail.contains("daemon-managed")
+                && version.detail.contains("app-server-daemon/current/bin/codex"),
+            "{}",
+            version.detail
+        );
+        assert_eq!(check(&checks, "Codex 安装画像").status, CheckStatus::Pass);
+        let text = render_status(&status);
+        assert!(text.contains("Desktop bundle: ✅"), "{text}");
+        assert!(
+            text.contains("与 daemon app-server 0.179.0 不一致"),
+            "the status surfaces the mismatch: {text}"
+        );
+    }
+
+    #[test]
+    fn neither_installed_fails_with_both_remedies() {
+        let mut status = sample_status();
+        status.installation = InstallationInfo {
+            profile: "none".to_string(),
+            cli_installed: false,
+            selected_cli: None,
+        };
+        status.desktop.installed = false;
+        status.desktop.package_version = None;
+        status.desktop.bundle_path = None;
+        status.desktop.bundle_version = None;
+        status.desktop.detail = "ChatGPT Desktop 未安装（none 画像，不使用 Desktop）".to_string();
+        status.bridge.state = "skipped".to_string();
+        status.bridge.detail = "none 画像不使用 Desktop bridge".to_string();
+        let checks = doctor_checks(&status);
+        let installation = check(&checks, "Codex 安装画像");
+        assert_eq!(installation.status, CheckStatus::Fail);
+        assert!(
+            installation.detail.contains("Codex CLI") && installation.detail.contains("ChatGPT Desktop"),
+            "{}",
+            installation.detail
+        );
+        assert_eq!(check(&checks, "Companion bridge").status, CheckStatus::Pass);
+        assert_eq!(check(&checks, "ChatGPT Desktop").status, CheckStatus::Pass);
+        let text = render_status(&status);
+        assert!(text.contains("未找到可执行的 Codex CLI"), "{text}");
+    }
+
+    #[test]
+    fn desktop_detail_distinguishes_not_installed_from_installed_not_running() {
+        let topology = DesktopTopology {
+            processes: Vec::new(),
+            embedded: Vec::new(),
+            connections: None,
+            attached: None,
+        };
+        let not_installed = DesktopInstallation::default();
+        let detail = desktop_detail(
+            Mode::Shared,
+            &topology,
+            4500,
+            &not_installed,
+            InstallationProfile::None,
+        );
+        assert!(detail.contains("未安装"), "{detail}");
+        let installed = DesktopInstallation {
+            installed: true,
+            package_version: Some("26.1215.22330.0".to_string()),
+            ..DesktopInstallation::default()
+        };
+        let detail = desktop_detail(
+            Mode::Shared,
+            &topology,
+            4500,
+            &installed,
+            InstallationProfile::Both,
+        );
+        assert!(detail.contains("已安装"), "{detail}");
+        assert!(detail.contains("26.1215.22330.0"), "{detail}");
+        assert!(detail.contains("未运行"), "{detail}");
     }
 }

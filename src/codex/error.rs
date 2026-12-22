@@ -35,10 +35,10 @@ pub(crate) enum CodexError {
     Transport { context: String, detail: String },
 
     /// No usable `codex` binary was found to run `app-server proxy`. The
-    /// adapter's dial path resolves the binary in a fixed order (the daemon's
-    /// reported `managedCodexPath`, the managed package under `CODEX_HOME`,
-    /// then the configured CLI / `PATH`); this names every step it tried so a
-    /// misconfiguration is actionable rather than a bare spawn failure.
+    /// adapter's dial path resolves it from the daemon's `managedCodexPath`,
+    /// the package under `CODEX_HOME`, the CLI / `PATH`, or ChatGPT Desktop's
+    /// bundled runtime; this names every step so a misconfiguration is
+    /// actionable rather than a bare spawn failure.
     #[error("cannot find an executable codex binary to run `app-server proxy`; tried: {tried}")]
     ProxyBinary { tried: String },
 

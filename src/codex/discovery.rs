@@ -31,6 +31,7 @@ use serde::Deserialize;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use super::error::{CodexError, Result};
+use super::installation::{self, CliSource, DesktopInstallation};
 use super::preconditions::Preconditions;
 
 /// The daemon's control directory, relative to `CODEX_HOME`.
@@ -98,6 +99,9 @@ pub(crate) struct Environment {
     pub(crate) version_timeout: Duration,
     pub(crate) start_timeout: Duration,
     pub(crate) socket_ready_timeout: Duration,
+    /// The Desktop application and its bundled Codex runtime, detected once by
+    /// [`Environment::from_env`]. Tests inject fixtures without touching the host.
+    pub(crate) desktop: DesktopInstallation,
 }
 
 impl Environment {
@@ -107,7 +111,7 @@ impl Environment {
             std::env::var_os("CODEX_HOME").map(PathBuf::from),
             dirs::home_dir(),
         )?;
-        Ok(Self::at_home(home))
+        Ok(Self::at_home(home).with_desktop(installation::detect_desktop()))
     }
 
     /// Build from an already-resolved home without reading the process
@@ -119,7 +123,15 @@ impl Environment {
             version_timeout: VERSION_TIMEOUT,
             start_timeout: START_TIMEOUT,
             socket_ready_timeout: SOCKET_READY_TIMEOUT,
+            desktop: DesktopInstallation::default(),
         }
+    }
+
+    /// Replace the detected Desktop installation (test seam and explicit
+    /// callers that already probed it).
+    pub(crate) fn with_desktop(mut self, desktop: DesktopInstallation) -> Self {
+        self.desktop = desktop;
+        self
     }
 
     /// The daemon's control socket under this home.
@@ -787,6 +799,7 @@ fn managed_binary(environment: &Environment, info: Option<&DaemonInfo>) -> PathB
 /// One step of the proxy-binary search, kept in order for the failure report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProxyBinaryAttempt {
+    kind: CliSource,
     /// What was tried, e.g. "`codex app-server daemon version` managedCodexPath".
     source: String,
     /// The path this step named, when it named one.
@@ -803,7 +816,9 @@ struct ProxyBinaryAttempt {
 /// 1. the `managedCodexPath` from the daemon's own version report;
 /// 2. the managed package binary under `CODEX_HOME` ([`MANAGED_BINARY`]);
 /// 3. the configured CLI ([`Environment::cli`], `codex` by default), resolved
-///    through `PATH` exactly as a spawn would.
+///    through `PATH` exactly as a spawn would;
+/// 4. the Codex runtime bundled inside ChatGPT Desktop, when no standalone
+///    CLI is installed (#1459).
 ///
 /// `info` is the report from the discovery pass that paired the daemon with
 /// its socket, so this reuses [`daemon_version`]'s parsing instead of asking
@@ -823,6 +838,19 @@ pub(crate) fn resolve_proxy_binary(environment: &Environment, info: Option<&Daem
     ))
 }
 
+/// The CLI the same policy selects, with its source, for status/doctor. Unlike
+/// [`resolve_proxy_binary`] this never fails or enforces the socket budget.
+pub(crate) fn selected_cli(
+    environment: &Environment,
+    info: Option<&DaemonInfo>,
+) -> Option<(CliSource, PathBuf)> {
+    let attempts = proxy_binary_attempts(environment, info, cli_proxy_step(environment));
+    attempts.into_iter().find_map(|attempt| {
+        let path = attempt.candidate?;
+        crate::update::is_executable_file(&path).then_some((attempt.kind, path))
+    })
+}
+
 /// Build the ordered attempts. Split from the selection so the failure report
 /// is one formatting decision.
 fn proxy_binary_attempts(
@@ -834,6 +862,7 @@ fn proxy_binary_attempts(
         .and_then(|info| info.managed_codex_path.clone())
         .filter(|path| !path.as_os_str().is_empty());
     let managed = ProxyBinaryAttempt {
+        kind: CliSource::DaemonManaged,
         source: format!(
             "`{} app-server daemon version` managedCodexPath",
             environment.cli.display()
@@ -845,11 +874,54 @@ fn proxy_binary_attempts(
         }),
     };
     let package = ProxyBinaryAttempt {
+        kind: CliSource::CompanionManaged,
         source: format!("managed package `{}`", environment.package_binary().display()),
         candidate: Some(environment.package_binary()),
         absent: None,
     };
-    vec![managed, package, cli]
+    vec![managed, package, cli, desktop_proxy_step(environment)]
+}
+
+fn desktop_proxy_step(environment: &Environment) -> ProxyBinaryAttempt {
+    let desktop = &environment.desktop;
+    if !desktop.installed {
+        return ProxyBinaryAttempt {
+            kind: CliSource::DesktopBundle,
+            source: "ChatGPT Desktop bundled Codex runtime".to_string(),
+            candidate: None,
+            absent: Some(
+                desktop
+                    .query_error
+                    .clone()
+                    .map(|error| format!("ChatGPT Desktop install query failed: {error}"))
+                    .unwrap_or_else(|| "ChatGPT Desktop is not installed".to_string()),
+            ),
+        };
+    }
+    if let Some(path) = desktop.bundled_usable() {
+        return ProxyBinaryAttempt {
+            kind: CliSource::DesktopBundle,
+            source: format!("ChatGPT Desktop bundled Codex runtime `{}`", path.display()),
+            candidate: Some(path.to_path_buf()),
+            absent: None,
+        };
+    }
+    let named = desktop
+        .bundled_path
+        .as_ref()
+        .map(|path| format!(" `{}`", path.display()))
+        .unwrap_or_default();
+    ProxyBinaryAttempt {
+        kind: CliSource::DesktopBundle,
+        source: format!("ChatGPT Desktop bundled Codex runtime{named}"),
+        candidate: None,
+        absent: Some(
+            desktop
+                .runtime_error
+                .clone()
+                .unwrap_or_else(|| "bundled runtime unavailable".to_string()),
+        ),
+    }
 }
 
 /// The third step: the configured CLI, resolved exactly as a spawn would.
@@ -861,6 +933,7 @@ fn cli_proxy_step(environment: &Environment) -> ProxyBinaryAttempt {
     let cli = &environment.cli;
     let explicit = cli.components().count() > 1 || cli.is_absolute();
     ProxyBinaryAttempt {
+        kind: CliSource::Cli,
         source: if explicit {
             format!("configured CLI `{}`", cli.display())
         } else {
@@ -911,9 +984,59 @@ fn select_proxy_binary(attempts: &[ProxyBinaryAttempt]) -> Result<PathBuf> {
     Err(CodexError::ProxyBinary { tried })
 }
 
+/// The CLI used for `app-server daemon …`: the configured/`PATH` CLI, then the
+/// Desktop-bundled runtime. A machine with neither Desktop nor CLI gets one
+/// named diagnosis instead of a bare spawn failure.
+fn management_cli(environment: &Environment) -> Result<PathBuf> {
+    if let Some(path) = which_client(&environment.cli) {
+        return Ok(path);
+    }
+    if let Some(path) = environment
+        .desktop
+        .bundled_usable()
+        .filter(|path| crate::update::is_executable_file(path))
+    {
+        return Ok(path.to_path_buf());
+    }
+    Err(CodexError::Daemon(missing_runtime_message(environment)))
+}
+
+fn missing_runtime_message(environment: &Environment) -> String {
+    let profile = installation::profile_for(environment);
+    let mut parts = vec![format!(
+        "no usable Codex runtime was found (installation profile: {})",
+        profile.as_str()
+    )];
+    if !installation::cli_installed(environment) {
+        parts.push(format!(
+            "no `{}` CLI was found on PATH",
+            environment.cli.display()
+        ));
+    }
+    if environment.desktop.installed {
+        if let Some(error) = &environment.desktop.runtime_error {
+            parts.push(format!(
+                "ChatGPT Desktop is installed, but its bundled runtime is unusable: {error}"
+            ));
+        }
+    } else if let Some(error) = &environment.desktop.query_error {
+        parts.push(format!(
+            "ChatGPT Desktop installation could not be queried: {error}"
+        ));
+    } else {
+        parts.push("ChatGPT Desktop is not installed".to_string());
+    }
+    parts.push(
+        "install the Codex CLI and put it on PATH, or repair the ChatGPT Desktop installation".to_string(),
+    );
+    parts.join("; ")
+}
+
 /// Ask the management CLI what the daemon runs.
 async fn daemon_version(environment: &Environment) -> Result<DaemonInfo> {
+    let cli = management_cli(environment)?;
     let output = run_cli(
+        &cli,
         environment,
         &["app-server", "daemon", "version"],
         environment.version_timeout,
@@ -923,7 +1046,7 @@ async fn daemon_version(environment: &Environment) -> Result<DaemonInfo> {
     if !output.status.success() {
         return Err(CodexError::Daemon(format!(
             "`{} app-server daemon version` exited with {}: {}",
-            environment.cli.display(),
+            cli.display(),
             output.status,
             first_line(&output.stderr)
         )));
@@ -1043,7 +1166,9 @@ async fn start_after_preflight(
     // launcher must produce a **new** socket (Codex re-links the path into a new
     // runtime directory), or the readiness check would pass on the corpse.
     let before = socket_identity(&socket)?;
+    let cli = management_cli(environment)?;
     let output = run_cli(
+        &cli,
         environment,
         &["app-server", "daemon", "start"],
         environment.start_timeout,
@@ -1053,7 +1178,7 @@ async fn start_after_preflight(
     if !output.status.success() {
         return Err(CodexError::Daemon(format!(
             "`{} app-server daemon start` exited with {}: {}",
-            environment.cli.display(),
+            cli.display(),
             output.status,
             first_line(&output.stderr)
         )));
@@ -1071,7 +1196,7 @@ async fn start_after_preflight(
         #[cfg(not(windows))]
         let probe_due = false;
         match start_tick(identity_changed, socket_present, probe_due, now >= deadline) {
-            StartTick::ReadyByIdentity => return discovered_after_start(environment).await,
+            StartTick::ReadyByIdentity => return discovered_after_start(environment, &cli).await,
             // Windows: the identity now includes the creation time, but ask
             // the daemon itself as the second signal. The probe is bounded by
             // the time left before the deadline, and only runs when the path
@@ -1112,7 +1237,7 @@ async fn start_after_preflight(
                 return Err(CodexError::Daemon(format!(
                     "`{} app-server daemon start` reported success, but {} did not appear (or was \
                      not replaced) within {:?}",
-                    environment.cli.display(),
+                    cli.display(),
                     socket.display(),
                     environment.socket_ready_timeout
                 )));
@@ -1124,12 +1249,12 @@ async fn start_after_preflight(
 }
 
 /// The daemon a successful start produced (a changed identity), as one pair.
-async fn discovered_after_start(environment: &Environment) -> Result<DiscoveredDaemon> {
+async fn discovered_after_start(environment: &Environment, cli: &Path) -> Result<DiscoveredDaemon> {
     discover_daemon(environment).await?.ok_or_else(|| {
         CodexError::Daemon(format!(
             "`{} app-server daemon start` reported success, but the control socket at {} is not \
              discoverable",
-            environment.cli.display(),
+            cli.display(),
             environment.socket().display()
         ))
     })
@@ -1144,12 +1269,13 @@ async fn discovered_after_start(environment: &Environment) -> Result<DiscoveredD
 /// repeatedly; a child that wedges past the timeout would otherwise accumulate
 /// for the life of the start.
 async fn run_cli(
+    cli: &Path,
     environment: &Environment,
     arguments: &[&str],
     timeout: Duration,
     kill_on_drop: bool,
 ) -> Result<std::process::Output> {
-    let mut command = tokio::process::Command::new(&environment.cli);
+    let mut command = tokio::process::Command::new(cli);
     command
         .args(arguments)
         .env("CODEX_HOME", &environment.home)
@@ -1164,12 +1290,12 @@ async fn run_cli(
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => Err(CodexError::Daemon(format!(
             "run `{} {}`: {error}",
-            environment.cli.display(),
+            cli.display(),
             arguments.join(" ")
         ))),
         Err(_) => Err(CodexError::Daemon(format!(
             "`{} {}` did not return within {timeout:?}",
-            environment.cli.display(),
+            cli.display(),
             arguments.join(" ")
         ))),
     }
@@ -2329,6 +2455,7 @@ mod tests {
             version_timeout: VERSION_TIMEOUT,
             start_timeout: START_TIMEOUT,
             socket_ready_timeout: SOCKET_READY_TIMEOUT,
+            desktop: DesktopInstallation::default(),
         };
         assert_eq!(
             environment.home, configured,
@@ -2436,6 +2563,7 @@ mod tests {
             version_timeout: VERSION_TIMEOUT,
             start_timeout: START_TIMEOUT,
             socket_ready_timeout: SOCKET_READY_TIMEOUT,
+            desktop: DesktopInstallation::default(),
         };
         let reported = DaemonInfo {
             managed_codex_path: Some(PathBuf::from("/managed/codex")),
@@ -2563,6 +2691,7 @@ mod tests {
             version_timeout: VERSION_TIMEOUT,
             start_timeout: START_TIMEOUT,
             socket_ready_timeout: SOCKET_READY_TIMEOUT,
+            desktop: DesktopInstallation::default(),
         };
         // The caller sees the path it configured, not the resolved target.
         assert_eq!(
@@ -2874,6 +3003,7 @@ mod tests {
             version_timeout: VERSION_TIMEOUT,
             start_timeout: START_TIMEOUT,
             socket_ready_timeout: SOCKET_READY_TIMEOUT,
+            desktop: DesktopInstallation::default(),
         };
         let socket = environment.socket();
         std::fs::create_dir_all(socket.parent().expect("control dir")).expect("control dir");
@@ -2896,6 +3026,7 @@ mod tests {
             version_timeout: VERSION_TIMEOUT,
             start_timeout: START_TIMEOUT,
             socket_ready_timeout: SOCKET_READY_TIMEOUT,
+            desktop: DesktopInstallation::default(),
         };
         let socket = environment.socket();
         let measured = measured_socket_path(&socket);
@@ -2938,6 +3069,7 @@ mod tests {
             version_timeout: VERSION_TIMEOUT,
             start_timeout: START_TIMEOUT,
             socket_ready_timeout: SOCKET_READY_TIMEOUT,
+            desktop: DesktopInstallation::default(),
         };
         let socket = environment.socket();
         assert!(
@@ -4334,8 +4466,12 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
         );
         assert_eq!(
             tried.matches("; ").count(),
-            2,
-            "one error lists all three steps: {tried}"
+            3,
+            "one error lists all four steps: {tried}"
+        );
+        assert!(
+            tried.contains("ChatGPT Desktop") && tried.contains("not installed"),
+            "names the Desktop runtime step: {tried}"
         );
     }
 
@@ -4369,6 +4505,158 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             2,
             "each present-but-unusable candidate is called out: {tried}"
         );
+    }
+
+    #[test]
+    fn a_desktop_only_machine_selects_the_bundled_runtime_last() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bundled = root
+            .path()
+            .join("ChatGPT")
+            .join("app")
+            .join("resources")
+            .join("codex");
+        std::fs::create_dir_all(bundled.parent().expect("bundle dir")).expect("bundle dir");
+        write_executable(&bundled);
+        let environment = proxy_test_environment(root.path()).with_desktop(DesktopInstallation {
+            installed: true,
+            package_version: Some("26.1215.22330.0".to_string()),
+            bundled_path: Some(bundled.clone()),
+            bundled_binary: Some(bundled.clone()),
+            bundled_version: Some("0.179.0".to_string()),
+            ..DesktopInstallation::default()
+        });
+        let environment = Environment {
+            cli: root.path().join("missing-codex"),
+            ..environment
+        };
+
+        assert!(
+            !installation::cli_installed(&environment),
+            "no standalone codex exists in this fixture"
+        );
+        let selected = selected_cli(&environment, None).expect("bundled runtime selected");
+        assert_eq!(selected.0, CliSource::DesktopBundle);
+        assert_eq!(selected.1, bundled);
+        let attempts = proxy_binary_attempts(&environment, None, cli_attempt(None));
+        assert_eq!(
+            select_proxy_binary(&attempts).expect("bundled proxy binary"),
+            bundled
+        );
+    }
+
+    #[test]
+    fn a_cli_only_machine_selects_the_path_cli_without_a_desktop_bundle() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let cli = root.path().join("path-codex");
+        write_executable(&cli);
+        let environment = proxy_test_environment(root.path());
+        let environment = Environment {
+            cli: cli.clone(),
+            ..environment
+        };
+
+        assert!(installation::cli_installed(&environment));
+        assert_eq!(
+            installation::profile_for(&environment),
+            installation::InstallationProfile::CliOnly
+        );
+        let selected = selected_cli(&environment, None).expect("CLI selected");
+        assert_eq!(selected.0, CliSource::Cli);
+        assert_eq!(selected.1, cli);
+        let attempts = proxy_binary_attempts(&environment, None, cli_proxy_step(&environment));
+        assert_eq!(attempts.len(), 4);
+        assert_eq!(attempts[3].kind, CliSource::DesktopBundle);
+        assert!(attempts[3].candidate.is_none());
+        assert_eq!(
+            attempts[3].absent.as_deref(),
+            Some("ChatGPT Desktop is not installed")
+        );
+    }
+
+    #[test]
+    fn a_dual_install_prefers_the_path_cli_and_keeps_the_bundle_reported() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bundled = root
+            .path()
+            .join("ChatGPT")
+            .join("app")
+            .join("resources")
+            .join("codex");
+        std::fs::create_dir_all(bundled.parent().expect("bundle dir")).expect("bundle dir");
+        write_executable(&bundled);
+        let cli = root.path().join("path-codex");
+        write_executable(&cli);
+        let environment = proxy_test_environment(root.path()).with_desktop(DesktopInstallation {
+            installed: true,
+            bundled_path: Some(bundled.clone()),
+            bundled_binary: Some(bundled.clone()),
+            bundled_version: Some("0.179.0".to_string()),
+            ..DesktopInstallation::default()
+        });
+        let environment = Environment {
+            cli: cli.clone(),
+            ..environment
+        };
+
+        assert!(installation::cli_installed(&environment));
+        let selected = selected_cli(&environment, None).expect("CLI selected");
+        assert_eq!(selected.0, CliSource::Cli);
+        assert_eq!(selected.1, cli);
+        let attempts = proxy_binary_attempts(&environment, None, cli_proxy_step(&environment));
+        assert_eq!(attempts.len(), 4);
+        assert_eq!(
+            attempts[3].kind,
+            CliSource::DesktopBundle,
+            "the Desktop bundle remains reported without being selected"
+        );
+        assert_eq!(attempts[3].candidate.as_deref(), Some(bundled.as_path()));
+    }
+
+    #[test]
+    fn a_desktop_with_an_unusable_bundle_explains_why_it_cannot_render_a_proxy() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let expected = root
+            .path()
+            .join("ChatGPT")
+            .join("app")
+            .join("resources")
+            .join("codex");
+        let environment = proxy_test_environment(root.path()).with_desktop(DesktopInstallation {
+            installed: true,
+            bundled_path: Some(expected.clone()),
+            runtime_error: Some(format!(
+                "Desktop bundled Codex runtime at `{}` could not run `--version`",
+                expected.display()
+            )),
+            ..DesktopInstallation::default()
+        });
+        let attempts = proxy_binary_attempts(&environment, None, cli_attempt(None));
+        let error = select_proxy_binary(&attempts).expect_err("no runtime is selected");
+        let CodexError::ProxyBinary { tried } = error else {
+            panic!("expected proxy-binary error, got {error}");
+        };
+        assert!(
+            tried.contains("ChatGPT Desktop bundled Codex runtime")
+                && tried.contains("could not run")
+                && tried.contains(&expected.display().to_string()),
+            "the Desktop step names the exact missing/unusable bundle: {tried}"
+        );
+    }
+
+    #[test]
+    fn neither_installed_explains_both_missing_runtimes_without_spawning() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let environment = proxy_test_environment(root.path());
+        let environment = Environment {
+            cli: root.path().join("missing-codex"),
+            ..environment
+        };
+        let error = management_cli(&environment).expect_err("nothing to run");
+        let message = error.to_string();
+        assert!(message.contains("installation profile: none"), "{message}");
+        assert!(message.contains("ChatGPT Desktop is not installed"), "{message}");
+        assert!(message.contains("CLI was found on PATH"), "{message}");
     }
 
     /// Windows only runs PE executables, so the managed package candidate must
@@ -4417,6 +4705,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             version_timeout: Duration::from_secs(5),
             start_timeout: Duration::from_secs(5),
             socket_ready_timeout: Duration::from_millis(500),
+            desktop: DesktopInstallation::default(),
         }
     }
 
@@ -4428,6 +4717,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
     /// selection tests never depend on the host's `codex`.
     fn cli_attempt(candidate: Option<PathBuf>) -> ProxyBinaryAttempt {
         ProxyBinaryAttempt {
+            kind: CliSource::Cli,
             source: "`codex` on PATH".to_string(),
             candidate,
             absent: Some("not found".to_string()),
@@ -4442,5 +4732,106 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
                 .expect("make it executable");
         }
+    }
+    #[test]
+    fn profiles_cover_the_four_installation_topologies() {
+        assert_eq!(
+            installation::InstallationProfile::from_installed(true, false),
+            installation::InstallationProfile::DesktopOnly
+        );
+        assert_eq!(
+            installation::InstallationProfile::from_installed(false, true),
+            installation::InstallationProfile::CliOnly
+        );
+        assert_eq!(
+            installation::InstallationProfile::from_installed(true, true),
+            installation::InstallationProfile::Both
+        );
+        assert_eq!(
+            installation::InstallationProfile::from_installed(false, false),
+            installation::InstallationProfile::None
+        );
+        assert!(installation::InstallationProfile::DesktopOnly.uses_desktop());
+        assert!(installation::InstallationProfile::Both.uses_desktop());
+        assert!(!installation::InstallationProfile::CliOnly.uses_desktop());
+        assert!(!installation::InstallationProfile::None.uses_desktop());
+    }
+
+    #[test]
+    fn appx_query_parses_version_and_location() {
+        let parsed = installation::parse_appx_query(
+            "VERSION=26.1215.22330.0\r\nLOCATION=C:\\Program Files\\WindowsApps\\OpenAI.Codex_26\r\n",
+        );
+        assert_eq!(parsed.package_version.as_deref(), Some("26.1215.22330.0"));
+        assert_eq!(
+            parsed.install_location.as_deref(),
+            Some(Path::new(r"C:\Program Files\WindowsApps\OpenAI.Codex_26"))
+        );
+        assert_eq!(
+            installation::parse_appx_query(""),
+            installation::DesktopPackageQuery::default()
+        );
+    }
+
+    #[test]
+    fn missing_bundled_runtime_is_named_for_an_installed_desktop() {
+        let installation = installation::assess_installed_desktop(
+            Some("26.1215.22330.0".to_string()),
+            PathBuf::from(r"C:\Apps"),
+            PathBuf::from(r"C:\Apps\app\resources\codex.exe"),
+            |_| false,
+            |_| None,
+        );
+        assert!(installation.installed);
+        assert!(installation.bundled_binary.is_none());
+        let error = installation.runtime_error.expect("runtime error");
+        assert!(error.contains(r"C:\Apps\app\resources\codex.exe"), "{error}");
+        assert!(error.contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn an_unrunnable_bundled_runtime_is_reported_without_selecting_it() {
+        let installation = installation::assess_installed_desktop(
+            None,
+            PathBuf::from("/apps/ChatGPT.app"),
+            PathBuf::from("/apps/ChatGPT.app/Contents/Resources/codex"),
+            |_| true,
+            |_| None,
+        );
+        assert!(installation.bundled_binary.is_none());
+        let error = installation.runtime_error.expect("runtime error");
+        assert!(error.contains("could not run"), "{error}");
+        assert!(error.contains("Contents/Resources/codex"), "{error}");
+    }
+
+    #[test]
+    fn a_usable_bundled_runtime_records_its_version() {
+        let installation = installation::assess_installed_desktop(
+            None,
+            PathBuf::from("/apps/ChatGPT.app"),
+            PathBuf::from("/apps/ChatGPT.app/Contents/Resources/codex"),
+            |_| true,
+            |_| Some("0.179.0".to_string()),
+        );
+        assert_eq!(installation.bundled_version.as_deref(), Some("0.179.0"));
+        assert_eq!(
+            installation.bundled_usable(),
+            Some(Path::new("/apps/ChatGPT.app/Contents/Resources/codex"))
+        );
+        assert!(installation.runtime_error.is_none());
+    }
+
+    #[test]
+    fn cli_version_output_is_normalised_to_the_version_token() {
+        assert_eq!(
+            installation::parse_version_output(b"codex-cli 0.179.0\n").as_deref(),
+            Some("0.179.0")
+        );
+        assert_eq!(
+            installation::parse_version_output(b"codex-cli 0.150.0-alpha.8\r\n").as_deref(),
+            Some("0.150.0-alpha.8")
+        );
+        assert_eq!(installation::parse_version_output(b""), None);
+        assert_eq!(installation::parse_version_output(b"no version here"), None);
     }
 }

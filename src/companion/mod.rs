@@ -175,10 +175,17 @@ fn setup_logging(explicit_config: Option<&str>) -> anyhow::Result<()> {
 fn show_mode() -> anyhow::Result<()> {
     let layout = StateLayout::default();
     let mode = state::load_mode(&layout)?;
+    let profile = crate::codex::discovery::Environment::from_env()
+        .map(|environment| crate::codex::installation::profile_for(&environment))
+        .unwrap_or(crate::codex::installation::InstallationProfile::None);
+    println!("Companion 模式: {}", mode.as_str());
+    if !profile.uses_desktop() {
+        println!("环境变量: {} 画像不管理 Desktop 传输环境变量", profile.as_str());
+        return Ok(());
+    }
     let action = platform::env_action(mode, DEFAULT_PORT);
     let observation = platform::read_managed_env(&action);
     let env = topology::env_status(mode, &action, observation);
-    println!("Companion 模式: {}", mode.as_str());
     println!("环境变量: {}", env.detail);
     Ok(())
 }
@@ -194,31 +201,50 @@ async fn set_mode_at(
     environment: Option<&crate::codex::discovery::Environment>,
 ) -> anyhow::Result<()> {
     let _ = state::load_mode(layout)?;
-    if mode == state::Mode::Shared {
+    let owned;
+    let environment = match environment {
+        Some(environment) => Some(environment),
+        None => {
+            owned = crate::codex::discovery::Environment::from_env().ok();
+            owned.as_ref()
+        }
+    };
+    let profile = environment
+        .map(crate::codex::installation::profile_for)
+        .unwrap_or(crate::codex::installation::InstallationProfile::None);
+    if mode == state::Mode::Shared && profile.uses_desktop() {
         ensure_shared_services(port, layout, environment).await?;
     }
-    let action = platform::env_action(mode, port);
-    platform::apply_env(&action)?;
-    state::save_mode(layout, mode)?;
-    let observation = platform::read_managed_env(&action);
-    let env = topology::env_status(mode, &action, observation);
     println!("Companion 模式: {}", mode.as_str());
-    println!("环境变量: {}", env.detail);
-    if matches!(action, platform::EnvAction::Unsupported) {
-        println!("提示: 当前平台不管理 Desktop 环境变量；模式仅保存在 ~/.cola/companion.json。");
-    }
-    if mode == state::Mode::Standalone {
-        match platform::bridge_listener(port, &layout.companion_bridge_pid()) {
-            platform::BridgeListener::Owned(_) => {}
-            platform::BridgeListener::Absent => println!(
-                "提示: bridge 尚未监听 127.0.0.1:{port}；运行 `cola companion repair` 或 `cola autostart enable`。"
-            ),
-            platform::BridgeListener::Foreign(detail) => println!(
-                "提示: 端口 {port} 已被其他进程占用（{detail}）；停止该进程后运行 `cola companion repair`。"
-            ),
+    if profile.uses_desktop() {
+        let action = platform::env_action(mode, port);
+        platform::apply_env(&action)?;
+        let observation = platform::read_managed_env(&action);
+        let env = topology::env_status(mode, &action, observation);
+        state::save_mode(layout, mode)?;
+        println!("环境变量: {}", env.detail);
+        if matches!(action, platform::EnvAction::Unsupported) {
+            println!("提示: 当前平台不管理 Desktop 环境变量；模式仅保存在 ~/.cola/companion.json。");
         }
+        if mode == state::Mode::Standalone {
+            match platform::bridge_listener(port, &layout.companion_bridge_pid()) {
+                platform::BridgeListener::Owned(_) => {}
+                platform::BridgeListener::Absent => println!(
+                    "提示: bridge 尚未监听 127.0.0.1:{port}；运行 `cola companion repair` 或 `cola autostart enable`。"
+                ),
+                platform::BridgeListener::Foreign(detail) => println!(
+                    "提示: 端口 {port} 已被其他进程占用（{detail}）；停止该进程后运行 `cola companion repair`。"
+                ),
+            }
+        }
+        println!("提示: 完全退出并重新打开 ChatGPT Desktop 使新的传输模式生效。");
+    } else {
+        state::save_mode(layout, mode)?;
+        println!(
+            "环境变量: {} 画像不管理 Desktop 传输环境变量（不需要 bridge 或 Desktop 环境）",
+            profile.as_str()
+        );
     }
-    println!("提示: 完全退出并重新打开 ChatGPT Desktop 使新的传输模式生效。");
     Ok(())
 }
 
@@ -251,13 +277,27 @@ async fn ensure_shared_services(
     let discovery = crate::codex::discovery::discover(environment).await?;
     match discovery.daemon {
         crate::codex::discovery::DaemonState::Running(_) => Ok(()),
-        crate::codex::discovery::DaemonState::Absent { evidence } => anyhow::bail!(
-            "Codex app-server daemon 未运行：{evidence}——先启动 daemon（`codex app-server daemon start`）或运行 `cola companion repair`"
-        ),
+        crate::codex::discovery::DaemonState::Absent { evidence } => {
+            let profile = crate::codex::installation::profile_for(environment);
+            let remedy = match (&profile, &environment.desktop.runtime_error) {
+                (_, Some(error)) => error.to_string(),
+                (crate::codex::installation::InstallationProfile::DesktopOnly, None) => {
+                    "运行 `cola companion repair`（使用 ChatGPT Desktop 内置 Codex runtime）".to_string()
+                }
+                _ => "先启动 daemon（`codex app-server daemon start`）或运行 `cola companion repair`"
+                    .to_string(),
+            };
+            anyhow::bail!(
+                "Codex app-server daemon 未运行：{evidence}——{remedy}（安装画像：{}）",
+                profile.as_str()
+            )
+        }
     }
 }
 
 async fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
+    let desktop = crate::codex::installation::detect_desktop();
+    ensure_desktop_installed(&desktop)?;
     let layout = StateLayout::default();
     let mode = if standalone {
         state::Mode::Standalone
@@ -287,6 +327,20 @@ async fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
         }
     );
     Ok(())
+}
+
+fn ensure_desktop_installed(desktop: &crate::codex::installation::DesktopInstallation) -> anyhow::Result<()> {
+    if desktop.installed {
+        return Ok(());
+    }
+    let reason = desktop
+        .query_error
+        .as_deref()
+        .map(|error| format!("无法确认 ChatGPT Desktop 安装状态：{error}"))
+        .unwrap_or_else(|| "ChatGPT Desktop 未安装".to_string());
+    anyhow::bail!(
+        "{reason}；`cola companion desktop` 只适用于安装了 ChatGPT Desktop 的机器（CLI-only 用户直接使用 cola，不需要此命令）"
+    )
 }
 
 fn handoff_releases_ok(ack: &crate::bridge::control::HandoffAck) -> anyhow::Result<()> {
@@ -346,13 +400,27 @@ mod tests {
         assert_eq!(state::Mode::from(CliMode::Standalone), state::Mode::Standalone);
     }
 
+    fn desktop_environment(home: &std::path::Path) -> crate::codex::discovery::Environment {
+        let bundled = home.join("codex.exe");
+        crate::codex::discovery::Environment::at_home(home.join("codex")).with_desktop(
+            crate::codex::installation::DesktopInstallation {
+                installed: true,
+                bundled_path: Some(bundled.clone()),
+                bundled_binary: Some(bundled),
+                bundled_version: Some("0.179.0".to_string()),
+                ..crate::codex::installation::DesktopInstallation::default()
+            },
+        )
+    }
+
     #[tokio::test]
     async fn mode_shared_refuses_a_foreign_bridge_before_writing_mode() {
         let listener = bridge::bind(0).expect("foreign listener");
         let port = listener.local_addr().unwrap().port();
         let home = tempfile::tempdir().unwrap();
         let layout = StateLayout::for_home(home.path());
-        let error = set_mode_at(state::Mode::Shared, &layout, port, None)
+        let environment = desktop_environment(home.path());
+        let error = set_mode_at(state::Mode::Shared, &layout, port, Some(&environment))
             .await
             .expect_err("foreign listener must refuse shared mode");
         assert!(error.to_string().contains("被其他进程占用"), "{error}");
@@ -388,7 +456,7 @@ mod tests {
         assert!(platform::is_bridge_process(bridge.id() as i32));
         let codex_home = home.path().join("codex");
         std::fs::create_dir_all(&codex_home).unwrap();
-        let environment = crate::codex::discovery::Environment::at_home(codex_home);
+        let environment = desktop_environment(home.path());
         let error = set_mode_at(state::Mode::Shared, &layout, port, Some(&environment))
             .await
             .expect_err("absent daemon must refuse shared mode");
@@ -399,6 +467,45 @@ mod tests {
         );
         let _ = bridge.kill();
         let _ = bridge.wait();
+    }
+
+    #[tokio::test]
+    async fn cli_only_mode_does_not_require_a_bridge_or_claim_desktop_env() {
+        let listener = bridge::bind(0).expect("foreign listener");
+        let port = listener.local_addr().unwrap().port();
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        let cli = home.path().join("codex");
+        std::fs::write(&cli, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let environment = crate::codex::discovery::Environment {
+            cli,
+            ..crate::codex::discovery::Environment::at_home(home.path().join("codex-home"))
+        };
+        let profile = crate::codex::installation::profile_for(&environment);
+        assert_eq!(profile.as_str(), "cli-only");
+        set_mode_at(state::Mode::Shared, &layout, port, Some(&environment))
+            .await
+            .expect("CLI-only shared mode must not require the Desktop bridge");
+        assert!(layout.companion_state().exists(), "mode is saved");
+    }
+
+    #[test]
+    fn desktop_launch_explains_a_missing_desktop_as_cli_only() {
+        let error = ensure_desktop_installed(&crate::codex::installation::DesktopInstallation::default())
+            .expect_err("missing Desktop must refuse launch");
+        let message = error.to_string();
+        assert!(message.contains("ChatGPT Desktop 未安装"), "{message}");
+        assert!(message.contains("CLI-only"), "{message}");
+        let installed = crate::codex::installation::DesktopInstallation {
+            installed: true,
+            ..crate::codex::installation::DesktopInstallation::default()
+        };
+        ensure_desktop_installed(&installed).expect("installed Desktop launches");
     }
 
     #[test]

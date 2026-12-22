@@ -10,6 +10,9 @@
 > releasable temporary attachment; idle mapped threads detach with their cache
 > retained and re-attach without config overrides, and the companion handoff
 > releases them before Desktop launch.
+> **Amended by ADR-0139**: Codex installation profiles are explicit and binary
+> selection is deterministic — Desktop-only uses the Desktop-bundled runtime,
+> CLI-only omits Desktop supervision, and dual installs report version drift.
 > The body below is the historical record and is not rewritten; this banner is
 > authoritative (convention: #1065).
 

@@ -32,6 +32,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod discovery;
 mod elicitation;
 pub(crate) mod error;
+pub(crate) mod installation;
 pub(crate) mod lifecycle;
 pub(crate) mod model_surface;
 pub(crate) mod preconditions;
