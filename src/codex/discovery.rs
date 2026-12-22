@@ -791,7 +791,7 @@ fn managed_binary(environment: &Environment, info: Option<&DaemonInfo>) -> PathB
         return path;
     }
     let package = environment.package_binary();
-    if package.is_file() {
+    if crate::update::is_executable_file(&package) {
         return package;
     }
     if let Some(cli) = which_client(&environment.cli) {
@@ -2566,9 +2566,6 @@ mod tests {
         assert!(parse_info(b"not json").is_err());
     }
 
-    /// The binary the daemon runs is preferred over anything else; without a
-    /// report, the managed package path is the fallback and the CLI on `PATH`
-    /// the last resort.
     #[test]
     fn the_probe_binary_uses_the_desktop_bundle_when_the_version_report_fails() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -2586,6 +2583,9 @@ mod tests {
             cli: root.path().join("missing-codex"),
             ..environment
         };
+        let stale_package = environment.package_binary();
+        std::fs::create_dir_all(stale_package.parent().expect("package dir")).expect("package dir");
+        std::fs::write(&stale_package, b"not executable").expect("stale package file");
         assert_eq!(managed_binary(&environment, None), bundled);
     }
 
@@ -2634,6 +2634,9 @@ mod tests {
         assert!(environment.socket().exists());
     }
 
+    /// The binary the daemon runs is preferred over anything else; without a
+    /// report, the managed package path is the fallback and the CLI on `PATH`
+    /// the last resort.
     #[test]
     fn the_probe_binary_follows_the_daemon_not_the_path_cli() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -2657,7 +2660,7 @@ mod tests {
 
         let package = environment.package_binary();
         std::fs::create_dir_all(package.parent().expect("package parent")).expect("package dir");
-        std::fs::write(&package, "").expect("package binary");
+        write_executable(&package);
         assert_eq!(managed_binary(&environment, None), package);
     }
 
@@ -4896,8 +4899,13 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             installation::InstallationProfile::from_installed(false, false),
             installation::InstallationProfile::None
         );
+    }
+
+    #[test]
+    fn desktop_scope_marks_desktop_capable_and_unknown_profiles() {
         assert!(installation::InstallationProfile::DesktopOnly.uses_desktop());
         assert!(installation::InstallationProfile::Both.uses_desktop());
+        assert!(installation::InstallationProfile::Unknown.uses_desktop());
         assert!(!installation::InstallationProfile::CliOnly.uses_desktop());
         assert!(!installation::InstallationProfile::None.uses_desktop());
     }
