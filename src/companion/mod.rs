@@ -175,9 +175,15 @@ fn setup_logging(explicit_config: Option<&str>) -> anyhow::Result<()> {
 fn show_mode() -> anyhow::Result<()> {
     let layout = StateLayout::default();
     let mode = state::load_mode(&layout)?;
-    let profile = crate::codex::discovery::Environment::from_env()
-        .map(|environment| crate::codex::installation::profile_for(&environment))
-        .unwrap_or(crate::codex::installation::InstallationProfile::None);
+    let detected = crate::codex::installation::detect_desktop();
+    let profile = match crate::codex::discovery::Environment::from_env() {
+        Ok(environment) => crate::codex::installation::profile_for(&environment),
+        Err(_) if detected.query_error.is_some() => crate::codex::installation::InstallationProfile::Unknown,
+        Err(_) => crate::codex::installation::InstallationProfile::from_installed(
+            detected.installed,
+            crate::codex::installation::path_cli_installed(),
+        ),
+    };
     println!("Companion 模式: {}", mode.as_str());
     if !profile.uses_desktop() {
         println!("环境变量: {} 画像不管理 Desktop 传输环境变量", profile.as_str());

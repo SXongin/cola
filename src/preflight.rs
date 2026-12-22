@@ -91,11 +91,26 @@ fn redact_endpoint(raw: &str) -> String {
 /// The installation-profile row for top-level `cola doctor`/`setup`. It shares
 /// the companion's detection and reports the exact Desktop bundle path when an
 /// installed Desktop has no usable runtime (#1459).
-fn codex_installation_check() -> Option<Check> {
+async fn codex_installation_check() -> Option<Check> {
     let environment = Environment::from_env().ok()?;
+    Some(codex_installation_check_for(&environment).await)
+}
+
+pub(crate) async fn codex_installation_check_for(environment: &Environment) -> Check {
+    let daemon_info = crate::codex::discovery::discover(environment)
+        .await
+        .ok()
+        .and_then(|discovery| discovery.daemon.daemon().and_then(|daemon| daemon.info.clone()));
+    codex_installation_check_from(environment, daemon_info.as_ref())
+}
+
+fn codex_installation_check_from(
+    environment: &Environment,
+    daemon_info: Option<&crate::codex::discovery::DaemonInfo>,
+) -> Check {
     let desktop = &environment.desktop;
-    let profile = crate::codex::installation::profile_for(&environment);
-    let selected = crate::codex::discovery::selected_cli(&environment, None).map(|(source, path)| {
+    let profile = crate::codex::installation::profile_for(environment);
+    let selected = crate::codex::discovery::selected_cli(environment, daemon_info).map(|(source, path)| {
         let version = crate::codex::installation::cli_version(&path);
         crate::codex::installation::SelectedCliReport {
             source: source.as_str().to_string(),
@@ -108,16 +123,14 @@ fn codex_installation_check() -> Option<Check> {
         .as_ref()
         .or(desktop.bundled_path.as_ref())
         .map(|path| path.display().to_string());
-    Some(crate::codex::installation::installation_check(
-        &crate::codex::installation::InstallationCheckFacts {
-            profile,
-            runtime_error: desktop.runtime_error.as_deref(),
-            query_error: desktop.query_error.as_deref(),
-            bundle_path: bundle_path.as_deref(),
-            bundle_version: desktop.bundled_version.as_deref(),
-            selected: selected.as_ref(),
-        },
-    ))
+    crate::codex::installation::installation_check(&crate::codex::installation::InstallationCheckFacts {
+        profile,
+        runtime_error: desktop.runtime_error.as_deref(),
+        query_error: desktop.query_error.as_deref(),
+        bundle_path: bundle_path.as_deref(),
+        bundle_version: desktop.bundled_version.as_deref(),
+        selected: selected.as_ref(),
+    })
 }
 
 fn codex_endpoint() -> String {
@@ -196,7 +209,7 @@ pub(crate) async fn local_preflight(
                 client_branch_checks(&active, client, check_turn, include_turn_row, preconditions).await,
             );
             if matches!(active.kind, config::ClientKind::Codex)
-                && let Some(check) = codex_installation_check()
+                && let Some(check) = codex_installation_check().await
             {
                 checks.push(check);
             }
