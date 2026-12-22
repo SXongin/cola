@@ -516,13 +516,23 @@ mod linux {
         }
     }
 
-    fn unit_content(exe: &str, path_snapshot: &str, codex_home: Option<&str>) -> String {
+    fn unit_content(exe: &str, path_snapshot: &str, codex_home: Option<&str>) -> anyhow::Result<String> {
+        for (name, value) in [
+            ("ExecStart", exe),
+            ("PATH", path_snapshot),
+            ("CODEX_HOME", codex_home.unwrap_or_default()),
+        ] {
+            anyhow::ensure!(
+                !value.contains(['\n', '\r', '\0']),
+                "{name} contains a line break or NUL and cannot be written to a systemd unit"
+            );
+        }
         let mut environment = environment_line("PATH", path_snapshot);
         if let Some(codex_home) = codex_home.filter(|value| !value.is_empty()) {
             environment.push('\n');
             environment.push_str(&environment_line("CODEX_HOME", codex_home));
         }
-        format!(
+        Ok(format!(
             "[Unit]\n\
              Description=cola companion supervisor (OpenCode/Codex to Feishu)\n\
              After=network.target\n\n\
@@ -537,7 +547,7 @@ mod linux {
              WantedBy=default.target\n",
             systemd_quote(exe),
             environment
-        )
+        ))
     }
 
     pub(super) fn enable() -> anyhow::Result<()> {
@@ -549,8 +559,8 @@ mod linux {
         }
         let path_snapshot = std::env::var("PATH").unwrap_or_default();
         let codex_home = std::env::var("CODEX_HOME").ok();
-        std::fs::write(&path, unit_content(&exe, &path_snapshot, codex_home.as_deref()))
-            .with_context(|| format!("write {}", path.display()))?;
+        let unit = unit_content(&exe, &path_snapshot, codex_home.as_deref())?;
+        std::fs::write(&path, unit).with_context(|| format!("write {}", path.display()))?;
         run_ok("systemctl", &["--user", "daemon-reload"], "daemon-reload")?;
         run_ok("systemctl", &["--user", "enable", UNIT_NAME], "enable")?;
         println!(
@@ -776,7 +786,7 @@ mod linux {
 
         #[test]
         fn generated_unit_runs_the_companion_supervisor_without_cgroup_killing_daemon() {
-            let unit = super::unit_content("/usr/bin/cola", "/usr/bin", None);
+            let unit = super::unit_content("/usr/bin/cola", "/usr/bin", None).unwrap();
             assert!(unit.contains("ExecStart=/usr/bin/cola companion run"), "{unit}");
             assert!(unit.contains("KillMode=process"), "{unit}");
             assert!(runs_companion(&unit));
@@ -791,21 +801,21 @@ mod linux {
 
         #[test]
         fn generated_unit_snapshots_codex_home_for_the_supervisor() {
-            let unit = super::unit_content("/usr/bin/cola", "/usr/bin", Some("/data/codex"));
+            let unit = super::unit_content("/usr/bin/cola", "/usr/bin", Some("/data/codex")).unwrap();
             assert!(unit.contains("Environment=CODEX_HOME=/data/codex"), "{unit}");
             assert!(unit.contains("Environment=PATH=/usr/bin"), "{unit}");
-            let quoted = super::unit_content("/usr/bin/cola", "/bin", Some("/data/my codex"));
+            let quoted = super::unit_content("/usr/bin/cola", "/bin", Some("/data/my codex")).unwrap();
             assert!(
                 quoted.contains("Environment=\"CODEX_HOME=/data/my codex\""),
                 "{quoted}"
             );
-            let absent = super::unit_content("/usr/bin/cola", "/usr/bin", None);
+            let absent = super::unit_content("/usr/bin/cola", "/usr/bin", None).unwrap();
             assert!(!absent.contains("CODEX_HOME"), "{absent}");
         }
 
         #[test]
         fn generated_unit_escapes_systemd_specifiers_in_snapshots() {
-            let unit = super::unit_content("/opt/100%/cola", "/bin/%h/bin", Some("/srv/codex/%n"));
+            let unit = super::unit_content("/opt/100%/cola", "/bin/%h/bin", Some("/srv/codex/%n")).unwrap();
             assert!(unit.contains("Environment=CODEX_HOME=/srv/codex/%%n"), "{unit}");
             assert!(!unit.contains("/srv/codex/%n"), "{unit}");
             assert!(unit.contains("Environment=PATH=/bin/%%h/bin"), "{unit}");
@@ -819,6 +829,21 @@ mod linux {
                 Some("/bin/%h/bin"),
                 "PATH parser mirrors the writer's percent escaping"
             );
+        }
+
+        #[test]
+        fn generated_unit_rejects_line_breaks_in_snapshot_values() {
+            for (path, codex_home) in [
+                ("/usr/bin", Some("/srv/codex\nnext")),
+                ("/usr/bin", Some("/srv/codex\rnext")),
+                ("/usr/bin", Some("/srv/codex\0next")),
+                ("/usr/bin\nnext", Some("/srv/codex")),
+                ("/usr/bin\nnext", None),
+            ] {
+                let error = super::unit_content("/usr/bin/cola", path, codex_home)
+                    .expect_err("line breaks must not reach the unit file");
+                assert!(error.to_string().contains("line break"), "{error}");
+            }
         }
 
         #[test]
@@ -842,7 +867,7 @@ mod linux {
         #[test]
         fn parse_environment_path_reads_the_generated_unit() {
             // What `cola autostart enable` writes: one `Environment=PATH=` line.
-            let unit = super::unit_content("/usr/bin/cola", "/home/u/.bun/bin:/usr/bin", None);
+            let unit = super::unit_content("/usr/bin/cola", "/home/u/.bun/bin:/usr/bin", None).unwrap();
             assert_eq!(
                 crate::autostart::parse_environment_path(&unit).as_deref(),
                 Some("/home/u/.bun/bin:/usr/bin")
