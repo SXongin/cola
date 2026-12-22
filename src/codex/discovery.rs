@@ -5105,6 +5105,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
         };
         let facts = |profile, runtime_error, query_error, selected| InstallationCheckFacts {
             profile,
+            desktop_supported: true,
             runtime_error,
             query_error,
             bundle_path: Some("/bundle/codex"),

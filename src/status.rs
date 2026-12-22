@@ -1809,6 +1809,39 @@ kind = "codex"
         assert!(local.detail.contains("--remote"), "{}", local.detail);
     }
 
+    /// Linux acceptance (#1447): an embedded client is still diagnosed with the
+    /// attach remedy when no shared daemon is running at all.
+    #[test]
+    fn an_embedded_codex_client_fails_doctor_even_when_the_daemon_is_absent() {
+        let report = codex_report(
+            ClientState::Absent,
+            vec![UserClient {
+                pid: 9,
+                binary: "codex".into(),
+                state: UserClientState::Embedded,
+                detail: "no daemon is running, so the TUI fell back to an embedded app-server".into(),
+            }],
+        );
+        let checks = codex_client_checks(
+            Some(&report),
+            None,
+            config::ServerStartPolicy::Never,
+            false,
+            false,
+        );
+        let local = checks
+            .iter()
+            .find(|check| check.label == "Codex 本地客户端")
+            .expect("the local-client check");
+        assert_eq!(local.status, CheckStatus::Fail);
+        assert!(
+            local.detail.contains("codex app-server daemon start"),
+            "{}",
+            local.detail
+        );
+        assert!(local.detail.contains("--remote"), "{}", local.detail);
+    }
+
     /// An unverified sharing state is never a pass: it says exactly what the
     /// process table could not establish.
     #[test]

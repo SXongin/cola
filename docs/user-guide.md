@@ -503,6 +503,21 @@ check: the Codex live suites are advisory and a docs-only change skips their
 steps, so a green advisory check can be a skipped job rather than a green run.
 Promotion to a required check is tracked by #953 under spec #948.
 
+**Linux.** There is no supported ChatGPT Desktop on Linux and no Desktop
+transport. The shared topology is one managed app-server daemon per
+`$CODEX_HOME`, reached directly through its AF_UNIX control socket — no
+loopback TCP bridge and no Desktop environment variable. On Codex CLI `0.179.0`
+(and spot-checked `0.166.0`) a bare `codex` TUI attaches to an already running
+daemon, and when none is running it auto-starts the managed daemon and attaches;
+`codex --remote unix://` and `codex --remote unix://PATH` both attach explicitly
+to the control socket. `--no-daemon` (or `--disable daemon_auto_start` with no
+daemon) keeps an in-process embedded server and shares nothing; `cola doctor`
+reports it as a failure with the attach remedy using `/proc/<pid>/fd` plus
+`ss -x -e` peer evidence. An unofficial Desktop-like or IDE wrapper that only
+speaks WebSocket would need a loopback relay workaround tracked with #986;
+none is required by the supported Linux CLI/TUI topology and no bridge is
+started by default.
+
 The Windows "not hard-proven" row is about **proof**, not about the transport.
 The advisory live suite starts a real pinned Codex binary with a standalone
 `app-server --listen unix://<short path>` (not the managed daemon), attaches
@@ -595,9 +610,9 @@ survives an app update unverified: revalidate the relay and the switch after
 upgrading the desktop app or Codex. #986 tracks the evidence and the current
 status.
 
-### Shared Codex companion (Windows)
+### Shared Codex companion (Windows / Linux)
 
-`cola companion` owns the shared Windows setup without a shortcut or a
+`cola companion` owns the shared Desktop/daemon setup without a shortcut or a
 user-maintained script:
 
 ```bash
@@ -632,6 +647,21 @@ cannot run, status/doctor report its exact path and remedy instead of a generic
 `codex` missing error.
 `cola companion uninstall --yes` stops the companion and cola, removes the
 autostart registration, and clears the shared environment.
+
+**Linux.** Linux has no supported ChatGPT Desktop; companion runs headless from
+the systemd user unit. `cola autostart enable` writes
+`ExecStart=<cola> companion run` with `KillMode=process`, so at login the
+supervisor starts the shared `codex app-server daemon` first (respecting
+`start_server`) and then supervises cola; it creates no Desktop bridge, Desktop
+environment, or Desktop topology. `cola companion status`/`doctor` report the
+direct AF_UNIX topology and mark Desktop mode, bridge, and Desktop checks as
+not applicable instead of claiming a Desktop shared setup; an existing cola-only
+systemd unit is flagged with the `cola autostart enable` migration remedy.
+`cola companion mode` and `cola companion desktop` refuse on Linux and point at
+`codex` or `codex --remote unix://...`. On SIGTERM/SIGINT the supervisor stops
+the cola/bridge it spawned and exits cleanly, leaving the shared Codex daemon
+running; `cola stop`, `systemctl --user restart cola.service`, and updates do
+not stop the user's daemon (`codex app-server daemon stop` stops it).
 
 The companion never copies or fabricates Desktop's per-thread capability config
 or environment. cola now holds Codex `thread/resume` subscriptions only while
@@ -968,9 +998,13 @@ Register cola to start at boot/login. The started process is the `cola` binary
 itself (Lazy Start handles the OpenCode server), so no flags are needed:
 
 - **Linux**: `cola autostart enable` writes a systemd **user** unit
-  (`~/.config/systemd/user/cola.service`) and enables it. Run
-  `loginctl enable-linger $USER` (printed as a hint) so the service runs without
-  a logged-in desktop session.
+  (`~/.config/systemd/user/cola.service`) whose `ExecStart` runs
+  `cola companion run` with `KillMode=process` and enables it, so login starts
+  the shared Codex daemon before cola without putting the daemon in cola's
+  kill group. Run `loginctl enable-linger $USER` (printed as a hint) so the
+  service runs without a logged-in desktop session. A pre-existing unit that
+  launches `cola` directly keeps working until upgraded; re-run
+  `cola autostart enable` (and restart the unit or sign in again) to migrate.
 - **macOS**: writes and loads a LaunchAgent (`~/Library/LaunchAgents/com.cola.bot.plist`).
 - **Windows**: writes an `HKCU\...\Run` registry value for the sibling
   `cola-companion.exe` (falling back to `cola.exe` when absent), starts the
@@ -988,7 +1022,7 @@ itself (Lazy Start handles the OpenCode server), so no flags are needed:
 
 ## Stop
 
-`cola stop` stops the running cola instance; when a companion supervisor is running it stops that supervisor and its bridge first so cola is not revived:
+`cola stop` stops the running cola instance; when a companion supervisor is running it stops the supervised cola and its bridge/helpers first so cola is not revived (on Linux the shared Codex daemon is left running):
 
 - It goes through the platform **supervisor** first (systemd `stop` / launchd
   `bootout`) when an autostart registration is installed — a LaunchAgent with

@@ -5,6 +5,9 @@ mod backend;
 mod bridge;
 mod codex;
 mod companion;
+mod stop;
+
+pub(crate) use stop::{StopOutcome, stop_cli};
 mod completions;
 mod config;
 mod error;
@@ -720,17 +723,6 @@ fn running_daemon_pid_at(lock_path: &std::path::Path) -> Option<i32> {
     (pid_alive(pid) && is_cola_process(pid)).then_some(pid)
 }
 
-/// Outcome of `cola stop` / the stop half of `autostart disable` (ADR-0039).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopOutcome {
-    /// The running instance was stopped.
-    Stopped { pid: i32 },
-    /// No functionally-alive cola instance holds the Singleton Lock.
-    NotRunning,
-    /// The interactive user declined the confirmation.
-    Declined,
-}
-
 /// The stop decision, injectable for tests (ADR-0039): `confirm` carries the
 /// interactive answer (`None` = no prompt — non-TTY or `--yes`), `supervisor`
 /// the platform stop command when an Autostart artifact is installed.
@@ -800,7 +792,8 @@ fn run_supervisor_command(cmd: &str) -> anyhow::Result<()> {
 /// Singleton Lock holder is terminated by PID afterwards.
 pub(crate) fn stop_running_cola(assume_yes: bool) -> anyhow::Result<StopOutcome> {
     let lock = lock_file_path();
-    let confirm = running_daemon_pid_at(&lock)
+    let observed = running_daemon_pid_at(&lock);
+    let confirm = observed
         .filter(|_| !assume_yes && std::io::stdin().is_terminal())
         .map(confirm_stop)
         .transpose()?;
@@ -808,7 +801,8 @@ pub(crate) fn stop_running_cola(assume_yes: bool) -> anyhow::Result<StopOutcome>
         return Ok(StopOutcome::Declined);
     }
     crate::companion::stop_runtime()?;
-    stop_running_cola_at(&lock, confirm, autostart::supervisor_stop_command().as_deref())
+    let outcome = stop_running_cola_at(&lock, confirm, autostart::supervisor_stop_command().as_deref())?;
+    Ok(stop::resolve_stop_outcome(observed, outcome))
 }
 
 /// The stop half of `autostart disable` that [`stop_running_cola`] cannot
@@ -852,17 +846,6 @@ fn stop_supervised_without_holder_at(
     }
     run_supervisor_command(cmd)?;
     Ok(true)
-}
-
-/// `cola stop`: report the outcome and exit. Exit status stays 0 for a plain
-/// no-op and for a decline — only a failing stop is an error.
-fn stop_cli(assume_yes: bool) -> anyhow::Result<()> {
-    match stop_running_cola(assume_yes)? {
-        StopOutcome::Stopped { pid } => println!("cola 已停止（PID {pid}）。"),
-        StopOutcome::NotRunning => println!("cola 未运行。"),
-        StopOutcome::Declined => println!("已取消。"),
-    }
-    Ok(())
 }
 
 /// The running instance's restart-relevant identity, read once from the OS
@@ -3751,6 +3734,23 @@ start_server = "never"
         assert_eq!(
             stop_running_cola_at(&lock, None, None).unwrap(),
             StopOutcome::NotRunning
+        );
+    }
+
+    #[test]
+    fn a_stopped_observed_holder_is_reported_stopped_not_not_running() {
+        assert_eq!(
+            stop::resolve_stop_outcome(Some(77), StopOutcome::NotRunning),
+            StopOutcome::Stopped { pid: 77 },
+            "a companion stop may reap the observed lock holder before the PID path runs"
+        );
+        assert_eq!(
+            stop::resolve_stop_outcome(None, StopOutcome::NotRunning),
+            StopOutcome::NotRunning
+        );
+        assert_eq!(
+            stop::resolve_stop_outcome(Some(77), StopOutcome::Declined),
+            StopOutcome::Declined
         );
     }
 

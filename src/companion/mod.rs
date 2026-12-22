@@ -173,6 +173,18 @@ fn setup_logging(explicit_config: Option<&str>) -> anyhow::Result<()> {
 }
 
 fn show_mode() -> anyhow::Result<()> {
+    let host = platform::host_platform();
+    if !host.supports_desktop() {
+        println!(
+            "Companion 拓扑: {} 共享 Codex daemon（AF_UNIX 控制套接字直连，无 Desktop bridge）",
+            host.label()
+        );
+        println!(
+            "Desktop 传输模式: 不适用（{} 不支持 ChatGPT Desktop）",
+            host.label()
+        );
+        return Ok(());
+    }
     let layout = StateLayout::default();
     let mode = state::load_mode(&layout)?;
     let detected = crate::codex::installation::detect_desktop();
@@ -197,6 +209,15 @@ fn show_mode() -> anyhow::Result<()> {
 }
 
 async fn set_mode(mode: state::Mode) -> anyhow::Result<()> {
+    let host = platform::host_platform();
+    if !host.supports_desktop() {
+        anyhow::bail!(
+            "`cola companion mode` 仅设置 ChatGPT Desktop 的传输模式；{} 不支持 ChatGPT \
+             Desktop。Linux 等平台直接通过 AF_UNIX 控制套接字共享 Codex daemon，请使用 \
+             `cola companion status` / `repair`",
+            host.label()
+        );
+    }
     set_mode_at(mode, &StateLayout::default(), DEFAULT_PORT, None).await
 }
 
@@ -312,6 +333,10 @@ async fn ensure_shared_services(
 }
 
 async fn launch_desktop(standalone: bool) -> anyhow::Result<()> {
+    let host = platform::host_platform();
+    if !host.supports_desktop() {
+        anyhow::bail!("{}", platform::desktop_launch_unsupported_message(host));
+    }
     let desktop = crate::codex::installation::detect_desktop();
     ensure_desktop_installed(&desktop)?;
     let layout = StateLayout::default();
@@ -402,7 +427,16 @@ fn uninstall(yes: bool) -> anyhow::Result<()> {
     let layout = StateLayout::default();
     let _ = std::fs::remove_file(layout.companion_state());
     let _ = std::fs::remove_file(layout.companion_bridge_pid());
-    println!("cola companion 已卸载：已移除自启动注册与共享环境变量。");
+    let host = platform::host_platform();
+    if host.supports_desktop() {
+        println!("cola companion 已卸载：已移除自启动注册与共享环境变量。");
+    } else {
+        println!(
+            "cola companion 已卸载：已移除自启动注册（{} 不管理 Desktop 共享环境变量；共享 Codex \
+             daemon 保持运行，如需停止请运行 `codex app-server daemon stop`）。",
+            host.label()
+        );
+    }
     Ok(())
 }
 
@@ -508,6 +542,30 @@ mod tests {
             .await
             .expect("CLI-only shared mode must not require the Desktop bridge");
         assert!(layout.companion_state().exists(), "mode is saved");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn desktop_launch_refuses_on_linux_with_direct_attach_guidance() {
+        let error = launch_desktop(false)
+            .await
+            .expect_err("Linux has no supported ChatGPT Desktop");
+        let message = error.to_string();
+        assert!(message.contains("Linux"), "{message}");
+        assert!(message.contains("--remote"), "{message}");
+        assert!(
+            message.contains("codex`"),
+            "guidance names the direct CLI path: {message}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mode_setting_refuses_on_linux_without_claiming_a_desktop_mode() {
+        let error = set_mode(state::Mode::Shared)
+            .await
+            .expect_err("Linux has no Desktop transport mode");
+        assert!(error.to_string().contains("AF_UNIX"), "{error}");
     }
 
     #[test]

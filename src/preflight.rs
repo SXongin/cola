@@ -170,6 +170,7 @@ fn installation_check_from_parts(
         .map(|path| path.display().to_string());
     crate::codex::installation::installation_check(&crate::codex::installation::InstallationCheckFacts {
         profile,
+        desktop_supported: crate::codex::installation::desktop_platform_supported(),
         runtime_error: desktop.runtime_error.as_deref(),
         query_error: desktop.query_error.as_deref(),
         bundle_path: bundle_path.as_deref(),

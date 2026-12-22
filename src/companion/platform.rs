@@ -16,11 +16,31 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const ENV_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum HostPlatform {
     Windows,
     Macos,
+    Linux,
     Other,
+}
+
+impl HostPlatform {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::Macos => "macOS",
+            Self::Linux => "Linux",
+            Self::Other => "当前平台",
+        }
+    }
+
+    /// Whether this platform has a supported ChatGPT Desktop topology. Linux
+    /// and other platforms have no official Desktop client; they share the
+    /// Codex app-server daemon directly over its AF_UNIX control socket.
+    pub(crate) fn supports_desktop(self) -> bool {
+        matches!(self, Self::Windows | Self::Macos)
+    }
 }
 
 pub(crate) fn host_platform() -> HostPlatform {
@@ -28,8 +48,28 @@ pub(crate) fn host_platform() -> HostPlatform {
         HostPlatform::Windows
     } else if cfg!(target_os = "macos") {
         HostPlatform::Macos
+    } else if cfg!(target_os = "linux") {
+        HostPlatform::Linux
     } else {
         HostPlatform::Other
+    }
+}
+
+/// Why `cola companion desktop` cannot launch Desktop on this platform.
+pub(crate) fn desktop_launch_unsupported_message(platform: HostPlatform) -> String {
+    match platform {
+        HostPlatform::Linux => "`cola companion desktop` 不支持 Linux：Linux 没有官方 ChatGPT \
+            Desktop，共享 Codex daemon 直接使用 AF_UNIX 控制套接字。直接运行 `codex`（已运行 \
+            daemon 时自动连接），或使用 `codex --remote unix://<control socket>`"
+            .to_string(),
+        HostPlatform::Macos => "`cola companion desktop` currently supports Windows only; on \
+            macOS set CODEX_APP_SERVER_USE_LOCAL_DAEMON=1 and reopen ChatGPT"
+            .to_string(),
+        HostPlatform::Windows | HostPlatform::Other => format!(
+            "`cola companion desktop` 当前仅支持 Windows/macOS Desktop 拓扑；{} 不支持 ChatGPT \
+             Desktop，直接使用 Codex CLI/TUI 连接共享 daemon",
+            platform.label()
+        ),
     }
 }
 
@@ -59,7 +99,7 @@ pub(crate) fn env_action_for(platform: HostPlatform, mode: Mode, port: u16) -> E
         (HostPlatform::Macos, Mode::Standalone) => EnvAction::Unset {
             name: "CODEX_APP_SERVER_USE_LOCAL_DAEMON",
         },
-        (HostPlatform::Other, _) => EnvAction::Unsupported,
+        (HostPlatform::Linux | HostPlatform::Other, _) => EnvAction::Unsupported,
     }
 }
 
@@ -641,6 +681,14 @@ pub(crate) fn marked_helper_pids(supervisor_pid: Option<i32>) -> Vec<i32> {
     pids
 }
 
+/// Whether `pid` carries the companion supervisor marker inherited by every
+/// helper it spawned. The marker is present even after a supervisor restart
+/// adopts an already-running cola from a crashed predecessor.
+pub(crate) fn is_companion_spawned(pid: i32) -> bool {
+    let prefix = format!("{SUPERVISOR_ENV}=");
+    crate::process::environ(pid).is_some_and(|env| env.iter().any(|entry| entry.starts_with(&prefix)))
+}
+
 /// Whether `pid` runs a cola/cola-companion binary (by executable name,
 /// argv[0] name, or matching this binary), so a reused PID with just
 /// `companion bridge` arguments is never accepted as our bridge.
@@ -751,9 +799,7 @@ pub(crate) fn launch_desktop(standalone: bool, port: u16) -> anyhow::Result<()> 
     #[cfg(not(windows))]
     {
         let _ = (standalone, port);
-        anyhow::bail!(
-            "`cola companion desktop` currently supports Windows only; on macOS set CODEX_APP_SERVER_USE_LOCAL_DAEMON=1 and reopen ChatGPT"
-        )
+        anyhow::bail!("{}", desktop_launch_unsupported_message(host_platform()))
     }
 }
 
@@ -861,9 +907,25 @@ mod tests {
             }
         );
         assert_eq!(
+            env_action_for(HostPlatform::Linux, Mode::Shared, 4500),
+            EnvAction::Unsupported
+        );
+        assert_eq!(
             env_action_for(HostPlatform::Other, Mode::Shared, 4500),
             EnvAction::Unsupported
         );
+    }
+
+    #[test]
+    fn linux_is_a_non_desktop_platform_with_a_direct_attach_message() {
+        assert!(!HostPlatform::Linux.supports_desktop());
+        assert!(!HostPlatform::Other.supports_desktop());
+        assert!(HostPlatform::Windows.supports_desktop());
+        assert!(HostPlatform::Macos.supports_desktop());
+        let message = desktop_launch_unsupported_message(HostPlatform::Linux);
+        assert!(message.contains("Linux"), "{message}");
+        assert!(message.contains("--remote"), "{message}");
+        assert!(!message.contains("macOS"), "{message}");
     }
 
     #[test]
@@ -981,6 +1043,28 @@ mod tests {
   TCPv6  [::]:4500          [::]:0            LISTENING      56
 ";
         assert_eq!(parse_netstat_established(output, 4500), vec![99, 412]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_marker_is_scoped_to_the_spawning_supervisor() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read _line"])
+            .env(SUPERVISOR_ENV, std::process::id().to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn marked helper");
+        let pid = child.id() as i32;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && crate::process::environ(pid).is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(is_companion_spawned(pid));
+        assert!(!is_companion_spawned(std::process::id() as i32 + 1));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[cfg(unix)]

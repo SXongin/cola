@@ -110,6 +110,7 @@ pub(crate) struct InstallationInfo {
 
 pub(crate) struct InstallationCheckFacts<'a> {
     pub(crate) profile: InstallationProfile,
+    pub(crate) desktop_supported: bool,
     pub(crate) runtime_error: Option<&'a str>,
     pub(crate) query_error: Option<&'a str>,
     pub(crate) bundle_path: Option<&'a str>,
@@ -133,6 +134,11 @@ pub(crate) fn selected_cli_label(selected: Option<&SelectedCliReport>) -> String
     }
 }
 
+/// Whether the host has a supported ChatGPT Desktop topology (Windows/macOS).
+pub(crate) const fn desktop_platform_supported() -> bool {
+    cfg!(any(windows, target_os = "macos"))
+}
+
 pub(crate) fn installation_check(facts: &InstallationCheckFacts<'_>) -> Check {
     match facts.profile {
         InstallationProfile::None => installation_check_none(facts),
@@ -148,11 +154,17 @@ fn installation_check_none(facts: &InstallationCheckFacts<'_>) -> Check {
         .query_error
         .map(|error| format!("（且无法确认 ChatGPT Desktop 安装状态：{error}）"))
         .unwrap_or_default();
+    if facts.desktop_supported {
+        return Check::fail(
+            "Codex 安装画像",
+            format!(
+                "未检测到 Codex CLI 或 ChatGPT Desktop{extra}——安装 Codex CLI 并加入 PATH，或安装 ChatGPT Desktop"
+            ),
+        );
+    }
     Check::fail(
         "Codex 安装画像",
-        format!(
-            "未检测到 Codex CLI 或 ChatGPT Desktop{extra}——安装 Codex CLI 并加入 PATH，或安装 ChatGPT Desktop"
-        ),
+        format!("未检测到 Codex CLI{extra}——当前平台不支持 ChatGPT Desktop；安装 Codex CLI 并加入 PATH"),
     )
 }
 
@@ -233,6 +245,15 @@ fn installation_check_cli_only(facts: &InstallationCheckFacts<'_>) -> Check {
             "Codex 安装画像",
             format!(
                 "CLI-only：{}；无法确认 ChatGPT Desktop 是否安装：{error}",
+                selected_cli_label(facts.selected)
+            ),
+        );
+    }
+    if !facts.desktop_supported {
+        return Check::pass(
+            "Codex 安装画像",
+            format!(
+                "CLI-only：{}；当前平台不支持 ChatGPT Desktop（直接通过 AF_UNIX 控制套接字连接共享 daemon）",
                 selected_cli_label(facts.selected)
             ),
         );

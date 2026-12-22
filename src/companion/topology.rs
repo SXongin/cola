@@ -18,6 +18,7 @@ use super::state::{self, Mode};
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct CompanionStatus {
     pub version: String,
+    pub platform: platform::HostPlatform,
     pub mode: String,
     pub mode_error: Option<String>,
     pub bridge_url: String,
@@ -55,6 +56,7 @@ pub(crate) struct EnvStatus {
 pub(crate) struct SupervisorInfo {
     pub registered: Option<bool>,
     pub binary: Option<String>,
+    pub launches_companion: Option<bool>,
     pub pid: Option<i32>,
 }
 
@@ -95,6 +97,7 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
     let config_ok = matches!(&loaded, Some(Ok(_)));
     let cfg = loaded.and_then(Result::ok);
     let client = client_info(cfg.as_ref());
+    let host = platform::host_platform();
     let (mode, mode_error) = match state::load_mode(&layout) {
         Ok(mode) => (mode, None),
         Err(error) => (Mode::Shared, Some(error.to_string())),
@@ -110,10 +113,11 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
     } else {
         InstallationProfile::from_installed(desktop_install.installed, cli_installed)
     };
-    let env = gather_env(mode, port, profile, mode_error.as_deref());
+    let env = gather_env(host, mode, port, profile, mode_error.as_deref());
     let supervisor = SupervisorInfo {
         registered: crate::autostart::is_registered(),
         binary: crate::autostart::supervisor_binary_path().map(|path| path.display().to_string()),
+        launches_companion: crate::autostart::supervisor_launches_companion(),
         pid: super::running_supervisor_pid(),
     };
     let (daemon, daemon_reported) = daemon_info(environment.as_ref()).await;
@@ -122,18 +126,23 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
         cli_installed,
         selected_cli: gather_selected_cli(environment.as_ref(), daemon_reported.as_ref()),
     };
-    let bridge = gather_bridge(port, &layout, profile);
+    let bridge = gather_bridge(host, port, &layout, profile);
     let cola = cola_info(crate::lock_state());
-    let desktop = gather_desktop(mode, port, &desktop_install, profile);
+    let desktop = gather_desktop(host, mode, port, &desktop_install, profile);
     CompanionStatus {
         version: crate::version::display_version(),
-        mode: if mode_error.is_some() {
-            "unsupported".to_string()
-        } else {
-            mode.as_str().to_string()
+        platform: host,
+        mode: match mode_error {
+            Some(_) => "unsupported".to_string(),
+            None if !host.supports_desktop() => "not-applicable".to_string(),
+            None => mode.as_str().to_string(),
         },
         mode_error,
-        bridge_url: bridge::shared_url(port),
+        bridge_url: if host.supports_desktop() {
+            bridge::shared_url(port)
+        } else {
+            String::new()
+        },
         log_path: layout.companion_log().display().to_string(),
         config_path: config_path.map(|path| path.display().to_string()),
         config_ok,
@@ -148,7 +157,13 @@ pub(crate) async fn gather(explicit_config: Option<&str>, port: u16) -> Companio
     }
 }
 
-fn gather_env(mode: Mode, port: u16, profile: InstallationProfile, mode_error: Option<&str>) -> EnvStatus {
+fn gather_env(
+    host: platform::HostPlatform,
+    mode: Mode,
+    port: u16,
+    profile: InstallationProfile,
+    mode_error: Option<&str>,
+) -> EnvStatus {
     if let Some(error) = mode_error {
         return EnvStatus {
             key: None,
@@ -157,6 +172,19 @@ fn gather_env(mode: Mode, port: u16, profile: InstallationProfile, mode_error: O
             applied: None,
             state: "unsupported".to_string(),
             detail: format!("companion 状态文件不可用：{error}"),
+        };
+    }
+    if !host.supports_desktop() {
+        return EnvStatus {
+            key: None,
+            expected: None,
+            actual: None,
+            applied: None,
+            state: "skipped".to_string(),
+            detail: format!(
+                "{} 共享 Codex daemon 直接使用 AF_UNIX 控制套接字，不管理 Desktop 传输环境变量",
+                host.label()
+            ),
         };
     }
     if !profile.uses_desktop() {
@@ -169,16 +197,26 @@ fn gather_env(mode: Mode, port: u16, profile: InstallationProfile, mode_error: O
             detail: format!("{} 画像不管理 Desktop 传输环境变量", profile.as_str()),
         };
     }
-    let action = platform::env_action(mode, port);
+    let action = platform::env_action_for(host, mode, port);
     let observation = platform::read_managed_env(&action);
     env_status(mode, &action, observation)
 }
 
 fn gather_bridge(
+    host: platform::HostPlatform,
     port: u16,
     layout: &crate::state::StateLayout,
     profile: InstallationProfile,
 ) -> ComponentInfo {
+    if !host.supports_desktop() {
+        return ComponentInfo {
+            state: "skipped".to_string(),
+            detail: format!(
+                "{} 共享 Codex daemon 拓扑不需要 Desktop bridge（直连 AF_UNIX 控制套接字）",
+                host.label()
+            ),
+        };
+    }
     if !profile.uses_desktop() {
         return ComponentInfo {
             state: "skipped".to_string(),
@@ -213,12 +251,22 @@ fn gather_selected_cli(
 }
 
 fn gather_desktop(
+    host: platform::HostPlatform,
     mode: Mode,
     port: u16,
     desktop_install: &DesktopInstallation,
     profile: InstallationProfile,
 ) -> DesktopInfo {
-    let topology = platform::desktop_topology(port);
+    let topology = if host.supports_desktop() {
+        platform::desktop_topology(port)
+    } else {
+        DesktopTopology {
+            processes: Vec::new(),
+            embedded: Vec::new(),
+            connections: None,
+            attached: None,
+        }
+    };
     let bundle_path = desktop_install
         .bundled_binary
         .as_ref()
@@ -231,7 +279,7 @@ fn gather_desktop(
         bundle_version: desktop_install.bundled_version.clone(),
         runtime_error: desktop_install.runtime_error.clone(),
         query_error: desktop_install.query_error.clone(),
-        detail: desktop_detail(mode, &topology, port, desktop_install, profile),
+        detail: desktop_detail(host, mode, &topology, port, desktop_install, profile),
         processes: topology.processes,
         embedded: topology.embedded,
         connections: topology.connections,
@@ -454,12 +502,19 @@ fn cola_info(lock: crate::LockState) -> ComponentInfo {
 }
 
 pub(crate) fn desktop_detail(
+    host: platform::HostPlatform,
     mode: Mode,
     topology: &DesktopTopology,
     port: u16,
     desktop: &DesktopInstallation,
     profile: InstallationProfile,
 ) -> String {
+    if !host.supports_desktop() {
+        return format!(
+            "{} 不支持 ChatGPT Desktop；共享 Codex daemon 通过 AF_UNIX 控制套接字直连（无需 Desktop bridge）",
+            host.label()
+        );
+    }
     if !desktop.installed
         && let Some(error) = &desktop.query_error
     {
@@ -525,7 +580,12 @@ pub(crate) fn desktop_detail(
 pub(crate) fn render_status(status: &CompanionStatus) -> String {
     let mut out = String::new();
     out.push_str(&format!("cola companion — {}\n", status.version));
-    if profile_uses_desktop(status) {
+    if !status.platform.supports_desktop() {
+        out.push_str(&format!(
+            "拓扑: {} 共享 Codex daemon（AF_UNIX 控制套接字直连，无 Desktop bridge；Desktop 传输模式不适用）\n",
+            status.platform.label()
+        ));
+    } else if profile_uses_desktop(status) {
         out.push_str(&format!("模式: {} → {}\n", status.mode, status.bridge_url));
     } else {
         out.push_str(&format!(
@@ -554,15 +614,7 @@ pub(crate) fn render_status(status: &CompanionStatus) -> String {
     ));
     out.push_str(&format!("安装画像: {}\n", status.installation.profile.as_str()));
     out.push_str(&format!("Codex CLI: {}\n", selected_cli_line(status)));
-    out.push_str(&format!(
-        "Supervisor: {}\n",
-        match (status.supervisor.pid, status.supervisor.registered) {
-            (Some(pid), _) => format!("✅ 运行中 (PID {pid})"),
-            (None, Some(true)) => "❌ 已注册但未运行".to_string(),
-            (None, Some(false)) => "✗ 未注册".to_string(),
-            (None, None) => "? 自启动状态未知".to_string(),
-        }
-    ));
+    out.push_str(&format!("Supervisor: {}\n", supervisor_line(status)));
     out.push_str(&format!("环境变量: {}\n", env_line(&status.env)));
     out.push_str(&format!(
         "Codex daemon: {}\n",
@@ -586,7 +638,26 @@ fn selected_cli_line(status: &CompanionStatus) -> String {
     installation::selected_cli_label(status.installation.selected_cli.as_ref())
 }
 
+fn supervisor_line(status: &CompanionStatus) -> String {
+    if !status.platform.supports_desktop()
+        && status.supervisor.registered == Some(true)
+        && status.supervisor.pid.is_none()
+        && status.supervisor.launches_companion == Some(false)
+    {
+        return "⚠️ 已注册旧 systemd 用户单元（直接启动 cola，登录时不先启动共享 daemon）——运行 `cola autostart enable` 更新".to_string();
+    }
+    match (status.supervisor.pid, status.supervisor.registered) {
+        (Some(pid), _) => format!("✅ 运行中 (PID {pid})"),
+        (None, Some(true)) => "❌ 已注册但未运行".to_string(),
+        (None, Some(false)) => "✗ 未注册".to_string(),
+        (None, None) => "? 自启动状态未知".to_string(),
+    }
+}
+
 fn desktop_bundle_line(status: &CompanionStatus) -> String {
+    if !status.platform.supports_desktop() {
+        return format!("不适用（{} 不支持 ChatGPT Desktop）", status.platform.label());
+    }
     if !status.desktop.installed {
         return match &status.desktop.query_error {
             Some(error) => format!("⚠️ 无法确认 ChatGPT Desktop 安装状态：{error}"),
@@ -683,6 +754,7 @@ fn installation_check(status: &CompanionStatus) -> Check {
     }
     installation::installation_check(&InstallationCheckFacts {
         profile: status.installation.profile,
+        desktop_supported: status.platform.supports_desktop(),
         runtime_error: status.desktop.runtime_error.as_deref(),
         query_error: status.desktop.query_error.as_deref(),
         bundle_path: status.desktop.bundle_path.as_deref(),
@@ -696,6 +768,15 @@ fn mode_check(status: &CompanionStatus) -> Check {
         return Check::fail(
             "Companion 模式",
             format!("{error}；请使用匹配的 cola 版本或删除 `~/.cola/companion.json`"),
+        );
+    }
+    if !status.platform.supports_desktop() {
+        return Check::pass(
+            "Companion 模式",
+            format!(
+                "{} 共享 Codex daemon 通过 AF_UNIX 控制套接字直连，Desktop 传输模式不适用",
+                status.platform.label()
+            ),
         );
     }
     if !status.client.codex {
@@ -740,6 +821,16 @@ fn profile_uses_desktop(status: &CompanionStatus) -> bool {
 fn supervisor_check(status: &CompanionStatus) -> Check {
     match (status.supervisor.pid, status.supervisor.registered) {
         (Some(pid), _) => Check::pass("Companion Supervisor", format!("运行中 (PID {pid})")),
+        (None, Some(true))
+            if !status.platform.supports_desktop() && status.supervisor.launches_companion == Some(false) =>
+        {
+            let detail = "已注册的 systemd 用户单元直接启动 cola（旧拓扑），登录时不会先启动共享 Codex daemon——运行 `cola autostart enable` 更新单元，然后重新登录或 `systemctl --user restart cola.service`".to_string();
+            if status.client.codex {
+                Check::fail("Companion Supervisor", detail)
+            } else {
+                Check::warn("Companion Supervisor", detail)
+            }
+        }
         (None, Some(true)) => Check::fail(
             "Companion Supervisor",
             "已注册自启动，但 supervisor 未运行——运行 `cola autostart enable` 或重新登录",
@@ -876,6 +967,15 @@ fn bridge_check(status: &CompanionStatus) -> Check {
     if !status.client.codex {
         return Check::pass("Companion bridge", "当前客户端不是 Codex，跳过 bridge 生命周期");
     }
+    if !status.platform.supports_desktop() {
+        return Check::pass(
+            "Companion bridge",
+            format!(
+                "{} 共享 Codex daemon 拓扑不需要 Desktop bridge（直连 AF_UNIX 控制套接字）",
+                status.platform.label()
+            ),
+        );
+    }
     if !profile_uses_desktop(status) {
         return Check::pass(
             "Companion bridge",
@@ -928,6 +1028,15 @@ fn cola_check(status: &CompanionStatus) -> Check {
 fn desktop_check(status: &CompanionStatus) -> Check {
     if !status.client.codex {
         return Check::pass("ChatGPT Desktop", "当前客户端不是 Codex，跳过 Desktop 拓扑");
+    }
+    if !status.platform.supports_desktop() {
+        return Check::pass(
+            "ChatGPT Desktop",
+            format!(
+                "{} 不支持 ChatGPT Desktop；共享 Codex daemon 通过 AF_UNIX 控制套接字直连（无需 Desktop 拓扑）",
+                status.platform.label()
+            ),
+        );
     }
     if let Some(error) = &status.desktop.query_error {
         return Check::warn(
@@ -1005,6 +1114,7 @@ mod tests {
     fn sample_status() -> CompanionStatus {
         CompanionStatus {
             version: "cola 0.17.1".to_string(),
+            platform: platform::HostPlatform::Windows,
             mode: "shared".to_string(),
             mode_error: None,
             bridge_url: "ws://127.0.0.1:4500".to_string(),
@@ -1027,6 +1137,7 @@ mod tests {
             supervisor: SupervisorInfo {
                 registered: Some(true),
                 binary: Some("/apps/cola-companion.exe".to_string()),
+                launches_companion: None,
                 pid: Some(42),
             },
             daemon: DaemonInfo {
@@ -1269,6 +1380,57 @@ mod tests {
         status
     }
 
+    fn linux_status() -> CompanionStatus {
+        let mut status = sample_status();
+        status.platform = platform::HostPlatform::Linux;
+        status.mode = "not-applicable".to_string();
+        status.bridge_url = String::new();
+        status.env = EnvStatus {
+            key: None,
+            expected: None,
+            actual: None,
+            applied: None,
+            state: "skipped".to_string(),
+            detail: "Linux 共享 Codex daemon 直接使用 AF_UNIX 控制套接字，不管理 Desktop 传输环境变量"
+                .to_string(),
+        };
+        status.supervisor = SupervisorInfo {
+            registered: Some(true),
+            binary: Some("/usr/bin/cola".to_string()),
+            launches_companion: Some(true),
+            pid: Some(88),
+        };
+        status.bridge = ComponentInfo {
+            state: "skipped".to_string(),
+            detail: "Linux 共享 Codex daemon 拓扑不需要 Desktop bridge（直连 AF_UNIX 控制套接字）"
+                .to_string(),
+        };
+        status.desktop = DesktopInfo {
+            installed: false,
+            package_version: None,
+            bundle_path: None,
+            bundle_version: None,
+            runtime_error: None,
+            query_error: None,
+            processes: Vec::new(),
+            embedded: Vec::new(),
+            connections: None,
+            attached: None,
+            detail: "Linux 不支持 ChatGPT Desktop；共享 Codex daemon 通过 AF_UNIX 控制套接字直连（无需 Desktop bridge）"
+                .to_string(),
+        };
+        status.installation = InstallationInfo {
+            profile: InstallationProfile::CliOnly,
+            cli_installed: true,
+            selected_cli: Some(SelectedCliReport {
+                source: "cli".to_string(),
+                path: "/usr/bin/codex".to_string(),
+                version: Some("0.179.0".to_string()),
+            }),
+        };
+        status
+    }
+
     fn desktop_only_status() -> CompanionStatus {
         let mut status = sample_status();
         status.installation = InstallationInfo {
@@ -1309,6 +1471,88 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Desktop bundle: 未安装"), "{text}");
+    }
+
+    #[test]
+    fn linux_profile_reports_direct_shared_daemon_without_desktop_claims() {
+        let status = linux_status();
+        let checks = doctor_checks(&status);
+        assert!(
+            checks.iter().all(|check| check.status == CheckStatus::Pass),
+            "{checks:?}"
+        );
+        let mode = check(&checks, "Companion 模式");
+        assert!(mode.detail.contains("AF_UNIX"), "{}", mode.detail);
+        let bridge = check(&checks, "Companion bridge");
+        assert!(
+            bridge.detail.contains("不需要 Desktop bridge"),
+            "{}",
+            bridge.detail
+        );
+        let desktop = check(&checks, "ChatGPT Desktop");
+        assert!(
+            desktop.detail.contains("不支持 ChatGPT Desktop"),
+            "{}",
+            desktop.detail
+        );
+        let installation = check(&checks, "Codex 安装画像");
+        assert!(
+            installation.detail.contains("当前平台不支持 ChatGPT Desktop"),
+            "{}",
+            installation.detail
+        );
+        let text = render_status(&status);
+        assert!(text.contains("拓扑: Linux 共享 Codex daemon"), "{text}");
+        assert!(!text.contains("ws://127.0.0.1:4500"), "{text}");
+        assert!(!text.contains("模式: shared"), "{text}");
+        assert!(text.contains("Desktop bundle: 不适用"), "{text}");
+        assert!(text.contains("Desktop: Linux 不支持 ChatGPT Desktop"), "{text}");
+    }
+
+    #[test]
+    fn a_legacy_linux_systemd_unit_fails_doctor_with_the_migration_remedy() {
+        let mut status = linux_status();
+        status.supervisor = SupervisorInfo {
+            registered: Some(true),
+            binary: Some("/usr/bin/cola".to_string()),
+            launches_companion: Some(false),
+            pid: None,
+        };
+        let checks = doctor_checks(&status);
+        let supervisor = check(&checks, "Companion Supervisor");
+        assert_eq!(supervisor.status, CheckStatus::Fail);
+        assert!(
+            supervisor.detail.contains("cola autostart enable"),
+            "{}",
+            supervisor.detail
+        );
+        assert!(supervisor.detail.contains("旧拓扑"), "{}", supervisor.detail);
+        let text = render_status(&status);
+        assert!(text.contains("旧 systemd 用户单元"), "{text}");
+    }
+
+    #[test]
+    fn a_legacy_linux_unit_is_only_a_warning_for_a_non_codex_client() {
+        let mut status = linux_status();
+        status.client = ClientInfo {
+            id: Some("default".to_string()),
+            kind: Some("opencode".to_string()),
+            codex: false,
+        };
+        status.supervisor = SupervisorInfo {
+            registered: Some(true),
+            binary: Some("/usr/bin/cola".to_string()),
+            launches_companion: Some(false),
+            pid: None,
+        };
+        let checks = doctor_checks(&status);
+        let supervisor = check(&checks, "Companion Supervisor");
+        assert_eq!(supervisor.status, CheckStatus::Warn);
+        assert!(
+            supervisor.detail.contains("cola autostart enable"),
+            "{}",
+            supervisor.detail
+        );
     }
 
     #[test]
@@ -1511,6 +1755,7 @@ mod tests {
         };
         let not_installed = DesktopInstallation::default();
         let detail = desktop_detail(
+            platform::HostPlatform::Windows,
             Mode::Shared,
             &topology,
             4500,
@@ -1524,6 +1769,7 @@ mod tests {
             ..DesktopInstallation::default()
         };
         let detail = desktop_detail(
+            platform::HostPlatform::Windows,
             Mode::Shared,
             &topology,
             4500,
