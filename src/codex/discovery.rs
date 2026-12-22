@@ -779,9 +779,10 @@ pub(crate) async fn discover(environment: &Environment) -> Result<Discovery> {
 }
 
 /// The binary to probe: the one the daemon reports it runs, the managed package
-/// under `CODEX_HOME`, or — last resort — the CLI on `PATH`. The probe itself
-/// refuses a binary whose version does not match the server's, so a wrong last
-/// resort fails loudly rather than vouching for the daemon.
+/// under `CODEX_HOME`, the CLI the environment resolves, or the Desktop-bundled
+/// runtime when no standalone CLI exists. The probe itself refuses a binary
+/// whose version does not match the server's, so a wrong last resort fails
+/// loudly rather than vouching for the daemon.
 fn managed_binary(environment: &Environment, info: Option<&DaemonInfo>) -> PathBuf {
     if let Some(path) = info
         .and_then(|info| info.managed_codex_path.clone())
@@ -792,6 +793,16 @@ fn managed_binary(environment: &Environment, info: Option<&DaemonInfo>) -> PathB
     let package = environment.package_binary();
     if package.is_file() {
         return package;
+    }
+    if let Some(cli) = which_client(&environment.cli) {
+        return cli;
+    }
+    if let Some(bundle) = environment
+        .desktop
+        .bundled_usable()
+        .filter(|path| crate::update::is_executable_file(path))
+    {
+        return bundle.to_path_buf();
     }
     environment.cli.clone()
 }
@@ -2558,6 +2569,71 @@ mod tests {
     /// The binary the daemon runs is preferred over anything else; without a
     /// report, the managed package path is the fallback and the CLI on `PATH`
     /// the last resort.
+    #[test]
+    fn the_probe_binary_uses_the_desktop_bundle_when_the_version_report_fails() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bundled = root.path().join("bundle").join("codex");
+        std::fs::create_dir_all(bundled.parent().expect("bundle dir")).expect("bundle dir");
+        write_executable(&bundled);
+        let environment = proxy_test_environment(root.path()).with_desktop(DesktopInstallation {
+            installed: true,
+            bundled_path: Some(bundled.clone()),
+            bundled_binary: Some(bundled.clone()),
+            bundled_version: Some("0.179.0".to_string()),
+            ..DesktopInstallation::default()
+        });
+        let environment = Environment {
+            cli: root.path().join("missing-codex"),
+            ..environment
+        };
+        assert_eq!(managed_binary(&environment, None), bundled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_keeps_the_desktop_bundle_for_probing_when_the_version_query_fails() {
+        let root = crate::codex::test_server::socket_tempdir();
+        let environment = test_environment(&root.path().join("codex-home"));
+        let control = environment.socket();
+        std::fs::create_dir_all(control.parent().expect("control dir")).expect("control dir");
+        let daemon_socket = root.path().join("daemon.sock");
+        std::fs::create_dir_all(daemon_socket.parent().expect("dir")).expect("dir");
+        let _listener = std::os::unix::net::UnixListener::bind(&daemon_socket).expect("bind daemon socket");
+        std::os::unix::fs::symlink(&daemon_socket, &control).expect("symlink control socket");
+        let bundled = root.path().join("bundle-codex");
+        std::fs::write(&bundled, b"#!/bin/sh\nexit 1\n").expect("write failing bundle");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o755))
+                .expect("make bundle executable");
+        }
+        let environment = Environment {
+            cli: root.path().join("missing-codex"),
+            ..environment
+        }
+        .with_desktop(DesktopInstallation {
+            installed: true,
+            bundled_path: Some(bundled.clone()),
+            bundled_binary: Some(bundled.clone()),
+            bundled_version: Some("0.179.0".to_string()),
+            ..DesktopInstallation::default()
+        });
+
+        let found = discover(&environment)
+            .await
+            .expect("discovery survives a failed report");
+        let daemon = found.daemon.daemon().expect("the socket still proves a daemon");
+        assert!(
+            daemon.info.is_none(),
+            "the failed version report degrades to None"
+        );
+        assert_eq!(
+            daemon.managed_binary, bundled,
+            "the schema probe must still ask the usable Desktop runtime"
+        );
+        assert!(environment.socket().exists());
+    }
+
     #[test]
     fn the_probe_binary_follows_the_daemon_not_the_path_cli() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -4906,6 +4982,73 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             installation::parse_version_output(b"codex 2026.12"),
             None,
             "a two-component date is not a semver version"
+        );
+    }
+    #[test]
+    fn installation_check_covers_every_profile_branch() {
+        use crate::codex::installation::{
+            InstallationCheckFacts, InstallationProfile, SelectedCliReport, installation_check,
+        };
+
+        let selected = SelectedCliReport {
+            source: "cli".to_string(),
+            path: "/usr/bin/codex".to_string(),
+            version: Some("0.179.0".to_string()),
+        };
+        let facts = |profile, runtime_error, query_error, selected| InstallationCheckFacts {
+            profile,
+            runtime_error,
+            query_error,
+            bundle_path: Some("/bundle/codex"),
+            bundle_version: Some("0.179.0"),
+            selected,
+        };
+
+        let check = installation_check(&facts(
+            InstallationProfile::CliOnly,
+            None,
+            Some("appx query failed"),
+            Some(&selected),
+        ));
+        assert!(
+            check.detail.contains("无法确认 ChatGPT Desktop"),
+            "{}",
+            check.detail
+        );
+        let check = installation_check(&facts(InstallationProfile::CliOnly, None, None, None));
+        assert!(
+            check.detail.contains("未找到可执行的 Codex CLI"),
+            "{}",
+            check.detail
+        );
+        let check = installation_check(&facts(
+            InstallationProfile::Both,
+            Some("bundle missing"),
+            None,
+            Some(&selected),
+        ));
+        assert!(check.detail.contains("不会静默切换"), "{}", check.detail);
+        let check = installation_check(&facts(
+            InstallationProfile::Both,
+            None,
+            Some("query failed"),
+            Some(&selected),
+        ));
+        assert!(check.detail.contains("无法复核"), "{}", check.detail);
+        let check = installation_check(&facts(InstallationProfile::Both, None, None, None));
+        assert!(check.detail.contains("Both：未找到"), "{}", check.detail);
+        let check = installation_check(&facts(InstallationProfile::DesktopOnly, None, None, None));
+        assert!(check.detail.contains("未找到可执行的"), "{}", check.detail);
+        let check = installation_check(&facts(
+            InstallationProfile::None,
+            None,
+            Some("query failed"),
+            None,
+        ));
+        assert!(
+            check.detail.contains("无法确认 ChatGPT Desktop"),
+            "{}",
+            check.detail
         );
     }
 }
