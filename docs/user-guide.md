@@ -1022,9 +1022,9 @@ itself (Lazy Start handles the OpenCode server), so no flags are needed:
 (see [Stop](#stop)); `cola autostart status` shows whether it is installed.
 
 > **Important**: `enable` snapshots the **current binary path** into the
-> Autostart registration and your **current PATH**. Run it after installing (and
-> before moving the binary), and re-run it if you ever relocate cola or
-> `opencode`.
+> Autostart registration, your **current PATH**, and (on Linux) your **current
+> CODEX_HOME** when set. Run it after installing (and before moving the binary),
+> and re-run it if you ever relocate cola, `opencode`, or `CODEX_HOME`.
 
 ## Stop
 

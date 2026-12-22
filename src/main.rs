@@ -726,7 +726,7 @@ fn running_daemon_pid_at(lock_path: &std::path::Path) -> Option<i32> {
 /// The stop decision, injectable for tests (ADR-0039): `confirm` carries the
 /// interactive answer (`None` = no prompt — non-TTY or `--yes`), `supervisor`
 /// the platform stop command when an Autostart artifact is installed.
-fn stop_running_cola_at(
+pub(crate) fn stop_running_cola_at(
     lock_path: &std::path::Path,
     confirm: Option<bool>,
     supervisor: Option<&str>,
@@ -789,7 +789,9 @@ fn run_supervisor_command(cmd: &str) -> anyhow::Result<()> {
 /// Stop the running cola instance (ADR-0039). On an interactive terminal the
 /// user confirms first unless `assume_yes`; a non-TTY run never prompts, so
 /// scripts are not blocked. The Supervisor (if registered) goes first; the
-/// Singleton Lock holder is terminated by PID afterwards.
+/// Singleton Lock holder is terminated by PID afterwards. With no live lock
+/// holder this is a strict no-op — stopping a starting supervisor is the
+/// separate `autostart disable` path.
 pub(crate) fn stop_running_cola(assume_yes: bool) -> anyhow::Result<StopOutcome> {
     let lock = lock_file_path();
     let observed = running_daemon_pid_at(&lock);
@@ -797,12 +799,13 @@ pub(crate) fn stop_running_cola(assume_yes: bool) -> anyhow::Result<StopOutcome>
         .filter(|_| !assume_yes && std::io::stdin().is_terminal())
         .map(confirm_stop)
         .transpose()?;
-    if confirm == Some(false) {
-        return Ok(StopOutcome::Declined);
-    }
-    crate::companion::stop_runtime()?;
-    let outcome = stop_running_cola_at(&lock, confirm, autostart::supervisor_stop_command().as_deref())?;
-    Ok(stop::resolve_stop_outcome(observed, outcome))
+    stop::stop_running_cola_with(
+        &lock,
+        observed,
+        confirm,
+        crate::companion::stop_runtime,
+        autostart::supervisor_stop_command().as_deref(),
+    )
 }
 
 /// The stop half of `autostart disable` that [`stop_running_cola`] cannot
@@ -3735,6 +3738,69 @@ start_server = "never"
             stop_running_cola_at(&lock, None, None).unwrap(),
             StopOutcome::NotRunning
         );
+    }
+
+    #[test]
+    fn stop_without_a_live_holder_does_not_stop_the_companion_supervisor() {
+        let home = tempfile::tempdir().unwrap();
+        let lock = home.path().join("cola.lock");
+        let stop_companion = std::cell::Cell::new(false);
+        let outcome = stop::stop_running_cola_with(
+            &lock,
+            None,
+            None,
+            || {
+                stop_companion.set(true);
+                Ok(())
+            },
+            None,
+        )
+        .expect("no-holder stop");
+        assert_eq!(outcome, StopOutcome::NotRunning);
+        assert!(
+            !stop_companion.get(),
+            "cola stop must not kill a supervisor that has no live cola holder yet"
+        );
+    }
+
+    #[test]
+    fn a_declined_stop_does_not_run_companion_cleanup() {
+        let home = tempfile::tempdir().unwrap();
+        let lock = home.path().join("cola.lock");
+        let stop_companion = std::cell::Cell::new(false);
+        let outcome = stop::stop_running_cola_with(
+            &lock,
+            Some(77),
+            Some(false),
+            || {
+                stop_companion.set(true);
+                Ok(())
+            },
+            None,
+        )
+        .expect("declined stop");
+        assert_eq!(outcome, StopOutcome::Declined);
+        assert!(!stop_companion.get());
+    }
+
+    #[test]
+    fn stop_with_an_observed_holder_runs_companion_cleanup() {
+        let home = tempfile::tempdir().unwrap();
+        let lock = home.path().join("cola.lock");
+        let stop_companion = std::cell::Cell::new(false);
+        let outcome = stop::stop_running_cola_with(
+            &lock,
+            Some(77),
+            None,
+            || {
+                stop_companion.set(true);
+                Ok(())
+            },
+            None,
+        )
+        .expect("observed stop");
+        assert_eq!(outcome, StopOutcome::Stopped { pid: 77 });
+        assert!(stop_companion.get());
     }
 
     #[test]

@@ -419,7 +419,7 @@ fn uninstall(yes: bool) -> anyhow::Result<()> {
             return Ok(());
         }
         crate::StopOutcome::Stopped { pid } => println!("已停止运行中的 cola (PID {pid})。"),
-        crate::StopOutcome::NotRunning => {}
+        crate::StopOutcome::NotRunning => crate::companion::stop_runtime()?,
     }
     crate::autostart::run(AutostartAction::Disable { yes: true })?;
     let action = platform::env_action(state::Mode::Standalone, DEFAULT_PORT);

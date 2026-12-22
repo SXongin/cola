@@ -11,6 +11,28 @@ pub(crate) enum StopOutcome {
     Declined,
 }
 
+/// Shared stop decision (ADR-0039): a decline or absent lock holder returns
+/// before touching companion cleanup; an observed holder runs the companion
+/// cleanup, the supervisor/PID stop, and reports the observed holder stopped
+/// even when companion cleanup already reaped it.
+pub(crate) fn stop_running_cola_with(
+    lock: &std::path::Path,
+    observed: Option<i32>,
+    confirm: Option<bool>,
+    stop_companion: impl FnOnce() -> anyhow::Result<()>,
+    supervisor: Option<&str>,
+) -> anyhow::Result<StopOutcome> {
+    if confirm == Some(false) {
+        return Ok(StopOutcome::Declined);
+    }
+    if observed.is_none() {
+        return Ok(StopOutcome::NotRunning);
+    }
+    stop_companion()?;
+    let outcome = crate::stop_running_cola_at(lock, confirm, supervisor)?;
+    Ok(resolve_stop_outcome(observed, outcome))
+}
+
 /// Stopping the companion supervisor may already stop the lock-holding cola
 /// (its child) before the PID path runs. The caller observed that instance
 /// running, so report it as stopped rather than misleadingly "not running".
