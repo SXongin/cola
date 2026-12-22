@@ -92,8 +92,24 @@ fn redact_endpoint(raw: &str) -> String {
 /// the companion's detection and reports the exact Desktop bundle path when an
 /// installed Desktop has no usable runtime (#1459).
 async fn codex_installation_check() -> Option<Check> {
-    let environment = Environment::from_env().ok()?;
-    Some(codex_installation_check_for(&environment).await)
+    if let Ok(environment) = Environment::from_env() {
+        return Some(codex_installation_check_for(&environment).await);
+    }
+    let desktop = crate::codex::installation::detect_desktop();
+    let selected = crate::codex::discovery::which_client(std::path::Path::new("codex")).map(|path| {
+        let version = crate::codex::installation::cli_version(&path);
+        crate::codex::installation::SelectedCliReport {
+            source: "cli".to_string(),
+            path: path.display().to_string(),
+            version,
+        }
+    });
+    let profile = if desktop.query_error.is_some() {
+        crate::codex::installation::InstallationProfile::Unknown
+    } else {
+        crate::codex::installation::InstallationProfile::from_installed(desktop.installed, selected.is_some())
+    };
+    Some(installation_check_from_parts(profile, &desktop, selected))
 }
 
 pub(crate) async fn codex_installation_check_for(environment: &Environment) -> Check {
@@ -108,7 +124,6 @@ fn codex_installation_check_from(
     environment: &Environment,
     daemon_info: Option<&crate::codex::discovery::DaemonInfo>,
 ) -> Check {
-    let desktop = &environment.desktop;
     let profile = crate::codex::installation::profile_for(environment);
     let selected = crate::codex::discovery::selected_cli(environment, daemon_info).map(|(source, path)| {
         let version = crate::codex::installation::cli_version(&path);
@@ -118,6 +133,14 @@ fn codex_installation_check_from(
             version,
         }
     });
+    installation_check_from_parts(profile, &environment.desktop, selected)
+}
+
+fn installation_check_from_parts(
+    profile: crate::codex::installation::InstallationProfile,
+    desktop: &crate::codex::installation::DesktopInstallation,
+    selected: Option<crate::codex::installation::SelectedCliReport>,
+) -> Check {
     let bundle_path = desktop
         .bundled_binary
         .as_ref()

@@ -439,7 +439,7 @@ kind = "codex"
 default_client = "ada"
 ```
 
-1. **Install a Codex runtime.** cola is written against `codex-cli 0.166.0`; an
+1. **Install the Codex CLI or use ChatGPT Desktop.** cola is written against `codex-cli 0.166.0`; an
    older binary is refused with the pinned version in the error, and a newer one
    is probed against its own generated schema. The detected installation profile
    is `desktop-only` (ChatGPT Desktop only, using its bundled runtime),

@@ -4418,6 +4418,42 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
         assert!(error.to_string().contains("did not appear"), "{error}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_runs_the_desktop_bundled_runtime_without_a_path_cli() {
+        use crate::codex::test_server::FakeCodex;
+
+        let root = crate::codex::test_server::socket_tempdir();
+        let environment = test_environment(&root.path().join("codex-home"));
+        std::fs::create_dir_all(environment.socket().parent().expect("control dir")).expect("control dir");
+        let daemon_socket = root.path().join("daemon.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&daemon_socket).expect("bind daemon socket");
+        let managed = root.path().join("managed-codex");
+        let bundle = FakeCodex::write(
+            root.path(),
+            &environment.socket(),
+            Some(&daemon_socket),
+            None,
+            &managed,
+        );
+        let environment = Environment {
+            cli: root.path().join("missing-codex"),
+            ..environment
+        }
+        .with_desktop(DesktopInstallation {
+            installed: true,
+            bundled_path: Some(bundle.binary.clone()),
+            bundled_binary: Some(bundle.binary.clone()),
+            bundled_version: Some("0.166.0".to_string()),
+            ..DesktopInstallation::default()
+        });
+
+        start(&environment)
+            .await
+            .expect("the Desktop bundle starts the daemon");
+        assert_eq!(bundle.starts(), 1);
+    }
+
     /// `daemon start` is idempotent: a daemon that appeared between the
     /// snapshot and the command (a replacement racing a failed dial) makes it a
     /// no-op, so no identity changes. That must return the serving daemon, not
