@@ -153,18 +153,27 @@ fn installation_check_none(facts: &InstallationCheckFacts<'_>) -> Check {
 }
 
 fn installation_check_desktop_only(facts: &InstallationCheckFacts<'_>) -> Check {
+    if facts.selected.is_none() {
+        return match facts.runtime_error {
+            Some(error) => Check::fail(
+                "Codex 安装画像",
+                format!(
+                    "Desktop-only：ChatGPT Desktop 已安装，但内置 Codex runtime 不可用：{error}；安装独立 Codex CLI 到 PATH，或修复/重装 ChatGPT Desktop"
+                ),
+            ),
+            None => Check::fail(
+                "Codex 安装画像",
+                "Desktop-only：未找到可执行的 ChatGPT Desktop 内置 Codex runtime",
+            ),
+        };
+    }
     if let Some(error) = facts.runtime_error {
-        return Check::fail(
+        return Check::warn(
             "Codex 安装画像",
             format!(
-                "Desktop-only：ChatGPT Desktop 已安装，但内置 Codex runtime 不可用：{error}；安装独立 Codex CLI 到 PATH，或修复/重装 ChatGPT Desktop"
+                "Desktop-only：{} 可用，但 ChatGPT Desktop 内置 Codex runtime 不可用：{error}；当前使用已选中的 runtime",
+                selected_cli_label(facts.selected)
             ),
-        );
-    }
-    if facts.selected.is_none() {
-        return Check::fail(
-            "Codex 安装画像",
-            "Desktop-only：未找到可执行的 ChatGPT Desktop 内置 Codex runtime",
         );
     }
     Check::pass(

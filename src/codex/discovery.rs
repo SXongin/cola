@@ -5050,5 +5050,23 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             "{}",
             check.detail
         );
+        let check = installation_check(&facts(
+            InstallationProfile::DesktopOnly,
+            Some("bundle missing"),
+            None,
+            Some(&selected),
+        ));
+        assert!(
+            check.detail.contains("当前使用已选中的 runtime"),
+            "{}",
+            check.detail
+        );
+        let check = installation_check(&facts(
+            InstallationProfile::DesktopOnly,
+            Some("bundle missing"),
+            None,
+            None,
+        ));
+        assert!(check.detail.contains("bundle missing"), "{}", check.detail);
     }
 }
