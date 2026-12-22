@@ -394,6 +394,18 @@ default_client = "ada"
 非强制检查可能只是被跳过的任务，而不是一次绿色运行。提升为必需检查由 spec
 #948 下的 #953 跟踪。
 
+**Linux。** Linux 没有官方支持的 ChatGPT Desktop，也没有 Desktop 传输层。共享
+拓扑是每个 `$CODEX_HOME` 一个托管的 app-server daemon，客户端通过其 AF_UNIX
+控制套接字直接连接——没有回环 TCP bridge，也没有 Desktop 环境变量。在 Codex
+CLI `0.179.0`（并抽测了 `0.166.0`）上，不带参数的 `codex` TUI 会附加到已在运行
+的 daemon；没有 daemon 运行时，它会自动启动托管 daemon 并附加。`codex --remote
+unix://` 与 `codex --remote unix://PATH` 都会显式附加到该控制套接字。
+`--no-daemon`（或没有 daemon 时的 `--disable daemon_auto_start`）会保留进程内
+嵌服务器，不与其他客户端共享；`cola doctor` 会借助 `/proc/<pid>/fd` 与
+`ss -x -e` peer 证据把它报告为失败并给出附加修复建议。只支持 WebSocket 的
+非官方桌面类或 IDE 包装器需要回环中继变通方案（由 #986 跟踪）；受支持的 Linux
+CLI/TUI 拓扑不需要它，默认也不会启动任何 bridge。
+
 Windows 的“未经硬证明”说的是**证明**，不是传输。非强制的 live 套件会用真实
 固定版本的 Codex 二进制启动独立的
 `app-server --listen unix://<short path>`（不是托管 daemon），通过代理连接
@@ -473,9 +485,9 @@ runtime：cola 是其中一个连接，桌面端必须是另一个。这是
 两个环境变量都未文档化、可能变更，升级桌面端或 Codex 后都需要重新验证中继和
 开关；证据与当前状态由 #986 跟踪。
 
-### 共享 Codex companion（Windows）
+### 共享 Codex companion（Windows / Linux）
 
-`cola companion` 无需快捷方式或手写脚本即可托管 Windows 共享拓扑：
+`cola companion` 无需快捷方式或手写脚本即可托管共享 Desktop/daemon 拓扑：
 
 ```bash
 cola companion status
@@ -504,6 +516,20 @@ daemon 启动使用内置 runtime；内置 runtime 缺失或无法运行时，st
 会报告确切路径与修复建议，而不是泛化的 `codex` 缺失错误。
 `cola companion uninstall --yes` 会停止 companion 与 cola、移除
 自启动注册并清除共享环境变量。
+
+**Linux。** Linux 没有官方支持的 ChatGPT Desktop；companion 在 Linux 上以无桌面
+模式由 systemd 用户单元运行。`cola autostart enable` 写入带 `KillMode=process`
+的 `ExecStart=<cola> companion run`，因此登录时 supervisor 会先启动共享的
+`codex app-server daemon`（遵守 `start_server`），再监督 cola；它不创建
+Desktop bridge、Desktop 环境变量或 Desktop 拓扑。`cola companion status` /
+`doctor` 报告 AF_UNIX 直连拓扑，并把 Desktop 模式、bridge 与 Desktop 检查标为
+不适用，而不是声称处于 Desktop 共享模式；旧的仅启动 cola 的 systemd 单元会被
+标出并给出 `cola autostart enable` 迁移建议。`cola companion mode` 与
+`cola companion desktop` 在 Linux 上会拒绝执行，并指向 `codex` 或
+`codex --remote unix://...`。收到 SIGTERM/SIGINT 时 supervisor 会停止自己启动的
+cola/bridge 后正常退出，保持共享 Codex daemon 继续运行；`cola stop`、
+`systemctl --user restart cola.service` 与更新都不会停止用户的 daemon（停止它用
+`codex app-server daemon stop`）。
 
 companion 绝不复制或伪造 Desktop 的线程级能力配置/环境变量。cola 现在只在需要
 时保持 Codex 的 `thread/resume` 订阅（自己的活跃回合、待回答的权限/问题，或
@@ -776,9 +802,12 @@ true`（OpenCode 自己的设置）会让 cola 跳过启动 service；此时它�
 把 cola 注册为开机/登录时启动。启动的进程就是 `cola` 二进制本身（OpenCode 服务器由按需启动机制处理），因此不需要任何参数：
 
 - **Linux**：`cola autostart enable` 写入一个 systemd **用户**单元
-  （`~/.config/systemd/user/cola.service`）并启用它。运行
+  （`~/.config/systemd/user/cola.service`），其 `ExecStart` 以
+  `KillMode=process` 运行 `cola companion run` 并启用它，使登录时先启动共享
+  Codex daemon 再启动 cola，同时不把 daemon 放进 cola 的清理进程组。运行
   `loginctl enable-linger $USER`（会作为提示打印）以便服务在没有登录桌面
-  会话时也能运行。
+  会话时也能运行。已有的直接启动 `cola` 的旧单元会继续工作直到升级；重新运行
+  `cola autostart enable`（并重启单元或重新登录）即可迁移。
 - **macOS**：写入并加载 LaunchAgent
   （`~/Library/LaunchAgents/com.cola.bot.plist`）。
 - **Windows**：为同目录的 `cola-companion.exe` 写入 `HKCU\...\Run` 注册表值
@@ -795,7 +824,7 @@ true`（OpenCode 自己的设置）会让 cola 跳过启动 service；此时它�
 
 ## 停止
 
-`cola stop` 停止正在运行的 cola 实例；若有 companion supervisor 在运行，会先停止它及其 bridge，避免 cola 被重新拉起：
+`cola stop` 停止正在运行的 cola 实例；若有 companion supervisor 在运行，会先停止其监督的 cola 与 bridge/helpers，避免 cola 被重新拉起（在 Linux 上共享 Codex daemon 保持运行）：
 
 - 已安装自动启动注册时，它先经平台的**监督程序**（systemd `stop` / launchd
   `bootout`）——否则带 `KeepAlive` 的 LaunchAgent 会把直接杀掉的进程重新

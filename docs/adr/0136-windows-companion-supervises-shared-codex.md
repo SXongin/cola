@@ -4,6 +4,10 @@
 > installation profile (Desktop-only, CLI-only, both, none), selecting a
 > deterministic CLI source and naming the selected CLI and Desktop bundle
 > versions in status/doctor.
+>
+> **Amended by ADR-0140**: on Linux the same companion supervisor runs headless
+> from the systemd user unit, starting the shared app-server daemon and cola
+> with no Desktop bridge or Desktop environment.
 
 **Amends**: ADR-0013, ADR-0039.
 

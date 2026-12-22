@@ -90,11 +90,13 @@ impl Memo {
     }
 }
 
-/// Run until killed. Holds the companion singleton lock so a duplicate
-/// launcher exits quietly.
+/// Run until a shutdown signal. Holds the companion singleton lock so a
+/// duplicate launcher exits quietly. On SIGTERM/SIGINT the supervisor stops
+/// its supervised cola/helpers and exits cleanly, leaving the shared Codex
+/// daemon running (ADR-0090).
 pub(crate) async fn run(config: Option<&str>, interval: Duration) -> anyhow::Result<()> {
     let layout = StateLayout::default();
-    let Some(_lock) = SupervisorLock::acquire(layout.companion_lock())? else {
+    let Some(lock) = SupervisorLock::acquire(layout.companion_lock())? else {
         tracing::info!("companion supervisor is already running; exiting duplicate");
         return Ok(());
     };
@@ -105,10 +107,90 @@ pub(crate) async fn run(config: Option<&str>, interval: Duration) -> anyhow::Res
     );
     let interval = interval.max(Duration::from_secs(1));
     let mut memo = Memo::default();
+    let mut shutdown = ShutdownSignals::new()?;
+    cycle(config, &mut memo, false).await;
     loop {
-        cycle(config, &mut memo, false).await;
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            _ = shutdown.recv() => {
+                tracing::info!(
+                    "companion supervisor stopping; stopping supervised cola/helpers and leaving the \
+                     shared Codex daemon running"
+                );
+                let layout = StateLayout::default();
+                if let Err(error) = stop_supervisor_owned_helpers(&layout) {
+                    tracing::warn!("companion supervisor cleanup failed: {error}");
+                }
+                drop(lock);
+                return Ok(());
+            }
+            _ = tokio::time::sleep(interval) => {
+                cycle(config, &mut memo, false).await;
+            }
+        }
     }
+}
+
+struct ShutdownSignals {
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn new() -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Self {
+                terminate: signal(SignalKind::terminate())?,
+                interrupt: signal(SignalKind::interrupt())?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.terminate.recv() => {}
+                _ = self.interrupt.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+/// Stop only processes this supervisor spawned: a cola that already holds the
+/// singleton lock, a startup-window pid, the bridge, and any other marked
+/// helper. The shared Codex daemon is explicitly not touched.
+fn stop_supervisor_owned_helpers(layout: &StateLayout) -> anyhow::Result<()> {
+    let supervisor = std::process::id() as i32;
+    if let crate::LockState::Held(pid) = crate::lock_state()
+        && pid != supervisor
+        && platform::is_companion_spawned(pid)
+    {
+        stop_pid(pid, "companion 启动的 cola")?;
+    }
+    if let Some(pid) = stop_spawned_cola(layout)? {
+        tracing::info!("stopped companion-spawned cola (PID {pid})");
+    }
+    if let Some(pid) = stop_bridge(layout)? {
+        tracing::info!("stopped companion bridge (PID {pid})");
+    }
+    for pid in platform::marked_helper_pids(Some(supervisor)) {
+        if pid != supervisor && crate::process::alive(pid) {
+            stop_pid(pid, "companion helper")?;
+        }
+    }
+    Ok(())
 }
 
 /// One forced pass for `cola companion repair`.
@@ -172,6 +254,7 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
     };
     let desktop_scope = desktop_scope(profile, detected.query_error.is_some());
 
+    let host = platform::host_platform();
     if codex {
         if desktop_scope {
             clear_unsafe_shared_env(mode, port, memo, force);
@@ -181,6 +264,14 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
         if desktop_scope {
             let services_ready = memo.is_ready(KEY_DAEMON) && memo.is_ready(KEY_BRIDGE);
             maintain_env(mode, port, services_ready, memo, force);
+        } else if !host.supports_desktop() {
+            memo.note_ok(
+                KEY_ENV,
+                format!(
+                    "{} 共享 Codex daemon 直接使用 AF_UNIX 控制套接字，不管理 Desktop 传输环境变量",
+                    host.label()
+                ),
+            );
         } else {
             memo.note_ok(
                 KEY_ENV,
@@ -229,7 +320,14 @@ fn supervise_bridge(
         }
         return;
     }
-    let skipped = format!("{} 画像不启动 Desktop bridge", profile.as_str());
+    let skipped = if !platform::host_platform().supports_desktop() {
+        format!(
+            "{} 共享 Codex daemon 拓扑不需要 Desktop bridge（直连 AF_UNIX 控制套接字）",
+            platform::host_platform().label()
+        )
+    } else {
+        format!("{} 画像不启动 Desktop bridge", profile.as_str())
+    };
     if !matches!(
         platform::bridge_listener(port, &layout.companion_bridge_pid()),
         platform::BridgeListener::Owned(_)
@@ -261,10 +359,15 @@ fn supervise_desktop(
     memo: &mut Memo,
 ) {
     if !desktop_scope {
-        memo.note_ok(
-            KEY_DESKTOP,
-            format!("{} 画像不使用 ChatGPT Desktop 拓扑", profile.as_str()),
-        );
+        let detail = if !platform::host_platform().supports_desktop() {
+            format!(
+                "{} 不支持 ChatGPT Desktop；共享 Codex daemon 通过 AF_UNIX 控制套接字直连",
+                platform::host_platform().label()
+            )
+        } else {
+            format!("{} 画像不使用 ChatGPT Desktop 拓扑", profile.as_str())
+        };
+        memo.note_ok(KEY_DESKTOP, detail);
         return;
     }
     let desktop = installation::detect_desktop();
@@ -280,7 +383,14 @@ fn supervise_desktop(
                 .join("、")
         )
     } else {
-        topology::desktop_detail(mode, &topology, port, &desktop, profile)
+        topology::desktop_detail(
+            platform::host_platform(),
+            mode,
+            &topology,
+            port,
+            &desktop,
+            profile,
+        )
     };
     memo.note_ok(KEY_DESKTOP, detail);
 }

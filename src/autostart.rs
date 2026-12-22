@@ -228,6 +228,21 @@ pub(crate) fn supervisor_binary_path() -> Option<std::path::PathBuf> {
     }
 }
 
+/// Whether the installed Linux systemd user unit launches the companion
+/// supervisor (`cola companion run`) rather than cola directly. `None` when no
+/// unit is installed, the unit cannot be parsed, or the platform has no such
+/// unit distinction.
+pub(crate) fn supervisor_launches_companion() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::launches_companion()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// The absolute path of the running cola binary — what the launcher starts.
 fn exe_path() -> anyhow::Result<String> {
     let exe = std::env::current_exe().context("cannot resolve own executable path")?;
@@ -459,11 +474,12 @@ mod linux {
     fn unit_content(exe: &str, path_snapshot: &str) -> String {
         format!(
             "[Unit]\n\
-             Description=cola bridge bot (OpenCode to Feishu)\n\
+             Description=cola companion supervisor (OpenCode/Codex to Feishu)\n\
              After=network.target\n\n\
              [Service]\n\
              Type=simple\n\
-             ExecStart={}\n\
+             ExecStart={} companion run\n\
+             KillMode=process\n\
              Restart=on-failure\n\
              RestartSec=5\n\
              Environment=PATH={}\n\n\
@@ -477,6 +493,7 @@ mod linux {
     pub(super) fn enable() -> anyhow::Result<()> {
         let exe = exe_path()?;
         let path = unit_path();
+        let was_legacy = path.exists() && launches_companion() == Some(false);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).context("create systemd user dir")?;
         }
@@ -486,11 +503,18 @@ mod linux {
         run_ok("systemctl", &["--user", "daemon-reload"], "daemon-reload")?;
         run_ok("systemctl", &["--user", "enable", UNIT_NAME], "enable")?;
         println!(
-            "cola autostart enabled: {} (ExecStart={})\n\
+            "cola autostart enabled: {} (ExecStart={} companion run)\n\
+             supervisor: systemd 用户单元登录时先启动共享 Codex daemon，再监督 cola\n\
              提示: 无头环境（无桌面登录）请运行 `loginctl enable-linger $USER` 让用户服务开机即起。",
             path.display(),
             exe
         );
+        if was_legacy {
+            println!(
+                "提示: 已将旧单元更新为 companion supervisor；若服务已在运行，请运行 \
+                 `systemctl --user restart {UNIT_NAME}` 使新单元立即生效。"
+            );
+        }
         Ok(())
     }
 
@@ -515,6 +539,15 @@ mod linux {
             return Ok(());
         }
         println!("cola autostart: installed at {}", path.display());
+        let companion = launches_companion();
+        match companion {
+            Some(true) => println!("  launch: companion supervisor (ExecStart runs `cola companion run`)"),
+            Some(false) => println!(
+                "  launch: legacy cola (ExecStart does not run `cola companion run`; re-run \
+                 `cola autostart enable` to schedule the shared Codex daemon)"
+            ),
+            None => println!("  launch: could not parse ExecStart from the unit"),
+        }
         let out = crate::process::output_with_deadline(
             "systemctl",
             &["--user", "is-enabled", UNIT_NAME],
@@ -530,6 +563,15 @@ mod linux {
             _ => println!(
                 "  systemd: could not query `systemctl --user is-enabled` (no systemd user session, or the query timed out)"
             ),
+        }
+        if companion == Some(true) {
+            match crate::companion::running_supervisor_pid() {
+                Some(pid) => println!("  companion supervisor: running (PID {pid})"),
+                None => println!(
+                    "  companion supervisor: not running — run `systemctl --user start {UNIT_NAME}` \
+                     or sign in again"
+                ),
+            }
         }
         Ok(())
     }
@@ -579,19 +621,50 @@ mod linux {
         )
     }
 
-    /// Parse the executable from a systemd unit's `ExecStart=` line. The
-    /// generated unit quotes paths with spaces (`systemd_quote`); an unquoted
-    /// value may carry arguments, so only the first word is taken.
-    fn parse_exec_start(content: &str) -> Option<String> {
-        let line = content
+    /// Split one `ExecStart=` value into arguments, honouring the double
+    /// quotes `systemd_quote` adds around a path with spaces.
+    fn exec_start_args(content: &str) -> Option<Vec<String>> {
+        let value = content
             .lines()
-            .find_map(|l| l.trim().strip_prefix("ExecStart="))?;
-        let trimmed = line.trim();
-        if let Some(q) = trimmed.strip_prefix('"') {
-            q.strip_suffix('"').map(str::to_string)
-        } else {
-            Some(trimmed.split_whitespace().next()?.to_string())
+            .find_map(|line| line.trim().strip_prefix("ExecStart="))?
+            .trim();
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut quoted = false;
+        for ch in value.chars() {
+            match ch {
+                '"' => quoted = !quoted,
+                c if c.is_whitespace() && !quoted => {
+                    if !current.is_empty() {
+                        args.push(std::mem::take(&mut current));
+                    }
+                }
+                c => current.push(c),
+            }
         }
+        if !current.is_empty() {
+            args.push(current);
+        }
+        Some(args)
+    }
+
+    /// Whether the unit's `ExecStart=` launches the companion supervisor.
+    fn runs_companion(content: &str) -> bool {
+        let args = exec_start_args(content).unwrap_or_default();
+        args.get(1).is_some_and(|arg| arg == "companion") && args.get(2).is_some_and(|arg| arg == "run")
+    }
+
+    /// Parse the executable from a systemd unit's `ExecStart=` line. The
+    /// generated unit quotes paths with spaces (`systemd_quote`); arguments
+    /// after the executable are ignored.
+    fn parse_exec_start(content: &str) -> Option<String> {
+        exec_start_args(content)?.into_iter().next()
+    }
+
+    /// Whether the installed unit launches `cola companion run`.
+    pub(super) fn launches_companion() -> Option<bool> {
+        let raw = std::fs::read_to_string(unit_path()).ok()?;
+        Some(runs_companion(&raw))
     }
 
     /// The binary path the installed systemd unit would start.
@@ -637,6 +710,32 @@ mod linux {
                 parse_exec_start(&sample_unit("/usr/bin/cola --config /etc/cola.toml")).as_deref(),
                 Some("/usr/bin/cola")
             );
+            assert_eq!(
+                parse_exec_start(&sample_unit("/usr/bin/cola companion run")).as_deref(),
+                Some("/usr/bin/cola")
+            );
+        }
+
+        #[test]
+        fn parse_exec_start_handles_a_quoted_path_with_arguments() {
+            let unit = sample_unit("\"/home/u/my apps/cola\" companion run");
+            assert_eq!(parse_exec_start(&unit).as_deref(), Some("/home/u/my apps/cola"));
+            assert!(runs_companion(&unit));
+        }
+
+        #[test]
+        fn generated_unit_runs_the_companion_supervisor_without_cgroup_killing_daemon() {
+            let unit = super::unit_content("/usr/bin/cola", "/usr/bin");
+            assert!(unit.contains("ExecStart=/usr/bin/cola companion run"), "{unit}");
+            assert!(unit.contains("KillMode=process"), "{unit}");
+            assert!(runs_companion(&unit));
+            assert_eq!(parse_exec_start(&unit).as_deref(), Some("/usr/bin/cola"));
+        }
+
+        #[test]
+        fn legacy_unit_is_not_misread_as_companion_supervisor() {
+            let unit = sample_unit("/usr/bin/cola");
+            assert!(!runs_companion(&unit));
         }
 
         #[test]
