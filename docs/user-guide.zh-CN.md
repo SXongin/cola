@@ -347,7 +347,9 @@ default_client = "ada"
    `$CODEX_HOME/packages/app-server-daemon/current/bin/codex` 托管包，再配置的
    CLI / `PATH` 上的 `codex`，最后是 ChatGPT Desktop 内置 runtime（Windows
    Appx 包里的 `app/resources/codex.exe`，macOS 的
-   `Contents/Resources/codex`）。双装时保留已选中的托管/独立 CLI，
+   `Contents/Resources/codex`）。管理命令（`daemon start`/`version`）先用
+   配置的/`PATH` CLI，再用 Desktop 内置 runtime，最后回退到托管包。双装时
+   保留已选中的托管/独立 CLI，
    status/doctor 会列出 Desktop bundle 版本与不一致，不会静默切换二进制。
    都不可执行时，错误会列出每一步以及 Desktop 内置 runtime 的确切缺失/不可
    运行状态。没有 app-server daemon 运行时，`start_server = "auto"` 会通过

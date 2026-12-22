@@ -985,8 +985,8 @@ fn select_proxy_binary(attempts: &[ProxyBinaryAttempt]) -> Result<PathBuf> {
 }
 
 /// The CLI used for `app-server daemon …`: the configured/`PATH` CLI, then the
-/// Desktop-bundled runtime. A machine with neither Desktop nor CLI gets one
-/// named diagnosis instead of a bare spawn failure.
+/// Desktop-bundled runtime, then the managed package. A machine with none of
+/// them gets one named diagnosis instead of a bare spawn failure.
 fn management_cli(environment: &Environment) -> Result<PathBuf> {
     if let Some(path) = which_client(&environment.cli) {
         return Ok(path);
@@ -997,6 +997,10 @@ fn management_cli(environment: &Environment) -> Result<PathBuf> {
         .filter(|path| crate::update::is_executable_file(path))
     {
         return Ok(path.to_path_buf());
+    }
+    let package = environment.package_binary();
+    if crate::update::is_executable_file(&package) {
+        return Ok(package);
     }
     Err(CodexError::Daemon(missing_runtime_message(environment)))
 }
@@ -4642,6 +4646,71 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
                 && tried.contains(&expected.display().to_string()),
             "the Desktop step names the exact missing/unusable bundle: {tried}"
         );
+    }
+
+    #[test]
+    fn management_cli_prefers_the_bundle_then_the_managed_package() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bundled = root.path().join("bundle").join("codex");
+        std::fs::create_dir_all(bundled.parent().expect("bundle dir")).expect("bundle dir");
+        write_executable(&bundled);
+        let environment = proxy_test_environment(root.path()).with_desktop(DesktopInstallation {
+            installed: true,
+            bundled_path: Some(bundled.clone()),
+            bundled_binary: Some(bundled.clone()),
+            bundled_version: Some("0.179.0".to_string()),
+            ..DesktopInstallation::default()
+        });
+        let environment = Environment {
+            cli: root.path().join("missing-codex"),
+            ..environment
+        };
+        assert_eq!(management_cli(&environment).expect("bundle"), bundled);
+
+        let package = environment.package_binary();
+        std::fs::create_dir_all(package.parent().expect("package dir")).expect("package dir");
+        write_executable(&package);
+        let without_bundle = environment.with_desktop(DesktopInstallation {
+            installed: true,
+            bundled_path: Some(bundled.clone()),
+            runtime_error: Some("bundle unavailable".to_string()),
+            ..DesktopInstallation::default()
+        });
+        assert_eq!(
+            management_cli(&without_bundle).expect("managed package fallback"),
+            package
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_version_runs_the_desktop_bundled_runtime() {
+        use crate::codex::test_server::FakeCodex;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let environment = test_environment(&root.path().join("codex-home"));
+        let control = environment.socket();
+        std::fs::create_dir_all(control.parent().expect("control dir")).expect("control dir");
+        std::fs::write(&control, b"").expect("control path exists");
+        let managed = root.path().join("managed-codex");
+        let cli = FakeCodex::write(root.path(), &control, None, None, &managed);
+        let environment = Environment {
+            cli: root.path().join("missing-codex"),
+            ..environment
+        }
+        .with_desktop(DesktopInstallation {
+            installed: true,
+            bundled_path: Some(cli.binary.clone()),
+            bundled_binary: Some(cli.binary.clone()),
+            bundled_version: Some("0.166.0".to_string()),
+            ..DesktopInstallation::default()
+        });
+
+        let info = daemon_version(&environment)
+            .await
+            .expect("the desktop bundle answers daemon version");
+        assert_eq!(info.app_server_version.as_deref(), Some("0.166.0"));
+        assert_eq!(cli.invocations().len(), 1);
     }
 
     #[test]
