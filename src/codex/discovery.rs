@@ -4992,6 +4992,47 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             "a two-component date is not a semver version"
         );
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn top_level_installation_check_names_the_daemon_reported_cli() {
+        use crate::codex::test_server::FakeCodex;
+
+        let root = crate::codex::test_server::socket_tempdir();
+        let environment = test_environment(&root.path().join("codex-home"));
+        let control = environment.socket();
+        std::fs::create_dir_all(control.parent().expect("control dir")).expect("control dir");
+        let daemon_socket = root.path().join("daemon.sock");
+        std::fs::create_dir_all(daemon_socket.parent().expect("dir")).expect("dir");
+        let _listener = std::os::unix::net::UnixListener::bind(&daemon_socket).expect("bind daemon socket");
+        std::os::unix::fs::symlink(&daemon_socket, &control).expect("symlink control socket");
+        let managed = root.path().join("managed-codex");
+        write_executable(&managed);
+        let cli = FakeCodex::write(root.path(), &control, Some(&daemon_socket), None, &managed);
+        let path_cli = cli.binary.clone();
+        let environment = Environment {
+            cli: path_cli.clone(),
+            ..environment
+        };
+
+        let check = crate::preflight::codex_installation_check_for(&environment).await;
+        assert!(check.detail.contains("daemon-managed"), "{}", check.detail);
+        assert!(
+            check.detail.contains(&managed.display().to_string()),
+            "{}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains(&path_cli.display().to_string()),
+            "the daemon-reported binary outranks PATH: {}",
+            check.detail
+        );
+        assert_eq!(
+            cli.starts(),
+            0,
+            "installation inspection only reads daemon version"
+        );
+    }
+
     #[test]
     fn installation_check_covers_every_profile_branch() {
         use crate::codex::installation::{
