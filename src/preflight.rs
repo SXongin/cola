@@ -96,20 +96,42 @@ async fn codex_installation_check() -> Option<Check> {
         return Some(codex_installation_check_for(&environment).await);
     }
     let desktop = crate::codex::installation::detect_desktop();
-    let selected = crate::codex::discovery::which_client(std::path::Path::new("codex")).map(|path| {
-        let version = crate::codex::installation::cli_version(&path);
-        crate::codex::installation::SelectedCliReport {
-            source: "cli".to_string(),
-            path: path.display().to_string(),
-            version,
-        }
-    });
+    let path_cli = crate::codex::discovery::which_client(std::path::Path::new("codex"));
+    Some(codex_installation_check_fallback_with(&desktop, path_cli))
+}
+
+pub(crate) fn codex_installation_check_fallback_with(
+    desktop: &crate::codex::installation::DesktopInstallation,
+    path_cli: Option<std::path::PathBuf>,
+) -> Check {
+    let cli_installed = path_cli.is_some();
+    let selected = path_cli
+        .map(|path| {
+            let version = crate::codex::installation::cli_version(&path);
+            crate::codex::installation::SelectedCliReport {
+                source: crate::codex::installation::CliSource::Cli.as_str().to_string(),
+                path: path.display().to_string(),
+                version,
+            }
+        })
+        .or_else(|| {
+            desktop
+                .bundled_usable()
+                .filter(|path| crate::update::is_executable_file(path))
+                .map(|path| crate::codex::installation::SelectedCliReport {
+                    source: crate::codex::installation::CliSource::DesktopBundle
+                        .as_str()
+                        .to_string(),
+                    path: path.display().to_string(),
+                    version: desktop.bundled_version.clone(),
+                })
+        });
     let profile = if desktop.query_error.is_some() {
         crate::codex::installation::InstallationProfile::Unknown
     } else {
-        crate::codex::installation::InstallationProfile::from_installed(desktop.installed, selected.is_some())
+        crate::codex::installation::InstallationProfile::from_installed(desktop.installed, cli_installed)
     };
-    Some(installation_check_from_parts(profile, &desktop, selected))
+    installation_check_from_parts(profile, desktop, selected)
 }
 
 pub(crate) async fn codex_installation_check_for(environment: &Environment) -> Check {

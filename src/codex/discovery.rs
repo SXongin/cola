@@ -5028,6 +5028,29 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             "a two-component date is not a semver version"
         );
     }
+    #[test]
+    fn top_level_doctor_fallback_uses_the_desktop_bundle_without_path_cli() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bundled = root.path().join("bundle-codex");
+        write_executable(&bundled);
+        let desktop = DesktopInstallation {
+            installed: true,
+            bundled_path: Some(bundled.clone()),
+            bundled_binary: Some(bundled.clone()),
+            bundled_version: Some("0.179.0".to_string()),
+            ..DesktopInstallation::default()
+        };
+        let check = crate::preflight::codex_installation_check_fallback_with(&desktop, None);
+        assert_eq!(check.status, crate::status::CheckStatus::Pass, "{}", check.detail);
+        assert!(check.detail.contains("Desktop-only"), "{}", check.detail);
+        assert!(check.detail.contains("desktop-bundle"), "{}", check.detail);
+        assert!(
+            check.detail.contains(&bundled.display().to_string()),
+            "{}",
+            check.detail
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn top_level_installation_check_names_the_daemon_reported_cli() {
