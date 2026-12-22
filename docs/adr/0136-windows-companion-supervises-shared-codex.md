@@ -8,6 +8,12 @@
 > **Amended by ADR-0140**: on Linux the same companion supervisor runs headless
 > from the systemd user unit, starting the shared app-server daemon and cola
 > with no Desktop bridge or Desktop environment.
+>
+> **Amended by ADR-0141**: on macOS the same companion supervisor runs from a
+> LaunchAgent and supervises the shared app-server daemon plus cola without the
+> Windows loopback bridge, managing `CODEX_APP_SERVER_USE_LOCAL_DAEMON` through
+> `launchctl` and observing/relaunching ChatGPT.app over the direct control
+> socket.
 
 **Amends**: ADR-0013, ADR-0039.
 

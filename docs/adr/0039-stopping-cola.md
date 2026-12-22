@@ -8,6 +8,11 @@
 > **Amended by ADR-0140**: Linux's systemd user unit runs the companion
 > supervisor too; stopping it stops the supervised cola/helpers while leaving
 > the shared Codex daemon running. The macOS Supervisor rules are unchanged.
+>
+> **Amended by ADR-0141**: macOS's LaunchAgent also runs the companion
+> supervisor (`cola companion run`); bootout/stop stops the supervised
+> cola/helpers and leaves the shared Codex daemon running, and uninstall also
+> removes the plist and clears the local-daemon environment variable.
 
 There was no CLI way to stop a running cola: the workarounds were `cola --replace`
 then Ctrl-C, killing the PID from `~/.cola/cola.lock`, or — on Linux only —
