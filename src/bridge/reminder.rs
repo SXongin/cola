@@ -140,7 +140,7 @@ struct PinnedChat {
 }
 
 /// The persisted pin set (`pinned_chats.json`). A missing file means "nothing
-/// recorded", never an error. ADR-0091: the current `STATE_FORMAT_VERSION`; the file is deliberately not
+/// recorded", never an error. ADR-0091: version 1; the file is deliberately not
 /// client-scoped (a pin is a Chat/Topic fact), but it carries a format version
 /// like every durable file.
 #[derive(Default, Serialize, Deserialize)]

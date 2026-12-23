@@ -3170,6 +3170,7 @@ impl FlowHandles {
             .create_session(&self.backend.new_session_input(Some(&directory)))
             .await?;
         let mut entry = SessionEntry::new(thread_key.clone(), session.id.clone(), directory);
+        entry.origin = crate::config::ThreadOrigin::ColaCreated;
         // A session cola creates gets the configured Auto-Accept default
         // (#513): this path has no Pending Session to carry it.
         entry.auto_accept = self.sessions.default_auto_accept();

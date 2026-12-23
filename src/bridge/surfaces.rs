@@ -274,7 +274,7 @@ impl SurfaceState {
     }
 }
 
-/// The client-scoped file (ADR-0091): every map is scoped by Agent Client first,
+/// The version-1 file (ADR-0091): every map is scoped by Agent Client first,
 /// because request and message ids are minted per client and two clients could
 /// otherwise collide on one key.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -424,7 +424,6 @@ impl Surfaces {
             sidecar::VersionedRead::Current(raw) | sidecar::VersionedRead::Previous(raw) => {
                 match serde_json::from_str::<SurfaceFile>(&raw) {
                     Ok(mut file) => {
-                        file.version = crate::state::STATE_FORMAT_VERSION;
                         repaired |= Self::repair_client_ids(&mut file);
                         file
                     }

@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::bridge::access::AccessList;
 use crate::bridge::chain::ChainRecords;
 use crate::bridge::reminder::ReminderState;
-use crate::bridge::session::SessionStore;
+use crate::bridge::session::{SESSIONS_FORMAT_VERSION, SessionStore};
 use crate::bridge::surfaces::Surfaces;
 use crate::bridge::terminal_record::{TerminalRunRecords, TerminalRunState};
 use crate::config::{DEFAULT_CLIENT_ID, ThreadKey, ThreadOrigin};
@@ -266,12 +266,12 @@ fn a_release_written_fixture_loads_every_section_and_upgrades_once() {
     ] {
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join(name)).unwrap()).unwrap();
-        let expected = if name == "chain_records.json" {
+        let expected = match name {
+            "sessions.json" => SESSIONS_FORMAT_VERSION,
             // The Chain Record's own format version (ADR-0127); its module
             // pins the constant.
-            3
-        } else {
-            STATE_FORMAT_VERSION
+            "chain_records.json" => 3,
+            _ => STATE_FORMAT_VERSION,
         };
         assert_eq!(raw["version"], expected, "{name} is versioned");
     }
@@ -306,10 +306,11 @@ fn a_release_written_fixture_loads_every_section_and_upgrades_once() {
     assert_eq!(owed_json["state"], "settled");
     assert_eq!(owed_json["outcome"]["exit_code"], 2);
 
-    // Exactly once: a second process reads version 1 and writes nothing.
+    // Exactly once: a second process reads the current versions and writes
+    // nothing.
     let before = file_bytes(dir.path());
     let sessions = SessionStore::for_client(dir.path().join("sessions.json"), DEFAULT_CLIENT_ID).unwrap();
-    assert_eq!(sessions.writes(), 0, "a version-1 mapping is not rewritten");
+    assert_eq!(sessions.writes(), 0, "a current-version mapping is not rewritten");
     let chains = ChainRecords::load_for(dir.path().join("chain_records.json"), DEFAULT_CLIENT_ID).unwrap();
     assert_eq!(chains.writes(), 0, "a version-1 Chain Record is not rewritten");
     let _ = Surfaces::open(dir.path().join("interactive_surfaces.json"), DEFAULT_CLIENT_ID).unwrap();
@@ -344,7 +345,7 @@ fn a_version_one_mapping_loads_entries_as_unknown_and_rewrites_current() {
     );
 
     let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(raw["version"], STATE_FORMAT_VERSION);
+    assert_eq!(raw["version"], SESSIONS_FORMAT_VERSION);
     for entry in raw["entries"].as_array().unwrap() {
         assert_eq!(entry["origin"], "unknown");
     }
@@ -411,6 +412,53 @@ async fn creation_records_cola_created_origin_after_reload() {
 }
 
 #[tokio::test]
+async fn fresh_session_creation_records_cola_created_origin_after_reload() {
+    use crate::bridge::test_support::{
+        MockBackend, build_app, incoming, realistic_parts, seed_entry, test_config, test_work_dir,
+    };
+
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions_path = dir.path().join("sessions.json");
+    let cfg = test_config(&sessions_path);
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_session_id("ses_fresh");
+    backend.stale_session_mapping();
+    let (app, _platform) = build_app(cfg, backend).await;
+    let proj = tempfile::tempdir().unwrap();
+    let proj_dir = std::fs::canonicalize(proj.path())
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    seed_entry(
+        &app,
+        crate::config::SessionEntry::new(key("chat_1"), "ses_dead", proj_dir),
+    )
+    .await;
+
+    app.handle_message(incoming(
+        "msg_1".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "hi".into(),
+        None,
+    ))
+    .await;
+
+    let reloaded = SessionStore::for_client(sessions_path, DEFAULT_CLIENT_ID).unwrap();
+    let entry = reloaded
+        .get_active(&key("chat_1"))
+        .expect("the recreated mapping");
+    assert_eq!(entry.session_id, "ses_fresh");
+    assert_eq!(
+        entry.origin,
+        ThreadOrigin::ColaCreated,
+        "a 404 recreate goes through create_fresh_session and records cola-created"
+    );
+}
+
+#[tokio::test]
 async fn takeover_records_adopted_origin_after_reload() {
     use crate::bridge::test_support::{
         MockBackend, build_app, list_session, realistic_parts, send_command, test_config, test_work_dir,
@@ -436,99 +484,6 @@ async fn takeover_records_adopted_origin_after_reload() {
     assert_eq!(entry.session_id, "ses_foreign123abc");
     assert_eq!(entry.directory, "/work/foreign");
     assert_eq!(entry.thread_key, key("chat_1"));
-}
-
-#[test]
-fn version_one_shared_sidecars_load_and_migrate_to_current() {
-    let dir = tempfile::tempdir().unwrap();
-
-    std::fs::write(
-        dir.path().join("access.json"),
-        r#"{"version":1,"host":"ou_host"}"#,
-    )
-    .unwrap();
-    let access = AccessList::load(&dir.path().join("access.json"));
-    assert_eq!(access.host(), Some("ou_host"));
-    let raw: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.path().join("access.json")).unwrap()).unwrap();
-    assert_eq!(raw["version"], STATE_FORMAT_VERSION);
-
-    std::fs::write(
-        dir.path().join("pinned_chats.json"),
-        r#"{"version":1,"pins":[{"chat_id":"chat_1","is_group":false,"user_ids":["ou_host"]}]}"#,
-    )
-    .unwrap();
-    let _reminder = ReminderState::new(true, Some(dir.path().join("pinned_chats.json")));
-    let raw: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.path().join("pinned_chats.json")).unwrap())
-            .unwrap();
-    assert_eq!(raw["version"], STATE_FORMAT_VERSION);
-    assert_eq!(raw["pins"][0]["chat_id"], "chat_1");
-
-    let surfaces_path = dir.path().join("interactive_surfaces.json");
-    std::fs::write(
-        &surfaces_path,
-        r#"{
-          "version": 1,
-          "inline": {
-            "default": {
-              "per_1": {
-                "client_id": "default",
-                "message_id": "om_1",
-                "kind": "Permission",
-                "session_id": "ses_1",
-                "directory": "/work/one",
-                "target": "ls"
-              }
-            }
-          },
-          "cards": {},
-          "standalone": {}
-        }"#,
-    )
-    .unwrap();
-    let surfaces = Surfaces::open(surfaces_path.clone(), DEFAULT_CLIENT_ID).unwrap();
-    assert_eq!(
-        surfaces
-            .snapshot()
-            .inline
-            .get("per_1")
-            .map(|s| s.message_id.as_str()),
-        Some("om_1")
-    );
-    let raw: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&surfaces_path).unwrap()).unwrap();
-    assert_eq!(raw["version"], STATE_FORMAT_VERSION);
-
-    let runs = dir.path().join("terminal-runs");
-    std::fs::create_dir_all(&runs).unwrap();
-    let naming = TerminalRunRecords::new(runs.clone());
-    let path = naming.path(&key("chat_1"));
-    let mut record: serde_json::Value = serde_json::from_str(TERMINAL_V0).unwrap();
-    record["version"] = serde_json::json!(1);
-    record["client_id"] = serde_json::json!("codex");
-    std::fs::write(&path, record.to_string()).unwrap();
-    let terminals = TerminalRunRecords::open(runs, "codex").unwrap();
-    assert_eq!(terminals.load_all().len(), 1);
-    let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(raw["version"], STATE_FORMAT_VERSION);
-    assert_eq!(
-        raw["client_id"], "codex",
-        "a previous-version record keeps its owning client"
-    );
-
-    let authored_path = dir.path().join("authored_turns.json");
-    std::fs::write(
-        &authored_path,
-        r#"{"version":1,"turns":{"codex":{"thread-1":["turn-1"]}},"pending":{}}"#,
-    )
-    .unwrap();
-    let authored = crate::codex::Authorship::open(authored_path.clone(), "codex").unwrap();
-    assert!(authored.is_authored("thread-1", Some("turn-1")));
-    let raw: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&authored_path).unwrap()).unwrap();
-    assert_eq!(raw["version"], STATE_FORMAT_VERSION);
-    assert_eq!(raw["turns"]["codex"]["thread-1"], serde_json::json!(["turn-1"]));
 }
 
 #[test]
@@ -583,7 +538,10 @@ fn a_corrupt_or_absent_file_still_fails_open() {
 #[test]
 fn a_future_version_refuses_to_load_instead_of_reading_version_zero() {
     let dir = tempfile::tempdir().unwrap();
-    let future = format!("{{\"version\": {}, \"entries\": []}}", STATE_FORMAT_VERSION + 1);
+    let future = format!(
+        "{{\"version\": {}, \"entries\": []}}",
+        SESSIONS_FORMAT_VERSION + 1
+    );
     std::fs::write(dir.path().join("sessions.json"), &future).unwrap();
     let error = SessionStore::for_client(dir.path().join("sessions.json"), DEFAULT_CLIENT_ID)
         .err()
@@ -591,7 +549,7 @@ fn a_future_version_refuses_to_load_instead_of_reading_version_zero() {
     assert!(
         error.to_string().contains(&format!(
             "unsupported format version {}",
-            STATE_FORMAT_VERSION + 1
+            SESSIONS_FORMAT_VERSION + 1
         )),
         "the existing version error names the future version: {error}"
     );

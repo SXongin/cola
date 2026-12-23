@@ -6,6 +6,11 @@ use std::sync::Arc;
 
 use crate::bridge::sidecar;
 
+/// The Session Mapping's own format version (ADR-0091 amendment): version 1
+/// added client scoping, and version 2 added the durable Thread Origin
+/// (#1474), so only `sessions.json` bumps without changing the other sidecars.
+pub(crate) const SESSIONS_FORMAT_VERSION: u32 = 2;
+
 /// The verdict of a pending-only worktree adjustment (ADR-0095). The check
 /// and the write share one store lock, so an adjustment cannot clear the path
 /// a concurrent materialisation just recorded, and a materialisation cannot
@@ -422,59 +427,60 @@ impl SessionStore {
     /// (ADR-0091), then is rewritten once in the current form; a newer format
     /// version is refused rather than silently read as version 0.
     pub fn for_client(path: PathBuf, client_id: &str) -> crate::error::Result<Self> {
-        let (entries, pending, legacy) = match sidecar::read_versioned(&path, "session mapping") {
-            sidecar::VersionedRead::Missing => {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
+        let (entries, pending, legacy) =
+            match sidecar::read_versioned_at(&path, "session mapping", SESSIONS_FORMAT_VERSION) {
+                sidecar::VersionedRead::Missing => {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    (Vec::new(), Vec::new(), false)
                 }
-                (Vec::new(), Vec::new(), false)
-            }
-            sidecar::VersionedRead::Unreadable | sidecar::VersionedRead::Corrupt => {
-                (Vec::new(), Vec::new(), false)
-            }
-            sidecar::VersionedRead::Unsupported(version) => {
-                return Err(crate::error::BridgeError::State(format!(
-                    "{} declares unsupported format version {version} (this build writes {}); \
+                sidecar::VersionedRead::Unreadable | sidecar::VersionedRead::Corrupt => {
+                    (Vec::new(), Vec::new(), false)
+                }
+                sidecar::VersionedRead::Unsupported(version) => {
+                    return Err(crate::error::BridgeError::State(format!(
+                        "{} declares unsupported format version {version} (this build writes {}); \
                      refusing to read it as version 0",
-                    path.display(),
-                    crate::state::STATE_FORMAT_VERSION
-                )));
-            }
-            sidecar::VersionedRead::Legacy(raw) => match parse_store(&raw, &path) {
-                Some((mut entries, pending)) => {
-                    // ADR-0091: a version-0 file belongs to the default client,
-                    // whatever client this process happens to run. Its Thread
-                    // Origin predates the field and must never be guessed
-                    // cola-created (#1474).
-                    for entry in &mut entries {
-                        entry.client_id = crate::config::DEFAULT_CLIENT_ID.to_string();
-                        entry.origin = ThreadOrigin::Unknown;
-                    }
-                    (entries, pending, true)
+                        path.display(),
+                        SESSIONS_FORMAT_VERSION
+                    )));
                 }
-                // A version-0 body this build cannot parse fails open and is
-                // not rewritten: the bytes stay for a human to inspect.
-                None => (Vec::new(), Vec::new(), false),
-            },
-            sidecar::VersionedRead::Current(raw) => match parse_store(&raw, &path) {
-                Some((entries, pending)) => (entries, pending, false),
-                None => (Vec::new(), Vec::new(), false),
-            },
-            // A file one version behind this build's (ADR-0091): its shape is
-            // the current one minus the Thread Origin field, which `serde`
-            // defaults, so it parses as current and is rewritten once. A
-            // previous-format entry never resolves as cola-created (#1474),
-            // even if its payload happens to spell the field.
-            sidecar::VersionedRead::Previous(raw) => match parse_store(&raw, &path) {
-                Some((mut entries, pending)) => {
-                    for entry in &mut entries {
-                        entry.origin = ThreadOrigin::Unknown;
+                sidecar::VersionedRead::Legacy(raw) => match parse_store(&raw, &path) {
+                    Some((mut entries, pending)) => {
+                        // ADR-0091: a version-0 file belongs to the default client,
+                        // whatever client this process happens to run. Its Thread
+                        // Origin predates the field and must never be guessed
+                        // cola-created (#1474).
+                        for entry in &mut entries {
+                            entry.client_id = crate::config::DEFAULT_CLIENT_ID.to_string();
+                            entry.origin = ThreadOrigin::Unknown;
+                        }
+                        (entries, pending, true)
                     }
-                    (entries, pending, true)
-                }
-                None => (Vec::new(), Vec::new(), false),
-            },
-        };
+                    // A version-0 body this build cannot parse fails open and is
+                    // not rewritten: the bytes stay for a human to inspect.
+                    None => (Vec::new(), Vec::new(), false),
+                },
+                sidecar::VersionedRead::Current(raw) => match parse_store(&raw, &path) {
+                    Some((entries, pending)) => (entries, pending, false),
+                    None => (Vec::new(), Vec::new(), false),
+                },
+                // A file one version behind this build's (ADR-0091): its shape is
+                // the current one minus the Thread Origin field, which `serde`
+                // defaults, so it parses as current and is rewritten once. A
+                // previous-format entry never resolves as cola-created (#1474),
+                // even if its payload happens to spell the field.
+                sidecar::VersionedRead::Previous(raw) => match parse_store(&raw, &path) {
+                    Some((mut entries, pending)) => {
+                        for entry in &mut entries {
+                            entry.origin = ThreadOrigin::Unknown;
+                        }
+                        (entries, pending, true)
+                    }
+                    None => (Vec::new(), Vec::new(), false),
+                },
+            };
         let writer = match crate::bridge::store_writer::StoreWriter::start(path.clone()) {
             Ok(writer) => Some(writer),
             Err(error) => {
@@ -496,8 +502,8 @@ impl SessionStore {
             fail_after_writes: std::sync::atomic::AtomicUsize::new(Self::WRITE_FAULT_DISARMED),
         };
         if legacy {
-            // ADR-0091: the one eager rewrite. A later process reads version 1
-            // and therefore does not write again at load.
+            // ADR-0091: the one eager rewrite. A later process reads the current
+            // version and therefore does not write again at load.
             store.write_to_disk()?;
         }
         Ok(store)
