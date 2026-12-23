@@ -682,6 +682,34 @@ impl SessionStore {
         Ok(())
     }
 
+    /// The Thread Origin an adoption/takeover/re-activation records, resolved
+    /// in the store critical section (#1474): a Session still mapped to this
+    /// entry's thread keeps that mapping's recorded origin; one mapped to
+    /// another thread (or unmapped) is `Adopted`. A caller snapshot is never
+    /// trusted, so a stale `ColaCreated` cannot survive another thread's steal.
+    fn adopted_origin(&self, entry: &SessionEntry) -> ThreadOrigin {
+        self.entries
+            .iter()
+            .find(|current| {
+                current.client_id == self.client_id
+                    && current.thread_key == entry.thread_key
+                    && current.session_id == entry.session_id
+            })
+            .map(|current| current.origin)
+            .unwrap_or(ThreadOrigin::Adopted)
+    }
+
+    /// Promote `entry` as its thread's Active Session for an adoption,
+    /// takeover or re-activation (#1474): its Thread Origin is resolved from
+    /// the current mapping under the store lock — this thread's recorded
+    /// origin if the Session is still mapped here, otherwise `Adopted`. The
+    /// caller's `entry.origin` is ignored so a snapshot taken before another
+    /// thread's steal cannot resurrect `ColaCreated`.
+    pub fn activate_adopted(&mut self, mut entry: SessionEntry) -> crate::error::Result<()> {
+        entry.origin = self.adopted_origin(&entry);
+        self.activate(entry)
+    }
+
     /// [`Self::activate`] plus the card-collect displacements read in the SAME
     /// critical section: the thread's previous Active Session (when it is a
     /// different Session) and whether the promoted Session was mapped to
@@ -706,6 +734,26 @@ impl SessionStore {
             .thread_for_session(&session_id)
             .is_some_and(|owner| owner != entry.thread_key);
         self.activate(entry)?;
+        Ok((displaced, stolen))
+    }
+
+    /// [`Self::activate_with_displacements`] for an adoption, takeover or
+    /// re-activation (#1474): the Thread Origin is resolved under the same
+    /// lock as the displacement reads and the write, never from a caller
+    /// snapshot.
+    pub fn activate_adopted_with_displacements(
+        &mut self,
+        entry: SessionEntry,
+    ) -> crate::error::Result<(Option<String>, bool)> {
+        let session_id = entry.session_id.clone();
+        let displaced = self
+            .get_active(&entry.thread_key)
+            .filter(|previous| previous.session_id != session_id)
+            .map(|previous| previous.session_id.clone());
+        let stolen = self
+            .thread_for_session(&session_id)
+            .is_some_and(|owner| owner != entry.thread_key);
+        self.activate_adopted(entry)?;
         Ok((displaced, stolen))
     }
 
@@ -1793,6 +1841,98 @@ mod tests {
             assert_eq!(entry.session_id, format!("ses_{index}"));
             assert_eq!(entry.directory, format!("/tmp/{index}"));
         }
+    }
+
+    /// #1474: an adoption/takeover activation resolves the Thread Origin under
+    /// the store lock. A stale entry for thread T that still says ColaCreated
+    /// cannot resurrect it after thread U stole the session: the current
+    /// mapping no longer sits on T, so T records Adopted.
+    #[test]
+    fn adopted_activation_of_a_stale_entry_after_a_steal_records_adopted() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let mut store = SessionStore::new(path.clone()).unwrap();
+        let thread_t = ThreadKey::new("chat_1".into(), "root_t".into());
+        let thread_u = ThreadKey::new("chat_2".into(), "root_u".into());
+
+        let mut created = make_entry("chat_1", "root_t", "ses_shared", "/tmp/shared");
+        created.origin = ThreadOrigin::ColaCreated;
+        store.activate(created.clone()).unwrap();
+
+        // U adopts the session; no same-thread mapping exists there, so U is Adopted.
+        let steal = make_entry("chat_2", "root_u", "ses_shared", "/tmp/shared");
+        let (displaced, stolen) = store.activate_adopted_with_displacements(steal).unwrap();
+        assert_eq!(displaced, None);
+        assert!(stolen);
+        assert_eq!(
+            store.get_active(&thread_u).expect("U owns it").origin,
+            ThreadOrigin::Adopted
+        );
+        assert!(store.get_active(&thread_t).is_none());
+
+        // T's stale entry (still carrying ColaCreated) activates it back into
+        // T: the current mapping is not on T, so it must record Adopted.
+        let (displaced, stolen) = store.activate_adopted_with_displacements(created).unwrap();
+        assert_eq!(displaced, None);
+        assert!(stolen);
+        let restored = store.get_active(&thread_t).expect("T mapped it");
+        assert_eq!(restored.session_id, "ses_shared");
+        assert_eq!(restored.origin, ThreadOrigin::Adopted);
+        assert!(store.get_active(&thread_u).is_none());
+        assert_eq!(store.list_thread(&thread_t).len(), 1);
+        assert_eq!(store.list_thread(&thread_u).len(), 0);
+
+        let reloaded = SessionStore::new(path).unwrap();
+        assert_eq!(
+            reloaded.get_active(&thread_t).unwrap().origin,
+            ThreadOrigin::Adopted,
+            "the takeover stays Adopted after reload"
+        );
+    }
+
+    /// #1474: re-activating a Session still mapped to this thread preserves
+    /// that mapping's recorded origin — never trusting a stale/default entry —
+    /// while an unmapped session adoption records Adopted.
+    #[test]
+    fn adopted_activation_preserves_a_same_thread_recorded_origin() {
+        let dir = tempdir().unwrap();
+        let mut store = SessionStore::new(dir.path().join("sessions.json")).unwrap();
+        let created_key = ThreadKey::new("chat_1".into(), "root_1".into());
+        let legacy_key = ThreadKey::new("chat_2".into(), "root_2".into());
+        let fresh_key = ThreadKey::new("chat_3".into(), "root_3".into());
+
+        let mut created = make_entry("chat_1", "root_1", "ses_created", "/tmp/a");
+        created.origin = ThreadOrigin::ColaCreated;
+        store.activate(created).unwrap();
+        // The re-activation entry carries a stale/wrong origin; the store keeps
+        // the recorded ColaCreated.
+        let mut reactivated = make_entry("chat_1", "root_1", "ses_created", "/tmp/a");
+        reactivated.origin = ThreadOrigin::Unknown;
+        store.activate_adopted(reactivated).unwrap();
+        assert_eq!(
+            store.get_active(&created_key).unwrap().origin,
+            ThreadOrigin::ColaCreated
+        );
+
+        // A legacy Unknown mapping is preserved too — never guessed ColaCreated.
+        let legacy = make_entry("chat_2", "root_2", "ses_legacy", "/tmp/b");
+        store.activate(legacy).unwrap();
+        let mut reactivated = make_entry("chat_2", "root_2", "ses_legacy", "/tmp/b");
+        reactivated.origin = ThreadOrigin::ColaCreated;
+        store.activate_adopted(reactivated).unwrap();
+        assert_eq!(
+            store.get_active(&legacy_key).unwrap().origin,
+            ThreadOrigin::Unknown
+        );
+
+        // Adopting an unmapped session records Adopted.
+        let mut adopted = make_entry("chat_3", "root_3", "ses_adopted", "/tmp/c");
+        adopted.origin = ThreadOrigin::ColaCreated;
+        store.activate_adopted(adopted).unwrap();
+        assert_eq!(
+            store.get_active(&fresh_key).unwrap().origin,
+            ThreadOrigin::Adopted
+        );
     }
 
     #[test]

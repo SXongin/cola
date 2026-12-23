@@ -596,6 +596,39 @@ async fn fresh_session_creation_records_cola_created_origin_after_reload() {
 }
 
 #[tokio::test]
+async fn same_thread_switch_preserves_cola_created_origin_after_reload() {
+    use crate::bridge::test_support::{
+        MockBackend, build_app, list_session, realistic_parts, seed_entry, send_command, test_config,
+        test_work_dir,
+    };
+
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions_path = dir.path().join("sessions.json");
+    let cfg = test_config(&sessions_path);
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.given_sessions(vec![list_session(
+        "ses_owned123abc",
+        "本项目会话",
+        "/work/cola",
+        100,
+    )]);
+    let (app, _platform) = build_app(cfg, backend).await;
+    let mut entry = crate::config::SessionEntry::new(key("chat_1"), "ses_owned123abc", "/work/cola");
+    entry.origin = ThreadOrigin::ColaCreated;
+    seed_entry(&app, entry).await;
+
+    // `/switch <keyword>` hits the thread's mapped session and re-activates it;
+    // the store must keep its recorded origin instead of recording Adopted.
+    send_command(&app, "/switch 本项目", "msg_switch").await;
+
+    let reloaded = SessionStore::for_client(sessions_path, DEFAULT_CLIENT_ID).unwrap();
+    let entry = reloaded.get_active(&key("chat_1")).expect("reloaded mapping");
+    assert_eq!(entry.session_id, "ses_owned123abc");
+    assert_eq!(entry.origin, ThreadOrigin::ColaCreated);
+}
+
+#[tokio::test]
 async fn takeover_records_adopted_origin_after_reload() {
     use crate::bridge::test_support::{
         MockBackend, build_app, list_session, realistic_parts, send_command, test_config, test_work_dir,

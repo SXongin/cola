@@ -2867,7 +2867,7 @@ async fn handle_switch(
                 .cloned()
         };
         if let Some(entry) = entry {
-            handles.flow.activate(entry).await?;
+            handles.flow.activate_adopted(entry).await?;
             let line =
                 crate::bridge::snapshot::adoption_line(&handles.snapshot_handles(), "切换", &hit).await;
             handles.flow.platform.reply_text(message_id, &line).await?;
@@ -2913,7 +2913,7 @@ async fn handle_switch(
                 .cloned()
         };
         if let Some(entry) = entry {
-            handles.flow.activate(entry).await?;
+            handles.flow.activate_adopted(entry).await?;
         }
         // ADR-0100: a re-activation confirms in ONE text line carrying the
         // status summary, whether or not there is content to report — the
@@ -3745,25 +3745,19 @@ async fn adopt_session(
     // recovery path for a mistaken `/topic`), carry its cover root onto the
     // adopted entry — the quote-injection guard and the cover record must not
     // be lost with the pending.
-    let (pending_topic_root, origin) = {
+    let pending_topic_root = {
         let store = handles.flow.sessions.store.lock().await;
-        let pending_topic_root = store.pending_for(thread_key).and_then(|p| p.topic_root.clone());
-        // Re-activating a Session already mapped to this thread keeps its
-        // recorded provenance; adopting a foreign/unmapped one is adopted.
-        let origin = store
-            .list_thread(thread_key)
-            .into_iter()
-            .find(|entry| entry.session_id == info.id)
-            .map(|entry| entry.origin)
-            .unwrap_or(crate::config::ThreadOrigin::Adopted);
-        (pending_topic_root, origin)
+        store.pending_for(thread_key).and_then(|p| p.topic_root.clone())
     };
     let mut entry = SessionEntry::new(thread_key.clone(), info.id.clone(), info.directory.clone());
     entry.agent = info.agent.clone();
     entry.topic_anchor = anchor;
     entry.topic_root = pending_topic_root;
-    entry.origin = origin;
-    if let Err(e) = handles.flow.activate(entry).await {
+    // The adopted activation resolves the Thread Origin under the store lock
+    // (#1474): a re-activation keeps this thread's recorded origin, while
+    // adopting a foreign/unmapped Session records Adopted — snapshotting it
+    // here could go stale before the write.
+    if let Err(e) = handles.flow.activate_adopted(entry).await {
         // One atomic write: a failure leaves the previous owner's mapping AND
         // its waiting card exactly as they were, so the notice can promise both.
         // The confirmation line already said the Session was taken over, so a
