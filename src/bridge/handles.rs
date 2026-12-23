@@ -666,6 +666,19 @@ impl SessionsHandle {
         result
     }
 
+    /// [`Self::activate_with_displacements`] for an adoption, takeover or
+    /// re-activation: the Thread Origin is resolved under the same store lock
+    /// as the displacement reads and the write (#1474), never from a caller
+    /// snapshot.
+    pub(in crate::bridge::handles) async fn activate_adopted_with_displacements(
+        &self,
+        entry: SessionEntry,
+    ) -> crate::error::Result<(Option<String>, bool)> {
+        let result = self.store.lock().await.activate_adopted_with_displacements(entry);
+        self.cache.lock().await.clear();
+        result
+    }
+
     /// Remove a mapping and persist, dropping the session-list cache (the
     /// `/switch` view may no longer mention it).
     ///
@@ -3066,13 +3079,31 @@ impl FlowHandles {
     /// next Turn in the thread collects its card — the Turn's supersede collect
     /// reads every mapped session.
     pub(crate) async fn activate(&self, entry: SessionEntry) -> crate::error::Result<()> {
+        self.activate_collecting(entry, false).await
+    }
+
+    /// Promote `entry` as its thread's Active Session for an adoption,
+    /// takeover or re-activation (#1474), collecting displaced waiting cards
+    /// with the same rules as [`Self::activate`]. The store resolves the
+    /// Thread Origin under its lock — preserving this thread's recorded
+    /// origin when the Session is still mapped here, recording `Adopted`
+    /// otherwise — so a stale caller snapshot cannot resurrect `ColaCreated`.
+    pub(crate) async fn activate_adopted(&self, entry: SessionEntry) -> crate::error::Result<()> {
+        self.activate_collecting(entry, true).await
+    }
+
+    async fn activate_collecting(&self, entry: SessionEntry, adopted: bool) -> crate::error::Result<()> {
         let session_id = entry.session_id.clone();
         // Both displacement facts and the atomic activation share ONE store
         // critical section: a switch cannot read the previous Active Session,
         // lose the lock to another switch, and then collect a card the other
         // switch already superseded. The activation's save stays atomic, so a
         // refused write still leaves both mappings and their cards untouched.
-        let (displaced, stolen) = self.sessions.activate_with_displacements(entry).await?;
+        let (displaced, stolen) = if adopted {
+            self.sessions.activate_adopted_with_displacements(entry).await?
+        } else {
+            self.sessions.activate_with_displacements(entry).await?
+        };
         if let Some(previous) = displaced {
             Turn::collect_waiting(&self.cards, &previous, CollectReason::SwitchedAway).await;
             self.release_mirror(&previous).await;

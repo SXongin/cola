@@ -431,18 +431,9 @@ impl App {
         // pending (ADR-0041), carry its cover root too so the quote-injection
         // guard keeps excluding the topic's own root and the cover record can
         // be claimed for the adopted session.
-        let (pending_topic_root, origin) = {
+        let pending_topic_root = {
             let store = core.sessions.lock().await;
-            let pending_topic_root = store.pending_for(thread_key).and_then(|p| p.topic_root.clone());
-            // A re-switch to a Session already mapped to this thread keeps its
-            // recorded provenance; adopting a foreign/unmapped one is adopted.
-            let origin = store
-                .list_thread(thread_key)
-                .into_iter()
-                .find(|entry| entry.session_id == target.id)
-                .map(|entry| entry.origin)
-                .unwrap_or(crate::config::ThreadOrigin::Adopted);
-            (pending_topic_root, origin)
+            store.pending_for(thread_key).and_then(|p| p.topic_root.clone())
         };
         let topic_anchor = if thread_key.thread_id != thread_key.chat_id {
             open_message_id.clone()
@@ -454,12 +445,15 @@ impl App {
         entry.agent = target.agent.clone();
         entry.topic_anchor = topic_anchor;
         entry.topic_root = pending_topic_root;
-        entry.origin = origin;
+        // The adopted activation resolves the Thread Origin under the store
+        // lock (#1474): a re-switch to a Session still mapped here keeps its
+        // recorded origin, while adopting a foreign/unmapped one records
+        // Adopted — a snapshot taken here could go stale before the write.
         // The ack's card is the confirmation, so it must not claim 已切换 for a
         // save that failed: the atomic activation leaves the Session with its
         // old owner (or unmapped), so answer with the failure and leave the
         // clicked list card as it was.
-        if let Err(e) = core.activate_session(entry).await {
+        if let Err(e) = core.activate_adopted_session(entry).await {
             tracing::warn!("switch card adopt: persist failed: {}", e);
             return CardActionResult {
                 card: None,

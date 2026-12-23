@@ -224,17 +224,18 @@ async fn open_topic_inner(
             entry.agent = parts.agent;
             entry.topic_anchor = Some(anchor.clone());
             entry.topic_root = Some(topic_root);
-            // Through the collecting activation: adopting into a brand-new
-            // topic has no prior mapping there, so the collect is normally a
-            // no-op, but the operation stays the one way to change a thread's
-            // Active Session (ADR-0059, spec #405).
+            // Through the adopted collecting activation: it resolves the
+            // Thread Origin under the store lock (#1474), and adopting into a
+            // brand-new topic has no prior mapping there, so the collect is
+            // normally a no-op while the operation stays the one way to change
+            // a thread's Active Session (ADR-0059, spec #405).
             //
             // The adoption line is already IN this topic (it is the seed
             // `open_cover_topic` posted), so a refused save must not leave the
             // user reading a success line for a mapping that never landed.
             // Say so in the topic, then still return the error: the caller
             // logs it and no anchor/cover is recorded.
-            if let Err(e) = handles.flow.activate(entry).await {
+            if let Err(e) = handles.flow.activate_adopted(entry).await {
                 report_topic_adoption_failure(&handles.flow.platform, &anchor, &session_id, &e).await;
                 return Err(e.into());
             }
@@ -259,11 +260,10 @@ async fn open_topic_inner(
     })
 }
 
-/// A Session Mapping entry for a thread cola adopts into a new topic.
+/// A Session Mapping entry for a thread cola adopts into a new topic; the
+/// adopted activation records its Thread Origin under the store lock (#1474).
 fn adopted_entry(thread_key: ThreadKey, session_id: String, directory: String) -> SessionEntry {
-    let mut entry = SessionEntry::new(thread_key, session_id, directory);
-    entry.origin = crate::config::ThreadOrigin::Adopted;
-    entry
+    SessionEntry::new(thread_key, session_id, directory)
 }
 
 /// The session-side facts the opening tail needs, assembled by each

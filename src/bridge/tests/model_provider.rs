@@ -1204,7 +1204,7 @@ async fn a_newer_selection_during_a_parked_creation_wins() {
     wait_for_creation_started(&entered).await;
 
     // The user selects another session while `thread/start` is in flight.
-    app.activate_session(crate::config::SessionEntry::new(
+    app.activate_adopted_session(crate::config::SessionEntry::new(
         key(),
         "ses_new",
         fixture_dir("work/elsewhere"),

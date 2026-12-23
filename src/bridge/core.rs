@@ -760,15 +760,16 @@ impl SharedCore {
         self.sessions_handle().invalidate_cache().await;
     }
 
-    /// Persist `entry` as its thread's active session and drop the session-list
-    /// cache: creating or adopting a session changes what `/switch`
-    /// should offer. The cache is dropped even when the save fails, because the
-    /// in-memory mapping already changed. Goes through the collecting
-    /// activation, so a waiting card of the Session this activation displaces
-    /// is collected first (ADR-0059, spec #405) and a switch away never leaves
-    /// a card on 「⏳ 等待后台任务」.
-    pub(crate) async fn activate_session(&self, entry: SessionEntry) -> crate::error::Result<()> {
-        self.flow_handles().activate(entry).await
+    /// Persist `entry` as its thread's active session for an adoption,
+    /// takeover or re-activation, then drop the session-list cache: adopting a
+    /// session changes what `/switch` should offer. The cache is dropped even
+    /// when the save fails, because the in-memory mapping already changed.
+    /// Goes through the adopted collecting activation: the store resolves the
+    /// Thread Origin under its lock (#1474) and a waiting card of the Session
+    /// this activation displaces is collected first (ADR-0059, spec #405), so
+    /// a switch away never leaves a card on 「⏳ 等待后台任务」.
+    pub(crate) async fn activate_adopted_session(&self, entry: SessionEntry) -> crate::error::Result<()> {
+        self.flow_handles().activate_adopted(entry).await
     }
 
     /// Activate the session a **materialisation** created, scoped to its claim's
@@ -862,7 +863,7 @@ mod tests {
             "second read is cached"
         );
 
-        app.activate_session(SessionEntry::new(key, "ses_x", "/work/x"))
+        app.activate_adopted_session(SessionEntry::new(key, "ses_x", "/work/x"))
             .await
             .unwrap();
         app.cached_session_list(crate::backend::types::SessionListQuery::default())
@@ -978,7 +979,7 @@ mod tests {
 
         warm().await;
         assert_eq!(sessions_fetches.load(Ordering::SeqCst), 2);
-        app.activate_session(SessionEntry::new(key.clone(), "ses_x", "/work/x"))
+        app.activate_adopted_session(SessionEntry::new(key.clone(), "ses_x", "/work/x"))
             .await
             .unwrap();
         warm().await;
@@ -996,7 +997,7 @@ mod tests {
             "unmap clears every entry"
         );
 
-        app.activate_session(SessionEntry::new(key.clone(), "ses_x", "/work/x"))
+        app.activate_adopted_session(SessionEntry::new(key.clone(), "ses_x", "/work/x"))
             .await
             .unwrap();
         app.flow_handles().unmap_thread(&key).await.unwrap();
@@ -1007,7 +1008,7 @@ mod tests {
             "/switch forget (remove_thread_sessions) clears every entry"
         );
 
-        app.activate_session(SessionEntry::new(key.clone(), "ses_x", "/work/x"))
+        app.activate_adopted_session(SessionEntry::new(key.clone(), "ses_x", "/work/x"))
             .await
             .unwrap();
         warm().await;
@@ -1079,10 +1080,10 @@ mod tests {
         let key = ThreadKey::new("chat_1".into(), "chat_1".into());
 
         // Two mappings for one thread; the last activated is the active one.
-        app.activate_session(SessionEntry::new(key.clone(), "ses_b", "/work/b"))
+        app.activate_adopted_session(SessionEntry::new(key.clone(), "ses_b", "/work/b"))
             .await
             .unwrap();
-        app.activate_session(SessionEntry::new(key.clone(), "ses_a", "/work/a"))
+        app.activate_adopted_session(SessionEntry::new(key.clone(), "ses_a", "/work/a"))
             .await
             .unwrap();
         assert_eq!(app.get_session_id(&key).await.as_deref(), Some("ses_a"));
