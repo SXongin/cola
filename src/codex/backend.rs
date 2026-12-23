@@ -1112,7 +1112,7 @@ impl Projections {
         *self.drain_limit.lock().expect("codex drain limit") = limit;
     }
 
-    fn state(&self, thread_id: &str) -> Option<SubscriptionState> {
+    pub(crate) fn state(&self, thread_id: &str) -> Option<SubscriptionState> {
         self.states
             .lock()
             .expect("codex subscription states")
@@ -2193,12 +2193,11 @@ async fn run_thread(
     let Some(cache) = projections.upgrade() else {
         return;
     };
-    match paged {
+    let next_state = match paged {
         Ok(turns) => {
             cache.resync(&thread_id, &turns, boundary);
             super::detach::apply_resumed_status(&cache, subscription.thread(), boundary);
-            cache.mark_status_known(&thread_id);
-            cache.set_state(&thread_id, SubscriptionState::Live);
+            SubscriptionState::Live
         }
         Err(error) => {
             tracing::warn!(
@@ -2207,20 +2206,19 @@ async fn run_thread(
                  page is explicitly incomplete: {error}"
             );
             cache.seed(&thread_id, &subscription.thread().turns, boundary);
-            cache.mark_status_known(&thread_id);
             cache.mark_incomplete(&thread_id);
-            cache.set_state(
-                &thread_id,
-                SubscriptionState::PagingIncomplete {
-                    retry_at: Instant::now() + PAGING_RETRY,
-                },
-            );
+            SubscriptionState::PagingIncomplete {
+                retry_at: Instant::now() + PAGING_RETRY,
+            }
         }
-    }
+    };
     // `resync` clears the settings fact (history carries no settings), so
-    // record the resume response's authoritative facts after paging and before
-    // draining queued broadcasts; a higher-sequence broadcast still wins.
+    // restore the resume response's authoritative facts before the pending
+    // state becomes observable; a higher-sequence broadcast still wins while
+    // the queued events drain.
     cache.remember_thread_settings(&thread_id, subscription.settings(), settings_boundary);
+    cache.mark_status_known(&thread_id);
+    cache.set_state(&thread_id, next_state);
     // Drain the events that queued while `thread/resume` and the history page
     // were in flight, so the first read reflects them and cannot present a
     // transcript as complete when the backlog already overflowed the broadcast
@@ -12137,6 +12135,149 @@ mod tests {
             server.resume_params(),
             vec![json!({ "threadId": session.id })],
             "read-only resume must carry no settings or config overrides"
+        );
+    }
+
+    /// Gate regression: when initial history paging delays adoption beyond the
+    /// bounded first-read wait, the first settings read must not serve cached
+    /// start values as current; once adoption settles it returns the resume
+    /// response's fresh values.
+    #[tokio::test]
+    async fn a_first_settings_read_during_slow_paging_reports_unknown_then_fresh_values() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let endpoint = Endpoint::parse(&url).expect("endpoint");
+        let options = CodexOptions::new(endpoint).with_new_thread_defaults(
+            crate::codex::threads::ThreadCreationDefaults {
+                sandbox: Some(crate::config::SandboxMode::ReadOnly),
+                approval_policy: Some(crate::config::ApprovalPolicy::OnRequest),
+                reasoning_summary: None,
+            },
+        );
+        let client = CodexClient::connect(&options, &PinnedProbe)
+            .await
+            .expect("attach");
+        let session = Backend::create_session(
+            &client,
+            &CreateSessionInput {
+                id: None,
+                agent: None,
+                model: None,
+                location: Some(crate::backend::types::Location {
+                    directory: "/work/cola".into(),
+                }),
+            },
+        )
+        .await
+        .expect("create");
+        server.mark_history(&session.id);
+        server.set_thread_settings(
+            &session.id,
+            Some(json!("never")),
+            Some(json!({ "type": "dangerFullAccess" })),
+        );
+        server.set_turns_page_delay(&session.id, 500);
+
+        let during = Backend::thread_settings(&client, &session.id, Some("/work/cola"))
+            .await
+            .expect("first read")
+            .expect("Codex publishes Thread Settings");
+        for kind in [ThreadSettingKind::ApprovalPolicy, ThreadSettingKind::Sandbox] {
+            assert_eq!(
+                during.field(kind).and_then(|field| field.current.as_deref()),
+                None,
+                "an unresolved adoption must not serve cached start {kind:?}"
+            );
+        }
+        assert_eq!(
+            crate::feishu::card::thread_settings::mode_line(Some(&during)),
+            None,
+            "the Session Card omits the mode line while adoption is unresolved"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while client.projections.is_adopting(&session.id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the delayed adoption did not settle"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let after = Backend::thread_settings(&client, &session.id, Some("/work/cola"))
+            .await
+            .expect("settled read")
+            .expect("Codex publishes Thread Settings");
+        assert_eq!(
+            after
+                .field(ThreadSettingKind::ApprovalPolicy)
+                .and_then(|field| field.current.as_deref()),
+            Some("never")
+        );
+        assert_eq!(
+            after
+                .field(ThreadSettingKind::Sandbox)
+                .and_then(|field| field.current.as_deref()),
+            Some("danger-full-access")
+        );
+        assert_eq!(
+            server.resume_params(),
+            vec![json!({ "threadId": session.id })],
+            "the read resume must carry no settings or config overrides"
+        );
+    }
+
+    /// Gate regression: a settings update acked while initial history paging
+    /// is still running must wait for paging to settle instead of timing out
+    /// before its queued confirming broadcast is folded.
+    #[tokio::test]
+    async fn a_settings_update_confirms_through_slow_initial_paging() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "a thread");
+        thread.approval_policy = Some(json!("on-request"));
+        thread.sandbox = Some(json!({ "type": "readOnly" }));
+        server.seed_thread(thread);
+        server.set_turns_page_delay("thread-1", 2_200);
+        let endpoint = Endpoint::parse(&url).expect("endpoint");
+        let client = CodexClient::connect(
+            &CodexOptions::new(endpoint),
+            &ExperimentalProbe(experimental_update_surface()),
+        )
+        .await
+        .expect("attach");
+        // The first read starts adoption; its history page stays pending
+        // longer than CONFIRM_TIMEOUT.
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+
+        let updated = Backend::update_thread_settings(
+            &client,
+            "thread-1",
+            &ThreadSettingsPatch {
+                approval_policy: Some("never".into()),
+                sandbox: None,
+            },
+            Some("/work/cola"),
+        )
+        .await
+        .expect("the queued confirmation must arrive after paging settles")
+        .expect("Codex");
+        assert_eq!(
+            updated
+                .field(ThreadSettingKind::ApprovalPolicy)
+                .and_then(|field| field.current.as_deref()),
+            Some("never")
+        );
+        assert_eq!(
+            updated
+                .field(ThreadSettingKind::Sandbox)
+                .and_then(|field| field.current.as_deref()),
+            Some("read-only")
+        );
+        assert_eq!(server.settings_update_params().len(), 1);
+        assert_eq!(server.resume_calls(), 1, "the update must not resume again");
+        assert_eq!(
+            server.resume_params(),
+            vec![json!({ "threadId": "thread-1" })],
+            "resume carries no settings or config overrides"
         );
     }
 
