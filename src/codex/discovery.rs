@@ -5272,9 +5272,13 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
                             "CUA_REPL_APP_CONFIRMATION": "Confirm app access",
                             "SKY_CUA_NATIVE_PIPE": "\\\\.\\pipe\\desktop",
                             "SKY_CUA_NATIVE_PIPE_1": "\\\\.\\pipe\\desktop2",
+                            "sky_cua_native_pipe": "\\\\.\\pipe\\lower",
                             "BROWSER_USE_ACCESS_TOKEN": "secret",
+                            "browser_use_access_instruction": "mixed forbidden instruction",
+                            "Browser_Use_Access_Token": "mixed secret",
                             "BROWSER_USE_PROFILE": "desktop",
                             "ARTIFACT_SESSION": "artifact",
+                            "Artifact_Session_Instruction": "mixed artifact instruction",
                             "CODEX_CLI_PATH": "/bogus/codex.exe"
                         }
                     }
@@ -5353,6 +5357,90 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             );
             assert!(!provider.model_env.contains_key("SKY_CUA_NATIVE_PIPE"));
             assert!(!provider.model_env.contains_key("BROWSER_USE_ACCESS_TOKEN"));
+            for mixed in [
+                "sky_cua_native_pipe",
+                "browser_use_access_instruction",
+                "Browser_Use_Access_Token",
+                "Artifact_Session_Instruction",
+            ] {
+                assert!(
+                    !provider.model_env.contains_key(mixed),
+                    "mixed-case forbidden env {mixed} leaked into model_env: {:?}",
+                    provider.model_env
+                );
+                assert!(crate::codex::computer_use::is_forbidden_env_key(mixed));
+            }
+        }
+
+        #[test]
+        fn computer_use_discovery_names_missing_package_plugin_template_path() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, _runtime, bundle) = package(root.path());
+            let plugin_template =
+                location.join("app/resources/plugins/openai-bundled/plugins/unified-computer-use");
+            std::fs::remove_dir_all(&plugin_template).expect("remove plugin template");
+            let desktop = desktop(location, &bundle);
+
+            let ProviderDiscovery::Unavailable(error) =
+                discover(ComputerUsePlatform::Windows, &home, &desktop)
+            else {
+                panic!("a missing package plugin template must be unavailable");
+            };
+            assert_eq!(error.kind, UnavailableKind::PackagePluginMissing);
+            assert_eq!(error.path, plugin_template);
+            let rendered = error.to_string();
+            assert!(rendered.contains("package-plugin-missing"), "{rendered}");
+            assert!(
+                rendered.contains(&plugin_template.display().to_string()),
+                "{rendered}"
+            );
+        }
+
+        #[test]
+        fn computer_use_discovery_names_missing_package_plugin_metadata_path() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, _runtime, bundle) = package(root.path());
+            let plugin_template =
+                location.join("app/resources/plugins/openai-bundled/plugins/unified-computer-use");
+            std::fs::remove_file(plugin_template.join("plugin.json")).expect("remove metadata");
+            let desktop = desktop(location, &bundle);
+
+            let ProviderDiscovery::Unavailable(error) =
+                discover(ComputerUsePlatform::Windows, &home, &desktop)
+            else {
+                panic!("a package plugin template without metadata must be unavailable");
+            };
+            assert_eq!(error.kind, UnavailableKind::PackagePluginMetadataMissing);
+            assert_eq!(error.path, plugin_template);
+            let rendered = error.to_string();
+            assert!(rendered.contains("package-plugin-metadata-missing"), "{rendered}");
+            assert!(
+                rendered.contains(&plugin_template.display().to_string()),
+                "{rendered}"
+            );
+        }
+
+        #[test]
+        fn computer_use_discovery_falls_back_to_cache_when_package_plugin_metadata_missing() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (runtime, cache_entry) = cache(&home);
+            let (location, _package_runtime, bundle) = package(root.path());
+            let plugin_template =
+                location.join("app/resources/plugins/openai-bundled/plugins/unified-computer-use");
+            std::fs::remove_file(plugin_template.join("plugin.json")).expect("remove metadata");
+            let desktop = desktop(location, &bundle);
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopCache);
+            assert_eq!(provider.runtime_root, runtime);
+            assert_eq!(provider.node_repl, runtime.join("bin/node_repl.exe"));
+            assert_eq!(provider.codex_bundle, bundle);
+            assert_eq!(provider.cache_entry, Some(cache_entry));
+            assert_eq!(provider.instructions, InstructionSource::DesktopCache);
         }
 
         #[test]
@@ -5573,9 +5661,13 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             for forbidden in [
                 "SKY_CUA_NATIVE_PIPE",
                 "SKY_CUA_NATIVE_PIPE_1",
+                "sky_cua_native_pipe",
                 "BROWSER_USE_ACCESS_TOKEN",
+                "browser_use_access_instruction",
+                "Browser_Use_Access_Token",
                 "BROWSER_USE_PROFILE",
                 "ARTIFACT_SESSION",
+                "Artifact_Session_Instruction",
             ] {
                 assert!(
                     !plan.env.contains_key(forbidden),
@@ -5589,6 +5681,15 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
                     "forbidden env key leaked: {key}"
                 );
             }
+            assert!(
+                plan.env
+                    .values()
+                    .all(|value| !value.contains("mixed forbidden instruction")
+                        && !value.contains("mixed secret")
+                        && !value.contains("mixed artifact instruction")),
+                "mixed-case forbidden env values leaked: {:?}",
+                plan.env
+            );
             let config = plan.config();
             assert_eq!(
                 config["mcp_servers"]["cua_repl"]["instructions"],
