@@ -1689,7 +1689,10 @@ pub(crate) fn session_card_body<'a>(
                 format!("有 {} 个请求等待你处理（见原卡片）", pending.on_card)
             }
         }),
-        capability_lines: super::capability::optional_lines(data.capabilities.as_ref()),
+        capability_lines: super::thread_settings::mode_line(data.thread_settings.as_ref())
+            .into_iter()
+            .chain(super::capability::optional_lines(data.capabilities.as_ref()))
+            .collect(),
         tail,
         omitted_tail,
     }
@@ -3579,6 +3582,7 @@ mod tests {
             newest_user_anchor: None,
             newest_user_is_cola_authored: false,
             capabilities: None,
+            thread_settings: None,
         }
     }
 
@@ -4179,6 +4183,103 @@ mod tests {
         );
     }
 
+    fn body_thread_settings(
+        approval: Option<&str>,
+        sandbox: Option<&str>,
+    ) -> crate::backend::types::ThreadSettings {
+        use crate::backend::types::{
+            ThreadSettingChoice, ThreadSettingField, ThreadSettingKind, ThreadSettingRisk, ThreadSettings,
+        };
+        let choice = |value: &str, label: &str| ThreadSettingChoice {
+            value: value.into(),
+            label: label.into(),
+            risk: ThreadSettingRisk::Direct,
+        };
+        ThreadSettings {
+            fields: vec![
+                ThreadSettingField {
+                    kind: ThreadSettingKind::ApprovalPolicy,
+                    current: approval.map(str::to_string),
+                    choices: vec![choice("on-request", "按需询问")],
+                },
+                ThreadSettingField {
+                    kind: ThreadSettingKind::Sandbox,
+                    current: sandbox.map(str::to_string),
+                    choices: vec![choice("read-only", "只读")],
+                },
+            ],
+            update_available: false,
+        }
+    }
+
+    /// ADR-0142: a known Codex mode adds one read-only line to the Session
+    /// Card, and the card still carries no interactive control.
+    #[test]
+    fn a_known_mode_adds_a_read_only_line_and_no_controls() {
+        let mut read = body_read(
+            Some(crate::backend::types::SessionStatus::Idle),
+            false,
+            vec![body_message(MessageRole::User, 1_000, "做点活")],
+        );
+        read.thread_settings = Some(body_thread_settings(Some("on-request"), Some("read-only")));
+        let card = build_idle_card(&read);
+        let text = crate::bridge::test_support::card_text(&card);
+        assert!(text.contains("**当前模式**"), "{text}");
+        assert!(
+            text.contains("审批策略") && text.contains("on-request") && text.contains("按需询问"),
+            "{text}"
+        );
+        assert!(
+            text.contains("沙盒") && text.contains("read-only") && text.contains("只读"),
+            "{text}"
+        );
+        let mut tags = Vec::new();
+        collect_tags(&card, &mut tags);
+        for tag in [
+            "form",
+            "button",
+            "input",
+            "select_static",
+            "multi_select_static",
+            "select_person",
+            "multi_select_person",
+            "checker",
+            "overflow",
+            "action",
+            "actions",
+        ] {
+            assert!(
+                !tags.iter().any(|found| found == tag),
+                "the read-only Session Card must render no {tag}: {card}"
+            );
+        }
+    }
+
+    /// ADR-0142: an unknown, unsupported or partial mode omits the line rather
+    /// than inventing a daemon default.
+    #[test]
+    fn an_unknown_or_unsupported_mode_omits_the_session_card_line() {
+        for settings in [
+            None,
+            Some(body_thread_settings(None, None)),
+            Some(body_thread_settings(Some("on-request"), None)),
+            Some(body_thread_settings(None, Some("read-only"))),
+        ] {
+            let mut read = body_read(
+                Some(crate::backend::types::SessionStatus::Idle),
+                false,
+                vec![body_message(MessageRole::User, 1_000, "做点活")],
+            );
+            read.thread_settings = settings;
+            let card = build_idle_card(&read);
+            let text = crate::bridge::test_support::card_text(&card);
+            assert!(
+                !text.contains("**当前模式**") && !text.contains("审批策略"),
+                "unknown or unsupported mode must omit the line: {text}"
+            );
+        }
+    }
+
     /// Issue #1392: every session-list card shows the truncation notice when
     /// the underlying list read hit its page cap, and omits it otherwise; a
     /// keyword miss on a truncated `/switch` card says the target may be
@@ -4688,5 +4789,62 @@ mod tests {
             text.contains("修复建议") && text.contains("`node_repl`") && text.contains("ChatGPT Desktop"),
             "the omitted-server wording gets the stale-path remedy: {text}"
         );
+    }
+
+    use crate::backend::types::{
+        ThreadSettingChoice, ThreadSettingField, ThreadSettingKind, ThreadSettingRisk, ThreadSettings,
+    };
+    use crate::feishu::card::thread_settings::mode_line;
+
+    fn choice(value: &str, label: &str) -> ThreadSettingChoice {
+        ThreadSettingChoice {
+            value: value.into(),
+            label: label.into(),
+            risk: ThreadSettingRisk::Direct,
+        }
+    }
+
+    fn settings(approval: Option<&str>, sandbox: Option<&str>) -> ThreadSettings {
+        ThreadSettings {
+            fields: vec![
+                ThreadSettingField {
+                    kind: ThreadSettingKind::ApprovalPolicy,
+                    current: approval.map(str::to_string),
+                    choices: vec![choice("on-request", "按需询问")],
+                },
+                ThreadSettingField {
+                    kind: ThreadSettingKind::Sandbox,
+                    current: sandbox.map(str::to_string),
+                    choices: vec![choice("read-only", "只读")],
+                },
+            ],
+            update_available: false,
+        }
+    }
+
+    #[test]
+    fn a_known_mode_renders_both_values() {
+        let line =
+            mode_line(Some(&settings(Some("on-request"), Some("read-only")))).expect("known mode line");
+        assert!(line.contains("审批策略") && line.contains("on-request"), "{line}");
+        assert!(line.contains("按需询问"), "{line}");
+        assert!(line.contains("沙盒") && line.contains("read-only"), "{line}");
+        assert!(line.contains("只读"), "{line}");
+    }
+
+    #[test]
+    fn an_unknown_or_unsupported_mode_omits_the_line() {
+        assert_eq!(mode_line(None), None, "no capability omits the line");
+        assert_eq!(
+            mode_line(Some(&settings(None, Some("read-only")))),
+            None,
+            "an unknown approval policy omits the line"
+        );
+        assert_eq!(
+            mode_line(Some(&settings(Some("on-request"), None))),
+            None,
+            "an unknown sandbox omits the line"
+        );
+        assert_eq!(mode_line(Some(&settings(None, None))), None);
     }
 }

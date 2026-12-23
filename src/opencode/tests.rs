@@ -5,8 +5,9 @@
 //! both sides of the exchange (ADR-0031).
 
 use super::client::OpenCodeBackend;
+use crate::backend::Backend;
 use crate::backend::parsing::parse_model;
-use crate::backend::types::{CreateSessionInput, Location};
+use crate::backend::types::{CreateSessionInput, Location, ThreadSettingsPatch};
 use crate::test_http::{RecordedRequest, TestHttpServer};
 
 /// A backend pointed at the fake server with both Basic-auth parts set — what
@@ -131,6 +132,43 @@ fn reconnect_keeps_the_event_stream_epoch_monotonic_across_strategy_replacement(
 fn a_serverless_backend_has_no_attached_pid() {
     let backend = OpenCodeBackend::new(None, None);
     assert_eq!(backend.attached_server_pid(), None);
+}
+
+/// ADR-0142 acceptance 1: OpenCode has no Thread Settings surface, so both its
+/// read and its partial update are not-applicable (`None`) without any wire
+/// request.
+#[tokio::test]
+async fn thread_settings_are_not_applicable_on_opencode() {
+    let server = TestHttpServer::start().await;
+    let backend = wire_backend(&server);
+
+    assert_eq!(
+        Backend::thread_settings(&backend, "ses_1", Some("/work"))
+            .await
+            .unwrap(),
+        None,
+        "OpenCode returns not-applicable for Thread Settings reads"
+    );
+    assert_eq!(
+        Backend::update_thread_settings(
+            &backend,
+            "ses_1",
+            &ThreadSettingsPatch {
+                approval_policy: Some("never".into()),
+                sandbox: None,
+            },
+            Some("/work"),
+        )
+        .await
+        .unwrap(),
+        None,
+        "OpenCode returns not-applicable for Thread Settings updates"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "the not-applicable seam must not reach the wire: {:?}",
+        server.requests()
+    );
 }
 
 #[tokio::test]

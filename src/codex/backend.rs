@@ -34,7 +34,7 @@ use crate::backend::lifecycle::{AttachOutcome, EnsureAttached, ServerLifecycle};
 use crate::backend::types::{
     AgentInfo, ChangeScope, CreateSessionInput, FormAnswer, ModelInfo, ModelOption, ModelScope, ModelSurface,
     ModelSurfaceQuery, PermissionRequest, PickKind, PromptFile, ProviderModels, QuestionRequest, Session,
-    SessionCapabilities, SessionInfo, SessionModel, SessionStatus,
+    SessionCapabilities, SessionInfo, SessionModel, SessionStatus, ThreadSettings, ThreadSettingsPatch,
 };
 use crate::backend::{
     Backend, BackendDirectory, ChildEvidence, ModelIdentity, PromptSkill, SessionTranscript, SkillInfo,
@@ -413,7 +413,7 @@ pub(crate) type DetachedThreads = Arc<Mutex<HashSet<String>>>;
 /// One thread's projection and the state of its subscription.
 #[derive(Default)]
 pub(crate) struct Projections {
-    threads: Mutex<HashMap<String, Arc<Mutex<ThreadProjection>>>>,
+    pub(super) threads: Mutex<HashMap<String, Arc<Mutex<ThreadProjection>>>>,
     /// Monotone stamps for the thread-model facts (issue #904): taken **before**
     /// the read that will learn a thread's model, or at the accepted
     /// `turn/start` of a pick. The projection drops a fact older than the one it
@@ -647,51 +647,13 @@ impl Projections {
     }
 
     pub(crate) fn apply_at(&self, thread_id: &str, seq: u64, method: &str, params: &Value) {
-        if method == super::read_model::SETTINGS_UPDATED {
-            self.apply_thread_settings(thread_id, params);
-            return;
-        }
         self.projection(thread_id)
             .lock()
             .expect("codex projection")
             .apply_at(seq, method, params);
-    }
-
-    /// Fold `thread/settings/updated` into the ordered model fact (issue #910).
-    /// The broadcast carries the thread's `model` and `modelProvider`, so every
-    /// subscriber follows a provider/model change without a read. It is stamped
-    /// at arrival, so a read that started later still wins (it sees the same or
-    /// a newer state), and one that started earlier cannot resurrect the pair
-    /// it saw before the broadcast.
-    ///
-    /// The payload's `effort` is deliberately not folded: the footer's variant
-    /// has its own fact (the session's `/think` mirror), and this ticket is about
-    /// the provider/model pair.
-    fn apply_thread_settings(&self, thread_id: &str, params: &Value) {
-        let Some(settings) = params.get("threadSettings") else {
-            return;
-        };
-        let text = |key: &str| {
-            settings
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        };
-        let (Some(model), Some(provider)) = (text("model"), text("modelProvider")) else {
-            return;
-        };
-        let variant = self.model(thread_id).and_then(|held| held.variant);
-        self.observe_thread_model(
-            thread_id,
-            Some(ModelIdentity {
-                provider_id: provider,
-                model_id: model,
-                variant,
-            }),
-            self.next_model_stamp(),
-        );
+        if method == super::read_model::SETTINGS_UPDATED {
+            self.apply_thread_model_settings(thread_id, params);
+        }
     }
 
     pub(crate) fn seed(&self, thread_id: &str, turns: &[Value], boundary_seq: u64) {
@@ -1471,6 +1433,7 @@ impl Projections {
         let projection = self.projection(thread_id);
         let mut projection = projection.lock().expect("codex projection");
         projection.forget_model();
+        projection.forget_thread_settings();
         projection.mark_incomplete();
         drop(projection);
         self.notify_ready(thread_id);
@@ -2198,6 +2161,7 @@ async fn run_thread(
         .upgrade()
         .map(|cache| cache.next_model_stamp())
         .unwrap_or_default();
+    let settings_boundary = threads.inbound_seq();
     let subscription = match threads.adopt(&thread_id).await {
         Ok(super::threads::Adoption::Subscribed(subscription)) => *subscription,
         Ok(super::threads::Adoption::NoHistoryYet) => {
@@ -2214,6 +2178,7 @@ async fn run_thread(
             return;
         };
         cache.remember_thread_metadata(subscription.thread(), observed);
+        cache.remember_thread_settings(&thread_id, subscription.settings(), settings_boundary);
     }
     // Every status this connection had already received when the history
     // request starts is superseded by the page; a status received after this
@@ -3129,6 +3094,7 @@ impl Backend for CodexClient {
             .map(|location| location.directory.as_str())
             .filter(|directory| !directory.is_empty());
         let observed_stamp = self.projections.next_model_stamp();
+        let settings_boundary = self.threads().inbound_seq();
         // Creation carries the model only (spec #930): Codex's daemon runs one
         // provider per process, and `modelProvider` is no longer a creation
         // field cola sends. There is no config pre-flight: there is no
@@ -3136,12 +3102,15 @@ impl Backend for CodexClient {
         let thread_model = super::threads::ThreadModel {
             model: input.model.as_ref().map(|model| model.id.as_str()),
         };
-        let thread = self
+        let started = self
             .threads()
             .start(cwd, thread_model)
             .await
             .map_err(client_error)?;
-        self.projections.remember_thread_metadata(&thread, observed_stamp);
+        let thread = &started.thread;
+        self.projections.remember_thread_metadata(thread, observed_stamp);
+        self.projections
+            .remember_thread_settings(&thread.id, started.settings, settings_boundary);
         Ok(Session {
             id: thread.id.clone(),
             project_id: None,
@@ -3737,6 +3706,23 @@ impl Backend for CodexClient {
             .map(Some)
     }
 
+    async fn thread_settings(
+        &self,
+        session_id: &str,
+        _directory: Option<&str>,
+    ) -> Result<Option<ThreadSettings>> {
+        super::thread_settings::read(self, session_id).await
+    }
+
+    async fn update_thread_settings(
+        &self,
+        session_id: &str,
+        patch: &ThreadSettingsPatch,
+        _directory: Option<&str>,
+    ) -> Result<Option<ThreadSettings>> {
+        super::thread_settings::update(self, session_id, patch).await
+    }
+
     fn tasks(&self) -> &TasksHandle {
         &self.tasks
     }
@@ -4299,6 +4285,23 @@ impl Backend for CodexLifecycle {
         Backend::session_capabilities(&self.current().await?, session_id, directory).await
     }
 
+    async fn thread_settings(
+        &self,
+        session_id: &str,
+        directory: Option<&str>,
+    ) -> Result<Option<ThreadSettings>> {
+        Backend::thread_settings(&self.current().await?, session_id, directory).await
+    }
+
+    async fn update_thread_settings(
+        &self,
+        session_id: &str,
+        patch: &ThreadSettingsPatch,
+        directory: Option<&str>,
+    ) -> Result<Option<ThreadSettings>> {
+        Backend::update_thread_settings(&self.current().await?, session_id, patch, directory).await
+    }
+
     fn tasks(&self) -> &TasksHandle {
         &self.tasks
     }
@@ -4403,10 +4406,28 @@ mod tests {
 
     use super::*;
     use crate::backend::MessageRole;
+    use crate::backend::types::{ThreadSettingKind, ThreadSettingRisk, ThreadSettingsPatch};
     use crate::codex::client::CodexOptions;
-    use crate::codex::schema::PinnedProbe;
+    use crate::codex::schema::{PinnedProbe, SETTINGS_UPDATE_METHOD, Surface, SurfaceProbe};
     use crate::codex::test_server::{FakeServer, ScriptedThread};
     use crate::codex::transport::Endpoint;
+
+    struct ExperimentalProbe(Surface);
+
+    #[async_trait::async_trait]
+    impl SurfaceProbe for ExperimentalProbe {
+        async fn wants_experimental_api(&self) -> CodexResult<bool> {
+            Ok(self.0.needs_experimental_api())
+        }
+
+        async fn surface(&self, _server: &super::super::client::ServerVersion) -> CodexResult<Surface> {
+            Ok(self.0.clone())
+        }
+
+        fn source(&self) -> String {
+            "test fixture".to_string()
+        }
+    }
 
     const RECORDING: &str = include_str!("fixtures/turn-recording.json");
 
@@ -11873,5 +11894,332 @@ mod tests {
             .expect_err("a repeated cursor must fail the read");
         assert!(error.to_string().contains("repeated cursor"), "{error}");
         assert_eq!(server.mcp_status_params().len(), 2);
+    }
+
+    /// Acceptance 1: Codex's Backend Thread Settings read returns the two
+    /// fields with their choices, current values and per-choice risk metadata;
+    /// a pinned (older) server reports the mutation unavailable/read-only and
+    /// refuses it without sending the optional method.
+    #[tokio::test]
+    async fn thread_settings_capability_reports_fields_choices_current_and_risk() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "a thread");
+        thread.approval_policy = Some(json!("on-request"));
+        thread.sandbox = Some(json!({ "type": "workspaceWrite" }));
+        server.seed_thread(thread);
+        let client = connect(&url).await;
+
+        let settings = Backend::thread_settings(&client, "thread-1", Some("/work/cola"))
+            .await
+            .expect("the settings read")
+            .expect("Codex publishes Thread Settings");
+        assert_eq!(settings.fields.len(), 2);
+        assert!(
+            !settings.update_available,
+            "the pinned public surface does not advertise thread/settings/update"
+        );
+        let approval = settings
+            .field(ThreadSettingKind::ApprovalPolicy)
+            .expect("approvalPolicy field");
+        assert_eq!(approval.current.as_deref(), Some("on-request"));
+        assert_eq!(
+            approval
+                .choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            ["untrusted", "on-request", "never"]
+        );
+        assert_eq!(
+            approval
+                .choices
+                .iter()
+                .find(|choice| choice.value == "never")
+                .map(|choice| choice.risk),
+            Some(ThreadSettingRisk::ConfirmationRequired)
+        );
+        assert!(
+            !approval
+                .choices
+                .iter()
+                .find(|choice| choice.value == "on-request")
+                .expect("on-request choice")
+                .risk
+                .requires_confirmation()
+        );
+        let sandbox = settings.field(ThreadSettingKind::Sandbox).expect("sandbox field");
+        assert_eq!(sandbox.current.as_deref(), Some("workspace-write"));
+        assert_eq!(
+            sandbox
+                .choices
+                .iter()
+                .find(|choice| choice.value == "danger-full-access")
+                .map(|choice| choice.risk),
+            Some(ThreadSettingRisk::ConfirmationRequired)
+        );
+        assert!(
+            !sandbox
+                .current_choice()
+                .expect("current sandbox choice")
+                .risk
+                .requires_confirmation()
+        );
+
+        let error = Backend::update_thread_settings(
+            &client,
+            "thread-1",
+            &ThreadSettingsPatch {
+                approval_policy: Some("never".into()),
+                sandbox: None,
+            },
+            Some("/work/cola"),
+        )
+        .await
+        .expect_err("the older server refuses mutation");
+        assert!(error.to_string().contains(SETTINGS_UPDATE_METHOD), "{error}");
+        assert!(server.settings_update_params().is_empty());
+        assert!(
+            !server
+                .call_log()
+                .iter()
+                .any(|method| method == SETTINGS_UPDATE_METHOD),
+            "no optional-method call may be sent when the surface lacks it: {:?}",
+            server.call_log()
+        );
+    }
+
+    /// Acceptance 1/2: a cola-created thread reads its settings from the
+    /// authoritative `thread/start` response.
+    #[tokio::test]
+    async fn thread_settings_are_read_from_the_thread_start_response() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let endpoint = Endpoint::parse(&url).expect("endpoint");
+        let options = CodexOptions::new(endpoint).with_new_thread_defaults(
+            crate::codex::threads::ThreadCreationDefaults {
+                sandbox: Some(crate::config::SandboxMode::WorkspaceWrite),
+                approval_policy: Some(crate::config::ApprovalPolicy::OnRequest),
+                reasoning_summary: None,
+            },
+        );
+        let client = CodexClient::connect(&options, &PinnedProbe)
+            .await
+            .expect("attach");
+        let session = Backend::create_session(
+            &client,
+            &CreateSessionInput {
+                id: None,
+                agent: None,
+                model: None,
+                location: Some(crate::backend::types::Location {
+                    directory: "/work/cola".into(),
+                }),
+            },
+        )
+        .await
+        .expect("create");
+        let settings = Backend::thread_settings(&client, &session.id, Some("/work/cola"))
+            .await
+            .expect("read")
+            .expect("Codex publishes Thread Settings");
+        assert_eq!(
+            settings
+                .field(ThreadSettingKind::ApprovalPolicy)
+                .and_then(|field| field.current.as_deref()),
+            Some("on-request")
+        );
+        assert_eq!(
+            settings
+                .field(ThreadSettingKind::Sandbox)
+                .and_then(|field| field.current.as_deref()),
+            Some("workspace-write")
+        );
+        assert_eq!(server.start_params().len(), 1);
+    }
+
+    /// Acceptance 2: missing/unknown settings fields stay unknown — never a
+    /// fabricated daemon default.
+    #[tokio::test]
+    async fn missing_thread_settings_fields_stay_unknown() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "a thread",
+        ));
+        server.set_thread_settings("thread-1", None, None);
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        let settings = Backend::thread_settings(&client, "thread-1", Some("/work/cola"))
+            .await
+            .expect("read")
+            .expect("Codex publishes Thread Settings");
+        for kind in [ThreadSettingKind::ApprovalPolicy, ThreadSettingKind::Sandbox] {
+            assert_eq!(
+                settings.field(kind).expect("field").current,
+                None,
+                "{kind:?} missing from the response stays unknown"
+            );
+        }
+    }
+
+    /// Acceptance 2: `thread/settings/updated` folds the broadcast into the
+    /// read projection; the later broadcast wins.
+    #[tokio::test]
+    async fn thread_settings_broadcast_updates_the_mode_fact() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "a thread");
+        thread.approval_policy = Some(json!("untrusted"));
+        thread.sandbox = Some(json!({ "type": "readOnly" }));
+        server.seed_thread(thread);
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+
+        assert_eq!(
+            server.push_thread_settings_mode(
+                "thread-1",
+                Some("on-request"),
+                Some(json!({ "type": "workspaceWrite" })),
+            ),
+            1
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let settings = Backend::thread_settings(&client, "thread-1", Some("/work/cola"))
+                .await
+                .expect("read")
+                .expect("settings");
+            if settings
+                .field(ThreadSettingKind::ApprovalPolicy)
+                .and_then(|field| field.current.as_deref())
+                == Some("on-request")
+            {
+                assert_eq!(
+                    settings
+                        .field(ThreadSettingKind::Sandbox)
+                        .and_then(|field| field.current.as_deref()),
+                    Some("workspace-write")
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the settings broadcast never reached the projection"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Acceptance 3: the optional settings method is detected, never required;
+    /// the initialize handshake opts into `experimentalApi` only when the
+    /// surface actually advertises that optional method.
+    #[tokio::test]
+    async fn experimental_handshake_is_sent_only_when_the_settings_surface_is_detected() {
+        let (old_server, old_url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        old_server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "a thread",
+        ));
+        let old_client = connect(&old_url).await;
+        assert!(
+            old_server.initialize_params()[0].get("capabilities").is_none(),
+            "an older surface must not receive experimentalApi: {:?}",
+            old_server.initialize_params()
+        );
+        let old_settings = Backend::thread_settings(&old_client, "thread-1", Some("/work/cola"))
+            .await
+            .expect("read")
+            .expect("Codex publishes read-only Thread Settings");
+        assert!(!old_settings.update_available);
+
+        let (new_server, new_url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        new_server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "a thread",
+        ));
+        let mut surface = Surface::pinned();
+        surface
+            .optional_client_requests
+            .insert(SETTINGS_UPDATE_METHOD.to_string());
+        let endpoint = Endpoint::parse(&new_url).expect("endpoint");
+        let new_client = CodexClient::connect(&CodexOptions::new(endpoint), &ExperimentalProbe(surface))
+            .await
+            .expect("attach");
+        assert_eq!(
+            new_server.initialize_params()[0]["capabilities"]["experimentalApi"],
+            json!(true),
+            "the detected optional surface gates the experimental handshake"
+        );
+        let new_settings = Backend::thread_settings(&new_client, "thread-1", Some("/work/cola"))
+            .await
+            .expect("read")
+            .expect("settings");
+        assert!(new_settings.update_available);
+    }
+
+    /// Partial update sends only the changed field and leaves a loaded
+    /// per-thread config override intact.
+    #[tokio::test]
+    async fn thread_settings_update_sends_only_the_changed_field_and_confirms() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "a thread");
+        thread.approval_policy = Some(json!("on-request"));
+        thread.sandbox = Some(json!({ "type": "readOnly" }));
+        server.seed_thread(thread);
+        let loaded_config = json!({ "mcp_servers": { "node_repl": { "command": "node" } } });
+        server.seed_thread_config("thread-1", loaded_config.clone());
+        let mut surface = Surface::pinned();
+        surface
+            .optional_client_requests
+            .insert(SETTINGS_UPDATE_METHOD.to_string());
+        let endpoint = Endpoint::parse(&url).expect("endpoint");
+        let client = CodexClient::connect(&CodexOptions::new(endpoint), &ExperimentalProbe(surface))
+            .await
+            .expect("attach");
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+        server.clear_calls();
+
+        let updated = Backend::update_thread_settings(
+            &client,
+            "thread-1",
+            &ThreadSettingsPatch {
+                approval_policy: Some("never".into()),
+                sandbox: None,
+            },
+            Some("/work/cola"),
+        )
+        .await
+        .expect("update")
+        .expect("Codex");
+        assert_eq!(
+            updated
+                .field(ThreadSettingKind::ApprovalPolicy)
+                .and_then(|field| field.current.as_deref()),
+            Some("never")
+        );
+        assert_eq!(
+            updated
+                .field(ThreadSettingKind::Sandbox)
+                .and_then(|field| field.current.as_deref()),
+            Some("read-only")
+        );
+        let params = server.settings_update_params();
+        assert_eq!(params.len(), 1, "one update request: {params:?}");
+        assert_eq!(params[0]["threadId"], "thread-1");
+        assert_eq!(params[0]["approvalPolicy"], "never");
+        assert!(params[0].get("sandboxPolicy").is_none(), "{params:?}");
+        assert!(params[0].get("config").is_none(), "{params:?}");
+        assert_eq!(server.thread_config("thread-1"), Some(loaded_config));
+        assert!(
+            !server.call_log().iter().any(|method| method == "thread/resume"),
+            "the update must not fall back to a resume override: {:?}",
+            server.call_log()
+        );
     }
 }

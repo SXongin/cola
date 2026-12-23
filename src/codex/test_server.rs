@@ -547,6 +547,12 @@ pub(crate) struct ScriptedThread {
     pub(crate) model_provider: Option<String>,
     /// `thread/read` and `thread/resume` status override (default notLoaded).
     pub(crate) status: Option<Value>,
+    /// The top-level `approvalPolicy` a start/resume response reports; `None`
+    /// omits the field so a missing value stays unknown.
+    pub(crate) approval_policy: Option<Value>,
+    /// The top-level `sandbox` a start/resume response reports (object or
+    /// string); `None` omits the field.
+    pub(crate) sandbox: Option<Value>,
 }
 
 impl ScriptedThread {
@@ -571,6 +577,8 @@ impl ScriptedThread {
             model: None,
             model_provider: None,
             status: None,
+            approval_policy: Some(json!("never")),
+            sandbox: Some(json!({ "type": "readOnly", "networkAccess": false })),
         }
     }
 
@@ -617,6 +625,10 @@ struct State {
     reject_initialize: Option<String>,
     connections: AtomicUsize,
     initialized: AtomicUsize,
+    /// Every `initialize` params object, in connect order.
+    initialize_params: std::sync::Mutex<Vec<Value>>,
+    /// Every `thread/settings/update` params object, in call order.
+    settings_update_params: std::sync::Mutex<Vec<Value>>,
     /// `thread/loaded/list` calls: the lifecycle's liveness probe.
     liveness: AtomicUsize,
     /// Per-connection serving tasks, so a test can make the daemon *die*
@@ -788,6 +800,8 @@ impl Default for State {
             reject_initialize: None,
             connections: AtomicUsize::new(0),
             initialized: AtomicUsize::new(0),
+            initialize_params: std::sync::Mutex::new(Vec::new()),
+            settings_update_params: std::sync::Mutex::new(Vec::new()),
             liveness: AtomicUsize::new(0),
             tasks: std::sync::Mutex::new(Vec::new()),
             threads: std::sync::Mutex::new(Vec::new()),
@@ -1175,6 +1189,24 @@ impl FakeServer {
         self.state.list_params.lock().expect("list params").clone()
     }
 
+    /// Every `initialize` params object, in connect order.
+    pub(crate) fn initialize_params(&self) -> Vec<Value> {
+        self.state
+            .initialize_params
+            .lock()
+            .expect("initialize params")
+            .clone()
+    }
+
+    /// Every `thread/settings/update` params object, in call order.
+    pub(crate) fn settings_update_params(&self) -> Vec<Value> {
+        self.state
+            .settings_update_params
+            .lock()
+            .expect("settings update params")
+            .clone()
+    }
+
     /// Every `thread/start` params object, in call order (issue #898).
     pub(crate) fn start_params(&self) -> Vec<Value> {
         self.state.start_params.lock().expect("start params").clone()
@@ -1392,6 +1424,49 @@ impl FakeServer {
         {
             thread.has_history = true;
         }
+    }
+
+    /// Change a seeded thread's reported approval/sandbox facts. `None` omits
+    /// that field from the next start/resume response so it stays unknown.
+    pub(crate) fn set_thread_settings(
+        &self,
+        thread_id: &str,
+        approval_policy: Option<Value>,
+        sandbox: Option<Value>,
+    ) {
+        if let Some(thread) = self
+            .state
+            .threads
+            .lock()
+            .expect("scripted threads")
+            .iter_mut()
+            .find(|thread| thread.id == thread_id)
+        {
+            thread.approval_policy = approval_policy;
+            thread.sandbox = sandbox;
+        }
+    }
+
+    /// Push one `thread/settings/updated` mode broadcast to the thread's
+    /// subscribers. `None` omits that field from the payload.
+    pub(crate) fn push_thread_settings_mode(
+        &self,
+        thread_id: &str,
+        approval_policy: Option<&str>,
+        sandbox_policy: Option<Value>,
+    ) -> usize {
+        let mut settings = json!({});
+        if let Some(approval) = approval_policy {
+            settings["approvalPolicy"] = json!(approval);
+        }
+        if let Some(sandbox) = sandbox_policy {
+            settings["sandboxPolicy"] = sandbox;
+        }
+        self.push_to_thread(
+            thread_id,
+            "thread/settings/updated",
+            json!({ "threadId": thread_id, "threadSettings": settings }),
+        )
     }
 
     /// Change a seeded thread's reported status.
@@ -1828,6 +1903,11 @@ where
     }
     match value.get("method").and_then(Value::as_str) {
         Some("initialize") => {
+            state
+                .initialize_params
+                .lock()
+                .expect("initialize params")
+                .push(params.clone());
             if let Some(reject) = &state.reject_initialize {
                 return reply_error(sink, id, -32600, reject).await;
             }
@@ -1885,12 +1965,23 @@ where
                 .get("modelProvider")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            if let Some(policy) = params.get("approvalPolicy") {
+                thread.approval_policy = Some(policy.clone());
+            }
+            if let Some(sandbox) = params.get("sandbox") {
+                thread.sandbox = Some(match sandbox {
+                    Value::String(mode) => sandbox_policy_json(mode),
+                    other => other.clone(),
+                });
+            }
             state
                 .threads
                 .lock()
                 .expect("scripted threads")
                 .push(thread.clone());
-            reply(sink, id, json!({ "thread": thread_json(&thread) })).await
+            let mut result = json!({ "thread": thread_json(&thread) });
+            insert_thread_settings(&mut result, &thread);
+            reply(sink, id, result).await
         }
         Some("thread/delete") => {
             let remaining = state.reject_thread_deletes.load(Ordering::SeqCst);
@@ -2489,16 +2580,60 @@ where
                     streams.push((connection_id, outgoing.clone()));
                 }
             }
-            let result = json!({
-                "approvalPolicy": "never",
+            let mut result = json!({
                 "approvalsReviewer": "user",
                 "cwd": thread.cwd,
                 "model": "gpt-5",
                 "modelProvider": "openai",
-                "sandbox": { "type": "readOnly", "networkAccess": false },
                 "thread": thread_json(&thread),
             });
+            insert_thread_settings(&mut result, &thread);
             reply(sink, id, result).await
+        }
+        Some("thread/settings/update") => {
+            state
+                .settings_update_params
+                .lock()
+                .expect("settings update params")
+                .push(params.clone());
+            let thread_id = params.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let Some(thread) = find_thread(state, thread_id) else {
+                return reply_error(sink, id, -32600, &format!("thread not found: {thread_id}")).await;
+            };
+            let missing = {
+                let mut threads = state.threads.lock().expect("scripted threads");
+                match threads.iter_mut().find(|thread| thread.id == thread_id) {
+                    Some(entry) => {
+                        if let Some(policy) = params.get("approvalPolicy") {
+                            entry.approval_policy = Some(policy.clone());
+                        }
+                        if let Some(policy) = params.get("sandboxPolicy") {
+                            entry.sandbox = Some(policy.clone());
+                        }
+                        false
+                    }
+                    None => true,
+                }
+            };
+            if missing {
+                return reply_error(sink, id, -32600, &format!("thread not found: {thread_id}")).await;
+            }
+            let updated = find_thread(state, thread_id).unwrap_or(thread);
+            emit(
+                state,
+                thread_id,
+                "thread/settings/updated",
+                json!({
+                    "threadId": thread_id,
+                    "threadSettings": {
+                        "approvalPolicy": updated.approval_policy,
+                        "sandboxPolicy": updated.sandbox,
+                        "model": updated.model.clone().unwrap_or_else(|| "gpt-5".to_string()),
+                        "modelProvider": updated.model_provider.clone().unwrap_or_else(|| "openai".to_string()),
+                    },
+                }),
+            );
+            reply(sink, id, json!({})).await
         }
         Some("thread/unsubscribe") => {
             state.unsubscribe_calls.fetch_add(1, Ordering::SeqCst);
@@ -2815,6 +2950,28 @@ fn list_threads(state: &State, params: &Value) -> Value {
     let data: Vec<Value> = matching[offset..end].iter().map(thread_json).collect();
     let next = (end < matching.len()).then(|| json!(end.to_string()));
     json!({ "data": data, "nextCursor": next })
+}
+
+fn sandbox_policy_json(mode: &str) -> Value {
+    let kind = match mode {
+        "read-only" => "readOnly",
+        "workspace-write" => "workspaceWrite",
+        "danger-full-access" => "dangerFullAccess",
+        other => return json!(other),
+    };
+    json!({ "type": kind })
+}
+
+fn insert_thread_settings(result: &mut Value, thread: &ScriptedThread) {
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    if let Some(approval) = &thread.approval_policy {
+        object.insert("approvalPolicy".to_string(), approval.clone());
+    }
+    if let Some(sandbox) = &thread.sandbox {
+        object.insert("sandbox".to_string(), sandbox.clone());
+    }
 }
 
 /// One thread in the wire shape `0.166.0` defines. The full required set is

@@ -898,6 +898,102 @@ pub struct SessionCapabilities {
     pub servers: Vec<CapabilityServer>,
 }
 
+/// One server-owned Thread Settings field (ADR-0142). The first scope exposes
+/// only the approval policy and sandbox; model/effort stay on their own axes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThreadSettingKind {
+    ApprovalPolicy,
+    Sandbox,
+}
+
+impl ThreadSettingKind {
+    /// The stable neutral key a card callback or patch names this field by.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ApprovalPolicy => "approvalPolicy",
+            Self::Sandbox => "sandbox",
+        }
+    }
+}
+
+/// How changing a Thread Settings choice affects the thread's permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadSettingRisk {
+    /// Tightening or restoring a safe mode; applies directly.
+    Direct,
+    /// Widens permissions and requires an explicit confirmation first.
+    ConfirmationRequired,
+}
+
+impl ThreadSettingRisk {
+    /// Whether the surface must confirm this choice before mutating.
+    pub fn requires_confirmation(self) -> bool {
+        matches!(self, Self::ConfirmationRequired)
+    }
+}
+
+/// One choice a Thread Settings field offers, with its risk metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadSettingChoice {
+    /// The stable neutral value accepted in [`ThreadSettingsPatch`] and reported
+    /// as the current value.
+    pub value: String,
+    /// The operator-facing label a card renders for this choice.
+    pub label: String,
+    pub risk: ThreadSettingRisk,
+}
+
+/// One Thread Settings field as its server read reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadSettingField {
+    pub kind: ThreadSettingKind,
+    /// The known current choice value, `None` while the server has not reported
+    /// a recognised value (never fabricated from defaults).
+    pub current: Option<String>,
+    pub choices: Vec<ThreadSettingChoice>,
+}
+
+impl ThreadSettingField {
+    /// The choice metadata matching the current known value, when it is one of
+    /// the offered choices.
+    pub fn current_choice(&self) -> Option<&ThreadSettingChoice> {
+        let current = self.current.as_deref()?;
+        self.choices.iter().find(|choice| choice.value == current)
+    }
+}
+
+/// The neutral Thread Settings capability read for one Session (ADR-0142):
+/// the two fields with choices/current values/risk metadata and whether the
+/// server exposes an explicit partial mutation. `update_available = false` is
+/// a read-only display, not an absent capability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadSettings {
+    pub fields: Vec<ThreadSettingField>,
+    pub update_available: bool,
+}
+
+impl ThreadSettings {
+    /// The named field, when the capability publishes it.
+    pub fn field(&self, kind: ThreadSettingKind) -> Option<&ThreadSettingField> {
+        self.fields.iter().find(|field| field.kind == kind)
+    }
+}
+
+/// An explicit partial Thread Settings mutation: only `Some` fields travel to
+/// the server, so an unrelated setting is never overwritten by a stale read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadSettingsPatch {
+    pub approval_policy: Option<String>,
+    pub sandbox: Option<String>,
+}
+
+impl ThreadSettingsPatch {
+    /// Whether the patch names no field at all.
+    pub fn is_empty(&self) -> bool {
+        self.approval_policy.is_none() && self.sandbox.is_none()
+    }
+}
+
 /// A session's run state as reported by the server (`GET /session/status`).
 /// cola consumes the server's own status service (ADR-0028): idle/busy/retry
 /// per session. A read this client cannot interpret is never guessed — it

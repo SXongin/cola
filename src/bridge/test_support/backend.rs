@@ -567,6 +567,11 @@ pub struct MockBackend {
     /// The next N `session_capabilities` calls hang forever (issue #1440):
     /// `/card` must bound the optional read and keep its other snapshot data.
     pub hang_session_capabilities: Arc<std::sync::atomic::AtomicUsize>,
+    /// Per-session Thread Settings served by `thread_settings` (ADR-0142); a
+    /// missing key answers `None` (the OpenCode not-applicable shape).
+    pub thread_settings: std::collections::HashMap<String, crate::backend::types::ThreadSettings>,
+    /// The next N `thread_settings` calls hang forever.
+    pub hang_thread_settings: Arc<std::sync::atomic::AtomicUsize>,
     /// Message ids the client answers as cola-authored through the authorship
     /// seam (ADR-0090): a client that assigns its own ids answers from its own
     /// record, never from the `msg_cola_` prefix. Empty by default, so the mock
@@ -855,6 +860,8 @@ impl MockBackend {
             capabilities: crate::backend::AgentCapabilities::full(),
             session_capabilities: std::collections::HashMap::new(),
             hang_session_capabilities: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            thread_settings: std::collections::HashMap::new(),
+            hang_thread_settings: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             authored_message_ids: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             task_runtime_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_task_runtime_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1309,6 +1316,17 @@ impl MockBackend {
     ) -> &mut Self {
         self.session_capabilities
             .insert(session_id.to_string(), capabilities);
+        self
+    }
+
+    /// Scenario: `thread_settings` serves `settings` for `session_id`
+    /// (ADR-0142). Without this the mock answers `None` — the OpenCode shape.
+    pub(crate) fn given_thread_settings(
+        &mut self,
+        session_id: &str,
+        settings: crate::backend::types::ThreadSettings,
+    ) -> &mut Self {
+        self.thread_settings.insert(session_id.to_string(), settings);
         self
     }
 

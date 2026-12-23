@@ -666,6 +666,15 @@ impl crate::backend::Backend for MockBackend {
         Ok(self.session_capabilities.get(session_id).cloned())
     }
 
+    async fn thread_settings(
+        &self,
+        session_id: &str,
+        _directory: Option<&str>,
+    ) -> crate::error::Result<Option<crate::backend::types::ThreadSettings>> {
+        hang_if_scripted(&self.hang_thread_settings).await;
+        Ok(self.thread_settings.get(session_id).cloned())
+    }
+
     async fn model_context_window(&self, _provider: &str, _model: &str) -> crate::error::Result<Option<i64>> {
         self.context_window_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -150,6 +150,10 @@ const SESSION_DECISION_RESPONSES: &[(&str, &str)] = &[
 /// `approved_for_session` one.
 const SESSION_DECISION_VARIANTS: &[&str] = &["acceptForSession", "approved_for_session"];
 
+/// The optional Thread Settings mutation method, detected from a server's
+/// experimental schema surface instead of being required on the core baseline.
+pub(crate) const SETTINGS_UPDATE_METHOD: &str = "thread/settings/update";
+
 /// One server's own method lists, in the three directions the protocol
 /// defines, plus the approval methods whose response advertises a session-wide
 /// decision.
@@ -162,6 +166,9 @@ pub(crate) struct Surface {
     /// decision (ticket #882). An empty set offers no session control at all,
     /// so a surface that could not be read is fail-safe rather than permissive.
     pub(crate) session_decisions: BTreeSet<String>,
+    /// Client methods present only in the server's experimental schema; they
+    /// are never required at construction and gate optional capabilities.
+    pub(crate) optional_client_requests: BTreeSet<String>,
 }
 
 impl Surface {
@@ -211,7 +218,33 @@ impl Surface {
             notifications: methods_in(&directory.join("ServerNotification.json"))?,
             server_requests: methods_in(&directory.join("ServerRequest.json"))?,
             session_decisions: session_decisions_in(directory),
+            optional_client_requests: BTreeSet::new(),
         })
+    }
+
+    /// Record the methods that only an `--experimental` schema carries, so an
+    /// optional method is detected without joining the required baseline.
+    pub(crate) fn absorb_experimental_dir(&mut self, directory: &Path) {
+        let Ok(experimental) = methods_in(&directory.join("ClientRequest.json")) else {
+            return;
+        };
+        for method in experimental {
+            if !self.client_requests.contains(&method) {
+                self.optional_client_requests.insert(method);
+            }
+        }
+    }
+
+    /// Whether this server advertises `method` on either its stable or its
+    /// optional experimental surface.
+    pub(crate) fn has_client_request(&self, method: &str) -> bool {
+        self.client_requests.contains(method) || self.optional_client_requests.contains(method)
+    }
+
+    /// Whether the initialize handshake must opt into `experimentalApi` for
+    /// this surface's optional settings method to be served.
+    pub(crate) fn needs_experimental_api(&self) -> bool {
+        self.optional_client_requests.contains(SETTINGS_UPDATE_METHOD)
     }
 
     /// The approval methods this server advertises a session decision for.
@@ -255,6 +288,13 @@ impl Surface {
 /// How construction learns the running server's method surface.
 #[async_trait]
 pub(crate) trait SurfaceProbe: Send + Sync {
+    /// Whether the handshake should declare `capabilities.experimentalApi`,
+    /// gated on the optional settings surface detection. Default false: a
+    /// probe that cannot know before `initialize` keeps the stable request.
+    async fn wants_experimental_api(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// The surface of a server that reported `server`.
     async fn surface(&self, server: &ServerVersion) -> Result<Surface>;
 
@@ -296,18 +336,40 @@ impl SurfaceProbe for PinnedProbe {
 /// binary really is the one the server runs.
 pub(crate) struct AutoProbe {
     binary: std::path::PathBuf,
+    probed: tokio::sync::Mutex<Option<ProbedBinary>>,
+}
+
+#[derive(Clone)]
+struct ProbedBinary {
+    version: ServerVersion,
+    surface: Surface,
 }
 
 impl AutoProbe {
     pub(crate) fn new(binary: impl Into<std::path::PathBuf>) -> Self {
         Self {
             binary: binary.into(),
+            probed: tokio::sync::Mutex::new(None),
         }
+    }
+
+    async fn fetch_probed(&self) -> Result<ProbedBinary> {
+        if let Some(probed) = self.probed.lock().await.clone() {
+            return Ok(probed);
+        }
+        let probed = probe_binary(&self.binary).await?;
+        *self.probed.lock().await = Some(probed.clone());
+        Ok(probed)
     }
 }
 
 #[async_trait]
 impl SurfaceProbe for AutoProbe {
+    async fn wants_experimental_api(&self) -> Result<bool> {
+        let probed = self.fetch_probed().await?;
+        Ok(!probed.version.is_pinned() && probed.surface.needs_experimental_api())
+    }
+
     async fn surface(&self, server: &ServerVersion) -> Result<Surface> {
         if server.is_pinned() {
             return Ok(Surface::pinned());
@@ -318,15 +380,15 @@ impl SurfaceProbe for AutoProbe {
                 found: server.to_string(),
             });
         }
-        let (binary_version, surface) = probe_binary(&self.binary).await?;
-        if binary_version.parsed != server.parsed {
+        let probed = self.fetch_probed().await?;
+        if probed.version.parsed != server.parsed {
             return Err(CodexError::BinaryVersionMismatch {
                 binary: self.binary.display().to_string(),
-                binary_version: binary_version.to_string(),
+                binary_version: probed.version.to_string(),
                 server_version: server.to_string(),
             });
         }
-        Ok(surface)
+        Ok(probed.surface)
     }
 
     fn source(&self) -> String {
@@ -337,7 +399,7 @@ impl SurfaceProbe for AutoProbe {
     }
 }
 
-async fn probe_binary(binary: &Path) -> Result<(ServerVersion, Surface)> {
+async fn probe_binary(binary: &Path) -> Result<ProbedBinary> {
     let mut version_command = tokio::process::Command::new(binary);
     version_command.arg("--version").kill_on_drop(true);
     #[cfg(windows)]
@@ -368,14 +430,41 @@ async fn probe_binary(binary: &Path) -> Result<(ServerVersion, Surface)> {
             binary.display()
         ))
     })?;
+    if binary_version.is_pinned() || binary_version.is_older_than_pin() {
+        return Ok(ProbedBinary {
+            version: binary_version,
+            surface: Surface::pinned(),
+        });
+    }
 
     let directory = tempfile::TempDir::new()
         .map_err(|error| CodexError::Probe(format!("create a schema directory: {error}")))?;
+    generate_schema(binary, directory.path(), false).await?;
+    let mut surface = Surface::from_generated_dir(directory.path())?;
+
+    // The optional settings surface is detected separately and best-effort:
+    // a binary that cannot generate an experimental schema still attaches on
+    // the stable contract, reporting the optional capability unavailable.
+    let experimental = tempfile::TempDir::new()
+        .map_err(|error| CodexError::Probe(format!("create a schema directory: {error}")))?;
+    if generate_schema(binary, experimental.path(), true).await.is_ok() {
+        surface.absorb_experimental_dir(experimental.path());
+    }
+    Ok(ProbedBinary {
+        version: binary_version,
+        surface,
+    })
+}
+
+async fn generate_schema(binary: &Path, directory: &Path, experimental: bool) -> Result<()> {
     let mut schema_command = tokio::process::Command::new(binary);
     schema_command
         .args(["app-server", "generate-json-schema", "--out"])
-        .arg(directory.path())
-        .kill_on_drop(true);
+        .arg(directory);
+    if experimental {
+        schema_command.arg("--experimental");
+    }
+    schema_command.kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -401,7 +490,7 @@ async fn probe_binary(binary: &Path) -> Result<(ServerVersion, Surface)> {
             binary.display()
         )));
     }
-    Ok((binary_version, Surface::from_generated_dir(directory.path())?))
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -595,6 +684,54 @@ mod tests {
             surface.missing_required().is_empty(),
             "the pinned surface must carry every required method: {:?}",
             surface.missing_required()
+        );
+    }
+
+    /// ADR-0142 acceptance 3: `thread/settings/update` is optional, never part
+    /// of the required core baseline, and is detected only from an
+    /// experimental surface so an older server still attaches.
+    #[test]
+    fn the_settings_update_method_is_optional_and_detected_from_the_experimental_surface() {
+        assert!(
+            !REQUIRED_CLIENT_METHODS.contains(&SETTINGS_UPDATE_METHOD),
+            "the optional settings mutation must not be required at construction"
+        );
+        assert!(
+            !Surface::pinned().has_client_request(SETTINGS_UPDATE_METHOD),
+            "the pinned public reference omits the experimental method"
+        );
+        assert!(
+            Surface::pinned().missing_required().is_empty(),
+            "the older pinned surface still meets the core baseline"
+        );
+
+        let pinned = Surface::pinned();
+        let stable_methods: Vec<&str> = pinned.client_requests.iter().map(String::as_str).collect();
+        let notifications: Vec<&str> = pinned.notifications.iter().map(String::as_str).collect();
+        let server_requests: Vec<&str> = pinned.server_requests.iter().map(String::as_str).collect();
+        let mut experimental_methods = stable_methods.clone();
+        experimental_methods.push(SETTINGS_UPDATE_METHOD);
+
+        let stable = tempfile::tempdir().expect("tempdir");
+        write_generated_surface(stable.path(), &stable_methods, &notifications, &server_requests)
+            .expect("write stable fixture");
+        let experimental = tempfile::tempdir().expect("tempdir");
+        write_generated_surface(
+            experimental.path(),
+            &experimental_methods,
+            &notifications,
+            &server_requests,
+        )
+        .expect("write experimental fixture");
+
+        let mut surface = Surface::from_generated_dir(stable.path()).expect("stable surface");
+        assert!(!surface.needs_experimental_api());
+        surface.absorb_experimental_dir(experimental.path());
+        assert!(surface.has_client_request(SETTINGS_UPDATE_METHOD));
+        assert!(surface.needs_experimental_api());
+        assert!(
+            surface.missing_required().is_empty(),
+            "the optional method is not promoted into the required check"
         );
     }
 

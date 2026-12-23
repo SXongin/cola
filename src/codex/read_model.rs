@@ -40,6 +40,8 @@ use crate::backend::{
     ToolStatus, TranscriptMessage, TurnDiff, TurnDiffFile, merge_file_edits,
 };
 
+use super::thread_settings::ObservedThreadSettings;
+
 /// `item/started`: the server's opening payload for one item.
 const ITEM_STARTED: &str = "item/started";
 /// `item/completed`: the server's authoritative final payload for one item.
@@ -184,6 +186,18 @@ pub(crate) struct ThreadProjection {
     /// (issue #904). Codex items carry no model of their own, so this is the
     /// only per-message model fact the adapter has; `None` until one was named.
     model: Option<ModelFact>,
+    /// The server-owned approval/sandbox fact (ADR-0142), ordered against the
+    /// connection's receipt sequence.
+    thread_settings: Option<ThreadSettingsFact>,
+}
+
+/// One thread-settings observation and the receipt sequence it carries. A
+/// broadcast at a sequence at or below the held one is stale; a response read
+/// may supersede at its pre-request boundary.
+#[derive(Debug, Clone)]
+struct ThreadSettingsFact {
+    settings: ObservedThreadSettings,
+    seq: u64,
 }
 
 /// Where the projection learned the thread's model (issue #904). The two
@@ -366,6 +380,34 @@ impl ThreadProjection {
         self.model = None;
     }
 
+    /// Fold a server-owned Thread Settings read reported at `seq` (the
+    /// connection's receipt boundary taken before the request). A newer
+    /// broadcast at a higher sequence still wins when it lands later.
+    pub(crate) fn observe_thread_settings(&mut self, settings: ObservedThreadSettings, seq: u64) {
+        self.observe_thread_settings_at(settings, seq, true);
+    }
+
+    fn observe_thread_settings_at(&mut self, settings: ObservedThreadSettings, seq: u64, is_read: bool) {
+        if let Some(held) = &self.thread_settings {
+            let stale = if is_read { seq < held.seq } else { seq <= held.seq };
+            if stale {
+                return;
+            }
+        }
+        self.thread_settings = Some(ThreadSettingsFact { settings, seq });
+    }
+
+    /// The known Thread Settings fact, if this connection has observed one.
+    pub(crate) fn thread_settings(&self) -> Option<ObservedThreadSettings> {
+        self.thread_settings.as_ref().map(|fact| fact.settings)
+    }
+
+    /// Forget the cached Thread Settings when this connection can no longer
+    /// observe `thread/settings/updated`; unknown is the honest answer.
+    pub(crate) fn forget_thread_settings(&mut self) {
+        self.thread_settings = None;
+    }
+
     /// Clear a truncation that no longer applies (a thread resolved as
     /// never-run: an empty transcript is complete, not a prefix).
     pub(crate) fn clear_incomplete(&mut self) {
@@ -427,6 +469,17 @@ impl ThreadProjection {
             TURN_PLAN_UPDATED => self.decode(params, |this, n: TurnPlanUpdated| this.turn_plan(n)),
             TOKEN_USAGE_UPDATED => self.decode(params, |this, n: TokenUsageUpdated| this.token_usage(n)),
             ERROR_NOTIFICATION => self.decode(params, |this, n: ErrorNotification| this.turn_error(n, seq)),
+            SETTINGS_UPDATED => {
+                let Some(settings) = params.get("threadSettings") else {
+                    return false;
+                };
+                self.observe_thread_settings_at(
+                    ObservedThreadSettings::from_notification(settings),
+                    seq,
+                    false,
+                );
+                true
+            }
             _ => false,
         }
     }
@@ -5787,5 +5840,67 @@ mod tests {
         };
         assert_eq!(edits.len(), 1, "one path, one merged edit");
         assert_eq!(call.locations.len(), 1, "and one location");
+    }
+
+    /// ADR-0142: `thread/settings/updated` folds into the ordered Thread
+    /// Settings fact by receipt sequence; an older sequence cannot overwrite a
+    /// newer one, and missing fields stay unknown.
+    #[test]
+    fn thread_settings_updates_are_ordered_by_receipt_sequence() {
+        let mut projection = ThreadProjection::new("thread-1");
+        let update = |approval: Option<&str>, sandbox: Option<Value>| {
+            let mut settings = json!({});
+            if let Some(approval) = approval {
+                settings["approvalPolicy"] = json!(approval);
+            }
+            if let Some(sandbox) = sandbox {
+                settings["sandboxPolicy"] = sandbox;
+            }
+            json!({ "threadId": "thread-1", "threadSettings": settings })
+        };
+        assert!(projection.apply_at(
+            10,
+            SETTINGS_UPDATED,
+            &update(Some("on-request"), Some(json!({ "type": "workspaceWrite" }))),
+        ));
+        assert_eq!(
+            projection.thread_settings(),
+            Some(ObservedThreadSettings {
+                approval_policy: Some("on-request"),
+                sandbox: Some("workspace-write"),
+            })
+        );
+        assert!(projection.apply_at(
+            5,
+            SETTINGS_UPDATED,
+            &update(Some("untrusted"), Some(json!("read-only"))),
+        ));
+        assert_eq!(
+            projection.thread_settings(),
+            Some(ObservedThreadSettings {
+                approval_policy: Some("on-request"),
+                sandbox: Some("workspace-write"),
+            }),
+            "an older sequence is ignored"
+        );
+        assert!(projection.apply_at(
+            11,
+            SETTINGS_UPDATED,
+            &update(Some("never"), Some(json!("danger-full-access"))),
+        ));
+        assert_eq!(
+            projection.thread_settings(),
+            Some(ObservedThreadSettings {
+                approval_policy: Some("never"),
+                sandbox: Some("danger-full-access"),
+            }),
+            "the later sequence wins"
+        );
+        assert!(projection.apply_at(12, SETTINGS_UPDATED, &update(None, None)));
+        assert_eq!(
+            projection.thread_settings(),
+            Some(ObservedThreadSettings::default()),
+            "missing fields stay unknown, never fabricated"
+        );
     }
 }

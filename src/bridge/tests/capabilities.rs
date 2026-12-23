@@ -608,6 +608,117 @@ async fn a_claimed_background_surface_without_launches_renders_no_ledger_rows() 
     );
 }
 
+fn thread_mode_settings(
+    approval: Option<&str>,
+    sandbox: Option<&str>,
+) -> crate::backend::types::ThreadSettings {
+    use crate::backend::types::{
+        ThreadSettingChoice, ThreadSettingField, ThreadSettingKind, ThreadSettingRisk, ThreadSettings,
+    };
+    let choice = |value: &str, label: &str| ThreadSettingChoice {
+        value: value.into(),
+        label: label.into(),
+        risk: ThreadSettingRisk::Direct,
+    };
+    ThreadSettings {
+        fields: vec![
+            ThreadSettingField {
+                kind: ThreadSettingKind::ApprovalPolicy,
+                current: approval.map(str::to_string),
+                choices: vec![choice("on-request", "按需询问")],
+            },
+            ThreadSettingField {
+                kind: ThreadSettingKind::Sandbox,
+                current: sandbox.map(str::to_string),
+                choices: vec![choice("read-only", "只读")],
+            },
+        ],
+        update_available: false,
+    }
+}
+
+fn card_has_tag(value: &serde_json::Value, tag: &str) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.get("tag").and_then(serde_json::Value::as_str) == Some(tag)
+                || map.values().any(|nested| card_has_tag(nested, tag))
+        }
+        serde_json::Value::Array(items) => items.iter().any(|nested| card_has_tag(nested, tag)),
+        _ => false,
+    }
+}
+
+/// ADR-0142 acceptance 4: `/card` renders the known mode as a read-only line,
+/// omits it for an unknown or unsupported mode, and the card stays control-free.
+#[tokio::test]
+async fn the_session_card_renders_a_known_mode_and_omits_it_when_unknown() {
+    let transcript = || {
+        crate::backend::SessionTranscript::new(vec![
+            user("msg_cola_anchor", 1_000, "做点活"),
+            assistant(2_000, "答案。"),
+        ])
+    };
+    let (_dir, app, _backend, platform) = scripted_app_prepared(
+        vec![transcript()],
+        Some(SessionStatus::Idle),
+        |_| {},
+        |backend| {
+            backend.given_thread_settings(
+                "ses_test",
+                thread_mode_settings(Some("on-request"), Some("read-only")),
+            );
+        },
+    )
+    .await;
+    send_command(&app, "/card", "msg_card").await;
+    let cards = posted_cards(&platform).await;
+    let card = cards.last().expect("the Session Card is posted");
+    let text = card_text(card);
+    assert!(
+        text.contains("**当前模式**")
+            && text.contains("on-request")
+            && text.contains("read-only")
+            && text.contains("按需询问")
+            && text.contains("只读"),
+        "the known mode line renders: {text}"
+    );
+    for tag in [
+        "button",
+        "form",
+        "input",
+        "select_static",
+        "multi_select_static",
+        "action",
+    ] {
+        assert!(
+            !card_has_tag(card, tag),
+            "the Session Card must carry no {tag}: {card}"
+        );
+    }
+
+    for settings in [None, Some(thread_mode_settings(None, None))] {
+        let (_dir, app, _backend, platform) = scripted_app_prepared(
+            vec![transcript()],
+            Some(SessionStatus::Idle),
+            |_| {},
+            move |backend| {
+                if let Some(settings) = settings {
+                    backend.given_thread_settings("ses_test", settings);
+                }
+            },
+        )
+        .await;
+        send_command(&app, "/card", "msg_card").await;
+        let cards = posted_cards(&platform).await;
+        let card = cards.last().expect("the Session Card is posted");
+        let text = card_text(card);
+        assert!(
+            !text.contains("**当前模式**"),
+            "unknown or unsupported mode omits the line: {text}"
+        );
+    }
+}
+
 /// Every card posted as a NEW message — the surface a sweep creates.
 async fn posted_cards(platform: &RecordingPlatform) -> Vec<serde_json::Value> {
     platform

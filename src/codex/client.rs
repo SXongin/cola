@@ -321,6 +321,9 @@ pub(crate) struct CodexClient {
     /// The last successful `config/read` provider (spec #930), shared with the
     /// lifecycle so the pick path can validate a text prefix without a request.
     pub(crate) configured_provider_fact: Arc<ConfiguredProviderFact>,
+    /// Whether the running server exposes the optional `thread/settings/update`
+    /// method (ADR-0142). False reports Thread Settings read-only, never guessed.
+    settings_update_available: bool,
     server: ServerInfo,
 }
 
@@ -336,6 +339,7 @@ impl fmt::Debug for CodexClient {
 impl CodexClient {
     /// Connect, handshake, and verify the server's surface.
     pub(crate) async fn connect(options: &CodexOptions, probe: &dyn SurfaceProbe) -> Result<Self> {
+        let experimental_api = probe.wants_experimental_api().await?;
         let connection = RpcConnection::open_with_proxy(
             &options.endpoint,
             options.timeout,
@@ -343,17 +347,18 @@ impl CodexClient {
         )
         .await?;
 
+        let mut initialize_params = json!({
+            "clientInfo": {
+                "name": "cola",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        });
+        if experimental_api {
+            initialize_params["capabilities"] = json!({ "experimentalApi": true });
+        }
         let initialize = tokio::time::timeout(
             options.timeout,
-            connection.request(
-                "initialize",
-                json!({
-                    "clientInfo": {
-                        "name": "cola",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    }
-                }),
-            ),
+            connection.request("initialize", initialize_params),
         )
         .await
         .map_err(|_| CodexError::Timeout(options.timeout))??;
@@ -383,12 +388,15 @@ impl CodexClient {
         }
         let counts = surface.counts();
         let surface_source = probe.source();
+        let settings_update_available = surface.has_client_request(super::schema::SETTINGS_UPDATE_METHOD);
         tracing::info!(
             version = %version,
             surface = %surface_source,
             client_requests = counts.0,
             notifications = counts.1,
             server_requests = counts.2,
+            experimental_api,
+            settings_update_available,
             "attached to codex app-server"
         );
 
@@ -426,6 +434,7 @@ impl CodexClient {
                 .configured_provider_fact
                 .clone()
                 .unwrap_or_else(|| Arc::new(ConfiguredProviderFact::default())),
+            settings_update_available,
             server: ServerInfo {
                 user_agent,
                 version,
@@ -442,6 +451,12 @@ impl CodexClient {
 
     pub(crate) fn server_info(&self) -> &ServerInfo {
         &self.server
+    }
+
+    /// Whether this attached server's detected surface exposes the optional
+    /// Thread Settings mutation.
+    pub(crate) fn settings_update_available(&self) -> bool {
+        self.settings_update_available
     }
 
     /// Whether the daemon-side agent-question feature is on, read from
@@ -530,6 +545,10 @@ mod tests {
 
     #[async_trait]
     impl SurfaceProbe for FixedProbe {
+        async fn wants_experimental_api(&self) -> Result<bool> {
+            Ok(self.0.needs_experimental_api())
+        }
+
         async fn surface(&self, _server: &ServerVersion) -> Result<Surface> {
             Ok(self.0.clone())
         }
