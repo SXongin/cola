@@ -671,8 +671,55 @@ impl crate::backend::Backend for MockBackend {
         session_id: &str,
         _directory: Option<&str>,
     ) -> crate::error::Result<Option<crate::backend::types::ThreadSettings>> {
+        self.thread_settings_read_calls
+            .lock()
+            .await
+            .push(session_id.to_string());
         hang_if_scripted(&self.hang_thread_settings).await;
-        Ok(self.thread_settings.get(session_id).cloned())
+        Ok(self.thread_settings.lock().await.get(session_id).cloned())
+    }
+
+    async fn update_thread_settings(
+        &self,
+        session_id: &str,
+        patch: &crate::backend::types::ThreadSettingsPatch,
+        directory: Option<&str>,
+    ) -> crate::error::Result<Option<crate::backend::types::ThreadSettings>> {
+        self.thread_settings_update_calls
+            .lock()
+            .await
+            .push(ThreadSettingsUpdateCall {
+                session_id: session_id.to_string(),
+                patch: patch.clone(),
+                directory: directory.map(str::to_string),
+            });
+        let mut settings = self.thread_settings.lock().await;
+        let Some(settings) = settings.get_mut(session_id) else {
+            return Ok(None);
+        };
+        if !settings.update_available {
+            return Err(crate::error::BridgeError::Client {
+                client: "codex",
+                detail: "thread/settings/update is not available on this codex app-server \
+                         (the experimental settings surface was not detected)"
+                    .to_string(),
+            });
+        }
+        for field in &mut settings.fields {
+            match field.kind {
+                crate::backend::types::ThreadSettingKind::ApprovalPolicy => {
+                    if let Some(value) = &patch.approval_policy {
+                        field.current = Some(value.clone());
+                    }
+                }
+                crate::backend::types::ThreadSettingKind::Sandbox => {
+                    if let Some(value) = &patch.sandbox {
+                        field.current = Some(value.clone());
+                    }
+                }
+            }
+        }
+        Ok(Some(settings.clone()))
     }
 
     async fn model_context_window(&self, _provider: &str, _model: &str) -> crate::error::Result<Option<i64>> {

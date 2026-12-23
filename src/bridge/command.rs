@@ -95,6 +95,12 @@ pub enum Command {
     Model(String),
     /// `/model` (no args) — interactive model-picker card.
     ModelCard,
+    /// `/mode` (no args) — interactive Codex thread-mode control card
+    /// (ADR-0142, #1476).
+    ModeCard,
+    /// `/mode <approval> [sandbox]` — explicit Thread Settings update for the
+    /// Active Session (ADR-0142, #1476).
+    Mode(ModeAction),
     /// Set the thinking level (model-declared variant) in the current session:
     /// a concrete variant name, or `--reset` to clear it.
     Think(String),
@@ -296,7 +302,7 @@ const COMPACTING: &str = "已提交压缩，完成后会显示在卡片上。";
 /// each command keeps its own copy — notably the space before a Latin noun
 /// (`不提供 Agent 选择`) that a shared template separator would get wrong.
 /// `/mcp` has its own pair-specific sentence in `bridge::mcp`.
-fn capability_unavailable(handles: &CommandHandles, refusal: &str, command: &str) -> String {
+pub(crate) fn capability_unavailable(handles: &CommandHandles, refusal: &str, command: &str) -> String {
     format!(
         "当前 Agent Client（{}）{refusal}，`{command}` 不可用。",
         handles.flow.backend.client_name()
@@ -340,6 +346,20 @@ pub enum AutoAcceptAction {
     Status,
     /// `on` / `off` — switch the flag.
     Set(bool),
+}
+
+/// What `/mode` should do (ADR-0142, #1476).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModeAction {
+    /// No argument — open the dedicated mode control card.
+    Card,
+    /// The text form: `<approval> [sandbox]`, validated against server choices.
+    Set {
+        approval: String,
+        sandbox: Option<String>,
+    },
+    /// More than two values — answered with usage and no server call.
+    Usage,
 }
 
 /// Parse a command from message text. A `/`-leading message is a slash command;
@@ -544,6 +564,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
             Some(p) => Some(Command::Model(p.to_string())),
             None => Some(Command::ModelCard),
         },
+        "/mode" => Some(crate::bridge::mode::parse_mode_command(arg)),
         // `/think` sets/clears the thinking level (a model-declared variant);
         // `/think` (no args) pops the variant-picker card. `default`/`off`/
         // `reset` all clear the override.
@@ -866,6 +887,7 @@ pub fn help_text() -> String {
 `/card` · Pull the live card back to the newest position, read the Session when no Turn is rendering, or follow a run cola did not start
 `/agent <name>` · Switch agent (takes effect next message)
 `/model <p/m>` · Switch model (takes effect next message)
+`/mode` · Show/change Codex thread mode (approval policy + sandbox; active session only; widening asks first)
 `/think [等级]` · Set/clear thinking level (per model; takes effect next message)
 `#<id> [#<id> …] [text]` · Load OpenCode skills into this message's prompt (e.g. `#implement-spec 644`); the whole message is submitted verbatim, and an id that matches no skill stays as plain text
 `/skill` · Skill picker: list every registered skill (also `/skill <id>`)
@@ -936,6 +958,9 @@ pub fn command_help(name: &str) -> Option<String> {
         }
         "model" => {
             "/model <provider/model>\nSwitch the model for the current session. OpenCode applies it to the session — V2 switches the stored model server-side (durable), V1 sends the recorded override with every prompt (visible from the next message). Codex has no stable switch (only the experimental `thread/settings/update`, which cola does not use), so it records a one-shot pick for the next NEW message: `turn/start` carries `model` + `effort`, nothing is re-sent afterwards, a steer, a folded turn and a command do not consume it, and a restart drops a live thread's pick — re-issue `/model` for the model and `/think` if only a level was pending, because `/model` alone does not restore a `/think` level. Unset = the configured default / server default. On a Pending Session (`/new`/`/dir`/`/topic` before its first message) the override is recorded on the pending and applies to the session the first message creates; it is stored until then, so a restart keeps it.\nExample: `/model opencode-go/deepseek-v4-flash`"
+        }
+        "mode" => {
+            "/mode [<approval> [sandbox]]\nShow or change the current Codex Active Session's Thread Settings: approval policy (`untrusted`/`on-request`/`never`) and sandbox (`read-only`/`workspace-write`/`danger-full-access`).\n- `/mode` (no args) — the dedicated control card: current approval policy and sandbox plus one button per available value (no form or overflow control).\n- `/mode <approval> [sandbox]` — apply the same validated changes through the same path. Only changed fields are sent to `thread/settings/update`, never `config`; a loaded per-thread config override is left intact, and `thread/resume` overrides are never used as a fallback. Invalid values are refused by name.\nBoth forms apply to the Active Session only: a Pending Session (`/new`/`/dir`/`/topic` before its first message) gets an Active-session-only refusal without a server call and keeps using the `[clients.codex]` new-thread defaults. Widening to `danger-full-access` or `never` posts an explicit confirmation card naming the change and consequence; closing, cancelling or declining it sends no mutation. Tightening or restoring a safer value applies directly.\nA server without `thread/settings/update` stays read-only where the values are readable and refuses mutation with a named unsupported message. `apply_on_adopt` is retired: `sandbox`, `approval_policy` and `reasoning_summary` are new-thread defaults sent only on `thread/start`, never as per-thread overrides on adopt or re-attach.\nExample: `/mode on-request workspace-write`"
         }
         "think" => {
             "/think [等级]\nSet or clear the thinking level for the current session. OpenCode: V2 stores it inside the session's model ref (durable), V1 sends it as `variant` with every prompt (visible from the next message). Codex records a one-shot next-new-message `effort` for a live thread (keeping any pending model), consumed by the next new turn and dropped on a restart — re-issue `/think` to restore a level-only pending. Each model declares its own levels (e.g. `low`/`high`/`minimal`), so there is no universal scale: the card (`/think` alone) lists what the current model supports, and switching to a model that doesn't declare the current level clears it. `--reset` clears the override (= the server's default for the model). On a Pending Session (`/new`/`/dir`/`/topic` before its first message) the level is recorded on the pending and applies to the session the first message creates; it is stored until then, so a restart keeps it.\nExample: `/think high`"
@@ -2516,6 +2541,12 @@ pub(crate) async fn handle_command(
         Command::ThinkCard => {
             crate::feishu::card::command::send_think_card(handles, &thread_key, message_id).await?;
         }
+        Command::ModeCard => {
+            crate::bridge::mode::handle_command(handles, ModeAction::Card, thread_key, message_id).await?;
+        }
+        Command::Mode(action) => {
+            crate::bridge::mode::handle_command(handles, action, thread_key, message_id).await?;
+        }
         Command::Think(name) => {
             // `/think` records the per-session variant and — on a generation
             // whose selection is durable (V2) — rewrites the session's model
@@ -4060,6 +4091,50 @@ mod tests {
         assert_eq!(parse_command("/model"), Some(Command::ModelCard));
         assert_eq!(parse_command("/status"), Some(Command::Status));
         assert_eq!(parse_command("/agent"), Some(Command::AgentCard));
+    }
+
+    #[test]
+    fn parse_mode_card_text_one_and_two_values() {
+        assert_eq!(parse_command("/mode"), Some(Command::ModeCard));
+        assert_eq!(
+            parse_command("/mode on-request"),
+            Some(Command::Mode(ModeAction::Set {
+                approval: "on-request".into(),
+                sandbox: None,
+            }))
+        );
+        assert_eq!(
+            parse_command("/mode on-request workspace-write"),
+            Some(Command::Mode(ModeAction::Set {
+                approval: "on-request".into(),
+                sandbox: Some("workspace-write".into()),
+            }))
+        );
+        assert_eq!(
+            parse_command("/mode on-request workspace-write extra"),
+            Some(Command::Mode(ModeAction::Usage))
+        );
+    }
+
+    #[test]
+    fn mode_help_documents_confirmation_active_only_and_retired_apply_on_adopt() {
+        let index = help_text();
+        assert!(index.contains("/mode"), "the index lists /mode: {index}");
+        let help = command_help("mode").expect("mode has a help topic");
+        for expected in [
+            "/mode <approval> [sandbox]",
+            "Active Session",
+            "Pending Session",
+            "danger-full-access",
+            "never",
+            "confirmation",
+            "apply_on_adopt",
+            "thread/settings/update",
+            "thread/start",
+            "thread/resume",
+        ] {
+            assert!(help.contains(expected), "mode help names {expected}: {help}");
+        }
     }
 
     #[test]

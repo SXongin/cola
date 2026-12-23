@@ -369,6 +369,13 @@ default_client = "ada"           # which Agent Client is active (default: "defau
   are **new-thread defaults** only: adopting or re-attaching an existing thread
   never sends them or any per-thread `config` override, so a thread your
   TUI/Desktop created keeps the settings it was created with.
+- **`apply_on_adopt` is retired.** cola rejects any `[clients.<id>]` table that
+  still spells `apply_on_adopt` (even `false`) with a named configuration error
+  explaining that `sandbox`, `approval_policy` and `reasoning_summary` are
+  new-thread defaults sent only on `thread/start` for cola-created threads,
+  never per-thread overrides on `thread/resume` for an adopted or re-attached
+  thread. Change an active Codex thread's approval policy and sandbox
+  explicitly with `/mode` (below).
 - **A provider is a config fact.** Codex runs one provider per daemon process:
   the top-level `model_provider` of that daemon's `$CODEX_HOME/config.toml`
   (default `~/.codex/config.toml`; `openai` when it names none). Changing it is
@@ -1232,6 +1239,7 @@ detailed help for any of these.
 | `/card` | Pull the live card down to the newest position after mid-turn command replies bury it; with nothing rendering the Session, read it once and post a read-only Session card (status, how many requests wait for you, the last four messages), or — when the read is busy/waiting on a run cola did not start — follow that run to its end on the same card. On Codex the card also carries, when the server reports them, a read-only current-mode line (the thread's approval policy and sandbox; omitted when unknown or unsupported), and the session's capability summary from `mcpServerStatus/list` (each MCP server's state, a failed server's `runtimeStatus`/`toolsError` reason, and an honest explanation when Desktop-only capabilities such as `artifact_session` or the in-app browser are absent or unavailable; it never claims a pending Desktop approval). A run cola itself started stays a static read, and a static read never promises refreshes |
 | `/agent <name>` | Switch agent (takes effect next message; persisted; `--reset` clears to the server default) |
 | `/model <p/m>` | Switch model (OpenCode: takes effect next message, persisted; Codex: records a one-shot pick for a live thread's next new message, dropped on restart; a Pending Session keeps its creation pick) |
+| `/mode` / `/mode <approval> [sandbox]` | Show or change the current Codex **Active Session**'s approval policy (`untrusted`/`on-request`/`never`) and sandbox (`read-only`/`workspace-write`/`danger-full-access`). Bare `/mode` opens a dedicated control card (one button per value, no form or overflow) showing current values; the text form applies the same validation. Only changed fields are sent to `thread/settings/update` (never `config`); a loaded per-thread config override survives, and `thread/resume` overrides are never used as a fallback. Widening to `danger-full-access` or `never` posts an explicit confirmation card naming the change and consequence; closing, cancelling or declining it sends no mutation, while tightening applies directly. A Pending Session gets an Active-session-only refusal without a server call and keeps `[clients.codex]` new-thread defaults; a client without Thread Settings answers 不可用, and a server without `thread/settings/update` stays read-only where readable and refuses mutation with a named unsupported message |
 | `/think [level]` | Set/clear thinking level, per model (OpenCode: next message, persisted; Codex: one-shot for a live thread's next new message, dropped on restart; a Pending Session keeps its creation level) |
 | `#<id> [#<id> …] [text]` | Load OpenCode skills into this message's prompt (e.g. `#implement-spec 644`); the whole message is submitted verbatim, and a `#<id>` that matches no skill stays plain text (`#644`, `C#caveman` and `##foreman` are never skill tokens). A bare `/skill` opens the skill picker — searchable by id/name/description and paged 20 rows at a time — and `/skill <id>` is an alias for ids the `#` form cannot type (`2fa-helper`, `web_scrape`) |
 | `/autoaccept [on\|off]` | Show/switch auto-allowing tool-permission requests for this session. Every request is approved unseen, including a target the card cannot show in full (an over-long command); each such approval is logged with its request id and target length |
@@ -1555,6 +1563,28 @@ name the current channel while the channel is determinable (it is refused
 otherwise, never silently re-pointed), except for the neutral `codex/<id>`,
 which is always accepted — it names no channel, so it is the spelling to use
 when the channel is unknown and stays valid when it is known.
+
+### `/mode` on a Codex client
+
+`/mode` shows and changes the two server-owned **Thread Settings** fields on an
+**Active Session**: `approvalPolicy` (`untrusted`, `on-request`, `never`) and
+`sandbox` (`read-only`, `workspace-write`, `danger-full-access`). Bare `/mode`
+opens a dedicated control card with the current values and one button per
+choice; `/mode <approval> [sandbox]` uses the same validator and confirmation
+gate. Both send only changed fields through `thread/settings/update`; a loaded
+per-thread `config` override is never sent or dropped, and `thread/resume`
+overrides are never used as a fallback. A server without
+`thread/settings/update` remains read-only where readable and refuses mutation
+with a named unsupported message.
+
+Widening to `danger-full-access` or `approval_policy = never` first posts an
+explicit confirmation card naming the change and consequence; closing,
+cancelling or declining it sends no mutation. Tightening or restoring a safer
+value (for example `untrusted`, `on-request`, `read-only` or `workspace-write`)
+applies directly. A Pending Session is never modified: `/mode` answers that it
+is Active-session-only without a server call, and the pending's first message
+continues to use the `[clients.codex]` new-thread defaults. OpenCode (without
+the Thread Settings capability) answers unavailable and shows no mode surface.
 
 ## FAQ / troubleshooting
 

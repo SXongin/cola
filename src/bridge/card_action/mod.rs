@@ -43,6 +43,7 @@ mod r#continue;
 mod dir;
 mod file;
 mod mcp;
+mod mode;
 mod model;
 mod perm;
 mod question;
@@ -249,6 +250,12 @@ pub(crate) const VERBS: &[Entry] = &[
         op: None,
         gate: Gate::Always,
         run: model::run,
+    },
+    Entry {
+        action: crate::feishu::card::thread_settings::MODE_ACTION,
+        op: None,
+        gate: Gate::Always,
+        run: mode::run,
     },
     Entry {
         action: "think",

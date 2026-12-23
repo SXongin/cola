@@ -14,6 +14,7 @@ pub(crate) mod handles;
 pub(crate) mod idle_release;
 pub(crate) mod mcp;
 pub mod message_pins;
+pub(crate) mod mode;
 pub mod poll;
 pub mod pollers;
 pub mod question;

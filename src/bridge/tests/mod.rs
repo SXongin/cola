@@ -31,6 +31,7 @@ pub(crate) mod logs;
 pub(crate) mod lost_contact;
 pub(crate) mod message_pins;
 pub(crate) mod misc;
+pub(crate) mod mode;
 pub(crate) mod model_provider;
 pub(crate) mod pending;
 pub(crate) mod permission;

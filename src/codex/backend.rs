@@ -11970,6 +11970,7 @@ mod tests {
                 .requires_confirmation()
         );
 
+        server.clear_calls();
         let error = Backend::update_thread_settings(
             &client,
             "thread-1",
@@ -11984,11 +11985,9 @@ mod tests {
         assert!(error.to_string().contains(SETTINGS_UPDATE_METHOD), "{error}");
         assert!(server.settings_update_params().is_empty());
         assert!(
-            !server
-                .call_log()
-                .iter()
-                .any(|method| method == SETTINGS_UPDATE_METHOD),
-            "no optional-method call may be sent when the surface lacks it: {:?}",
+            server.call_log().is_empty(),
+            "no optional-method call and no thread/resume fallback may be sent with a read-only \
+             server: {:?}",
             server.call_log()
         );
     }
@@ -12607,6 +12606,83 @@ mod tests {
             !server.call_log().iter().any(|method| method == "thread/resume"),
             "the update must not fall back to a resume override: {:?}",
             server.call_log()
+        );
+    }
+
+    /// Sandbox-only partial update sends only `sandboxPolicy`, preserves the
+    /// loaded per-thread config override and the unchanged approval policy, and
+    /// confirms from `thread/settings/updated`.
+    #[tokio::test]
+    async fn thread_settings_sandbox_only_update_sends_only_sandbox_policy_and_confirms() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "a thread");
+        thread.approval_policy = Some(json!("on-request"));
+        thread.sandbox = Some(json!({ "type": "readOnly" }));
+        server.seed_thread(thread);
+        let loaded_config = json!({ "mcp_servers": { "node_repl": { "command": "node" } } });
+        server.seed_thread_config("thread-1", loaded_config.clone());
+        let endpoint = Endpoint::parse(&url).expect("endpoint");
+        let client = CodexClient::connect(
+            &CodexOptions::new(endpoint),
+            &ExperimentalProbe(experimental_update_surface()),
+        )
+        .await
+        .expect("attach");
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+        server.clear_calls();
+
+        let updated = Backend::update_thread_settings(
+            &client,
+            "thread-1",
+            &ThreadSettingsPatch {
+                approval_policy: None,
+                sandbox: Some("workspace-write".into()),
+            },
+            Some("/work/cola"),
+        )
+        .await
+        .expect("update")
+        .expect("Codex");
+        assert_eq!(
+            updated
+                .field(ThreadSettingKind::Sandbox)
+                .and_then(|field| field.current.as_deref()),
+            Some("workspace-write")
+        );
+        assert_eq!(
+            updated
+                .field(ThreadSettingKind::ApprovalPolicy)
+                .and_then(|field| field.current.as_deref()),
+            Some("on-request")
+        );
+        let params = server.settings_update_params();
+        assert_eq!(params.len(), 1, "one update request: {params:?}");
+        assert_eq!(params[0]["threadId"], "thread-1");
+        assert_eq!(params[0]["sandboxPolicy"], json!({ "type": "workspaceWrite" }));
+        assert!(params[0].get("approvalPolicy").is_none(), "{params:?}");
+        assert!(params[0].get("config").is_none(), "{params:?}");
+        assert_eq!(server.thread_config("thread-1"), Some(loaded_config));
+        assert!(
+            !server.call_log().iter().any(|method| method == "thread/resume"),
+            "the update must not fall back to a resume override: {:?}",
+            server.call_log()
+        );
+        let again = Backend::thread_settings(&client, "thread-1", Some("/work/cola"))
+            .await
+            .expect("read after update")
+            .expect("Codex");
+        assert_eq!(
+            again
+                .field(ThreadSettingKind::Sandbox)
+                .and_then(|field| field.current.as_deref()),
+            Some("workspace-write")
+        );
+        assert_eq!(
+            again
+                .field(ThreadSettingKind::ApprovalPolicy)
+                .and_then(|field| field.current.as_deref()),
+            Some("on-request")
         );
     }
 

@@ -7,8 +7,8 @@ use super::shell::card_shell;
 /// its only job (previously the "试试"/"看卡" buttons made it an execution
 /// launcher, which mixed concerns and was hard to keep consistent). Detail for a
 /// single command stays text via `/help <command>`.
-pub fn build_help_card() -> serde_json::Value {
-    let groups: &[(&str, &[(&str, &str)])] = &[
+fn command_groups() -> &'static [(&'static str, &'static [(&'static str, &'static str)])] {
+    &[
         (
             "📂 会话",
             &[
@@ -60,6 +60,10 @@ pub fn build_help_card() -> serde_json::Value {
                 ),
                 ("/agent <名字>", "切换 agent（下条消息生效）"),
                 ("/model <提供方/模型>", "切换模型（下条消息生效）"),
+                (
+                    "/mode [<审批策略> [沙盒]]",
+                    "查看/修改当前活动会话的线程模式（放宽到完全放行或从不询问需确认）",
+                ),
                 ("/think [等级]", "设置/清除思考等级（下条消息生效）"),
                 (
                     "#<技能ID>",
@@ -92,7 +96,11 @@ pub fn build_help_card() -> serde_json::Value {
                 ),
             ],
         ),
-    ];
+    ]
+}
+
+pub fn build_help_card() -> serde_json::Value {
+    let groups = command_groups();
     let mut elements: Vec<serde_json::Value> = Vec::new();
     for (title, rows) in groups {
         elements.push(json!({ "tag": "markdown", "content": format!("**{title}**") }));
@@ -135,6 +143,7 @@ mod tests {
             "/name",
             "/agent",
             "/model",
+            "/mode",
             "/skill",
             "/autoaccept",
             "/stop",

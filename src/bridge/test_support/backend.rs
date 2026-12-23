@@ -32,6 +32,14 @@ pub(crate) struct ModelSurfaceQueryRecord {
     pub ack_budget: Option<std::time::Duration>,
 }
 
+/// One `update_thread_settings` request recorded by the mock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ThreadSettingsUpdateCall {
+    pub session_id: String,
+    pub patch: crate::backend::types::ThreadSettingsPatch,
+    pub directory: Option<String>,
+}
+
 /// Serves scripted parts/permissions instead of a live OpenCode server.
 pub struct MockBackend {
     /// The parts the default assistant turn carries: reasoning → tool → text.
@@ -569,9 +577,14 @@ pub struct MockBackend {
     pub hang_session_capabilities: Arc<std::sync::atomic::AtomicUsize>,
     /// Per-session Thread Settings served by `thread_settings` (ADR-0142); a
     /// missing key answers `None` (the OpenCode not-applicable shape).
-    pub thread_settings: std::collections::HashMap<String, crate::backend::types::ThreadSettings>,
+    pub thread_settings:
+        Arc<tokio::sync::Mutex<std::collections::HashMap<String, crate::backend::types::ThreadSettings>>>,
     /// The next N `thread_settings` calls hang forever.
     pub hang_thread_settings: Arc<std::sync::atomic::AtomicUsize>,
+    /// Every `thread_settings` session id read, in call order.
+    pub thread_settings_read_calls: Arc<tokio::sync::Mutex<Vec<String>>>,
+    /// Every `update_thread_settings` request, in call order.
+    pub thread_settings_update_calls: Arc<tokio::sync::Mutex<Vec<ThreadSettingsUpdateCall>>>,
     /// Message ids the client answers as cola-authored through the authorship
     /// seam (ADR-0090): a client that assigns its own ids answers from its own
     /// record, never from the `msg_cola_` prefix. Empty by default, so the mock
@@ -860,8 +873,10 @@ impl MockBackend {
             capabilities: crate::backend::AgentCapabilities::full(),
             session_capabilities: std::collections::HashMap::new(),
             hang_session_capabilities: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            thread_settings: std::collections::HashMap::new(),
+            thread_settings: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             hang_thread_settings: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            thread_settings_read_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            thread_settings_update_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             authored_message_ids: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             task_runtime_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_task_runtime_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1326,7 +1341,10 @@ impl MockBackend {
         session_id: &str,
         settings: crate::backend::types::ThreadSettings,
     ) -> &mut Self {
-        self.thread_settings.insert(session_id.to_string(), settings);
+        self.thread_settings
+            .try_lock()
+            .expect("given_thread_settings before the app is built")
+            .insert(session_id.to_string(), settings);
         self
     }
 

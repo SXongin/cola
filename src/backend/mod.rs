@@ -888,9 +888,7 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     /// fields in `patch` are sent; a read-only attachment refuses with `Err`.
     /// `Ok(None)` is **not applicable to this client** (OpenCode).
     ///
-    /// The `/mode` command is the first consumer (#1476); until it lands the
-    /// seam is exercised by the adapter tests.
-    #[allow(dead_code)]
+    /// `/mode` is the first consumer (#1476).
     async fn update_thread_settings(
         &self,
         _session_id: &str,
