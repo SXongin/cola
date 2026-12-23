@@ -12063,6 +12063,119 @@ mod tests {
         }
     }
 
+    /// Gate regression: a cached `thread/start` response is not a subscription.
+    /// If another client changes the thread's settings before cola's first
+    /// settings read, that read must resume and see the new authoritative
+    /// values — without sending settings/config overrides.
+    #[tokio::test]
+    async fn a_first_settings_read_after_start_sees_a_peers_change() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let endpoint = Endpoint::parse(&url).expect("endpoint");
+        let options = CodexOptions::new(endpoint).with_new_thread_defaults(
+            crate::codex::threads::ThreadCreationDefaults {
+                sandbox: Some(crate::config::SandboxMode::ReadOnly),
+                approval_policy: Some(crate::config::ApprovalPolicy::OnRequest),
+                reasoning_summary: None,
+            },
+        );
+        let client = CodexClient::connect(&options, &PinnedProbe)
+            .await
+            .expect("attach");
+        let session = Backend::create_session(
+            &client,
+            &CreateSessionInput {
+                id: None,
+                agent: None,
+                model: None,
+                location: Some(crate::backend::types::Location {
+                    directory: "/work/cola".into(),
+                }),
+            },
+        )
+        .await
+        .expect("create");
+        // Another client gives the thread a rollout and changes its settings
+        // while cola has not subscribed yet.
+        server.mark_history(&session.id);
+        server.set_thread_settings(
+            &session.id,
+            Some(json!("never")),
+            Some(json!({ "type": "dangerFullAccess" })),
+        );
+
+        let settings = Backend::thread_settings(&client, &session.id, Some("/work/cola"))
+            .await
+            .expect("first read")
+            .expect("Codex publishes Thread Settings");
+        assert_eq!(
+            settings
+                .field(ThreadSettingKind::ApprovalPolicy)
+                .and_then(|field| field.current.as_deref()),
+            Some("never"),
+            "the first read must see the server's current settings, not cached start values"
+        );
+        assert_eq!(
+            settings
+                .field(ThreadSettingKind::Sandbox)
+                .and_then(|field| field.current.as_deref()),
+            Some("danger-full-access")
+        );
+        // Repeated reads stay served by the live subscription.
+        let again = Backend::thread_settings(&client, &session.id, Some("/work/cola"))
+            .await
+            .expect("second read")
+            .expect("Codex publishes Thread Settings");
+        assert_eq!(again, settings);
+        assert_eq!(
+            server.resume_params(),
+            vec![json!({ "threadId": session.id })],
+            "read-only resume must carry no settings or config overrides"
+        );
+    }
+
+    /// Gate regression: a detached idle thread's cached settings stay
+    /// readable without reviving the subscription (issue #1442).
+    #[tokio::test]
+    async fn a_detached_thread_settings_read_does_not_resume() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "a thread");
+        thread.approval_policy = Some(json!("on-request"));
+        thread.sandbox = Some(json!({ "type": "readOnly" }));
+        server.seed_thread(thread);
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+        assert!(
+            Backend::release_idle_session(&client, "thread-1")
+                .await
+                .expect("release idle")
+        );
+        assert!(client.projections.is_detached("thread-1"));
+        server.clear_calls();
+
+        let settings = Backend::thread_settings(&client, "thread-1", Some("/work/cola"))
+            .await
+            .expect("detached read")
+            .expect("Codex publishes Thread Settings");
+        assert_eq!(
+            settings
+                .field(ThreadSettingKind::ApprovalPolicy)
+                .and_then(|field| field.current.as_deref()),
+            Some("on-request")
+        );
+        assert_eq!(
+            settings
+                .field(ThreadSettingKind::Sandbox)
+                .and_then(|field| field.current.as_deref()),
+            Some("read-only")
+        );
+        assert!(
+            !server.call_log().iter().any(|method| method == "thread/resume"),
+            "a detached read must not resume the subscription: {:?}",
+            server.call_log()
+        );
+    }
+
     /// Acceptance 2: `thread/settings/updated` folds the broadcast into the
     /// read projection; the later broadcast wins.
     #[tokio::test]

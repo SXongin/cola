@@ -144,8 +144,12 @@ pub(crate) fn view(settings: ObservedThreadSettings, update_available: bool) -> 
 
 /// Read the current Thread Settings view for a Session.
 pub(crate) async fn read(client: &CodexClient, session_id: &str) -> Result<Option<ThreadSettings>> {
-    if client.projections.thread_settings(session_id).is_none() && !client.projections.is_detached(session_id)
-    {
+    // Cached start facts are not a subscription: ensure the live thread
+    // subscription (or resume the thread) so a peer's change made between
+    // `thread/start` and this read is reflected. A never-run thread answers
+    // NoHistoryYet and keeps its start facts; an idle detached thread stays
+    // read-only without resuming (issue #1442).
+    if !client.projections.is_detached(session_id) {
         client
             .ensure_subscription(session_id)
             .await
