@@ -277,6 +277,12 @@ default_client = "ada"           # 哪个 Agent Client 处于活动状态（默�
   默认值生效；`cola config show` 会打印文件里写了什么。这些只是**新线程默认
   值**：接管或重新附加已有线程时，cola 从不发送它们，也不发送任何线程级
   `config` 覆盖，因此你的 TUI/Desktop 创建的线程会保留它创建时的设置。
+- **`apply_on_adopt` 已退役。** 仍在 `[clients.<id>]` 里写 `apply_on_adopt`
+  （即使值为 `false`）的配置会被解析拒绝，并给出带键名的配置错误，说明
+  `sandbox`、`approval_policy` 与 `reasoning_summary` 只是新线程默认值：
+  只在 cola 创建的线程上由 `thread/start` 发送，绝不会在接管或重新附加时作为
+  `thread/resume` 的线程级覆盖发送。要显式修改活动 Codex 线程的审批策略与
+  沙盒，请用 `/mode`（见下文）。
 - **provider 是配置事实。** Codex 一个 daemon 进程只运行一个 provider：就是该
   daemon 的 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）顶层
   `model_provider`（未设置时为 `openai`）。更换它是改这个文件、再重启 daemon
@@ -994,6 +1000,7 @@ daemon（并非 cola 所有）上创建一个临时线程并发起最小回合�
 | `/card` | 在轮次中间的命令回复把实时卡片埋到下面之后，把它拉回最新位置；没有渲染中的轮次时读取一次会话并发送只读的「📄 会话」卡片（状态、等待你处理的数量、最近四条对话）；在 Codex 上，服务器报告时还会显示一行只读的当前模式（线程的审批策略与沙盒；未知或不支持时省略），并列出该线程的能力摘要（来自 `mcpServerStatus/list`：每个 MCP 服务器的状态、失败服务器的 `runtimeStatus`/`toolsError` 原因，以及缺少或不支持 Desktop 专属能力（如 `artifact_session`、内置浏览器）时的如实说明，不会声称「等待 Desktop 批准」）；若读取显示会话正忙或等待后台任务、且最新消息不是 cola 写的，则该卡片会跟随这次运行直到结束。cola 自己启动的运行保持静态读取，静态读取不会承诺自动更新 |
 | `/agent <name>` | 切换 agent（下一条消息生效；持久化；`--reset` 清除为服务器默认） |
 | `/model <p/m>` | 切换模型（OpenCode：下一条消息生效并持久化；Codex：为活动线程记录一次性选择，在下一个新消息生效，重启后丢弃；待建会话会保留创建选择） |
+| `/mode` / `/mode <审批策略> [沙盒]` | 查看或修改当前 Codex **活动会话（Active Session）** 的审批策略（`untrusted`/`on-request`/`never`）与沙盒（`read-only`/`workspace-write`/`danger-full-access`）。不带参数打开专用控制卡（每个取值一个按钮，不使用表单或 overflow）显示当前值；文本形式的校验规则与卡片相同。只向 `thread/settings/update` 发送发生变化的字段（绝不发送 `config`）；已加载的线程级 config 覆盖保持不变，绝不回退到 `thread/resume` 覆盖。放宽到 `danger-full-access` 或 `never` 会先发一张明确确认卡，写明改动与后果；关闭、取消或拒绝确认不会发送任何修改，收紧权限或恢复审批策略则直接生效。待建会话（Pending Session）只收到“仅适用于活动会话”的拒绝且不调用服务器，继续使用 `[clients.codex]` 新线程默认值；不支持 Thread Settings 的客户端回答不可用；没有 `thread/settings/update` 的服务器在可读取时保持只读，并以点名不支持的消息拒绝修改 |
 | `/think [level]` | 设置/清除思考等级，按模型生效（OpenCode：下一条消息生效并持久化；Codex：对活动线程一次性作用于下一个新消息，重启后丢弃；待建会话会保留创建等级） |
 | `#<id> [#<id> …] [text]` | 把 OpenCode 技能加载进本条消息的提示词（如 `#implement-spec 644`）；整段消息原样提交，匹配不到技能的 `#<id>` 原样保留为正文（`#644`、`C#caveman`、`##foreman` 都不是技能记号）。裸 `/skill` 打开技能选择卡片——可按 id/名称/描述搜索、每页 20 个翻页——`/skill <id>` 是别名，用于 `#` 形式打不出的 id（`2fa-helper`、`web_scrape`） |
 | `/autoaccept [on\|off]` | 查看/切换本会话是否自动放行工具权限请求。所有请求都会在未查看的情况下批准，包括卡片无法完整显示的目标（例如过长的命令）；这类批准会连同请求 id 与目标长度记入日志 |
@@ -1243,6 +1250,25 @@ cola 目前没有 `/fork` 命令，输入它会被当成普通消息提交。因
 手输的 `/model <provider>/<model>` 遵循同一规则：渠道可判定时，provider 必须
 写当前渠道（否则拒绝，绝不静默改指），但中性的 `codex/<id>` 例外——它总是被
 接受：不点名渠道，渠道未知时就用它，渠道已知时也依然有效。
+
+### Codex 客户端上的 `/mode`
+
+`/mode` 查看并修改**活动会话（Active Session）**上的两个服务器自有
+**Thread Settings** 字段：`approvalPolicy`（`untrusted`、`on-request`、`never`）
+与 `sandbox`（`read-only`、`workspace-write`、`danger-full-access`）。不带参数的
+`/mode` 打开专用控制卡，显示当前值与每个可选取值各一个按钮；
+`/mode <审批策略> [沙盒]` 使用同一套校验与确认门控。两者都只通过
+`thread/settings/update` 发送发生变化的字段；已加载的线程级 `config` 覆盖
+既不会发送也不会丢失，绝不回退到 `thread/resume` 覆盖。没有
+`thread/settings/update` 的服务器在可读取时保持只读，并以点名不支持的消息
+拒绝修改。
+
+放宽到 `danger-full-access` 或 `approval_policy = never` 会先发一张明确确认卡，
+写明改动与后果；关闭、取消或拒绝确认不会发送任何修改。收紧权限或恢复更安全
+的取值（例如 `untrusted`、`on-request`、`read-only`、`workspace-write`）直接
+生效。待建会话（Pending Session）永不被修改：`/mode` 不调用服务器，只回答
+“仅适用于活动会话”，待建会话的第一条消息继续使用 `[clients.codex]` 的新线程
+默认值。OpenCode（没有 Thread Settings 能力）回答不可用，也不显示模式界面。
 
 ## FAQ / 故障排查
 

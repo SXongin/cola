@@ -657,6 +657,33 @@ echo hi
         );
     }
 
+    /// The guides document `/mode`, its confirmation rule and the retired
+    /// `apply_on_adopt` on both sides of the translation pair (#1476).
+    #[test]
+    fn the_user_guides_document_mode_and_the_retired_apply_on_adopt() {
+        let root = crate::repo_root();
+        for (guide, confirmation_copy) in [
+            ("docs/user-guide.md", "confirmation card"),
+            ("docs/user-guide.zh-CN.md", "确认卡"),
+        ] {
+            let content = read_doc(&root.join(guide)).expect("the guide must be readable");
+            for needle in [
+                "/mode",
+                "thread/settings/update",
+                "apply_on_adopt",
+                "Pending Session",
+                "danger-full-access",
+                "thread/resume",
+            ] {
+                assert!(content.contains(needle), "{guide} must document {needle}");
+            }
+            assert!(
+                content.contains(confirmation_copy),
+                "{guide} must state the confirmation rule"
+            );
+        }
+    }
+
     /// The acceptance criterion's "passes on the tree": the repository's own
     /// pair is structurally in sync, so any future drift fails this test too.
     #[test]
