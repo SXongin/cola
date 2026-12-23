@@ -19,7 +19,7 @@ use crate::backend::types::{
 };
 use crate::error::{BridgeError, Result};
 
-use super::backend::{Projections, client_error};
+use super::backend::{Projections, SubscriptionState, client_error};
 use super::client::CodexClient;
 use super::read_model::ThreadProjection;
 
@@ -29,6 +29,10 @@ pub(crate) const UPDATE_METHOD: &str = "thread/settings/update";
 /// How long the `thread/settings/update` request itself may wait for its
 /// JSON-RPC response before the update fails as timed out.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a confirmed update waits for an in-flight adoption/paging phase to
+/// settle before starting (or while enforcing) the confirmation deadline.
+const UPDATE_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long an update waits for the confirming `thread/settings/updated`.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
@@ -165,6 +169,14 @@ pub(crate) async fn read(client: &CodexClient, session_id: &str) -> Result<Optio
         .ensure_subscription(session_id)
         .await
         .map_err(client_error)?;
+    // The bounded initial wait may return while adoption/paging is still in
+    // flight. Until it settles, cached start values are not authoritative.
+    if client.projections.state(session_id) == Some(SubscriptionState::Adopting) {
+        return Ok(Some(view(
+            ObservedThreadSettings::default(),
+            client.settings_update_available(),
+        )));
+    }
     let observed = client.projections.thread_settings(session_id).unwrap_or_default();
     Ok(Some(view(observed, client.settings_update_available())))
 }
@@ -213,6 +225,37 @@ pub(crate) async fn update(
             ),
         })?
         .map_err(client_error)?;
+    // The confirming broadcast can queue behind initial history paging; do
+    // not let slow paging consume the confirmation deadline. Wait until the
+    // subscription is settled (or the queued broadcast already confirmed).
+    let settle_deadline = tokio::time::Instant::now() + UPDATE_SETTLE_TIMEOUT;
+    loop {
+        let observed = client.projections.thread_settings(session_id);
+        if observed.is_some_and(|observed| observed.matches_patch(patch)) {
+            return Ok(Some(view(
+                observed.unwrap_or_default(),
+                client.settings_update_available(),
+            )));
+        }
+        let state = client.projections.state(session_id);
+        let unsettled = matches!(
+            state,
+            Some(SubscriptionState::Adopting | SubscriptionState::PagingIncomplete { .. })
+        );
+        if !unsettled {
+            break;
+        }
+        if tokio::time::Instant::now() >= settle_deadline {
+            return Err(BridgeError::Client {
+                client: "codex",
+                detail: format!(
+                    "{UPDATE_METHOD} was acknowledged but the thread subscription did not settle \
+                     within {UPDATE_SETTLE_TIMEOUT:?} to confirm thread/settings/updated"
+                ),
+            });
+        }
+        tokio::time::sleep(CONFIRM_POLL).await;
+    }
     let deadline = tokio::time::Instant::now() + CONFIRM_TIMEOUT;
     loop {
         let observed = client.projections.thread_settings(session_id);
