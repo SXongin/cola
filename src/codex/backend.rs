@@ -12441,6 +12441,63 @@ mod tests {
         }
     }
 
+    /// Adversarial regression: a model-only `thread/settings/updated` broadcast
+    /// carries no approval/sandbox keys and must preserve the known mode so
+    /// `/card` keeps its mode line.
+    #[tokio::test]
+    async fn a_model_only_settings_broadcast_preserves_known_mode_and_card_line() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "a thread");
+        thread.approval_policy = Some(json!("on-request"));
+        thread.sandbox = Some(json!({ "type": "readOnly" }));
+        server.seed_thread(thread);
+        server.set_thread_model("thread-1", Some("gpt-5.1-codex"), Some("openai"));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+
+        assert_eq!(
+            server.push_thread_settings("thread-1", "deepseek-v4-pro", "deepseek", Some("high")),
+            1
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while client
+            .projections
+            .model("thread-1")
+            .is_none_or(|model| model.provider_id != "deepseek")
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the model-only settings broadcast never folded"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let settings = Backend::thread_settings(&client, "thread-1", Some("/work/cola"))
+            .await
+            .expect("read")
+            .expect("settings");
+        assert_eq!(
+            settings
+                .field(ThreadSettingKind::ApprovalPolicy)
+                .and_then(|field| field.current.as_deref()),
+            Some("on-request"),
+            "a model-only broadcast preserves approvalPolicy"
+        );
+        assert_eq!(
+            settings
+                .field(ThreadSettingKind::Sandbox)
+                .and_then(|field| field.current.as_deref()),
+            Some("read-only"),
+            "a model-only broadcast preserves sandbox"
+        );
+        let line = crate::feishu::card::thread_settings::mode_line(Some(&settings))
+            .expect("the mode line stays rendered");
+        assert!(
+            line.contains("on-request") && line.contains("read-only"),
+            "{line}"
+        );
+    }
+
     /// Acceptance 3: the optional settings method is detected, never required;
     /// the initialize handshake opts into `experimentalApi` only when the
     /// surface actually advertises that optional method.
