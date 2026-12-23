@@ -486,7 +486,7 @@ impl CodexLifecycle {
                 .with_pending(self.pending.clone())
                 .with_detached(self.detached.clone())
                 .with_configured_provider_fact(self.configured_provider_fact_snapshot())
-                .with_thread_settings(super::threads::ThreadSettings::from(&self.settings));
+                .with_new_thread_defaults(super::threads::ThreadCreationDefaults::from(&self.settings));
             let dialed = CodexClient::connect(&options, probe.as_ref()).await;
             // Test-only: a replacement can land between the connection attempt
             // and the identity re-read right below. The hook opens exactly that
@@ -1179,7 +1179,7 @@ impl ServerLifecycle for CodexLifecycle {
         // No answering daemon. `never` is enforced here, on every path, which is
         // why the policy is checked before the request's allowances: a
         // demand-path or mid-turn-heal start can never override it.
-        let want_start = self.settings.start_server.spawns_when_needed()
+        let want_start = self.settings.connection.start_server.spawns_when_needed()
             && (request.allow_spawn || (request.heal_when_busy && (request.busy)()));
         if !want_start {
             return Ok(AttachOutcome::Serverless);
@@ -1212,7 +1212,7 @@ impl ServerLifecycle for CodexLifecycle {
         Ok(match discovered.daemon {
             DaemonState::Running(_) => RestartPlan::NotOwned,
             DaemonState::Absent { .. } => RestartPlan::NoServer {
-                may_start: self.settings.start_server.spawns_when_needed(),
+                may_start: self.settings.connection.start_server.spawns_when_needed(),
             },
         })
     }
@@ -1679,7 +1679,7 @@ mod tests {
 
         fn lifecycle(&self, start_server: crate::config::ServerStartPolicy) -> CodexLifecycle {
             self.lifecycle_with(CodexConfig {
-                start_server,
+                connection: crate::config::CodexConnectionOptions { start_server },
                 ..CodexConfig::default()
             })
         }
@@ -1821,7 +1821,9 @@ mod tests {
         let fixture = Fixture::new();
         let _server = FakeServer::unix(&fixture.daemon_socket, "codex-tui/0.166.0 (test)").await;
         let lifecycle = fixture.lifecycle_with(crate::config::CodexConfig {
-            start_server: crate::config::ServerStartPolicy::Auto,
+            connection: crate::config::CodexConnectionOptions {
+                start_server: crate::config::ServerStartPolicy::Auto,
+            },
             ..crate::config::CodexConfig::default()
         });
         let never_busy = || false;
@@ -1856,7 +1858,9 @@ mod tests {
         let fixture = Fixture::new();
         let _server = FakeServer::unix(&fixture.daemon_socket, "codex-tui/0.166.0 (test)").await;
         let lifecycle = fixture.lifecycle_with(crate::config::CodexConfig {
-            start_server: crate::config::ServerStartPolicy::Auto,
+            connection: crate::config::CodexConnectionOptions {
+                start_server: crate::config::ServerStartPolicy::Auto,
+            },
             ..crate::config::CodexConfig::default()
         });
         let never_busy = || false;
@@ -2233,7 +2237,9 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let lifecycle = CodexLifecycle::new(
             CodexConfig {
-                start_server: crate::config::ServerStartPolicy::Never,
+                connection: crate::config::CodexConnectionOptions {
+                    start_server: crate::config::ServerStartPolicy::Never,
+                },
                 ..CodexConfig::default()
             },
             fixture.environment.clone(),
@@ -2295,7 +2301,9 @@ mod tests {
 
         let lifecycle = CodexLifecycle::new(
             CodexConfig {
-                start_server: crate::config::ServerStartPolicy::Never,
+                connection: crate::config::CodexConnectionOptions {
+                    start_server: crate::config::ServerStartPolicy::Never,
+                },
                 ..CodexConfig::default()
             },
             fixture.environment.clone(),
@@ -2595,13 +2603,12 @@ mod tests {
         );
     }
 
-    /// Issue #1442 review: a detached marker survives attachment replacement,
-    /// so the new connection's first explicit re-attach preserves Desktop's
-    /// per-thread config instead of carrying cola's config overrides.
+    /// Issue #1442 review + ADR-0142: a detached marker survives attachment
+    /// replacement, so the new connection's first explicit re-attach preserves
+    /// Desktop's per-thread config instead of carrying cola's creation defaults.
     #[tokio::test]
     async fn a_detached_thread_preserves_desktop_config_across_attachment_replacement() {
         use crate::codex::client::{CodexClient, CodexOptions};
-        use crate::codex::threads::ThreadSettings;
         use crate::codex::transport::Endpoint;
         use crate::config::ReasoningSummary;
 
@@ -2615,9 +2622,13 @@ mod tests {
         ));
         fixture.link_daemon();
         let lifecycle = fixture.lifecycle_with(CodexConfig {
-            start_server: crate::config::ServerStartPolicy::Never,
-            apply_on_adopt: true,
-            reasoning_summary: ReasoningSummary::Concise,
+            connection: crate::config::CodexConnectionOptions {
+                start_server: crate::config::ServerStartPolicy::Never,
+            },
+            new_thread: crate::config::CodexNewThreadDefaults {
+                reasoning_summary: ReasoningSummary::Concise,
+                ..Default::default()
+            },
             ..CodexConfig::default()
         });
         let never_busy = || false;
@@ -2633,7 +2644,8 @@ mod tests {
             .expect("initial adopt");
         assert_eq!(
             first.thread_config("thread-1"),
-            Some(json!({ "model_reasoning_summary": "concise" }))
+            None,
+            "adopting must not apply cola's new-thread defaults"
         );
         assert!(
             crate::backend::Backend::release_idle_session(&lifecycle, "thread-1")
@@ -2654,24 +2666,29 @@ mod tests {
         ));
         let desktop = CodexClient::connect(
             &CodexOptions::new(Endpoint::Unix(replacement_path.clone()))
-                .with_proxy_binary(crate::codex::test_server::proxy_helper())
-                .with_thread_settings(ThreadSettings {
-                    apply_on_adopt: true,
-                    reasoning_summary: Some(ReasoningSummary::Detailed),
-                    ..ThreadSettings::default()
-                }),
+                .with_proxy_binary(crate::codex::test_server::proxy_helper()),
             &PinnedProbe,
         )
         .await
         .expect("desktop connection");
-        crate::backend::Backend::transcript(&desktop, "thread-1")
+        desktop
+            .connection()
+            .request(
+                "thread/resume",
+                json!({
+                    "threadId": "thread-1",
+                    "config": { "model_reasoning_summary": "detailed" },
+                }),
+            )
             .await
             .expect("desktop applies fresh config at zero subscribers");
         assert_eq!(
             second.thread_config("thread-1"),
             Some(json!({ "model_reasoning_summary": "detailed" }))
         );
-        crate::backend::Backend::release_session(&desktop, "thread-1")
+        desktop
+            .connection()
+            .request("thread/unsubscribe", json!({ "threadId": "thread-1" }))
             .await
             .expect("desktop releases its subscription");
         second.wait_for_subscribers("thread-1", 0).await;
@@ -3430,20 +3447,30 @@ mod tests {
         );
     }
 
-    /// Issues #898/#900's config-to-wire path: the same keys the file spells
-    /// reach the attached client's `thread/start`, so a configured client
-    /// cannot silently send the old request.
+    /// Issues #898/#900 + ADR-0142: the flat config keys reach the attached
+    /// client's `thread/start`, while `thread/resume` (adopt/re-attach) carries
+    /// none of `sandbox`, `approvalPolicy` or `config`.
     #[tokio::test]
-    async fn the_configured_thread_overrides_reach_thread_start() {
+    async fn configured_new_thread_defaults_reach_thread_start_only() {
         let fixture = Fixture::new();
         let server = FakeServer::unix(&fixture.daemon_socket, "codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "an adopted thread",
+        ));
         fixture.link_daemon();
         let lifecycle = fixture.lifecycle_with(CodexConfig {
-            start_server: crate::config::ServerStartPolicy::Never,
-            sandbox: Some(crate::config::SandboxMode::DangerFullAccess),
-            approval_policy: Some(crate::config::ApprovalPolicy::OnRequest),
-            apply_on_adopt: false,
-            reasoning_summary: crate::config::ReasoningSummary::Detailed,
+            connection: crate::config::CodexConnectionOptions {
+                start_server: crate::config::ServerStartPolicy::Never,
+            },
+            new_thread: crate::config::CodexNewThreadDefaults {
+                sandbox: Some(crate::config::SandboxMode::DangerFullAccess),
+                approval_policy: Some(crate::config::ApprovalPolicy::OnRequest),
+                reasoning_summary: crate::config::ReasoningSummary::Detailed,
+            },
+            ..CodexConfig::default()
         });
         let never_busy = || false;
         assert_eq!(
@@ -3468,6 +3495,17 @@ mod tests {
         assert_eq!(
             params[0]["config"],
             serde_json::json!({ "model_reasoning_summary": "detailed" })
+        );
+
+        let adoption = client.threads().adopt("thread-1").await.expect("adopt");
+        assert!(
+            matches!(adoption, crate::codex::threads::Adoption::Subscribed(_)),
+            "the scripted thread must subscribe"
+        );
+        assert_eq!(
+            server.resume_params(),
+            vec![serde_json::json!({ "threadId": "thread-1" })],
+            "thread/resume must carry none of sandbox, approvalPolicy or config"
         );
     }
 
@@ -3613,7 +3651,9 @@ mod tests {
         };
         let lifecycle = CodexLifecycle::new(
             CodexConfig {
-                start_server: crate::config::ServerStartPolicy::Never,
+                connection: crate::config::CodexConnectionOptions {
+                    start_server: crate::config::ServerStartPolicy::Never,
+                },
                 ..CodexConfig::default()
             },
             Environment {

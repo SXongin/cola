@@ -1887,7 +1887,7 @@ async fn main() -> anyhow::Result<()> {
             let client =
                 codex::CodexLifecycle::new(settings.clone(), environment, Box::new(codex::ManagedProbe))
                     .with_authorship(authored);
-            let eager = settings.start_server == config::ServerStartPolicy::Eager;
+            let eager = settings.connection.start_server == config::ServerStartPolicy::Eager;
             let url = attach_at_boot(&client, eager).await?;
             (Arc::new(client), url)
         }

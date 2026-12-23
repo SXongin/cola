@@ -494,7 +494,7 @@ fn maintain_env(mode: Mode, port: u16, services_ready: bool, memo: &mut Memo, fo
 fn daemon_start_allowed(active: Option<&crate::config::ActiveClient>) -> bool {
     active
         .and_then(|active| active.codex())
-        .is_some_and(|settings| settings.start_server.spawns_when_needed())
+        .is_some_and(|settings| settings.connection.start_server.spawns_when_needed())
 }
 
 async fn ensure_daemon(allow_start: bool) -> Result<String, String> {
@@ -796,7 +796,7 @@ mod tests {
             id: "codex".to_string(),
             kind: ClientKind::Codex,
             settings: ClientSettings::Codex(CodexConfig {
-                start_server,
+                connection: crate::config::CodexConnectionOptions { start_server },
                 ..CodexConfig::default()
             }),
         };

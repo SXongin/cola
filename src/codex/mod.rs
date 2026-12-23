@@ -62,7 +62,7 @@ pub(crate) use lifecycle::{CodexLifecycle, ManagedProbe, ProbeSource};
 pub(crate) use schema::{AutoProbe, PinnedProbe, Surface, SurfaceProbe};
 #[allow(unused_imports)]
 pub(crate) use threads::{
-    Adoption, INTERACTIVE_SOURCE_KINDS, Thread, ThreadEvent, ThreadModel, ThreadPage, ThreadSettings,
+    Adoption, INTERACTIVE_SOURCE_KINDS, Thread, ThreadCreationDefaults, ThreadEvent, ThreadModel, ThreadPage,
     ThreadSubscription, Threads, UnsubscribeStatus,
 };
 #[allow(unused_imports)]

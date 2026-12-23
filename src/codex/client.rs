@@ -24,7 +24,7 @@ use crate::bridge::tasks::TasksHandle;
 use super::backend::{ConfiguredProviderFact, DetachedThreads, Projections, SkillCatalog};
 use super::error::{CodexError, Result};
 use super::schema::{PINNED_VERSION, SurfaceProbe};
-use super::threads::{ThreadSettings, Threads};
+use super::threads::{ThreadCreationDefaults, Threads};
 use super::transport::{Endpoint, RpcConnection};
 
 /// How long the handshake (connect + `initialize` + `initialized`) may take.
@@ -67,10 +67,10 @@ pub(crate) struct CodexOptions {
     /// The daemon hands the durable, client-scoped record; a bare client gets
     /// an in-memory one, which is still correct for its own lifetime.
     pub(crate) authored: Arc<super::authorship::Authorship>,
-    /// The sandbox/approval overrides this client's threads are asked to run
-    /// under (issue #898). `Default` sends nothing, so a bare client keeps the
-    /// daemon's own defaults.
-    pub(crate) thread_settings: ThreadSettings,
+    /// The new-thread defaults this client's `thread/start` requests carry
+    /// (issues #898, #900). `Default` sends nothing, so a bare client keeps the
+    /// daemon's own defaults; `thread/resume` never carries them (ADR-0142).
+    pub(crate) new_thread_defaults: ThreadCreationDefaults,
     /// The next-turn pending selections shared with every other attachment the
     /// lifecycle builds (spec #922). A bare client leaves it `None` and gets
     /// its own store.
@@ -91,7 +91,7 @@ impl CodexOptions {
             proxy_binary: None,
             tasks: TasksHandle::new(),
             authored: super::authorship::Authorship::in_memory(),
-            thread_settings: ThreadSettings::default(),
+            new_thread_defaults: ThreadCreationDefaults::default(),
             pending: None,
             configured_provider_fact: None,
             detached: None,
@@ -118,10 +118,10 @@ impl CodexOptions {
         self
     }
 
-    /// Carry the active client's per-thread sandbox/approval overrides into
-    /// this connection (issue #898).
-    pub(crate) fn with_thread_settings(mut self, settings: ThreadSettings) -> Self {
-        self.thread_settings = settings;
+    /// Carry the active client's new-thread defaults into this connection for
+    /// `thread/start` only (issues #898, #900, ADR-0142).
+    pub(crate) fn with_new_thread_defaults(mut self, defaults: ThreadCreationDefaults) -> Self {
+        self.new_thread_defaults = defaults;
         self
     }
 
@@ -401,7 +401,7 @@ impl CodexClient {
                 .with_pending(options.pending.clone())
                 .with_detached(options.detached.clone()),
         );
-        let threads = Threads::new(connection.clone(), options.thread_settings);
+        let threads = Threads::new(connection.clone(), options.new_thread_defaults);
         projections.watch_thread_status(&connection, threads.clone());
 
         // Record server-initiated requests before any subscription can produce
