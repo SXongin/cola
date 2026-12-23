@@ -676,6 +676,13 @@ impl crate::backend::Backend for MockBackend {
             .await
             .push(session_id.to_string());
         hang_if_scripted(&self.hang_thread_settings).await;
+        let delay = *self
+            .thread_settings_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(self.thread_settings.lock().await.get(session_id).cloned())
     }
 
@@ -685,6 +692,13 @@ impl crate::backend::Backend for MockBackend {
         patch: &crate::backend::types::ThreadSettingsPatch,
         directory: Option<&str>,
     ) -> crate::error::Result<Option<crate::backend::types::ThreadSettings>> {
+        let delay = *self
+            .thread_settings_delay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         self.thread_settings_update_calls
             .lock()
             .await

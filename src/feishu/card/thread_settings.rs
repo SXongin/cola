@@ -97,10 +97,35 @@ pub(crate) fn mode_line(settings: Option<&ThreadSettings>) -> Option<String> {
 /// The `/mode` control card: current values plus one button per available
 /// value, no form or overflow. A read-only server keeps the values visible
 /// with no mutation buttons and names the unsupported update method.
+/// The immediate ack card for a select/confirm click: control-free, so the
+/// clicked buttons cannot be clicked twice while the spawned work runs.
+pub(crate) fn build_mode_progress_card(lead: &str) -> Value {
+    card_shell("🎛 线程模式", "blue", vec![clipped_markdown(lead)])
+}
+
+/// The out-of-ack error/refusal card: control-free because the click's
+/// original controls are already gone; a later `/mode` opens a fresh card.
+pub(crate) fn build_mode_error_card(text: &str) -> Value {
+    card_shell("🎛 线程模式", "orange", vec![clipped_markdown(text)])
+}
+
 pub(crate) fn build_mode_card(thread_key: &ThreadKey, session_id: &str, settings: &ThreadSettings) -> Value {
+    build_mode_card_with_notice(thread_key, session_id, settings, None)
+}
+
+/// [`build_mode_card`] with an optional out-of-ack outcome line prepended.
+pub(crate) fn build_mode_card_with_notice(
+    thread_key: &ThreadKey,
+    session_id: &str,
+    settings: &ThreadSettings,
+    notice: Option<&str>,
+) -> Value {
     let approval = current_field_text(settings, ThreadSettingKind::ApprovalPolicy);
     let sandbox = current_field_text(settings, ThreadSettingKind::Sandbox);
     let mut intro = format!("**当前线程模式**\n- 审批策略：{approval}\n- 沙盒：{sandbox}");
+    if let Some(notice) = notice {
+        intro = format!("{notice}\n\n{intro}");
+    }
     let mut elements = Vec::new();
     if !settings.update_available {
         intro.push_str("\n\n服务器不支持 `thread/settings/update`，当前为只读视图，无法在此修改。");
