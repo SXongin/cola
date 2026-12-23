@@ -13,7 +13,6 @@ description = "A bridge bot that brings the OpenCode AI coding experience into F
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/SXongin/cola"
-homepage = "https://github.com/SXongin/cola"
 keywords = ["feishu", "lark", "opencode", "bot", "bridge"]
 categories = ["command-line-utilities", "development-tools"]
 
