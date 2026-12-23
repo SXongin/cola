@@ -684,6 +684,32 @@ echo hi
         }
     }
 
+    /// The guides document the opt-in Windows Computer Use option, its
+    /// sanitized provider plan, diagnostics and helper side effect (#1468).
+    #[test]
+    fn the_user_guides_document_computer_use_discovery_and_doctor() {
+        let root = crate::repo_root();
+        for guide in ["docs/user-guide.md", "docs/user-guide.zh-CN.md"] {
+            let content = read_doc(&root.join(guide)).expect("the guide must be readable");
+            for needle in [
+                "computer_use",
+                "cua_repl",
+                "CODEX_HOME",
+                "CODEX_CLI_PATH",
+                "--disable-sandbox",
+                "SKY_CUA_NATIVE_PIPE",
+                "BROWSER_USE_ACCESS_",
+                "desktop-cache-rich",
+                "package-only-minimal",
+                "notify",
+                "turn-ended",
+                "cola doctor",
+            ] {
+                assert!(content.contains(needle), "{guide} must document {needle}");
+            }
+        }
+    }
+
     /// The acceptance criterion's "passes on the tree": the repository's own
     /// pair is structurally in sync, so any future drift fails this test too.
     #[test]
