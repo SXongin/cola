@@ -1253,6 +1253,8 @@ async fn auto_accept_session_answers_permission_without_card() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -1335,6 +1337,8 @@ async fn autoaccept_on_approves_already_pending_permission() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -1397,6 +1401,8 @@ async fn autoaccept_on_approves_child_session_permission() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -1669,6 +1675,8 @@ async fn separate_permission_card_sent_into_topic_for_topic_session() {
             topic_anchor: Some("msg_in_topic_anchor".into()),
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -5398,6 +5406,8 @@ async fn auto_accept_approves_an_unshowable_permission() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -5583,6 +5593,8 @@ async fn a_failed_auto_accept_of_an_unshowable_permission_is_retried() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -5663,6 +5675,8 @@ async fn an_unknown_auto_accept_flag_never_declines_an_unshowable_permission() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -5724,6 +5738,8 @@ async fn an_unknown_auto_accept_flag_retries_a_showable_permission() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -5841,6 +5857,8 @@ async fn a_permission_toggle_whose_flag_write_fails_approves_nothing() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -5915,6 +5933,8 @@ async fn a_failing_auto_accept_warns_once_then_debugs_and_reports_recovery() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;

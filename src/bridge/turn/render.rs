@@ -10786,6 +10786,8 @@ Index: /x/src/main.rs
                 topic_anchor: None,
                 topic_root: None,
                 variant: None,
+
+                origin: crate::config::ThreadOrigin::Unknown,
             },
         )
         .await;
@@ -10963,6 +10965,8 @@ Index: /x/src/main.rs
                 topic_anchor: None,
                 topic_root: None,
                 variant: None,
+
+                origin: crate::config::ThreadOrigin::Unknown,
             },
         )
         .await;
@@ -14187,6 +14191,8 @@ Index: /x/src/main.rs
                 topic_anchor: None,
                 topic_root: None,
                 variant: None,
+
+                origin: crate::config::ThreadOrigin::Unknown,
             },
         )
         .await;
@@ -14269,6 +14275,8 @@ Index: /x/src/main.rs
                 topic_anchor: Some("om_seed".into()),
                 topic_root: Some("om_cover".into()),
                 variant: None,
+
+                origin: crate::config::ThreadOrigin::Unknown,
             },
         )
         .await;

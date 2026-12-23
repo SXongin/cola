@@ -159,6 +159,8 @@ fn entry(key: &ThreadKey, directory: &std::path::Path) -> SessionEntry {
         topic_anchor: None,
         topic_root: None,
         variant: None,
+
+        origin: crate::config::ThreadOrigin::Unknown,
     }
 }
 

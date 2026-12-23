@@ -29,6 +29,8 @@ async fn switch_card_is_cached_within_ttl_and_invalidated_on_rename() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -223,6 +225,8 @@ async fn attach_rejects_session_owned_by_another_thread_without_force() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -265,6 +269,8 @@ async fn attach_force_steals_mapping_from_other_thread() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -302,6 +308,8 @@ async fn forget_unmaps_thread_keeping_server_session() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -610,6 +618,8 @@ async fn switch_reeswitch_line_reports_a_pending_already_on_its_own_card() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -694,6 +704,8 @@ async fn switch_prefers_threads_own_sessions() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -712,6 +724,8 @@ async fn switch_prefers_threads_own_sessions() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -795,6 +809,8 @@ async fn switch_card_defaults_to_current_directory_scope() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -852,6 +868,8 @@ async fn switch_card_scope_toggle_shows_whole_store() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -1008,6 +1026,8 @@ async fn switch_card_adopt_occupied_offers_force_confirm() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -1075,6 +1095,8 @@ async fn switch_card_force_adopt_steals_owned_session() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -1291,6 +1313,8 @@ async fn switch_card_switch_on_mapped_session_patches_to_compact_state() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -1309,6 +1333,8 @@ async fn switch_card_switch_on_mapped_session_patches_to_compact_state() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -1466,6 +1492,8 @@ async fn switch_card_switch_suppressed_patches_to_compact_state() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -1484,6 +1512,8 @@ async fn switch_card_switch_suppressed_patches_to_compact_state() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -1590,6 +1620,8 @@ async fn switch_card_new_action_declares_pending_in_current_project() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -2583,6 +2615,7 @@ fn codex_entry(thread_id: &str) -> crate::config::SessionEntry {
         topic_anchor: None,
         topic_root: None,
         variant: None,
+        origin: crate::config::ThreadOrigin::Unknown,
     }
 }
 

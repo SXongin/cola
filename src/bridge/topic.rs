@@ -220,7 +220,7 @@ async fn open_topic_inner(
             None
         }
         OpeningSide::Adopt { session_id } => {
-            let mut entry = SessionEntry::new(topic_key, session_id.clone(), parts.directory);
+            let mut entry = adopted_entry(topic_key, session_id.clone(), parts.directory);
             entry.agent = parts.agent;
             entry.topic_anchor = Some(anchor.clone());
             entry.topic_root = Some(topic_root);
@@ -257,6 +257,13 @@ async fn open_topic_inner(
         session_id,
         thread_id,
     })
+}
+
+/// A Session Mapping entry for a thread cola adopts into a new topic.
+fn adopted_entry(thread_key: ThreadKey, session_id: String, directory: String) -> SessionEntry {
+    let mut entry = SessionEntry::new(thread_key, session_id, directory);
+    entry.origin = crate::config::ThreadOrigin::Adopted;
+    entry
 }
 
 /// The session-side facts the opening tail needs, assembled by each

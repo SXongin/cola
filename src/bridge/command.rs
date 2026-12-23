@@ -3745,14 +3745,24 @@ async fn adopt_session(
     // recovery path for a mistaken `/topic`), carry its cover root onto the
     // adopted entry — the quote-injection guard and the cover record must not
     // be lost with the pending.
-    let pending_topic_root = {
+    let (pending_topic_root, origin) = {
         let store = handles.flow.sessions.store.lock().await;
-        store.pending_for(thread_key).and_then(|p| p.topic_root.clone())
+        let pending_topic_root = store.pending_for(thread_key).and_then(|p| p.topic_root.clone());
+        // Re-activating a Session already mapped to this thread keeps its
+        // recorded provenance; adopting a foreign/unmapped one is adopted.
+        let origin = store
+            .list_thread(thread_key)
+            .into_iter()
+            .find(|entry| entry.session_id == info.id)
+            .map(|entry| entry.origin)
+            .unwrap_or(crate::config::ThreadOrigin::Adopted);
+        (pending_topic_root, origin)
     };
     let mut entry = SessionEntry::new(thread_key.clone(), info.id.clone(), info.directory.clone());
     entry.agent = info.agent.clone();
     entry.topic_anchor = anchor;
     entry.topic_root = pending_topic_root;
+    entry.origin = origin;
     if let Err(e) = handles.flow.activate(entry).await {
         // One atomic write: a failure leaves the previous owner's mapping AND
         // its waiting card exactly as they were, so the notice can promise both.
