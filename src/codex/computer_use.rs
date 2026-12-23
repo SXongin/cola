@@ -151,6 +151,8 @@ pub(crate) enum UnavailableKind {
     PackageNodeReplMissing,
     PackageNodeMissing,
     PackageBundleMissing,
+    PackagePluginMissing,
+    PackagePluginMetadataMissing,
     CacheEntryMissing,
     CacheEntryInvalid,
     CacheRuntimeMissing,
@@ -168,6 +170,8 @@ impl UnavailableKind {
             Self::PackageNodeReplMissing => "package-node-repl-missing",
             Self::PackageNodeMissing => "package-node-missing",
             Self::PackageBundleMissing => "package-bundle-missing",
+            Self::PackagePluginMissing => "package-plugin-missing",
+            Self::PackagePluginMetadataMissing => "package-plugin-metadata-missing",
             Self::CacheEntryMissing => "cache-entry-missing",
             Self::CacheEntryInvalid => "cache-entry-invalid",
             Self::CacheRuntimeMissing => "cache-runtime-missing",
@@ -281,7 +285,8 @@ pub(crate) fn discover(
 pub(crate) fn build_plan(provider: &ComputerUseProvider, codex_home: &Path) -> ProvisioningPlan {
     let mut env = required_env(provider, codex_home);
     for (key, value) in &provider.model_env {
-        if !is_forbidden_env_key(key) && !env.contains_key(key) {
+        let already_present = env.keys().any(|existing| existing.eq_ignore_ascii_case(key));
+        if !is_forbidden_env_key(key) && !already_present {
             env.insert(key.clone(), value.clone());
         }
     }
@@ -390,17 +395,30 @@ fn package_provider(desktop: &DesktopInstallation) -> Result<ComputerUseProvider
         ));
     }
     let plugin_template = resources.join(PLUGIN_TEMPLATE);
-    let plugin_template = plugin_template.is_dir().then_some(plugin_template);
+    if !plugin_template.is_dir() {
+        return Err(unavailable(
+            UnavailableKind::PackagePluginMissing,
+            plugin_template,
+            "Desktop 安装包缺少内置 unified-computer-use 插件模板".to_string(),
+        ));
+    }
+    let plugin_version = plugin_metadata_version(&plugin_template).ok_or_else(|| {
+        unavailable(
+            UnavailableKind::PackagePluginMetadataMissing,
+            plugin_template.clone(),
+            "Desktop 安装包的 unified-computer-use 插件模板缺少版本元数据".to_string(),
+        )
+    })?;
     Ok(ComputerUseProvider {
         source: ProviderSource::DesktopPackage,
         runtime_version: manifest_version(&runtime_root.join("manifest.json")),
         bundle_version: desktop.bundled_version.clone(),
-        plugin_version: plugin_template.as_deref().and_then(plugin_metadata_version),
+        plugin_version: Some(plugin_version),
         runtime_root,
         node_repl,
         node,
         codex_bundle,
-        plugin_template,
+        plugin_template: Some(plugin_template),
         cache_entry: None,
         instructions: InstructionSource::PackageOnlyMinimal,
         model_env: BTreeMap::new(),
@@ -626,12 +644,14 @@ fn is_model_facing_field(key: &str) -> bool {
 }
 
 /// Never copy Desktop's per-launch pipes, browser-access override env or
-/// artifact session overrides into cola's plan.
+/// artifact session overrides into cola's plan. Windows env names are
+/// case-insensitive, so the comparison must be too.
 pub(crate) fn is_forbidden_env_key(key: &str) -> bool {
-    key.starts_with("SKY_CUA_NATIVE_PIPE")
-        || key.starts_with("BROWSER_USE_ACCESS_")
-        || key.starts_with("BROWSER_USE_")
-        || key == "ARTIFACT_SESSION"
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("SKY_CUA_NATIVE_PIPE")
+        || upper.starts_with("BROWSER_USE_ACCESS_")
+        || upper.starts_with("BROWSER_USE_")
+        || upper.starts_with("ARTIFACT_SESSION")
 }
 
 fn is_forbidden_config_key(key: &str) -> bool {
@@ -706,7 +726,7 @@ pub(crate) fn doctor_check_for_platform(
                 Check::pass(
                     CHECK_LABEL,
                     format!(
-                        "已启用（computer_use = true）；{summary}；新建的 cola 线程将使用该 `cua_repl` 计划；首次在全新 CODEX_HOME 上使用时 helper 可能写入 `notify = [<runtime>, \"turn-ended\"]`"
+                        "已启用（computer_use = true）；{summary}；`cua_repl` 计划已解析并就绪（plan ready），但本版本尚未接入 `thread/start` 注入（actual injection is not yet active）；首次在全新 CODEX_HOME 上使用时 helper 可能写入 `notify = [<runtime>, \"turn-ended\"]`"
                     ),
                 )
             } else {

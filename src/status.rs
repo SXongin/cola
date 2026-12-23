@@ -4439,6 +4439,9 @@ generation = "v2"
             std::fs::write(runtime.join("bin/node_repl.exe"), "fixture").unwrap();
             std::fs::write(runtime.join("bin/node.exe"), "fixture").unwrap();
             std::fs::write(runtime.join("manifest.json"), r#"{"version":"0aae13209fef2fdd"}"#).unwrap();
+            let plugin = resources.join("plugins/openai-bundled/plugins/unified-computer-use");
+            std::fs::create_dir_all(&plugin).unwrap();
+            std::fs::write(plugin.join("plugin.json"), r#"{"version":"26.1215.41732"}"#).unwrap();
         }
         let desktop = crate::codex::installation::DesktopInstallation {
             installed: true,
@@ -4573,6 +4576,19 @@ generation = "v2"
         assert!(
             check.detail.contains(&bundle.display().to_string()),
             "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("plan ready"), "{}", check.detail);
+        assert!(check.detail.contains("尚未接入"), "{}", check.detail);
+        assert!(check.detail.contains("thread/start"), "{}", check.detail);
+        assert!(
+            check.detail.contains("actual injection is not yet active"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("将使用") && !check.detail.contains("will use"),
+            "doctor must not claim threads already receive the plan: {}",
             check.detail
         );
         assert!(check.detail.contains("notify"), "{}", check.detail);
