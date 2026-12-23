@@ -740,13 +740,17 @@ async fn doctor_checks(
 
     let local_agent = crate::preflight::local_preflight(state, client, check_turn, true).await;
     checks.extend(local_agent.checks.clone());
-    if state
-        .active_client()
+    let active = state.active_client();
+    let codex_environment = active
+        .as_ref()
         .is_some_and(|active| active.kind == config::ClientKind::Codex)
-        && let Ok(environment) = crate::codex::discovery::Environment::from_env()
-    {
-        checks.push(crate::codex::diagnostics::stale_mcp_path_check(&environment.home));
-    }
+        .then(|| crate::codex::discovery::Environment::from_env().ok())
+        .flatten();
+    checks.extend(codex_diagnostic_checks(
+        active.as_ref(),
+        codex_environment.as_ref(),
+        crate::codex::computer_use::ComputerUsePlatform::current(),
+    ));
 
     checks.push(lock_check(crate::lock_state()));
     checks.push(log_check(log_path));
@@ -783,6 +787,29 @@ async fn doctor_checks(
     }
 
     DoctorReport { checks, local_agent }
+}
+
+/// Codex-only diagnostic rows at the doctor seam: runtime MCP path checks and
+/// the Computer Use row. Injected environment/platform keep fixtures off the
+/// host, and non-Codex clients get no Codex rows at all.
+pub(crate) fn codex_diagnostic_checks(
+    active: Option<&config::ActiveClient>,
+    environment: Option<&crate::codex::discovery::Environment>,
+    platform: crate::codex::computer_use::ComputerUsePlatform,
+) -> Vec<Check> {
+    let Some(active) = active.filter(|active| active.kind == config::ClientKind::Codex) else {
+        return Vec::new();
+    };
+    let Some(environment) = environment else {
+        return Vec::new();
+    };
+    let enabled = active
+        .codex()
+        .is_some_and(|settings| settings.capabilities.computer_use);
+    vec![
+        crate::codex::diagnostics::stale_mcp_path_check(&environment.home),
+        crate::codex::computer_use::doctor_check_for_platform(enabled, environment, platform),
+    ]
 }
 
 /// Whether the registered launcher belongs to the same install as the running
@@ -4384,5 +4411,215 @@ generation = "v2"
         .unwrap();
         let check = stale_mcp_path_check(home.path());
         assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+    }
+
+    fn active_client(body: &str) -> config::ActiveClient {
+        let cfg: Config = toml::from_str(&format!(
+            "[feishu]\napp_id = \"cli_test\"\napp_secret = \"secret\"\n{body}"
+        ))
+        .unwrap();
+        cfg.active_client().unwrap()
+    }
+
+    fn computer_use_environment(
+        root: &Path,
+        package_runtime: bool,
+    ) -> (crate::codex::discovery::Environment, PathBuf, PathBuf) {
+        let home = root.join("codex-home");
+        let location = root.join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
+        let resources = location.join("app/resources");
+        let bundle = resources.join("codex.exe");
+        if let Some(parent) = bundle.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&bundle, "fixture").unwrap();
+        if package_runtime {
+            let runtime = resources.join("cua_node");
+            std::fs::create_dir_all(runtime.join("bin")).unwrap();
+            std::fs::write(runtime.join("bin/node_repl.exe"), "fixture").unwrap();
+            std::fs::write(runtime.join("bin/node.exe"), "fixture").unwrap();
+            std::fs::write(runtime.join("manifest.json"), r#"{"version":"0aae13209fef2fdd"}"#).unwrap();
+        }
+        let desktop = crate::codex::installation::DesktopInstallation {
+            installed: true,
+            package_version: Some("26.1215.5372.0".into()),
+            install_location: Some(location),
+            bundled_path: Some(bundle.clone()),
+            bundled_binary: Some(bundle),
+            bundled_version: Some("0.179.0".into()),
+            ..Default::default()
+        };
+        (
+            crate::codex::discovery::Environment::at_home(home).with_desktop(desktop),
+            resources.join("cua_node"),
+            resources.join("codex.exe"),
+        )
+    }
+
+    /// #1468: the Codex-only doctor row reports the resolved runtime/bundle
+    /// path and version, and disabled-with-runtime-present is informational.
+    #[test]
+    fn doctor_reports_codex_computer_use_paths_version_and_disabled_info() {
+        use crate::codex::computer_use::{CHECK_LABEL, ComputerUsePlatform};
+
+        let root = tempfile::tempdir().unwrap();
+        let active = active_client("[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\n");
+        let (environment, runtime, bundle) = computer_use_environment(root.path(), true);
+        let checks = codex_diagnostic_checks(Some(&active), Some(&environment), ComputerUsePlatform::Windows);
+        let check = checks
+            .iter()
+            .find(|check| check.label == CHECK_LABEL)
+            .expect("the Computer Use row");
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!(check.detail.contains("未启用"), "{}", check.detail);
+        assert!(check.detail.contains("computer_use = false"), "{}", check.detail);
+        assert!(
+            check.detail.contains(&runtime.display().to_string()),
+            "names the runtime path: {}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains(&bundle.display().to_string()),
+            "names the bundle path: {}",
+            check.detail
+        );
+        assert!(check.detail.contains("0aae13209fef2fdd"), "{}", check.detail);
+        assert!(check.detail.contains("0.179.0"), "{}", check.detail);
+        assert!(check.detail.contains("package-only-minimal"), "{}", check.detail);
+        assert!(doctor_ok(&checks), "disabled is informational: {checks:?}");
+    }
+
+    /// #1468: enabled with a missing runtime fails with the checked path and
+    /// an actionable remedy.
+    #[test]
+    fn doctor_fails_enabled_codex_computer_use_with_missing_path_and_remedy() {
+        use crate::codex::computer_use::{CHECK_LABEL, ComputerUsePlatform};
+
+        let root = tempfile::tempdir().unwrap();
+        let active = active_client(
+            "[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\ncomputer_use = true\n",
+        );
+        let (environment, runtime, _bundle) = computer_use_environment(root.path(), false);
+        let checks = codex_diagnostic_checks(Some(&active), Some(&environment), ComputerUsePlatform::Windows);
+        let check = checks
+            .iter()
+            .find(|check| check.label == CHECK_LABEL)
+            .expect("the Computer Use row");
+        assert_eq!(check.status, CheckStatus::Fail, "{check:?}");
+        assert!(check.detail.contains("已启用"), "{}", check.detail);
+        assert!(check.detail.contains("computer_use = true"), "{}", check.detail);
+        assert!(
+            check.detail.contains(&runtime.display().to_string()),
+            "names the checked path: {}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("package-runtime-missing"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("ChatGPT Desktop") && check.detail.contains("修复"),
+            "names the remedy: {}",
+            check.detail
+        );
+        assert!(!doctor_ok(&checks), "enabled missing runtime must fail");
+    }
+
+    #[test]
+    fn doctor_reports_enabled_codex_computer_use_with_rich_cache_and_notify_side_effect() {
+        use crate::codex::computer_use::{CHECK_LABEL, ComputerUsePlatform};
+
+        let root = tempfile::tempdir().unwrap();
+        let active = active_client(
+            "[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\ncomputer_use = true\n",
+        );
+        let (environment, _runtime, bundle) = computer_use_environment(root.path(), false);
+        let cache_runtime = root.path().join("cached/cua_node");
+        std::fs::create_dir_all(cache_runtime.join("bin")).unwrap();
+        std::fs::write(cache_runtime.join("bin/node_repl.exe"), "fixture").unwrap();
+        std::fs::write(cache_runtime.join("bin/node.exe"), "fixture").unwrap();
+        let entry = environment
+            .home
+            .join("plugins/cache/openai-bundled/unified-computer-use/26.1215.41732");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(
+            entry.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "cua_repl": {
+                        "command": cache_runtime.join("bin/node_repl.exe").display().to_string(),
+                        "env": {
+                            "NODE_REPL_TOOL_OVERRIDES": "{}",
+                            "CUA_REPL_INSTRUCTIONS": "Use CUA",
+                            "SKY_CUA_NATIVE_PIPE": "pipe"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let checks = codex_diagnostic_checks(Some(&active), Some(&environment), ComputerUsePlatform::Windows);
+        let check = checks
+            .iter()
+            .find(|check| check.label == CHECK_LABEL)
+            .expect("the Computer Use row");
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!(check.detail.contains("已启用"), "{}", check.detail);
+        assert!(check.detail.contains("desktop-cache-rich"), "{}", check.detail);
+        assert!(check.detail.contains("26.1215.41732"), "{}", check.detail);
+        assert!(
+            check.detail.contains(&bundle.display().to_string()),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("notify"), "{}", check.detail);
+        assert!(check.detail.contains("turn-ended"), "{}", check.detail);
+        assert!(
+            !check.detail.contains("SKY_CUA_NATIVE_PIPE"),
+            "doctor must not echo private pipe env: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn doctor_has_no_computer_use_row_for_opencode_clients() {
+        use crate::codex::computer_use::{CHECK_LABEL, ComputerUsePlatform};
+
+        let root = tempfile::tempdir().unwrap();
+        let active = active_client(
+            "[bridge]\ndefault_client = \"default\"\n\n[clients.ada]\nkind = \"codex\"\ncomputer_use = true\n",
+        );
+        let (environment, _runtime, _bundle) = computer_use_environment(root.path(), true);
+        assert_eq!(active.kind, config::ClientKind::Opencode);
+        let checks = codex_diagnostic_checks(Some(&active), Some(&environment), ComputerUsePlatform::Windows);
+        assert!(
+            checks.iter().all(|check| check.label != CHECK_LABEL),
+            "OpenCode must not claim Codex Computer Use support: {checks:?}"
+        );
+    }
+
+    #[test]
+    fn doctor_reports_disabled_computer_use_as_unsupported_on_non_windows() {
+        use crate::codex::computer_use::{CHECK_LABEL, ComputerUsePlatform};
+
+        let root = tempfile::tempdir().unwrap();
+        let active = active_client("[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\n");
+        let (environment, _runtime, _bundle) = computer_use_environment(root.path(), true);
+        let checks = codex_diagnostic_checks(
+            Some(&active),
+            Some(&environment),
+            ComputerUsePlatform::Unsupported,
+        );
+        let check = checks
+            .iter()
+            .find(|check| check.label == CHECK_LABEL)
+            .expect("the Computer Use row");
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!(check.detail.contains("不受支持"), "{}", check.detail);
+        assert!(check.detail.contains("Windows"), "{}", check.detail);
+        assert!(check.detail.contains("未启用"), "{}", check.detail);
     }
 }

@@ -5203,4 +5203,421 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
         ));
         assert!(check.detail.contains("Appx"), "{}", check.detail);
     }
+
+    mod computer_use_fixture {
+        use super::*;
+        use crate::codex::computer_use::{
+            ComputerUsePlatform, InstructionSource, ProviderDiscovery, ProviderSource, UnavailableKind,
+            build_plan, discover,
+        };
+        use crate::codex::installation::DesktopInstallation;
+
+        fn write(path: &Path, body: &str) {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("fixture dir");
+            }
+            std::fs::write(path, body).expect("fixture file");
+        }
+
+        fn package(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+            let location = root.join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
+            let resources = location.join("app/resources");
+            let runtime = resources.join("cua_node");
+            write(&runtime.join("bin/node_repl.exe"), "fixture");
+            write(&runtime.join("bin/node.exe"), "fixture");
+            write(
+                &runtime.join("manifest.json"),
+                r#"{"version":"0aae13209fef2fdd"}"#,
+            );
+            write(&resources.join("codex.exe"), "fixture");
+            write(
+                &resources.join("plugins/openai-bundled/plugins/unified-computer-use/plugin.json"),
+                r#"{"version":"26.1215.41732"}"#,
+            );
+            (location, runtime, resources.join("codex.exe"))
+        }
+
+        fn desktop(location: PathBuf, bundle: &Path) -> DesktopInstallation {
+            DesktopInstallation {
+                installed: true,
+                package_version: Some("26.1215.5372.0".to_string()),
+                install_location: Some(location),
+                bundled_path: Some(bundle.to_path_buf()),
+                bundled_binary: Some(bundle.to_path_buf()),
+                bundled_version: Some("0.179.0".to_string()),
+                ..DesktopInstallation::default()
+            }
+        }
+
+        fn cache(home: &Path) -> (PathBuf, PathBuf) {
+            let runtime = home.join("desktop-runtime/cua_node");
+            write(&runtime.join("bin/node_repl.exe"), "fixture");
+            write(&runtime.join("bin/node.exe"), "fixture");
+            write(
+                &runtime.join("manifest.json"),
+                r#"{"version":"cached-runtime-version"}"#,
+            );
+            let entry = home.join("plugins/cache/openai-bundled/unified-computer-use/26.1215.41732");
+            let mcp = serde_json::json!({
+                "mcpServers": {
+                    "cua_repl": {
+                        "command": runtime.join("bin/node_repl.exe").display().to_string(),
+                        "args": ["--require-browser-access"],
+                        "instructions": "Server-level CUA instructions",
+                        "env": {
+                            "NODE_REPL_NODE_PATH": runtime.join("bin/node.exe").display().to_string(),
+                            "NODE_REPL_NODE_MODULE_DIRS": "/desktop/poison/node_modules",
+                            "NODE_REPL_TOOL_OVERRIDES": "{\"cua\":\"override\"}",
+                            "CUA_REPL_INSTRUCTIONS": "Use CUA instructions",
+                            "CUA_REPL_APP_CONFIRMATION": "Confirm app access",
+                            "SKY_CUA_NATIVE_PIPE": "\\\\.\\pipe\\desktop",
+                            "SKY_CUA_NATIVE_PIPE_1": "\\\\.\\pipe\\desktop2",
+                            "BROWSER_USE_ACCESS_TOKEN": "secret",
+                            "BROWSER_USE_PROFILE": "desktop",
+                            "ARTIFACT_SESSION": "artifact",
+                            "CODEX_CLI_PATH": "/bogus/codex.exe"
+                        }
+                    }
+                }
+            });
+            let mcp_path = entry.join(".mcp.json");
+            write(&mcp_path, &mcp.to_string());
+            (runtime, mcp_path)
+        }
+
+        fn available(discovery: ProviderDiscovery) -> crate::codex::computer_use::ComputerUseProvider {
+            match discovery {
+                ProviderDiscovery::Available(provider) => *provider,
+                other => panic!("expected an available provider, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn computer_use_discovery_prefers_the_installed_package_and_reports_versions() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, runtime, bundle) = package(root.path());
+            let expected_bundle = bundle.clone();
+            let desktop = desktop(location, &bundle);
+            let _cache = cache(&home);
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopPackage);
+            assert_eq!(provider.runtime_root, runtime);
+            assert_eq!(provider.node_repl, runtime.join("bin/node_repl.exe"));
+            assert_eq!(provider.codex_bundle, expected_bundle);
+            assert_eq!(provider.runtime_version.as_deref(), Some("0aae13209fef2fdd"));
+            assert_eq!(provider.bundle_version.as_deref(), Some("0.179.0"));
+            assert_eq!(provider.plugin_version.as_deref(), Some("26.1215.41732"));
+            assert_eq!(provider.instructions, InstructionSource::PackageOnlyMinimal);
+            assert_eq!(provider.cache_entry, None);
+        }
+
+        #[test]
+        fn computer_use_discovery_falls_back_to_matching_cache_with_rich_instructions() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (runtime, cache_entry) = cache(&home);
+            let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
+            let bundle = location.join("app/resources/codex.exe");
+            write(&bundle, "fixture");
+            let desktop = desktop(location, &bundle);
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopCache);
+            assert_eq!(provider.runtime_root, runtime);
+            assert_eq!(provider.node_repl, runtime.join("bin/node_repl.exe"));
+            assert_eq!(provider.node, runtime.join("bin/node.exe"));
+            assert_eq!(provider.codex_bundle, bundle);
+            assert_eq!(provider.cache_entry, Some(cache_entry));
+            assert_eq!(provider.instructions, InstructionSource::DesktopCache);
+            assert_eq!(
+                provider
+                    .model_env
+                    .get("NODE_REPL_TOOL_OVERRIDES")
+                    .map(String::as_str),
+                Some("{\"cua\":\"override\"}")
+            );
+            assert_eq!(
+                provider
+                    .model_env
+                    .get("CUA_REPL_INSTRUCTIONS")
+                    .map(String::as_str),
+                Some("Use CUA instructions")
+            );
+            assert_eq!(
+                provider.model_fields.get("instructions").map(String::as_str),
+                Some("Server-level CUA instructions")
+            );
+            assert!(!provider.model_env.contains_key("SKY_CUA_NATIVE_PIPE"));
+            assert!(!provider.model_env.contains_key("BROWSER_USE_ACCESS_TOKEN"));
+        }
+
+        #[test]
+        fn computer_use_discovery_names_missing_runtime_path() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
+            let bundle = location.join("app/resources/codex.exe");
+            write(&bundle, "fixture");
+            let desktop = desktop(location.clone(), &bundle);
+            let expected = location.join("app/resources/cua_node");
+
+            let ProviderDiscovery::Unavailable(error) =
+                discover(ComputerUsePlatform::Windows, &home, &desktop)
+            else {
+                panic!("a missing package runtime must be unavailable");
+            };
+            assert_eq!(error.kind, UnavailableKind::PackageRuntimeMissing);
+            assert_eq!(error.path, expected);
+            let rendered = error.to_string();
+            assert!(rendered.contains("package-runtime-missing"), "{rendered}");
+            assert!(rendered.contains(&expected.display().to_string()), "{rendered}");
+        }
+
+        #[test]
+        fn computer_use_discovery_names_missing_bundle_path() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
+            let runtime = location.join("app/resources/cua_node");
+            write(&runtime.join("bin/node_repl.exe"), "fixture");
+            write(&runtime.join("bin/node.exe"), "fixture");
+            let bundle = location.join("app/resources/codex.exe");
+            let desktop = desktop(location, &bundle);
+
+            let ProviderDiscovery::Unavailable(error) =
+                discover(ComputerUsePlatform::Windows, &home, &desktop)
+            else {
+                panic!("a missing package bundle must be unavailable");
+            };
+            assert_eq!(error.kind, UnavailableKind::PackageBundleMissing);
+            assert_eq!(error.path, bundle);
+            let rendered = error.to_string();
+            assert!(rendered.contains("package-bundle-missing"), "{rendered}");
+            assert!(rendered.contains(&bundle.display().to_string()), "{rendered}");
+        }
+
+        #[test]
+        fn computer_use_discovery_names_missing_node_repl_executable() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
+            let runtime = location.join("app/resources/cua_node");
+            std::fs::create_dir_all(runtime.join("bin")).expect("runtime dir");
+            let bundle = location.join("app/resources/codex.exe");
+            write(&bundle, "fixture");
+            let desktop = desktop(location, &bundle);
+            let expected = runtime.join("bin/node_repl.exe");
+
+            let ProviderDiscovery::Unavailable(error) =
+                discover(ComputerUsePlatform::Windows, &home, &desktop)
+            else {
+                panic!("a missing node_repl executable must be unavailable");
+            };
+            assert_eq!(error.kind, UnavailableKind::PackageNodeReplMissing);
+            assert_eq!(error.path, expected);
+            assert!(error.to_string().contains(&expected.display().to_string()));
+        }
+
+        #[test]
+        fn computer_use_discovery_reports_unsupported_on_non_windows_without_error() {
+            let discovery = discover(
+                ComputerUsePlatform::Unsupported,
+                Path::new("/nonexistent-cola-home"),
+                &DesktopInstallation::default(),
+            );
+            let ProviderDiscovery::Unsupported { reason } = discovery else {
+                panic!("non-Windows must be unsupported, got {discovery:?}");
+            };
+            assert!(reason.contains("Windows"), "{reason}");
+        }
+
+        #[test]
+        fn computer_use_plan_builder_round_trips_a_minimal_package_plan() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, runtime, bundle) = package(root.path());
+            let desktop = desktop(location, &bundle);
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            let plan = build_plan(&provider, &home);
+            let node_repl = runtime.join("bin/node_repl.exe");
+            let node = runtime.join("bin/node.exe");
+            let node_text = node.display().to_string();
+            let runtime_text = runtime.display().to_string();
+            let home_text = home.display().to_string();
+            let bundle_text = bundle.display().to_string();
+            assert_eq!(plan.command, node_repl.display().to_string());
+            assert_eq!(plan.args, vec!["--require-browser-access", "--disable-sandbox"]);
+            assert_eq!(plan.instructions, InstructionSource::PackageOnlyMinimal);
+            assert_eq!(
+                plan.env.get("NODE_REPL_NODE_PATH").map(String::as_str),
+                Some(node_text.as_str())
+            );
+            assert_eq!(
+                plan.env.get("NODE_REPL_NODE_MODULE_DIRS").map(String::as_str),
+                Some(runtime_text.as_str())
+            );
+            assert_eq!(
+                plan.env.get("NODE_REPL_TRUSTED_CODE_PATHS").map(String::as_str),
+                Some(runtime_text.as_str())
+            );
+            assert_eq!(
+                plan.env.get("NODE_REPL_TRUSTED_SERVICES").map(String::as_str),
+                Some(r#"{"sky":"@oai/sky/service"}"#)
+            );
+            assert_eq!(
+                plan.env.get("NODE_REPL_JS_BANNER").map(String::as_str),
+                Some(r#"await import("@oai/cua/tinyskyAlt");"#)
+            );
+            assert_eq!(
+                plan.env.get("CUA_REPL_ENABLED_SURFACES").map(String::as_str),
+                Some("computer")
+            );
+            assert!(
+                plan.env
+                    .get("NODE_REPL_UNTRUSTED_ENV_ALLOWLIST")
+                    .is_some_and(|value| value.contains("CUA_REPL_ENABLED_SURFACES"))
+            );
+            assert_eq!(
+                plan.env.get("NODE_REPL_LAZY_TRUSTED_WORKER").map(String::as_str),
+                Some("0")
+            );
+            assert_eq!(
+                plan.env.get("CODEX_HOME").map(String::as_str),
+                Some(home_text.as_str())
+            );
+            assert_eq!(
+                plan.env.get("CODEX_CLI_PATH").map(String::as_str),
+                Some(bundle_text.as_str())
+            );
+            let config = plan.config();
+            let top = config.as_object().expect("config object");
+            assert_eq!(top.len(), 1);
+            assert!(top.contains_key("mcp_servers"));
+            assert_eq!(
+                config["mcp_servers"]["cua_repl"]["command"],
+                serde_json::json!(node_repl.display().to_string())
+            );
+            assert_eq!(
+                config["mcp_servers"]["cua_repl"]["args"],
+                serde_json::json!(["--require-browser-access", "--disable-sandbox"])
+            );
+            let rendered = config.to_string();
+            for forbidden in [
+                "SKY_CUA_NATIVE_PIPE",
+                "BROWSER_USE_ACCESS_",
+                "artifact_session",
+                "features.",
+                "codex_app",
+            ] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "plan config must not carry {forbidden}: {rendered}"
+                );
+            }
+            let servers = config["mcp_servers"].as_object().expect("mcp_servers object");
+            assert_eq!(
+                servers.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["cua_repl"]
+            );
+            let server = servers["cua_repl"].as_object().expect("cua_repl object");
+            for forbidden in ["artifact_session", "node_repl", "codex_app"] {
+                assert!(
+                    !server.contains_key(forbidden),
+                    "plan config must not carry server override {forbidden}: {rendered}"
+                );
+            }
+        }
+
+        #[test]
+        fn computer_use_plan_builder_keeps_cache_model_fields_and_sanitizes_private_env() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (runtime, _cache_entry) = cache(&home);
+            let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
+            let bundle = location.join("app/resources/codex.exe");
+            write(&bundle, "fixture");
+            let desktop = desktop(location, &bundle);
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            let plan = build_plan(&provider, &home);
+            let runtime_text = runtime.display().to_string();
+            let bundle_text = bundle.display().to_string();
+            assert_eq!(plan.instructions, InstructionSource::DesktopCache);
+            assert_eq!(
+                plan.env.get("NODE_REPL_TOOL_OVERRIDES").map(String::as_str),
+                Some("{\"cua\":\"override\"}")
+            );
+            assert_eq!(
+                plan.env.get("CUA_REPL_INSTRUCTIONS").map(String::as_str),
+                Some("Use CUA instructions")
+            );
+            assert_eq!(
+                plan.env.get("CUA_REPL_APP_CONFIRMATION").map(String::as_str),
+                Some("Confirm app access")
+            );
+            assert_eq!(
+                plan.env.get("NODE_REPL_NODE_MODULE_DIRS").map(String::as_str),
+                Some(runtime_text.as_str()),
+                "required env must not be poisoned by the cache's Desktop paths"
+            );
+            assert_eq!(
+                plan.env.get("CODEX_CLI_PATH").map(String::as_str),
+                Some(bundle_text.as_str()),
+                "CODEX_CLI_PATH is the resolved bundle, not the cache's value"
+            );
+            for forbidden in [
+                "SKY_CUA_NATIVE_PIPE",
+                "SKY_CUA_NATIVE_PIPE_1",
+                "BROWSER_USE_ACCESS_TOKEN",
+                "BROWSER_USE_PROFILE",
+                "ARTIFACT_SESSION",
+            ] {
+                assert!(
+                    !plan.env.contains_key(forbidden),
+                    "forbidden env {forbidden} leaked: {:?}",
+                    plan.env
+                );
+            }
+            for key in plan.env.keys() {
+                assert!(
+                    !crate::codex::computer_use::is_forbidden_env_key(key),
+                    "forbidden env key leaked: {key}"
+                );
+            }
+            let config = plan.config();
+            assert_eq!(
+                config["mcp_servers"]["cua_repl"]["instructions"],
+                "Server-level CUA instructions"
+            );
+            let rendered = config.to_string();
+            for forbidden in [
+                "SKY_CUA_NATIVE_PIPE",
+                "BROWSER_USE_ACCESS_",
+                "artifact_session",
+                "features.",
+                "codex_app",
+            ] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "plan config must not carry {forbidden}: {rendered}"
+                );
+            }
+            for forbidden in [
+                "\"artifact_session\"",
+                "\"features.",
+                "\"node_repl\"",
+                "\"codex_app\"",
+            ] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "plan config must not carry key {forbidden}: {rendered}"
+                );
+            }
+        }
+    }
 }

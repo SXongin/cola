@@ -258,7 +258,7 @@ fn compare_plugin_versions(left: &str, right: &str) -> Ordering {
     }
 }
 
-fn active_plugin_version(plugin_base: &Path, unusable: &mut Vec<String>) -> Option<String> {
+pub(crate) fn active_plugin_version(plugin_base: &Path, unusable: &mut Vec<String>) -> Option<String> {
     let entries = match std::fs::read_dir(plugin_base) {
         Ok(entries) => entries,
         Err(error) => {
