@@ -512,6 +512,11 @@ impl ThreadProjection {
     /// re-timing an already-rendered item would read as new content to the
     /// card (see the loop below).
     pub(crate) fn resync(&mut self, turns: &[Value], boundary_seq: u64) {
+        // A resync rebuilds turns from history, which does not carry Thread
+        // Settings. A dropped settings broadcast must not leave old values
+        // presented as current; unknown is the honest recovery until a fresh
+        // start/resume/broadcast reports them.
+        self.forget_thread_settings();
         let previous: HashMap<String, Item> =
             self.items.drain(..).map(|item| (item.id.clone(), item)).collect();
         self.index.clear();
@@ -5901,6 +5906,20 @@ mod tests {
             projection.thread_settings(),
             Some(ObservedThreadSettings::default()),
             "missing fields stay unknown, never fabricated"
+        );
+
+        // A history resync does not carry settings: clear any cached fact so a
+        // dropped settings broadcast cannot remain current after recovery.
+        assert!(projection.apply_at(
+            13,
+            SETTINGS_UPDATED,
+            &update(Some("never"), Some(json!({ "type": "dangerFullAccess" }))),
+        ));
+        projection.resync(&[], 14);
+        assert_eq!(
+            projection.thread_settings(),
+            None,
+            "resync clears the cached mode fact instead of keeping a stale value"
         );
     }
 }

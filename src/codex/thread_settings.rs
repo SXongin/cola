@@ -26,6 +26,10 @@ use super::read_model::ThreadProjection;
 /// The optional client method that mutates a loaded thread's settings.
 pub(crate) const UPDATE_METHOD: &str = "thread/settings/update";
 
+/// How long the `thread/settings/update` request itself may wait for its
+/// JSON-RPC response before the update fails as timed out.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// How long an update waits for the confirming `thread/settings/updated`.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -199,10 +203,15 @@ pub(crate) async fn update(
         params["sandboxPolicy"] =
             sandbox_policy(sandbox).ok_or_else(|| invalid_setting("sandbox", sandbox))?;
     }
-    client
-        .connection()
-        .request(UPDATE_METHOD, params)
+    tokio::time::timeout(UPDATE_TIMEOUT, client.connection().request(UPDATE_METHOD, params))
         .await
+        .map_err(|_| BridgeError::Client {
+            client: "codex",
+            detail: format!(
+                "{UPDATE_METHOD} timed out after {UPDATE_TIMEOUT:?}; the server did not answer \
+                 the update request"
+            ),
+        })?
         .map_err(client_error)?;
     let deadline = tokio::time::Instant::now() + CONFIRM_TIMEOUT;
     loop {
@@ -276,6 +285,23 @@ impl Projections {
             .get(thread_id)
             .cloned()?;
         projection.lock().expect("codex projection").thread_settings()
+    }
+
+    /// Clear the cached Thread Settings fact when events may have been dropped;
+    /// unknown is safer than presenting a stale mode as current.
+    pub(crate) fn clear_thread_settings(&self, thread_id: &str) {
+        let projection = self
+            .threads
+            .lock()
+            .expect("codex projections")
+            .get(thread_id)
+            .cloned();
+        if let Some(projection) = projection {
+            projection
+                .lock()
+                .expect("codex projection")
+                .forget_thread_settings();
+        }
     }
 
     /// Fold `thread/settings/updated`'s model/provider pair into the ordered
