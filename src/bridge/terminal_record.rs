@@ -192,7 +192,7 @@ pub(crate) fn now_epoch_secs() -> u64 {
         .unwrap_or_default()
 }
 
-/// The versioned file wrapper (ADR-0091): every durable record file names the
+/// The version-1 file wrapper (ADR-0091): every durable record file names the
 /// format it is in and the Agent Client the run was issued under. The record
 /// itself is flattened, so a version-0 file (bare record) still parses as 0
 /// under the default client.
@@ -266,13 +266,9 @@ fn migrate_record_dir(
         if !path_matches(&file.record, &path) {
             continue;
         }
-        // A version-0 record predates client scoping and belongs to the
-        // default client; a previous-version record already carries its own
-        // owning client, which migration must preserve.
-        let owner = record_file_owner(&file).to_string();
         let migrated = TerminalRecordFile {
             version: crate::state::STATE_FORMAT_VERSION,
-            client_id: owner,
+            client_id: crate::config::DEFAULT_CLIENT_ID.to_string(),
             record: file.record,
         };
         let data = serde_json::to_vec(&migrated).map_err(std::io::Error::other)?;

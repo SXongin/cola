@@ -58,7 +58,7 @@ impl StoreSnapshot {
             pending: &'a [PendingEntry],
         }
         let data = serde_json::to_string_pretty(&StoreFile {
-            version: crate::state::STATE_FORMAT_VERSION,
+            version: crate::bridge::session::SESSIONS_FORMAT_VERSION,
             entries: &self.entries,
             pending: &self.pending,
         })

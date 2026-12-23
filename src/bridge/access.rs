@@ -19,7 +19,7 @@ pub struct AccessList {
     unsupported: Option<String>,
 }
 
-/// The on-disk shape. ADR-0091: the current `STATE_FORMAT_VERSION`. It is deliberately **not**
+/// The on-disk shape. ADR-0091: version 1. It is deliberately **not**
 /// client-scoped — the Access List names the Host, not a Session — but it still
 /// carries a format version like every durable file.
 #[derive(Debug, Default, Serialize, Deserialize)]
