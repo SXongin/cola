@@ -66,6 +66,9 @@ pub struct SnapshotData {
     /// issue #1440). `None` on a client with no session-scoped capability read
     /// (OpenCode), so those cards render no capability section at all.
     pub capabilities: Option<crate::backend::types::SessionCapabilities>,
+    /// The session's server-owned Thread Settings when the Backend publishes
+    /// them (ADR-0142). `None` on OpenCode or a failed read omits the mode line.
+    pub thread_settings: Option<crate::backend::types::ThreadSettings>,
 }
 
 impl SnapshotData {
@@ -82,6 +85,7 @@ impl SnapshotData {
             newest_user_anchor: None,
             newest_user_is_cola_authored: false,
             capabilities: None,
+            thread_settings: None,
         }
     }
 }
@@ -212,6 +216,7 @@ pub(crate) async fn gather_snapshot(
         newest_user_anchor,
         newest_user_is_cola_authored,
         capabilities: None,
+        thread_settings: None,
     }
 }
 
@@ -244,7 +249,36 @@ pub(crate) async fn attach_card_capabilities(
     directory: &str,
 ) {
     if gathered_ok {
-        data.capabilities = card_capabilities(backend, session_id, directory).await;
+        let (capabilities, thread_settings) = tokio::join!(
+            card_capabilities(backend, session_id, directory),
+            card_thread_settings(backend, session_id, directory)
+        );
+        data.capabilities = capabilities;
+        data.thread_settings = thread_settings;
+    }
+}
+
+/// The session's server-owned Thread Settings (ADR-0142), bounded separately
+/// like the capability read so a stalled settings read drops only the mode
+/// line, never the rest of the Session Card.
+async fn card_thread_settings(
+    backend: &Arc<dyn crate::backend::Backend>,
+    session_id: &str,
+    directory: &str,
+) -> Option<crate::backend::types::ThreadSettings> {
+    match crate::bridge::bounded_call(
+        "thread settings",
+        CAPABILITY_STATUS_TIMEOUT_MS,
+        backend.thread_settings(session_id, Some(directory)),
+    )
+    .await
+    {
+        Some(Ok(settings)) => settings,
+        Some(Err(e)) => {
+            tracing::warn!("snapshot: thread settings for {} failed: {}", session_id, e);
+            None
+        }
+        None => None,
     }
 }
 
@@ -777,6 +811,7 @@ mod tests {
             newest_user_anchor: None,
             newest_user_is_cola_authored: false,
             capabilities: None,
+            thread_settings: None,
         };
         let line = adoption_line_from_data("接管", " 标题\n第二行\t尾巴 ", &data);
         assert_eq!(line, "已接管「标题 第二行 尾巴」 · ✅ 空闲");

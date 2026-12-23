@@ -40,6 +40,7 @@ use crate::backend::types::{SessionListInfo, SessionTime};
 use crate::config::{ApprovalPolicy, ReasoningSummary, SandboxMode};
 
 use super::error::{CodexError, Result};
+use super::thread_settings::{ObservedThreadSettings, decode_approval_policy, decode_sandbox};
 use super::transport::{Inbound, RpcConnection};
 
 /// The source kinds a human-facing session list shows: a TUI (`cli`), VS Code
@@ -202,6 +203,21 @@ pub(crate) enum ThreadEvent {
     Lagged { skipped: u64 },
 }
 
+/// What `thread/start` answered: the created thread and the settings the
+/// server reported in the same response.
+pub(crate) struct StartedThread {
+    pub(crate) thread: Thread,
+    pub(crate) settings: ObservedThreadSettings,
+}
+
+impl std::ops::Deref for StartedThread {
+    type Target = Thread;
+
+    fn deref(&self) -> &Self::Target {
+        &self.thread
+    }
+}
+
 /// A live subscription to one thread.
 ///
 /// Dropping it releases the local handle (the server-side subscription stays
@@ -209,6 +225,7 @@ pub(crate) enum ThreadEvent {
 /// explicit, server-acknowledged path the adapter's release uses.
 pub(crate) struct ThreadSubscription {
     thread: Thread,
+    settings: ObservedThreadSettings,
     events: broadcast::Receiver<ThreadEvent>,
     // Held for their `Drop`/release semantics: the guard releases this local
     // holder, and the connection sends the acknowledged unsubscribe.
@@ -229,6 +246,11 @@ impl ThreadSubscription {
     /// The thread that was resumed.
     pub(crate) fn thread(&self) -> &Thread {
         &self.thread
+    }
+
+    /// The settings the resume response reported for the thread.
+    pub(crate) fn settings(&self) -> ObservedThreadSettings {
+        self.settings
     }
 
     /// The next event for this thread: a notification, or an explicit `Lagged`
@@ -585,7 +607,7 @@ impl Threads {
     /// so it owns the choice (issues #898, #900, ADR-0142). `model` is the
     /// Pending Session's chosen model (spec #930): a provider is a config fact,
     /// so it never rides creation. An unset model sends nothing.
-    pub(crate) async fn start(&self, cwd: Option<&str>, model: ThreadModel<'_>) -> Result<Thread> {
+    pub(crate) async fn start(&self, cwd: Option<&str>, model: ThreadModel<'_>) -> Result<StartedThread> {
         let mut params = json!({});
         if let Some(cwd) = cwd {
             params["cwd"] = json!(cwd);
@@ -593,8 +615,12 @@ impl Threads {
         model.add_params(&mut params);
         self.defaults.add_params(&mut params);
         let result = self.connection.request("thread/start", params).await?;
-        let response: ReadResponse = decode("thread/start", result)?;
-        Ok(response.thread)
+        let response: SettingsResponse = decode("thread/start", result)?;
+        let settings = response.settings();
+        Ok(StartedThread {
+            thread: response.thread,
+            settings,
+        })
     }
 
     /// Adopt a thread or re-attach an idle one: `thread/resume` is the
@@ -621,12 +647,14 @@ impl Threads {
 
         match result {
             Ok(result) => {
-                let response: ResumeResponse = decode("thread/resume", result)?;
+                let response: SettingsResponse = decode("thread/resume", result)?;
+                let settings = response.settings();
                 // `guard` moves into the subscription: its holder now lives as
                 // long as the subscription and is released by `release` or by
                 // dropping it.
                 Ok(Adoption::Subscribed(Box::new(ThreadSubscription {
                     thread: response.thread,
+                    settings,
                     events,
                     guard,
                     connection: self.connection.clone(),
@@ -719,9 +747,25 @@ struct ReadResponse {
     thread: Thread,
 }
 
+/// The response shape shared by `thread/start` and `thread/resume`: the thread
+/// plus the authoritative top-level approval/sandbox facts.
 #[derive(Debug, Deserialize)]
-struct ResumeResponse {
+#[serde(rename_all = "camelCase")]
+struct SettingsResponse {
     thread: Thread,
+    #[serde(default)]
+    approval_policy: Option<Value>,
+    #[serde(default)]
+    sandbox: Option<Value>,
+}
+
+impl SettingsResponse {
+    fn settings(&self) -> ObservedThreadSettings {
+        ObservedThreadSettings {
+            approval_policy: decode_approval_policy(self.approval_policy.as_ref()),
+            sandbox: decode_sandbox(self.sandbox.as_ref()),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

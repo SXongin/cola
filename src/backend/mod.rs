@@ -49,7 +49,8 @@ use crate::error::Result;
 use types::{
     AgentInfo, CreateSessionInput, FormAnswer, McpServerStatus, ModelInfo, ModelSurface, ModelSurfaceQuery,
     PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionCapabilities,
-    SessionInfo, SessionList, SessionListQuery, SessionSelection, SessionStatus,
+    SessionInfo, SessionList, SessionListQuery, SessionSelection, SessionStatus, ThreadSettings,
+    ThreadSettingsPatch,
 };
 
 /// One skill a caller attaches to a prompt (spec #652): a small generation-neutral
@@ -220,13 +221,14 @@ pub enum SteerOutcome {
 /// client has. They carry a default body stating **this client has no such
 /// surface**, in the vocabulary the trait already uses: `Ok(None)`, `false`,
 /// the no-op `Ok(())`, `Ok(TaskRuntime::default())`,
-/// `Ok(ChildEvidence::Unfinished)`. The thirteen are
+/// `Ok(ChildEvidence::Unfinished)`. They are
 /// [`Self::session_selection`], [`Self::session_last_run_model`],
 /// [`Self::switch_session_model`], [`Self::switch_session_agent`],
 /// [`Self::keeps_session_selection`], [`Self::reuse_continues_an_admitted_turn`],
 /// [`Self::resume_supported`], [`Self::resume`], [`Self::session_diff`],
 /// [`Self::task_runtime`], [`Self::shell_output`], [`Self::child_evidence`],
 /// [`Self::mcp_server_statuses`], [`Self::session_capabilities`],
+/// [`Self::thread_settings`], [`Self::update_thread_settings`],
 /// [`Self::take_session_moves`] and [`Self::event_stream_epoch`].
 ///
 /// One more default is structural rather than a missing surface:
@@ -235,8 +237,8 @@ pub enum SteerOutcome {
 /// thread UUIDs) overrides it so its requests are not filtered out as
 /// unaddressable.
 ///
-/// A future adapter (spec #860) is expected to leave all thirteen defaulted when
-/// the runtime it attaches to publishes no equivalent surface, and to override
+/// A future adapter (spec #860) is expected to leave every optional surface
+/// defaulted when the runtime it attaches to publishes no equivalent surface, and to override
 /// the ones it does publish; it must still state every [`Self::capabilities`]
 /// axis explicitly (ADR-0106). The rest of the trait — session lifecycle,
 /// [`Self::prompt`], [`Self::transcript`], permissions/questions,
@@ -866,6 +868,35 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         _session_id: &str,
         _directory: Option<&str>,
     ) -> Result<Option<SessionCapabilities>> {
+        Ok(None)
+    }
+
+    /// The Session's server-owned Thread Settings (ADR-0142): the approval
+    /// policy and sandbox fields, their available choices, the current known
+    /// values and per-choice risk metadata, plus whether an explicit partial
+    /// update is available. `None` is **not applicable to this client**
+    /// (OpenCode); a faulted read is an `Err`, never a fabricated default.
+    async fn thread_settings(
+        &self,
+        _session_id: &str,
+        _directory: Option<&str>,
+    ) -> Result<Option<ThreadSettings>> {
+        Ok(None)
+    }
+
+    /// Apply an explicit partial Thread Settings mutation. Only the `Some`
+    /// fields in `patch` are sent; a read-only attachment refuses with `Err`.
+    /// `Ok(None)` is **not applicable to this client** (OpenCode).
+    ///
+    /// The `/mode` command is the first consumer (#1476); until it lands the
+    /// seam is exercised by the adapter tests.
+    #[allow(dead_code)]
+    async fn update_thread_settings(
+        &self,
+        _session_id: &str,
+        _patch: &ThreadSettingsPatch,
+        _directory: Option<&str>,
+    ) -> Result<Option<ThreadSettings>> {
         Ok(None)
     }
 

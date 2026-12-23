@@ -38,6 +38,7 @@ pub(crate) mod model_surface;
 pub(crate) mod preconditions;
 pub(crate) mod read_model;
 pub(crate) mod schema;
+pub(crate) mod thread_settings;
 pub(crate) mod threads;
 pub(crate) mod transport;
 
