@@ -566,6 +566,78 @@ async fn mode_card_unknown_op_and_missing_message_id_refuse_without_mutation() {
     );
 }
 
+async fn hold_store_lock_past_ack_budget(app: &Arc<App>) -> tokio::task::JoinHandle<()> {
+    let guard = app.sessions.clone().lock_owned().await;
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
+        drop(guard);
+    })
+}
+
+#[tokio::test]
+async fn mode_card_click_acks_before_store_lock_and_patches_after_release() {
+    let (_dir, app, backend, platform) = mode_app(Some("on-request"), Some("read-only"), true).await;
+    send_command(&app, "/mode", "msg_mode").await;
+    let card = posted_cards(&platform)
+        .await
+        .last()
+        .cloned()
+        .expect("control card");
+
+    let releaser = hold_store_lock_past_ack_budget(&app).await;
+    let started = std::time::Instant::now();
+    let ack = progress_ack(
+        app.host_action_on_message(select_button(&card, "sandbox", "workspace-write"), "om_mode")
+            .await,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < crate::feishu::ws::CARD_ACK_BUDGET,
+        "a held SessionStore lock must not delay the click ack: {elapsed:?}"
+    );
+    assert!(!card_text(&ack).contains("工作区可写"), "{ack}");
+    releaser.await.expect("lock releaser");
+    let direct_card = wait_for_patch(&platform, "om_mode", "已更新：沙盒：工作区可写").await;
+    assert!(card_text(&direct_card).contains("工作区可写"));
+
+    let releaser = hold_store_lock_past_ack_budget(&app).await;
+    let started = std::time::Instant::now();
+    let ack = progress_ack(
+        app.host_action_on_message(
+            select_button(&direct_card, "sandbox", "danger-full-access"),
+            "om_mode",
+        )
+        .await,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < crate::feishu::ws::CARD_ACK_BUDGET,
+        "a widening click acks inside the budget despite the held lock: {elapsed:?}"
+    );
+    assert!(!card_text(&ack).contains("完全放行"), "{ack}");
+    releaser.await.expect("lock releaser");
+    let confirmation = wait_for_patch(&platform, "om_mode", "请确认放宽当前线程权限").await;
+
+    let releaser = hold_store_lock_past_ack_budget(&app).await;
+    let started = std::time::Instant::now();
+    progress_ack(
+        app.host_action_on_message(confirm_button(&confirmation), "om_mode")
+            .await,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < crate::feishu::ws::CARD_ACK_BUDGET,
+        "a confirm click acks inside the budget despite the held lock: {elapsed:?}"
+    );
+    releaser.await.expect("lock releaser");
+    let refreshed = wait_for_patch(&platform, "om_mode", "已更新：沙盒：完全放行").await;
+    assert!(card_text(&refreshed).contains("danger-full-access"));
+    let calls = backend.thread_settings_update_calls.lock().await;
+    assert_eq!(calls.len(), 2, "one direct update and one confirmed update");
+    assert_eq!(calls[0].patch.sandbox.as_deref(), Some("workspace-write"));
+    assert_eq!(calls[1].patch.sandbox.as_deref(), Some("danger-full-access"));
+}
+
 #[tokio::test]
 async fn mode_card_click_acks_inside_budget_and_patches_result_after_ack() {
     let settings = mode_settings(Some("on-request"), Some("read-only"), true);

@@ -112,27 +112,30 @@ async fn apply_result(
     }
 }
 
-/// The spawned select/confirm work: re-read the authoritative settings,
-/// validate/confirm against the shared gate, and return the final card.
+/// The spawned select/confirm work: resolve the active session, re-read the
+/// authoritative settings, validate/confirm against the shared gate, and
+/// return the final card.
 async fn perform(
     handles: &CommandHandles,
     thread_key: &ThreadKey,
-    expected_session: &str,
+    callback_session: Option<&str>,
     requested: &ThreadSettingsPatch,
     select: bool,
 ) -> Value {
-    let directory = match resolve_target(handles, thread_key).await {
+    let (session_id, directory) = match resolve_target(handles, thread_key).await {
+        ModeTarget::NoSession => return build_mode_error_card(&no_session_text(thread_key)),
+        ModeTarget::Pending => return build_mode_error_card(ACTIVE_SESSION_ONLY),
         ModeTarget::Active {
             session_id,
             directory,
-        } if session_id == expected_session => directory,
-        ModeTarget::NoSession => return build_mode_error_card(&no_session_text(thread_key)),
-        ModeTarget::Pending => return build_mode_error_card(ACTIVE_SESSION_ONLY),
-        ModeTarget::Active { .. } => {
-            return build_mode_error_card("⚠️ 当前会话已切换，请重新打开 `/mode`。");
-        }
+        } => (session_id, directory),
     };
-    let settings = match read_settings(handles, expected_session, directory.as_deref()).await {
+    if let Some(callback_session) = callback_session.filter(|id| !id.is_empty())
+        && callback_session != session_id
+    {
+        return build_mode_error_card("⚠️ 当前会话已切换，请重新打开 `/mode`。");
+    }
+    let settings = match read_settings(handles, &session_id, directory.as_deref()).await {
         Ok(Some(settings)) => settings,
         Ok(None) => return build_mode_error_card(&capability_text(handles)),
         Err(error) => return build_mode_error_card(&format!("⚠️ 读取线程模式失败：{error}")),
@@ -144,7 +147,7 @@ async fn perform(
         }
         ChangePlan::NoChange => build_mode_card_with_notice(
             thread_key,
-            expected_session,
+            &session_id,
             &settings,
             Some(&no_change_text(&settings)),
         ),
@@ -152,7 +155,7 @@ async fn perform(
             apply_result(
                 handles,
                 thread_key,
-                expected_session,
+                &session_id,
                 directory.as_deref(),
                 &patch,
                 &changes,
@@ -160,13 +163,13 @@ async fn perform(
             .await
         }
         ChangePlan::Confirm { patch, changes } if select => {
-            build_mode_confirm_card(thread_key, expected_session, &settings, &changes, &patch)
+            build_mode_confirm_card(thread_key, &session_id, &settings, &changes, &patch)
         }
         ChangePlan::Confirm { patch, changes } => {
             apply_result(
                 handles,
                 thread_key,
-                expected_session,
+                &session_id,
                 directory.as_deref(),
                 &patch,
                 &changes,
@@ -200,20 +203,11 @@ async fn handle(app: &Arc<App>, value: &Value, callback_started: Instant) -> Opt
     };
     let thread_key = thread_key_from_value(value);
     let core = Arc::clone(&app.core);
-    let handles = core.command_handles();
-    let session_id = match resolve_target(&handles, &thread_key).await {
-        ModeTarget::NoSession => return toast(no_session_text(&thread_key)),
-        ModeTarget::Pending => return toast(ACTIVE_SESSION_ONLY),
-        ModeTarget::Active { session_id, .. } => session_id,
-    };
-    if let Some(callback_session) = value
+    let callback_session = value
         .get("session_id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
-        && callback_session != session_id
-    {
-        return toast("⚠️ 当前会话已切换，请重新打开 `/mode`。");
-    }
+        .map(str::to_string);
     let select = op == MODE_OP_SELECT;
     let message_id = message_id.to_string();
     let patch_after = callback_started + crate::feishu::ws::CARD_ACK_BUDGET;
@@ -224,7 +218,14 @@ async fn handle(app: &Arc<App>, value: &Value, callback_started: Instant) -> Opt
     });
     tokio::spawn(async move {
         let handles = core.command_handles();
-        let card = perform(&handles, &thread_key, &session_id, &requested, select).await;
+        let card = perform(
+            &handles,
+            &thread_key,
+            callback_session.as_deref(),
+            &requested,
+            select,
+        )
+        .await;
         patch_after_ack(&handles, &message_id, &card, patch_after).await;
     });
     Some(CardActionResult {
