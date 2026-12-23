@@ -160,6 +160,7 @@ pub(crate) async fn resync(
 ) {
     if let Some(projections) = projections.upgrade() {
         projections.mark_incomplete(thread_id);
+        projections.clear_thread_settings(thread_id);
     }
     let boundary = threads.inbound_seq();
     match threads.all_turns(thread_id).await {

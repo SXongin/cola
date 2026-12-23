@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -629,6 +629,11 @@ struct State {
     initialize_params: std::sync::Mutex<Vec<Value>>,
     /// Every `thread/settings/update` params object, in call order.
     settings_update_params: std::sync::Mutex<Vec<Value>>,
+    /// One-shot: leave the next `thread/settings/update` unanswered.
+    silent_settings_update: AtomicBool,
+    /// One-shot: answer the next `thread/settings/update` without its
+    /// confirming `thread/settings/updated` broadcast.
+    ack_settings_update_without_broadcast: AtomicBool,
     /// `thread/loaded/list` calls: the lifecycle's liveness probe.
     liveness: AtomicUsize,
     /// Per-connection serving tasks, so a test can make the daemon *die*
@@ -802,6 +807,8 @@ impl Default for State {
             initialized: AtomicUsize::new(0),
             initialize_params: std::sync::Mutex::new(Vec::new()),
             settings_update_params: std::sync::Mutex::new(Vec::new()),
+            silent_settings_update: AtomicBool::new(false),
+            ack_settings_update_without_broadcast: AtomicBool::new(false),
             liveness: AtomicUsize::new(0),
             tasks: std::sync::Mutex::new(Vec::new()),
             threads: std::sync::Mutex::new(Vec::new()),
@@ -1205,6 +1212,19 @@ impl FakeServer {
             .lock()
             .expect("settings update params")
             .clone()
+    }
+
+    /// One-shot: leave the next `thread/settings/update` unanswered.
+    pub(crate) fn silence_next_settings_update(&self) {
+        self.state.silent_settings_update.store(true, Ordering::SeqCst);
+    }
+
+    /// One-shot: acknowledge the next `thread/settings/update` without
+    /// emitting its confirming `thread/settings/updated` broadcast.
+    pub(crate) fn ack_next_settings_update_without_broadcast(&self) {
+        self.state
+            .ack_settings_update_without_broadcast
+            .store(true, Ordering::SeqCst);
     }
 
     /// Every `thread/start` params object, in call order (issue #898).
@@ -2596,6 +2616,12 @@ where
                 .lock()
                 .expect("settings update params")
                 .push(params.clone());
+            if state.silent_settings_update.swap(false, Ordering::SeqCst) {
+                return true;
+            }
+            let without_broadcast = state
+                .ack_settings_update_without_broadcast
+                .swap(false, Ordering::SeqCst);
             let thread_id = params.get("threadId").and_then(Value::as_str).unwrap_or("");
             let Some(thread) = find_thread(state, thread_id) else {
                 return reply_error(sink, id, -32600, &format!("thread not found: {thread_id}")).await;
@@ -2619,20 +2645,22 @@ where
                 return reply_error(sink, id, -32600, &format!("thread not found: {thread_id}")).await;
             }
             let updated = find_thread(state, thread_id).unwrap_or(thread);
-            emit(
-                state,
-                thread_id,
-                "thread/settings/updated",
-                json!({
-                    "threadId": thread_id,
-                    "threadSettings": {
-                        "approvalPolicy": updated.approval_policy,
-                        "sandboxPolicy": updated.sandbox,
-                        "model": updated.model.clone().unwrap_or_else(|| "gpt-5".to_string()),
-                        "modelProvider": updated.model_provider.clone().unwrap_or_else(|| "openai".to_string()),
-                    },
-                }),
-            );
+            if !without_broadcast {
+                emit(
+                    state,
+                    thread_id,
+                    "thread/settings/updated",
+                    json!({
+                        "threadId": thread_id,
+                        "threadSettings": {
+                            "approvalPolicy": updated.approval_policy,
+                            "sandboxPolicy": updated.sandbox,
+                            "model": updated.model.clone().unwrap_or_else(|| "gpt-5".to_string()),
+                            "modelProvider": updated.model_provider.clone().unwrap_or_else(|| "openai".to_string()),
+                        },
+                    }),
+                );
+            }
             reply(sink, id, json!({})).await
         }
         Some("thread/unsubscribe") => {

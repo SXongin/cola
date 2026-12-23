@@ -2019,6 +2019,7 @@ impl CodexClient {
     /// proves an active turn; a failed read keeps the cache incomplete.
     async fn refresh_detached(&self, thread_id: &str) -> bool {
         let observed = self.projections.next_model_stamp();
+        self.projections.clear_thread_settings(thread_id);
         let boundary = self.threads().inbound_seq();
         let status = match self.threads().read(thread_id, false).await {
             Ok(thread) => {
@@ -2178,7 +2179,6 @@ async fn run_thread(
             return;
         };
         cache.remember_thread_metadata(subscription.thread(), observed);
-        cache.remember_thread_settings(&thread_id, subscription.settings(), settings_boundary);
     }
     // Every status this connection had already received when the history
     // request starts is superseded by the page; a status received after this
@@ -2217,6 +2217,10 @@ async fn run_thread(
             );
         }
     }
+    // `resync` clears the settings fact (history carries no settings), so
+    // record the resume response's authoritative facts after paging and before
+    // draining queued broadcasts; a higher-sequence broadcast still wins.
+    cache.remember_thread_settings(&thread_id, subscription.settings(), settings_boundary);
     // Drain the events that queued while `thread/resume` and the history page
     // were in flight, so the first read reflects them and cannot present a
     // transcript as complete when the backlog already overflowed the broadcast
@@ -2265,7 +2269,10 @@ async fn run_thread(
     } else if backlog_truncated {
         // A limit hit (or a lag) leaves the projection incomplete with no
         // later lag to schedule a resync. Enter the paging-retry state so a
-        // later read recovers instead of staying truncated forever.
+        // later read recovers instead of staying truncated forever. Dropped
+        // events may include a settings broadcast; clear the cached mode so
+        // it cannot be presented as current.
+        cache.clear_thread_settings(&thread_id);
         cache.mark_incomplete(&thread_id);
         cache.set_state(
             &thread_id,
@@ -12133,6 +12140,67 @@ mod tests {
         );
     }
 
+    /// Gate regression: a lagged subscription can drop a peer's
+    /// `thread/settings/updated`; recovery must clear the cached mode fact so
+    /// a later read does not present the pre-change values as current.
+    #[tokio::test]
+    async fn a_lagged_subscription_clears_stale_thread_settings() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "a thread");
+        thread.approval_policy = Some(json!("on-request"));
+        thread.sandbox = Some(json!({ "type": "readOnly" }));
+        server.seed_thread(thread);
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+        let initial = Backend::thread_settings(&client, "thread-1", Some("/work/cola"))
+            .await
+            .expect("initial read")
+            .expect("settings");
+        assert_eq!(
+            initial
+                .field(ThreadSettingKind::ApprovalPolicy)
+                .and_then(|field| field.current.as_deref()),
+            Some("on-request")
+        );
+
+        // Another client changes the settings while the subscriber lags and
+        // the broadcast is dropped.
+        server.set_thread_settings(
+            "thread-1",
+            Some(json!("never")),
+            Some(json!({ "type": "dangerFullAccess" })),
+        );
+        let pages_before = server.turns_calls();
+        client.threads().simulate_lag(4);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.turns_calls() == pages_before || client.projections.thread_settings("thread-1").is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the lag resync did not clear the stale settings fact"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let after = Backend::thread_settings(&client, "thread-1", Some("/work/cola"))
+            .await
+            .expect("post-lag read")
+            .expect("settings");
+        for kind in [ThreadSettingKind::ApprovalPolicy, ThreadSettingKind::Sandbox] {
+            assert_eq!(
+                after.field(kind).and_then(|field| field.current.as_deref()),
+                None,
+                "a dropped broadcast must leave {kind:?} unknown, not stale"
+            );
+        }
+        assert_eq!(
+            crate::feishu::card::thread_settings::mode_line(Some(&after)),
+            None,
+            "the Session Card omits the mode line after a lag recovery"
+        );
+    }
+
     /// Gate regression: a detached idle thread's cache holds A, another client
     /// changes the server facts to B, and a detached settings read must not
     /// present A (or B) as current without resuming; `/card` therefore omits
@@ -12342,5 +12410,96 @@ mod tests {
             "the update must not fall back to a resume override: {:?}",
             server.call_log()
         );
+    }
+
+    fn experimental_update_surface() -> Surface {
+        let mut surface = Surface::pinned();
+        surface
+            .optional_client_requests
+            .insert(SETTINGS_UPDATE_METHOD.to_string());
+        surface
+    }
+
+    /// A `thread/settings/update` RPC that never answers is bounded by its own
+    /// timeout and fails with the method named.
+    #[tokio::test]
+    async fn an_unanswered_settings_update_times_out_by_name() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "a thread");
+        thread.approval_policy = Some(json!("on-request"));
+        thread.sandbox = Some(json!({ "type": "readOnly" }));
+        server.seed_thread(thread);
+        server.silence_next_settings_update();
+        let endpoint = Endpoint::parse(&url).expect("endpoint");
+        let client = CodexClient::connect(
+            &CodexOptions::new(endpoint),
+            &ExperimentalProbe(experimental_update_surface()),
+        )
+        .await
+        .expect("attach");
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+        server.clear_calls();
+
+        let error = Backend::update_thread_settings(
+            &client,
+            "thread-1",
+            &ThreadSettingsPatch {
+                approval_policy: Some("never".into()),
+                sandbox: None,
+            },
+            Some("/work/cola"),
+        )
+        .await
+        .expect_err("an unanswered update must time out");
+        let message = error.to_string();
+        assert!(message.contains(SETTINGS_UPDATE_METHOD), "{message}");
+        assert!(message.contains("timed out"), "{message}");
+        assert!(
+            !server.call_log().iter().any(|method| method == "thread/resume"),
+            "the timed-out update must not send a resume override: {:?}",
+            server.call_log()
+        );
+    }
+
+    /// An acknowledged update whose `thread/settings/updated` never arrives is
+    /// bounded by the confirmation timeout and fails with the method named.
+    #[tokio::test]
+    async fn an_unconfirmed_settings_update_times_out_by_name() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "a thread");
+        thread.approval_policy = Some(json!("on-request"));
+        thread.sandbox = Some(json!({ "type": "readOnly" }));
+        server.seed_thread(thread);
+        server.ack_next_settings_update_without_broadcast();
+        let endpoint = Endpoint::parse(&url).expect("endpoint");
+        let client = CodexClient::connect(
+            &CodexOptions::new(endpoint),
+            &ExperimentalProbe(experimental_update_surface()),
+        )
+        .await
+        .expect("attach");
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+        server.clear_calls();
+
+        let error = Backend::update_thread_settings(
+            &client,
+            "thread-1",
+            &ThreadSettingsPatch {
+                approval_policy: Some("never".into()),
+                sandbox: None,
+            },
+            Some("/work/cola"),
+        )
+        .await
+        .expect_err("an unconfirmed update must time out");
+        let message = error.to_string();
+        assert!(message.contains(SETTINGS_UPDATE_METHOD), "{message}");
+        assert!(
+            message.contains("no confirming thread/settings/updated"),
+            "{message}"
+        );
+        assert_eq!(server.settings_update_params().len(), 1);
     }
 }
