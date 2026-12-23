@@ -235,10 +235,11 @@ impl Surface {
         }
     }
 
-    /// Whether this server advertises `method` on either its stable or its
-    /// optional experimental surface.
-    pub(crate) fn has_client_request(&self, method: &str) -> bool {
-        self.client_requests.contains(method) || self.optional_client_requests.contains(method)
+    /// Whether this server advertises `method` on the stable surface or — only
+    /// when the connection opted in — its optional experimental surface.
+    pub(crate) fn supports_client_request(&self, method: &str, experimental_api: bool) -> bool {
+        self.client_requests.contains(method)
+            || (experimental_api && self.optional_client_requests.contains(method))
     }
 
     /// Whether the initialize handshake must opt into `experimentalApi` for
@@ -365,11 +366,6 @@ impl AutoProbe {
 
 #[async_trait]
 impl SurfaceProbe for AutoProbe {
-    async fn wants_experimental_api(&self) -> Result<bool> {
-        let probed = self.fetch_probed().await?;
-        Ok(!probed.version.is_pinned() && probed.surface.needs_experimental_api())
-    }
-
     async fn surface(&self, server: &ServerVersion) -> Result<Surface> {
         if server.is_pinned() {
             return Ok(Surface::pinned());
@@ -697,7 +693,7 @@ mod tests {
             "the optional settings mutation must not be required at construction"
         );
         assert!(
-            !Surface::pinned().has_client_request(SETTINGS_UPDATE_METHOD),
+            !Surface::pinned().supports_client_request(SETTINGS_UPDATE_METHOD, true),
             "the pinned public reference omits the experimental method"
         );
         assert!(
@@ -727,7 +723,8 @@ mod tests {
         let mut surface = Surface::from_generated_dir(stable.path()).expect("stable surface");
         assert!(!surface.needs_experimental_api());
         surface.absorb_experimental_dir(experimental.path());
-        assert!(surface.has_client_request(SETTINGS_UPDATE_METHOD));
+        assert!(!surface.supports_client_request(SETTINGS_UPDATE_METHOD, false));
+        assert!(surface.supports_client_request(SETTINGS_UPDATE_METHOD, true));
         assert!(surface.needs_experimental_api());
         assert!(
             surface.missing_required().is_empty(),

@@ -339,43 +339,15 @@ impl fmt::Debug for CodexClient {
 impl CodexClient {
     /// Connect, handshake, and verify the server's surface.
     pub(crate) async fn connect(options: &CodexOptions, probe: &dyn SurfaceProbe) -> Result<Self> {
-        let experimental_api = probe.wants_experimental_api().await?;
-        let connection = RpcConnection::open_with_proxy(
-            &options.endpoint,
-            options.timeout,
-            options.proxy_binary.as_deref(),
-        )
-        .await?;
-
-        let mut initialize_params = json!({
-            "clientInfo": {
-                "name": "cola",
-                "version": env!("CARGO_PKG_VERSION"),
-            }
+        // A probe hint is advisory: a probe that cannot run before the server's
+        // version is known (or whose binary vanished mid-life) must not block
+        // attach. The pinned path below never touches the binary.
+        let hint = probe.wants_experimental_api().await.unwrap_or_else(|error| {
+            tracing::debug!(%error, "surface probe experimental hint failed; keeping the stable handshake");
+            false
         });
-        if experimental_api {
-            initialize_params["capabilities"] = json!({ "experimentalApi": true });
-        }
-        let initialize = tokio::time::timeout(
-            options.timeout,
-            connection.request("initialize", initialize_params),
-        )
-        .await
-        .map_err(|_| CodexError::Timeout(options.timeout))??;
-
-        let user_agent = initialize
-            .get("userAgent")
-            .and_then(Value::as_str)
-            .filter(|user_agent| !user_agent.trim().is_empty())
-            .ok_or(CodexError::MissingUserAgent)?
-            .to_string();
-        let version = ServerVersion::parse(&user_agent)
-            .ok_or_else(|| CodexError::UnparseableUserAgent(user_agent.clone()))?;
-
-        // The protocol acknowledges the result before any further call; do it
-        // even when the contract check below is about to fail, so a rejecting
-        // server sees a well-formed client.
-        connection.notify("initialized", None).await?;
+        let (mut connection, mut initialize, mut user_agent, mut version) =
+            open_and_initialize(options, hint).await?;
 
         let surface = probe.surface(&version).await?;
         let missing = surface.missing_required();
@@ -386,9 +358,30 @@ impl CodexClient {
                 pinned: PINNED_VERSION.to_string(),
             });
         }
+
+        // The server's version is only known after the first initialize. A
+        // pinned server's surface has no optional settings method, so only a
+        // non-pinned server that actually advertises it gets a second handshake
+        // carrying `capabilities.experimentalApi`.
+        let mut experimental_api = hint;
+        if !experimental_api && !version.is_pinned() && surface.needs_experimental_api() {
+            let previous = version.parsed.clone();
+            drop(connection);
+            (connection, initialize, user_agent, version) = open_and_initialize(options, true).await?;
+            if version.parsed != previous {
+                return Err(CodexError::Probe(format!(
+                    "codex server version changed while enabling the experimental API: \
+                     {previous} -> {}",
+                    version.parsed
+                )));
+            }
+            experimental_api = true;
+        }
+
         let counts = surface.counts();
         let surface_source = probe.source();
-        let settings_update_available = surface.has_client_request(super::schema::SETTINGS_UPDATE_METHOD);
+        let settings_update_available =
+            surface.supports_client_request(super::schema::SETTINGS_UPDATE_METHOD, experimental_api);
         tracing::info!(
             version = %version,
             surface = %surface_source,
@@ -521,6 +514,49 @@ impl CodexClient {
     pub(crate) fn threads(&self) -> &Threads {
         &self.threads
     }
+}
+
+/// Dial one connection and complete `initialize` + `initialized`.
+async fn open_and_initialize(
+    options: &CodexOptions,
+    experimental_api: bool,
+) -> Result<(RpcConnection, Value, String, ServerVersion)> {
+    let connection = RpcConnection::open_with_proxy(
+        &options.endpoint,
+        options.timeout,
+        options.proxy_binary.as_deref(),
+    )
+    .await?;
+    let mut initialize_params = json!({
+        "clientInfo": {
+            "name": "cola",
+            "version": env!("CARGO_PKG_VERSION"),
+        }
+    });
+    if experimental_api {
+        initialize_params["capabilities"] = json!({ "experimentalApi": true });
+    }
+    let initialize = tokio::time::timeout(
+        options.timeout,
+        connection.request("initialize", initialize_params),
+    )
+    .await
+    .map_err(|_| CodexError::Timeout(options.timeout))??;
+
+    let user_agent = initialize
+        .get("userAgent")
+        .and_then(Value::as_str)
+        .filter(|user_agent| !user_agent.trim().is_empty())
+        .ok_or(CodexError::MissingUserAgent)?
+        .to_string();
+    let version = ServerVersion::parse(&user_agent)
+        .ok_or_else(|| CodexError::UnparseableUserAgent(user_agent.clone()))?;
+
+    // The protocol acknowledges the result before any further call; do it
+    // even when the contract check is about to fail, so a rejecting server
+    // sees a well-formed client.
+    connection.notify("initialized", None).await?;
+    Ok((connection, initialize, user_agent, version))
 }
 
 fn platform(initialize: &Value) -> String {
@@ -923,6 +959,153 @@ mod tests {
         CodexClient::connect(&CodexOptions::new(endpoint), &AutoProbe::new(&binary))
             .await
             .expect_err("a missing generated method fails construction")
+    }
+
+    /// ADR-0142 regression: a pinned server must not require the probe binary
+    /// before initialize. A missing managed binary used to turn attach into a
+    /// `CodexError::Probe`; the pin short-circuit keeps it a successful stable
+    /// handshake with no experimental capability.
+    #[tokio::test]
+    async fn a_pinned_server_attaches_without_spawning_the_probe_binary() {
+        let (server, endpoint) = server("codex-tui/0.166.0 (test)").await;
+        let client = CodexClient::connect(
+            &CodexOptions::new(endpoint),
+            &crate::codex::schema::AutoProbe::new("/nonexistent/codex"),
+        )
+        .await
+        .expect("a pinned server must not need the probe binary");
+        assert_eq!(client.server_info().version.to_string(), "0.166.0");
+        assert_eq!(server.initialize_params().len(), 1);
+        assert!(
+            server.initialize_params()[0].get("capabilities").is_none(),
+            "the pinned server gets no experimental handshake"
+        );
+        assert!(!client.settings_update_available());
+    }
+
+    /// A pinned server probed through a newer spawnable binary still means
+    /// pinned: the probe short-circuits, and initialize carries no
+    /// experimental capability.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pinned_server_never_receives_experimental_api_from_a_newer_binary() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let binary = newer_codex_with_optional_settings(directory.path());
+        let (server, endpoint) = server("codex-tui/0.166.0 (test)").await;
+        let client = CodexClient::connect(
+            &CodexOptions::new(endpoint),
+            &crate::codex::schema::AutoProbe::new(&binary),
+        )
+        .await
+        .expect("the pinned server attaches");
+        assert_eq!(server.initialize_params().len(), 1);
+        assert!(
+            server.initialize_params()[0].get("capabilities").is_none(),
+            "a pinned server must not receive experimentalApi: {:?}",
+            server.initialize_params()
+        );
+        assert!(!client.settings_update_available());
+    }
+
+    /// Production `AutoProbe` gating: a newer server whose experimental schema
+    /// carries the optional settings method learns the version first, then
+    /// re-handshakes with `experimentalApi` so the method is usable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_newer_server_with_the_optional_settings_surface_rehandshakes_experimental() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let binary = newer_codex_with_optional_settings(directory.path());
+        let (server, endpoint) = server("codex-tui/0.167.0 (test)").await;
+        let client = CodexClient::connect(
+            &CodexOptions::new(endpoint),
+            &crate::codex::schema::AutoProbe::new(&binary),
+        )
+        .await
+        .expect("the newer server attaches");
+        let params = server.initialize_params();
+        assert!(
+            params[0].get("capabilities").is_none(),
+            "the first handshake learns the version without opting in: {params:?}"
+        );
+        assert_eq!(
+            params.last().expect("re-handshake")["capabilities"]["experimentalApi"],
+            json!(true),
+            "the second handshake opts in only for a newer optional surface: {params:?}"
+        );
+        assert!(client.settings_update_available());
+    }
+
+    /// The probe hint is non-fatal: an unavailable hint keeps the stable
+    /// initialize instead of failing attach.
+    #[tokio::test]
+    async fn a_failing_probe_hint_falls_back_to_the_stable_handshake() {
+        struct HintErrorProbe;
+
+        #[async_trait]
+        impl SurfaceProbe for HintErrorProbe {
+            async fn wants_experimental_api(&self) -> Result<bool> {
+                Err(CodexError::Probe("hint probe unavailable".into()))
+            }
+
+            async fn surface(&self, _server: &ServerVersion) -> Result<Surface> {
+                Ok(Surface::pinned())
+            }
+
+            fn source(&self) -> String {
+                "failing hint fixture".to_string()
+            }
+        }
+
+        let (server, endpoint) = server("codex-tui/0.166.0 (test)").await;
+        CodexClient::connect(&CodexOptions::new(endpoint), &HintErrorProbe)
+            .await
+            .expect("a probe hint failure must not block attach");
+        assert_eq!(server.initialize_params().len(), 1);
+        assert!(server.initialize_params()[0].get("capabilities").is_none());
+    }
+
+    /// A fake codex binary that reports 0.167.0 and writes the pinned required
+    /// surface plus the optional settings method only under `--experimental`.
+    #[cfg(unix)]
+    fn newer_codex_with_optional_settings(directory: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::codex::schema::{SETTINGS_UPDATE_METHOD, Surface, write_generated_surface};
+        use crate::codex::test_server::shell_single_quote;
+
+        let pinned = Surface::pinned();
+        let stable_methods: Vec<&str> = pinned.client_requests.iter().map(String::as_str).collect();
+        let notifications: Vec<&str> = pinned.notifications.iter().map(String::as_str).collect();
+        let server_requests: Vec<&str> = pinned.server_requests.iter().map(String::as_str).collect();
+        let mut experimental_methods = stable_methods.clone();
+        experimental_methods.push(SETTINGS_UPDATE_METHOD);
+        let stable = directory.join("stable");
+        let experimental = directory.join("experimental");
+        std::fs::create_dir(&stable).expect("stable fixture");
+        std::fs::create_dir(&experimental).expect("experimental fixture");
+        write_generated_surface(&stable, &stable_methods, &notifications, &server_requests)
+            .expect("write stable surface");
+        write_generated_surface(
+            &experimental,
+            &experimental_methods,
+            &notifications,
+            &server_requests,
+        )
+        .expect("write experimental surface");
+        let binary = directory.join("codex");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex-cli 0.167.0\"; exit 0; fi\n\
+                 if [ \"$5\" = \"--experimental\" ]; then cp {}/*.json \"$4\"/; else cp {}/*.json \"$4\"/; fi\n",
+                shell_single_quote(&experimental.display().to_string()),
+                shell_single_quote(&stable.display().to_string()),
+            ),
+        )
+        .expect("write fake codex");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake codex executable");
+        binary
     }
 
     /// Live: `initialize` + `initialized` against a real daemon, twice.
