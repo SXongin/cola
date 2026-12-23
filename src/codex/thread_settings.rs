@@ -48,12 +48,27 @@ pub(crate) struct ObservedThreadSettings {
 }
 
 impl ObservedThreadSettings {
-    /// Decode the `threadSettings` object of a `thread/settings/updated`
-    /// broadcast. The broadcast calls the sandbox field `sandboxPolicy`.
-    pub(crate) fn from_notification(settings: &Value) -> Self {
+    /// Merge a newer `thread/settings/updated` broadcast into this fact.
+    ///
+    /// Only setting fields the notification **carries** replace the held
+    /// value: a model-only broadcast (no `approvalPolicy` / `sandboxPolicy`
+    /// keys) preserves both settings. A field carried as null or with an
+    /// unrecognised value is reported unknown (`None`), never silently kept as
+    /// a stale known value.
+    pub(crate) fn merge_notification(&self, settings: &Value) -> Self {
         Self {
-            approval_policy: decode_approval_policy(settings.get("approvalPolicy")),
-            sandbox: decode_sandbox(settings.get("sandboxPolicy").or_else(|| settings.get("sandbox"))),
+            approval_policy: if settings.get("approvalPolicy").is_some() {
+                decode_approval_policy(settings.get("approvalPolicy"))
+            } else {
+                self.approval_policy
+            },
+            sandbox: if settings.get("sandboxPolicy").is_some() {
+                decode_sandbox(settings.get("sandboxPolicy"))
+            } else if settings.get("sandbox").is_some() {
+                decode_sandbox(settings.get("sandbox"))
+            } else {
+                self.sandbox
+            },
         }
     }
 

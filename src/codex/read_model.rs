@@ -473,11 +473,11 @@ impl ThreadProjection {
                 let Some(settings) = params.get("threadSettings") else {
                     return false;
                 };
-                self.observe_thread_settings_at(
-                    ObservedThreadSettings::from_notification(settings),
-                    seq,
-                    false,
-                );
+                let merged = self
+                    .thread_settings()
+                    .unwrap_or_default()
+                    .merge_notification(settings);
+                self.observe_thread_settings_at(merged, seq, false);
                 true
             }
             _ => false,
@@ -5901,21 +5901,48 @@ mod tests {
             }),
             "the later sequence wins"
         );
-        assert!(projection.apply_at(12, SETTINGS_UPDATED, &update(None, None)));
+        // A model-only broadcast (neither setting key carried) preserves the
+        // known settings instead of replacing them with unknown defaults.
+        assert!(projection.apply_at(
+            12,
+            SETTINGS_UPDATED,
+            &json!({
+                "threadId": "thread-1",
+                "threadSettings": { "model": "gpt-5", "modelProvider": "openai" },
+            }),
+        ));
+        assert_eq!(
+            projection.thread_settings(),
+            Some(ObservedThreadSettings {
+                approval_policy: Some("never"),
+                sandbox: Some("danger-full-access"),
+            }),
+            "a model-only settings broadcast preserves the known mode"
+        );
+        // A field carried as null or with an unrecognised value becomes
+        // unknown; the other absent field still preserves its value.
+        assert!(projection.apply_at(
+            13,
+            SETTINGS_UPDATED,
+            &json!({
+                "threadId": "thread-1",
+                "threadSettings": { "approvalPolicy": null, "sandboxPolicy": "future-mode" },
+            }),
+        ));
         assert_eq!(
             projection.thread_settings(),
             Some(ObservedThreadSettings::default()),
-            "missing fields stay unknown, never fabricated"
+            "explicit null and unrecognised values stay unknown"
         );
 
         // A history resync does not carry settings: clear any cached fact so a
         // dropped settings broadcast cannot remain current after recovery.
         assert!(projection.apply_at(
-            13,
+            14,
             SETTINGS_UPDATED,
             &update(Some("never"), Some(json!({ "type": "dangerFullAccess" }))),
         ));
-        projection.resync(&[], 14);
+        projection.resync(&[], 15);
         assert_eq!(
             projection.thread_settings(),
             None,
