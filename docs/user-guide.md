@@ -326,6 +326,7 @@ kind = "codex"                   # required: opencode | codex
 # sandbox = "danger-full-access" # optional new-thread default: read-only | workspace-write | danger-full-access
 # approval_policy = "on-request" # optional new-thread default: untrusted | on-request | never
 # reasoning_summary = "auto"     # optional new-thread default: auto | concise | detailed | none
+# computer_use = false           # optional Windows-only capability opt-in (default off)
 
 [bridge]
 default_client = "ada"           # which Agent Client is active (default: "default")
@@ -399,6 +400,32 @@ default_client = "ada"           # which Agent Client is active (default: "defau
   default**: sent only on `thread/start` for threads cola creates, while an
   adopted or re-attached thread keeps its own setting. `cola config show` prints
   it only when the file spells it.
+- **`computer_use` (codex only, default `false`)** — opt-in Windows Computer
+  Use capability. When enabled, cola resolves an installed ChatGPT Desktop
+  runtime deterministically (the WindowsApps package layout
+  `app/resources/cua_node` + `app/resources/codex.exe` + bundled
+  `unified-computer-use` plugin metadata first, then a matching
+  Desktop-launched cache `runtime + .mcp.json`) and plans a sanitized
+  `mcp_servers.cua_repl` override for newly created cola threads only: command
+  `<runtime>/bin/node_repl.exe`, args `["--require-browser-access",
+  "--disable-sandbox"]`, the active `CODEX_HOME` and the resolved bundle as
+  `CODEX_CLI_PATH`, plus the validated minimal env (`NODE_REPL_NODE_PATH`,
+  `NODE_REPL_NODE_MODULE_DIRS`, `NODE_REPL_TRUSTED_CODE_PATHS`,
+  `NODE_REPL_TRUSTED_SERVICES`, `NODE_REPL_JS_BANNER`,
+  `CUA_REPL_ENABLED_SURFACES=computer`, `NODE_REPL_UNTRUSTED_ENV_ALLOWLIST`,
+  `NODE_REPL_LAZY_TRUSTED_WORKER=0`). cola never copies Desktop's per-launch
+  environment, pipes or per-thread overrides (`SKY_CUA_NATIVE_PIPE*`,
+  `BROWSER_USE_ACCESS_*`, `artifact_session`, `features.*`, `node_repl`,
+  `codex_app`); model-facing instruction fields from a matching cache are used
+  when available, otherwise the package-only minimal fallback is marked.
+  `--disable-sandbox` is scoped only to the `cua_repl` server so the helper can
+  self-spawn native apps; the Desktop helper-pipe alternative is not
+  implemented. The current scope is Windows only and excludes the in-app
+  browser and `artifact_session`; on other platforms or with a missing/stale
+  runtime the option never blocks chat and diagnostics name the checked path.
+  `cola config show` prints it only when the file spells it. On a fresh
+  `CODEX_HOME` the helper may write the standard
+  `notify = [<runtime>, "turn-ended"]` entry into `$CODEX_HOME/config.toml`.
 - **A full-access default for your other clients is Codex's config, not cola's.**
   If your own TUI/VSCode threads should also default to full access, set
   `default_permissions = ":danger-full-access"` in the `~/.codex/config.toml` of
@@ -1134,7 +1161,17 @@ there is nothing to attach. For a Codex client doctor also checks the runtime
 paths referenced by `mcp_servers.node_repl.command` in `config.toml` and by
 plugin `.mcp.json` commands; a missing path is a warning naming the stale path
 and the remedy (open and restart ChatGPT Desktop once so it refreshes
-runtime/config/plugins). `cola doctor --json` emits its checks and local
+runtime/config/plugins). For an active Codex client, `cola doctor` also reports a
+`Codex Computer Use` row with the resolved runtime/bundle path and version,
+enabled/disabled/unsupported state, and whether model-facing instructions come
+from a matching Desktop cache (`desktop-cache-rich`) or the package-only minimal
+fallback (`package-only-minimal`). Disabled with a runtime present is
+informational; enabled with a missing/stale path is a named failure that
+includes the checked path and a repair/reinstall/restart-Desktop remedy. On a
+fresh `CODEX_HOME` the helper may add `notify = [<runtime>, "turn-ended"]` to
+`config.toml`; cola neither vendors nor downloads the runtime or plugin, and
+non-Windows hosts are reported unsupported rather than failing default chats.
+`cola doctor --json` emits its checks and local
 Agent Client verdict as JSON. If the token's elevation cannot be read at all, doctor
 warns rather than passing, runs only the read-only diagnosis, and skips the
 real-turn probe so no provider spend can occur.

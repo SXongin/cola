@@ -240,6 +240,7 @@ kind = "codex"                   # 必填：opencode | codex
 # sandbox = "danger-full-access" # 可选的新线程默认值：read-only | workspace-write | danger-full-access
 # approval_policy = "on-request" # 可选的新线程默认值：untrusted | on-request | never
 # reasoning_summary = "auto"     # 可选的新线程默认值：auto | concise | detailed | none
+# computer_use = false           # 可选，仅 Windows 的能力开关（默认关闭）
 
 [bridge]
 default_client = "ada"           # 哪个 Agent Client 处于活动状态（默认 "default"）
@@ -301,6 +302,29 @@ default_client = "ada"           # 哪个 Agent Client 处于活动状态（默�
   token）。和沙箱那一对一样，它是**新线程默认值**：只在 cola 创建线程时通过
   `thread/start` 发送，被接管或重新附加的线程保留自己的设置。只有文件里显式
   写了它，`cola config show` 才会打印。
+- **`computer_use`（仅 codex，默认 `false`）** —— 可选的 Windows Computer Use
+  能力开关。启用后，cola 会确定性地解析已安装的 ChatGPT Desktop runtime
+  （优先 WindowsApps 安装包布局 `app/resources/cua_node` +
+  `app/resources/codex.exe` + 内置 `unified-computer-use` 插件元数据；否则回退
+  到匹配的 Desktop 启动缓存 `runtime + .mcp.json`），并只为新建的 cola 线程
+  规划一份脱敏的 `mcp_servers.cua_repl` 覆盖：command
+  `<runtime>/bin/node_repl.exe`，args `["--require-browser-access",
+  "--disable-sandbox"]`，活动 `CODEX_HOME` 与解析出的 bundle 作为
+  `CODEX_CLI_PATH`，再加上校验过的最小环境变量（`NODE_REPL_NODE_PATH`、
+  `NODE_REPL_NODE_MODULE_DIRS`、`NODE_REPL_TRUSTED_CODE_PATHS`、
+  `NODE_REPL_TRUSTED_SERVICES`、`NODE_REPL_JS_BANNER`、
+  `CUA_REPL_ENABLED_SURFACES=computer`、`NODE_REPL_UNTRUSTED_ENV_ALLOWLIST`、
+  `NODE_REPL_LAZY_TRUSTED_WORKER=0`）。cola 绝不复制 Desktop 的启动前环境、
+  管道或线程级覆盖（`SKY_CUA_NATIVE_PIPE*`、`BROWSER_USE_ACCESS_*`、
+  `artifact_session`、`features.*`、`node_repl`、`codex_app`）；匹配缓存里
+  的模型可见说明字段可用时会使用，否则标记为仅安装包的最小回退。
+  `--disable-sandbox` 只作用于 `cua_repl` 这一个服务，使 helper 能自行启动
+  原生应用；Desktop 的 helper 管道方案未实现。当前范围仅 Windows，不包含
+  内置浏览器与 `artifact_session`；其他平台或 runtime 缺失/失效时该选项不会
+  阻塞聊天，诊断会点名检查过的路径。只有文件里显式写了它，`cola config show`
+  才会打印。在全新的 `CODEX_HOME` 上，helper 可能向
+  `$CODEX_HOME/config.toml` 写入标准的
+  `notify = [<runtime>, "turn-ended"]` 条目。
 - **给其他客户端一个全放行默认值是 Codex 自己的配置，不是 cola 的事。** 如果
   你自己的 TUI/VSCode 线程也应默认全放行，请在守护进程所用 `$CODEX_HOME` 的
   `~/.codex/config.toml` 中设置 `default_permissions = ":danger-full-access"`，
@@ -910,6 +934,14 @@ cola 总是追加写入日志文件——默认 `~/.cola/cola.log`（不含 ANSI
 Codex 客户端下 doctor 还会检查 `config.toml` 的 `mcp_servers.node_repl.command`
 与插件 `.mcp.json` 中引用的 command 路径；失效路径以警告报告，点名失效路径并
 给出修复建议（打开并重启一次 ChatGPT Desktop 以刷新 runtime/config/plugins）。
+当活动客户端是 Codex 时，`cola doctor` 还会报告 `Codex Computer Use` 行，给出
+解析到的 runtime/bundle 路径与版本、已启用/未启用/不受支持状态，以及模型可见
+说明来自匹配的 Desktop 缓存（`desktop-cache-rich`）还是仅安装包的最小回退
+（`package-only-minimal`）。未启用但存在 runtime 是信息项；已启用但路径
+缺失/失效是具名失败，包含检查过的路径以及修复/重装/重启 Desktop 的建议。在
+全新的 `CODEX_HOME` 上，helper 可能向 `config.toml` 添加
+`notify = [<runtime>, "turn-ended"]`；cola 既不内置也不下载 runtime 或插件，
+非 Windows 主机报告为不受支持，而不是让默认聊天失败。
 `cola doctor --json` 会把检查与本地 Agent 客户端结论输出为 JSON。如果完全无法读取令牌
 的提升状态，doctor 会给出警告而不是通过，只运行只读诊断，并跳过真实回合
 探测，因此不会产生 provider 费用。
