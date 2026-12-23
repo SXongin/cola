@@ -13,6 +13,9 @@
 > **Amended by ADR-0139**: Codex installation profiles are explicit and binary
 > selection is deterministic — Desktop-only uses the Desktop-bundled runtime,
 > CLI-only omits Desktop supervision, and dual installs report version drift.
+> **Amended by ADR-0142**: peer attachment on Codex is a per-surface sync
+> contract, not symmetric mirroring — thread settings, capability provisioning,
+> and client attachment have separate owners and no adopt-time override.
 > The body below is the historical record and is not rewritten; this banner is
 > authoritative (convention: #1065).
 
