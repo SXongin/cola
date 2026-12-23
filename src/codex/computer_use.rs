@@ -265,7 +265,12 @@ pub(crate) fn discover(
         };
     }
     match package_provider(desktop) {
-        Ok(provider) => ProviderDiscovery::Available(Box::new(provider)),
+        Ok(mut provider) => {
+            if let Ok(cache) = cache_provider(codex_home, desktop) {
+                provider.merge_cache_model_facing(cache);
+            }
+            ProviderDiscovery::Available(Box::new(provider))
+        }
         Err(package_error) => match cache_provider(codex_home, desktop) {
             Ok(provider) => ProviderDiscovery::Available(Box::new(provider)),
             Err(cache_error) => {
@@ -275,6 +280,17 @@ pub(crate) fn discover(
                 ProviderDiscovery::Unavailable(if prefer_cache { cache_error } else { package_error })
             }
         },
+    }
+}
+
+impl ComputerUseProvider {
+    /// Keep the package's runtime, command, bundle and plugin metadata, but
+    /// borrow the matching cache entry's sanitized model-facing fields.
+    fn merge_cache_model_facing(&mut self, cache: ComputerUseProvider) {
+        self.cache_entry = cache.cache_entry;
+        self.instructions = InstructionSource::DesktopCache;
+        self.model_env = cache.model_env;
+        self.model_fields = cache.model_fields;
     }
 }
 
@@ -299,7 +315,11 @@ pub(crate) fn build_plan(provider: &ComputerUseProvider, codex_home: &Path) -> P
     ProvisioningPlan {
         provider: provider.clone(),
         instructions: provider.instructions,
-        command: provider.node_repl.display().to_string(),
+        command: provider
+            .runtime_root
+            .join(RUNTIME_EXECUTABLE)
+            .display()
+            .to_string(),
         args: vec![REQUIRED_ARG_BROWSER.to_string(), REQUIRED_ARG_SANDBOX.to_string()],
         env,
         model_fields,
@@ -481,15 +501,7 @@ fn cache_provider(
                 format!("插件缓存缺少 `mcpServers.{SERVER_NAME}.command`"),
             )
         })?;
-    let node_repl = PathBuf::from(command);
-    if !node_repl.is_file() {
-        return Err(unavailable(
-            UnavailableKind::CacheRuntimeMissing,
-            node_repl,
-            "Desktop 插件缓存引用的 cua_repl runtime 不存在".to_string(),
-        ));
-    }
-    let runtime_root = runtime_root_for_command(&node_repl);
+    let (runtime_root, node_repl) = cache_command_runtime(command)?;
     let env = string_env(server.get("env"));
     let node = env
         .get("NODE_REPL_NODE_PATH")
@@ -568,17 +580,74 @@ fn resolve_node(runtime_root: &Path) -> Option<PathBuf> {
     .find(|path| path.is_file())
 }
 
-fn runtime_root_for_command(command: &Path) -> PathBuf {
-    let Some(parent) = command.parent() else {
-        return command.to_path_buf();
+fn cache_command_runtime(command: &str) -> Result<(PathBuf, PathBuf), ProviderUnavailable> {
+    let command = PathBuf::from(command);
+    let Some(runtime_root) = cache_runtime_root(&command) else {
+        return Err(unavailable(
+            UnavailableKind::CacheEntryInvalid,
+            command,
+            "插件缓存 `mcpServers.cua_repl.command` 必须为 `<runtime>/bin/node_repl.exe`".to_string(),
+        ));
     };
-    if parent
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
-    {
-        return parent.parent().unwrap_or(parent).to_path_buf();
+    let node_repl = runtime_root.join(RUNTIME_EXECUTABLE);
+    if !node_repl.is_file() {
+        return Err(unavailable(
+            UnavailableKind::CacheRuntimeMissing,
+            node_repl,
+            "Desktop 插件缓存引用的 cua_repl runtime 不存在".to_string(),
+        ));
     }
-    parent.to_path_buf()
+    Ok((runtime_root, node_repl))
+}
+
+/// A cache command must literally be `<runtime>/bin/node_repl.exe`.
+/// Normalize `.`/`..` components and compare Windows-path names
+/// case-insensitively, so an existing-but-wrong executable is never
+/// accepted as the runtime.
+fn cache_runtime_root(command: &Path) -> Option<PathBuf> {
+    let normalized = normalize_path(command);
+    let parent = normalized.parent()?;
+    let expected_name = Path::new(RUNTIME_EXECUTABLE);
+    let expected_file = expected_name.file_name()?;
+    let expected_bin = expected_name.parent()?.file_name()?;
+    let file_name = normalized.file_name()?;
+    let parent_name = parent.file_name()?;
+    if !file_name.eq_ignore_ascii_case(expected_file) || !parent_name.eq_ignore_ascii_case(expected_bin) {
+        return None;
+    }
+    let runtime_root = parent.parent()?;
+    (!runtime_root.as_os_str().is_empty()).then(|| runtime_root.to_path_buf())
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if has_normal {
+                    normalized.pop();
+                    has_normal = matches!(normalized.components().next_back(), Some(Component::Normal(_)));
+                } else if !matches!(
+                    normalized.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                normalized.push(component.as_os_str());
+                has_normal = false;
+            }
+            Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+                has_normal = true;
+            }
+        }
+    }
+    normalized
 }
 
 fn string_env(value: Option<&Value>) -> BTreeMap<String, String> {

@@ -5250,6 +5250,10 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
         }
 
         fn cache(home: &Path) -> (PathBuf, PathBuf) {
+            cache_with_command(home, None)
+        }
+
+        fn cache_with_command(home: &Path, command: Option<&Path>) -> (PathBuf, PathBuf) {
             let runtime = home.join("desktop-runtime/cua_node");
             write(&runtime.join("bin/node_repl.exe"), "fixture");
             write(&runtime.join("bin/node.exe"), "fixture");
@@ -5258,10 +5262,13 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
                 r#"{"version":"cached-runtime-version"}"#,
             );
             let entry = home.join("plugins/cache/openai-bundled/unified-computer-use/26.1215.41732");
+            let command = command
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| runtime.join("bin/node_repl.exe"));
             let mcp = serde_json::json!({
                 "mcpServers": {
                     "cua_repl": {
-                        "command": runtime.join("bin/node_repl.exe").display().to_string(),
+                        "command": command.display().to_string(),
                         "args": ["--require-browser-access"],
                         "instructions": "Server-level CUA instructions",
                         "env": {
@@ -5303,19 +5310,147 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let (location, runtime, bundle) = package(root.path());
             let expected_bundle = bundle.clone();
             let desktop = desktop(location, &bundle);
-            let _cache = cache(&home);
+            let (cache_runtime, cache_entry) = cache(&home);
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopPackage);
+            assert_eq!(provider.runtime_root, runtime);
+            assert_ne!(provider.runtime_root, cache_runtime);
+            assert_eq!(provider.node_repl, runtime.join("bin/node_repl.exe"));
+            assert_eq!(provider.codex_bundle, expected_bundle);
+            assert_eq!(provider.runtime_version.as_deref(), Some("0aae13209fef2fdd"));
+            assert_eq!(provider.bundle_version.as_deref(), Some("0.179.0"));
+            assert_eq!(provider.plugin_version.as_deref(), Some("26.1215.41732"));
+            assert_eq!(provider.instructions, InstructionSource::DesktopCache);
+            assert_eq!(provider.cache_entry, Some(cache_entry));
+            assert_eq!(
+                provider
+                    .model_env
+                    .get("NODE_REPL_TOOL_OVERRIDES")
+                    .map(String::as_str),
+                Some("{\"cua\":\"override\"}")
+            );
+            assert_eq!(
+                provider
+                    .model_env
+                    .get("CUA_REPL_INSTRUCTIONS")
+                    .map(String::as_str),
+                Some("Use CUA instructions")
+            );
+            assert_eq!(
+                provider
+                    .model_env
+                    .get("CUA_REPL_APP_CONFIRMATION")
+                    .map(String::as_str),
+                Some("Confirm app access")
+            );
+            assert_eq!(
+                provider.model_fields.get("instructions").map(String::as_str),
+                Some("Server-level CUA instructions")
+            );
+            assert!(!provider.model_env.contains_key("SKY_CUA_NATIVE_PIPE"));
+            let plan = build_plan(&provider, &home);
+            assert_eq!(plan.instructions, InstructionSource::DesktopCache);
+            assert_eq!(
+                plan.command,
+                runtime.join("bin/node_repl.exe").display().to_string()
+            );
+            assert_eq!(
+                plan.env.get("CUA_REPL_INSTRUCTIONS").map(String::as_str),
+                Some("Use CUA instructions")
+            );
+            assert_eq!(
+                plan.config()["mcp_servers"]["cua_repl"]["instructions"],
+                "Server-level CUA instructions"
+            );
+        }
+
+        #[test]
+        fn computer_use_discovery_marks_package_only_minimal_without_matching_cache() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, runtime, bundle) = package(root.path());
+            let desktop = desktop(location, &bundle);
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopPackage);
+            assert_eq!(provider.runtime_root, runtime);
+            assert_eq!(provider.instructions, InstructionSource::PackageOnlyMinimal);
+            assert_eq!(provider.cache_entry, None);
+            assert!(provider.model_env.is_empty());
+            assert!(provider.model_fields.is_empty());
+        }
+
+        #[test]
+        fn computer_use_discovery_rejects_wrong_existing_cache_command_with_package_fallback() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, runtime, bundle) = package(root.path());
+            let desktop = desktop(location, &bundle);
+            let wrong = home.join("desktop-runtime/cua_node/bin/node.exe");
+            let (_cache_runtime, _cache_entry) = cache_with_command(&home, Some(&wrong));
 
             let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
 
             assert_eq!(provider.source, ProviderSource::DesktopPackage);
             assert_eq!(provider.runtime_root, runtime);
             assert_eq!(provider.node_repl, runtime.join("bin/node_repl.exe"));
-            assert_eq!(provider.codex_bundle, expected_bundle);
-            assert_eq!(provider.runtime_version.as_deref(), Some("0aae13209fef2fdd"));
-            assert_eq!(provider.bundle_version.as_deref(), Some("0.179.0"));
-            assert_eq!(provider.plugin_version.as_deref(), Some("26.1215.41732"));
             assert_eq!(provider.instructions, InstructionSource::PackageOnlyMinimal);
             assert_eq!(provider.cache_entry, None);
+            assert!(provider.model_env.is_empty());
+            assert!(provider.model_fields.is_empty());
+            let plan = build_plan(&provider, &home);
+            assert_eq!(
+                plan.command,
+                runtime.join("bin/node_repl.exe").display().to_string()
+            );
+            assert_ne!(plan.command, wrong.display().to_string());
+        }
+
+        #[test]
+        fn computer_use_discovery_names_invalid_cache_command_when_package_unavailable() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let wrong = home.join("desktop-runtime/cua_node/bin/node.exe");
+            let (_cache_runtime, _cache_entry) = cache_with_command(&home, Some(&wrong));
+            let desktop = DesktopInstallation::default();
+
+            let ProviderDiscovery::Unavailable(error) =
+                discover(ComputerUsePlatform::Windows, &home, &desktop)
+            else {
+                panic!("an existing-but-wrong cache command must be unavailable");
+            };
+            assert_eq!(error.kind, UnavailableKind::CacheEntryInvalid);
+            assert_eq!(error.path, wrong);
+            let rendered = error.to_string();
+            assert!(rendered.contains("cache-entry-invalid"), "{rendered}");
+            assert!(rendered.contains(&wrong.display().to_string()), "{rendered}");
+        }
+
+        #[test]
+        fn computer_use_discovery_accepts_expected_cache_command_when_package_unavailable() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (runtime, cache_entry) = cache(&home);
+            let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
+            let bundle = location.join("app/resources/codex.exe");
+            write(&bundle, "fixture");
+            let desktop = desktop(location, &bundle);
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopCache);
+            assert_eq!(provider.runtime_root, runtime);
+            assert_eq!(provider.node_repl, runtime.join("bin/node_repl.exe"));
+            assert_eq!(provider.cache_entry, Some(cache_entry));
+            assert_eq!(provider.instructions, InstructionSource::DesktopCache);
+            let plan = build_plan(&provider, &home);
+            assert_eq!(
+                plan.command,
+                runtime.join("bin/node_repl.exe").display().to_string()
+            );
         }
 
         #[test]
