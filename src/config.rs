@@ -1059,6 +1059,19 @@ pub enum ThreadOrigin {
     Unknown,
 }
 
+/// Read `origin` fail-soft: a missing value defaults to [`ThreadOrigin::Unknown`]
+/// and an unrecognized or non-string value (a mapping written by a newer build,
+/// or a hand-edited legacy file) also resolves to `Unknown`, never `ColaCreated`.
+/// The rest of [`SessionEntry`] stays strictly parsed, so a corrupt field still
+/// fails open instead of being guessed.
+fn deserialize_thread_origin<'de, D>(deserializer: D) -> Result<ThreadOrigin, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEntry {
     /// The Agent Client this Session belongs to (ADR-0091). Defaults to
@@ -1071,7 +1084,7 @@ pub struct SessionEntry {
     pub directory: String,
     /// Durable Thread Origin (ADR-0142, #1474); a mapping written before the
     /// field existed reads as [`ThreadOrigin::Unknown`], never `ColaCreated`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_thread_origin")]
     pub origin: ThreadOrigin,
     /// Per-session agent override set by `/agent`, sent as a per-prompt
     /// `PromptInput.agent` on the next message. Persisted so it survives a cola

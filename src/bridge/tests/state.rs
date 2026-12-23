@@ -364,6 +364,143 @@ fn a_version_one_mapping_loads_entries_as_unknown_and_rewrites_current() {
     );
 }
 
+#[test]
+fn a_version_one_mapping_with_unrecognized_origin_loads_unknown_and_keeps_every_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.json");
+    let fixture = r#"{
+      "version": 1,
+      "entries": [
+        {
+          "client_id": "default",
+          "thread_key": { "chat_id": "chat_1", "thread_id": "chat_1" },
+          "session_id": "ses_future",
+          "directory": "/work/future",
+          "origin": "future_value",
+          "agent": "build",
+          "model": "provider/model",
+          "auto_accept": true
+        },
+        {
+          "client_id": "default",
+          "thread_key": { "chat_id": "chat_2", "thread_id": "chat_2" },
+          "session_id": "ses_numeric",
+          "directory": "/work/numeric",
+          "origin": 7
+        },
+        {
+          "client_id": "default",
+          "thread_key": { "chat_id": "chat_3", "thread_id": "chat_3" },
+          "session_id": "ses_null",
+          "directory": "/work/null",
+          "origin": null
+        }
+      ],
+      "pending": []
+    }"#;
+    std::fs::write(&path, fixture).unwrap();
+
+    let store = SessionStore::for_client(path.clone(), DEFAULT_CLIENT_ID).unwrap();
+    let future = store.get_active(&key("chat_1")).expect("the future-origin entry");
+    assert_eq!(future.session_id, "ses_future");
+    assert_eq!(future.directory, "/work/future");
+    assert_eq!(future.origin, ThreadOrigin::Unknown);
+    assert_eq!(
+        future.agent.as_deref(),
+        Some("build"),
+        "other entry fields survive"
+    );
+    assert_eq!(future.model.as_deref(), Some("provider/model"));
+    assert!(future.auto_accept);
+    for (chat, session, directory) in [
+        ("chat_2", "ses_numeric", "/work/numeric"),
+        ("chat_3", "ses_null", "/work/null"),
+    ] {
+        let entry = store.get_active(&key(chat)).expect("the migrated entry");
+        assert_eq!(entry.session_id, session);
+        assert_eq!(entry.directory, directory);
+        assert_eq!(
+            entry.origin,
+            ThreadOrigin::Unknown,
+            "an unrecognized or non-string origin is never guessed cola-created"
+        );
+    }
+
+    let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(raw["version"], SESSIONS_FORMAT_VERSION);
+    let entries = raw["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3, "no mapping is dropped by the migration");
+    for entry in entries {
+        assert_eq!(entry["origin"], "unknown");
+    }
+    let future_raw = entries
+        .iter()
+        .find(|entry| entry["session_id"] == "ses_future")
+        .expect("the future-origin mapping is rewritten");
+    assert_eq!(future_raw["thread_key"]["chat_id"], "chat_1");
+    assert_eq!(future_raw["thread_key"]["thread_id"], "chat_1");
+    assert_eq!(future_raw["directory"], "/work/future");
+    assert_eq!(future_raw["agent"], "build");
+    assert_eq!(future_raw["model"], "provider/model");
+    assert_eq!(future_raw["auto_accept"], true);
+
+    let reloaded = SessionStore::for_client(path, DEFAULT_CLIENT_ID).unwrap();
+    assert_eq!(
+        reloaded.writes(),
+        0,
+        "the migrated mapping is not rewritten again"
+    );
+}
+
+#[test]
+fn a_current_format_mapping_with_unrecognized_origin_keeps_the_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.json");
+    let fixture = format!(
+        r#"{{
+          "version": {SESSIONS_FORMAT_VERSION},
+          "entries": [
+            {{
+              "client_id": "default",
+              "thread_key": {{ "chat_id": "chat_1", "thread_id": "chat_1" }},
+              "session_id": "ses_future",
+              "directory": "/work/future",
+              "origin": "future_value"
+            }},
+            {{
+              "client_id": "default",
+              "thread_key": {{ "chat_id": "chat_2", "thread_id": "chat_2" }},
+              "session_id": "ses_created",
+              "directory": "/work/created",
+              "origin": "cola_created"
+            }}
+          ],
+          "pending": []
+        }}"#
+    );
+    std::fs::write(&path, fixture).unwrap();
+
+    let store = SessionStore::for_client(path.clone(), DEFAULT_CLIENT_ID).unwrap();
+    let future = store
+        .get_active(&key("chat_1"))
+        .expect("the future-origin mapping");
+    assert_eq!(future.session_id, "ses_future");
+    assert_eq!(future.directory, "/work/future");
+    assert_eq!(future.origin, ThreadOrigin::Unknown);
+    let created = store
+        .get_active(&key("chat_2"))
+        .expect("the known-origin mapping");
+    assert_eq!(created.session_id, "ses_created");
+    assert_eq!(created.origin, ThreadOrigin::ColaCreated);
+
+    let reloaded = SessionStore::for_client(path, DEFAULT_CLIENT_ID).unwrap();
+    assert_eq!(
+        reloaded.writes(),
+        0,
+        "a current-version mapping is not wiped or rewritten"
+    );
+}
+
 #[tokio::test]
 async fn creation_records_cola_created_origin_after_reload() {
     use crate::bridge::test_support::{
