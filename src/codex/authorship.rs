@@ -14,7 +14,7 @@
 //!
 //! ```json
 //! {
-//!   "version": 1,
+//!   "version": 2,
 //!   "turns":   { "<client id>": { "<thread id>": ["turn-1"] } },
 //!   "pending": { "<client id>": { "<thread id>": [
 //!       { "id": "msg_cola_…", "at_ms": 1700000000000 }
@@ -122,7 +122,7 @@ pub(crate) const PENDING_ID_TTL_MS: i64 = 60 * 60 * 1000;
 #[cfg(test)]
 pub(crate) const PENDING_ID_TTL_MS: i64 = 2_000;
 
-/// The version-1 (ADR-0091) file.
+/// The versioned (ADR-0091) file.
 #[derive(Debug, Serialize, Deserialize)]
 struct AuthorshipFile {
     /// A version-0 body is the shape this file had before it was ever written

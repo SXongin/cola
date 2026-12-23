@@ -1299,6 +1299,8 @@ async fn restart_withdraws_an_unbacked_card_then_auto_accepts_through_the_fresh_
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -1534,6 +1536,8 @@ async fn restart_withdraws_a_recovered_card_then_retries_an_unknown_auto_accept(
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;

@@ -145,6 +145,8 @@ async fn topic_message_isolates_session_from_lobby() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -163,6 +165,8 @@ async fn topic_message_isolates_session_from_lobby() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -247,6 +251,8 @@ async fn p2p_topic_isolated_from_p2p_top_level() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -265,6 +271,8 @@ async fn p2p_topic_isolated_from_p2p_top_level() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -337,6 +345,8 @@ async fn stale_session_mapping_is_recreated_on_404() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -355,6 +365,8 @@ async fn stale_session_mapping_is_recreated_on_404() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -447,6 +459,8 @@ async fn stale_session_recreate_continue_button_names_the_fresh_session() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -519,6 +533,8 @@ async fn stale_topic_recreate_preserves_creation_messages() {
             topic_anchor: Some("om_seed".into()),
             topic_root: Some("om_root_cmd".into()),
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -617,6 +633,8 @@ async fn message_during_inflight_goes_to_supplement_path() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -697,6 +715,8 @@ async fn a_failed_recreate_settles_the_card_before_releasing_the_guard() {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;

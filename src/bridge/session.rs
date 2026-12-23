@@ -1,4 +1,4 @@
-use crate::config::{SessionEntry, ThreadKey};
+use crate::config::{SessionEntry, ThreadKey, ThreadOrigin};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -157,6 +157,7 @@ impl PendingEntry {
     /// directory and per-session fields under the new `session_id` (ADR-0041).
     pub fn into_entry(self, session_id: impl Into<String>) -> SessionEntry {
         let mut entry = SessionEntry::new(self.thread_key, session_id, self.directory);
+        entry.origin = ThreadOrigin::ColaCreated;
         entry.agent = self.agent;
         entry.model = self.model;
         entry.variant = self.variant;
@@ -442,9 +443,12 @@ impl SessionStore {
             sidecar::VersionedRead::Legacy(raw) => match parse_store(&raw, &path) {
                 Some((mut entries, pending)) => {
                     // ADR-0091: a version-0 file belongs to the default client,
-                    // whatever client this process happens to run.
+                    // whatever client this process happens to run. Its Thread
+                    // Origin predates the field and must never be guessed
+                    // cola-created (#1474).
                     for entry in &mut entries {
                         entry.client_id = crate::config::DEFAULT_CLIENT_ID.to_string();
+                        entry.origin = ThreadOrigin::Unknown;
                     }
                     (entries, pending, true)
                 }
@@ -457,10 +461,17 @@ impl SessionStore {
                 None => (Vec::new(), Vec::new(), false),
             },
             // A file one version behind this build's (ADR-0091): its shape is
-            // the current one minus whatever the bump added, which `serde`
-            // defaults, so it parses as current and is rewritten once.
+            // the current one minus the Thread Origin field, which `serde`
+            // defaults, so it parses as current and is rewritten once. A
+            // previous-format entry never resolves as cola-created (#1474),
+            // even if its payload happens to spell the field.
             sidecar::VersionedRead::Previous(raw) => match parse_store(&raw, &path) {
-                Some((entries, pending)) => (entries, pending, true),
+                Some((mut entries, pending)) => {
+                    for entry in &mut entries {
+                        entry.origin = ThreadOrigin::Unknown;
+                    }
+                    (entries, pending, true)
+                }
                 None => (Vec::new(), Vec::new(), false),
             },
         };
@@ -704,7 +715,7 @@ impl SessionStore {
     /// pending stays for its own creation.
     pub(crate) fn activate_created(
         &mut self,
-        entry: SessionEntry,
+        mut entry: SessionEntry,
         generation: u64,
     ) -> crate::error::Result<bool> {
         let key = entry.thread_key.clone();
@@ -724,6 +735,7 @@ impl SessionStore {
             );
             return Ok(false);
         }
+        entry.origin = ThreadOrigin::ColaCreated;
         let replaced = self.pending_epoch.get(&key).copied().unwrap_or_default() != claim.epoch;
         let mut entries = (*self.entries).clone();
         let mut pending = (*self.pending).clone();
@@ -1737,11 +1749,44 @@ mod tests {
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         }
     }
 
     fn make_pending(chat_id: &str, root_id: &str, dir: &str) -> PendingEntry {
         PendingEntry::new(ThreadKey::new(chat_id.into(), root_id.into()), dir)
+    }
+
+    #[test]
+    fn origin_round_trips_for_each_value_without_changing_identity() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let origins = [
+            ThreadOrigin::ColaCreated,
+            ThreadOrigin::Adopted,
+            ThreadOrigin::Unknown,
+        ];
+        {
+            let mut store = SessionStore::new(path.clone()).unwrap();
+            for (index, origin) in origins.into_iter().enumerate() {
+                let chat = format!("chat_{index}");
+                let mut entry = make_entry(&chat, &chat, &format!("ses_{index}"), &format!("/tmp/{index}"));
+                entry.origin = origin;
+                store.activate(entry).unwrap();
+            }
+        }
+
+        let reloaded = SessionStore::new(path).unwrap();
+        for (index, origin) in origins.into_iter().enumerate() {
+            let chat = format!("chat_{index}");
+            let key = ThreadKey::new(chat.clone(), chat.clone());
+            let entry = reloaded.get_active(&key).expect("reloaded mapping");
+            assert_eq!(entry.origin, origin);
+            assert_eq!(entry.thread_key, key);
+            assert_eq!(entry.session_id, format!("ses_{index}"));
+            assert_eq!(entry.directory, format!("/tmp/{index}"));
+        }
     }
 
     #[test]

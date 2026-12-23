@@ -116,6 +116,8 @@ pub(crate) async fn seed_session(app: &Arc<App>, session_id: &str, directory: &s
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;
@@ -357,6 +359,8 @@ pub(crate) async fn build_reeswitch_app(
             topic_anchor: None,
             topic_root: None,
             variant: None,
+
+            origin: crate::config::ThreadOrigin::Unknown,
         },
     )
     .await;

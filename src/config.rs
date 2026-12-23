@@ -1043,6 +1043,22 @@ impl ConversationKind {
     }
 }
 
+/// Durable Thread Origin of a mapped Session (ADR-0142, #1474): whether the
+/// thread was created by cola, adopted from another client, or inherited from
+/// a legacy mapping whose provenance is unknown. Legacy entries are never
+/// guessed as `ColaCreated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadOrigin {
+    /// cola created the thread (`thread/start` from a Pending Session).
+    ColaCreated,
+    /// cola mapped an existing thread without creating it.
+    Adopted,
+    /// A legacy mapping written before Thread Origin was recorded.
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEntry {
     /// The Agent Client this Session belongs to (ADR-0091). Defaults to
@@ -1053,6 +1069,10 @@ pub struct SessionEntry {
     pub thread_key: ThreadKey,
     pub session_id: String,
     pub directory: String,
+    /// Durable Thread Origin (ADR-0142, #1474); a mapping written before the
+    /// field existed reads as [`ThreadOrigin::Unknown`], never `ColaCreated`.
+    #[serde(default)]
+    pub origin: ThreadOrigin,
     /// Per-session agent override set by `/agent`, sent as a per-prompt
     /// `PromptInput.agent` on the next message. Persisted so it survives a cola
     /// restart; when `None` the server's default agent applies.
@@ -1114,6 +1134,7 @@ impl SessionEntry {
             thread_key,
             session_id: session_id.into(),
             directory: directory.into(),
+            origin: ThreadOrigin::Unknown,
             agent: None,
             model: None,
             variant: None,
