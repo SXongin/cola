@@ -746,7 +746,8 @@ impl Serialize for ClientEntry {
                 }
             }
             for (key, value) in options {
-                if is_opencode || self.present.contains(&key) {
+                let always_shown = is_opencode && OPENCODE_CLIENT_KEYS.contains(&key.as_str());
+                if always_shown || self.present.contains(&key) {
                     map.serialize_entry(&key, &value)?;
                 }
             }
@@ -879,7 +880,7 @@ pub enum ClientConfigError {
         "`clients.{id}.{key}` is not a recognised Agent Client setting; `[clients.{id}]` takes `kind` \
          plus that kind's option keys (`url`, `model`, `start_server`, `generation` for `opencode`; \
          `start_server`, `sandbox`, `approval_policy`, \
-         `reasoning_summary` for `codex`), never a nested table"
+         `reasoning_summary`, `computer_use` for `codex`), never a nested table"
     )]
     UnknownSetting { id: String, key: String },
     /// `[clients.<id>]` still spells a retired key; name what replaced it.
@@ -2193,6 +2194,103 @@ mod tests {
             assert!(
                 err.contains(expected),
                 "the summary error names {expected}: {err}"
+            );
+        }
+    }
+
+    /// The computer_use opt-in (#1468): flat Codex capability option, defaults
+    /// false, accepts true, and prints only when the file spells it.
+    #[test]
+    fn codex_computer_use_defaults_false_and_accepts_true() {
+        let silent: Config = toml::from_str(&format!(
+            "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\n",
+            minimal()
+        ))
+        .unwrap();
+        assert!(
+            !silent
+                .active_client()
+                .unwrap()
+                .codex()
+                .unwrap()
+                .capabilities
+                .computer_use,
+            "computer_use must default off"
+        );
+
+        let enabled: Config = toml::from_str(&format!(
+            "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\ncomputer_use = true\n",
+            minimal()
+        ))
+        .unwrap();
+        assert!(
+            enabled
+                .active_client()
+                .unwrap()
+                .codex()
+                .unwrap()
+                .capabilities
+                .computer_use
+        );
+    }
+
+    #[test]
+    fn codex_computer_use_config_show_prints_only_spelled_values() {
+        let silent: Config = toml::from_str(&format!(
+            "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\n",
+            minimal()
+        ))
+        .unwrap();
+        let dumped = masked_config_toml(&silent).unwrap();
+        assert!(
+            !dumped.contains("computer_use"),
+            "an unspelled capability option must not be invented by config show: {dumped}"
+        );
+
+        for value in ["false", "true"] {
+            let cfg: Config = toml::from_str(&format!(
+                "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\ncomputer_use = {value}\n",
+                minimal()
+            ))
+            .unwrap();
+            let dumped = masked_config_toml(&cfg).unwrap();
+            let expected = format!("computer_use = {value}");
+            assert!(
+                dumped.contains(&expected),
+                "config show must print the explicit {expected}: {dumped}"
+            );
+        }
+
+        let opencode: Config = toml::from_str(&format!(
+            "{}\n[opencode]\nurl = \"http://localhost:4096\"\n",
+            minimal()
+        ))
+        .unwrap();
+        let dumped = masked_config_toml(&opencode).unwrap();
+        assert!(
+            !dumped.contains("computer_use"),
+            "an opencode client must not print an unspelled codex capability key: {dumped}"
+        );
+    }
+
+    #[test]
+    fn codex_computer_use_rejects_invalid_values_naming_key_and_choices() {
+        for bad in ["\"yes\"", "1"] {
+            let err = toml::from_str::<Config>(&format!(
+                "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\ncomputer_use = {bad}\n",
+                minimal()
+            ))
+            .unwrap_err()
+            .to_string();
+            for expected in ["computer_use", "`true`", "`false`", bad.trim_matches('"')] {
+                assert!(
+                    err.contains(expected),
+                    "invalid computer_use error must name {expected}: {err}"
+                );
+            }
+            assert!(
+                !err.contains("invalid type:"),
+                "the error must name the key and choices instead of a generic serde path: {err}"
             );
         }
     }
