@@ -2,6 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+mod codex;
+use codex::{CODEX_CLIENT_KEYS, RETIRED_APPLY_ON_ADOPT, RETIRED_APPLY_ON_ADOPT_REPLACEMENT};
+#[allow(unused_imports)]
+pub use codex::{CodexCapabilityOptions, CodexConfig, CodexConnectionOptions, CodexNewThreadDefaults};
+
 pub fn load(path: &Path) -> anyhow::Result<Config> {
     let home = dirs::home_dir();
     load_with_home(path, home.as_deref())
@@ -180,8 +185,9 @@ impl ServerStartPolicy {
     }
 }
 
-/// The sandbox a Codex thread runs under (issue #898): `thread/start`'s
-/// `sandbox` and `thread/resume`'s same override. The three values are the
+/// The sandbox a Codex thread cola creates runs under (issue #898):
+/// `thread/start`'s `sandbox`, a new-thread default only (ADR-0142). The three
+/// values are the
 /// protocol's `SandboxMode`, which is also what the desktop app's presets map
 /// onto — `danger-full-access` is its “完全放行”.
 ///
@@ -270,8 +276,8 @@ where
     )))
 }
 
-/// When a Codex thread asks for approval (issue #898): `thread/start`'s
-/// `approvalPolicy` and `thread/resume`'s same override.
+/// When a new Codex thread asks for approval (issue #898): `thread/start`'s
+/// `approvalPolicy`, a new-thread default only (ADR-0142).
 ///
 /// The schema's fourth shape — the free-form `{ granular = … }` object — is not
 /// offered: cola's cards answer a whole request, and a per-category policy would
@@ -470,50 +476,6 @@ impl OpenCodeConfig {
     }
 }
 
-/// A `kind = "codex"` Agent Client's options (ADR-0090 decision 3, spec #860).
-///
-/// Deliberately the same [`ServerStartPolicy`] the `opencode` kind reads rather
-/// than a new enum: the policy is "may cola start the runtime, and when", and a
-/// second spelling of it would drift. What differs is the consequence — Codex's
-/// daemon is a shared background server cola may start but **never owns or
-/// reaps** (no pid record, no yield, no signal), so `eager` and `auto` differ
-/// only in *when* the same start is allowed, never in ownership.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct CodexConfig {
-    /// When cola may start the app-server daemon: `auto` (lazy, the default),
-    /// `never` (attach-only), `eager` (start at boot). `never` is enforced for
-    /// every path; the other two only decide when a start is attempted.
-    #[serde(default)]
-    pub start_server: ServerStartPolicy,
-    /// The sandbox cola asks the daemon to run this client's **new** threads
-    /// under (issue #898), sent as `thread/start`'s `sandbox`. `None` sends
-    /// nothing, so the daemon's own default applies — the behaviour before
-    /// this key existed.
-    #[serde(default)]
-    pub sandbox: Option<SandboxMode>,
-    /// The approval policy for those threads, sent as `thread/start`'s
-    /// `approvalPolicy`. `None` sends nothing. Paired with
-    /// `sandbox = "danger-full-access"` there is no sandbox to escape, so no
-    /// permission cards arrive for the session.
-    #[serde(default)]
-    pub approval_policy: Option<ApprovalPolicy>,
-    /// Whether `thread/resume` carries the overrides as well (issue #898).
-    /// Off by default: an adopted thread may be shared with the user's own
-    /// TUI/VSCode, and a silent override would change their session too. Off
-    /// means cola only adopts — a thread created by the user keeps the policy
-    /// it was created with.
-    #[serde(default)]
-    pub apply_on_adopt: bool,
-    /// How much of the model's reasoning is summarised into this client's
-    /// **new** threads (issue #900), sent as `thread/start`'s
-    /// `config.model_reasoning_summary`. `auto` by default: the daemon's own
-    /// default on the pinned build is `none`, which leaves every reasoning item
-    /// empty on the card. `none` restores that silence; an adopted thread keeps
-    /// its own setting unless `apply_on_adopt` is set.
-    #[serde(default)]
-    pub reasoning_summary: ReasoningSummary,
-}
-
 /// The explicit port of an endpoint URL (`http://localhost:4096`,
 /// `http://127.0.0.1:49374/`), `None` when it carries none. The one parser for
 /// the config's `[opencode] url` tiebreaker, the V2 registration URL discovery
@@ -669,19 +631,6 @@ impl std::fmt::Display for ClientKind {
 /// with `OpenCodeConfig`'s fields.
 const OPENCODE_CLIENT_KEYS: &[&str] = &["url", "model", "start_server", "generation"];
 
-/// The option keys a `kind = "codex"` Agent Client accepts (spec #860 ticket
-/// #877; issue #898 for the sandbox pair). `start_server` is the same key and
-/// the same [`ServerStartPolicy`] the `opencode` kind reads; a shared key is
-/// legal on both kinds and is checked against the kind's own list, never
-/// rejected as "another kind's".
-const CODEX_CLIENT_KEYS: &[&str] = &[
-    "start_server",
-    "sandbox",
-    "approval_policy",
-    "apply_on_adopt",
-    "reasoning_summary",
-];
-
 /// Every option key any kind accepts, derived rather than repeated: the table
 /// is parsed before `kind` is validated, so this union is what must be kept out
 /// of `unknown`; resolution then rejects a key the selected kind does not own.
@@ -823,8 +772,17 @@ impl ClientEntry {
 
     /// Reject any key the table carried that no option list claims, naming the
     /// client and the setting (`clients.ada.opencode` for a nested table).
-    /// `BTreeMap` order makes the reported key deterministic.
+    /// Retired settings get their own error naming the replacement contract
+    /// rather than the generic unknown-setting report. `BTreeMap` order makes
+    /// the reported key deterministic.
     fn unknown_setting(&self, id: &str) -> Result<(), ClientConfigError> {
+        if self.unknown.contains_key(RETIRED_APPLY_ON_ADOPT) {
+            return Err(ClientConfigError::RetiredSetting {
+                id: id.to_string(),
+                key: RETIRED_APPLY_ON_ADOPT.to_string(),
+                replacement: RETIRED_APPLY_ON_ADOPT_REPLACEMENT.to_string(),
+            });
+        }
         match self.unknown.iter().next() {
             Some((key, _)) => Err(ClientConfigError::UnknownSetting {
                 id: id.to_string(),
@@ -920,10 +878,17 @@ pub enum ClientConfigError {
     #[error(
         "`clients.{id}.{key}` is not a recognised Agent Client setting; `[clients.{id}]` takes `kind` \
          plus that kind's option keys (`url`, `model`, `start_server`, `generation` for `opencode`; \
-         `start_server`, `sandbox`, `approval_policy`, `apply_on_adopt`, \
+         `start_server`, `sandbox`, `approval_policy`, \
          `reasoning_summary` for `codex`), never a nested table"
     )]
     UnknownSetting { id: String, key: String },
+    /// `[clients.<id>]` still spells a retired key; name what replaced it.
+    #[error("`clients.{id}.{key}` is retired and no longer accepted: {replacement}; remove `{key}`")]
+    RetiredSetting {
+        id: String,
+        key: String,
+        replacement: String,
+    },
     /// `[clients.<id>]` carries an option another kind owns.
     #[error(
         "`clients.{id}.{key}` is not an option of `clients.{id}.kind = \"{kind}\"`; a setting that \
@@ -1916,11 +1881,15 @@ mod tests {
         use std::collections::BTreeSet;
 
         let full = CodexConfig {
-            start_server: ServerStartPolicy::Never,
-            sandbox: Some(SandboxMode::DangerFullAccess),
-            approval_policy: Some(ApprovalPolicy::OnRequest),
-            apply_on_adopt: true,
-            reasoning_summary: ReasoningSummary::Detailed,
+            connection: CodexConnectionOptions {
+                start_server: ServerStartPolicy::Never,
+            },
+            new_thread: CodexNewThreadDefaults {
+                sandbox: Some(SandboxMode::DangerFullAccess),
+                approval_policy: Some(ApprovalPolicy::OnRequest),
+                reasoning_summary: ReasoningSummary::Detailed,
+            },
+            capabilities: CodexCapabilityOptions::default(),
         };
         let toml::Value::Table(serialised) = toml::Value::try_from(&full).unwrap() else {
             panic!("a config struct serialises to a table");
@@ -1957,7 +1926,10 @@ mod tests {
         ))
         .unwrap();
         let active = cfg.active_client().unwrap();
-        assert_eq!(active.codex().unwrap().start_server, ServerStartPolicy::Never);
+        assert_eq!(
+            active.codex().unwrap().connection.start_server,
+            ServerStartPolicy::Never
+        );
         assert_eq!(active.opencode(), None);
 
         let dumped = masked_config_toml(&cfg).unwrap();
@@ -1973,33 +1945,83 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            cfg.active_client().unwrap().codex().unwrap().start_server,
+            cfg.active_client()
+                .unwrap()
+                .codex()
+                .unwrap()
+                .connection
+                .start_server,
             ServerStartPolicy::Auto
         );
     }
 
-    /// The thread overrides (#898): both keys parse into their protocol values,
+    /// ADR-0142 acceptance: the flat Codex keys parse into their authority
+    /// layers, resolve, and `config show` prints them without nested tables.
+    #[test]
+    fn a_codex_client_resolves_flat_keys_and_config_show_keeps_them_flat() {
+        let cfg: Config = toml::from_str(&format!(
+            "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\n\
+             start_server = \"never\"\nsandbox = \"danger-full-access\"\n\
+             approval_policy = \"on-request\"\nreasoning_summary = \"detailed\"\n",
+            minimal()
+        ))
+        .unwrap();
+        let active = cfg.active_client().unwrap();
+        let settings = active.codex().unwrap();
+        assert_eq!(settings.connection.start_server, ServerStartPolicy::Never);
+        assert_eq!(settings.new_thread.sandbox, Some(SandboxMode::DangerFullAccess));
+        assert_eq!(
+            settings.new_thread.approval_policy,
+            Some(ApprovalPolicy::OnRequest)
+        );
+        assert_eq!(settings.new_thread.reasoning_summary, ReasoningSummary::Detailed);
+
+        let dumped = masked_config_toml(&cfg).unwrap();
+        for expected in [
+            "start_server = \"never\"",
+            "sandbox = \"danger-full-access\"",
+            "approval_policy = \"on-request\"",
+            "reasoning_summary = \"detailed\"",
+        ] {
+            assert!(
+                dumped.contains(expected),
+                "config show must print {expected}: {dumped}"
+            );
+        }
+        assert!(
+            !dumped.contains("[clients.ada."),
+            "config show must not add nested tables: {dumped}"
+        );
+        for nested in ["connection", "new_thread", "capabilities"] {
+            assert!(
+                !dumped.contains(&format!("{nested} =")),
+                "config show must not add a nested {nested} setting: {dumped}"
+            );
+        }
+    }
+
+    /// The thread defaults (#898): both keys parse into their protocol values,
     /// an unset pair sends nothing, and `config show` prints what the file
     /// spelled — the only place an operator sees the effective choice.
     #[test]
-    fn a_codex_client_reads_its_thread_sandbox_and_approval_policy() {
+    fn a_codex_client_reads_its_new_thread_sandbox_and_approval_policy() {
         let cfg: Config = toml::from_str(&format!(
             "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\n\
-             sandbox = \"danger-full-access\"\napproval_policy = \"on-request\"\n\
-             apply_on_adopt = true\n",
+             sandbox = \"danger-full-access\"\napproval_policy = \"on-request\"\n",
             minimal()
         ))
         .unwrap();
         let settings = cfg.active_client().unwrap().codex().cloned().unwrap();
-        assert_eq!(settings.sandbox, Some(SandboxMode::DangerFullAccess));
-        assert_eq!(settings.approval_policy, Some(ApprovalPolicy::OnRequest));
-        assert!(settings.apply_on_adopt);
+        assert_eq!(settings.new_thread.sandbox, Some(SandboxMode::DangerFullAccess));
+        assert_eq!(
+            settings.new_thread.approval_policy,
+            Some(ApprovalPolicy::OnRequest)
+        );
 
         let dumped = masked_config_toml(&cfg).unwrap();
         for expected in [
             "sandbox = \"danger-full-access\"",
             "approval_policy = \"on-request\"",
-            "apply_on_adopt = true",
         ] {
             assert!(
                 dumped.contains(expected),
@@ -2015,15 +2037,68 @@ mod tests {
         ))
         .unwrap();
         let settings = cfg.active_client().unwrap().codex().cloned().unwrap();
-        assert_eq!(settings.sandbox, None);
-        assert_eq!(settings.approval_policy, None);
-        assert!(!settings.apply_on_adopt);
+        assert_eq!(settings.new_thread.sandbox, None);
+        assert_eq!(settings.new_thread.approval_policy, None);
 
         let dumped = masked_config_toml(&cfg).unwrap();
-        for absent in ["sandbox", "approval_policy", "apply_on_adopt"] {
+        for absent in ["sandbox", "approval_policy"] {
             assert!(
                 !dumped.contains(absent),
-                "an unset override must not be invented by config show: {absent} in {dumped}"
+                "an unset default must not be invented by config show: {absent} in {dumped}"
+            );
+        }
+    }
+
+    /// ADR-0142: `apply_on_adopt` is retired for both values. Resolution names
+    /// the key and what replaced it, distinctly from a generic unknown key.
+    #[test]
+    fn apply_on_adopt_is_rejected_as_retired_for_both_values() {
+        for value in ["true", "false"] {
+            let cfg: Config = toml::from_str(&format!(
+                "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\n\
+                 apply_on_adopt = {value}\n",
+                minimal()
+            ))
+            .unwrap();
+            let err = cfg.active_client().unwrap_err();
+            let ClientConfigError::RetiredSetting { id, key, replacement } = &err else {
+                panic!("apply_on_adopt = {value} must be a retired-setting error, got {err:?}");
+            };
+            assert_eq!(id, "ada");
+            assert_eq!(key, "apply_on_adopt");
+            assert!(
+                replacement.contains("new-thread defaults")
+                    && replacement.contains("thread/start")
+                    && replacement.contains("thread/resume"),
+                "the error must name the replacement contract: {replacement}"
+            );
+
+            let message = err.to_string();
+            for expected in [
+                "clients.ada.apply_on_adopt",
+                "retired",
+                "sandbox",
+                "approval_policy",
+                "reasoning_summary",
+                "new-thread defaults",
+                "thread/start",
+                "thread/resume",
+            ] {
+                assert!(
+                    message.contains(expected),
+                    "the retired-key error names {expected}: {message}"
+                );
+            }
+            assert!(
+                !message.contains("not a recognised Agent Client setting"),
+                "a retired key must not read as a generic unknown setting: {message}"
+            );
+            assert_ne!(
+                err,
+                ClientConfigError::UnknownSetting {
+                    id: "ada".into(),
+                    key: "apply_on_adopt".into(),
+                }
             );
         }
     }
@@ -2040,7 +2115,7 @@ mod tests {
         ))
         .unwrap();
         let settings = cfg.active_client().unwrap().codex().cloned().unwrap();
-        assert_eq!(settings.reasoning_summary, ReasoningSummary::Detailed);
+        assert_eq!(settings.new_thread.reasoning_summary, ReasoningSummary::Detailed);
         let dumped = masked_config_toml(&cfg).unwrap();
         assert!(
             dumped.contains("reasoning_summary = \"detailed\""),
@@ -2055,7 +2130,12 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            cfg.active_client().unwrap().codex().unwrap().reasoning_summary,
+            cfg.active_client()
+                .unwrap()
+                .codex()
+                .unwrap()
+                .new_thread
+                .reasoning_summary,
             ReasoningSummary::Auto
         );
         let dumped = masked_config_toml(&cfg).unwrap();
@@ -2125,17 +2205,17 @@ mod tests {
     fn every_sandbox_and_approval_value_round_trips() {
         for (value, mode) in SandboxMode::CHOICES {
             let cfg: CodexConfig = toml::from_str(&format!("sandbox = \"{value}\"")).unwrap();
-            assert_eq!(cfg.sandbox, Some(*mode), "`{value}` parses");
+            assert_eq!(cfg.new_thread.sandbox, Some(*mode), "`{value}` parses");
             assert_eq!(mode.as_str(), *value, "`{value}` serialises back");
         }
         for (value, policy) in ApprovalPolicy::CHOICES {
             let cfg: CodexConfig = toml::from_str(&format!("approval_policy = \"{value}\"")).unwrap();
-            assert_eq!(cfg.approval_policy, Some(*policy), "`{value}` parses");
+            assert_eq!(cfg.new_thread.approval_policy, Some(*policy), "`{value}` parses");
             assert_eq!(policy.as_str(), *value, "`{value}` serialises back");
         }
         for (value, summary) in ReasoningSummary::CHOICES {
             let cfg: CodexConfig = toml::from_str(&format!("reasoning_summary = \"{value}\"")).unwrap();
-            assert_eq!(cfg.reasoning_summary, *summary, "`{value}` parses");
+            assert_eq!(cfg.new_thread.reasoning_summary, *summary, "`{value}` parses");
             assert_eq!(summary.as_str(), *value, "`{value}` serialises back");
         }
     }

@@ -237,10 +237,9 @@ start_server = "auto"            # auto (default) | never | eager
 # `[opencode]` 已经是隐式 Agent Client `default`——不要改名。
 [clients.ada]
 kind = "codex"                   # 必填：opencode | codex
-# sandbox = "danger-full-access" # 可选：read-only | workspace-write | danger-full-access
-# approval_policy = "on-request" # 可选：untrusted | on-request | never
-# apply_on_adopt = false         # 可选：在 thread/resume 上也发送这一对
-# reasoning_summary = "auto"     # 可选：auto | concise | detailed | none
+# sandbox = "danger-full-access" # 可选的新线程默认值：read-only | workspace-write | danger-full-access
+# approval_policy = "on-request" # 可选的新线程默认值：untrusted | on-request | never
+# reasoning_summary = "auto"     # 可选的新线程默认值：auto | concise | detailed | none
 
 [bridge]
 default_client = "ada"           # 哪个 Agent Client 处于活动状态（默认 "default"）
@@ -259,13 +258,13 @@ default_client = "ada"           # 哪个 Agent Client 处于活动状态（默�
   `start_server`、`generation` 与 `model`，和 `[opencode]` 完全一样；
   `codex` 的 Agent Client 接受 `start_server`（`auto`/`never`/`eager`）：
   `never` 只附加，其余取值允许通过 `codex app-server daemon start` 启动共享
-  守护进程——cola 从不拥有、也从不回收它。它还接受 `sandbox`、
-  `approval_policy`、`apply_on_adopt` 与 `reasoning_summary`（下面逐项说明）。
+  守护进程——cola 从不拥有、也从不回收它。它还接受作为新线程默认值的
+  `sandbox`、`approval_policy` 与 `reasoning_summary`（下面逐项说明）。
   具名的 Agent Client 不会继承 `[opencode]` 的取值。
-- **`sandbox` / `approval_policy` / `apply_on_adopt`（仅 codex）** —— Codex
-  线程运行在什么策略下。cola 在 `thread/start` 上发送这一对，因此它创建的
-  线程可以在这个仓库里开发：`sandbox = "danger-full-access"` 去掉沙箱及其
-  网络限制，这正是 `git commit`、`gh` 以及修改 `.codex/` 能工作的原因
+- **`sandbox` / `approval_policy`（仅 codex，新线程默认值）** —— cola 创建的
+  Codex 线程运行在什么策略下。cola 只在 `thread/start` 上发送这一对，因此它
+  创建的线程可以在这个仓库里开发：`sandbox = "danger-full-access"` 去掉沙箱
+  及其网络限制，这正是 `git commit`、`gh` 以及修改 `.codex/` 能工作的原因
   （桌面端的“完全放行”就是这个模式）。另外两个模式是 `workspace-write` 与
   `read-only`；`workspace-write` 会保留 Codex 的受保护路径（`.git`、`.agents`、
   `.codex`、`.aws`）只读，且其命令网络受限，所以它并不能让 `git commit` 或
@@ -274,12 +273,10 @@ default_client = "ada"           # 哪个 Agent Client 处于活动状态（默�
   `approval_policy` 是 `on-request`，**该会话也不再收到权限卡片**——它运行的
   一切拥有守护进程用户的权限（以 root 运行 cola 时，线程就能写 root 能写的
   任何位置）。`approval_policy = "never"` 同样会抑制卡片，与沙箱无关；带沙箱
-  的客户端仍保留写入与网络限制。`apply_on_adopt`（默认 `false`）把这一对也带到
-  `thread/resume`：被接管的线程可能与你的 TUI/VSCode 共享，所以除非你显式
-  选择，cola 只接管、从不重新配置。未设置的键不发送任何字段，由守护进程自己
-  的默认值生效；`cola config show` 会打印文件里写了什么。这些是**线程**设置：
-  改动之前创建的线程会保留它创建时的策略，你的 TUI 创建、被 cola 接管的线程
-  也一样——除非 `apply_on_adopt = true`。
+  的客户端仍保留写入与网络限制。未设置的键不发送任何字段，由守护进程自己的
+  默认值生效；`cola config show` 会打印文件里写了什么。这些只是**新线程默认
+  值**：接管或重新附加已有线程时，cola 从不发送它们，也不发送任何线程级
+  `config` 覆盖，因此你的 TUI/Desktop 创建的线程会保留它创建时的设置。
 - **provider 是配置事实。** Codex 一个 daemon 进程只运行一个 provider：就是该
   daemon 的 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）顶层
   `model_provider`（未设置时为 `openai`）。更换它是改这个文件、再重启 daemon
@@ -295,9 +292,9 @@ default_client = "ada"           # 哪个 Agent Client 处于活动状态（默�
   过程面板；取值有 `auto`、`concise`、`detailed` 与 `none`。Codex 在固定版本
   上的默认值是 `none`，这会让每个 reasoning item 都是空的，卡片上完全看不到
   思考——cola 的默认值因此改为 `auto`。`none` 恢复静默（也省掉总结产生的
-  token）。和沙箱那一对一样，它是**线程**设置：只作用于新线程；被接管的线程
-  保留自己的设置，除非 `apply_on_adopt = true`。只有文件里显式写了它，
-  `cola config show` 才会打印。
+  token）。和沙箱那一对一样，它是**新线程默认值**：只在 cola 创建线程时通过
+  `thread/start` 发送，被接管或重新附加的线程保留自己的设置。只有文件里显式
+  写了它，`cola config show` 才会打印。
 - **给其他客户端一个全放行默认值是 Codex 自己的配置，不是 cola 的事。** 如果
   你自己的 TUI/VSCode 线程也应默认全放行，请在守护进程所用 `$CODEX_HOME` 的
   `~/.codex/config.toml` 中设置 `default_permissions = ":danger-full-access"`，

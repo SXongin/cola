@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::backend::{Projections, SubscriptionState};
-use super::error::{CodexError, Result as CodexResult};
+use super::error::CodexError;
 use super::read_model::{ThreadStatus, decode_thread_status};
-use super::threads::{Adoption, Threads};
+use super::threads::Threads;
 
 /// Bound the fresh `thread/read` that confirms idleness before an idle detach.
 const RELEASE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(500);
@@ -108,27 +108,15 @@ pub(crate) async fn confirm_idle(threads: &Threads, thread_id: &str) -> bool {
     }
 }
 
-pub(crate) async fn adopt_thread(
-    threads: &Threads,
-    thread_id: &str,
-    apply_settings: bool,
-) -> CodexResult<Adoption> {
-    if apply_settings {
-        threads.adopt(thread_id).await
-    } else {
-        threads.adopt_preserving_config(thread_id).await
-    }
-}
-
-fn restore_detached(cache: &Projections, thread_id: &str, apply_settings: bool) {
-    if !apply_settings {
+fn restore_detached(cache: &Projections, thread_id: &str, was_detached: bool) {
+    if was_detached {
         cache.mark_detached(thread_id);
     }
 }
 
-pub(crate) fn no_history_yet(projections: &Weak<Projections>, thread_id: &str, apply_settings: bool) {
+pub(crate) fn no_history_yet(projections: &Weak<Projections>, thread_id: &str, was_detached: bool) {
     if let Some(cache) = projections.upgrade() {
-        restore_detached(&cache, thread_id, apply_settings);
+        restore_detached(&cache, thread_id, was_detached);
         cache.clear_state(thread_id);
         cache.clear_incomplete(thread_id);
     }
@@ -137,12 +125,12 @@ pub(crate) fn no_history_yet(projections: &Weak<Projections>, thread_id: &str, a
 pub(crate) fn adoption_failed(
     projections: &Weak<Projections>,
     thread_id: &str,
-    apply_settings: bool,
+    was_detached: bool,
     error: &CodexError,
 ) {
     tracing::warn!(thread = %thread_id, "could not adopt the codex thread: {error}");
     if let Some(cache) = projections.upgrade() {
-        restore_detached(&cache, thread_id, apply_settings);
+        restore_detached(&cache, thread_id, was_detached);
         cache.forget(thread_id);
     }
 }

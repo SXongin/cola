@@ -320,7 +320,7 @@ pub(crate) async fn client_branch_checks(
         config::ClientKind::Codex => {
             let start_server = active
                 .codex()
-                .map(|settings| settings.start_server)
+                .map(|settings| settings.connection.start_server)
                 .unwrap_or_default();
             codex_checks(
                 client,

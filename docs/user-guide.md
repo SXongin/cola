@@ -323,10 +323,9 @@ start_server = "auto"            # auto (default) | never | eager
 # `[opencode]` is already the implicit Agent Client `default` — leave its name alone.
 [clients.ada]
 kind = "codex"                   # required: opencode | codex
-# sandbox = "danger-full-access" # optional: read-only | workspace-write | danger-full-access
-# approval_policy = "on-request" # optional: untrusted | on-request | never
-# apply_on_adopt = false         # optional: also send the pair on thread/resume
-# reasoning_summary = "auto"     # optional: auto | concise | detailed | none
+# sandbox = "danger-full-access" # optional new-thread default: read-only | workspace-write | danger-full-access
+# approval_policy = "on-request" # optional new-thread default: untrusted | on-request | never
+# reasoning_summary = "auto"     # optional new-thread default: auto | concise | detailed | none
 
 [bridge]
 default_client = "ada"           # which Agent Client is active (default: "default")
@@ -347,31 +346,29 @@ default_client = "ada"           # which Agent Client is active (default: "defau
   `[opencode]` does. A `codex` Agent Client accepts `start_server`
   (`auto`/`never`/`eager`): `never` is attach-only, while the others may start
   the shared daemon through `codex app-server daemon start` — cola never owns
-  or reaps it. It also accepts `sandbox`, `approval_policy`, `apply_on_adopt`,
-  and `reasoning_summary` (each described below). A
+  or reaps it. It also accepts `sandbox`, `approval_policy` and
+  `reasoning_summary` as new-thread defaults (each described below). A
   named Agent Client does not inherit `[opencode]`'s values.
-- **`sandbox` / `approval_policy` / `apply_on_adopt` (codex only)** — what a
-  Codex thread runs under. cola sends the pair on `thread/start`, so a thread it
-  creates can develop in this repo: `sandbox = "danger-full-access"` removes the
-  sandbox and its network restriction, which is what makes `git commit`, `gh`
-  and edits to `.codex/` work (the desktop app's “full access” is exactly this
-  mode). The other modes are `workspace-write` and `read-only`; `workspace-write`
-  keeps Codex's protected paths (`.git`, `.agents`, `.codex`, `.aws`) read-only
-  and its command network restricted, so it does not unblock a commit or `gh`.
+- **`sandbox` / `approval_policy` (codex only, new-thread defaults)** — what a
+  Codex thread cola creates runs under. cola sends the pair on `thread/start`
+  only, so a thread it creates can develop in this repo:
+  `sandbox = "danger-full-access"` removes the sandbox and its network
+  restriction, which is what makes `git commit`, `gh` and edits to `.codex/`
+  work (the desktop app's “full access” is exactly this mode). The other modes
+  are `workspace-write` and `read-only`; `workspace-write` keeps Codex's
+  protected paths (`.git`, `.agents`, `.codex`, `.aws`) read-only and its
+  command network restricted, so it does not unblock a commit or `gh`.
   `approval_policy` takes `untrusted`, `on-request` or `never`. The trade-off is
   real: `danger-full-access` raises no sandbox approval — there is no sandbox to
   escape — so even with `on-request` **permission cards stop arriving for that
   session**, and everything it runs has the daemon user's access (running cola as
   root means the thread can write wherever root can). `approval_policy = "never"`
   suppresses the cards as well, whatever the sandbox; a sandboxed client keeps
-  its write and network restrictions. `apply_on_adopt`
-  (default `false`) extends the pair to `thread/resume`: a resumed thread may be
-  shared with your TUI/VSCode, so cola only adopts, never reconfigures, unless
-  you opt in. Unset keys send nothing and the daemon's own default applies;
-  `cola config show` prints what the file spelled. These are **thread**
-  settings: a thread created before the change keeps the policy it was created
-  with, and a thread your TUI created and cola adopted keeps it too unless
-  `apply_on_adopt = true`.
+  its write and network restrictions. Unset keys send nothing and the daemon's
+  own default applies; `cola config show` prints what the file spelled. These
+  are **new-thread defaults** only: adopting or re-attaching an existing thread
+  never sends them or any per-thread `config` override, so a thread your
+  TUI/Desktop created keeps the settings it was created with.
 - **A provider is a config fact.** Codex runs one provider per daemon process:
   the top-level `model_provider` of that daemon's `$CODEX_HOME/config.toml`
   (default `~/.codex/config.toml`; `openai` when it names none). Changing it is
@@ -391,10 +388,10 @@ default_client = "ada"           # which Agent Client is active (default: "defau
   `detailed` and `none`. Codex's own default on the pinned build is `none`, which
   leaves every reasoning item empty, so the card shows no thinking at all —
   `auto` is why cola's default differs. `none` restores the silent behaviour (and
-  saves the summary's tokens). Like the sandbox pair it is a **thread** setting:
-  new threads only, and an adopted thread keeps its own unless
-  `apply_on_adopt = true`. `cola config show` prints it only when the file spells
-  it.
+  saves the summary's tokens). Like the sandbox pair it is a **new-thread
+  default**: sent only on `thread/start` for threads cola creates, while an
+  adopted or re-attached thread keeps its own setting. `cola config show` prints
+  it only when the file spells it.
 - **A full-access default for your other clients is Codex's config, not cola's.**
   If your own TUI/VSCode threads should also default to full access, set
   `default_permissions = ":danger-full-access"` in the `~/.codex/config.toml` of

@@ -1185,7 +1185,8 @@ impl FakeServer {
         self.state.resume_params.lock().expect("resume params").clone()
     }
 
-    /// The config override a thread last applied through `thread/resume`.
+    /// The config override a thread last applied through `thread/resume` (issue
+    /// #1442).
     pub(crate) fn thread_config(&self, thread_id: &str) -> Option<Value> {
         self.state
             .thread_configs
@@ -1193,6 +1194,16 @@ impl FakeServer {
             .expect("thread configs")
             .get(thread_id)
             .cloned()
+    }
+
+    /// Seed a thread's applied config override as another client's configured
+    /// `thread/resume` would have left it.
+    pub(crate) fn seed_thread_config(&self, thread_id: &str, config: Value) {
+        self.state
+            .thread_configs
+            .lock()
+            .expect("thread configs")
+            .insert(thread_id.to_string(), config);
     }
 
     /// How many `thread/resume` config overrides were ignored because the

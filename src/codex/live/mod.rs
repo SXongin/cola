@@ -58,7 +58,7 @@ use crate::codex::discovery::Daemon;
 use crate::codex::discovery::{self, DaemonState};
 use crate::codex::lifecycle::{CodexLifecycle, ProbeSource};
 use crate::codex::schema::{AutoProbe, PINNED_VERSION, PinnedProbe, Surface, SurfaceProbe};
-use crate::codex::threads::{Adoption, ThreadModel, ThreadSettings};
+use crate::codex::threads::{Adoption, ThreadCreationDefaults, ThreadModel};
 use crate::codex::transport::Inbound;
 use crate::config::{ApprovalPolicy, SandboxMode, ServerStartPolicy};
 
@@ -86,11 +86,10 @@ fn codex_binary() -> PathBuf {
 /// approval, which turns the scripted `exec_command` (which asks for escalated
 /// sandbox permissions) into a real approval request instead of silently
 /// running it.
-fn live_settings() -> ThreadSettings {
-    ThreadSettings {
+fn live_settings() -> ThreadCreationDefaults {
+    ThreadCreationDefaults {
         sandbox: Some(SandboxMode::ReadOnly),
         approval_policy: Some(ApprovalPolicy::OnRequest),
-        apply_on_adopt: false,
         reasoning_summary: None,
     }
 }
@@ -98,7 +97,7 @@ fn live_settings() -> ThreadSettings {
 fn options(endpoint: crate::codex::transport::Endpoint, binary: &std::path::Path) -> CodexOptions {
     CodexOptions::new(endpoint)
         .with_proxy_binary(binary.to_path_buf())
-        .with_thread_settings(live_settings())
+        .with_new_thread_defaults(live_settings())
 }
 
 async fn connect(endpoint: crate::codex::transport::Endpoint, binary: &Path) -> CodexClient {
@@ -128,14 +127,19 @@ impl ProbeSource for ListenerProbe {
 }
 
 /// The lifecycle settings the tier-1 attach must carry: `never` (it may not
-/// spawn a daemon), plus the same read-only/`on-request` pair `live_settings`
-/// gives the direct client, because the lifecycle builds a client's thread
-/// settings from `CodexConfig`.
+/// spawn a daemon), plus the same read-only/`on-request` new-thread defaults
+/// `live_settings` gives the direct client, because the lifecycle builds a
+/// client's creation defaults from `CodexConfig`.
 fn live_config() -> crate::config::CodexConfig {
     crate::config::CodexConfig {
-        start_server: ServerStartPolicy::Never,
-        sandbox: Some(SandboxMode::ReadOnly),
-        approval_policy: Some(ApprovalPolicy::OnRequest),
+        connection: crate::config::CodexConnectionOptions {
+            start_server: ServerStartPolicy::Never,
+        },
+        new_thread: crate::config::CodexNewThreadDefaults {
+            sandbox: Some(SandboxMode::ReadOnly),
+            approval_policy: Some(ApprovalPolicy::OnRequest),
+            reasoning_summary: Default::default(),
+        },
         ..crate::config::CodexConfig::default()
     }
 }
@@ -719,7 +723,9 @@ async fn live_codex_tier2_managed_daemon() {
     // 0.165.0: every version below `PINNED_VERSION` is older.
     let never = CodexLifecycle::new(
         crate::config::CodexConfig {
-            start_server: ServerStartPolicy::Never,
+            connection: crate::config::CodexConnectionOptions {
+                start_server: ServerStartPolicy::Never,
+            },
             ..crate::config::CodexConfig::default()
         },
         environment.clone(),
@@ -742,7 +748,9 @@ async fn live_codex_tier2_managed_daemon() {
     // `auto` starts the real managed daemon and attaches to it.
     let auto = CodexLifecycle::new(
         crate::config::CodexConfig {
-            start_server: ServerStartPolicy::Auto,
+            connection: crate::config::CodexConnectionOptions {
+                start_server: ServerStartPolicy::Auto,
+            },
             ..crate::config::CodexConfig::default()
         },
         environment.clone(),

@@ -296,7 +296,11 @@ struct UnsubscribeResponse {
     status: UnsubscribeStatus,
 }
 
-/// The per-thread settings cola asks the daemon to apply (issues #898, #900)./// The sandbox/approval pair is optional: an unset one sends nothing, so the
+/// The new-thread defaults cola sends on `thread/start` (issues #898, #900,
+/// ADR-0142). New-thread defaults only: adopting or re-attaching an existing
+/// thread never carries `sandbox`, `approvalPolicy` or `config` overrides.
+///
+/// The sandbox/approval pair is optional: an unset one sends nothing, so the
 /// daemon's own default stays in force — the behaviour before this existed. The
 /// reasoning summary is optional in the same sense, but the client's config
 /// always names one (`auto` by default), because the daemon's own default
@@ -309,33 +313,28 @@ struct UnsubscribeResponse {
 /// the daemon's config instead is not cola's to do: the daemon is shared, may be
 /// started by the user's own client, and carries their provider tokens.
 ///
-/// Every field is in the **pinned** 0.166 `ThreadStartParams` and
-/// `ThreadResumeParams` (checked with `codex-cli 0.166.0 app-server
-/// generate-json-schema`), with the same value sets, so no version gate guards
-/// them. The summary is a config override rather than `TurnStartParams.summary`:
-/// the live 0.163 daemon measured here ignored the turn-level field (a turn
-/// asked for `detailed` still recorded `none`), while the same value under
-/// `thread/start`'s `config` takes effect and streams
-/// `item/reasoning/summaryTextDelta`; the 0.166 pin keeps the same shape.
+/// Every field is in the **pinned** 0.166 `ThreadStartParams` (checked with
+/// `codex-cli 0.166.0 app-server generate-json-schema`), with the same value
+/// sets, so no version gate guards them. The summary is a config override
+/// rather than `TurnStartParams.summary`: the live 0.163 daemon measured here
+/// ignored the turn-level field (a turn asked for `detailed` still recorded
+/// `none`), while the same value under `thread/start`'s `config` takes effect
+/// and streams `item/reasoning/summaryTextDelta`; the 0.166 pin keeps the same
+/// shape.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ThreadSettings {
+pub(crate) struct ThreadCreationDefaults {
     /// `thread/start`'s `sandbox`.
     pub(crate) sandbox: Option<SandboxMode>,
     /// `thread/start`'s `approvalPolicy`.
     pub(crate) approval_policy: Option<ApprovalPolicy>,
-    /// Whether `thread/resume` carries them too (`apply_on_adopt`). Off by
-    /// default: an adopted thread may be shared with the user's own
-    /// TUI/VSCode, and a silent override would change their session as well.
-    pub(crate) apply_on_adopt: bool,
     /// `thread/start`'s `config.model_reasoning_summary` (issue #900).
     pub(crate) reasoning_summary: Option<ReasoningSummary>,
 }
 
-impl ThreadSettings {
-    /// Merge the overrides into a request's params. The caller decides whether
-    /// the request may carry them: `thread/start` always may, `thread/resume`
-    /// only for a client that set `apply_on_adopt`.
-    fn add_overrides(self, params: &mut Value) {
+impl ThreadCreationDefaults {
+    /// Merge the creation defaults into a `thread/start` request's params.
+    /// Only `thread/start` calls this; `thread/resume` never carries them.
+    fn add_params(self, params: &mut Value) {
         if let Some(sandbox) = self.sandbox {
             params["sandbox"] = json!(sandbox.as_str());
         }
@@ -348,15 +347,15 @@ impl ThreadSettings {
     }
 }
 
-impl From<&crate::config::CodexConfig> for ThreadSettings {
-    /// The active client's options are the source: the same keys the file
-    /// spells are the ones the thread requests carry.
+impl From<&crate::config::CodexConfig> for ThreadCreationDefaults {
+    /// The active client's new-thread defaults are the source: the same flat
+    /// keys the file spells are the ones `thread/start` carries.
     fn from(config: &crate::config::CodexConfig) -> Self {
+        let defaults = &config.new_thread;
         Self {
-            sandbox: config.sandbox,
-            approval_policy: config.approval_policy,
-            apply_on_adopt: config.apply_on_adopt,
-            reasoning_summary: Some(config.reasoning_summary),
+            sandbox: defaults.sandbox,
+            approval_policy: defaults.approval_policy,
+            reasoning_summary: Some(defaults.reasoning_summary),
         }
     }
 }
@@ -391,9 +390,9 @@ pub(crate) struct Threads {
     /// not by [`Threads`], so a subscription taken from a client that is later
     /// dropped still receives its stream.
     registry: Arc<Registry>,
-    /// The overrides this client's threads are asked to run under (issues #898,
-    /// #900); `Default` sends nothing.
-    settings: ThreadSettings,
+    /// The new-thread defaults this client sends on `thread/start` (issues
+    /// #898, #900); `Default` sends nothing. Never carried on `thread/resume`.
+    defaults: ThreadCreationDefaults,
 }
 
 impl std::fmt::Debug for Threads {
@@ -405,12 +404,12 @@ impl std::fmt::Debug for Threads {
 impl Threads {
     /// Start the dispatcher over an attached connection. One per
     /// [`super::CodexClient`]; the client owns it for its lifetime.
-    pub(crate) fn new(connection: RpcConnection, settings: ThreadSettings) -> Self {
+    pub(crate) fn new(connection: RpcConnection, defaults: ThreadCreationDefaults) -> Self {
         let registry = Registry::start(connection.clone());
         Self {
             connection,
             registry,
-            settings,
+            defaults,
         }
     }
 
@@ -582,43 +581,29 @@ impl Threads {
     /// `cwd` scopes it to the session's directory when the caller has one.
     /// The response is the same [`Thread`] `thread/read` returns.
     ///
-    /// The configured sandbox/approval pair and reasoning summary ride along:
-    /// cola creates this thread, so it owns the choice (issues #898, #900).
-    /// `model` is the Pending Session's chosen model (spec #930): a provider is
-    /// a config fact, so it never rides creation. An unset model sends
-    /// nothing.
+    /// The configured new-thread defaults ride along: cola creates this thread,
+    /// so it owns the choice (issues #898, #900, ADR-0142). `model` is the
+    /// Pending Session's chosen model (spec #930): a provider is a config fact,
+    /// so it never rides creation. An unset model sends nothing.
     pub(crate) async fn start(&self, cwd: Option<&str>, model: ThreadModel<'_>) -> Result<Thread> {
         let mut params = json!({});
         if let Some(cwd) = cwd {
             params["cwd"] = json!(cwd);
         }
         model.add_params(&mut params);
-        self.settings.add_overrides(&mut params);
+        self.defaults.add_params(&mut params);
         let result = self.connection.request("thread/start", params).await?;
         let response: ReadResponse = decode("thread/start", result)?;
         Ok(response.thread)
     }
 
-    /// Adopt a thread: `thread/resume` is the subscription (ADR-0090's
-    /// amendment, question 2). The receiver is registered **before** the call,
-    /// so a turn that starts while the response is in flight is not lost.
-    ///
-    /// The overrides ride along only when the client opted in
-    /// (`apply_on_adopt`): a resumed thread may be shared with the user's own
-    /// client, so adopting alone must not change their session (issues #898,
-    /// #900).
+    /// Adopt a thread or re-attach an idle one: `thread/resume` is the
+    /// subscription (ADR-0090's amendment, question 2; ADR-0142). The receiver
+    /// is registered **before** the call, so a turn that starts while the
+    /// response is in flight is not lost. The request carries only the thread
+    /// id: cola never sends new-thread defaults or config overrides on resume,
+    /// so per-thread settings another client owns stay in force.
     pub(crate) async fn adopt(&self, thread_id: &str) -> Result<Adoption> {
-        self.adopt_with_settings(thread_id, true).await
-    }
-
-    /// Re-attach an idle thread after cola released its subscription: the
-    /// resume carries **no settings overrides**, so a per-thread config another
-    /// client (Desktop) applied while cola was detached stays in force.
-    pub(crate) async fn adopt_preserving_config(&self, thread_id: &str) -> Result<Adoption> {
-        self.adopt_with_settings(thread_id, false).await
-    }
-
-    async fn adopt_with_settings(&self, thread_id: &str, apply_settings: bool) -> Result<Adoption> {
         // The holder is counted before the await and released by `guard`'s
         // `Drop` on every exit that does not hand it to a returned
         // subscription — including a caller cancelling this future while
@@ -631,12 +616,7 @@ impl Threads {
             released: false,
         };
         let events = self.registry.subscribe(thread_id);
-        let mut params = json!({ "threadId": thread_id });
-        // Opt-in: adopting a thread the user's own client may share must not
-        // silently reconfigure it (issue #898).
-        if apply_settings && self.settings.apply_on_adopt {
-            self.settings.add_overrides(&mut params);
-        }
+        let params = json!({ "threadId": thread_id });
         let result = self.connection.request("thread/resume", params).await;
 
         match result {
@@ -941,10 +921,10 @@ mod tests {
             .expect("attach to the scripted app-server")
     }
 
-    async fn connect_with(url: &str, settings: ThreadSettings) -> CodexClient {
+    async fn connect_with(url: &str, defaults: ThreadCreationDefaults) -> CodexClient {
         let endpoint = Endpoint::parse(url).expect("endpoint");
         CodexClient::connect(
-            &CodexOptions::new(endpoint).with_thread_settings(settings),
+            &CodexOptions::new(endpoint).with_new_thread_defaults(defaults),
             &PinnedProbe,
         )
         .await
@@ -958,10 +938,9 @@ mod tests {
         let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
         let client = connect_with(
             &url,
-            ThreadSettings {
+            ThreadCreationDefaults {
                 sandbox: Some(SandboxMode::DangerFullAccess),
                 approval_policy: Some(ApprovalPolicy::OnRequest),
-                apply_on_adopt: false,
                 reasoning_summary: None,
             },
         )
@@ -981,12 +960,10 @@ mod tests {
         assert_eq!(params[0]["approvalPolicy"], "on-request");
     }
 
-    /// Issue #900: the reasoning summary is a `thread/start` config override.
-    /// The daemon's own default on the pinned build is `none`, so a client that
-    /// did not set one would keep every reasoning item empty; the adapter's
-    /// config always names it, and `thread/resume` stays opt-in like the rest.
+    /// Issue #900 + ADR-0142: the reasoning summary is a `thread/start`
+    /// config override, and `thread/resume` carries none of the defaults.
     #[tokio::test]
-    async fn thread_start_carries_the_reasoning_summary_and_resume_only_when_opted_in() {
+    async fn thread_start_carries_the_reasoning_summary_and_resume_never_carries_defaults() {
         let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
         server.seed_thread(ScriptedThread::adopted(
             "thread-1",
@@ -994,11 +971,11 @@ mod tests {
             "/work/cola",
             "a shared thread",
         ));
-        let settings = ThreadSettings {
+        let defaults = ThreadCreationDefaults {
             reasoning_summary: Some(ReasoningSummary::Detailed),
-            ..ThreadSettings::default()
+            ..ThreadCreationDefaults::default()
         };
-        let client = connect_with(&url, settings).await;
+        let client = connect_with(&url, defaults).await;
 
         client
             .threads()
@@ -1013,7 +990,7 @@ mod tests {
         );
         assert!(
             params[0].get("sandbox").is_none() && params[0].get("approvalPolicy").is_none(),
-            "the summary alone must not invent the other overrides: {params:?}"
+            "the summary alone must not invent the other defaults: {params:?}"
         );
 
         let Adoption::Subscribed(_first) = client.threads().adopt("thread-1").await.expect("adopt") else {
@@ -1022,28 +999,12 @@ mod tests {
         assert_eq!(
             server.resume_params(),
             vec![json!({ "threadId": "thread-1" })],
-            "adopting alone must not reconfigure a shared thread"
-        );
-
-        let opted_in = ThreadSettings {
-            reasoning_summary: Some(ReasoningSummary::Auto),
-            apply_on_adopt: true,
-            ..ThreadSettings::default()
-        };
-        let client = connect_with(&url, opted_in).await;
-        let Adoption::Subscribed(_second) = client.threads().adopt("thread-1").await.expect("adopt") else {
-            panic!("must subscribe");
-        };
-        let params = server.resume_params();
-        assert_eq!(
-            params[1]["config"],
-            json!({ "model_reasoning_summary": "auto" }),
-            "the opt-in extends the summary to an adopted thread: {params:?}"
+            "adopting must not send per-thread settings or config overrides"
         );
     }
 
     /// Unset means "send nothing": the daemon's own default stays in force, so
-    /// a client that did not opt in behaves exactly as before #898.
+    /// a client that did not configure a default behaves exactly as before #898.
     #[tokio::test]
     async fn thread_start_sends_no_overrides_when_they_are_unset() {
         let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
@@ -1060,11 +1021,10 @@ mod tests {
         assert_eq!(params[0], json!({ "cwd": "/work/cola" }));
     }
 
-    /// Adopting a thread may take it away from the user's own client, so the
-    /// overrides are opt-in on `thread/resume` (issue #898): off means the
-    /// request carries only the thread id.
+    /// ADR-0142: every `thread/resume` (adopt or re-attach) carries only the
+    /// thread id, even when the client configured all new-thread defaults.
     #[tokio::test]
-    async fn thread_resume_carries_the_overrides_only_when_opted_in() {
+    async fn thread_resume_never_carries_creation_defaults() {
         let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
         server.seed_thread(ScriptedThread::adopted(
             "thread-1",
@@ -1073,36 +1033,27 @@ mod tests {
             "a shared thread",
         ));
 
-        let overrides = ThreadSettings {
+        let defaults = ThreadCreationDefaults {
             sandbox: Some(SandboxMode::DangerFullAccess),
             approval_policy: Some(ApprovalPolicy::Never),
-            apply_on_adopt: false,
-            reasoning_summary: None,
+            reasoning_summary: Some(ReasoningSummary::Detailed),
         };
-        let client = connect_with(&url, overrides).await;
+        let client = connect_with(&url, defaults).await;
         let Adoption::Subscribed(_first) = client.threads().adopt("thread-1").await.expect("adopt") else {
+            panic!("must subscribe");
+        };
+        let second = connect_with(&url, defaults).await;
+        let Adoption::Subscribed(_second) = second.threads().adopt("thread-1").await.expect("adopt") else {
             panic!("must subscribe");
         };
         assert_eq!(
             server.resume_params(),
-            vec![json!({ "threadId": "thread-1" })],
-            "adopting alone must not reconfigure a shared thread"
+            vec![
+                json!({ "threadId": "thread-1" }),
+                json!({ "threadId": "thread-1" })
+            ],
+            "resume must carry no sandbox, approvalPolicy or config"
         );
-
-        // A second connection with the opt-in sends the same pair.
-        let opted_in = ThreadSettings {
-            apply_on_adopt: true,
-            ..overrides
-        };
-        let second = connect_with(&url, opted_in).await;
-        let Adoption::Subscribed(_second) = second.threads().adopt("thread-1").await.expect("adopt") else {
-            panic!("must subscribe");
-        };
-        let params = server.resume_params();
-        assert_eq!(params.len(), 2, "two resumes: {params:?}");
-        assert_eq!(params[1]["threadId"], "thread-1");
-        assert_eq!(params[1]["sandbox"], "danger-full-access");
-        assert_eq!(params[1]["approvalPolicy"], "never");
     }
 
     /// Spec #930: a new thread takes its model at creation, and **never** a

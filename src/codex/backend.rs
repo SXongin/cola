@@ -48,7 +48,7 @@ use super::client::CodexClient;
 use super::error::{CodexError, Result as CodexResult};
 use super::lifecycle::CodexLifecycle;
 use super::read_model::{DiffSnapshot, ThreadProjection, ThreadStatus, decode_thread_status};
-use super::threads::{Adoption, Thread, ThreadEvent, ThreadSubscription, Threads};
+use super::threads::{Thread, ThreadEvent, ThreadSubscription, Threads};
 use super::transport::{Endpoint, Inbound, RpcConnection};
 
 /// How long a truncated history waits before the next read retries paging. A
@@ -2169,7 +2169,7 @@ async fn ensure_subscription_with(
                 projections.resync_signal(thread_id),
                 releases,
                 epoch,
-                !was_detached,
+                was_detached,
             ));
             projections.track(task);
         }
@@ -2189,7 +2189,7 @@ async fn run_thread(
     signal: Arc<tokio::sync::Notify>,
     releases: tokio::sync::mpsc::UnboundedReceiver<ReleaseCommand>,
     epoch: u64,
-    apply_settings: bool,
+    was_detached: bool,
 ) {
     // The model the resume reports describes the thread as it was when the
     // read started; stamp it BEFORE asking so an accepted pick cannot be
@@ -2198,14 +2198,14 @@ async fn run_thread(
         .upgrade()
         .map(|cache| cache.next_model_stamp())
         .unwrap_or_default();
-    let subscription = match super::detach::adopt_thread(&threads, &thread_id, apply_settings).await {
-        Ok(Adoption::Subscribed(subscription)) => *subscription,
-        Ok(Adoption::NoHistoryYet) => {
-            super::detach::no_history_yet(&projections, &thread_id, apply_settings);
+    let subscription = match threads.adopt(&thread_id).await {
+        Ok(super::threads::Adoption::Subscribed(subscription)) => *subscription,
+        Ok(super::threads::Adoption::NoHistoryYet) => {
+            super::detach::no_history_yet(&projections, &thread_id, was_detached);
             return;
         }
         Err(error) => {
-            super::detach::adoption_failed(&projections, &thread_id, apply_settings, &error);
+            super::detach::adoption_failed(&projections, &thread_id, was_detached, &error);
             return;
         }
     };
@@ -10619,8 +10619,6 @@ mod tests {
     /// detached mark so the next resume carries no config overrides.
     #[tokio::test]
     async fn an_ambiguous_unsubscribe_timeout_preserves_the_desktop_config() {
-        use crate::config::ReasoningSummary;
-
         let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
         server.seed_thread(ScriptedThread::adopted(
             "thread-1",
@@ -10628,7 +10626,8 @@ mod tests {
             "/work/cola",
             "idle",
         ));
-        let client = connect_summary(&url, ReasoningSummary::Concise).await;
+        server.seed_thread_config("thread-1", json!({ "model_reasoning_summary": "concise" }));
+        let client = connect(&url).await;
         client.transcript("thread-1").await.expect("initial attach");
         server.wait_for_subscribers("thread-1", 1).await;
         assert_eq!(
@@ -11141,18 +11140,30 @@ mod tests {
         assert_eq!(server.subscribers("thread-1"), 1);
     }
 
-    async fn connect_summary(url: &str, summary: crate::config::ReasoningSummary) -> CodexClient {
-        let endpoint = Endpoint::parse(url).expect("endpoint");
-        CodexClient::connect(
-            &CodexOptions::new(endpoint).with_thread_settings(crate::codex::threads::ThreadSettings {
-                apply_on_adopt: true,
-                reasoning_summary: Some(summary),
-                ..Default::default()
-            }),
-            &PinnedProbe,
-        )
-        .await
-        .expect("connect with a config override")
+    async fn desktop_resume_on(
+        client: &CodexClient,
+        thread_id: &str,
+        summary: crate::config::ReasoningSummary,
+    ) {
+        client
+            .connection()
+            .request(
+                "thread/resume",
+                json!({
+                    "threadId": thread_id,
+                    "config": { "model_reasoning_summary": summary.as_str() },
+                }),
+            )
+            .await
+            .expect("desktop configured thread/resume");
+    }
+
+    async fn desktop_release(client: &CodexClient, thread_id: &str) {
+        client
+            .connection()
+            .request("thread/unsubscribe", json!({ "threadId": thread_id }))
+            .await
+            .expect("desktop thread/unsubscribe");
     }
 
     /// Issue #1442: a zero-subscriber idle resume applies fresh config
@@ -11170,16 +11181,13 @@ mod tests {
             "/work/cola",
             "idle",
         ));
-        let desktop = connect_summary(&url, ReasoningSummary::Detailed).await;
-        desktop.transcript("thread-1").await.expect("desktop adopt");
+        let desktop = connect(&url).await;
+        desktop_resume_on(&desktop, "thread-1", ReasoningSummary::Detailed).await;
         assert_eq!(
             server.thread_config("thread-1"),
             Some(json!({ "model_reasoning_summary": "detailed" }))
         );
-        desktop
-            .release_session("thread-1")
-            .await
-            .expect("desktop release");
+        desktop_release(&desktop, "thread-1").await;
         server.wait_for_subscribers("thread-1", 0).await;
 
         let cola = connect(&url).await;
@@ -11190,11 +11198,8 @@ mod tests {
             "cola attaching with no config preserves the Desktop config"
         );
 
-        let newer = connect_summary(&url, ReasoningSummary::Concise).await;
-        newer
-            .transcript("thread-1")
-            .await
-            .expect("subscribed desktop adopt");
+        let newer = connect(&url).await;
+        desktop_resume_on(&newer, "thread-1", ReasoningSummary::Concise).await;
         assert_eq!(
             server.ignored_overrides(),
             1,
@@ -11204,14 +11209,12 @@ mod tests {
             server.thread_config("thread-1"),
             Some(json!({ "model_reasoning_summary": "detailed" }))
         );
-        newer.release_session("thread-1").await.expect("release desktop");
+        desktop_release(&newer, "thread-1").await;
+        server.wait_for_subscribers("thread-1", 1).await;
 
         assert!(cola.release_idle_session("thread-1").await.expect("detach"));
         server.wait_for_subscribers("thread-1", 0).await;
-        newer
-            .transcript("thread-1")
-            .await
-            .expect("zero-subscriber resume");
+        desktop_resume_on(&newer, "thread-1", ReasoningSummary::Concise).await;
         assert_eq!(
             server.ignored_overrides(),
             1,
@@ -11239,11 +11242,8 @@ mod tests {
             "cola and Desktop now share the thread"
         );
 
-        let desktop_again = connect_summary(&url, ReasoningSummary::Detailed).await;
-        desktop_again
-            .transcript("thread-1")
-            .await
-            .expect("blocked resume");
+        let desktop_again = connect(&url).await;
+        desktop_resume_on(&desktop_again, "thread-1", ReasoningSummary::Detailed).await;
         assert_eq!(
             server.ignored_overrides(),
             2,
@@ -11256,12 +11256,9 @@ mod tests {
     }
 
     /// Issue #1442 review: a failed re-attach after an idle detach must keep
-    /// the detached mark, so the retry still preserves Desktop's config
-    /// instead of falling back to cola's `apply_on_adopt` override.
+    /// the detached mark, so the retry still preserves Desktop's config.
     #[tokio::test]
     async fn a_failed_reattach_after_detach_keeps_config_preservation() {
-        use crate::config::ReasoningSummary;
-
         let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
         server.seed_thread(ScriptedThread::adopted(
             "thread-1",
@@ -11269,7 +11266,8 @@ mod tests {
             "/work/cola",
             "idle",
         ));
-        let client = connect_summary(&url, ReasoningSummary::Concise).await;
+        server.seed_thread_config("thread-1", json!({ "model_reasoning_summary": "concise" }));
+        let client = connect(&url).await;
         client.transcript("thread-1").await.expect("initial attach");
         assert_eq!(
             server.thread_config("thread-1"),
