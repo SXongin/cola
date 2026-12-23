@@ -12133,10 +12133,12 @@ mod tests {
         );
     }
 
-    /// Gate regression: a detached idle thread's cached settings stay
-    /// readable without reviving the subscription (issue #1442).
+    /// Gate regression: a detached idle thread's cache holds A, another client
+    /// changes the server facts to B, and a detached settings read must not
+    /// present A (or B) as current without resuming; `/card` therefore omits
+    /// the mode line (issue #1442).
     #[tokio::test]
-    async fn a_detached_thread_settings_read_does_not_resume() {
+    async fn a_detached_thread_settings_read_reports_unknown_without_resuming() {
         let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
         let mut thread = ScriptedThread::adopted("thread-1", "session-root", "/work/cola", "a thread");
         thread.approval_policy = Some(json!("on-request"));
@@ -12151,23 +12153,29 @@ mod tests {
                 .expect("release idle")
         );
         assert!(client.projections.is_detached("thread-1"));
+        // Another client changes the server's settings while cola is detached.
+        server.set_thread_settings(
+            "thread-1",
+            Some(json!("never")),
+            Some(json!({ "type": "dangerFullAccess" })),
+        );
         server.clear_calls();
 
         let settings = Backend::thread_settings(&client, "thread-1", Some("/work/cola"))
             .await
             .expect("detached read")
             .expect("Codex publishes Thread Settings");
+        for kind in [ThreadSettingKind::ApprovalPolicy, ThreadSettingKind::Sandbox] {
+            assert_eq!(
+                settings.field(kind).and_then(|field| field.current.as_deref()),
+                None,
+                "detached read must not present stale or unverified {kind:?} facts"
+            );
+        }
         assert_eq!(
-            settings
-                .field(ThreadSettingKind::ApprovalPolicy)
-                .and_then(|field| field.current.as_deref()),
-            Some("on-request")
-        );
-        assert_eq!(
-            settings
-                .field(ThreadSettingKind::Sandbox)
-                .and_then(|field| field.current.as_deref()),
-            Some("read-only")
+            crate::feishu::card::thread_settings::mode_line(Some(&settings)),
+            None,
+            "the Session Card omits the mode line when the detached read is unknown"
         );
         assert!(
             !server.call_log().iter().any(|method| method == "thread/resume"),
