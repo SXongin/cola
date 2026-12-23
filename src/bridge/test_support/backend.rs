@@ -581,6 +581,9 @@ pub struct MockBackend {
         Arc<tokio::sync::Mutex<std::collections::HashMap<String, crate::backend::types::ThreadSettings>>>,
     /// The next N `thread_settings` calls hang forever.
     pub hang_thread_settings: Arc<std::sync::atomic::AtomicUsize>,
+    /// Optional delayed (still successful) Thread Settings read/update, for a
+    /// click-ack bound test.
+    pub thread_settings_delay: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
     /// Every `thread_settings` session id read, in call order.
     pub thread_settings_read_calls: Arc<tokio::sync::Mutex<Vec<String>>>,
     /// Every `update_thread_settings` request, in call order.
@@ -875,6 +878,7 @@ impl MockBackend {
             hang_session_capabilities: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             thread_settings: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             hang_thread_settings: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            thread_settings_delay: Arc::new(std::sync::Mutex::new(None)),
             thread_settings_read_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             thread_settings_update_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             authored_message_ids: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),

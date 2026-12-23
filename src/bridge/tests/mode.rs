@@ -155,6 +155,39 @@ fn cancel_button(card: &Value) -> Value {
     )
 }
 
+fn progress_ack(result: Option<crate::bridge::handler::CardActionResult>) -> Value {
+    let card = result
+        .expect("the click is answered")
+        .card
+        .expect("the click acks with a progress card");
+    assert!(
+        card_buttons(&card).is_empty(),
+        "the progress ack is control-free so buttons cannot be double-clicked: {card}"
+    );
+    assert!(
+        card_text(&card).contains("正在"),
+        "the progress ack explains the work: {card}"
+    );
+    card
+}
+
+async fn wait_for_patch(platform: &RecordingPlatform, message_id: &str, needle: &str) -> Value {
+    wait_for(
+        &format!("mode card {message_id} patched with {needle:?}"),
+        || async {
+            let calls = platform.calls.lock().await;
+            calls.iter().rev().find_map(|call| match call {
+                PlatformCall::UpdateMessage {
+                    message_id: mid,
+                    card,
+                } if mid == message_id && card_text(card).contains(needle) => Some(card.clone()),
+                _ => None,
+            })
+        },
+    )
+    .await
+}
+
 #[tokio::test]
 async fn mode_no_arg_opens_control_card_with_current_values_and_choices() {
     let (_dir, app, backend, platform) = mode_app(Some("on-request"), Some("read-only"), true).await;
@@ -314,11 +347,12 @@ async fn mode_card_widening_requires_confirmation_and_cancel_sends_nothing() {
         .last()
         .cloned()
         .expect("control card");
-    let result = app
-        .host_action(select_button(&card, "approvalPolicy", "never"))
-        .await
-        .expect("select never");
-    let confirmation = result.card.expect("a confirmation card");
+    let ack = progress_ack(
+        app.host_action_on_message(select_button(&card, "approvalPolicy", "never"), "om_mode")
+            .await,
+    );
+    assert!(!card_text(&ack).contains("从不询问"));
+    let confirmation = wait_for_patch(&platform, "om_mode", "请确认放宽当前线程权限").await;
     let text = card_text(&confirmation);
     assert!(
         text.contains("按需询问") && text.contains("从不询问") && text.contains("后果"),
@@ -333,7 +367,7 @@ async fn mode_card_widening_requires_confirmation_and_cancel_sends_nothing() {
         "opening the confirmation sends no update"
     );
     let cancelled = app
-        .host_action(cancel_button(&confirmation))
+        .host_action_on_message(cancel_button(&confirmation), "om_mode")
         .await
         .expect("cancel click");
     assert!(
@@ -344,24 +378,15 @@ async fn mode_card_widening_requires_confirmation_and_cancel_sends_nothing() {
         backend.thread_settings_update_calls.lock().await.is_empty(),
         "cancelling sends no update"
     );
-    let confirmed = app
-        .host_action(confirm_button(&confirmation))
-        .await
-        .expect("confirm click");
-    assert!(confirmed.card.is_some(), "confirm refreshes the control card");
-    assert!(
-        confirmed
-            .toast
-            .as_deref()
-            .is_some_and(|toast| toast.contains("已更新")),
-        "confirm reports the update: {:?}",
-        confirmed.toast
+    progress_ack(
+        app.host_action_on_message(confirm_button(&confirmation), "om_mode")
+            .await,
     );
+    let refreshed = wait_for_patch(&platform, "om_mode", "已更新：审批策略：从不询问").await;
     let calls = backend.thread_settings_update_calls.lock().await;
     assert_eq!(calls.len(), 1, "confirm sends the one update");
     assert_eq!(calls[0].patch.approval_policy.as_deref(), Some("never"));
     assert_eq!(calls[0].patch.sandbox, None, "only approvalPolicy changes");
-    let refreshed = confirmed.card.unwrap();
     assert!(
         card_text(&refreshed).contains("从不询问") && card_text(&refreshed).contains("never"),
         "the refreshed card shows the confirmed value: {refreshed}"
@@ -377,11 +402,11 @@ async fn mode_card_tightening_applies_directly_and_sandbox_widening_confirms() {
         .last()
         .cloned()
         .expect("control card");
-    let result = app
-        .host_action(select_button(&card, "sandbox", "workspace-write"))
-        .await
-        .expect("select workspace-write");
-    let direct_card = result.card.expect("direct update refreshes the control card");
+    progress_ack(
+        app.host_action_on_message(select_button(&card, "sandbox", "workspace-write"), "om_mode")
+            .await,
+    );
+    let direct_card = wait_for_patch(&platform, "om_mode", "已更新：沙盒：工作区可写").await;
     assert!(
         backend.thread_settings_update_calls.lock().await.len() == 1,
         "a tighter sandbox applies directly"
@@ -390,11 +415,14 @@ async fn mode_card_tightening_applies_directly_and_sandbox_widening_confirms() {
         card_text(&direct_card).contains("workspace-write") && card_text(&direct_card).contains("工作区可写"),
         "the refreshed card shows the new sandbox: {direct_card}"
     );
-    let result = app
-        .host_action(select_button(&direct_card, "sandbox", "danger-full-access"))
-        .await
-        .expect("select danger-full-access");
-    let confirmation = result.card.expect("widening opens confirmation");
+    progress_ack(
+        app.host_action_on_message(
+            select_button(&direct_card, "sandbox", "danger-full-access"),
+            "om_mode",
+        )
+        .await,
+    );
+    let confirmation = wait_for_patch(&platform, "om_mode", "请确认放宽当前线程权限").await;
     let text = card_text(&confirmation);
     assert!(
         text.contains("工作区可写") && text.contains("完全放行") && text.contains("移除沙盒与网络限制"),
@@ -405,9 +433,12 @@ async fn mode_card_tightening_applies_directly_and_sandbox_widening_confirms() {
         1,
         "the widening sends nothing before confirm"
     );
-    app.host_action(confirm_button(&confirmation))
-        .await
-        .expect("confirm widening");
+    progress_ack(
+        app.host_action_on_message(confirm_button(&confirmation), "om_mode")
+            .await,
+    );
+    let refreshed = wait_for_patch(&platform, "om_mode", "已更新：沙盒：完全放行").await;
+    assert!(card_text(&refreshed).contains("danger-full-access"));
     let calls = backend.thread_settings_update_calls.lock().await;
     assert_eq!(calls.len(), 2, "confirm sends the sandbox-only update");
     assert_eq!(calls[1].patch.approval_policy, None, "no approvalPolicy is sent");
@@ -433,7 +464,7 @@ async fn mode_text_widening_confirms_and_cancel_sends_nothing() {
         backend.thread_settings_update_calls.lock().await.is_empty(),
         "the text form sends no update before confirm"
     );
-    app.host_action(cancel_button(confirmation))
+    app.host_action_on_message(cancel_button(confirmation), "om_confirm")
         .await
         .expect("cancel click");
     assert!(
@@ -468,9 +499,12 @@ async fn mode_text_tightening_applies_directly_and_sandbox_widening_sends_only_s
         1,
         "no update before confirmation"
     );
-    app.host_action(confirm_button(confirmation))
-        .await
-        .expect("confirm sandbox widening");
+    progress_ack(
+        app.host_action_on_message(confirm_button(confirmation), "om_confirm")
+            .await,
+    );
+    let refreshed = wait_for_patch(&platform, "om_confirm", "已更新：沙盒：完全放行").await;
+    assert!(card_text(&refreshed).contains("danger-full-access"));
     let calls = backend.thread_settings_update_calls.lock().await;
     assert_eq!(calls.len(), 2);
     assert_eq!(
@@ -478,6 +512,106 @@ async fn mode_text_tightening_applies_directly_and_sandbox_widening_sends_only_s
         "approval was already untrusted, so only sandboxPolicy is sent"
     );
     assert_eq!(calls[1].patch.sandbox.as_deref(), Some("danger-full-access"));
+}
+
+#[tokio::test]
+async fn mode_card_unknown_op_and_missing_message_id_refuse_without_mutation() {
+    let (_dir, app, backend, _platform) = mode_app(Some("on-request"), Some("read-only"), true).await;
+    let unknown = app
+        .host_action_on_message(
+            serde_json::json!({
+                "action": "mode",
+                "op": "bogus",
+                "chat_id": "chat_1",
+                "thread_id": "chat_1",
+                "session_id": "ses_test",
+            }),
+            "om_mode",
+        )
+        .await
+        .expect("unknown op is answered");
+    assert!(unknown.card.is_none());
+    assert!(
+        unknown
+            .toast
+            .as_deref()
+            .is_some_and(|toast| toast.contains("未知")),
+        "an unknown op is refused instead of silently dropped: {:?}",
+        unknown.toast
+    );
+    let missing = app
+        .host_action(serde_json::json!({
+            "action": "mode",
+            "op": "select",
+            "field": "approvalPolicy",
+            "value": "untrusted",
+            "chat_id": "chat_1",
+            "thread_id": "chat_1",
+            "session_id": "ses_test",
+        }))
+        .await
+        .expect("missing message id is answered");
+    assert!(missing.card.is_none());
+    assert!(
+        missing
+            .toast
+            .as_deref()
+            .is_some_and(|toast| toast.contains("无法定位")),
+        "a click without a card message id refuses without feedback: {:?}",
+        missing.toast
+    );
+    assert!(
+        backend.thread_settings_update_calls.lock().await.is_empty(),
+        "cheap callback refusals send no mutation"
+    );
+}
+
+#[tokio::test]
+async fn mode_card_click_acks_inside_budget_and_patches_result_after_ack() {
+    let settings = mode_settings(Some("on-request"), Some("read-only"), true);
+    let (_dir, app, backend, platform) = scripted_app_prepared(
+        vec![transcript()],
+        Some(SessionStatus::Idle),
+        |_| {},
+        move |backend| {
+            backend.given_thread_settings("ses_test", settings);
+            *backend
+                .thread_settings_delay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(std::time::Duration::from_millis(1_100));
+        },
+    )
+    .await;
+    send_command(&app, "/mode", "msg_mode").await;
+    let card = posted_cards(&platform)
+        .await
+        .last()
+        .cloned()
+        .expect("control card");
+    let started = std::time::Instant::now();
+    let ack = progress_ack(
+        app.host_action_on_message(select_button(&card, "approvalPolicy", "untrusted"), "om_mode")
+            .await,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < crate::feishu::ws::CARD_ACK_BUDGET,
+        "the click acks with the progress card inside the budget: {elapsed:?}"
+    );
+    assert!(card_text(&ack).contains("正在"), "{ack}");
+    assert!(
+        platform.calls.lock().await.iter().all(
+            |call| !matches!(call, PlatformCall::UpdateMessage { message_id, .. } if message_id == "om_mode")
+        ),
+        "no result patch is written before the spawned work and ack budget"
+    );
+    let patched = wait_for_patch(&platform, "om_mode", "已更新：审批策略：不可信").await;
+    assert!(card_text(&patched).contains("untrusted"));
+    let calls = backend.thread_settings_update_calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].patch.approval_policy.as_deref(), Some("untrusted"));
+    assert_eq!(calls[0].patch.sandbox, None);
 }
 
 #[tokio::test]
