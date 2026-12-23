@@ -52,6 +52,18 @@ _Avoid_: daemon (bare — say **app-server daemon**; cola has other background p
 The Codex desktop app and the ChatGPT cloud product: other clients, or a different product, not the **app-server** surface. The desktop app shares the Codex Session store only when it attaches to the same app-server daemon; an embedded server, and ChatGPT's cloud threads, share nothing with cola.
 _Avoid_: Codex when you mean the desktop app, app-server (the desktop app is a client of it), ChatGPT desktop (a different product)
 
+**Thread Settings**:
+The server-owned settings cola reads from a loaded Codex thread (approval policy, sandbox, model and similar facts) and changes only through an explicit server mutation; unknown stays unknown. cola's sandbox, approval and reasoning options are new-thread defaults only and never override an adopted thread on attach (ADR-0142).
+_Avoid_: thread config (when the loaded server state is meant), client policy
+
+**Capability Provisioning**:
+An environment-derived plan that supplies an optional Codex capability (such as Computer Use) to a thread cola creates, applied only on `thread/start`; capability status comes from the server, and an adopted or re-attached thread is never injected. Distinct from **Thread Settings** and from the detected **Installation Profile** (ADR-0142).
+_Avoid_: client profile, Desktop config
+
+**Installation Profile**:
+The machine's detected Codex installation shape — `desktop-only`, `cli-only`, `both` or `none` — used by Companion for supervision and diagnostics. It is not a user-declared client type in `[clients.codex]` (ADR-0139, ADR-0142).
+_Avoid_: selected client, provider (that is a model **Provider Id**)
+
 **Generation**:
 An OpenCode protocol era cola can speak: **V1** is the 1.18.x unprefixed compatibility surface; **V2** is the 2.0.x `/api`-only surface. The numbers name OpenCode releases, not protocol versions (ADR-0055).
 _Avoid_: version, API version, protocol v1/v2 (the numbers are OpenCode releases, not protocol versions)
