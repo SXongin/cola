@@ -812,12 +812,13 @@ mod tests {
         let gh = bin.join("gh");
         let stub = r#"#!/bin/sh
 case "$1" in
-  pr) printf '%s\n' "$STUB_HEAD" ;;
+  pr) echo "failed to run git: fatal: not a git repository" >&2; exit 1 ;;
   api)
     case "$*" in
       *"-X POST"*) printf '%s\n' "$*" >> "$STUB_LOG"; printf '{"id":123}\n' ;;
       *"/reviews?per_page=100"*) cat "$STUB_REVIEWS_FILE" ;;
       *"/comments/"*) cat "$STUB_BODY_FILE" ;;
+      *"/pulls/1 --jq .head.sha"*) printf '%s\n' "$STUB_HEAD" ;;
       *) printf '[]\n' ;;
     esac ;;
 esac
@@ -836,6 +837,7 @@ esac
         let out = Command::new("bash")
             .arg("-c")
             .arg(script)
+            .current_dir(&dir)
             .env("PATH", path)
             .env("RUNNER_TEMP", &runner_temp)
             .env("GITHUB_REPOSITORY", "owner/repo")
@@ -933,6 +935,10 @@ esac
             approve
                 .contains("steps.review-comment.outputs.comment_id || steps.head_review.outputs.comment_id"),
             "approval must fall back to the reviewed head's existing comment"
+        );
+        assert!(
+            !approve.contains("gh pr view"),
+            "approval runs without a checkout when a head review is reused; read the head through the API"
         );
     }
 

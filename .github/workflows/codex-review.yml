@@ -546,7 +546,10 @@ jobs:
         run: |
           set -euo pipefail
           . "$RUNNER_TEMP/codex-verdict.sh"
-          head=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
+          # This step also runs on a skipped re-review where checkout did not
+          # happen, so read the head through the explicit API target rather
+          # than requiring a `.git` working tree.
+          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)
           if [ "$head" != "$REVIEWED_SHA" ]; then
             echo "PR head moved from $REVIEWED_SHA to $head; the run for it decides."
             exit 0
