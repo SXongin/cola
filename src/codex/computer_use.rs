@@ -374,14 +374,21 @@ pub(crate) fn build_plan(provider: &ComputerUseProvider, codex_home: &Path) -> P
 }
 
 fn required_env(provider: &ComputerUseProvider, codex_home: &Path) -> BTreeMap<String, String> {
-    let runtime = provider.runtime_root.display().to_string();
+    // node_repl resolves its bundled @oai packages from `<runtime>/bin/node_modules`
+    // and only imports them when that directory is trusted (#1467 Windows acceptance).
+    let module_dir = provider
+        .runtime_root
+        .join("bin")
+        .join("node_modules")
+        .display()
+        .to_string();
     let mut env = BTreeMap::new();
     env.insert(
         "NODE_REPL_NODE_PATH".to_string(),
         provider.node.display().to_string(),
     );
-    env.insert("NODE_REPL_NODE_MODULE_DIRS".to_string(), runtime.clone());
-    env.insert("NODE_REPL_TRUSTED_CODE_PATHS".to_string(), runtime);
+    env.insert("NODE_REPL_NODE_MODULE_DIRS".to_string(), module_dir.clone());
+    env.insert("NODE_REPL_TRUSTED_CODE_PATHS".to_string(), module_dir);
     env.insert(
         "NODE_REPL_TRUSTED_SERVICES".to_string(),
         TRUSTED_SERVICES.to_string(),
