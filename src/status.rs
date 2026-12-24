@@ -741,16 +741,20 @@ async fn doctor_checks(
     let local_agent = crate::preflight::local_preflight(state, client, check_turn, true).await;
     checks.extend(local_agent.checks.clone());
     let active = state.active_client();
-    let codex_environment = active
+    let platform = crate::codex::computer_use::ComputerUsePlatform::current();
+    if active
         .as_ref()
         .is_some_and(|active| active.kind == config::ClientKind::Codex)
-        .then(|| crate::codex::discovery::Environment::from_env().ok())
-        .flatten();
-    checks.extend(codex_diagnostic_checks(
-        active.as_ref(),
-        codex_environment.as_ref(),
-        crate::codex::computer_use::ComputerUsePlatform::current(),
-    ));
+    {
+        match crate::codex::discovery::Environment::from_env() {
+            Ok(environment) => checks.extend(codex_diagnostic_checks(
+                active.as_ref(),
+                Some(&environment),
+                platform,
+            )),
+            Err(error) => checks.extend(codex_environment_error_checks(active.as_ref(), &error, platform)),
+        }
+    }
 
     checks.push(lock_check(crate::lock_state()));
     checks.push(log_check(log_path));
@@ -810,6 +814,27 @@ pub(crate) fn codex_diagnostic_checks(
         crate::codex::diagnostics::stale_mcp_path_check(&environment.home),
         crate::codex::computer_use::doctor_check_for_platform(enabled, environment, platform),
     ]
+}
+
+/// Codex-only Computer Use diagnostic row when the shared Codex environment
+/// could not be resolved (for example a relative `CODEX_HOME`). Non-Codex
+/// clients get no Codex rows at all.
+pub(crate) fn codex_environment_error_checks(
+    active: Option<&config::ActiveClient>,
+    error: &crate::codex::CodexError,
+    platform: crate::codex::computer_use::ComputerUsePlatform,
+) -> Vec<Check> {
+    let Some(active) = active.filter(|active| active.kind == config::ClientKind::Codex) else {
+        return Vec::new();
+    };
+    let enabled = active
+        .codex()
+        .is_some_and(|settings| settings.capabilities.computer_use);
+    vec![crate::codex::computer_use::doctor_check_for_environment_error(
+        enabled,
+        &error.to_string(),
+        platform,
+    )]
 }
 
 /// Whether the registered launcher belongs to the same install as the running
@@ -4637,5 +4662,88 @@ generation = "v2"
         assert!(check.detail.contains("不受支持"), "{}", check.detail);
         assert!(check.detail.contains("Windows"), "{}", check.detail);
         assert!(check.detail.contains("未启用"), "{}", check.detail);
+    }
+
+    struct EnvVarGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set_relative_codex_home(value: &str) -> Self {
+            let previous = std::env::var_os("CODEX_HOME");
+            unsafe { std::env::set_var("CODEX_HOME", value) };
+            Self { previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("CODEX_HOME", value),
+                    None => std::env::remove_var("CODEX_HOME"),
+                }
+            }
+        }
+    }
+
+    /// #1468: an active Codex client with an unresolvable environment (such as
+    /// a relative `CODEX_HOME`) still gets the Computer Use row with a named
+    /// cause instead of silently losing the diagnostic.
+    #[test]
+    fn doctor_reports_codex_environment_error_in_computer_use_row() {
+        use crate::codex::computer_use::{CHECK_LABEL, ComputerUsePlatform};
+
+        let error = {
+            let _guard = EnvVarGuard::set_relative_codex_home(".relative-codex-home");
+            crate::codex::discovery::Environment::from_env()
+                .expect_err("relative CODEX_HOME must fail environment resolution")
+        };
+        assert!(error.to_string().contains("CODEX_HOME"), "{error}");
+
+        let enabled = active_client(
+            "[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\ncomputer_use = true\n",
+        );
+        let checks = codex_environment_error_checks(Some(&enabled), &error, ComputerUsePlatform::Windows);
+        let check = checks
+            .iter()
+            .find(|check| check.label == CHECK_LABEL)
+            .expect("the Computer Use row");
+        assert_eq!(check.status, CheckStatus::Fail, "{check:?}");
+        assert!(check.detail.contains("已启用"), "{}", check.detail);
+        assert!(check.detail.contains("computer_use = true"), "{}", check.detail);
+        assert!(check.detail.contains("CODEX_HOME"), "{}", check.detail);
+        assert!(check.detail.contains("absolute"), "{}", check.detail);
+        assert!(
+            check.detail.contains("修复") && check.detail.contains("cola doctor"),
+            "{}",
+            check.detail
+        );
+
+        let disabled =
+            active_client("[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\n");
+        let checks = codex_environment_error_checks(Some(&disabled), &error, ComputerUsePlatform::Windows);
+        let check = checks
+            .iter()
+            .find(|check| check.label == CHECK_LABEL)
+            .expect("the Computer Use row");
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!(check.detail.contains("未启用"), "{}", check.detail);
+        assert!(check.detail.contains("computer_use = false"), "{}", check.detail);
+        assert!(check.detail.contains("CODEX_HOME"), "{}", check.detail);
+        assert!(
+            doctor_ok(&checks),
+            "disabled with an unresolved environment is informational: {checks:?}"
+        );
+
+        let opencode = active_client(
+            "[bridge]\ndefault_client = \"default\"\n\n[clients.ada]\nkind = \"codex\"\ncomputer_use = true\n",
+        );
+        assert_eq!(opencode.kind, config::ClientKind::Opencode);
+        let checks = codex_environment_error_checks(Some(&opencode), &error, ComputerUsePlatform::Windows);
+        assert!(
+            checks.iter().all(|check| check.label != CHECK_LABEL),
+            "OpenCode must not get a Codex Computer Use row: {checks:?}"
+        );
     }
 }
