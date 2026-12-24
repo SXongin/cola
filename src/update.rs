@@ -3,7 +3,8 @@
 //!
 //! - GitHub Releases installs self-update: check `releases/latest`, download the
 //!   asset for the current platform, verify it against the release's
-//!   `SHA256SUMS`, atomically replace the running binary, and restart.
+//!   `SHA256SUMS`, atomically replace the running binary and sibling
+//!   `cola-companion` launcher as one same-version unit, and restart.
 //! - A cargo-tracked install (`cargo install colark` / `cargo binstall colark`,
 //!   detected from cargo's install receipt) is never replaced: availability is
 //!   checked on the crates.io sparse index and the user is given the cargo
@@ -464,9 +465,19 @@ fn expected_checksum(sums: &str, asset_name: &str) -> Option<String> {
     })
 }
 
+/// The binaries a release archive carries into `dest_dir`: the main `cola`
+/// binary and, when the archive includes it, the Windows no-console sibling
+/// `cola-companion` launcher. Both ship from the same release tag and are
+/// replaced as one same-version unit.
+#[derive(Debug)]
+struct ReleaseBinaries {
+    main: PathBuf,
+    companion: Option<PathBuf>,
+}
+
 /// Download the release archive + `SHA256SUMS`, verify the archive's checksum,
-/// extract the binary, and return its path (inside `dest_dir`).
-pub async fn download_and_verify(info: &UpdateInfo, dest_dir: &Path) -> anyhow::Result<PathBuf> {
+/// extract the release binaries, and return their paths (inside `dest_dir`).
+async fn download_and_verify(info: &UpdateInfo, dest_dir: &Path) -> anyhow::Result<ReleaseBinaries> {
     let client = reqwest::Client::new();
     let archive = client
         .get(&info.asset_url)
@@ -498,39 +509,43 @@ pub async fn download_and_verify(info: &UpdateInfo, dest_dir: &Path) -> anyhow::
         info.asset_name
     );
 
-    extract_binary(&archive, dest_dir)
+    extract_binaries(&archive, dest_dir)
 }
 
-/// Extract the `cola` binary from the release archive into `dest_dir`.
+/// Extract the main `cola` binary and optional sibling `cola-companion` from
+/// the tar release archive into `dest_dir`.
 #[cfg(not(target_os = "windows"))]
-fn extract_binary(archive: &[u8], dest_dir: &Path) -> anyhow::Result<PathBuf> {
+fn extract_binaries(archive: &[u8], dest_dir: &Path) -> anyhow::Result<ReleaseBinaries> {
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
-    let entry = tar
-        .entries()
-        .context("list archive entries")?
-        .filter_map(|e| e.ok())
-        .find(|e| {
-            e.path()
-                .ok()
-                .and_then(|p| p.file_name().map(|name| name == "cola"))
-                .unwrap_or(false)
-        })
-        .context("no `cola` entry in archive")?;
-    let dest = dest_dir.join("cola");
-    let mut out = std::fs::File::create(&dest).context("create new binary")?;
-    let mut reader = entry;
-    std::io::copy(&mut reader, &mut out).context("extract binary")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))
-            .context("make new binary executable")?;
+    let mut main = None;
+    let mut companion = None;
+    for entry in tar.entries().context("list archive entries")? {
+        let mut entry = entry.context("read archive entry")?;
+        let name = entry
+            .path()
+            .ok()
+            .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let (dest, slot) = match name.as_str() {
+            "cola" if main.is_none() => (dest_dir.join("cola"), &mut main),
+            "cola-companion" if companion.is_none() => (dest_dir.join("cola-companion"), &mut companion),
+            _ => continue,
+        };
+        let mut out = std::fs::File::create(&dest).context("create new binary")?;
+        std::io::copy(&mut entry, &mut out).context("extract binary")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))
+                .context("make new binary executable")?;
+        }
+        *slot = Some(dest);
     }
-    Ok(dest)
+    let main = main.context("no `cola` entry in archive")?;
+    Ok(ReleaseBinaries { main, companion })
 }
 
-/// Whether a release-zip entry is the main `cola.exe` binary (not the sibling
-/// `cola-companion.exe` launcher, which self-update leaves in place).
+/// Whether a release-zip entry is the main `cola.exe` binary.
 #[cfg(any(target_os = "windows", test))]
 fn zip_entry_is_cola_exe(name: &str) -> bool {
     name.rsplit(['/', '\\'])
@@ -538,31 +553,52 @@ fn zip_entry_is_cola_exe(name: &str) -> bool {
         .is_some_and(|base| base.eq_ignore_ascii_case("cola.exe"))
 }
 
-/// Extract the `cola` binary from the release zip into `dest_dir`.
-#[cfg(target_os = "windows")]
-fn extract_binary(archive: &[u8], dest_dir: &Path) -> anyhow::Result<PathBuf> {
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).context("open release zip")?;
-    let mut dest: Option<PathBuf> = None;
-    for i in 0..zip.len() {
-        let mut file = zip.by_index(i).context("read zip entry")?;
-        let name = file.name().context("read zip entry name")?.to_string();
-        if zip_entry_is_cola_exe(&name) {
-            let path = dest_dir.join("cola.exe");
-            let mut out = std::fs::File::create(&path).context("create new binary")?;
-            std::io::copy(&mut file, &mut out).context("extract binary")?;
-            dest = Some(path);
-            break;
-        }
-    }
-    dest.context("no `cola` exe in release zip")
+/// Whether a release-zip entry is the sibling `cola-companion.exe` launcher.
+#[cfg(any(target_os = "windows", test))]
+fn zip_entry_is_companion_exe(name: &str) -> bool {
+    name.rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|base| base.eq_ignore_ascii_case("cola-companion.exe"))
 }
 
-/// Atomically replace the running binary at `current_exe` with `new_binary`.
-///
-/// Unix: `rename` replaces atomically (the running process keeps the old inode).
-/// Windows: a running exe cannot be overwritten, so the old file is renamed
-/// aside first, then the new one moved into place, rolling back on failure.
-pub fn install(new_binary: &Path, current_exe: &Path) -> anyhow::Result<()> {
+/// Extract the main `cola.exe` and optional sibling `cola-companion.exe` from
+/// the release zip into `dest_dir`.
+#[cfg(target_os = "windows")]
+fn extract_binaries(archive: &[u8], dest_dir: &Path) -> anyhow::Result<ReleaseBinaries> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).context("open release zip")?;
+    let mut main = None;
+    let mut companion = None;
+    for i in 0..zip.len() {
+        if main.is_some() && companion.is_some() {
+            break;
+        }
+        let mut file = zip.by_index(i).context("read zip entry")?;
+        let name = file.name().context("read zip entry name")?.to_string();
+        let (dest, slot) = if zip_entry_is_cola_exe(&name) && main.is_none() {
+            (dest_dir.join("cola.exe"), &mut main)
+        } else if zip_entry_is_companion_exe(&name) && companion.is_none() {
+            (dest_dir.join("cola-companion.exe"), &mut companion)
+        } else {
+            continue;
+        };
+        let mut out = std::fs::File::create(&dest).context("create new binary")?;
+        std::io::copy(&mut file, &mut out).context("extract binary")?;
+        *slot = Some(dest);
+    }
+    let main = main.context("no `cola` exe in release zip")?;
+    Ok(ReleaseBinaries { main, companion })
+}
+
+/// The sibling launcher path next to the main binary on this platform.
+fn companion_sibling(current_exe: &Path) -> PathBuf {
+    current_exe.with_file_name(if cfg!(windows) {
+        "cola-companion.exe"
+    } else {
+        "cola-companion"
+    })
+}
+
+fn validate_install_target(current_exe: &Path) -> anyhow::Result<()> {
     // Fail closed on a target that cannot be the binary we are running (issue
     // #551): `fs::rename` to a NONEXISTENT destination succeeds and creates
     // it, which is how an update of a replaced-under-us daemon left a phantom
@@ -585,27 +621,127 @@ pub fn install(new_binary: &Path, current_exe: &Path) -> anyhow::Result<()> {
             current_exe.display()
         );
     }
+    Ok(())
+}
+
+/// One replaced file whose previous version is kept aside until the pair is
+/// installed, so a later failure can restore the old binary.
+struct StagedReplacement {
+    target: PathBuf,
+    backup: Option<PathBuf>,
+}
+
+impl StagedReplacement {
+    fn commit(self) {
+        if let Some(backup) = self.backup {
+            let _ = std::fs::remove_file(backup);
+        }
+    }
+
+    fn rollback(self) {
+        let _ = std::fs::remove_file(&self.target);
+        if let Some(backup) = self.backup {
+            let _ = std::fs::rename(backup, &self.target);
+        }
+    }
+}
+
+fn stage_replacement(
+    new_binary: &Path,
+    target: &Path,
+    require_existing: bool,
+) -> anyhow::Result<StagedReplacement> {
+    anyhow::ensure!(
+        new_binary.is_file(),
+        "拒绝安装到 {}：新二进制不存在",
+        target.display()
+    );
+    let existed = target.is_file();
+    if require_existing {
+        anyhow::ensure!(existed, "拒绝安装到 {}：它不是磁盘上的已有文件", target.display());
+    } else if target.exists() && !existed {
+        anyhow::bail!("拒绝安装到 {}：目标不是文件", target.display());
+    }
+    let backup = if existed {
+        let name = target
+            .file_name()
+            .map(|name| format!("{}.old-update", name.to_string_lossy()))
+            .unwrap_or_else(|| "cola.old-update".to_string());
+        let backup = target.with_file_name(name);
+        let _ = std::fs::remove_file(&backup);
+        std::fs::rename(target, &backup)
+            .with_context(|| format!("rename old binary to {}", backup.display()))?;
+        Some(backup)
+    } else {
+        None
+    };
+    match std::fs::rename(new_binary, target) {
+        Ok(()) => Ok(StagedReplacement {
+            target: target.to_path_buf(),
+            backup,
+        }),
+        Err(error) => {
+            if let Some(backup) = &backup {
+                let _ = std::fs::rename(backup, target);
+            }
+            Err(error).with_context(|| format!("move new binary into {}", target.display()))
+        }
+    }
+}
+
+/// Replace the running `cola` binary with `new_binary`, leaving the target
+/// usable when the replacement fails.
+///
+/// Unix: `rename` replaces atomically (the running process keeps the old inode).
+/// Windows: a running exe cannot be overwritten, so the old file is renamed
+/// aside first, then the new one moved into place, rolling back on failure.
+pub fn install(new_binary: &Path, current_exe: &Path) -> anyhow::Result<()> {
+    validate_install_target(current_exe)?;
+    anyhow::ensure!(
+        new_binary.is_file(),
+        "拒绝安装到 {}：新二进制不存在",
+        current_exe.display()
+    );
     #[cfg(target_os = "windows")]
     {
-        let old = current_exe.with_extension("old.exe");
-        std::fs::rename(current_exe, &old)
-            .with_context(|| format!("rename running binary to {}", old.display()))?;
-        match std::fs::rename(new_binary, current_exe) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&old);
-                Ok(())
-            }
-            Err(e) => {
-                let _ = std::fs::rename(&old, current_exe); // roll back
-                Err(e).with_context(|| format!("move new binary into {}", current_exe.display()))
-            }
-        }
+        let staged = stage_replacement(new_binary, current_exe, true)?;
+        staged.commit();
+        Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
         std::fs::rename(new_binary, current_exe)
             .with_context(|| format!("replace {}", current_exe.display()))?;
         Ok(())
+    }
+}
+
+/// Install the release binaries as one same-version unit: the main `cola`
+/// binary and, when the archive carries it, the sibling `cola-companion`
+/// launcher. The companion is staged first; if replacing the main binary fails,
+/// the companion is rolled back so the old pair stays usable. A release archive
+/// without the launcher leaves any existing sibling untouched (the legacy
+/// fallback remains valid).
+fn install_release(release: &ReleaseBinaries, current_exe: &Path) -> anyhow::Result<()> {
+    validate_install_target(current_exe)?;
+    let companion_target = companion_sibling(current_exe);
+    let staged_companion = match &release.companion {
+        Some(new) => Some(stage_replacement(new, &companion_target, false)?),
+        None => None,
+    };
+    match install(&release.main, current_exe) {
+        Ok(()) => {
+            if let Some(staged) = staged_companion {
+                staged.commit();
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(staged) = staged_companion {
+                staged.rollback();
+            }
+            Err(error)
+        }
     }
 }
 
@@ -944,7 +1080,7 @@ pub async fn run_update(reporter: &dyn UpdateReporter, mode: UpdateMode) -> Upda
                     reporter.report(format!("❌ 下载或校验失败：{e}")).await;
                     UpdateOutcome::Failed
                 }
-                Ok(new_binary) => match install(&new_binary, &exe) {
+                Ok(release) => match install_release(&release, &exe) {
                     Err(e) => {
                         reporter.report(format!("❌ 替换二进制失败：{e}")).await;
                         UpdateOutcome::Failed
@@ -1375,7 +1511,7 @@ not json at all
 
     #[cfg(not(target_os = "windows"))]
     #[test]
-    fn extract_binary_reads_single_file_archive() {
+    fn extract_binaries_reads_main_and_companion_from_tar_archive() {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         {
             let mut tar = tar::Builder::new(&mut gz);
@@ -1396,33 +1532,57 @@ not json at all
         let archive = gz.finish().unwrap();
 
         let dir = tempfile::tempdir().unwrap();
-        let exe = extract_binary(&archive, dir.path()).unwrap();
-        assert_eq!(exe.file_name().unwrap(), "cola");
-        assert_eq!(std::fs::read(&exe).unwrap(), b"\x7fELF!\x01");
+        let release = extract_binaries(&archive, dir.path()).unwrap();
+        assert_eq!(release.main.file_name().unwrap(), "cola");
+        assert_eq!(std::fs::read(&release.main).unwrap(), b"\x7fELF!\x01");
+        let companion = release.companion.expect("companion shim extracted");
+        assert_eq!(companion.file_name().unwrap(), "cola-companion");
+        assert_eq!(std::fs::read(&companion).unwrap(), b"shim");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&exe).unwrap().permissions().mode() & 0o111,
-                0o111
-            );
+            for path in [&release.main, &companion] {
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o111,
+                    0o111
+                );
+            }
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
-    fn release_zip_selects_only_the_main_cola_exe() {
+    fn extract_binaries_tolerates_an_archive_without_the_launcher() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "cola", b"main".as_slice()).unwrap();
+            tar.finish().unwrap();
+        }
+        let archive = gz.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let release = extract_binaries(&archive, dir.path()).unwrap();
+        assert!(release.companion.is_none());
+    }
+
+    #[test]
+    fn release_zip_selects_main_and_companion_entries() {
         assert!(zip_entry_is_cola_exe("cola.exe"));
         assert!(zip_entry_is_cola_exe("bin/cola.exe"));
         assert!(!zip_entry_is_cola_exe("cola-companion.exe"));
         assert!(!zip_entry_is_cola_exe("bin/cola-companion.exe"));
+        assert!(zip_entry_is_companion_exe("cola-companion.exe"));
+        assert!(zip_entry_is_companion_exe("bin/cola-companion.exe"));
+        assert!(!zip_entry_is_companion_exe("cola.exe"));
     }
 
-    /// The zip side of the archive contract, run by the Windows CI job (the
-    /// extractor below is Windows-only): a release zip with one `cola.exe`
-    /// yields that binary, which is what zip 9's fallible `entry.name()` gates.
     #[cfg(target_os = "windows")]
     #[test]
-    fn extract_binary_reads_single_exe_zip_archive() {
+    fn extract_binaries_reads_main_and_companion_from_zip_archive() {
         use std::io::Write;
 
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -1435,9 +1595,128 @@ not json at all
         let archive = zip.finish().unwrap().into_inner();
 
         let dir = tempfile::tempdir().unwrap();
-        let exe = extract_binary(&archive, dir.path()).unwrap();
-        assert_eq!(exe.file_name().unwrap(), "cola.exe");
-        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ\x90\x00\x01");
+        let release = extract_binaries(&archive, dir.path()).unwrap();
+        assert_eq!(release.main.file_name().unwrap(), "cola.exe");
+        assert_eq!(std::fs::read(&release.main).unwrap(), b"MZ\x90\x00\x01");
+        let companion = release.companion.expect("companion exe extracted");
+        assert_eq!(companion.file_name().unwrap(), "cola-companion.exe");
+        assert_eq!(std::fs::read(&companion).unwrap(), b"MZcompanion");
+    }
+
+    #[test]
+    fn install_release_replaces_main_and_companion_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join(companion_sibling_name("cola"));
+        let companion = dir.path().join(companion_sibling_name("cola-companion"));
+        std::fs::write(&current, b"old-main").unwrap();
+        std::fs::write(&companion, b"old-shim").unwrap();
+        let new_main = dir.path().join("new-main");
+        let new_companion = dir.path().join("new-shim");
+        std::fs::write(&new_main, b"new-main").unwrap();
+        std::fs::write(&new_companion, b"new-shim").unwrap();
+        let release = ReleaseBinaries {
+            main: new_main,
+            companion: Some(new_companion),
+        };
+        install_release(&release, &current).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"new-main");
+        assert_eq!(std::fs::read(&companion).unwrap(), b"new-shim");
+        assert!(!dir.path().join("new-main").exists());
+        assert!(!dir.path().join("new-shim").exists());
+    }
+
+    #[test]
+    fn install_release_installs_a_missing_companion_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join(companion_sibling_name("cola"));
+        let companion = dir.path().join(companion_sibling_name("cola-companion"));
+        std::fs::write(&current, b"old-main").unwrap();
+        let new_main = dir.path().join("new-main");
+        let new_companion = dir.path().join("new-shim");
+        std::fs::write(&new_main, b"new-main").unwrap();
+        std::fs::write(&new_companion, b"new-shim").unwrap();
+        let release = ReleaseBinaries {
+            main: new_main,
+            companion: Some(new_companion),
+        };
+        install_release(&release, &current).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"new-main");
+        assert_eq!(std::fs::read(&companion).unwrap(), b"new-shim");
+    }
+
+    #[test]
+    fn install_release_rolls_back_the_companion_when_main_replacement_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join(companion_sibling_name("cola"));
+        let companion = dir.path().join(companion_sibling_name("cola-companion"));
+        std::fs::write(&current, b"old-main").unwrap();
+        std::fs::write(&companion, b"old-shim").unwrap();
+        let missing_main = dir.path().join("missing-main");
+        let new_companion = dir.path().join("new-shim");
+        std::fs::write(&new_companion, b"new-shim").unwrap();
+        let release = ReleaseBinaries {
+            main: missing_main,
+            companion: Some(new_companion),
+        };
+        let error = install_release(&release, &current).unwrap_err();
+        assert!(error.to_string().contains("拒绝"), "{error}");
+        assert_eq!(std::fs::read(&current).unwrap(), b"old-main");
+        assert_eq!(std::fs::read(&companion).unwrap(), b"old-shim");
+    }
+
+    #[test]
+    fn install_release_without_companion_keeps_the_existing_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join(companion_sibling_name("cola"));
+        let companion = dir.path().join(companion_sibling_name("cola-companion"));
+        std::fs::write(&current, b"old-main").unwrap();
+        std::fs::write(&companion, b"old-shim").unwrap();
+        let new_main = dir.path().join("new-main");
+        std::fs::write(&new_main, b"new-main").unwrap();
+        let release = ReleaseBinaries {
+            main: new_main,
+            companion: None,
+        };
+        install_release(&release, &current).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"new-main");
+        assert_eq!(
+            std::fs::read(&companion).unwrap(),
+            b"old-shim",
+            "an archive without the launcher must not delete the existing sibling"
+        );
+    }
+
+    #[test]
+    fn install_release_leaves_main_untouched_when_companion_replacement_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join(companion_sibling_name("cola"));
+        let companion = dir.path().join(companion_sibling_name("cola-companion"));
+        std::fs::write(&current, b"old-main").unwrap();
+        std::fs::write(&companion, b"old-shim").unwrap();
+        let new_main = dir.path().join("new-main");
+        std::fs::write(&new_main, b"new-main").unwrap();
+        let missing_companion = dir.path().join("missing-shim");
+        let release = ReleaseBinaries {
+            main: new_main,
+            companion: Some(missing_companion),
+        };
+        assert!(install_release(&release, &current).is_err());
+        assert_eq!(std::fs::read(&current).unwrap(), b"old-main");
+        assert_eq!(std::fs::read(&companion).unwrap(), b"old-shim");
+    }
+
+    fn companion_sibling_name(main_name: &str) -> String {
+        if cfg!(windows) {
+            if main_name == "cola" {
+                "cola.exe".to_string()
+            } else {
+                "cola-companion.exe".to_string()
+            }
+        } else if main_name == "cola" {
+            "cola".to_string()
+        } else {
+            "cola-companion".to_string()
+        }
     }
 
     #[cfg(not(target_os = "windows"))]

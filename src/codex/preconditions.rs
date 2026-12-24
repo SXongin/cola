@@ -43,19 +43,6 @@ use super::error::CodexError;
 #[cfg(windows)]
 const ERROR_ACCESS_DENIED: i32 = 5;
 
-/// `CREATE_SUSPENDED`: the probe child must never execute a single instruction.
-#[cfg(windows)]
-const CREATE_SUSPENDED: u32 = 0x0000_0004;
-
-/// `DETACHED_PROCESS`: the probe child must not inherit cola's console.
-#[cfg(windows)]
-const DETACHED_PROCESS: u32 = 0x0000_0008;
-
-/// `CREATE_BREAKAWAY_FROM_JOB`: the flag upstream's daemon launch needs, and
-/// the one a restricted launcher rejects.
-#[cfg(windows)]
-const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-
 /// The token's elevation, as far as the process can tell.
 ///
 /// `Unknown` is a **failure**, not a non-elevated answer: the query error is
@@ -409,9 +396,9 @@ fn spawn_suspended(executable: &Path, breakaway: bool) -> SpawnAttempt {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut flags = CREATE_SUSPENDED | DETACHED_PROCESS;
+    let mut flags = crate::windows_flags::CREATE_SUSPENDED | crate::windows_flags::DETACHED_PROCESS;
     if breakaway {
-        flags |= CREATE_BREAKAWAY_FROM_JOB;
+        flags |= crate::windows_flags::CREATE_BREAKAWAY_FROM_JOB;
     }
     command.creation_flags(flags);
     match command.spawn() {

@@ -400,8 +400,7 @@ async fn probe_binary(binary: &Path) -> Result<ProbedBinary> {
     version_command.arg("--version").kill_on_drop(true);
     #[cfg(windows)]
     {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        version_command.creation_flags(CREATE_NO_WINDOW);
+        version_command.creation_flags(crate::windows_flags::CREATE_NO_WINDOW);
     }
     let version = tokio::time::timeout(PROBE_TIMEOUT, version_command.output())
         .await
@@ -463,8 +462,7 @@ async fn generate_schema(binary: &Path, directory: &Path, experimental: bool) ->
     schema_command.kill_on_drop(true);
     #[cfg(windows)]
     {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        schema_command.creation_flags(CREATE_NO_WINDOW);
+        schema_command.creation_flags(crate::windows_flags::CREATE_NO_WINDOW);
     }
     let status = tokio::time::timeout(PROBE_TIMEOUT, schema_command.status())
         .await

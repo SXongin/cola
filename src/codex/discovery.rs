@@ -1298,8 +1298,7 @@ async fn run_cli(
         .kill_on_drop(kill_on_drop);
     #[cfg(windows)]
     {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(crate::windows_flags::CREATE_NO_WINDOW);
     }
     match tokio::time::timeout(timeout, command.output()).await {
         Ok(Ok(output)) => Ok(output),
@@ -1947,7 +1946,7 @@ pub(crate) fn daemon_socket_spellings(daemon: &Path) -> Vec<String> {
 /// The literal target a symlink stores, with a relative target resolved
 /// against the link's parent. **Not** canonicalised: lsof binds and reports
 /// this spelling, so it is one of the spellings a control-path row may carry.
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(target_os = "macos", test))]
 fn literal_link_target(path: &Path) -> Option<PathBuf> {
     let target = std::fs::read_link(path).ok()?;
     if target.is_absolute() {

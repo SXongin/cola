@@ -25,6 +25,8 @@ All runtime state defaults to `~/.cola/`:
 | `cola.lock` | singleton lock (one cola per machine) | — |
 | `restart-notify.json` | restart announcement bookkeeping | — |
 | `companion.log` | companion supervisor log (daily rotation) | — |
+| `companion-bridge.log` | companion bridge log (daily rotation, separate from the supervisor) | — |
+| `companion-launcher.log` | hidden launcher failure log (Windows `cola-companion.exe`) | — |
 | `companion.json` | companion transport mode (`shared` / `standalone`) | — |
 | `companion.lock` | companion supervisor singleton lock | — |
 | `companion-bridge.pid` | loopback bridge PID for stop/repair | — |
@@ -731,7 +733,13 @@ and daemon startup use the bundled runtime; when that runtime is missing or
 cannot run, status/doctor report its exact path and remedy instead of a generic
 `codex` missing error.
 `cola companion uninstall --yes` stops the companion and cola, removes the
-autostart registration, and clears the shared environment.
+autostart registration, and clears the shared environment. The supervisor
+observes Desktop but does not auto-launch it at sign-in: open ChatGPT Desktop
+normally or run `cola companion desktop`, which applies the active mode and
+hands off idle subscriptions first. `cola companion repair` holds the
+supervisor lock and skips while a supervisor is already running; its bridge
+helper logs separately to `companion-bridge.log`, and launcher failures go to
+`companion-launcher.log`.
 
 **macOS.** There is no loopback bridge: Desktop attaches directly to the
 daemon's AF_UNIX control socket. `cola autostart enable` writes a LaunchAgent
@@ -1278,11 +1286,15 @@ took the lock before reporting success.
 `/update` (Feishu) or `cola update [--check]` updates whichever channel cola
 was installed through.
 
-- **GitHub Releases installs**: checks GitHub Releases, downloads the binary for
-  your platform, verifies it against the release's `SHA256SUMS`, replaces the
-  running binary and restarts. The binary's directory must be
-  **user-writable** (see [Install](#install)). Under a systemd unit the restart
-  hands back to `Restart=on-failure`; elsewhere cola re-execs itself.
+- **GitHub Releases installs**: checks GitHub Releases, downloads the binaries for
+  your platform, verifies them against the release's `SHA256SUMS`, replaces the
+  running `cola` binary and its sibling `cola-companion` launcher as one
+  same-version unit, and restarts. If replacing the main binary fails, the
+  companion replacement is rolled back so the old pair stays usable; the
+  launcher is version-agnostic, so a transition overlap still launches the old
+  binary. The binary's directory must be **user-writable** (see
+  [Install](#install)). Under a systemd unit the restart hands back to
+  `Restart=on-failure`; elsewhere cola re-execs itself.
 - **cargo installs** (`cargo install colark` / `cargo binstall colark`): cola
   detects cargo's install receipt and replaces nothing. It checks the crates.io
   version and replies with the command to run: `cargo install colark` — which

@@ -554,9 +554,13 @@ pub(crate) fn desktop_detail(
         return "ChatGPT Desktop 未安装".to_string();
     }
     if !running {
-        return match &desktop.package_version {
+        let detail = match &desktop.package_version {
             Some(version) => format!("ChatGPT Desktop 已安装（版本 {version}），未运行"),
             None => "ChatGPT Desktop 已安装，未运行".to_string(),
+        };
+        return match mode {
+            Mode::Standalone => format!("standalone 模式：{detail}"),
+            Mode::Shared => detail,
         };
     }
     let pids = topology
@@ -657,7 +661,7 @@ pub(crate) fn render_status(status: &CompanionStatus) -> String {
     out.push_str(&format!("Supervisor: {}\n", supervisor_line(status)));
     out.push_str(&format!("环境变量: {}\n", env_line(&status.env)));
     out.push_str(&format!(
-        "Codex daemon: {}\n",
+        "Codex app-server daemon: {}\n",
         component_line(&status.daemon.state, &status.daemon.detail)
     ));
     out.push_str(&format!(
@@ -897,16 +901,22 @@ fn supervisor_check(status: &CompanionStatus) -> Check {
 
 fn daemon_check(status: &CompanionStatus) -> Check {
     if !status.client.codex {
-        return Check::pass("Codex daemon", "当前客户端不是 Codex，跳过 daemon 生命周期");
+        return Check::pass(
+            "Codex app-server daemon",
+            "当前客户端不是 Codex，跳过 daemon 生命周期",
+        );
     }
     let remedy = daemon_remedy(status);
     match status.daemon.state.as_str() {
-        "running" => Check::pass("Codex daemon", status.daemon.detail.clone()),
+        "running" => Check::pass("Codex app-server daemon", status.daemon.detail.clone()),
         "absent" => Check::fail(
-            "Codex daemon",
+            "Codex app-server daemon",
             format!("未运行：{}；{remedy}", status.daemon.detail),
         ),
-        _ => Check::fail("Codex daemon", format!("{}；{remedy}", status.daemon.detail)),
+        _ => Check::fail(
+            "Codex app-server daemon",
+            format!("{}；{remedy}", status.daemon.detail),
+        ),
     }
 }
 
@@ -1127,10 +1137,7 @@ fn desktop_check(status: &CompanionStatus) -> Check {
                 "standalone 模式但 Desktop 仍连接到共享 daemon/bridge——完全退出 Desktop 后运行 `cola companion desktop --standalone`",
             );
         }
-        return Check::pass(
-            "ChatGPT Desktop",
-            format!("standalone 模式：{}", status.desktop.detail),
-        );
+        return Check::pass("ChatGPT Desktop", status.desktop.detail.clone());
     }
     if !status.desktop.embedded.is_empty() {
         let pids = status
@@ -1325,8 +1332,50 @@ mod tests {
             cmd: "codex.exe app-server".to_string(),
         }];
         status.desktop.attached = Some(false);
+        status.desktop.detail =
+            "standalone 模式：ChatGPT Desktop (PID 10) 使用内嵌 app-server（PID 11）".to_string();
         let checks = doctor_checks(&status);
-        assert_eq!(check(&checks, "ChatGPT Desktop").status, CheckStatus::Pass);
+        let desktop = check(&checks, "ChatGPT Desktop");
+        assert_eq!(desktop.status, CheckStatus::Pass);
+        assert_eq!(
+            desktop.detail.matches("standalone 模式：").count(),
+            1,
+            "the standalone prefix must appear once: {}",
+            desktop.detail
+        );
+    }
+
+    #[test]
+    fn standalone_doctor_names_the_mode_when_desktop_is_not_running() {
+        let mut status = standalone_status();
+        status.desktop.processes.clear();
+        status.desktop.attached = None;
+        status.desktop.detail = desktop_detail(
+            platform::HostPlatform::Windows,
+            Mode::Standalone,
+            &DesktopTopology {
+                processes: Vec::new(),
+                embedded: Vec::new(),
+                connections: Some(Vec::new()),
+                attached: None,
+            },
+            4500,
+            &DesktopInstallation {
+                installed: true,
+                package_version: Some("26.1215.22330.0".to_string()),
+                ..DesktopInstallation::default()
+            },
+            InstallationProfile::Both,
+        );
+        let checks = doctor_checks(&status);
+        let desktop = check(&checks, "ChatGPT Desktop");
+        assert_eq!(desktop.status, CheckStatus::Pass);
+        assert_eq!(
+            desktop.detail.matches("standalone 模式：").count(),
+            1,
+            "{}",
+            desktop.detail
+        );
     }
 
     #[test]
@@ -1411,7 +1460,10 @@ mod tests {
         status.env.applied = Some(false);
         let checks = doctor_checks(&status);
         assert_eq!(check(&checks, "Companion 模式").status, CheckStatus::Pass);
-        assert_eq!(check(&checks, "Codex daemon").status, CheckStatus::Pass);
+        assert_eq!(
+            check(&checks, "Codex app-server daemon").status,
+            CheckStatus::Pass
+        );
         assert_eq!(check(&checks, "Companion bridge").status, CheckStatus::Pass);
         assert_eq!(check(&checks, "ChatGPT Desktop").status, CheckStatus::Pass);
     }
@@ -1684,7 +1736,7 @@ mod tests {
             "{}",
             installation.detail
         );
-        let daemon = check(&checks, "Codex daemon");
+        let daemon = check(&checks, "Codex app-server daemon");
         assert_eq!(daemon.status, CheckStatus::Fail);
         assert!(daemon.detail.contains(missing), "{}", daemon.detail);
         let text = render_status(&status);
@@ -1773,7 +1825,7 @@ mod tests {
             managed_codex_version: None,
         };
         let checks = doctor_checks(&status);
-        let daemon = check(&checks, "Codex daemon");
+        let daemon = check(&checks, "Codex app-server daemon");
         assert_eq!(daemon.status, CheckStatus::Fail);
         assert!(
             daemon.detail.contains("no complete local package"),

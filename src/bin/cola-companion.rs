@@ -5,8 +5,16 @@
 //! `cola companion run` detached and hidden, so login startup never opens a
 //! console window (#1048/#1348).
 
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::process::Command;
+
+#[cfg(any(windows, test))]
+#[path = "../windows_process.rs"]
+mod windows_process;
+
+#[path = "../state_paths.rs"]
+mod state_paths;
 
 fn main() {
     if let Err(error) = launch() {
@@ -16,30 +24,43 @@ fn main() {
 
 fn launch() -> std::io::Result<()> {
     let current = std::env::current_exe()?;
-    let sibling = if cfg!(windows) { "cola.exe" } else { "cola" };
-    let cola = current.with_file_name(sibling);
-    let mut command = Command::new(&cola);
-    command
-        .args(["companion", "run"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(parent) = cola.parent() {
-        command.current_dir(parent);
-    }
+    let cola = cola_sibling(&current);
+    launch_from(&cola)
+}
+
+pub(crate) fn cola_sibling(current: &Path) -> PathBuf {
+    current.with_file_name(if cfg!(windows) { "cola.exe" } else { "cola" })
+}
+
+pub(crate) fn launch_from(cola: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        let args = vec!["companion".to_string(), "run".to_string()];
+        windows_process::spawn_detached_hidden(cola, &args, cola.parent()).map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        launch_command(cola).spawn().map(|_| ())
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn launch_command(cola: &Path) -> Command {
+    let mut command = Command::new(cola);
+    command
+        .args(["companion", "run"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(parent) = cola.parent() {
+        command.current_dir(parent);
     }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command.spawn().map(|_| ())
+    command
 }
 
 fn log_failure(message: &str) {
@@ -49,17 +70,16 @@ fn log_failure(message: &str) {
     else {
         return;
     };
-    let dir = home.join(".cola");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
+    let _ = log_failure_at(&home, message);
+}
+
+pub(crate) fn log_failure_at(home: &Path, message: &str) -> std::io::Result<()> {
+    let path = state_paths::home_state_dir(home).join("companion-launcher.log");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
     }
     let line = format!("companion launcher failed: {message}\n");
     use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("companion.log"))
-    {
-        let _ = file.write_all(line.as_bytes());
-    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(line.as_bytes())
 }

@@ -14,6 +14,11 @@
 > Windows loopback bridge, managing `CODEX_APP_SERVER_USE_LOCAL_DAEMON` through
 > `launchctl` and observing/relaunching ChatGPT.app over the direct control
 > socket.
+>
+> **Amended by ADR-0143**: #1445 follow-ups refresh `cola-companion` with
+> `cola` as one same-version self-update unit, record that the bridge has no
+> protocol handshake, keep ChatGPT Desktop user-launched, and harden helper
+> logs, repair locking, user-env updates and Windows process spawning.
 
 **Amends**: ADR-0013, ADR-0039.
 
@@ -72,3 +77,6 @@ which cola must not copy or fabricate (#1295).
   auto-restart and StartupTask handling, the companion update flow, bridge
   protocol/version checks, richer repair/uninstall, and the macOS LaunchAgent
   port. Real Windows logon validation is still a manual check.
+  **(superseded by ADR-0143: the companion update flow and bridge
+  protocol/version checks are decided there; Desktop auto-restart and
+  StartupTask handling remain user-launched/manual.)**

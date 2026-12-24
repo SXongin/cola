@@ -20,7 +20,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 const KEY_ENV: &str = "环境变量";
-const KEY_DAEMON: &str = "Codex daemon";
+const KEY_DAEMON: &str = "Codex app-server daemon";
 const KEY_BRIDGE: &str = "Bridge";
 const KEY_COLA: &str = "Cola";
 const KEY_DESKTOP: &str = "Desktop";
@@ -213,16 +213,30 @@ fn stop_supervisor_owned_helpers(layout: &StateLayout) {
     }
 }
 
-/// One forced pass for `cola companion repair`.
+/// One forced pass for `cola companion repair`. Takes the supervisor lock so a
+/// live supervisor cannot race the same bridge/cola/env mutations; when one is
+/// already running, `repair` only reports that fact and leaves the pass to it.
 pub(crate) async fn repair(config: Option<&str>) -> anyhow::Result<()> {
+    let layout = StateLayout::default();
+    if !repair_at(&layout, config).await? {
+        println!("companion supervisor 正在运行；跳过 repair（由 supervisor 执行监督）");
+    }
+    Ok(())
+}
+
+async fn repair_at(layout: &StateLayout, config: Option<&str>) -> anyhow::Result<bool> {
+    let Some(lock) = SupervisorLock::acquire(layout.companion_lock())? else {
+        return Ok(false);
+    };
     let mut memo = Memo::default();
-    cycle(config, &mut memo, true).await;
+    cycle_with_layout(config, layout, &mut memo, true).await;
     for key in [KEY_ENV, KEY_DAEMON, KEY_BRIDGE, KEY_COLA, KEY_DESKTOP] {
         if let Some(line) = memo.last.get(key) {
             println!("{key}: {line}");
         }
     }
-    Ok(())
+    drop(lock);
+    Ok(true)
 }
 
 enum CycleMode {
@@ -247,6 +261,10 @@ fn cola_only_starts_daemon(host: platform::HostPlatform, codex: bool) -> bool {
 
 async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
     let layout = StateLayout::default();
+    cycle_with_layout(config, &layout, memo, force).await;
+}
+
+async fn cycle_with_layout(config: Option<&str>, layout: &StateLayout, memo: &mut Memo, force: bool) {
     let config_path = config::resolve_path_from_env(config);
     let loaded = config_path.as_deref().map(config::load);
     let cfg = match &loaded {
@@ -259,7 +277,7 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
         .is_some_and(|active| active.kind == ClientKind::Codex);
     let daemon_start_allowed = daemon_start_allowed(active.as_ref());
     let host = platform::host_platform();
-    let mode = match cycle_mode(state::load_mode(&layout)) {
+    let mode = match cycle_mode(state::load_mode(layout)) {
         CycleMode::Full(mode) => mode,
         CycleMode::ColaOnly(error) => {
             memo.record(KEY_ENV, Err(format!("companion 状态文件不可用：{error}")));
@@ -267,7 +285,7 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
                 supervise_daemon(daemon_start_allowed, memo, force).await;
             }
             if memo.may_attempt(KEY_COLA, force) {
-                memo.record(KEY_COLA, ensure_cola(config_path.as_deref(), &layout));
+                memo.record(KEY_COLA, ensure_cola(config_path.as_deref(), layout));
             }
             return;
         }
@@ -292,10 +310,22 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
 
     if codex {
         if desktop_scope {
-            clear_unsafe_shared_env(mode, port, host.uses_bridge(), memo, force);
+            clear_unsafe_shared_env(mode, port, host.uses_bridge(), layout, memo, force);
         }
         supervise_daemon(daemon_start_allowed, memo, force).await;
-        supervise_bridge(port, &layout, profile, bridge_scope, memo, force);
+        supervise_bridge(port, layout, profile, bridge_scope, memo, force);
+    } else {
+        memo.note_ok(KEY_ENV, "当前客户端不是 Codex，跳过".to_string());
+        memo.note_ok(KEY_DAEMON, "当前客户端不是 Codex，跳过".to_string());
+        memo.note_ok(KEY_BRIDGE, "当前客户端不是 Codex，跳过".to_string());
+        memo.note_ok(KEY_DESKTOP, "当前客户端不是 Codex，跳过".to_string());
+    }
+
+    if memo.may_attempt(KEY_COLA, force) {
+        memo.record(KEY_COLA, ensure_cola(config_path.as_deref(), layout));
+    }
+
+    if codex {
         if desktop_scope {
             let bridge_ready = !host.uses_bridge() || memo.is_ready(KEY_BRIDGE);
             let services_ready = memo.is_ready(KEY_DAEMON) && bridge_ready;
@@ -314,18 +344,6 @@ async fn cycle(config: Option<&str>, memo: &mut Memo, force: bool) {
                 format!("{} 画像不管理 Desktop 传输环境变量", profile.as_str()),
             );
         }
-    } else {
-        memo.note_ok(KEY_ENV, "当前客户端不是 Codex，跳过".to_string());
-        memo.note_ok(KEY_DAEMON, "当前客户端不是 Codex，跳过".to_string());
-        memo.note_ok(KEY_BRIDGE, "当前客户端不是 Codex，跳过".to_string());
-        memo.note_ok(KEY_DESKTOP, "当前客户端不是 Codex，跳过".to_string());
-    }
-
-    if memo.may_attempt(KEY_COLA, force) {
-        memo.record(KEY_COLA, ensure_cola(config_path.as_deref(), &layout));
-    }
-
-    if codex {
         supervise_desktop(mode, port, profile, desktop_scope, daemon_socket.as_deref(), memo);
     }
 }
@@ -441,10 +459,23 @@ fn desktop_scope(profile: InstallationProfile, desktop_detection_failed: bool) -
     desktop_detection_failed || profile.uses_desktop()
 }
 
-fn clear_unsafe_shared_env(mode: Mode, port: u16, bridge_required: bool, memo: &mut Memo, force: bool) {
+fn clear_unsafe_shared_env(
+    mode: Mode,
+    port: u16,
+    bridge_required: bool,
+    layout: &StateLayout,
+    memo: &mut Memo,
+    force: bool,
+) {
     let ready_key = if bridge_required { KEY_BRIDGE } else { KEY_DAEMON };
     if mode != Mode::Shared || memo.is_ready(ready_key) || !memo.may_attempt(KEY_ENV, force) {
         return;
+    }
+    if bridge_required {
+        let listener = platform::bridge_listener(port, &layout.companion_bridge_pid());
+        if !bridge_clear_required(listener) {
+            return;
+        }
     }
     let clear = platform::env_action(Mode::Standalone, port);
     let observation = platform::read_managed_env(&clear);
@@ -456,6 +487,14 @@ fn clear_unsafe_shared_env(mode: Mode, port: u16, bridge_required: bool, memo: &
         .map(|_| "共享服务未就绪，共享环境变量未启用".to_string())
         .map_err(|error| error.to_string());
     memo.record(KEY_ENV, result);
+}
+
+/// The fail-safe env clear is only needed when an unknown/foreign listener
+/// owns the bridge port: an absent port has no listener to mislead Desktop,
+/// and an owned bridge is the supervisor's own. Avoiding the extra PowerShell
+/// round-trip keeps fresh-login startup fast.
+fn bridge_clear_required(listener: platform::BridgeListener) -> bool {
+    matches!(listener, platform::BridgeListener::Foreign(_))
 }
 
 fn maintain_env(mode: Mode, port: u16, services_ready: bool, memo: &mut Memo, force: bool) {
@@ -528,6 +567,17 @@ async fn ensure_daemon(allow_start: bool) -> Result<String, String> {
 }
 
 fn ensure_bridge(port: u16, layout: &StateLayout) -> Result<String, String> {
+    let exe =
+        crate::update::current_exe_path().map_err(|error| format!("无法定位 cola 可执行文件：{error}"))?;
+    ensure_bridge_from(port, layout, &exe, platform::spawn_hidden)
+}
+
+fn ensure_bridge_from(
+    port: u16,
+    layout: &StateLayout,
+    exe: &Path,
+    spawn: impl Fn(&Path, &[String], Option<&Path>) -> std::io::Result<u32>,
+) -> Result<String, String> {
     let pid_file = layout.companion_bridge_pid();
     match platform::bridge_listener(port, &pid_file) {
         platform::BridgeListener::Owned(pid) => {
@@ -540,20 +590,15 @@ fn ensure_bridge(port: u16, layout: &StateLayout) -> Result<String, String> {
         }
         platform::BridgeListener::Absent => {}
     }
-    let exe =
-        crate::update::current_exe_path().map_err(|error| format!("无法定位 cola 可执行文件：{error}"))?;
     let args = vec![
+        platform::COMPANION_MARKER_ARG.to_string(),
+        std::process::id().to_string(),
         "companion".to_string(),
         "bridge".to_string(),
         "--port".to_string(),
         port.to_string(),
     ];
-    let mut envs = Vec::new();
-    if let Ok(environment) = crate::codex::discovery::Environment::from_env() {
-        envs.push(("CODEX_HOME", environment.home.display().to_string()));
-    }
-    let _pid = platform::spawn_hidden(&exe, &args, &envs, None)
-        .map_err(|error| format!("启动 bridge 失败：{error}"))?;
+    let _pid = spawn(exe, &args, None).map_err(|error| format!("启动 bridge 失败：{error}"))?;
     if !wait_until(READY_TIMEOUT, || {
         matches!(
             platform::bridge_listener(port, &pid_file),
@@ -579,10 +624,34 @@ fn bridge_owned_pid(port: u16, listener: platform::BridgeListener) -> Result<i32
     }
 }
 
+struct ColaLaunch<'a> {
+    layout: &'a StateLayout,
+    config_path: Option<&'a Path>,
+    exe: &'a Path,
+}
+
 fn ensure_cola(config_path: Option<&Path>, layout: &StateLayout) -> Result<String, String> {
-    let previous = crate::lock_state();
+    let exe =
+        crate::update::current_exe_path().map_err(|error| format!("无法定位 cola 可执行文件：{error}"))?;
+    ensure_cola_from(
+        ColaLaunch {
+            layout,
+            config_path,
+            exe: &exe,
+        },
+        crate::lock_state,
+        platform::spawn_hidden,
+    )
+}
+
+fn ensure_cola_from(
+    launch: ColaLaunch<'_>,
+    lock_state: impl Fn() -> crate::LockState,
+    spawn: impl Fn(&Path, &[String], Option<&Path>) -> std::io::Result<u32>,
+) -> Result<String, String> {
+    let previous = lock_state();
     if let crate::LockState::Held(pid) = previous {
-        let _ = std::fs::remove_file(layout.companion_cola_pid());
+        let _ = std::fs::remove_file(launch.layout.companion_cola_pid());
         return Ok(format!("运行中 (PID {pid})"));
     }
     let reason = match previous {
@@ -591,27 +660,29 @@ fn ensure_cola(config_path: Option<&Path>, layout: &StateLayout) -> Result<Strin
         crate::LockState::Malformed => "单例锁文件损坏".to_string(),
         _ => "未运行".to_string(),
     };
-    let pid_file = layout.companion_cola_pid();
+    let pid_file = launch.layout.companion_cola_pid();
     if let Some(pid) = state::lock_owner(&pid_file) {
         if crate::process::alive(pid) && crate::is_cola_process(pid) {
             return Err(format!("cola (PID {pid}) 仍在启动但未取得单例锁"));
         }
         let _ = std::fs::remove_file(&pid_file);
     }
-    let exe =
-        crate::update::current_exe_path().map_err(|error| format!("无法定位 cola 可执行文件：{error}"))?;
-    let args: Vec<String> = config_path
-        .map(|path| vec!["--config".to_string(), path.display().to_string()])
-        .unwrap_or_default();
-    let spawned =
-        platform::spawn_hidden(&exe, &args, &[], None).map_err(|error| format!("启动 cola 失败：{error}"))?;
+    let mut args = vec![
+        platform::COMPANION_MARKER_ARG.to_string(),
+        std::process::id().to_string(),
+    ];
+    if let Some(path) = launch.config_path {
+        args.push("--config".to_string());
+        args.push(path.display().to_string());
+    }
+    let spawned = spawn(launch.exe, &args, None).map_err(|error| format!("启动 cola 失败：{error}"))?;
     state::write_pid_file(&pid_file, spawned as i32)
         .map_err(|error| format!("写入 companion-cola.pid 失败：{error}"))?;
     if wait_until(READY_TIMEOUT, || {
-        matches!(crate::lock_state(), crate::LockState::Held(_))
+        matches!(lock_state(), crate::LockState::Held(_))
     }) {
         let _ = std::fs::remove_file(&pid_file);
-        match crate::lock_state() {
+        match lock_state() {
             crate::LockState::Held(pid) => Ok(format!("已启动 (PID {pid})，原因：{reason}")),
             _ => Ok(format!("已启动，原因：{reason}")),
         }
@@ -959,5 +1030,206 @@ mod tests {
         let retry = memo.retry.get(KEY_COLA).unwrap();
         assert_eq!(retry.failures, 0);
         assert!(retry.next_at.is_none());
+    }
+    #[test]
+    fn bridge_clear_is_needed_only_for_a_foreign_listener() {
+        assert!(!bridge_clear_required(platform::BridgeListener::Absent));
+        assert!(!bridge_clear_required(platform::BridgeListener::Owned(7)));
+        assert!(bridge_clear_required(platform::BridgeListener::Foreign(
+            "PID 9".into()
+        )));
+    }
+
+    #[test]
+    fn ensure_bridge_from_refuses_a_foreign_listener_without_spawning() {
+        let listener = bridge::bind(0).expect("foreign listener");
+        let port = listener.local_addr().unwrap().port();
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        let spawned = std::cell::Cell::new(false);
+        let error = ensure_bridge_from(port, &layout, Path::new("cola"), |_, _, _| {
+            spawned.set(true);
+            Ok(99)
+        })
+        .expect_err("foreign listener must refuse");
+        assert!(error.contains("被其他进程占用"), "{error}");
+        assert!(!spawned.get(), "a foreign listener must not spawn a bridge");
+    }
+
+    #[test]
+    fn ensure_bridge_from_surfaces_spawn_failure() {
+        let listener = bridge::bind(0).expect("ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while bridge::listening(port) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        let error = ensure_bridge_from(port, &layout, Path::new("cola"), |_, _, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing bridge binary",
+            ))
+        })
+        .expect_err("spawn failure must be reported");
+        assert!(error.contains("启动 bridge 失败"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_bridge_from_spawns_the_expected_command_and_returns_owned_pid() {
+        let probe = bridge::bind(0).expect("ephemeral port");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while bridge::listening(port) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        let link = home.path().join("cola");
+        let args_seen = std::cell::RefCell::new(Vec::new());
+        let child_slot = std::cell::RefCell::new(None);
+        let held_listener = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let listener_slot = std::sync::Arc::clone(&held_listener);
+        let result = ensure_bridge_from(port, &layout, &link, |program, args, _cwd| {
+            assert_eq!(program, link.as_path());
+            args_seen.borrow_mut().push(args.to_vec());
+            let listener = bridge::bind(port).expect("fake bridge binds its port");
+            *listener_slot.lock().unwrap() = Some(listener);
+            let child = spawn_fake_named(&link, "read _line", &["companion", "bridge"]);
+            let id = child.id();
+            state::write_pid_file(&layout.companion_bridge_pid(), id as i32).unwrap();
+            *child_slot.borrow_mut() = Some(child);
+            Ok(id)
+        })
+        .expect("owned bridge starts");
+        assert!(result.contains("127.0.0.1"), "{result}");
+        assert_eq!(
+            args_seen.into_inner(),
+            vec![vec![
+                platform::COMPANION_MARKER_ARG.to_string(),
+                std::process::id().to_string(),
+                "companion".to_string(),
+                "bridge".to_string(),
+                "--port".to_string(),
+                port.to_string(),
+            ]]
+        );
+        if let Some(mut child) = child_slot.into_inner() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        held_listener.lock().unwrap().take();
+    }
+
+    #[test]
+    fn ensure_cola_from_spawns_with_config_and_reports_the_lock_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        let exe = home.path().join("cola");
+        let config = home.path().join("cola.toml");
+        let calls = std::cell::Cell::new(0);
+        let lock_state = || {
+            if calls.get() == 0 {
+                calls.set(1);
+                crate::LockState::Absent
+            } else {
+                crate::LockState::Held(123)
+            }
+        };
+        let spawned = std::cell::RefCell::new(Vec::new());
+        let result = ensure_cola_from(
+            ColaLaunch {
+                layout: &layout,
+                config_path: Some(&config),
+                exe: &exe,
+            },
+            lock_state,
+            |program, args, _cwd| {
+                spawned.borrow_mut().push((program.to_path_buf(), args.to_vec()));
+                Ok(123)
+            },
+        )
+        .expect("cola starts");
+        assert!(result.contains("已启动 (PID 123)"), "{result}");
+        assert_eq!(
+            spawned.into_inner(),
+            vec![(
+                exe,
+                vec![
+                    platform::COMPANION_MARKER_ARG.to_string(),
+                    std::process::id().to_string(),
+                    "--config".to_string(),
+                    config.display().to_string(),
+                ],
+            )]
+        );
+        assert!(!layout.companion_cola_pid().exists());
+    }
+
+    #[test]
+    fn ensure_cola_from_reports_an_existing_lock_holder_without_spawning() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        let exe = home.path().join("cola");
+        let result = ensure_cola_from(
+            ColaLaunch {
+                layout: &layout,
+                config_path: None,
+                exe: &exe,
+            },
+            || crate::LockState::Held(77),
+            |_, _, _| panic!("a running cola must not be spawned again"),
+        )
+        .expect("running cola reported");
+        assert!(result.contains("运行中 (PID 77)"), "{result}");
+    }
+
+    #[test]
+    fn ensure_cola_from_surfaces_spawn_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        let exe = home.path().join("cola");
+        let error = ensure_cola_from(
+            ColaLaunch {
+                layout: &layout,
+                config_path: None,
+                exe: &exe,
+            },
+            || crate::LockState::Absent,
+            |_, _, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing cola binary",
+                ))
+            },
+        )
+        .expect_err("spawn failure reported");
+        assert!(error.contains("启动 cola 失败"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repair_skips_when_a_live_supervisor_holds_the_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = StateLayout::for_home(home.path());
+        let link = home.path().join("cola");
+        let mut supervisor = spawn_fake_named(&link, "read _line", &["companion", "run"]);
+        std::fs::create_dir_all(home.path().join(".cola")).unwrap();
+        std::fs::write(layout.companion_lock(), format!("{}\n", supervisor.id())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && state::supervisor_pid(&layout) != Some(supervisor.id() as i32) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state::supervisor_pid(&layout), Some(supervisor.id() as i32));
+
+        let ran = repair_at(&layout, None).await.expect("repair decision");
+
+        assert!(!ran, "repair must not race a live supervisor");
+        let _ = supervisor.kill();
+        let _ = supervisor.wait();
     }
 }

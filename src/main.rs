@@ -20,6 +20,7 @@ mod process;
 mod review;
 mod setup;
 mod state;
+mod state_paths;
 mod status;
 #[cfg(test)]
 mod test_http;
@@ -27,6 +28,10 @@ mod test_http;
 mod test_ws;
 mod update;
 mod version;
+#[cfg(any(windows, test))]
+mod windows_flags;
+#[cfg(any(windows, test))]
+mod windows_process;
 
 use clap::Parser;
 use std::io::IsTerminal;
@@ -56,6 +61,11 @@ struct Cli {
     /// exit — before config, logging, or the singleton lock (ADR-0027).
     #[arg(short = 'V', long)]
     version: bool,
+
+    /// Internal companion-launch ownership marker (hidden; accepted by every
+    /// subcommand so helper identity survives without an inherited env block).
+    #[arg(long = "companion-marker", hide = true, global = true)]
+    companion_marker: Option<i32>,
 
     #[command(subcommand)]
     subcommand: Option<Subcommand>,
@@ -697,13 +707,17 @@ fn argv_subcommand(argv: &[String]) -> Option<&str> {
         if arg == "--" {
             return argv.get(index + 1).map(String::as_str);
         }
-        if matches!(arg.as_str(), "--config" | "-c" | "--log-file" | "-l") {
+        if matches!(
+            arg.as_str(),
+            "--config" | "-c" | "--log-file" | "-l" | "--companion-marker"
+        ) {
             index += 2;
             continue;
         }
         if arg.starts_with("--config=")
             || (arg.starts_with("-c") && arg.len() > 2)
             || arg.starts_with("--log-file=")
+            || arg.starts_with("--companion-marker=")
             || (arg.starts_with("-l") && arg.len() > 2)
             || arg.starts_with('-')
         {
@@ -1530,9 +1544,7 @@ fn spawn_detached(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        command.creation_flags(windows_flags::DETACHED_PROCESS | windows_flags::CREATE_NEW_PROCESS_GROUP);
     }
     command
         .spawn()
@@ -1715,6 +1727,7 @@ impl setup::SetupProbe for LiveSetupProbe {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let _ = cli.companion_marker;
 
     // Print the version before any config/log/lock machinery (ADR-0027): a
     // version query must work even for a bot whose config is broken.
@@ -2618,6 +2631,22 @@ mod tests {
         );
         assert_eq!(
             argv_subcommand(&argv(&["cola", "-l", "x.log", "--replace"])),
+            None
+        );
+        assert_eq!(
+            argv_subcommand(&argv(&[
+                "cola",
+                "--companion-marker",
+                "42",
+                "--config",
+                "x.toml",
+                "status"
+            ])),
+            Some("status"),
+            "the hidden companion marker and its PID are global options, not a subcommand"
+        );
+        assert_eq!(
+            argv_subcommand(&argv(&["cola", "--companion-marker=42", "--replace"])),
             None
         );
     }

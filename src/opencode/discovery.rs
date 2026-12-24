@@ -1025,9 +1025,9 @@ fn spawn_service_detached(log_path: &std::path::Path) -> anyhow::Result<Box<dyn 
     // declared here rather than pulled from a crate for one call.
     #[cfg(windows)]
     {
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        command.creation_flags(
+            crate::windows_flags::CREATE_NEW_PROCESS_GROUP | crate::windows_flags::DETACHED_PROCESS,
+        );
     }
 
     let child = command.spawn()?;

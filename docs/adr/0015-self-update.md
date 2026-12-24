@@ -8,6 +8,9 @@ in-band `cola update` / `/update` that reuses the existing restart machinery.
 > **Amended by ADR-0030**: cola is published on crates.io as `colark`.
 > GitHub Releases remains the self-update channel for binaries cargo does not
 > track; a cargo-tracked binary is updated with cargo instead of this flow.
+>
+> **Amended by ADR-0143**: GitHub Releases self-update refreshes `cola` and the
+> sibling `cola-companion` launcher as one same-version unit.
 
 ## Decision
 

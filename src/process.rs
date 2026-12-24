@@ -149,10 +149,9 @@ pub fn terminate(pid: i32) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let status = std::process::Command::new("taskkill")
             .args(["/F", "/PID", &pid.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(crate::windows_flags::CREATE_NO_WINDOW)
             .status()?;
         if status.success() {
             Ok(())
@@ -176,7 +175,18 @@ pub(crate) fn output_with_deadline(
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
-    run_with_deadline(program, args, timeout, false)
+    output_with_deadline_env(program, args, &[], timeout)
+}
+
+/// [`output_with_deadline`] with extra environment variables set on the child.
+/// Values travel in the child environment, never interpolated into a script.
+pub(crate) fn output_with_deadline_env(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    run_with_deadline(program, args, envs, timeout, false)
 }
 
 /// The same bounded capture, also collecting stderr into a private temp file.
@@ -188,12 +198,13 @@ pub(crate) fn output_with_stderr_with_deadline(
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
-    run_with_deadline(program, args, timeout, true)
+    run_with_deadline(program, args, &[], timeout, true)
 }
 
 fn run_with_deadline(
     program: &str,
     args: &[&str],
+    envs: &[(&str, &str)],
     timeout: std::time::Duration,
     capture_stderr: bool,
 ) -> Option<std::process::Output> {
@@ -223,6 +234,9 @@ fn run_with_deadline(
         }
     };
     let mut command = Command::new(program);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
     command
         .args(args)
         .stdin(Stdio::null())
@@ -235,8 +249,7 @@ fn run_with_deadline(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(crate::windows_flags::CREATE_NO_WINDOW);
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -388,6 +401,19 @@ mod tests {
             .expect("a fast command answers");
         assert!(out.status.success());
         assert_eq!(out.stdout, b"active");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_with_deadline_env_passes_values_outside_the_command_text() {
+        let out = output_with_deadline_env(
+            "sh",
+            &["-c", "printf '%s|%s' \"$COLA_TEST_NAME\" \"$COLA_TEST_VALUE\""],
+            &[("COLA_TEST_NAME", "name"), ("COLA_TEST_VALUE", "a b 'safe'")],
+            std::time::Duration::from_secs(5),
+        )
+        .expect("command answers");
+        assert_eq!(out.stdout, b"name|a b 'safe'");
     }
 
     #[cfg(unix)]
