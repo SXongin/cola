@@ -514,6 +514,55 @@ The control socket is `$CODEX_HOME/app-server-control/app-server-control.sock`
 on every platform. On Windows it must fit the 108-byte `sun_path` limit; the
 three preconditions are listed below.
 
+### Computer Use on Windows
+
+`computer_use = true` opts a cola Codex Agent Client into native Windows Computer
+Use for **cola-created threads only**. cola records each mapped thread's durable
+Thread Origin; only a `ColaCreated` thread receives the sanitized
+`mcp_servers.cua_repl` override, merged with `model_reasoning_summary` into one
+`config` object on `thread/start`. Adopted or re-attached threads never receive
+capability config or per-thread overrides on `thread/resume`; a Desktop-owned
+thread keeps its loaded configuration. A cold resume in a fresh process loses
+the loaded per-thread config because rollout does not persist it, so cola
+reports `cua_repl` absent on `/card` instead of silently re-provisioning (a new
+cola thread is the supported way to provision it again). `thread/resume` with
+no `config` preserves the loaded config; a resume carrying `config` replaces
+the previous override layer rather than merging.
+
+- **Approval persistence.** App-use approvals use the existing `mcp_tool_call`
+  permission card (ADR-0121). cola echoes the offered `_meta.persist` value and
+  prefers `"session"` when both modes are offered: the server stores the
+  per-thread computer-use state under
+  `$CODEX_HOME/computer-use/sessions/<threadId>.toml`, so a repeated app access
+  in the same thread does not re-prompt. When only `"always"` is offered, the
+  accept writes the global allowlist `$CODEX_HOME/computer-use/config.toml`.
+  Persistence requires the real turn's `x-codex-turn-metadata` on the MCP call;
+  direct `mcpServer/tool/call` probes do not prove it. `/autoaccept` keeps its
+  ADR-0121 `Ordinary` scope: it answers ordinary permissions, including
+  `mcp_tool_call`, but never an `Explicit` request such as a browser
+  authorization. Disabling `computer_use` or adopting a thread does not edit
+  these server-owned state files.
+- **`--disable-sandbox` tradeoff and `notify` side effect.** cola passes
+  `--disable-sandbox` only to the `cua_repl` MCP server so the helper can
+  self-spawn native apps; it does not disable the thread's `sandbox` or
+  `approval_policy`, and it is an explicit tradeoff until the Desktop helper
+  pipe host exists. On a fresh `CODEX_HOME` the helper may add the standard
+  `notify = [<runtime>, "turn-ended"]` entry to `$CODEX_HOME/config.toml`; cola
+  documents and allows that side effect and never vendors or downloads the
+  runtime. The in-app browser and `artifact_session` remain out of scope and
+  their rows are never inferred from the provisioning plan.
+- **Real-Windows acceptance checklist (#1466).** On a Windows host with
+  ChatGPT Desktop installed: enable `computer_use = true`, start a new cola
+  thread, and confirm `cola doctor` names the resolved runtime/bundle paths and
+  `desktop-cache-rich` or `package-only-minimal`; approve Notepad once on the
+  `mcp_tool_call` card; verify a native app action works with ChatGPT Desktop
+  not running; repeat the same app access in the same thread and verify it does
+  not re-prompt (the session state file exists); restart cola / reattach
+  without config changes and verify the loaded config still applies; then open
+  an adopted or cold-resumed thread and verify `/card` reports the capability
+  truthfully as absent without claiming browser/artifacts or a pending
+  approval.
+
 ### Codex on Linux, macOS and Windows
 
 A `kind = "codex"` client attaches to Codex's app-server daemon. The app-server

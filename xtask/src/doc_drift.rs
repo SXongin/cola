@@ -710,6 +710,48 @@ echo hi
         }
     }
 
+    /// The guides document Computer Use ownership, approval persistence,
+    /// the sandbox tradeoff, side effects and the real-Windows checklist
+    /// (#1467).
+    #[test]
+    fn the_user_guides_document_computer_use_ownership_persistence_and_acceptance() {
+        let root = crate::repo_root();
+        for (guide, heading) in [
+            ("docs/user-guide.md", "### Computer Use on Windows"),
+            ("docs/user-guide.zh-CN.md", "### Windows 上的 Computer Use"),
+        ] {
+            let content = read_doc(&root.join(guide)).expect("the guide must be readable");
+            assert!(
+                content.contains(heading),
+                "{guide} must carry the Computer Use section"
+            );
+            for needle in [
+                "Thread Origin",
+                "ColaCreated",
+                "thread/start",
+                "thread/resume",
+                "cold resume",
+                "_meta.persist",
+                "\"session\"",
+                "\"always\"",
+                "/autoaccept",
+                "Ordinary",
+                "x-codex-turn-metadata",
+                "$CODEX_HOME/computer-use/sessions/<threadId>.toml",
+                "$CODEX_HOME/computer-use/config.toml",
+                "--disable-sandbox",
+                "notify",
+                "turn-ended",
+                "Notepad",
+                "desktop-cache-rich",
+                "package-only-minimal",
+                "artifact_session",
+            ] {
+                assert!(content.contains(needle), "{guide} must document {needle}");
+            }
+        }
+    }
+
     /// The acceptance criterion's "passes on the tree": the repository's own
     /// pair is structurally in sync, so any future drift fails this test too.
     #[test]
