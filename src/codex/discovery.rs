@@ -5327,6 +5327,111 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             }
         }
 
+        fn set_cache_cli_path(mcp_path: &Path, cli_path: &Path) {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(mcp_path).expect("read cache .mcp.json"))
+                    .expect("parse cache .mcp.json");
+            value["mcpServers"]["cua_repl"]["env"]["CODEX_CLI_PATH"] =
+                serde_json::json!(cli_path.display().to_string());
+            write(mcp_path, &value.to_string());
+        }
+
+        #[test]
+        fn computer_use_discovery_rejects_cache_cli_path_without_desktop_bundle() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (_runtime, cache_entry) = cache(&home);
+            let foreign = home.join("foreign/codex.exe");
+            write(&foreign, "fixture");
+            set_cache_cli_path(&cache_entry, &foreign);
+            let desktop = DesktopInstallation::default();
+
+            let ProviderDiscovery::Unavailable(error) =
+                discover(ComputerUsePlatform::Windows, &home, &desktop)
+            else {
+                panic!("an existing cache CODEX_CLI_PATH must not replace a missing Desktop bundle");
+            };
+            assert_eq!(error.kind, UnavailableKind::CacheBundleMissing);
+            let expected = PathBuf::from("app/resources").join("codex.exe");
+            assert_eq!(error.path, expected);
+            let rendered = error.to_string();
+            assert!(rendered.contains("cache-bundle-missing"), "{rendered}");
+            assert!(rendered.contains(&expected.display().to_string()), "{rendered}");
+            assert!(
+                !rendered.contains(&foreign.display().to_string()),
+                "the foreign cache path must not be named as an expected bundle: {rendered}"
+            );
+        }
+
+        #[test]
+        fn computer_use_discovery_package_fallback_ignores_existing_cache_cli_path() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (_cache_runtime, cache_entry) = cache(&home);
+            let foreign = home.join("foreign/codex.exe");
+            write(&foreign, "fixture");
+            set_cache_cli_path(&cache_entry, &foreign);
+            let (location, runtime, bundle) = package(root.path());
+            let expected_bundle = bundle.clone();
+            let desktop = desktop(location, &bundle);
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopPackage);
+            assert_eq!(provider.codex_bundle, expected_bundle);
+            let plan = build_plan(&provider, &home);
+            assert_eq!(
+                plan.env.get("CODEX_CLI_PATH").map(String::as_str),
+                Some(expected_bundle.display().to_string().as_str())
+            );
+            assert_ne!(
+                plan.env.get("CODEX_CLI_PATH").map(String::as_str),
+                Some(foreign.display().to_string().as_str())
+            );
+            assert_eq!(
+                plan.command,
+                runtime.join("bin/node_repl.exe").display().to_string()
+            );
+        }
+
+        #[test]
+        fn computer_use_discovery_cache_uses_desktop_install_location_bundle() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (runtime, cache_entry) = cache(&home);
+            let foreign = home.join("foreign/codex.exe");
+            write(&foreign, "fixture");
+            set_cache_cli_path(&cache_entry, &foreign);
+            let (location, _package_runtime, bundle) = package(root.path());
+            let plugin_template =
+                location.join("app/resources/plugins/openai-bundled/plugins/unified-computer-use");
+            std::fs::remove_file(plugin_template.join("plugin.json")).expect("remove metadata");
+            let desktop = DesktopInstallation {
+                installed: true,
+                package_version: Some("26.1215.5372.0".to_string()),
+                install_location: Some(location),
+                bundled_path: None,
+                bundled_binary: None,
+                bundled_version: Some("0.179.0".to_string()),
+                ..DesktopInstallation::default()
+            };
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopCache);
+            assert_eq!(provider.runtime_root, runtime);
+            assert_eq!(provider.codex_bundle, bundle);
+            let plan = build_plan(&provider, &home);
+            assert_eq!(
+                plan.env.get("CODEX_CLI_PATH").map(String::as_str),
+                Some(bundle.display().to_string().as_str())
+            );
+            assert_ne!(
+                plan.env.get("CODEX_CLI_PATH").map(String::as_str),
+                Some(foreign.display().to_string().as_str())
+            );
+        }
+
         #[test]
         fn computer_use_discovery_prefers_the_installed_package_and_reports_versions() {
             let root = tempfile::tempdir().expect("tempdir");

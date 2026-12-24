@@ -504,10 +504,10 @@ fn cache_provider(
     let (runtime_root, node_repl) = cache_command_runtime(command)?;
     let env = string_env(server.get("env"));
     let node = cache_node(&runtime_root, &env)?;
-    let codex_bundle = resolve_cache_bundle(desktop, &env).ok_or_else(|| {
+    let codex_bundle = resolve_cache_bundle(desktop).ok_or_else(|| {
         unavailable(
             UnavailableKind::CacheBundleMissing,
-            expected_cache_bundle(desktop, &env),
+            expected_cache_bundle(desktop),
             "找不到与 Desktop 插件缓存匹配的 resources/codex.exe".to_string(),
         )
     })?;
@@ -529,24 +529,18 @@ fn cache_provider(
     })
 }
 
-fn resolve_cache_bundle(desktop: &DesktopInstallation, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+fn resolve_cache_bundle(desktop: &DesktopInstallation) -> Option<PathBuf> {
     let from_desktop = desktop.bundled_path.clone().filter(|path| path.is_file());
-    from_desktop
-        .or_else(|| {
-            desktop
-                .install_location
-                .as_ref()
-                .map(|location| location.join(PACKAGE_RESOURCES).join(BUNDLE_EXECUTABLE))
-                .filter(|path| path.is_file())
-        })
-        .or_else(|| {
-            env.get("CODEX_CLI_PATH")
-                .map(PathBuf::from)
-                .filter(|path| path.is_file())
-        })
+    from_desktop.or_else(|| {
+        desktop
+            .install_location
+            .as_ref()
+            .map(|location| location.join(PACKAGE_RESOURCES).join(BUNDLE_EXECUTABLE))
+            .filter(|path| path.is_file())
+    })
 }
 
-fn expected_cache_bundle(desktop: &DesktopInstallation, env: &BTreeMap<String, String>) -> PathBuf {
+fn expected_cache_bundle(desktop: &DesktopInstallation) -> PathBuf {
     desktop
         .bundled_path
         .clone()
@@ -556,7 +550,6 @@ fn expected_cache_bundle(desktop: &DesktopInstallation, env: &BTreeMap<String, S
                 .as_ref()
                 .map(|location| location.join(PACKAGE_RESOURCES).join(BUNDLE_EXECUTABLE))
         })
-        .or_else(|| env.get("CODEX_CLI_PATH").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(PACKAGE_RESOURCES).join(BUNDLE_EXECUTABLE))
 }
 
@@ -861,5 +854,45 @@ pub(crate) fn doctor_check_for_platform(
                 )
             }
         }
+    }
+}
+
+/// The Codex Computer Use doctor row when the shared Codex environment cannot
+/// be resolved (for example a relative `CODEX_HOME`). Mirrors
+/// [`doctor_check_for_platform`]'s enabled/disabled and unsupported wording
+/// without guessing a path.
+pub(crate) fn doctor_check_for_environment_error(
+    enabled: bool,
+    error: &str,
+    platform: ComputerUsePlatform,
+) -> Check {
+    if !platform.is_supported() {
+        return if enabled {
+            Check::warn(
+                CHECK_LABEL,
+                format!(
+                    "已启用（computer_use = true），但不受支持：Computer Use runtime is Windows-only；同时无法解析 Codex 环境：{error}；不会注入 `mcp_servers.cua_repl`，也可关闭 `computer_use` 消除此警告"
+                ),
+            )
+        } else {
+            Check::pass(
+                CHECK_LABEL,
+                format!(
+                    "未启用（computer_use = false）；不受支持：Computer Use runtime is Windows-only；无法解析 Codex 环境：{error}"
+                ),
+            )
+        };
+    }
+    let remedy = "请将 CODEX_HOME 设置为绝对路径（或取消该变量以使用 ~/.codex），然后重新运行 `cola doctor`";
+    if enabled {
+        Check::fail(
+            CHECK_LABEL,
+            format!("已启用（computer_use = true），但无法解析 Codex 环境：{error}；修复建议：{remedy}"),
+        )
+    } else {
+        Check::pass(
+            CHECK_LABEL,
+            format!("未启用（computer_use = false）；无法解析 Codex 环境：{error}；启用前需先修复：{remedy}"),
+        )
     }
 }
