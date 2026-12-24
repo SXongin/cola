@@ -5940,7 +5940,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let node_repl = runtime.join("bin/node_repl.exe");
             let node = runtime.join("bin/node.exe");
             let node_text = node.display().to_string();
-            let runtime_text = runtime.display().to_string();
+            let module_dir_text = runtime.join("bin/node_modules").display().to_string();
             let home_text = home.display().to_string();
             let bundle_text = bundle.display().to_string();
             assert_eq!(plan.command, node_repl.display().to_string());
@@ -5952,11 +5952,11 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             );
             assert_eq!(
                 plan.env.get("NODE_REPL_NODE_MODULE_DIRS").map(String::as_str),
-                Some(runtime_text.as_str())
+                Some(module_dir_text.as_str())
             );
             assert_eq!(
                 plan.env.get("NODE_REPL_TRUSTED_CODE_PATHS").map(String::as_str),
-                Some(runtime_text.as_str())
+                Some(module_dir_text.as_str())
             );
             assert_eq!(
                 plan.env.get("NODE_REPL_TRUSTED_SERVICES").map(String::as_str),
@@ -6038,7 +6038,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
 
             let plan = build_plan(&provider, &home);
-            let runtime_text = runtime.display().to_string();
+            let module_dir_text = runtime.join("bin/node_modules").display().to_string();
             let bundle_text = bundle.display().to_string();
             assert_eq!(plan.instructions, InstructionSource::DesktopCache);
             assert_eq!(
@@ -6055,7 +6055,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             );
             assert_eq!(
                 plan.env.get("NODE_REPL_NODE_MODULE_DIRS").map(String::as_str),
-                Some(runtime_text.as_str()),
+                Some(module_dir_text.as_str()),
                 "required env must not be poisoned by the cache's Desktop paths"
             );
             assert_eq!(
