@@ -4485,11 +4485,12 @@ generation = "v2"
         .unwrap();
         let (_dir, path, state) =
             doctor_state("[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\n");
+        let log_path = path.with_file_name("cola.log");
         let environment = crate::codex::discovery::Environment::at_home(home.path().to_path_buf());
 
         let report = doctor_checks(
             &state,
-            &path,
+            &log_path,
             Vec::new(),
             empty_preflight(),
             crate::codex::computer_use::ComputerUsePlatform::Windows,
@@ -4513,9 +4514,10 @@ generation = "v2"
             Some(config::ClientKind::Opencode)
         );
 
+        let log_path = path.with_file_name("cola.log");
         let report = doctor_checks(
             &state,
-            &path,
+            &log_path,
             Vec::new(),
             empty_preflight(),
             crate::codex::computer_use::ComputerUsePlatform::Windows,
@@ -4539,9 +4541,10 @@ generation = "v2"
         let (_dir, path, state) = doctor_state(
             "[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\ncomputer_use = true\n",
         );
+        let log_path = path.with_file_name("cola.log");
         let report = doctor_checks(
             &state,
-            &path,
+            &log_path,
             Vec::new(),
             empty_preflight(),
             crate::codex::computer_use::ComputerUsePlatform::Windows,
