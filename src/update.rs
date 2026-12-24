@@ -626,6 +626,7 @@ fn validate_install_target(current_exe: &Path) -> anyhow::Result<()> {
 
 /// One replaced file whose previous version is kept aside until the pair is
 /// installed, so a later failure can restore the old binary.
+#[derive(Debug)]
 struct StagedReplacement {
     target: PathBuf,
     backup: Option<PathBuf>,
@@ -639,13 +640,15 @@ impl StagedReplacement {
     }
 
     fn rollback(self) {
-        let _ = std::fs::remove_file(&self.target);
         if let Some(backup) = self.backup {
-            let _ = std::fs::rename(backup, &self.target);
+            let _ = replace_file_with_retry(&backup, &self.target);
+        } else {
+            let _ = std::fs::remove_file(&self.target);
         }
     }
 }
 
+#[cfg(windows)]
 fn stage_replacement(
     new_binary: &Path,
     target: &Path,
@@ -689,6 +692,73 @@ fn stage_replacement(
     }
 }
 
+fn replace_file_with_retry(new_binary: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut last = None;
+        for attempt in 0..20 {
+            match std::fs::rename(new_binary, target) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    last = Some(error);
+                    if attempt < 19 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| std::io::Error::other("replace failed")))
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(new_binary, target)
+    }
+}
+
+fn stage_companion_replacement_with(
+    new_binary: &Path,
+    target: &Path,
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> anyhow::Result<StagedReplacement> {
+    anyhow::ensure!(
+        new_binary.is_file(),
+        "拒绝安装到 {}：新二进制不存在",
+        target.display()
+    );
+    let existed = target.is_file();
+    if target.exists() && !existed {
+        anyhow::bail!("拒绝安装到 {}：目标不是文件", target.display());
+    }
+    let backup = if existed {
+        let name = target
+            .file_name()
+            .map(|name| format!("{}.old-update", name.to_string_lossy()))
+            .unwrap_or_else(|| "cola.old-update".to_string());
+        let backup = target.with_file_name(name);
+        let _ = std::fs::remove_file(&backup);
+        std::fs::copy(target, &backup).with_context(|| format!("copy old binary to {}", backup.display()))?;
+        Some(backup)
+    } else {
+        None
+    };
+    match replace(new_binary, target) {
+        Ok(()) => Ok(StagedReplacement {
+            target: target.to_path_buf(),
+            backup,
+        }),
+        Err(error) => {
+            if let Some(backup) = &backup {
+                let _ = std::fs::remove_file(backup);
+            }
+            Err(error).with_context(|| format!("move new binary into {}", target.display()))
+        }
+    }
+}
+
+fn stage_companion_replacement(new_binary: &Path, target: &Path) -> anyhow::Result<StagedReplacement> {
+    stage_companion_replacement_with(new_binary, target, replace_file_with_retry)
+}
+
 /// Replace the running `cola` binary with `new_binary`, leaving the target
 /// usable when the replacement fails.
 ///
@@ -726,7 +796,7 @@ fn install_release(release: &ReleaseBinaries, current_exe: &Path) -> anyhow::Res
     validate_install_target(current_exe)?;
     let companion_target = companion_sibling(current_exe);
     let staged_companion = match &release.companion {
-        Some(new) => Some(stage_replacement(new, &companion_target, false)?),
+        Some(new) => Some(stage_companion_replacement(new, &companion_target)?),
         None => None,
     };
     match install(&release.main, current_exe) {
@@ -1662,6 +1732,38 @@ not json at all
         assert!(error.to_string().contains("拒绝"), "{error}");
         assert_eq!(std::fs::read(&current).unwrap(), b"old-main");
         assert_eq!(std::fs::read(&companion).unwrap(), b"old-shim");
+    }
+
+    #[test]
+    fn companion_stage_failure_keeps_the_old_launcher_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(companion_sibling_name("cola-companion"));
+        let new = dir.path().join("new-shim");
+        std::fs::write(&target, b"old-shim").unwrap();
+        std::fs::write(&new, b"new-shim").unwrap();
+        let error = stage_companion_replacement_with(&new, &target, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "replace failed",
+            ))
+        })
+        .expect_err("replace failure reported");
+        assert!(format!("{error:#}").contains("replace failed"), "{error:#}");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"old-shim",
+            "the target stays in place until the replacement succeeds"
+        );
+        assert!(
+            !target
+                .with_file_name(format!(
+                    "{}.old-update",
+                    target.file_name().unwrap().to_string_lossy()
+                ))
+                .exists(),
+            "a failed replace cleans up the temporary backup"
+        );
+        assert!(new.exists(), "the staged new launcher is left for retry");
     }
 
     #[test]

@@ -18,7 +18,9 @@ ADR records the decisions that close those follow-ups.
    replaces `cola` and the sibling `cola-companion` launcher from the same
    archive as one same-version unit; cargo/binstall installs stay on cargo's
    update path. The companion is staged first and rolled back if replacing the
-   main binary fails, leaving the old pair usable. The launcher is a
+   main binary fails, leaving the old pair usable. Companion staging copies
+   the old launcher aside and atomically replaces the target (so the Run-key
+   target is never absent during an interrupted update); the launcher is a
    version-agnostic thin re-exec shim, so a new launcher with an old `cola`
    still works during a failed/partial transition. A missing launcher keeps the
    legacy Run-`cola.exe` fallback, and an archive without the launcher leaves an
