@@ -7,8 +7,13 @@ use crate::feishu::message::{download_attachments, is_mentioned};
 use crate::feishu::pbbp2::Routing;
 use crate::feishu::pbbp2::{self, Frame};
 use futures_util::{SinkExt, StreamExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
+
+mod dedupe;
+mod liveness;
+use self::dedupe::DedupeSet;
+use self::liveness::{ConnectionLiveness, FrameOutcome, ReconnectGap, ReconnectState, STALE_EVENT_AGE_MS};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Duration, sleep};
@@ -29,16 +34,9 @@ const WS_WRITE_QUEUE_CAP: usize = 64;
 /// Proactive keepalive interval; a peer pong is the client's proof that the
 /// outbound half of the connection actually reaches Feishu.
 const PING_INTERVAL: Duration = Duration::from_secs(60);
-/// Two ping intervals without a pong tear the connection down even when
-/// inbound heartbeats still reset the read timeout.
-const PING_TIMEOUT: Duration = Duration::from_secs(120);
-/// Pure ping/pong traffic does not prove Feishu is still pushing events. If no
-/// application `type=event` frame arrives for this long, re-dial even though
-/// the socket still answers keepalive pings.
-const EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// A silent socket (no inbound frame at all) is caught here; this is the
-/// last-resort bound, while `PING_TIMEOUT` catches a connected-but-blackholed
-/// outbound path sooner.
+/// last-resort bound, while the keepalive pong timeout catches a
+/// connected-but-blackholed outbound path sooner.
 const READ_TIMEOUT: Duration = Duration::from_secs(180);
 /// Bound the lazy `bot/v3/info` read so a hung REST request can never stall a
 /// mention-bearing event's handling.
@@ -59,49 +57,10 @@ const STALE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// The reply sent for an `im.message.receive_v1` replayed past the 5-minute
 /// window instead of dropping it silently.
 const STALE_EVENT_NOTICE: &str = "⚠️ 这条消息到达时已超过 5 分钟，未自动处理。如需处理请重新发送。";
-/// Bounded event-id dedupe for Feishu's at-least-once delivery. Capped so the
-/// set cannot grow without bound; on overflow the whole set is cleared — the
-/// 5-minute age filter makes stale ids worthless anyway, and a cleared window
-/// only means a handful of genuinely duplicate events slip through to the age
-/// filter (which skips anything old).
-pub struct DedupeSet {
-    events: HashSet<String>,
-    cap: usize,
+
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
 }
-
-impl DedupeSet {
-    pub fn new(cap: usize) -> Self {
-        Self {
-            events: HashSet::new(),
-            cap,
-        }
-    }
-
-    /// Insert `id`, returning true when it was already present (a re-delivery
-    /// that must not be dispatched again).
-    pub fn check_and_insert(&mut self, id: &str) -> bool {
-        if self.events.contains(id) {
-            return true;
-        }
-        if self.events.len() >= self.cap {
-            self.events.clear();
-        }
-        self.events.insert(id.to_string());
-        false
-    }
-
-    /// Forget an id whose dispatch could not be queued, so the replayed event
-    /// is not treated as a duplicate after the reconnect.
-    pub fn remove(&mut self, id: &str) {
-        self.events.remove(id);
-    }
-
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.events.len()
-    }
-}
-
 /// How long the WS loop waits for a card action's handler before answering
 /// Feishu anyway. Feishu fails a card callback it does not hear back from
 /// within 3 s, and 2 s leaves room for delivery while every legitimate handler
@@ -124,6 +83,7 @@ pub struct WsState {
     message_queue_cap: usize,
     message_queues: Mutex<HashMap<String, ChatQueue>>,
     next_queue_id: std::sync::atomic::AtomicU64,
+    reconnect: Mutex<ReconnectState>,
 }
 
 impl WsState {
@@ -143,6 +103,7 @@ impl WsState {
             message_queue_cap: MESSAGE_QUEUE_CAP,
             message_queues: Mutex::new(HashMap::new()),
             next_queue_id: std::sync::atomic::AtomicU64::new(0),
+            reconnect: Mutex::new(ReconnectState::default()),
         }
     }
 
@@ -364,7 +325,11 @@ pub async fn event_loop(
 ) -> crate::error::Result<()> {
     let mut attempt = 0;
     loop {
-        match connect_and_listen(sink, feishu, state).await {
+        let result = connect_and_listen(sink, feishu, state).await;
+        if state.take_connection_live().await {
+            attempt = 0;
+        }
+        match result {
             Ok(()) => tracing::info!("WebSocket closed cleanly, reconnecting..."),
             Err(e) => tracing::warn!("WebSocket error: {}, reconnecting...", e),
         }
@@ -387,6 +352,7 @@ async fn connect_and_listen(
         .await
         .map_err(|e| crate::error::BridgeError::Feishu(format!("WS connect failed: {}", e)))?;
     tracing::info!("Connected to Feishu WebSocket");
+    state.note_connected(now_ms(), tokio::time::Instant::now()).await;
     // A reconnect may mean the REST path is back too: attempt the Pending Card
     // Updates at once (ADR-0067), ignoring their backoff. REST and WS
     // reachability are independent, so neither trigger alone suffices. Spawned,
@@ -395,7 +361,9 @@ async fn connect_and_listen(
     tokio::spawn(async move {
         drain_feishu.delivery().drain_pending_card_updates(true).await;
     });
-    handle_connection(ws_stream, service_id, sink, feishu, state).await
+    let result = handle_connection(ws_stream, service_id, sink, feishu, state).await;
+    state.note_disconnected().await;
+    result
 }
 
 /// The `service_id` query parameter Feishu puts on the WS endpoint URL. Client
@@ -529,71 +497,6 @@ impl WsWriter {
     }
 }
 
-/// One connection's keepalive and event-delivery liveness clock.
-struct ConnectionLiveness {
-    last_pong_at: tokio::time::Instant,
-    last_event_at: tokio::time::Instant,
-    stream_live: bool,
-}
-
-impl ConnectionLiveness {
-    fn new(now: tokio::time::Instant) -> Self {
-        Self {
-            last_pong_at: now,
-            last_event_at: now,
-            stream_live: false,
-        }
-    }
-
-    /// Check the two independent watchdog timers on the ping tick. A missing
-    /// pong means the outbound half is dead even if inbound heartbeats flow; a
-    /// missing event frame means the event subscription is dead even if
-    /// ping/pong still answers.
-    fn check(&self, now: tokio::time::Instant) -> crate::error::Result<()> {
-        let since_pong = now.duration_since(self.last_pong_at);
-        if since_pong >= PING_TIMEOUT {
-            tracing::warn!(
-                "WS keepalive ping unanswered for {}s, reconnecting",
-                since_pong.as_secs()
-            );
-            return Err(crate::error::BridgeError::Feishu(format!(
-                "WS keepalive ping unanswered for {}s (connected, no pong)",
-                since_pong.as_secs()
-            )));
-        }
-        let since_event = now.duration_since(self.last_event_at);
-        if since_event >= EVENT_IDLE_TIMEOUT {
-            tracing::warn!(
-                "WS event stream idle for {}s, reconnecting",
-                since_event.as_secs()
-            );
-            return Err(crate::error::BridgeError::Feishu(format!(
-                "WS event stream idle for {}s (connected, no event)",
-                since_event.as_secs()
-            )));
-        }
-        Ok(())
-    }
-
-    fn observe(&mut self, outcome: FrameOutcome, now: tokio::time::Instant) {
-        if outcome.peer_pong {
-            self.last_pong_at = now;
-            self.mark_live("WS stream live (peer pong)");
-        }
-        if outcome.event {
-            self.last_event_at = now;
-            self.mark_live("WS stream live (event)");
-        }
-    }
-
-    fn mark_live(&mut self, line: &str) {
-        if !self.stream_live {
-            self.stream_live = true;
-            tracing::info!("{}", line);
-        }
-    }
-}
-
 enum ConnectionStep {
     Continue,
     Closed,
@@ -655,7 +558,13 @@ async fn handle_next_frame(
                     )));
                 }
             };
-            liveness.observe(outcome, tokio::time::Instant::now());
+            let healthy = outcome.peer_pong || outcome.event;
+            let is_event = outcome.event;
+            let now = tokio::time::Instant::now();
+            liveness.observe(outcome, now);
+            if healthy {
+                state.note_live(now, is_event).await;
+            }
             Ok(ConnectionStep::Continue)
         }
         tokio_tungstenite::tungstenite::Message::Ping(data) => {
@@ -1027,7 +936,7 @@ pub enum FrameAction {
 ///
 /// `seen` is the (bounded) dedupe set; `bot_open_id` lets the message parse
 /// strip the bot's own @mention placeholder.
-fn process_frame(frame: &Frame, seen: &mut DedupeSet) -> FrameAction {
+fn process_frame(frame: &Frame, seen: &mut DedupeSet, recent_gaps: &[ReconnectGap]) -> FrameAction {
     let msg_type = frame.headers.get("type").map(|s| s.as_str()).unwrap_or("unknown");
     match msg_type {
         "ping" => FrameAction::Pong,
@@ -1067,21 +976,30 @@ fn process_frame(frame: &Frame, seen: &mut DedupeSet) -> FrameAction {
                 // Replayed past the 5-minute processing window (Feishu retries
                 // an unacked event ~315s after it was created). Ack it so it
                 // stops re-delivering, but report the drop instead of losing
-                // the user's message silently.
-                let now_ms = jiff::Timestamp::now().as_millisecond();
-                let event_age = v
+                // the user's message silently. An event created while we were
+                // in a known short reconnect gap is our own lost window, not an
+                // old command: deliver it instead.
+                let now_ms = now_ms();
+                let create_time_ms = v
                     .get("header")
                     .and_then(|h| h.get("create_time"))
                     .and_then(|c| c.as_str())
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .map(|ct| now_ms - ct);
-                if let Some(age_ms) = event_age
-                    && age_ms > 300_000
+                    .and_then(|s| s.parse::<i64>().ok());
+                if let Some(create_time_ms) = create_time_ms
+                    && now_ms.saturating_sub(create_time_ms) > STALE_EVENT_AGE_MS
                 {
-                    return FrameAction::StaleMessage {
-                        event: Box::new(event),
-                        age_ms,
-                    };
+                    let age_ms = now_ms - create_time_ms;
+                    if recent_gaps.iter().any(|gap| gap.covers_replay(create_time_ms)) {
+                        tracing::info!(
+                            "Recovered replayed event from reconnect gap (age={}s)",
+                            age_ms / 1000
+                        );
+                    } else {
+                        return FrameAction::StaleMessage {
+                            event: Box::new(event),
+                            age_ms,
+                        };
+                    }
                 }
                 FrameAction::Message(Box::new(event))
             } else if event_type == "card.action.trigger" {
@@ -1097,15 +1015,6 @@ fn process_frame(frame: &Frame, seen: &mut DedupeSet) -> FrameAction {
         }
         _ => FrameAction::None,
     }
-}
-
-/// What one received binary frame proved about the connection's liveness.
-/// `peer_pong` is the answer to cola's own keepalive ping; `event` is any
-/// application event frame (Feishu only pushes those to a live subscription).
-#[derive(Default)]
-struct FrameOutcome {
-    peer_pong: bool,
-    event: bool,
 }
 
 /// A replayed event past the 5-minute processing window is acked but not
@@ -1343,9 +1252,10 @@ async fn handle_binary_frame(
         ..FrameOutcome::default()
     };
 
+    let recent_gaps = state.recent_reconnect_gaps(tokio::time::Instant::now()).await;
     let action = {
         let mut seen = state.seen_event_ids.lock().await;
-        process_frame(&frame, &mut seen)
+        process_frame(&frame, &mut seen, &recent_gaps)
     };
 
     match action {
@@ -2530,21 +2440,21 @@ fn process_frame_routes_ping_and_unknown() {
     // ping → Pong.
     let frame = header_frame("ping");
     assert!(matches!(
-        process_frame(&frame, &mut DedupeSet::new(10)),
+        process_frame(&frame, &mut DedupeSet::new(10), &[]),
         FrameAction::Pong
     ));
 
     // The peer's pong answers cola's keepalive ping.
     let frame = header_frame("pong");
     assert!(matches!(
-        process_frame(&frame, &mut DedupeSet::new(10)),
+        process_frame(&frame, &mut DedupeSet::new(10), &[]),
         FrameAction::PongReceived
     ));
 
     // Unknown type → None (no ack, no dispatch).
     let frame = header_frame("card");
     assert!(matches!(
-        process_frame(&frame, &mut DedupeSet::new(10)),
+        process_frame(&frame, &mut DedupeSet::new(10), &[]),
         FrameAction::None
     ));
 }
@@ -2556,7 +2466,7 @@ fn process_frame_dispatches_fresh_message() {
         jiff::Timestamp::now().as_millisecond(),
     ));
     let mut seen = DedupeSet::new(10);
-    match process_frame(&frame, &mut seen) {
+    match process_frame(&frame, &mut seen, &[]) {
         FrameAction::Message(ev) => {
             let msg = ev.event.unwrap().message.unwrap();
             assert_eq!(
@@ -2574,11 +2484,11 @@ fn process_frame_dedupes_a_replayed_event_but_acks_it() {
     let mut seen = DedupeSet::new(10);
     // First delivery: dispatched.
     assert!(matches!(
-        process_frame(&frame, &mut seen),
+        process_frame(&frame, &mut seen, &[]),
         FrameAction::Message(_)
     ));
     // Re-delivery: acked (so Feishu stops) but NOT dispatched again.
-    assert!(matches!(process_frame(&frame, &mut seen), FrameAction::Ack));
+    assert!(matches!(process_frame(&frame, &mut seen, &[]), FrameAction::Ack));
 }
 
 #[test]
@@ -2586,7 +2496,7 @@ fn process_frame_routes_stale_events_without_dispatch() {
     let old = jiff::Timestamp::now().as_millisecond() - 400_000;
     let frame = event_frame(&receive_payload("e_old", old));
     let mut seen = DedupeSet::new(10);
-    match process_frame(&frame, &mut seen) {
+    match process_frame(&frame, &mut seen, &[]) {
         FrameAction::StaleMessage { event, age_ms } => {
             assert!(age_ms >= 400_000);
             let msg = event.event.unwrap().message.unwrap();
@@ -2595,7 +2505,167 @@ fn process_frame_routes_stale_events_without_dispatch() {
         other => panic!("expected StaleMessage, got {:?}", std::mem::discriminant(&other)),
     }
     // A re-delivery of the same stale id is acked without another notice.
-    assert!(matches!(process_frame(&frame, &mut seen), FrameAction::Ack));
+    assert!(matches!(process_frame(&frame, &mut seen, &[]), FrameAction::Ack));
+}
+
+#[test]
+fn process_frame_recovers_a_replay_created_in_a_reconnect_gap() {
+    let create_time_ms = now_ms() - 315_000;
+    let gap = ReconnectGap {
+        started_ms: create_time_ms - 10_000,
+        ended_ms: create_time_ms + 10_000,
+    };
+    let frame = event_frame(&receive_payload("e_gap", create_time_ms));
+    let mut seen = DedupeSet::new(10);
+    match process_frame(&frame, &mut seen, &[gap]) {
+        FrameAction::Message(ev) => {
+            let msg = ev.event.unwrap().message.unwrap();
+            assert_eq!(
+                inbound::read_payload(&msg.message_type, &msg.content).body(),
+                "hi"
+            );
+        }
+        other => panic!("expected Message, got {:?}", std::mem::discriminant(&other)),
+    }
+}
+
+#[test]
+fn process_frame_keeps_a_stale_event_outside_the_reconnect_gap_stale() {
+    let create_time_ms = now_ms() - 400_000;
+    let gap = ReconnectGap {
+        started_ms: create_time_ms - 120_000,
+        ended_ms: create_time_ms - 70_000,
+    };
+    let frame = event_frame(&receive_payload("e_gap_miss", create_time_ms));
+    let mut seen = DedupeSet::new(10);
+    assert!(matches!(
+        process_frame(&frame, &mut seen, &[gap]),
+        FrameAction::StaleMessage { .. }
+    ));
+}
+
+#[test]
+fn process_frame_recovers_a_replay_within_clock_skew_tolerance() {
+    let create_time_ms = now_ms() - 315_000;
+    let gap = ReconnectGap {
+        started_ms: create_time_ms + 50_000,
+        ended_ms: create_time_ms + 80_000,
+    };
+    let frame = event_frame(&receive_payload("e_gap_skew", create_time_ms));
+    let mut seen = DedupeSet::new(10);
+    assert!(matches!(
+        process_frame(&frame, &mut seen, &[gap]),
+        FrameAction::Message(_)
+    ));
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ws_state_records_a_short_reconnect_gap_from_the_last_event() {
+        let state = WsState::new();
+        let base = tokio::time::Instant::now();
+        state.note_connected(1_000, base).await;
+        state.note_live(base + Duration::from_secs(1), true).await;
+        state.note_disconnected().await;
+        state.note_connected(3_000, base + Duration::from_secs(2)).await;
+        assert_eq!(
+            state.recent_reconnect_gaps(base + Duration::from_secs(3)).await,
+            vec![ReconnectGap {
+                started_ms: 2_000,
+                ended_ms: 3_000,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_state_keeps_the_last_event_anchor_across_pongs() {
+        let state = WsState::new();
+        let base = tokio::time::Instant::now();
+        state.note_connected(1_000, base).await;
+        state.note_live(base + Duration::from_secs(1), true).await;
+        state.note_live(base + Duration::from_secs(3), false).await;
+        state.note_disconnected().await;
+        state.note_connected(5_000, base + Duration::from_secs(4)).await;
+        assert_eq!(
+            state.recent_reconnect_gaps(base + Duration::from_secs(5)).await,
+            vec![ReconnectGap {
+                started_ms: 2_000,
+                ended_ms: 5_000,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_state_clips_a_long_reconnect_gap_to_the_recovery_window() {
+        let state = WsState::new();
+        let base = tokio::time::Instant::now();
+        state.note_connected(1_000, base).await;
+        state.note_disconnected().await;
+        state
+            .note_connected(700_000, base + Duration::from_secs(700))
+            .await;
+        assert_eq!(
+            state.recent_reconnect_gaps(base + Duration::from_secs(701)).await,
+            vec![ReconnectGap {
+                started_ms: 400_000,
+                ended_ms: 700_000,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_state_keeps_a_reconnect_gap_through_a_queue_full_retry() {
+        let state = WsState::new();
+        let base = tokio::time::Instant::now();
+        state.note_connected(1_000, base).await;
+        state.note_disconnected().await;
+        state.note_connected(3_000, base + Duration::from_secs(2)).await;
+        let retry = base + Duration::from_secs(2 + 625);
+        assert_eq!(
+            state.recent_reconnect_gaps(retry).await.len(),
+            1,
+            "an unacked replay after a queue-full reconnect must still find its gap"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_state_expires_reconnect_gaps_after_retention() {
+        let state = WsState::new();
+        let base = tokio::time::Instant::now();
+        state.note_connected(1_000, base).await;
+        state.note_disconnected().await;
+        state.note_connected(3_000, base + Duration::from_secs(2)).await;
+        let expired =
+            base + Duration::from_secs(2) + Duration::from_millis((STALE_EVENT_AGE_MS * 3 + 1) as u64);
+        assert!(
+            state.recent_reconnect_gaps(expired).await.is_empty(),
+            "a gap past retention must not make an old replay current"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_state_keeps_more_than_eight_short_reconnect_gaps() {
+        let state = WsState::new();
+        let base = tokio::time::Instant::now();
+        state.note_connected(1_000, base).await;
+        for i in 1..=9u64 {
+            state.note_live(base + Duration::from_secs(i * 2 - 1), true).await;
+            state.note_disconnected().await;
+            state
+                .note_connected(1_000 + (i * 2_000) as i64, base + Duration::from_secs(i * 2 + 1))
+                .await;
+        }
+        assert_eq!(
+            state
+                .recent_reconnect_gaps(base + Duration::from_secs(19))
+                .await
+                .len(),
+            9
+        );
+    }
 }
 
 /// The receive path's download wiring: images and files come back as payloads
@@ -2746,14 +2816,14 @@ fn process_frame_acks_unparseable_and_unknown_events() {
     // Unparseable payload → ack (stop re-delivery), no dispatch.
     let frame = event_frame(b"not json");
     assert!(matches!(
-        process_frame(&frame, &mut DedupeSet::new(10)),
+        process_frame(&frame, &mut DedupeSet::new(10), &[]),
         FrameAction::Ack
     ));
     // Parseable but a non-message event type → ack, no dispatch.
     let payload = br#"{"header":{"event_type":"bot.added_v1"}}"#;
     let frame = event_frame(payload);
     assert!(matches!(
-        process_frame(&frame, &mut DedupeSet::new(10)),
+        process_frame(&frame, &mut DedupeSet::new(10), &[]),
         FrameAction::Ack
     ));
 }
@@ -2770,7 +2840,7 @@ fn process_frame_routes_card_actions() {
             }
         }"#;
     let frame = event_frame(payload);
-    match process_frame(&frame, &mut DedupeSet::new(10)) {
+    match process_frame(&frame, &mut DedupeSet::new(10), &[]) {
         FrameAction::CardAction(v) => assert_eq!(v["request_id"], "p1"),
         other => panic!("expected CardAction, got {:?}", std::mem::discriminant(&other)),
     }
@@ -2794,7 +2864,7 @@ fn card_action_carries_open_message_id_from_context() {
             }
         }"#;
     let frame = event_frame(payload);
-    match process_frame(&frame, &mut DedupeSet::new(10)) {
+    match process_frame(&frame, &mut DedupeSet::new(10), &[]) {
         FrameAction::CardAction(v) => {
             assert_eq!(v["op"], "topic_adopt");
             assert_eq!(v["open_message_id"], "om_switch_card");
@@ -2821,7 +2891,7 @@ fn card_action_carries_open_chat_id_without_a_payload_chat_id() {
             }
         }"#;
     let frame = event_frame(payload);
-    match process_frame(&frame, &mut DedupeSet::new(10)) {
+    match process_frame(&frame, &mut DedupeSet::new(10), &[]) {
         FrameAction::CardAction(v) => {
             assert!(
                 v.get("chat_id").is_none(),
@@ -2844,7 +2914,7 @@ fn card_action_carries_open_chat_id_without_a_payload_chat_id() {
             }
         }"#;
     let frame = event_frame(payload);
-    match process_frame(&frame, &mut DedupeSet::new(10)) {
+    match process_frame(&frame, &mut DedupeSet::new(10), &[]) {
         FrameAction::CardAction(v) => assert_eq!(v["open_chat_id"], "oc_old"),
         other => panic!("expected CardAction, got {:?}", std::mem::discriminant(&other)),
     }
@@ -2870,7 +2940,7 @@ fn card_action_drops_a_payload_supplied_open_chat_id() {
             }
         }"#;
     let frame = event_frame(payload);
-    match process_frame(&frame, &mut DedupeSet::new(10)) {
+    match process_frame(&frame, &mut DedupeSet::new(10), &[]) {
         FrameAction::CardAction(v) => assert!(
             v.get("open_chat_id").is_none(),
             "a payload-supplied open_chat_id must be dropped: {v}"
@@ -2893,7 +2963,7 @@ fn card_action_drops_a_payload_supplied_open_chat_id() {
             }
         }"#;
     let frame = event_frame(payload);
-    match process_frame(&frame, &mut DedupeSet::new(10)) {
+    match process_frame(&frame, &mut DedupeSet::new(10), &[]) {
         FrameAction::CardAction(v) => assert_eq!(v["open_chat_id"], "oc_real"),
         other => panic!("expected CardAction, got {:?}", std::mem::discriminant(&other)),
     }
@@ -2931,7 +3001,7 @@ fn card_action_carries_operator_open_id() {
             }
         }"#;
     let frame = event_frame(payload);
-    match process_frame(&frame, &mut DedupeSet::new(10)) {
+    match process_frame(&frame, &mut DedupeSet::new(10), &[]) {
         FrameAction::CardAction(v) => {
             assert_eq!(v["operator_open_id"], "ou_alice");
             assert_eq!(v["request_id"], "per_1");
@@ -2955,7 +3025,7 @@ fn card_action_falls_back_to_open_message_id_on_action() {
             }
         }"#;
     let frame = event_frame(payload);
-    match process_frame(&frame, &mut DedupeSet::new(10)) {
+    match process_frame(&frame, &mut DedupeSet::new(10), &[]) {
         FrameAction::CardAction(v) => assert_eq!(v["open_message_id"], "om_switch_card"),
         other => panic!("expected CardAction, got {:?}", std::mem::discriminant(&other)),
     }
@@ -2964,17 +3034,18 @@ fn card_action_falls_back_to_open_message_id_on_action() {
 // --- DedupeSet: bounded, evicts on overflow ---
 
 #[test]
-fn dedupe_set_evicts_when_over_cap() {
+fn dedupe_set_evicts_only_the_oldest_id_when_over_cap() {
     let mut seen = DedupeSet::new(3);
     assert!(!seen.check_and_insert("a"));
     assert!(!seen.check_and_insert("b"));
     assert!(!seen.check_and_insert("c"));
-    assert_eq!(seen.len(), 3);
-    // Inserting a 4th clears the window first.
     assert!(!seen.check_and_insert("d"));
-    assert_eq!(seen.len(), 1);
-    // The evicted ids are no longer "seen".
+    // The newest and middle ids still dedupe; only the oldest was evicted.
+    assert!(seen.check_and_insert("d"));
+    assert!(seen.check_and_insert("b"));
+    assert!(seen.check_and_insert("c"));
     assert!(!seen.check_and_insert("a"));
+    assert!(seen.check_and_insert("a"));
 }
 
 /// Transport-level tests: cola's real WS client dials a local fake Feishu
@@ -4241,6 +4312,114 @@ mod transport_tests {
         reconnect.abort();
     }
 
+    /// A connection that proved live resets the reconnect backoff, so a later
+    /// drop reconnects after 1s instead of inheriting the previous attempt's
+    /// 2s/4s/30s delay.
+    #[tokio::test]
+    async fn a_live_connection_resets_the_reconnect_backoff() {
+        let rig = rig().await;
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+        let ((), logs) = crate::bridge::test_support::capture_logs(async {
+            let reconnect = tokio::spawn({
+                let sink = Arc::clone(&sink);
+                let feishu = Arc::clone(&rig.feishu);
+                let state = Arc::clone(&rig.state);
+                async move { event_loop(&sink, &feishu, &state).await }
+            });
+
+            let mut first = rig.ws.accept().await;
+            first.close().await;
+
+            let mut second = tokio::time::timeout(Duration::from_secs(5), rig.ws.accept())
+                .await
+                .expect("first reconnect missed");
+            second
+                .send_binary(event_bytes(&receive_payload("e_live", now_ms())))
+                .await;
+            let _ = Frame::decode(&second.next_binary(Duration::from_secs(5)).await)
+                .expect("live event ack decodes");
+            wait_for_texts(&recorder, 1).await;
+            second.close().await;
+
+            let _third = tokio::time::timeout(Duration::from_secs(5), rig.ws.accept())
+                .await
+                .expect("second reconnect missed");
+            reconnect.abort();
+        })
+        .await;
+
+        let reconnects: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("Reconnecting in"))
+            .collect();
+        assert_eq!(
+            reconnects.len(),
+            2,
+            "expected two reconnect attempts in the log: {logs}"
+        );
+        assert!(
+            reconnects
+                .iter()
+                .all(|line| line.contains("Reconnecting in 1s (attempt 1)")),
+            "a live connection must reset attempt: {reconnects:?}"
+        );
+    }
+
+    /// A real disconnect/reconnect through `event_loop` records the gap that
+    /// the replay policy later consults.
+    #[tokio::test]
+    async fn event_loop_records_a_reconnect_gap() {
+        let rig = rig().await;
+        let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
+        let reconnect = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { event_loop(&sink, &feishu, &state).await }
+        });
+
+        let mut first = rig.ws.accept().await;
+        let event_time = now_ms();
+        first
+            .send_binary(event_bytes(&receive_payload("e_gap_live", event_time)))
+            .await;
+        let ack =
+            Frame::decode(&first.next_binary(Duration::from_secs(5)).await).expect("live event ack decodes");
+        let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+        assert_eq!(ack_json["code"], 200);
+        first.close().await;
+
+        let _second = tokio::time::timeout(Duration::from_secs(5), rig.ws.accept())
+            .await
+            .expect("reconnect missed");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if !rig
+                    .state
+                    .recent_reconnect_gaps(tokio::time::Instant::now())
+                    .await
+                    .is_empty()
+                {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("event_loop must record the reconnect gap");
+        let gaps = rig.state.recent_reconnect_gaps(tokio::time::Instant::now()).await;
+        assert_eq!(gaps.len(), 1);
+        assert!(
+            (gaps[0].started_ms - event_time).abs() <= 1_000,
+            "the gap must start at the last live event, got {:?} for event {event_time}",
+            gaps[0]
+        );
+        assert!(gaps[0].started_ms <= gaps[0].ended_ms);
+        assert!(gaps[0].ended_ms <= now_ms());
+        reconnect.abort();
+    }
+
     /// ADR-0067: a successful (re)connect attempts the Pending Card Updates at
     /// once — the REST half of Feishu reachability is independent of the WS
     /// half, so the reconnect is the earliest moment a restored REST path can
@@ -4381,11 +4560,58 @@ mod transport_tests {
         loop_task.abort();
     }
 
-    /// A socket that keeps answering cola's pings but delivers no application
-    /// events is still dead for the event subscription: pure ping/pong traffic
-    /// must not keep it alive forever.
+    /// A healthy idle connection stays connected through the old five-minute
+    /// threshold: pongs keep it live and a later event still works.
     #[tokio::test(start_paused = true)]
-    async fn a_ponging_socket_with_no_events_is_replaced() {
+    async fn a_ponging_socket_with_five_minutes_of_silence_stays_connected() {
+        let rig = rig().await;
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+        let loop_task = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { event_loop(&sink, &feishu, &state).await }
+        });
+
+        let mut socket = rig.ws.accept().await;
+        let silence = tokio::time::timeout(Duration::from_secs(330), async {
+            loop {
+                tokio::select! {
+                    ping = socket.next_client_ping(Duration::from_secs(1000)) => {
+                        let bytes = ping.expect("the client keeps sending keepalive pings");
+                        let request = Frame::decode(&bytes).expect("client ping decodes");
+                        socket.send_binary(pbbp2::pong(&request)).await;
+                    }
+                    _ = rig.ws.accept() => {
+                        panic!("an idle ponging socket must not be replaced");
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(
+            silence.is_err(),
+            "the 330s silence must elapse without a reconnect"
+        );
+
+        socket
+            .send_binary(event_bytes(&receive_payload("e_after_idle", now_ms())))
+            .await;
+        let ack = Frame::decode(&socket.next_binary(Duration::from_secs(120)).await)
+            .expect("event after idle silence ack decodes");
+        let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+        assert_eq!(ack_json["code"], 200);
+        wait_for_texts(&recorder, 1).await;
+        assert_eq!(recorder.texts.lock().await[0], "hi");
+
+        loop_task.abort();
+    }
+
+    /// The longer event-idle watchdog still replaces a ponging socket whose
+    /// event subscription silently stopped delivering.
+    #[tokio::test(start_paused = true)]
+    async fn a_ponging_socket_with_an_hour_of_no_events_is_replaced() {
         let rig = rig().await;
         let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
         let loop_task = tokio::spawn({
@@ -4402,8 +4628,11 @@ mod transport_tests {
                 first.send_binary(pbbp2::pong(&request)).await;
             }
         });
-        let replaced =
-            tokio::time::timeout(EVENT_IDLE_TIMEOUT + Duration::from_secs(10), rig.ws.accept()).await;
+        let replaced = tokio::time::timeout(
+            liveness::EVENT_IDLE_TIMEOUT + Duration::from_secs(10),
+            rig.ws.accept(),
+        )
+        .await;
         assert!(
             replaced.is_ok(),
             "a ponging socket with no events was never replaced"
@@ -4718,6 +4947,47 @@ mod transport_tests {
             "the reply must tell the user the message was too late: {}",
             reply.body
         );
+    }
+
+    /// A message created during a known short reconnect gap and replayed after
+    /// Feishu's ~315s retry is delivered, not rejected by the 5-minute cutoff.
+    #[tokio::test]
+    async fn a_replay_created_during_a_reconnect_gap_is_dispatched() {
+        let rig = rig().await;
+        let recorder = Arc::new(RecordingSink::default());
+        let sink: Arc<dyn EventSink> = recorder.clone();
+        let create_time_ms = now_ms() - 315_000;
+        let base = tokio::time::Instant::now();
+        rig.state.note_connected(create_time_ms - 20_000, base).await;
+        rig.state.note_live(base + Duration::from_secs(5), true).await;
+        rig.state.note_disconnected().await;
+        rig.state
+            .note_connected(create_time_ms + 10_000, base + Duration::from_secs(20))
+            .await;
+
+        let listener = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let feishu = Arc::clone(&rig.feishu);
+            let state = Arc::clone(&rig.state);
+            async move { connect_and_listen(&sink, &feishu, &state).await }
+        });
+        let mut socket = rig.ws.accept().await;
+        socket
+            .send_binary(event_bytes(&receive_payload("e_gap_replay", create_time_ms)))
+            .await;
+        let ack =
+            Frame::decode(&socket.next_binary(Duration::from_secs(5)).await).expect("gap replay ack decodes");
+        let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+        assert_eq!(ack_json["code"], 200);
+        wait_for_texts(&recorder, 1).await;
+        assert_eq!(recorder.texts.lock().await[0], "hi");
+
+        socket.close().await;
+        let result = tokio::time::timeout(Duration::from_secs(5), listener)
+            .await
+            .expect("listener task did not finish after close")
+            .expect("listener task panicked");
+        assert!(result.is_ok(), "a clean close should end the loop with Ok");
     }
 
     /// A reply request that never returns must time out instead of leaving a
