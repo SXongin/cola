@@ -71,6 +71,12 @@ pub(crate) struct CodexOptions {
     /// (issues #898, #900). `Default` sends nothing, so a bare client keeps the
     /// daemon's own defaults; `thread/resume` never carries them (ADR-0142).
     pub(crate) new_thread_defaults: ThreadCreationDefaults,
+    /// Whether the active Codex config opted into Computer Use (#1467). Used
+    /// only to explain an absent `cua_repl` on the capability card.
+    pub(crate) computer_use_enabled: bool,
+    /// The start-only sanitized `cua_repl` provisioning plan (#1467); applied
+    /// only to a cola-created `thread/start`, never on `thread/resume`.
+    pub(crate) computer_use_plan: Option<super::computer_use::ProvisioningPlan>,
     /// The next-turn pending selections shared with every other attachment the
     /// lifecycle builds (spec #922). A bare client leaves it `None` and gets
     /// its own store.
@@ -92,6 +98,8 @@ impl CodexOptions {
             tasks: TasksHandle::new(),
             authored: super::authorship::Authorship::in_memory(),
             new_thread_defaults: ThreadCreationDefaults::default(),
+            computer_use_enabled: false,
+            computer_use_plan: None,
             pending: None,
             configured_provider_fact: None,
             detached: None,
@@ -122,6 +130,18 @@ impl CodexOptions {
     /// `thread/start` only (issues #898, #900, ADR-0142).
     pub(crate) fn with_new_thread_defaults(mut self, defaults: ThreadCreationDefaults) -> Self {
         self.new_thread_defaults = defaults;
+        self
+    }
+
+    /// Carry the active Codex config's opt-in Computer Use setting and its
+    /// resolved start-only provisioning plan (#1467).
+    pub(crate) fn with_computer_use(
+        mut self,
+        enabled: bool,
+        plan: Option<super::computer_use::ProvisioningPlan>,
+    ) -> Self {
+        self.computer_use_enabled = enabled;
+        self.computer_use_plan = plan;
         self
     }
 
@@ -324,6 +344,8 @@ pub(crate) struct CodexClient {
     /// Whether the running server exposes the optional `thread/settings/update`
     /// method (ADR-0142). False reports Thread Settings read-only, never guessed.
     settings_update_available: bool,
+    /// The active Codex config's Computer Use opt-in (#1467).
+    computer_use_enabled: bool,
     server: ServerInfo,
 }
 
@@ -402,7 +424,11 @@ impl CodexClient {
                 .with_pending(options.pending.clone())
                 .with_detached(options.detached.clone()),
         );
-        let threads = Threads::new(connection.clone(), options.new_thread_defaults);
+        let threads = Threads::with_provisioning(
+            connection.clone(),
+            options.new_thread_defaults,
+            options.computer_use_plan.clone(),
+        );
         projections.watch_thread_status(&connection, threads.clone());
 
         // Record server-initiated requests before any subscription can produce
@@ -428,6 +454,7 @@ impl CodexClient {
                 .clone()
                 .unwrap_or_else(|| Arc::new(ConfiguredProviderFact::default())),
             settings_update_available,
+            computer_use_enabled: options.computer_use_enabled,
             server: ServerInfo {
                 user_agent,
                 version,
@@ -450,6 +477,11 @@ impl CodexClient {
     /// Thread Settings mutation.
     pub(crate) fn settings_update_available(&self) -> bool {
         self.settings_update_available
+    }
+
+    /// Whether the active Codex config opted into Computer Use (#1467).
+    pub(crate) fn computer_use_enabled(&self) -> bool {
+        self.computer_use_enabled
     }
 
     /// Whether the daemon-side agent-question feature is on, read from

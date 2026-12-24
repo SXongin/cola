@@ -1234,6 +1234,7 @@ mod core_only_client {
                 location: directory.map(|directory| crate::backend::types::Location {
                     directory: directory.to_string(),
                 }),
+                origin: crate::config::ThreadOrigin::Unknown,
             }
         }
 

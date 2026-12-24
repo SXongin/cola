@@ -122,6 +122,12 @@ fn derived_lines(caps: &SessionCapabilities) -> Vec<String> {
         _ => format!("- 电脑操作：❌ 不可用（{}）", states.join("；")),
     };
     lines.push(computer_use_line);
+    if caps.computer_use_enabled && find_server(caps, "cua_repl").is_none() {
+        lines.push(
+            "- 电脑操作（Computer Use）：❌ 本线程缺少 `cua_repl`——已启用 `computer_use = true`，但 cola 只在新建的 cola 线程的 `thread/start` 注入它；新线程（new thread）尚未初始化、冷恢复（cold resume）丢失已加载配置、线程由 Desktop 创建/接管（Desktop-owned），或本机未解析到可用 runtime 时，cola 不会在 `thread/resume` 重新注入（re-provision）。请新建一个 cola 线程，或运行 `cola doctor` 检查 runtime"
+                .to_string(),
+        );
+    }
 
     let browser_line = if let Some(reason) = browser_unavailable_reason(caps) {
         format!(

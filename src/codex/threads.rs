@@ -37,8 +37,9 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::backend::types::{SessionListInfo, SessionTime};
-use crate::config::{ApprovalPolicy, ReasoningSummary, SandboxMode};
+use crate::config::{ApprovalPolicy, ReasoningSummary, SandboxMode, ThreadOrigin};
 
+use super::computer_use::ProvisioningPlan;
 use super::error::{CodexError, Result};
 use super::thread_settings::{ObservedThreadSettings, decode_approval_policy, decode_sandbox};
 use super::transport::{Inbound, RpcConnection};
@@ -356,17 +357,38 @@ pub(crate) struct ThreadCreationDefaults {
 impl ThreadCreationDefaults {
     /// Merge the creation defaults into a `thread/start` request's params.
     /// Only `thread/start` calls this; `thread/resume` never carries them.
-    fn add_params(self, params: &mut Value) {
+    fn add_params(self, params: &mut Value, provisioning: Option<&ProvisioningPlan>) {
         if let Some(sandbox) = self.sandbox {
             params["sandbox"] = json!(sandbox.as_str());
         }
         if let Some(policy) = self.approval_policy {
             params["approvalPolicy"] = json!(policy.as_str());
         }
-        if let Some(summary) = self.reasoning_summary {
-            params["config"] = json!({ "model_reasoning_summary": summary.as_str() });
+        if let Some(config) = merge_start_config(self, provisioning) {
+            params["config"] = config;
         }
     }
+}
+
+/// Merge cola's `thread/start` config keys into one object: the reasoning
+/// summary and any start-only capability plan are merged, never replacing one
+/// another. Returns `None` when there is nothing to send.
+pub(crate) fn merge_start_config(
+    defaults: ThreadCreationDefaults,
+    provisioning: Option<&ProvisioningPlan>,
+) -> Option<Value> {
+    let mut config = serde_json::Map::new();
+    if let Some(summary) = defaults.reasoning_summary {
+        config.insert("model_reasoning_summary".to_string(), json!(summary.as_str()));
+    }
+    if let Some(plan) = provisioning
+        && let Value::Object(entries) = plan.config()
+    {
+        for (key, value) in entries {
+            config.insert(key, value);
+        }
+    }
+    (!config.is_empty()).then_some(Value::Object(config))
 }
 
 impl From<&crate::config::CodexConfig> for ThreadCreationDefaults {
@@ -415,6 +437,9 @@ pub(crate) struct Threads {
     /// The new-thread defaults this client sends on `thread/start` (issues
     /// #898, #900); `Default` sends nothing. Never carried on `thread/resume`.
     defaults: ThreadCreationDefaults,
+    /// The start-only Computer Use plan (#1467), applied only when the thread
+    /// origin is `ColaCreated`; never sent on `thread/resume`.
+    provisioning: Option<ProvisioningPlan>,
 }
 
 impl std::fmt::Debug for Threads {
@@ -432,7 +457,19 @@ impl Threads {
             connection,
             registry,
             defaults,
+            provisioning: None,
         }
+    }
+
+    /// Build a thread surface with the start-only Computer Use plan (#1467).
+    pub(crate) fn with_provisioning(
+        connection: RpcConnection,
+        defaults: ThreadCreationDefaults,
+        provisioning: Option<ProvisioningPlan>,
+    ) -> Self {
+        let mut threads = Self::new(connection, defaults);
+        threads.provisioning = provisioning;
+        threads
     }
 
     /// The connection's newest inbound notification sequence — the page
@@ -608,12 +645,36 @@ impl Threads {
     /// Pending Session's chosen model (spec #930): a provider is a config fact,
     /// so it never rides creation. An unset model sends nothing.
     pub(crate) async fn start(&self, cwd: Option<&str>, model: ThreadModel<'_>) -> Result<StartedThread> {
+        self.start_with_plan(cwd, model, self.provisioning.as_ref()).await
+    }
+
+    /// Start a new thread with an explicit Thread Origin (#1467): only a
+    /// `ColaCreated` origin carries the capability provisioning plan.
+    pub(crate) async fn start_with_origin(
+        &self,
+        cwd: Option<&str>,
+        model: ThreadModel<'_>,
+        origin: ThreadOrigin,
+    ) -> Result<StartedThread> {
+        if origin == ThreadOrigin::ColaCreated {
+            self.start(cwd, model).await
+        } else {
+            self.start_with_plan(cwd, model, None).await
+        }
+    }
+
+    async fn start_with_plan(
+        &self,
+        cwd: Option<&str>,
+        model: ThreadModel<'_>,
+        provisioning: Option<&ProvisioningPlan>,
+    ) -> Result<StartedThread> {
         let mut params = json!({});
         if let Some(cwd) = cwd {
             params["cwd"] = json!(cwd);
         }
         model.add_params(&mut params);
-        self.defaults.add_params(&mut params);
+        self.defaults.add_params(&mut params, provisioning);
         let result = self.connection.request("thread/start", params).await?;
         let response: SettingsResponse = decode("thread/start", result)?;
         let settings = response.settings();
@@ -975,6 +1036,265 @@ mod tests {
         .expect("attach to the scripted app-server")
     }
 
+    async fn connect_with_computer_use(
+        url: &str,
+        defaults: ThreadCreationDefaults,
+        plan: crate::codex::computer_use::ProvisioningPlan,
+    ) -> CodexClient {
+        let endpoint = Endpoint::parse(url).expect("endpoint");
+        CodexClient::connect(
+            &CodexOptions::new(endpoint)
+                .with_new_thread_defaults(defaults)
+                .with_computer_use(true, Some(plan)),
+            &PinnedProbe,
+        )
+        .await
+        .expect("attach to the scripted app-server")
+    }
+
+    /// Issue #1467: the `thread/start` config merger carries both
+    /// `model_reasoning_summary` and the sanitized `mcp_servers.cua_repl`
+    /// override in ONE object when the capability plan is present.
+    #[test]
+    fn start_config_merges_reasoning_summary_and_sanitized_cua_repl() {
+        let plan = crate::codex::test_server::sample_computer_use_plan();
+        let defaults = ThreadCreationDefaults {
+            reasoning_summary: Some(ReasoningSummary::Detailed),
+            ..ThreadCreationDefaults::default()
+        };
+        let config = merge_start_config(defaults, Some(&plan)).expect("config");
+        assert_eq!(
+            config["model_reasoning_summary"], "detailed",
+            "the reasoning summary is preserved beside the capability: {config}"
+        );
+        let cua = &config["mcp_servers"]["cua_repl"];
+        assert_eq!(
+            cua["command"], plan.command,
+            "the sanitized command rides thread/start config: {config}"
+        );
+        let args = cua["args"].as_array().expect("args");
+        assert!(args.iter().any(|arg| arg == "--disable-sandbox"), "{config}");
+        assert_eq!(cua["env"]["CODEX_HOME"], "C:/Users/test/.codex");
+        assert_eq!(
+            cua["env"]["CODEX_CLI_PATH"],
+            "C:/Program Files/WindowsApps/OpenAI.Codex/app/resources/codex.exe"
+        );
+        assert_eq!(cua["CUA_REPL_INSTRUCTIONS"], "Use the approved app");
+        let text = config.to_string();
+        let servers = config["mcp_servers"].as_object().expect("mcp_servers");
+        assert_eq!(
+            servers.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["cua_repl"],
+            "only cua_repl is provisioned; Desktop's node_repl/codex_app/artifact_session stay excluded: {config}"
+        );
+        for forbidden in [
+            "SKY_CUA_NATIVE_PIPE",
+            "private-pipe",
+            "BROWSER_USE_ACCESS_",
+            "private-token",
+            "artifact_session",
+            "codex_app",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "the merged config must stay sanitized (no `{forbidden}`): {config}"
+            );
+        }
+        assert_eq!(plan.config()["mcp_servers"]["cua_repl"], cua.clone());
+    }
+
+    /// Issue #1467: with no provisioning plan (disabled or unavailable) the
+    /// merged start config has no `cua_repl` key, and an empty default sends no
+    /// config object at all.
+    #[test]
+    fn start_config_omits_cua_repl_without_a_provisioning_plan() {
+        let defaults = ThreadCreationDefaults {
+            reasoning_summary: Some(ReasoningSummary::Concise),
+            ..ThreadCreationDefaults::default()
+        };
+        let config = merge_start_config(defaults, None).expect("summary only");
+        assert_eq!(
+            config,
+            json!({ "model_reasoning_summary": "concise" }),
+            "no capability plan means no cua_repl key: {config}"
+        );
+        assert!(
+            config.get("mcp_servers").is_none(),
+            "disabled/unavailable provisioning must not create mcp_servers: {config}"
+        );
+        assert_eq!(
+            merge_start_config(ThreadCreationDefaults::default(), None),
+            None,
+            "nothing configured sends no config object"
+        );
+    }
+
+    /// Issue #1467: disabled or unsupported settings resolve no provisioning
+    /// plan, so `thread/start` never carries capability config.
+    #[test]
+    fn disabled_or_unsupported_computer_use_resolves_no_provisioning_plan() {
+        use crate::codex::computer_use::{ComputerUsePlatform, provisioning_plan_for_environment};
+        use crate::codex::discovery::Environment;
+
+        let environment = Environment::at_home(std::path::PathBuf::from("/tmp/codex-home"));
+        assert!(
+            provisioning_plan_for_environment(false, &environment, ComputerUsePlatform::Windows).is_none(),
+            "disabled capability resolves no plan even with a Desktop fixture"
+        );
+        assert!(
+            provisioning_plan_for_environment(true, &environment, ComputerUsePlatform::Unsupported).is_none(),
+            "an unsupported platform resolves no plan"
+        );
+        assert!(
+            provisioning_plan_for_environment(true, &environment, ComputerUsePlatform::Windows).is_none(),
+            "an unavailable provider resolves no plan instead of failing the thread"
+        );
+    }
+
+    /// Issue #1467: an enabled setting with an installed Desktop fixture
+    /// resolves a plan whose sanitized override merges beside the reasoning
+    /// summary in `thread/start`'s ONE config object.
+    #[test]
+    fn enabled_available_computer_use_resolves_plan_and_merges_start_config() {
+        use crate::codex::computer_use::{ComputerUsePlatform, provisioning_plan_for_environment};
+        use crate::codex::discovery::Environment;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let install = root.path().join("OpenAI.Codex");
+        let resources = install.join("app/resources");
+        let runtime = resources.join("cua_node");
+        std::fs::create_dir_all(runtime.join("bin")).expect("runtime bin");
+        std::fs::write(runtime.join("bin/node_repl.exe"), b"").expect("node_repl");
+        std::fs::write(runtime.join("bin/node.exe"), b"").expect("node");
+        std::fs::write(resources.join("codex.exe"), b"").expect("codex bundle");
+        let plugin = resources.join("plugins/openai-bundled/plugins/unified-computer-use");
+        std::fs::create_dir_all(&plugin).expect("plugin template");
+        std::fs::write(plugin.join("manifest.json"), r#"{"version":"26.1215.41732"}"#)
+            .expect("plugin manifest");
+        let desktop = crate::codex::installation::DesktopInstallation {
+            installed: true,
+            package_version: Some("1.0".into()),
+            install_location: Some(install),
+            bundled_path: Some(resources.join("codex.exe")),
+            bundled_binary: Some(resources.join("codex.exe")),
+            bundled_version: Some("0.179.0".into()),
+            ..Default::default()
+        };
+        let environment = Environment::at_home(root.path().join("codex-home")).with_desktop(desktop);
+        let plan = provisioning_plan_for_environment(true, &environment, ComputerUsePlatform::Windows)
+            .expect("enabled and available resolves a plan");
+        let defaults = ThreadCreationDefaults {
+            reasoning_summary: Some(ReasoningSummary::Detailed),
+            ..ThreadCreationDefaults::default()
+        };
+        let config = merge_start_config(defaults, Some(&plan)).expect("config");
+        assert_eq!(config["model_reasoning_summary"], "detailed");
+        assert_eq!(
+            config["mcp_servers"]["cua_repl"]["command"], plan.command,
+            "enabled and available merges the sanitized override: {config}"
+        );
+    }
+
+    /// Issue #1467: the request log proves `thread/start` carries the sanitized
+    /// `cua_repl` override while `thread/resume` carries no capability override
+    /// and preserves a Desktop-loaded per-thread config.
+    #[tokio::test]
+    async fn thread_start_carries_cua_repl_and_resume_preserves_a_loaded_config() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "a shared thread",
+        ));
+        let loaded = json!({
+            "mcp_servers": { "node_repl": { "command": "desktop-node" } },
+            "model_reasoning_summary": "detailed",
+        });
+        server.seed_thread_config("thread-1", loaded.clone());
+        let plan = crate::codex::test_server::sample_computer_use_plan();
+        let defaults = ThreadCreationDefaults {
+            reasoning_summary: Some(ReasoningSummary::Detailed),
+            ..ThreadCreationDefaults::default()
+        };
+        let client = connect_with_computer_use(&url, defaults, plan.clone()).await;
+
+        client
+            .threads()
+            .start_with_origin(
+                Some("/work/cola"),
+                ThreadModel::default(),
+                ThreadOrigin::ColaCreated,
+            )
+            .await
+            .expect("start");
+        let starts = server.start_params();
+        assert_eq!(starts.len(), 1, "one thread/start: {starts:?}");
+        assert_eq!(starts[0]["config"]["model_reasoning_summary"], "detailed");
+        assert_eq!(
+            starts[0]["config"]["mcp_servers"]["cua_repl"],
+            plan.config()["mcp_servers"]["cua_repl"],
+            "thread/start carries the sanitized cua_repl override: {starts:?}"
+        );
+
+        let Adoption::Subscribed(_first) = client.threads().adopt("thread-1").await.expect("adopt") else {
+            panic!("must subscribe");
+        };
+        assert_eq!(
+            server.resume_params(),
+            vec![json!({ "threadId": "thread-1" })],
+            "adopting carries no capability config or per-thread overrides"
+        );
+        assert_eq!(
+            server.thread_config("thread-1"),
+            Some(loaded.clone()),
+            "the loaded Desktop config survives cola's adopt"
+        );
+
+        let second = connect_with_computer_use(&url, defaults, plan).await;
+        let Adoption::Subscribed(_second) = second.threads().adopt("thread-1").await.expect("reattach")
+        else {
+            panic!("must subscribe");
+        };
+        for params in server.resume_params() {
+            assert!(
+                !params.to_string().contains("cua_repl") && params.get("config").is_none(),
+                "thread/resume never carries capability config: {params:?}"
+            );
+        }
+        assert_eq!(
+            server.thread_config("thread-1"),
+            Some(loaded),
+            "re-attaching with no overrides leaves the loaded config intact"
+        );
+    }
+
+    /// Issue #1467: only a `ColaCreated` thread receives the provisioning plan
+    /// at `thread/start`; an adopted origin never does.
+    #[tokio::test]
+    async fn thread_start_with_adopted_origin_omits_the_provisioning_plan() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let plan = crate::codex::test_server::sample_computer_use_plan();
+        let defaults = ThreadCreationDefaults {
+            reasoning_summary: Some(ReasoningSummary::Detailed),
+            ..ThreadCreationDefaults::default()
+        };
+        let client = connect_with_computer_use(&url, defaults, plan).await;
+
+        client
+            .threads()
+            .start_with_origin(Some("/work/cola"), ThreadModel::default(), ThreadOrigin::Adopted)
+            .await
+            .expect("start");
+        let starts = server.start_params();
+        assert_eq!(starts.len(), 1, "one thread/start: {starts:?}");
+        assert_eq!(
+            starts[0]["config"],
+            json!({ "model_reasoning_summary": "detailed" }),
+            "an adopted-origin thread must get no cua_repl plan: {starts:?}"
+        );
+    }
+
     /// Issue #898: cola creates the thread, so the configured pair rides on
     /// `thread/start` — exactly the values the file spelled, not a default.
     #[tokio::test]
@@ -1023,7 +1343,11 @@ mod tests {
 
         client
             .threads()
-            .start(Some("/work/cola"), ThreadModel::default())
+            .start_with_origin(
+                Some("/work/cola"),
+                ThreadModel::default(),
+                ThreadOrigin::ColaCreated,
+            )
             .await
             .expect("start");
         let params = server.start_params();
@@ -1056,7 +1380,11 @@ mod tests {
 
         client
             .threads()
-            .start(Some("/work/cola"), ThreadModel::default())
+            .start_with_origin(
+                Some("/work/cola"),
+                ThreadModel::default(),
+                ThreadOrigin::ColaCreated,
+            )
             .await
             .expect("start");
 

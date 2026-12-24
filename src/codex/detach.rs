@@ -202,6 +202,7 @@ pub(crate) fn neutral_session_input(directory: Option<&str>) -> crate::backend::
         location: directory.map(|directory| crate::backend::types::Location {
             directory: directory.to_string(),
         }),
+        origin: crate::config::ThreadOrigin::ColaCreated,
     }
 }
 

@@ -3109,7 +3109,7 @@ impl Backend for CodexClient {
         };
         let started = self
             .threads()
-            .start(cwd, thread_model)
+            .start_with_origin(cwd, thread_model, input.origin)
             .await
             .map_err(client_error)?;
         let thread = &started.thread;
@@ -4475,6 +4475,25 @@ mod tests {
         let endpoint = Endpoint::parse(url).expect("endpoint");
         CodexClient::connect(
             &CodexOptions::new(endpoint).with_authorship(authored),
+            &PinnedProbe,
+        )
+        .await
+        .expect("attach to the scripted app-server")
+    }
+
+    async fn connect_with_computer_use(
+        url: &str,
+        plan: crate::codex::computer_use::ProvisioningPlan,
+    ) -> CodexClient {
+        let endpoint = Endpoint::parse(url).expect("endpoint");
+        let defaults = crate::codex::threads::ThreadCreationDefaults {
+            reasoning_summary: Some(crate::config::ReasoningSummary::Detailed),
+            ..crate::codex::threads::ThreadCreationDefaults::default()
+        };
+        CodexClient::connect(
+            &CodexOptions::new(endpoint)
+                .with_new_thread_defaults(defaults)
+                .with_computer_use(true, Some(plan)),
             &PinnedProbe,
         )
         .await
@@ -11482,6 +11501,7 @@ mod tests {
             location: Some(crate::backend::types::Location {
                 directory: "/work/cola".into(),
             }),
+            origin: crate::config::ThreadOrigin::ColaCreated,
         };
         let session = Backend::create_session(&client, &input).await.expect("create");
 
@@ -11758,6 +11778,106 @@ mod tests {
         );
     }
 
+    /// Ticket #1467: an adopted Thread Origin never receives the capability
+    /// provisioning plan at `thread/start`, even when Computer Use is enabled
+    /// and available.
+    #[tokio::test]
+    async fn adopted_origin_creation_never_sends_a_provisioning_plan() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        let plan = crate::codex::test_server::sample_computer_use_plan();
+        let client = connect_with_computer_use(&url, plan).await;
+        Backend::create_session(
+            &client,
+            &CreateSessionInput {
+                id: None,
+                agent: None,
+                model: None,
+                location: Some(crate::backend::types::Location {
+                    directory: "/work/cola".into(),
+                }),
+                origin: crate::config::ThreadOrigin::Adopted,
+            },
+        )
+        .await
+        .expect("create");
+        let starts = server.start_params();
+        assert_eq!(starts.len(), 1, "one thread/start: {starts:?}");
+        assert_eq!(
+            starts[0]["config"],
+            json!({ "model_reasoning_summary": "detailed" }),
+            "an adopted origin gets creation defaults but no cua_repl plan: {starts:?}"
+        );
+        assert!(
+            !starts[0].to_string().contains("cua_repl"),
+            "no capability override for adopted origin: {starts:?}"
+        );
+    }
+
+    /// Ticket #1467: a cold-resumed cola thread carries no `thread/resume`
+    /// config override (no silent re-provisioning) and reports the capability
+    /// absent from the server's own status list.
+    #[tokio::test]
+    async fn cold_resumed_cola_thread_reports_computer_use_absent_without_reprovisioning() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.set_mcp_server_statuses(json!({
+            "data": [{
+                "name": "node_repl",
+                "runtimeStatus": "connected",
+                "toolsError": null,
+            }],
+            "nextCursor": null
+        }));
+        let plan = crate::codex::test_server::sample_computer_use_plan();
+        let first = connect_with_computer_use(&url, plan.clone()).await;
+        let session = Backend::create_session(
+            &first,
+            &CreateSessionInput {
+                id: None,
+                agent: None,
+                model: None,
+                location: Some(crate::backend::types::Location {
+                    directory: "/work/cola".into(),
+                }),
+                origin: crate::config::ThreadOrigin::ColaCreated,
+            },
+        )
+        .await
+        .expect("create");
+        assert!(
+            server.start_params()[0].to_string().contains("cua_repl"),
+            "the cola-created start carried the plan: {:?}",
+            server.start_params()
+        );
+        server.mark_history(&session.id);
+
+        let cold = connect_with_computer_use(&url, plan).await;
+        cold.transcript(&session.id).await.expect("cold resume");
+        let resumes = server.resume_params();
+        assert_eq!(resumes.len(), 1, "one cold resume: {resumes:?}");
+        assert!(
+            resumes[0].get("config").is_none() && !resumes[0].to_string().contains("cua_repl"),
+            "a cold resume must not re-provision: {resumes:?}"
+        );
+
+        let capabilities = cold
+            .session_capabilities(&session.id, Some("/work/cola"))
+            .await
+            .expect("capability read")
+            .expect("Codex publishes session capabilities");
+        assert!(
+            capabilities.computer_use_enabled,
+            "the enabled setting is reported for the absent explanation"
+        );
+        assert!(
+            capabilities
+                .servers
+                .iter()
+                .all(|server| server.name != "cua_repl"),
+            "the cold-resumed thread lacks cua_repl: {:?}",
+            capabilities.servers
+        );
+    }
+
     /// Issue #1440 acceptance 1's wire half: the session-scoped capability read
     /// asks `mcpServerStatus/list` with the thread id and projects the
     /// connected / failed / disabled rows into the neutral shape, keeping the
@@ -12017,6 +12137,7 @@ mod tests {
                 location: Some(crate::backend::types::Location {
                     directory: "/work/cola".into(),
                 }),
+                origin: crate::config::ThreadOrigin::ColaCreated,
             },
         )
         .await
@@ -12094,6 +12215,7 @@ mod tests {
                 location: Some(crate::backend::types::Location {
                     directory: "/work/cola".into(),
                 }),
+                origin: crate::config::ThreadOrigin::ColaCreated,
             },
         )
         .await
@@ -12164,6 +12286,7 @@ mod tests {
                 location: Some(crate::backend::types::Location {
                     directory: "/work/cola".into(),
                 }),
+                origin: crate::config::ThreadOrigin::ColaCreated,
             },
         )
         .await

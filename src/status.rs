@@ -4603,12 +4603,16 @@ generation = "v2"
             "{}",
             check.detail
         );
-        assert!(check.detail.contains("plan ready"), "{}", check.detail);
-        assert!(check.detail.contains("尚未接入"), "{}", check.detail);
         assert!(check.detail.contains("thread/start"), "{}", check.detail);
         assert!(
-            check.detail.contains("actual injection is not yet active"),
-            "{}",
+            check.detail.contains("adopted") && check.detail.contains("thread/resume"),
+            "diagnostics state the start-only ownership rule: {}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("尚未接入")
+                && !check.detail.contains("actual injection is not yet active"),
+            "doctor reflects that injection is active: {}",
             check.detail
         );
         assert!(

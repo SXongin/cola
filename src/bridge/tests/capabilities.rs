@@ -510,6 +510,7 @@ async fn the_session_card_explains_missing_desktop_capabilities_truthfully() {
                 tools_error: None,
             },
         ],
+        computer_use_enabled: false,
     };
     let (_dir, app, _backend, platform) = scripted_app_prepared(
         vec![transcript],
@@ -546,6 +547,160 @@ async fn the_session_card_explains_missing_desktop_capabilities_truthfully() {
         assert!(
             !text.contains(forbidden),
             "the card must not claim a pending Desktop approval (`{forbidden}`): {text}"
+        );
+    }
+}
+
+/// Issue #1467: a connected `cua_repl` renders the state the server reported
+/// for the thread.
+#[tokio::test]
+async fn the_session_card_renders_connected_cua_repl_from_the_server() {
+    use crate::backend::types::{CapabilityServer, McpServerState, SessionCapabilities};
+    let transcript = crate::backend::SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "做点活"),
+        assistant(2_000, "答案。"),
+    ]);
+    let caps = SessionCapabilities {
+        servers: vec![CapabilityServer {
+            name: "cua_repl".into(),
+            state: McpServerState::Connected,
+            runtime_status: Some("connected".into()),
+            tools_error: None,
+        }],
+        computer_use_enabled: true,
+    };
+    let (_dir, app, _backend, platform) = scripted_app_prepared(
+        vec![transcript],
+        Some(SessionStatus::Idle),
+        |_| {},
+        move |backend| {
+            backend.given_session_capabilities("ses_test", caps);
+        },
+    )
+    .await;
+    send_command(&app, "/card", "msg_card").await;
+    let cards = posted_cards(&platform).await;
+    let card = cards.last().expect("the Session Card is posted");
+    let text = card_text(card);
+    assert!(
+        text.contains("`cua_repl`") && text.contains("✅ 已连接"),
+        "connected cua_repl renders its server-reported state: {text}"
+    );
+    assert!(
+        !text.contains("本线程缺少 `cua_repl`"),
+        "a connected server does not render the absent explanation: {text}"
+    );
+}
+
+/// Issue #1467: a failed `cua_repl` exposes its server-reported
+/// `runtimeStatus` and `toolsError` reason.
+#[tokio::test]
+async fn the_session_card_exposes_a_failed_cua_repl_reason() {
+    use crate::backend::types::{CapabilityServer, McpServerState, SessionCapabilities};
+    let transcript = crate::backend::SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "做点活"),
+        assistant(2_000, "答案。"),
+    ]);
+    let caps = SessionCapabilities {
+        servers: vec![CapabilityServer {
+            name: "cua_repl".into(),
+            state: McpServerState::Failed,
+            runtime_status: Some("failed".into()),
+            tools_error: Some("MCP startup failed: spawn /old/runtime/node_repl.exe: os error 3".into()),
+        }],
+        computer_use_enabled: true,
+    };
+    let (_dir, app, _backend, platform) = scripted_app_prepared(
+        vec![transcript],
+        Some(SessionStatus::Idle),
+        |_| {},
+        move |backend| {
+            backend.given_session_capabilities("ses_test", caps);
+        },
+    )
+    .await;
+    send_command(&app, "/card", "msg_card").await;
+    let cards = posted_cards(&platform).await;
+    let card = cards.last().expect("the Session Card is posted");
+    let text = card_text(card);
+    assert!(
+        text.contains("`cua_repl`")
+            && text.contains("连接失败")
+            && text.contains("runtimeStatus=failed")
+            && text.contains("toolsError=MCP startup failed")
+            && text.contains("/old/runtime/node_repl.exe"),
+        "a failed cua_repl exposes both server-reported reasons: {text}"
+    );
+}
+
+/// Issue #1467: with `computer_use` enabled but no `cua_repl` on the thread,
+/// `/card` explains the absent capability actionably without claiming browser
+/// or artifact availability or a pending approval.
+#[tokio::test]
+async fn the_session_card_explains_an_absent_cua_repl_for_the_thread() {
+    use crate::backend::types::{CapabilityServer, McpServerState, SessionCapabilities};
+    let transcript = crate::backend::SessionTranscript::new(vec![
+        user("msg_cola_anchor", 1_000, "做点活"),
+        assistant(2_000, "答案。"),
+    ]);
+    let caps = SessionCapabilities {
+        servers: vec![CapabilityServer {
+            name: "node_repl".into(),
+            state: McpServerState::Connected,
+            runtime_status: Some("connected".into()),
+            tools_error: None,
+        }],
+        computer_use_enabled: true,
+    };
+    let (_dir, app, _backend, platform) = scripted_app_prepared(
+        vec![transcript],
+        Some(SessionStatus::Idle),
+        |_| {},
+        move |backend| {
+            backend.given_session_capabilities("ses_test", caps);
+        },
+    )
+    .await;
+    send_command(&app, "/card", "msg_card").await;
+    let cards = posted_cards(&platform).await;
+    let card = cards.last().expect("the Session Card is posted");
+    let text = card_text(card);
+    for expected in [
+        "本线程缺少 `cua_repl`",
+        "computer_use = true",
+        "`thread/start`",
+        "`thread/resume`",
+        "new thread",
+        "cold resume",
+        "Desktop-owned",
+        "`cola doctor`",
+    ] {
+        assert!(
+            text.contains(expected),
+            "the absent explanation must name `{expected}`: {text}"
+        );
+    }
+    assert!(
+        text.contains("artifact_session") && text.contains("缺失"),
+        "the absent Desktop-only server is still explained: {text}"
+    );
+    assert!(
+        text.contains("内置浏览器") && text.contains("未单独报告"),
+        "the browser stays honest without a reported availability: {text}"
+    );
+    for forbidden in [
+        "Desktop 批准",
+        "Desktop 审批",
+        "等待 Desktop",
+        "审批中",
+        "内置浏览器：✅",
+        "artifact_session：✅",
+        "`artifact_session` · ✅",
+        "电脑操作：✅",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "the absent explanation must not claim `{forbidden}`: {text}"
         );
     }
 }

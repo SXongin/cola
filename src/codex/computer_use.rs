@@ -228,7 +228,6 @@ pub(crate) struct ProvisioningPlan {
 impl ProvisioningPlan {
     /// The sanitized `config` override merged into a cola-created
     /// `thread/start` request: `{ "mcp_servers": { "cua_repl": { ... } } }`.
-    #[allow(dead_code)] // consumed by #1467's thread/start merge and fixtures
     pub(crate) fn config(&self) -> Value {
         let mut server = serde_json::Map::new();
         server.insert("command".to_string(), json!(self.command));
@@ -249,6 +248,23 @@ pub(crate) fn discover_environment(
     platform: ComputerUsePlatform,
 ) -> ProviderDiscovery {
     discover(platform, &environment.home, &environment.desktop)
+}
+
+/// Resolve the start-only provisioning plan when the capability is enabled and
+/// a provider is available; disabled, unsupported and unavailable all return
+/// `None` so a new thread starts normally without `cua_repl`.
+pub(crate) fn provisioning_plan_for_environment(
+    enabled: bool,
+    environment: &Environment,
+    platform: ComputerUsePlatform,
+) -> Option<ProvisioningPlan> {
+    if !enabled {
+        return None;
+    }
+    match discover_environment(environment, platform) {
+        ProviderDiscovery::Available(provider) => Some(build_plan(&provider, &environment.home)),
+        ProviderDiscovery::Unsupported { .. } | ProviderDiscovery::Unavailable(_) => None,
+    }
 }
 
 /// Discover the provider from an active `CODEX_HOME`, detected Desktop
@@ -917,7 +933,7 @@ pub(crate) fn doctor_check_for_platform(
                 Check::pass(
                     CHECK_LABEL,
                     format!(
-                        "已启用（computer_use = true）；{summary}；`cua_repl` 计划已解析并就绪（plan ready），但本版本尚未接入 `thread/start` 注入（actual injection is not yet active）；首次在全新 CODEX_HOME 上使用时 helper 可能写入 `notify = [<runtime>, \"turn-ended\"]`"
+                        "已启用（computer_use = true）；{summary}；`cua_repl` 计划已解析，将只在新建的 cola 线程的 `thread/start` 上注入（adopted 线程与 `thread/resume` 从不携带）；首次在全新 CODEX_HOME 上使用时 helper 可能写入 `notify = [<runtime>, \"turn-ended\"]`"
                     ),
                 )
             } else {
