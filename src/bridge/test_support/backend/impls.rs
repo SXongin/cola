@@ -29,6 +29,7 @@ impl crate::backend::Backend for MockBackend {
             location: directory.map(|d| crate::backend::types::Location {
                 directory: d.to_string(),
             }),
+            origin: crate::config::ThreadOrigin::ColaCreated,
         }
     }
 

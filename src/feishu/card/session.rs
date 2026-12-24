@@ -4552,6 +4552,7 @@ mod tests {
                 ),
                 server("codex_app", McpServerState::Disabled, Some("disabled"), None),
             ],
+            computer_use_enabled: false,
         };
         let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
         assert!(text.contains("`node_repl`") && text.contains("已连接"), "{text}");
@@ -4593,6 +4594,7 @@ mod tests {
                 Some("connected"),
                 Some("The browser access host is unavailable"),
             )],
+            computer_use_enabled: false,
         };
         let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
         assert!(
@@ -4624,6 +4626,7 @@ mod tests {
                 Some("connected"),
                 None,
             )],
+            computer_use_enabled: false,
         };
         let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
         assert!(
@@ -4652,6 +4655,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            computer_use_enabled: false,
         };
         let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
         for index in 0..13 {
@@ -4677,6 +4681,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            computer_use_enabled: false,
         };
         let mut read = body_read(
             Some(crate::backend::types::SessionStatus::Idle),
@@ -4709,6 +4714,7 @@ mod tests {
                     Some("MCP startup failed: os error 3"),
                 ),
             ],
+            computer_use_enabled: false,
         };
         let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
         assert!(
@@ -4735,6 +4741,7 @@ mod tests {
                 Some("failed"),
                 Some(&format!("MCP startup failed: spawn {path}: os error 3")),
             )],
+            computer_use_enabled: false,
         };
         let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
         assert!(text.contains(path), "the full stale path survives: {text}");
@@ -4757,6 +4764,7 @@ mod tests {
                 Some("connected"),
                 None,
             )],
+            computer_use_enabled: false,
         });
         let body = session_card_body(
             &read,
@@ -4783,6 +4791,7 @@ mod tests {
                 Some("failed"),
                 Some("omitting MCP server without an exact ready client server_name=node_repl"),
             )],
+            computer_use_enabled: false,
         };
         let text = crate::feishu::card::capability::capability_lines(&caps).join("\n");
         assert!(

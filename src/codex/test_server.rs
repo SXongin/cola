@@ -28,6 +28,46 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
+/// A deterministic sanitized Computer Use provisioning plan for wire tests
+/// (#1467): includes forbidden Desktop env/field inputs to prove `build_plan`
+/// strips them before `thread/start`.
+pub(crate) fn sample_computer_use_plan() -> crate::codex::computer_use::ProvisioningPlan {
+    use std::collections::BTreeMap;
+
+    use crate::codex::computer_use::{ComputerUseProvider, InstructionSource, ProviderSource, build_plan};
+
+    let provider = ComputerUseProvider {
+        source: ProviderSource::DesktopPackage,
+        runtime_root: PathBuf::from("C:/Program Files/WindowsApps/OpenAI.Codex/app/resources/cua_node"),
+        node_repl: PathBuf::from(
+            "C:/Program Files/WindowsApps/OpenAI.Codex/app/resources/cua_node/bin/node_repl.exe",
+        ),
+        node: PathBuf::from("C:/Program Files/WindowsApps/OpenAI.Codex/app/resources/cua_node/bin/node.exe"),
+        codex_bundle: PathBuf::from("C:/Program Files/WindowsApps/OpenAI.Codex/app/resources/codex.exe"),
+        runtime_version: Some("26.1.0".to_string()),
+        bundle_version: Some("0.179.0".to_string()),
+        plugin_version: Some("26.1215.41732".to_string()),
+        plugin_template: None,
+        cache_entry: None,
+        instructions: InstructionSource::PackageOnlyMinimal,
+        model_env: BTreeMap::from([
+            ("SKY_CUA_NATIVE_PIPE".to_string(), "private-pipe".to_string()),
+            (
+                "BROWSER_USE_ACCESS_TOKEN".to_string(),
+                "private-token".to_string(),
+            ),
+        ]),
+        model_fields: BTreeMap::from([
+            ("artifact_session".to_string(), "forbidden".to_string()),
+            (
+                "CUA_REPL_INSTRUCTIONS".to_string(),
+                "Use the approved app".to_string(),
+            ),
+        ]),
+    };
+    build_plan(&provider, Path::new("C:/Users/test/.codex"))
+}
+
 /// Quote one value for `sh` with single quotes, escaping an embedded quote as
 /// `'\''`. Test-only: a fixture path is interpolated into a fake binary's
 /// script, and a temp path containing an apostrophe must not make a test fail

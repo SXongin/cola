@@ -354,6 +354,7 @@ impl OpenCodeBackend {
             location: directory.map(|d| Location {
                 directory: d.to_string(),
             }),
+            origin: crate::config::ThreadOrigin::Unknown,
         }
     }
 

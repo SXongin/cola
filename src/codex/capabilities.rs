@@ -60,19 +60,17 @@ pub(crate) fn project_state(runtime_status: Option<&str>) -> McpServerState {
     }
 }
 
-fn project_page(response: ListResponse) -> CodexResult<SessionCapabilities> {
-    Ok(SessionCapabilities {
-        servers: response
-            .data
-            .into_iter()
-            .map(|server| CapabilityServer {
-                state: project_state(server.runtime_status.as_deref()),
-                name: server.name,
-                runtime_status: server.runtime_status,
-                tools_error: server.tools_error,
-            })
-            .collect(),
-    })
+fn project_page(response: ListResponse) -> CodexResult<Vec<CapabilityServer>> {
+    Ok(response
+        .data
+        .into_iter()
+        .map(|server| CapabilityServer {
+            state: project_state(server.runtime_status.as_deref()),
+            name: server.name,
+            runtime_status: server.runtime_status,
+            tools_error: server.tools_error,
+        })
+        .collect())
 }
 
 /// Read one thread's capability servers. `threadId` scopes the answer to that
@@ -82,6 +80,7 @@ pub(crate) async fn session_capabilities(
     client: &CodexClient,
     thread_id: &str,
 ) -> Result<SessionCapabilities> {
+    let enabled = client.computer_use_enabled();
     let mut servers = Vec::new();
     let mut cursors = HashSet::new();
     let mut cursor: Option<String> = None;
@@ -99,9 +98,14 @@ pub(crate) async fn session_capabilities(
             .await
             .map_err(client_error)?;
         let (mut page, next) = decode_page(result).map_err(client_error)?;
-        servers.append(&mut page.servers);
+        servers.append(&mut page);
         match next {
-            None => return Ok(SessionCapabilities { servers }),
+            None => {
+                return Ok(SessionCapabilities {
+                    servers,
+                    computer_use_enabled: enabled,
+                });
+            }
             Some(next) => {
                 if !cursors.insert(next.clone()) {
                     return Err(BridgeError::Client {
@@ -115,7 +119,7 @@ pub(crate) async fn session_capabilities(
     }
 }
 
-fn decode_page(result: Value) -> CodexResult<(SessionCapabilities, Option<String>)> {
+fn decode_page(result: Value) -> CodexResult<(Vec<CapabilityServer>, Option<String>)> {
     let response: ListResponse = serde_json::from_value(result).map_err(|error| CodexError::Protocol {
         method: METHOD.to_string(),
         detail: error.to_string(),

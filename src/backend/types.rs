@@ -474,6 +474,10 @@ pub struct CreateSessionInput {
     pub model: Option<ModelInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<Location>,
+    /// Durable Thread Origin for this creation (ADR-0142): only a
+    /// `ColaCreated` thread may receive capability provisioning at `thread/start`.
+    #[serde(skip)]
+    pub origin: crate::config::ThreadOrigin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -896,6 +900,10 @@ pub struct CapabilityServer {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionCapabilities {
     pub servers: Vec<CapabilityServer>,
+    /// Whether the active client's config opted into Computer Use. A local
+    /// setting fact used only to explain an absent `cua_repl` server; the
+    /// server's `servers` rows remain the sole source of connection state.
+    pub computer_use_enabled: bool,
 }
 
 /// One server-owned Thread Settings field (ADR-0142). The first scope exposes
@@ -1467,6 +1475,7 @@ mod tests {
                 variant: None,
             }),
             location: None,
+            origin: crate::config::ThreadOrigin::ColaCreated,
         })
         .unwrap();
         assert!(body.get("provider").is_none(), "{body}");

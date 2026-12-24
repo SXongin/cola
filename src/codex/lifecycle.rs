@@ -445,6 +445,12 @@ impl CodexLifecycle {
             daemon: daemon.clone(),
             identity: observed,
         };
+        let computer_use_enabled = self.settings.capabilities.computer_use;
+        let computer_use_plan = super::computer_use::provisioning_plan_for_environment(
+            computer_use_enabled,
+            &self.environment,
+            super::computer_use::ComputerUsePlatform::current(),
+        );
         for attempt in 0..ATTACH_ATTEMPTS {
             if attempt > 0 {
                 current = match self.current_daemon().await? {
@@ -486,7 +492,8 @@ impl CodexLifecycle {
                 .with_pending(self.pending.clone())
                 .with_detached(self.detached.clone())
                 .with_configured_provider_fact(self.configured_provider_fact_snapshot())
-                .with_new_thread_defaults(super::threads::ThreadCreationDefaults::from(&self.settings));
+                .with_new_thread_defaults(super::threads::ThreadCreationDefaults::from(&self.settings))
+                .with_computer_use(computer_use_enabled, computer_use_plan.clone());
             let dialed = CodexClient::connect(&options, probe.as_ref()).await;
             // Test-only: a replacement can land between the connection attempt
             // and the identity re-read right below. The hook opens exactly that
@@ -1430,7 +1437,11 @@ async fn run_probe_turn(
     let mut inbound = client.connection().inbound();
     let thread = client
         .threads()
-        .start(Some(cwd), crate::codex::threads::ThreadModel::default())
+        .start_with_origin(
+            Some(cwd),
+            crate::codex::threads::ThreadModel::default(),
+            crate::config::ThreadOrigin::Unknown,
+        )
         .await
         .map_err(|error| format!("could not create a probe thread: {error}"))?;
     let thread_id = thread.id.clone();
