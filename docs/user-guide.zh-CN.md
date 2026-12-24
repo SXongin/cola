@@ -402,6 +402,45 @@ default_client = "ada"
 `$CODEX_HOME/app-server-control/app-server-control.sock`。Windows 上它必须
 满足 108 字节的 `sun_path` 限制；三条前置条件列在下面。
 
+### Windows 上的 Computer Use
+
+`computer_use = true` 让 Codex Agent Client 在 Windows 上启用原生 Computer Use，
+且只作用于 **cola 创建的线程**。cola 会持久记录每个映射线程的 Thread Origin；
+只有 `ColaCreated` 线程会在 `thread/start` 收到脱敏的 `mcp_servers.cua_repl`
+覆盖，并与 `model_reasoning_summary` 合并进同一个 `config` 对象。被接管或重新
+附加的线程绝不会在 `thread/resume` 收到能力配置或线程级覆盖，Desktop 拥有的
+线程会保留其已加载配置。新进程中的冷恢复（cold resume）会丢失已加载的线程级
+配置，因为 rollout 不持久化它；此时 cola 会在 `/card` 如实报告缺少 `cua_repl`，
+而不是悄悄重新注入（需要重新提供时请新建 cola 线程）。不带 `config` 的
+`thread/resume` 会保留已加载配置；带 `config` 的 resume 会替换上一层覆盖，而
+不是合并。
+
+- **审批持久化。** 应用使用审批沿用现有的 `mcp_tool_call` 权限卡片
+  （ADR-0121）。cola 会回显请求提供的 `_meta.persist` 值，两者都提供时优先选择
+  `"session"`：服务器把线程级 computer-use 状态保存在
+  `$CODEX_HOME/computer-use/sessions/<threadId>.toml`，因此同一线程内再次访问
+  同一应用不会重复弹窗。只提供 `"always"` 时，接受会写入全局允许列表
+  `$CODEX_HOME/computer-use/config.toml`。持久化依赖真实回合在 MCP 调用上携带
+  `x-codex-turn-metadata`；直接调用 `mcpServer/tool/call` 的探针不能证明这一点。
+  `/autoaccept` 保持 ADR-0121 的 `Ordinary` 范围：它会应答普通权限（包括
+  `mcp_tool_call`），但绝不会自动批准 `Explicit` 请求（例如浏览器授权）。关闭
+  `computer_use` 或接管线程都不会改动这些由服务器拥有的状态文件。
+- **`--disable-sandbox` 代价与 `notify` 副作用。** cola 只把 `--disable-sandbox`
+  传给 `cua_repl` 这一个 MCP 服务器，使 helper 能自行启动原生应用；它不会关闭
+  线程的 `sandbox` 或 `approval_policy`，在 Desktop helper 管道宿主实现前这是
+  一项显式取舍。在全新的 `CODEX_HOME` 上，helper 可能向
+  `$CODEX_HOME/config.toml` 添加标准的 `notify = [<runtime>, "turn-ended"]` 条目；
+  cola 记录并允许该副作用，绝不内置或下载 runtime。内置浏览器与
+  `artifact_session` 仍不在范围内，它们的行绝不会从 provisioning plan 推断。
+- **真实 Windows 验收清单（#1466）。** 在已安装 ChatGPT Desktop 的 Windows
+  主机上：启用 `computer_use = true`，新建一个 cola 线程，并确认 `cola doctor`
+  给出解析到的 runtime/bundle 路径以及 `desktop-cache-rich` 或
+  `package-only-minimal`；在 `mcp_tool_call` 卡片上批准记事本（Notepad）一次；
+  在 ChatGPT Desktop 未运行时验证原生应用操作可用；在同一线程再次访问同一
+  应用，确认不会重复弹窗（会话状态文件存在）；不修改配置地重启 cola / 重新附加，
+  确认已加载配置仍然生效；再打开一个被接管或冷恢复的线程，确认 `/card` 如实
+  报告该能力缺失，且不声称浏览器/artifacts 可用或审批待处理。
+
 ### Linux、macOS 与 Windows 上的 Codex
 
 `kind = "codex"` 客户端连接到 Codex 的 app-server daemon。app-server daemon
