@@ -226,28 +226,51 @@ fn windows_read_env(name: &str) -> EnvObservation {
 }
 
 #[cfg(windows)]
+const ENV_NAME_VAR: &str = "COLA_COMPANION_ENV_NAME";
+#[cfg(windows)]
+const ENV_VALUE_VAR: &str = "COLA_COMPANION_ENV_VALUE";
+
+#[cfg(any(windows, test))]
+fn windows_set_env_script() -> &'static str {
+    "[Environment]::SetEnvironmentVariable($env:COLA_COMPANION_ENV_NAME, $env:COLA_COMPANION_ENV_VALUE, 'User')"
+}
+
+#[cfg(any(windows, test))]
+fn windows_unset_env_script() -> &'static str {
+    "[Environment]::SetEnvironmentVariable($env:COLA_COMPANION_ENV_NAME, $null, 'User')"
+}
+
+#[cfg(windows)]
 fn windows_set_env(name: &str, value: &str) -> anyhow::Result<()> {
-    let script = format!(
-        "[Environment]::SetEnvironmentVariable('{}', '{}', 'User')",
-        name.replace('\'', "''"),
-        value.replace('\'', "''")
-    );
-    run_powershell(&["-NoProfile", "-NonInteractive", "-Command", &script])
+    run_powershell(
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            windows_set_env_script(),
+        ],
+        &[(ENV_NAME_VAR, name), (ENV_VALUE_VAR, value)],
+    )
 }
 
 #[cfg(windows)]
 fn windows_unset_env(name: &str) -> anyhow::Result<()> {
-    let script = format!(
-        "[Environment]::SetEnvironmentVariable('{}', $null, 'User')",
-        name.replace('\'', "''")
-    );
-    run_powershell(&["-NoProfile", "-NonInteractive", "-Command", &script])
+    run_powershell(
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            windows_unset_env_script(),
+        ],
+        &[(ENV_NAME_VAR, name)],
+    )
 }
 
 #[cfg(windows)]
-fn run_powershell(args: &[&str]) -> anyhow::Result<()> {
+fn run_powershell(args: &[&str], envs: &[(&str, &str)]) -> anyhow::Result<()> {
     for program in ["powershell.exe", "pwsh.exe"] {
-        if let Some(output) = crate::process::output_with_deadline(program, args, ENV_WRITE_TIMEOUT) {
+        if let Some(output) = crate::process::output_with_deadline_env(program, args, envs, ENV_WRITE_TIMEOUT)
+        {
             anyhow::ensure!(
                 output.status.success(),
                 "`{program}` failed to update the user environment"
@@ -770,7 +793,8 @@ pub(crate) fn marked_helper_pids(supervisor_pid: Option<i32>) -> Vec<i32> {
         true,
         ProcessRefreshKind::nothing()
             .without_tasks()
-            .with_environ(UpdateKind::Always),
+            .with_environ(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always),
     );
     let own = std::process::id() as i32;
     let marker = format!("{SUPERVISOR_ENV}=");
@@ -785,7 +809,8 @@ pub(crate) fn marked_helper_pids(supervisor_pid: Option<i32>) -> Vec<i32> {
             let marked = process
                 .environ()
                 .iter()
-                .any(|entry| entry.to_string_lossy().starts_with(&marker));
+                .any(|entry| entry.to_string_lossy().starts_with(&marker))
+                || companion_marker_in_args(process.cmd()).is_some();
             let child = supervisor_pid
                 .is_some_and(|parent| process.parent().map(|pid| pid.as_u32() as i32) == Some(parent));
             if (marked || child) && (is_bridge_process(pid) || crate::is_cola_process(pid)) {
@@ -799,19 +824,48 @@ pub(crate) fn marked_helper_pids(supervisor_pid: Option<i32>) -> Vec<i32> {
     pids
 }
 
+/// The hidden argument carrying the spawning supervisor's PID on platforms
+/// where the child cannot inherit a custom environment block safely.
+pub(crate) const COMPANION_MARKER_ARG: &str = "--companion-marker";
+
+/// The companion marker PID from the environment or the hidden command-line
+/// argument. The argument is the Windows carrier; the environment marker
+/// remains the Unix carrier.
+fn companion_marker_in_args(args: &[std::ffi::OsString]) -> Option<i32> {
+    let index = args
+        .iter()
+        .position(|arg| arg.as_os_str() == std::ffi::OsStr::new(COMPANION_MARKER_ARG))?;
+    args.get(index + 1)?.to_str()?.parse().ok()
+}
+
+fn companion_marker_from_args(args: &[String]) -> Option<i32> {
+    let index = args.iter().position(|arg| arg == COMPANION_MARKER_ARG)?;
+    args.get(index + 1)?.parse().ok()
+}
+
+fn companion_marker(pid: i32) -> Option<i32> {
+    if let Some(cmd) = crate::process::cmd(pid)
+        && let Some(marker) = companion_marker_from_args(&cmd)
+    {
+        return Some(marker);
+    }
+    let prefix = format!("{SUPERVISOR_ENV}=");
+    let entry = crate::process::environ(pid)
+        .and_then(|env| env.into_iter().find(|entry| entry.starts_with(&prefix)))?;
+    entry.strip_prefix(&prefix).and_then(|value| value.parse().ok())
+}
+
 /// Whether `pid` carries any companion supervisor marker. Used for a cola that
 /// holds this state home's singleton lock, where an adopted runnable from a
 /// crashed predecessor is still ours to stop.
 pub(crate) fn is_companion_spawned(pid: i32) -> bool {
-    let prefix = format!("{SUPERVISOR_ENV}=");
-    crate::process::environ(pid).is_some_and(|env| env.iter().any(|entry| entry.starts_with(&prefix)))
+    companion_marker(pid).is_some()
 }
 
 /// Whether `pid` was spawned by this specific companion supervisor. Cleanup
 /// must not touch another HOME's supervisor children for the same UID.
 pub(crate) fn is_supervisor_child(pid: i32, supervisor_pid: i32) -> bool {
-    let marker = format!("{SUPERVISOR_ENV}={supervisor_pid}");
-    crate::process::environ(pid).is_some_and(|env| env.iter().any(|entry| entry == &marker))
+    companion_marker(pid) == Some(supervisor_pid)
 }
 
 /// Whether `pid` runs a cola/cola-companion binary (by executable name,
@@ -888,35 +942,47 @@ pub(crate) fn bridge_listener(port: u16, pid_file: &Path) -> BridgeListener {
     }
 }
 
+/// Refuse a second Desktop launch while ChatGPT Desktop is already running;
+/// the user must fully quit it (including tray/helper processes) first.
+#[cfg(any(windows, test))]
+fn ensure_desktop_not_running(processes: &[ProcessView]) -> anyhow::Result<()> {
+    if let Some(running) = processes.iter().find(|process| is_chatgpt_process(process)) {
+        anyhow::bail!(
+            "ChatGPT Desktop 已在运行 (PID {})；请完全退出（含托盘/助手进程）后再运行 `cola companion desktop`",
+            running.pid
+        );
+    }
+    Ok(())
+}
+
+/// Build the Windows Desktop launch command with the transport environment
+/// applied directly to the child (independent of the persisted user env).
+#[cfg(any(windows, test))]
+fn windows_desktop_command(exe: &Path, standalone: bool, port: u16) -> Command {
+    let mut command = Command::new(exe);
+    if let Some(parent) = exe.parent() {
+        command.current_dir(parent);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if standalone {
+        command.env_remove("CODEX_APP_SERVER_WS_URL");
+    } else {
+        command.env("CODEX_APP_SERVER_WS_URL", super::bridge::shared_url(port));
+    }
+    command
+}
+
 /// Launch (or on macOS restart) ChatGPT Desktop with the transport env for
 /// `mode`. Returns whether an existing Desktop instance was restarted.
 pub(crate) fn launch_desktop(standalone: bool, port: u16) -> anyhow::Result<bool> {
     #[cfg(windows)]
     {
-        if let Some(running) = process_views()
-            .into_iter()
-            .find(|process| is_chatgpt_process(process))
-        {
-            anyhow::bail!(
-                "ChatGPT Desktop 已在运行 (PID {})；请完全退出（含托盘/助手进程）后再运行 `cola companion desktop`",
-                running.pid
-            );
-        }
+        ensure_desktop_not_running(&process_views())?;
         let exe = desktop_executable()?;
-        let mut command = Command::new(&exe);
-        if let Some(parent) = exe.parent() {
-            command.current_dir(parent);
-        }
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if standalone {
-            command.env_remove("CODEX_APP_SERVER_WS_URL");
-        } else {
-            command.env("CODEX_APP_SERVER_WS_URL", super::bridge::shared_url(port));
-        }
-        command
+        windows_desktop_command(&exe, standalone, port)
             .spawn()
             .map_err(|error| anyhow::anyhow!("cannot launch ChatGPT Desktop ({}): {error}", exe.display()))?;
         Ok(false)
@@ -1071,54 +1137,46 @@ fn desktop_executable() -> anyhow::Result<PathBuf> {
 /// process group on Unix (except macOS launchd children, which stay in the
 /// job's group so a job restart tears them down). Used for the supervisor,
 /// bridge, and cola itself.
-pub(crate) fn spawn_hidden(
-    program: &Path,
-    args: &[String],
-    envs: &[(&str, String)],
-    cwd: Option<&Path>,
-) -> std::io::Result<u32> {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    command.env(SUPERVISOR_ENV, std::process::id().to_string());
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
+pub(crate) fn spawn_hidden(program: &Path, args: &[String], cwd: Option<&Path>) -> std::io::Result<u32> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        return crate::windows_process::spawn_detached_hidden(program, args, cwd);
     }
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     {
-        use std::os::unix::process::CommandExt;
-        // Under launchd the helper must stay in the job's process group so a
-        // `kickstart -k` restart tears down cola with the supervisor instead
-        // of leaving an orphan for the next supervisor to adopt. A manually
-        // started supervisor still detaches helpers into their own group.
-        #[cfg(target_os = "macos")]
-        let under_launchd = std::env::var("XPC_SERVICE_NAME").is_ok_and(|value| value == "com.cola.bot");
-        #[cfg(not(target_os = "macos"))]
-        let under_launchd = false;
-        if !under_launchd {
-            command.process_group(0);
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command.env(SUPERVISOR_ENV, std::process::id().to_string());
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Under launchd the helper must stay in the job's process group so a
+            // `kickstart -k` restart tears down cola with the supervisor instead
+            // of leaving an orphan for the next supervisor to adopt. A manually
+            // started supervisor still detaches helpers into their own group.
+            #[cfg(target_os = "macos")]
+            let under_launchd = std::env::var("XPC_SERVICE_NAME").is_ok_and(|value| value == "com.cola.bot");
+            #[cfg(not(target_os = "macos"))]
+            let under_launchd = false;
+            if !under_launchd {
+                command.process_group(0);
+            }
+        }
+        let mut child = command.spawn()?;
+        let pid = child.id();
+        // Reap on exit so repeated bridge/cola restarts do not leave zombies on Unix.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(pid)
     }
-    let mut child = command.spawn()?;
-    let pid = child.id();
-    // Reap on exit so repeated bridge/cola restarts do not leave zombies on Unix.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(pid)
 }
 
 /// Kill a companion-owned helper PID (bridge or supervisor). Identity is
@@ -1165,6 +1223,280 @@ mod tests {
             exe: Some(PathBuf::from(exe)),
             cmd: cmd.iter().map(|argument| argument.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn windows_env_scripts_read_name_and_value_from_environment() {
+        let set = windows_set_env_script();
+        assert!(set.contains("$env:COLA_COMPANION_ENV_NAME"), "{set}");
+        assert!(set.contains("$env:COLA_COMPANION_ENV_VALUE"), "{set}");
+        assert!(
+            !set.contains("SetEnvironmentVariable('"),
+            "values must not be interpolated: {set}"
+        );
+        let unset = windows_unset_env_script();
+        assert!(unset.contains("$env:COLA_COMPANION_ENV_NAME"), "{unset}");
+        assert!(unset.contains("$null"), "{unset}");
+        assert!(!unset.contains("SetEnvironmentVariable('"), "{unset}");
+    }
+
+    #[cfg(windows)]
+    fn wait_for_file(path: &Path) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::read_to_string(path).expect("hidden child wrote its marker")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_hidden_starts_a_detached_hidden_child_with_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = std::env::var_os("COMSPEC")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let pid = spawn_hidden(
+            &cmd,
+            &["/C".to_string(), "echo %CD%>marker.txt".to_string()],
+            Some(dir.path()),
+        )
+        .expect("spawn hidden cmd.exe");
+        assert!(pid > 0);
+        let cwd = wait_for_file(&dir.path().join("marker.txt"));
+        assert_eq!(
+            std::fs::canonicalize(cwd.trim()).unwrap(),
+            std::fs::canonicalize(dir.path()).unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_hidden_child_does_not_inherit_a_console() {
+        use std::io::IsTerminal;
+
+        if std::path::Path::new("probe-mode").exists() {
+            let state = format!(
+                "{},{},{}",
+                std::io::stdin().is_terminal(),
+                std::io::stdout().is_terminal(),
+                std::io::stderr().is_terminal()
+            );
+            std::fs::write("tty-probe.txt", state).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("probe-mode"), b"1").unwrap();
+        let exe = std::env::current_exe().expect("test executable");
+        let args = vec![
+            "--exact".to_string(),
+            "companion::platform::tests::spawn_hidden_child_does_not_inherit_a_console".to_string(),
+        ];
+        spawn_hidden(&exe, &args, Some(dir.path())).expect("spawn hidden probe");
+        assert_eq!(
+            wait_for_file(&dir.path().join("tty-probe.txt")).trim(),
+            "false,false,false",
+            "a hidden helper must not receive console/tty standard streams"
+        );
+    }
+
+    #[test]
+    fn appx_query_reads_version_and_install_location() {
+        let query = crate::codex::installation::parse_appx_query(
+            "VERSION=26.1215.22330.0\nLOCATION=/Apps/OpenAI.Codex\n",
+        );
+        assert_eq!(query.package_version.as_deref(), Some("26.1215.22330.0"));
+        assert_eq!(
+            query.install_location.as_deref(),
+            Some(Path::new("/Apps/OpenAI.Codex"))
+        );
+        assert!(query.error.is_none());
+        let empty = crate::codex::installation::parse_appx_query("");
+        assert!(empty.package_version.is_none());
+        assert!(empty.install_location.is_none());
+    }
+
+    #[test]
+    fn desktop_executable_resolves_chatgpt_under_the_appx_location() {
+        let location = PathBuf::from("/Apps/OpenAI.Codex");
+        let expected = location.join("app").join("ChatGPT.exe");
+        let exe = crate::codex::installation::desktop_executable_from(
+            crate::codex::installation::DesktopPackageQuery {
+                package_version: Some("26.1215.22330.0".to_string()),
+                install_location: Some(location),
+                error: None,
+            },
+            |path| path == expected,
+        )
+        .expect("packaged ChatGPT.exe");
+        assert_eq!(exe, expected);
+    }
+
+    #[test]
+    fn desktop_executable_surfaces_the_appx_query_error() {
+        let error = crate::codex::installation::desktop_executable_from(
+            crate::codex::installation::DesktopPackageQuery {
+                error: Some("Get-AppxPackage failed".to_string()),
+                ..crate::codex::installation::DesktopPackageQuery::default()
+            },
+            |_| true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Get-AppxPackage failed"), "{error}");
+    }
+
+    #[test]
+    fn desktop_executable_reports_an_uninstalled_package() {
+        let missing = crate::codex::installation::desktop_executable_from(
+            crate::codex::installation::DesktopPackageQuery::default(),
+            |_| true,
+        )
+        .unwrap_err();
+        assert!(missing.to_string().contains("not installed"), "{missing}");
+    }
+
+    #[test]
+    fn desktop_executable_reports_a_missing_chatgpt_exe() {
+        let no_exe = crate::codex::installation::desktop_executable_from(
+            crate::codex::installation::DesktopPackageQuery {
+                install_location: Some(PathBuf::from("/Apps/OpenAI.Codex")),
+                ..crate::codex::installation::DesktopPackageQuery::default()
+            },
+            |_| false,
+        )
+        .unwrap_err();
+        assert!(no_exe.to_string().contains("executable is missing"), "{no_exe}");
+    }
+
+    #[test]
+    fn marker_argument_parses_the_supervisor_pid() {
+        let args = vec![
+            "cola".to_string(),
+            COMPANION_MARKER_ARG.to_string(),
+            "77".to_string(),
+            "--config".to_string(),
+        ];
+        assert_eq!(companion_marker_from_args(&args), Some(77));
+        assert_eq!(companion_marker_from_args(&["cola".to_string()]), None);
+        assert_eq!(
+            companion_marker_from_args(&[COMPANION_MARKER_ARG.to_string(), "bad".to_string()]),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_line_marker_identifies_the_spawning_supervisor() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read _line", COMPANION_MARKER_ARG, "77"])
+            .env_remove(SUPERVISOR_ENV)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn marked helper");
+        let pid = child.id() as i32;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && crate::process::cmd(pid).is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(is_companion_spawned(pid));
+        assert!(is_supervisor_child(pid, 77));
+        assert!(!is_supervisor_child(pid, 78));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marked_helper_pids_finds_a_console_marker_without_environment_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("cola");
+        std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+        let mut child = std::process::Command::new(&link)
+            .args([
+                "-c",
+                "read _line",
+                "companion",
+                "bridge",
+                COMPANION_MARKER_ARG,
+                "77",
+            ])
+            .env_remove(SUPERVISOR_ENV)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn marked bridge");
+        let pid = child.id() as i32;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && !is_bridge_process(pid) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(is_bridge_process(pid));
+        assert!(
+            marked_helper_pids(None).contains(&pid),
+            "the console marker alone must be enough when no supervisor PID is known"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn windows_command_line_quotes_paths_and_arguments() {
+        let line = crate::windows_process::command_line(
+            Path::new(r"C:\My Apps\cola.exe"),
+            &[
+                "companion".to_string(),
+                "run".to_string(),
+                "a b".to_string(),
+                "quote\"inside".to_string(),
+                "trail \\".to_string(),
+            ],
+        );
+        assert_eq!(
+            line,
+            r#""C:\My Apps\cola.exe" companion run "a b" "quote\"inside" "trail \\""#
+        );
+        assert_eq!(
+            crate::windows_process::command_line(Path::new("cola.exe"), &[]),
+            "cola.exe"
+        );
+    }
+
+    #[test]
+    fn windows_desktop_command_applies_the_transport_env() {
+        let exe = Path::new(r"C:\Apps\ChatGPT\app\ChatGPT.exe");
+        let shared = windows_desktop_command(exe, false, 4500);
+        assert_eq!(shared.get_program(), exe.as_os_str());
+        assert_eq!(shared.get_current_dir(), exe.parent());
+        let envs: Vec<_> = shared.get_envs().collect();
+        assert!(
+            envs.iter().any(|(name, value)| *name == "CODEX_APP_SERVER_WS_URL"
+                && *value == Some(std::ffi::OsStr::new("ws://127.0.0.1:4500"))),
+            "{envs:?}"
+        );
+        let standalone = windows_desktop_command(exe, true, 4500);
+        let envs: Vec<_> = standalone.get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(name, value)| *name == "CODEX_APP_SERVER_WS_URL" && value.is_none()),
+            "standalone removes the shared URL: {envs:?}"
+        );
+    }
+
+    #[test]
+    fn launch_desktop_refuses_when_chatgpt_is_already_running() {
+        let processes = vec![process(
+            10,
+            None,
+            "ChatGPT.exe",
+            r"C:\Apps\ChatGPT.exe",
+            &["ChatGPT.exe"],
+        )];
+        let error = ensure_desktop_not_running(&processes).unwrap_err();
+        assert!(error.to_string().contains("PID 10"), "{error}");
+        ensure_desktop_not_running(&[]).expect("no running Desktop launches");
     }
 
     #[test]
@@ -1529,5 +1861,56 @@ mod tests {
         assert!(parse_netstat_exposed(wildcard, 4500));
         assert!(parse_netstat_exposed(v6_wild, 4500));
         assert!(!parse_netstat_exposed(wildcard, 4501));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bridge_listener_distinguishes_absent_owned_and_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("companion-bridge.pid");
+
+        let unbound = super::super::bridge::bind(0).unwrap();
+        let unbound_port = unbound.local_addr().unwrap().port();
+        drop(unbound);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while super::super::bridge::listening(unbound_port) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(bridge_listener(unbound_port, &pid_file), BridgeListener::Absent);
+
+        let foreign = super::super::bridge::bind(0).unwrap();
+        let foreign_port = foreign.local_addr().unwrap().port();
+        assert!(
+            matches!(
+                bridge_listener(foreign_port, &pid_file),
+                BridgeListener::Foreign(_)
+            ),
+            "a listener with no owned pid file is foreign"
+        );
+        drop(foreign);
+
+        let link = dir.path().join("cola");
+        std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+        let owned = super::super::bridge::bind(0).unwrap();
+        let owned_port = owned.local_addr().unwrap().port();
+        let mut child = std::process::Command::new(&link)
+            .args(["-c", "read _line", "companion", "bridge"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        std::fs::write(&pid_file, format!("{pid}\n")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !is_bridge_process(pid) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(is_bridge_process(pid));
+        assert!(
+            matches!(bridge_listener(owned_port, &pid_file), BridgeListener::Owned(owner) if owner == pid)
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(owned);
     }
 }

@@ -377,9 +377,11 @@ pub(crate) fn query_windows_desktop() -> DesktopPackageQuery {
     parse_appx_query(&String::from_utf8_lossy(&output.stdout))
 }
 
-#[cfg(windows)]
-pub(crate) fn desktop_executable() -> anyhow::Result<PathBuf> {
-    let query = query_windows_desktop();
+#[cfg(any(windows, test))]
+pub(crate) fn desktop_executable_from(
+    query: DesktopPackageQuery,
+    is_file: impl FnOnce(&Path) -> bool,
+) -> anyhow::Result<PathBuf> {
     if let Some(error) = query.error {
         anyhow::bail!("{error}");
     }
@@ -388,11 +390,16 @@ pub(crate) fn desktop_executable() -> anyhow::Result<PathBuf> {
     };
     let exe = location.join("app").join("ChatGPT.exe");
     anyhow::ensure!(
-        exe.is_file(),
+        is_file(&exe),
         "ChatGPT Desktop executable is missing: {}",
         exe.display()
     );
     Ok(exe)
+}
+
+#[cfg(windows)]
+pub(crate) fn desktop_executable() -> anyhow::Result<PathBuf> {
+    desktop_executable_from(query_windows_desktop(), |path| path.is_file())
 }
 
 #[cfg(windows)]

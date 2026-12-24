@@ -261,7 +261,7 @@ fn exe_path() -> anyhow::Result<String> {
 /// (systemd `ExecStart=` / launchd `ProgramArguments`), shared by the
 /// platform-specific parsers. Windows reads its `Run`-key value instead, so
 /// this has no caller there.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn parse_supervisor_binary(
     path: &std::path::Path,
     parse: fn(&str) -> Option<String>,
@@ -963,6 +963,78 @@ mod linux {
                 None
             );
         }
+
+        use super::super::{WindowsEnablePlan, windows_enable_finish, windows_enable_plan};
+        use std::cell::{Cell, RefCell};
+        use std::path::{Path, PathBuf};
+
+        #[test]
+        fn enable_plan_prefers_the_sibling_companion_launcher() {
+            let cola = Path::new("/Apps/cola.exe");
+            let plan = windows_enable_plan(cola, true);
+            assert_eq!(plan.launcher, PathBuf::from("/Apps/cola-companion.exe"));
+            assert!(plan.is_companion);
+            assert_eq!(plan.run_data, "\"/Apps/cola-companion.exe\"");
+        }
+
+        #[test]
+        fn enable_plan_falls_back_to_cola_without_the_launcher() {
+            let cola = Path::new("/Apps/cola.exe");
+            let plan = windows_enable_plan(cola, false);
+            assert_eq!(plan.launcher, cola);
+            assert!(!plan.is_companion);
+            assert_eq!(plan.run_data, "\"/Apps/cola.exe\"");
+        }
+
+        #[test]
+        fn enable_registers_the_launcher_and_starts_the_companion_hidden() {
+            let cola = Path::new("/Apps/cola.exe");
+            let plan = windows_enable_plan(cola, true);
+            let registered = RefCell::new(None::<WindowsEnablePlan>);
+            let spawned = RefCell::new(None::<PathBuf>);
+            let polled = Cell::new(false);
+            windows_enable_finish(
+                &plan,
+                |plan| {
+                    registered.replace(Some(plan.clone()));
+                    Ok(())
+                },
+                |path| {
+                    spawned.replace(Some(path.to_path_buf()));
+                    Ok(())
+                },
+                || {
+                    polled.set(true);
+                    Some(42)
+                },
+            )
+            .unwrap();
+            assert_eq!(registered.into_inner(), Some(plan.clone()));
+            assert_eq!(
+                spawned.into_inner(),
+                Some(PathBuf::from("/Apps/cola-companion.exe")),
+                "the companion branch must still spawn the hidden launcher"
+            );
+            assert!(polled.get(), "the immediate-start path waits for the supervisor");
+        }
+
+        #[test]
+        fn enable_fallback_does_not_spawn_the_companion_launcher() {
+            let cola = Path::new("/Apps/cola.exe");
+            let plan = windows_enable_plan(cola, false);
+            let spawned = Cell::new(false);
+            windows_enable_finish(
+                &plan,
+                |_| Ok(()),
+                |_| {
+                    spawned.set(true);
+                    Ok(())
+                },
+                || panic!("fallback must not poll for a companion supervisor"),
+            )
+            .unwrap();
+            assert!(!spawned.get(), "fallback must not spawn a companion launcher");
+        }
     }
 }
 
@@ -1437,22 +1509,93 @@ mod macos {
 // Windows: HKCU\...\Run registry value
 // ---------------------------------------------------------------------------
 
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_RUN_VALUE: &str = "cola";
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsEnablePlan {
+    launcher: std::path::PathBuf,
+    is_companion: bool,
+    run_data: String,
+}
+
+/// Prefer the sibling no-console companion launcher; fall back to cola itself
+/// on an install that predates it. Registry REG_SZ data for a path with spaces
+/// is double-quoted.
+#[cfg(any(target_os = "windows", test))]
+fn windows_enable_plan(cola: &std::path::Path, companion_exists: bool) -> WindowsEnablePlan {
+    let launcher = if companion_exists {
+        cola.with_file_name("cola-companion.exe")
+    } else {
+        cola.to_path_buf()
+    };
+    let is_companion = launcher
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("cola-companion.exe"));
+    let run_data = format!("\"{}\"", launcher.display());
+    WindowsEnablePlan {
+        launcher,
+        is_companion,
+        run_data,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_enable_finish(
+    plan: &WindowsEnablePlan,
+    register: impl FnOnce(&WindowsEnablePlan) -> anyhow::Result<()>,
+    spawn_launcher: impl FnOnce(&std::path::Path) -> anyhow::Result<()>,
+    poll_supervisor: impl FnOnce() -> Option<i32>,
+) -> anyhow::Result<()> {
+    register(plan)?;
+    println!(
+        "cola autostart enabled: {} at {} -> {}",
+        WINDOWS_RUN_VALUE,
+        WINDOWS_RUN_KEY,
+        plan.launcher.display()
+    );
+    if plan.is_companion {
+        spawn_launcher(&plan.launcher)?;
+        match poll_supervisor() {
+            Some(pid) => {
+                println!("  companion supervisor: running (PID {pid}); will also start at next sign-in")
+            }
+            None => println!(
+                "  companion supervisor: launcher started; will run at next sign-in (check `cola companion status`)"
+            ),
+        }
+    } else {
+        println!(
+            "  note: cola-companion.exe was not found next to cola.exe; login starts cola directly without crash recovery"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 mod windows {
     use super::*;
     use std::path::PathBuf;
 
-    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    const VALUE: &str = "cola";
+    const RUN_KEY: &str = WINDOWS_RUN_KEY;
+    const VALUE: &str = WINDOWS_RUN_VALUE;
 
     pub(super) fn enable() -> anyhow::Result<()> {
         let exe = PathBuf::from(exe_path()?);
-        let launcher = launcher_path(&exe);
-        let is_companion = launcher
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("cola-companion.exe"));
-        // Registry REG_SZ data for a path with spaces is double-quoted.
-        let data = format!("\"{}\"", launcher.display());
+        let companion_exists = exe.with_file_name("cola-companion.exe").is_file();
+        let plan = windows_enable_plan(&exe, companion_exists);
+        windows_enable_finish(
+            &plan,
+            register_run_value,
+            spawn_hidden_launcher,
+            poll_supervisor_after_launch,
+        )
+    }
+
+    fn register_run_value(plan: &WindowsEnablePlan) -> anyhow::Result<()> {
         let status = std::process::Command::new("reg")
             .arg("add")
             .arg(RUN_KEY)
@@ -1461,67 +1604,28 @@ mod windows {
             .arg("/t")
             .arg("REG_SZ")
             .arg("/d")
-            .arg(&data)
+            .arg(&plan.run_data)
             .arg("/f")
             .status()
             .with_context(|| "cannot run `reg` (Windows registry tool)")?;
         anyhow::ensure!(status.success(), "`reg add` failed with {}", status);
-        println!(
-            "cola autostart enabled: {VALUE} at {RUN_KEY} -> {}",
-            launcher.display()
-        );
-        if is_companion {
-            spawn_hidden_launcher(&launcher)?;
-            for _ in 0..20 {
-                if crate::companion::running_supervisor_pid().is_some() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            match crate::companion::running_supervisor_pid() {
-                Some(pid) => {
-                    println!("  companion supervisor: running (PID {pid}); will also start at next sign-in")
-                }
-                None => println!(
-                    "  companion supervisor: launcher started; will run at next sign-in (check `cola companion status`)"
-                ),
-            }
-        } else {
-            println!(
-                "  note: cola-companion.exe was not found next to cola.exe; login starts cola directly without crash recovery"
-            );
-        }
         Ok(())
-    }
-
-    /// Prefer the sibling no-console companion launcher; fall back to cola
-    /// itself on an install that predates it.
-    fn launcher_path(cola: &std::path::Path) -> PathBuf {
-        let companion = cola.with_file_name("cola-companion.exe");
-        if companion.is_file() {
-            companion
-        } else {
-            cola.to_path_buf()
-        }
     }
 
     fn spawn_hidden_launcher(path: &std::path::Path) -> anyhow::Result<()> {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        let mut command = std::process::Command::new(path);
-        command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        if let Some(parent) = path.parent() {
-            command.current_dir(parent);
-        }
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-        command
-            .spawn()
+        crate::windows_process::spawn_detached_hidden(path, &[], path.parent())
             .with_context(|| format!("start companion launcher {}", path.display()))?;
         Ok(())
+    }
+
+    fn poll_supervisor_after_launch() -> Option<i32> {
+        for _ in 0..20 {
+            if let Some(pid) = crate::companion::running_supervisor_pid() {
+                return Some(pid);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        crate::companion::running_supervisor_pid()
     }
 
     pub(super) fn disable() -> anyhow::Result<()> {

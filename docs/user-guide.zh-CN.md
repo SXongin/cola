@@ -24,6 +24,8 @@
 | `cola.lock` | 单实例锁（每台机器只能有一个 cola） | — |
 | `restart-notify.json` | 重启通知记账 | — |
 | `companion.log` | companion supervisor 日志（按日轮转） | — |
+| `companion-bridge.log` | companion bridge 日志（按日轮转，与 supervisor 分开） | — |
+| `companion-launcher.log` | 隐藏启动器失败日志（Windows `cola-companion.exe`） | — |
 | `companion.json` | companion 传输模式（`shared` / `standalone`） | — |
 | `companion.lock` | companion supervisor 单实例锁 | — |
 | `companion-bridge.pid` | 供 stop/repair 回收的回环 bridge PID | — |
@@ -584,7 +586,11 @@ desktop` 会报告 ChatGPT Desktop 未安装。Desktop-only 画像下 supervisor
 daemon 启动使用内置 runtime；内置 runtime 缺失或无法运行时，status/doctor
 会报告确切路径与修复建议，而不是泛化的 `codex` 缺失错误。
 `cola companion uninstall --yes` 会停止 companion 与 cola、移除
-自启动注册并清除共享环境变量。
+自启动注册并清除共享环境变量。supervisor 会观察 Desktop，但不会在登录时
+自动启动它：请正常打开 ChatGPT Desktop，或运行 `cola companion desktop`
+（先应用当前模式并交接空闲订阅）。`cola companion repair` 会持有 supervisor
+锁，已有 supervisor 运行时直接跳过；bridge 日志单独写入
+`companion-bridge.log`，启动器失败写入 `companion-launcher.log`。
 
 **macOS。** 这里没有回环 bridge：桌面端直接连接 daemon 的 AF_UNIX 控制套接字。
 `cola autostart enable` 写入 LaunchAgent
@@ -1029,9 +1035,12 @@ daemon（并非 cola 所有）上创建一个临时线程并发起最小回合�
 `/update`（飞书）或 `cola update [--check]` 按 cola 的安装渠道更新。
 
 - **GitHub Releases 安装**：检查 GitHub Releases，下载对应平台的二进制，
-  用 Release 的 `SHA256SUMS` 校验，替换正在运行的二进制并重启。二进制所在
-  目录必须**当前用户可写**（见[安装](#安装)）。在 systemd 单元下，重启交回
-  `Restart=on-failure`；其他情况下 cola 重新执行自身。
+  用 Release 的 `SHA256SUMS` 校验，把正在运行的 `cola` 二进制与同目录的
+  `cola-companion` 启动器作为同一版本单元一起替换并重启。若主二进制替换
+  失败，会回滚 companion 替换，保证旧的一对仍可用；启动器与主二进制版本
+  兼容，过渡期间重叠也能启动旧二进制。二进制所在目录必须**当前用户可写**
+  （见[安装](#安装)）。在 systemd 单元下，重启交回 `Restart=on-failure`；
+  其他情况下 cola 重新执行自身。
 - **cargo 安装**（`cargo install colark` / `cargo binstall colark`）：cola
   检测到 cargo 的安装记录，不会替换任何文件。它检查 crates.io 上的版本，
   并回复要执行的命令：`cargo install colark`——从源码编译——或

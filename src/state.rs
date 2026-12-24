@@ -165,7 +165,7 @@ impl StateLayout {
     /// used verbatim, so a relative mapping keeps its relative sidecars.
     pub(crate) fn new(session_file: PathBuf, home: Option<PathBuf>) -> Self {
         let state_dir = session_file.parent().map(Path::to_path_buf).unwrap_or_default();
-        let home_state_dir = home.map(|home| home.join(".cola"));
+        let home_state_dir = home.map(|home| crate::state_paths::home_state_dir(&home));
         Self {
             session_file,
             state_dir,
@@ -187,7 +187,7 @@ impl StateLayout {
     }
 
     fn with_home(home: Option<PathBuf>) -> Self {
-        let state_dir = home.clone().unwrap_or_else(|| PathBuf::from(".")).join(".cola");
+        let state_dir = crate::state_paths::home_state_dir(home.as_deref().unwrap_or_else(|| Path::new(".")));
         Self::new(state_dir.join("sessions.json"), home)
     }
 
@@ -266,6 +266,12 @@ impl StateLayout {
     /// The companion supervisor's daily-rotating log.
     pub(crate) fn companion_log(&self) -> PathBuf {
         self.home_state_dir_or_cwd().join("companion.log")
+    }
+
+    /// The bridge helper's own daily-rotating log, separate from the
+    /// supervisor's so two processes never rotate the same file.
+    pub(crate) fn companion_bridge_log(&self) -> PathBuf {
+        self.home_state_dir_or_cwd().join("companion-bridge.log")
     }
 
     /// The companion supervisor's singleton lock (`~/.cola/companion.lock`).
@@ -415,6 +421,10 @@ mod tests {
         assert_eq!(layout.access_file(), Path::new("/home/u/.cola/access.json"));
         assert_eq!(layout.config_file(), Path::new("/home/u/.cola/cola.toml"));
         assert_eq!(layout.companion_log(), Path::new("/home/u/.cola/companion.log"));
+        assert_eq!(
+            layout.companion_bridge_log(),
+            Path::new("/home/u/.cola/companion-bridge.log")
+        );
         assert_eq!(layout.companion_lock(), Path::new("/home/u/.cola/companion.lock"));
         assert_eq!(
             layout.companion_state(),

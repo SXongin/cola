@@ -137,17 +137,17 @@ pub(crate) async fn run(action: CompanionAction, explicit_config: Option<&str>) 
             None => show_mode()?,
         },
         CompanionAction::Run { interval } => {
-            setup_logging(explicit_config)?;
+            setup_logging(explicit_config, StateLayout::default().companion_log())?;
             supervise::run(explicit_config, Duration::from_secs(interval)).await?;
         }
         CompanionAction::Repair => {
-            setup_logging(explicit_config)?;
+            setup_logging(explicit_config, StateLayout::default().companion_log())?;
             supervise::repair(explicit_config).await?;
             let status = topology::gather(explicit_config, DEFAULT_PORT).await;
             print!("{}", topology::render_status(&status));
         }
         CompanionAction::Bridge { port } => {
-            setup_logging(explicit_config)?;
+            setup_logging(explicit_config, StateLayout::default().companion_bridge_log())?;
             let environment = crate::codex::discovery::Environment::from_env()?;
             let layout = StateLayout::default();
             bridge::run(environment.socket(), port, Some(layout.companion_bridge_pid()))?;
@@ -158,13 +158,12 @@ pub(crate) async fn run(action: CompanionAction, explicit_config: Option<&str>) 
     Ok(())
 }
 
-fn setup_logging(explicit_config: Option<&str>) -> anyhow::Result<()> {
-    let layout = StateLayout::default();
+fn setup_logging(explicit_config: Option<&str>, log_path: std::path::PathBuf) -> anyhow::Result<()> {
     let days = crate::config::resolve_path_from_env(explicit_config)
         .and_then(|path| crate::config::load(&path).ok())
         .map(|cfg| cfg.bridge.log_days)
         .unwrap_or(14);
-    let daily = crate::logging::DailyLog::new(layout.companion_log(), days)?;
+    let daily = crate::logging::DailyLog::new(log_path, days)?;
     let mirror = std::io::stdout()
         .is_terminal()
         .then_some(std::io::stdout as fn() -> std::io::Stdout);
