@@ -5273,7 +5273,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             write(&runtime.join("bin/node.exe"), "fixture");
             write(
                 &runtime.join("manifest.json"),
-                r#"{"version":"cached-runtime-version"}"#,
+                r#"{"version":"0aae13209fef2fdd"}"#,
             );
             let entry = home.join("plugins/cache/openai-bundled/unified-computer-use/26.1215.41732");
             let command = command
@@ -5334,6 +5334,14 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             value["mcpServers"]["cua_repl"]["env"]["CODEX_CLI_PATH"] =
                 serde_json::json!(cli_path.display().to_string());
             write(mcp_path, &value.to_string());
+        }
+
+        fn set_cache_env(mcp_path: &Path, key: &str, value: &str) {
+            let mut mcp: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(mcp_path).expect("read cache .mcp.json"))
+                    .expect("parse cache .mcp.json");
+            mcp["mcpServers"]["cua_repl"]["env"][key] = serde_json::json!(value);
+            write(mcp_path, &mcp.to_string());
         }
 
         #[test]
@@ -6116,6 +6124,298 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
                     "plan config must not carry key {forbidden}: {rendered}"
                 );
             }
+        }
+
+        #[test]
+        fn computer_use_discovery_rejects_cache_with_mismatched_plugin_version() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, runtime, bundle) = package(root.path());
+            let desktop = desktop(location, &bundle);
+            let (_cache_runtime, _cache_entry) = cache(&home);
+            let cache_base = home.join("plugins/cache/openai-bundled/unified-computer-use");
+            std::fs::rename(cache_base.join("26.1215.41732"), cache_base.join("26.1215.99999"))
+                .expect("rename cache plugin version");
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopPackage);
+            assert_eq!(provider.runtime_root, runtime);
+            assert_eq!(provider.plugin_version.as_deref(), Some("26.1215.41732"));
+            assert_eq!(provider.instructions, InstructionSource::PackageOnlyMinimal);
+            assert_eq!(provider.cache_entry, None);
+            assert!(provider.model_env.is_empty());
+            assert!(provider.model_fields.is_empty());
+            let plan = build_plan(&provider, &home);
+            assert_eq!(plan.instructions, InstructionSource::PackageOnlyMinimal);
+            let rendered = plan.config().to_string();
+            assert!(!rendered.contains("Use CUA instructions"), "{rendered}");
+            assert!(!rendered.contains("Server-level CUA instructions"), "{rendered}");
+            assert!(!rendered.contains("override"), "{rendered}");
+        }
+
+        #[test]
+        fn computer_use_discovery_rejects_cache_with_mismatched_runtime_version() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, runtime, bundle) = package(root.path());
+            let desktop = desktop(location, &bundle);
+            let (cache_runtime, _cache_entry) = cache(&home);
+            write(
+                &cache_runtime.join("manifest.json"),
+                r#"{"version":"different-runtime"}"#,
+            );
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopPackage);
+            assert_eq!(provider.runtime_root, runtime);
+            assert_eq!(provider.runtime_version.as_deref(), Some("0aae13209fef2fdd"));
+            assert_eq!(provider.plugin_version.as_deref(), Some("26.1215.41732"));
+            assert_eq!(provider.instructions, InstructionSource::PackageOnlyMinimal);
+            assert_eq!(provider.cache_entry, None);
+            assert!(provider.model_env.is_empty());
+            assert!(provider.model_fields.is_empty());
+            let plan = build_plan(&provider, &home);
+            let rendered = plan.config().to_string();
+            assert!(!rendered.contains("Use CUA instructions"), "{rendered}");
+            assert!(!rendered.contains("Server-level CUA instructions"), "{rendered}");
+        }
+
+        #[test]
+        fn computer_use_discovery_keeps_cache_fallback_when_package_unavailable() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (runtime, cache_entry) = cache(&home);
+            let cache_base = home.join("plugins/cache/openai-bundled/unified-computer-use");
+            let entry = cache_base.join("99.0.0");
+            std::fs::rename(cache_base.join("26.1215.41732"), &entry).expect("rename cache plugin version");
+            let moved_cache_entry = entry.join(".mcp.json");
+            assert_ne!(moved_cache_entry, cache_entry);
+            let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
+            let bundle = location.join("app/resources/codex.exe");
+            write(&bundle, "fixture");
+            let desktop = desktop(location, &bundle);
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopCache);
+            assert_eq!(provider.runtime_root, runtime);
+            assert_eq!(provider.cache_entry, Some(moved_cache_entry));
+            assert_eq!(provider.instructions, InstructionSource::DesktopCache);
+            assert_eq!(
+                provider
+                    .model_env
+                    .get("CUA_REPL_INSTRUCTIONS")
+                    .map(String::as_str),
+                Some("Use CUA instructions")
+            );
+        }
+
+        #[test]
+        fn computer_use_discovery_sanitizes_tool_overrides_json() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, _runtime, bundle) = package(root.path());
+            let desktop = desktop(location, &bundle);
+            let (_cache_runtime, cache_entry) = cache(&home);
+            let raw = serde_json::json!({
+                "cua": "keep-cua",
+                "artifact_session": {"secret": "leak-artifact"},
+                "ARTIFACT_SESSION.id": "leak-artifact-dotted",
+                "features": {"flag": "leak-features"},
+                "Features.Experimental": "leak-features-dotted",
+                "node_repl": {"pipe": "leak-node-repl"},
+                "Node_Repl.window": "leak-node-repl-dotted",
+                "codex_app": {"token": "leak-codex-app"},
+                "Codex_App.fetch": "leak-codex-app-dotted",
+                "nested": {
+                    "keep": "keep-nested",
+                    "artifact_session": "leak-nested-artifact",
+                    "deep": {
+                        "FEATURES.deep": "leak-nested-features",
+                        "node_repl": "leak-nested-node-repl",
+                        "codex_app": {"x": "leak-nested-codex-app"},
+                        "harmless": "keep-deep"
+                    },
+                    "list": [
+                        {"keep": "keep-array", "features.x": "leak-array-features"},
+                        {"artifact_session": "leak-array-artifact"}
+                    ]
+                }
+            })
+            .to_string();
+            set_cache_env(&cache_entry, "NODE_REPL_TOOL_OVERRIDES", &raw);
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+            assert_eq!(provider.instructions, InstructionSource::DesktopCache);
+            assert_eq!(provider.source, ProviderSource::DesktopPackage);
+            let model_overrides = provider
+                .model_env
+                .get("NODE_REPL_TOOL_OVERRIDES")
+                .expect("sanitized overrides in model_env");
+            for sentinel in [
+                "leak-artifact",
+                "leak-features",
+                "leak-node-repl",
+                "leak-codex-app",
+            ] {
+                assert!(
+                    !model_overrides.contains(sentinel),
+                    "model_env leaked {sentinel}: {model_overrides}"
+                );
+            }
+            for harmless in ["keep-cua", "keep-nested", "keep-deep", "keep-array"] {
+                assert!(
+                    model_overrides.contains(harmless),
+                    "model_env dropped harmless {harmless}: {model_overrides}"
+                );
+            }
+            let model_lower = model_overrides.to_ascii_lowercase();
+            for forbidden in ["artifact_session", "features", "node_repl", "codex_app"] {
+                assert!(
+                    !model_lower.contains(forbidden),
+                    "model_env retained forbidden key {forbidden}: {model_overrides}"
+                );
+            }
+
+            let plan = build_plan(&provider, &home);
+            let plan_overrides = plan
+                .env
+                .get("NODE_REPL_TOOL_OVERRIDES")
+                .expect("sanitized overrides copied into plan.env");
+            assert_eq!(plan_overrides, model_overrides);
+            let plan_lower = plan_overrides.to_ascii_lowercase();
+            for forbidden in ["artifact_session", "features", "node_repl", "codex_app"] {
+                assert!(
+                    !plan_lower.contains(forbidden),
+                    "plan.env retained forbidden key {forbidden}: {plan_overrides}"
+                );
+            }
+            let rendered = plan.config().to_string();
+            for forbidden in [
+                "leak-artifact",
+                "leak-features",
+                "leak-node-repl",
+                "leak-codex-app",
+            ] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "plan config leaked {forbidden}: {rendered}"
+                );
+            }
+            for harmless in ["keep-cua", "keep-nested", "keep-deep", "keep-array"] {
+                assert!(
+                    rendered.contains(harmless),
+                    "plan config dropped harmless {harmless}: {rendered}"
+                );
+            }
+        }
+
+        #[test]
+        fn computer_use_discovery_omits_invalid_or_empty_tool_overrides() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, _runtime, bundle) = package(root.path());
+            let desktop = desktop(location, &bundle);
+            let (_cache_runtime, cache_entry) = cache(&home);
+            for raw in [
+                "{not json",
+                "plain text",
+                "\"scalar\"",
+                "42",
+                "{}",
+                "[]",
+                r#"{"features":{"x":1}}"#,
+                r#"{"ARTIFACT_SESSION":"drop"}"#,
+                r#"{"outer":{"Node_Repl":1}}"#,
+                r#"[{"features.x":1}]"#,
+            ] {
+                set_cache_env(&cache_entry, "NODE_REPL_TOOL_OVERRIDES", raw);
+                let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+                assert_eq!(provider.instructions, InstructionSource::DesktopCache);
+                assert!(
+                    !provider.model_env.contains_key("NODE_REPL_TOOL_OVERRIDES"),
+                    "model_env must omit overrides for {raw}: {:?}",
+                    provider.model_env
+                );
+                let plan = build_plan(&provider, &home);
+                assert!(
+                    !plan.env.contains_key("NODE_REPL_TOOL_OVERRIDES"),
+                    "plan.env must omit overrides for {raw}: {:?}",
+                    plan.env
+                );
+                let rendered = plan.config().to_string();
+                assert!(
+                    !rendered.contains("NODE_REPL_TOOL_OVERRIDES"),
+                    "plan config must omit overrides for {raw}: {rendered}"
+                );
+            }
+        }
+
+        #[test]
+        fn computer_use_plan_builder_defensively_sanitizes_tool_overrides() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, _runtime, bundle) = package(root.path());
+            let desktop = desktop(location, &bundle);
+            let (_cache_runtime, _cache_entry) = cache(&home);
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+            assert_eq!(provider.source, ProviderSource::DesktopPackage);
+
+            let mut provider = provider;
+            provider.model_env.insert(
+                "NODE_REPL_TOOL_OVERRIDES".to_string(),
+                serde_json::json!({
+                    "harmless": "keep-defensive",
+                    "Artifact_Session": {"x": "leak-defensive-artifact"},
+                    "nested": {
+                        "FEATURES.x": "leak-defensive-features",
+                        "Codex_App": "leak-defensive-codex-app",
+                        "Node_Repl.deep": "leak-defensive-node-repl",
+                        "keep": "keep-defensive-nested"
+                    }
+                })
+                .to_string(),
+            );
+            let plan = build_plan(&provider, &home);
+            let value = plan
+                .env
+                .get("NODE_REPL_TOOL_OVERRIDES")
+                .expect("defensively sanitized value");
+            assert!(value.contains("keep-defensive"), "{value}");
+            assert!(value.contains("keep-defensive-nested"), "{value}");
+            for forbidden in [
+                "leak-defensive-artifact",
+                "leak-defensive-features",
+                "leak-defensive-codex-app",
+                "leak-defensive-node-repl",
+            ] {
+                assert!(!value.contains(forbidden), "leaked {forbidden}: {value}");
+            }
+            let lower = value.to_ascii_lowercase();
+            for token in ["artifact_session", "features", "node_repl", "codex_app"] {
+                assert!(!lower.contains(token), "leaked key {token}: {value}");
+            }
+
+            provider
+                .model_env
+                .insert("NODE_REPL_TOOL_OVERRIDES".to_string(), "{broken".to_string());
+            let plan = build_plan(&provider, &home);
+            assert!(!plan.env.contains_key("NODE_REPL_TOOL_OVERRIDES"));
+
+            provider.model_env.insert(
+                "NODE_REPL_TOOL_OVERRIDES".to_string(),
+                r#"{"features.x":1}"#.to_string(),
+            );
+            let plan = build_plan(&provider, &home);
+            assert!(!plan.env.contains_key("NODE_REPL_TOOL_OVERRIDES"));
+
+            provider
+                .model_env
+                .insert("NODE_REPL_TOOL_OVERRIDES".to_string(), "[]".to_string());
+            let plan = build_plan(&provider, &home);
+            assert!(!plan.env.contains_key("NODE_REPL_TOOL_OVERRIDES"));
         }
     }
 }

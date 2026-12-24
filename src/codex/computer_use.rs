@@ -13,8 +13,11 @@
 //! `BROWSER_USE_ACCESS_*`), `artifact_session`, `features.*`, `node_repl` or
 //! `codex_app` overrides. `--disable-sandbox` is scoped only to the `cua_repl`
 //! server because node_repl's default sandbox blocks the helper self-spawn.
-//! Model-facing instruction fields come from a matching cache entry when
-//! available; the package-only fallback is marked minimal.
+//! Model-facing instruction fields come from a cache entry only when its
+//! plugin version matches the installed package (and both runtime versions
+//! match when reported); otherwise the package-only fallback stays minimal.
+//! `NODE_REPL_TOOL_OVERRIDES` is JSON-sanitized against forbidden override
+//! keys at any depth and omitted when unparseable or empty.
 //!
 //! On a fresh `CODEX_HOME` the helper may write the standard
 //! `notify = [<runtime>, "turn-ended"]` entry into `$CODEX_HOME/config.toml`;
@@ -266,7 +269,9 @@ pub(crate) fn discover(
     }
     match package_provider(desktop) {
         Ok(mut provider) => {
-            if let Ok(cache) = cache_provider(codex_home, desktop) {
+            if let Ok(cache) = cache_provider(codex_home, desktop)
+                && cache_matches_package(&provider, &cache)
+            {
                 provider.merge_cache_model_facing(cache);
             }
             ProviderDiscovery::Available(Box::new(provider))
@@ -294,6 +299,22 @@ impl ComputerUseProvider {
     }
 }
 
+/// A cache entry may lend model-facing fields only when its plugin version
+/// equals the installed package's plugin version, and when both report a
+/// runtime version those must agree too. Otherwise the package provider stays
+/// untouched and marked minimal.
+fn cache_matches_package(package: &ComputerUseProvider, cache: &ComputerUseProvider) -> bool {
+    let plugin_matches = matches!(
+        (&package.plugin_version, &cache.plugin_version),
+        (Some(package), Some(cache)) if package == cache
+    );
+    let runtime_matches = match (&package.runtime_version, &cache.runtime_version) {
+        (Some(package), Some(cache)) => package == cache,
+        _ => true,
+    };
+    plugin_matches && runtime_matches
+}
+
 /// Build the pure sanitized plan. Required values are derived from the
 /// validated provider and active home; cache-provided model-facing fields are
 /// added only after forbidden keys are stripped, and never overwrite required
@@ -301,8 +322,18 @@ impl ComputerUseProvider {
 pub(crate) fn build_plan(provider: &ComputerUseProvider, codex_home: &Path) -> ProvisioningPlan {
     let mut env = required_env(provider, codex_home);
     for (key, value) in &provider.model_env {
+        if is_forbidden_env_key(key) {
+            continue;
+        }
         let already_present = env.keys().any(|existing| existing.eq_ignore_ascii_case(key));
-        if !is_forbidden_env_key(key) && !already_present {
+        if already_present {
+            continue;
+        }
+        if is_tool_overrides_env_key(key) {
+            if let Some(safe) = sanitize_tool_overrides(value) {
+                env.insert(key.clone(), safe);
+            }
+        } else {
             env.insert(key.clone(), value.clone());
         }
     }
@@ -719,11 +750,19 @@ fn model_facing(
     env: &BTreeMap<String, String>,
     server: &serde_json::Map<String, Value>,
 ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-    let model_env = env
-        .iter()
-        .filter(|(key, _)| !is_forbidden_env_key(key) && is_model_facing_env_key(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
+    let mut model_env = BTreeMap::new();
+    for (key, value) in env {
+        if is_forbidden_env_key(key) || !is_model_facing_env_key(key) {
+            continue;
+        }
+        if is_tool_overrides_env_key(key) {
+            if let Some(safe) = sanitize_tool_overrides(value) {
+                model_env.insert(key.clone(), safe);
+            }
+        } else {
+            model_env.insert(key.clone(), value.clone());
+        }
+    }
     let model_fields = server
         .iter()
         .filter(|(key, _)| {
@@ -738,7 +777,59 @@ fn model_facing(
 
 fn is_model_facing_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    upper == "NODE_REPL_TOOL_OVERRIDES" || upper.contains("INSTRUCTION") || upper.contains("CONFIRMATION")
+    upper.contains("INSTRUCTION") || upper.contains("CONFIRMATION") || is_tool_overrides_env_key(key)
+}
+
+fn is_tool_overrides_env_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("NODE_REPL_TOOL_OVERRIDES")
+}
+
+/// Parse the cache's `NODE_REPL_TOOL_OVERRIDES` JSON (object or array) and
+/// recursively strip every forbidden override key, re-serializing canonical
+/// compact JSON. Unparseable, non-container or empty sanitized results fail
+/// closed as `None` so raw unknown content is never copied.
+fn sanitize_tool_overrides(raw: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    if !matches!(parsed, Value::Object(_) | Value::Array(_)) {
+        return None;
+    }
+    let sanitized = sanitize_override_value(parsed)?;
+    serde_json::to_string(&sanitized).ok()
+}
+
+fn sanitize_override_value(value: Value) -> Option<Value> {
+    match value {
+        Value::Object(object) => {
+            let mut retained = Vec::new();
+            for (key, value) in object {
+                if is_forbidden_config_key(&key) {
+                    continue;
+                }
+                if let Some(value) = sanitize_override_value(value) {
+                    retained.push((key, value));
+                }
+            }
+            if retained.is_empty() {
+                return None;
+            }
+            retained.sort_by(|(left, _), (right, _)| left.cmp(right));
+            let mut sanitized = serde_json::Map::new();
+            for (key, value) in retained {
+                sanitized.insert(key, value);
+            }
+            Some(Value::Object(sanitized))
+        }
+        Value::Array(items) => {
+            let mut sanitized = Vec::new();
+            for item in items {
+                if let Some(item) = sanitize_override_value(item) {
+                    sanitized.push(item);
+                }
+            }
+            (!sanitized.is_empty()).then_some(Value::Array(sanitized))
+        }
+        scalar => Some(scalar),
+    }
 }
 
 fn is_model_facing_field(key: &str) -> bool {
@@ -758,15 +849,12 @@ pub(crate) fn is_forbidden_env_key(key: &str) -> bool {
 }
 
 fn is_forbidden_config_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    lower == "artifact_session"
-        || lower == "node_repl"
-        || lower == "codex_app"
-        || lower == "features"
-        || lower.starts_with("artifact_session.")
-        || lower.starts_with("node_repl.")
-        || lower.starts_with("codex_app.")
-        || lower.starts_with("features.")
+    key.split('.').any(|segment| {
+        matches!(
+            segment.to_ascii_lowercase().as_str(),
+            "artifact_session" | "node_repl" | "codex_app" | "features"
+        )
+    })
 }
 
 fn unavailable(kind: UnavailableKind, path: PathBuf, detail: String) -> ProviderUnavailable {
