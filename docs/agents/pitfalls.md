@@ -77,21 +77,27 @@ path, while an ESTAB socket whose outbound half is blackholed otherwise wedges
 forever. Feishu answers a ping only when it carries the endpoint URL's
 `service_id` query value and encodes the required zero `SeqID`/`LogID` fields
 (service 0 and omitted fields are silently ignored, so every connection would
-fail the pong watchdog at the timeout). Pure ping/pong still does not prove
-events flow, so an event-idle watchdog re-dials when no application event has
-arrived for five minutes. **Ack every event**: a card callback needs its ack
-frame or Feishu shows "目标回调服务超时", and an unacked event is re-delivered forever
-until the client is treated as dead and stops receiving events at all (symptom:
-the bot goes silent while its TCP connection still reads ESTAB). Message
-delivery is at-least-once, so `im.message.receive_v1` is deduped on
-`header.event_id` and dropped when its `create_time` is older than 5 minutes —
-both optional fields, so a payload carrying neither passes through. Every write
-on the receive loop is queued to a spawned writer and bounded, so a blocked send
-surfaces as an error and reconnects; per-chat ordered preprocessing workers
-with a bounded queue keep a stalled mention lookup from letting a later message
-overtake it while each delivery still runs on its own task; a stale replay is
-logged under the message span and answered on Feishu with a bounded reply
-(unless it is a system notice) rather than dropped silently.
+fail the pong watchdog at the timeout). Do not re-dial on five-minute event
+silence: an idle bot normally receives no events, and a healthy re-dial opens a
+gap where Feishu replays messages past the stale cutoff (#1470). A one-hour
+event-idle watchdog still replaces a socket whose subscription stopped
+delivering while pongs answer (#1391). **Ack every event**:
+a card callback needs its ack frame or Feishu shows "目标回调服务超时", and an
+unacked event is re-delivered forever until the client is treated as dead and
+stops receiving events at all (symptom: the bot goes silent while its TCP
+connection still reads ESTAB). Message delivery is at-least-once, so
+`im.message.receive_v1` is deduped on `header.event_id` and dropped when its
+`create_time` is older than 5 minutes — both optional fields, so a payload
+carrying neither passes through. Feishu retries an unacked event about 315s
+after creation (observed; no client cursor controls it), so a missed event lands
+past that cutoff; a replay whose `create_time` falls in a known reconnect gap's
+five-minute recoverable tail is recovered instead of dropped. Every write on the receive
+loop is queued to a spawned writer and bounded, so a blocked send surfaces as an
+error and reconnects; per-chat ordered preprocessing workers with a bounded
+queue keep a stalled mention lookup from letting a later message overtake it
+while each delivery still runs on its own task; a stale replay is logged under
+the message span and answered on Feishu with a bounded reply (unless it is a
+system notice) rather than dropped silently.
 
 ## mentions
 
