@@ -503,18 +503,7 @@ fn cache_provider(
         })?;
     let (runtime_root, node_repl) = cache_command_runtime(command)?;
     let env = string_env(server.get("env"));
-    let node = env
-        .get("NODE_REPL_NODE_PATH")
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .or_else(|| resolve_node(&runtime_root))
-        .ok_or_else(|| {
-            unavailable(
-                UnavailableKind::CacheNodeMissing,
-                runtime_root.join(NODE_EXECUTABLE),
-                "插件缓存引用的 cua_node 缺少 node.exe".to_string(),
-            )
-        })?;
+    let node = cache_node(&runtime_root, &env)?;
     let codex_bundle = resolve_cache_bundle(desktop, &env).ok_or_else(|| {
         unavailable(
             UnavailableKind::CacheBundleMissing,
@@ -578,6 +567,58 @@ fn resolve_node(runtime_root: &Path) -> Option<PathBuf> {
     ]
     .into_iter()
     .find(|path| path.is_file())
+}
+
+/// Validate the cache entry's optional `NODE_REPL_NODE_PATH` strictly against
+/// the runtime's own node executable, rather than accepting any existing file.
+fn cache_node(runtime_root: &Path, env: &BTreeMap<String, String>) -> Result<PathBuf, ProviderUnavailable> {
+    let Some(raw) = env.get("NODE_REPL_NODE_PATH") else {
+        return resolve_node(runtime_root).ok_or_else(|| {
+            unavailable(
+                UnavailableKind::CacheNodeMissing,
+                runtime_root.join(NODE_EXECUTABLE),
+                "插件缓存引用的 cua_node 缺少 node.exe".to_string(),
+            )
+        });
+    };
+    let provided = normalize_path(Path::new(raw));
+    let matched = [NODE_EXECUTABLE, ROOT_NODE_EXECUTABLE]
+        .into_iter()
+        .map(|relative| normalize_path(&runtime_root.join(relative)))
+        .find(|candidate| paths_eq_ignore_ascii_case(&provided, candidate));
+    let Some(matched) = matched else {
+        return Err(unavailable(
+            UnavailableKind::CacheEntryInvalid,
+            provided,
+            format!("插件缓存 `NODE_REPL_NODE_PATH` 必须指向 runtime 内的 node.exe，实际为 `{raw}`"),
+        ));
+    };
+    if !matched.is_file() {
+        return Err(unavailable(
+            UnavailableKind::CacheNodeMissing,
+            matched,
+            "插件缓存引用的 cua_node 缺少 node.exe".to_string(),
+        ));
+    }
+    Ok(matched)
+}
+
+fn paths_eq_ignore_ascii_case(left: &Path, right: &Path) -> bool {
+    let mut left = left.components();
+    let mut right = right.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(left), Some(right)) => {
+                let left = left.as_os_str().to_string_lossy();
+                let right = right.as_os_str().to_string_lossy();
+                if !left.eq_ignore_ascii_case(&right) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn cache_command_runtime(command: &str) -> Result<(PathBuf, PathBuf), ProviderUnavailable> {

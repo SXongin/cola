@@ -5249,11 +5249,25 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             }
         }
 
+        enum CacheNodeEnv<'a> {
+            Default,
+            Set(&'a Path),
+            Omit,
+        }
+
         fn cache(home: &Path) -> (PathBuf, PathBuf) {
-            cache_with_command(home, None)
+            cache_entry(home, None, CacheNodeEnv::Default)
         }
 
         fn cache_with_command(home: &Path, command: Option<&Path>) -> (PathBuf, PathBuf) {
+            cache_entry(home, command, CacheNodeEnv::Default)
+        }
+
+        fn cache_entry(
+            home: &Path,
+            command: Option<&Path>,
+            node_env: CacheNodeEnv<'_>,
+        ) -> (PathBuf, PathBuf) {
             let runtime = home.join("desktop-runtime/cua_node");
             write(&runtime.join("bin/node_repl.exe"), "fixture");
             write(&runtime.join("bin/node.exe"), "fixture");
@@ -5265,29 +5279,39 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let command = command
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| runtime.join("bin/node_repl.exe"));
+            let mut env = serde_json::json!({
+                "NODE_REPL_NODE_MODULE_DIRS": "/desktop/poison/node_modules",
+                "NODE_REPL_TOOL_OVERRIDES": "{\"cua\":\"override\"}",
+                "CUA_REPL_INSTRUCTIONS": "Use CUA instructions",
+                "CUA_REPL_APP_CONFIRMATION": "Confirm app access",
+                "SKY_CUA_NATIVE_PIPE": "\\\\.\\pipe\\desktop",
+                "SKY_CUA_NATIVE_PIPE_1": "\\\\.\\pipe\\desktop2",
+                "sky_cua_native_pipe": "\\\\.\\pipe\\lower",
+                "BROWSER_USE_ACCESS_TOKEN": "secret",
+                "browser_use_access_instruction": "mixed forbidden instruction",
+                "Browser_Use_Access_Token": "mixed secret",
+                "BROWSER_USE_PROFILE": "desktop",
+                "ARTIFACT_SESSION": "artifact",
+                "Artifact_Session_Instruction": "mixed artifact instruction",
+                "CODEX_CLI_PATH": "/bogus/codex.exe"
+            });
+            match node_env {
+                CacheNodeEnv::Default => {
+                    env["NODE_REPL_NODE_PATH"] =
+                        serde_json::json!(runtime.join("bin/node.exe").display().to_string());
+                }
+                CacheNodeEnv::Set(path) => {
+                    env["NODE_REPL_NODE_PATH"] = serde_json::json!(path.display().to_string());
+                }
+                CacheNodeEnv::Omit => {}
+            }
             let mcp = serde_json::json!({
                 "mcpServers": {
                     "cua_repl": {
                         "command": command.display().to_string(),
                         "args": ["--require-browser-access"],
                         "instructions": "Server-level CUA instructions",
-                        "env": {
-                            "NODE_REPL_NODE_PATH": runtime.join("bin/node.exe").display().to_string(),
-                            "NODE_REPL_NODE_MODULE_DIRS": "/desktop/poison/node_modules",
-                            "NODE_REPL_TOOL_OVERRIDES": "{\"cua\":\"override\"}",
-                            "CUA_REPL_INSTRUCTIONS": "Use CUA instructions",
-                            "CUA_REPL_APP_CONFIRMATION": "Confirm app access",
-                            "SKY_CUA_NATIVE_PIPE": "\\\\.\\pipe\\desktop",
-                            "SKY_CUA_NATIVE_PIPE_1": "\\\\.\\pipe\\desktop2",
-                            "sky_cua_native_pipe": "\\\\.\\pipe\\lower",
-                            "BROWSER_USE_ACCESS_TOKEN": "secret",
-                            "browser_use_access_instruction": "mixed forbidden instruction",
-                            "Browser_Use_Access_Token": "mixed secret",
-                            "BROWSER_USE_PROFILE": "desktop",
-                            "ARTIFACT_SESSION": "artifact",
-                            "Artifact_Session_Instruction": "mixed artifact instruction",
-                            "CODEX_CLI_PATH": "/bogus/codex.exe"
-                        }
+                        "env": env
                     }
                 }
             });
@@ -5430,6 +5454,60 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
         }
 
         #[test]
+        fn computer_use_discovery_rejects_wrong_cache_node_with_package_fallback() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, runtime, bundle) = package(root.path());
+            let desktop = desktop(location, &bundle);
+            let wrong = home.join("cmd.exe");
+            write(&wrong, "fixture");
+            let (_cache_runtime, _cache_entry) = cache_entry(&home, None, CacheNodeEnv::Set(&wrong));
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopPackage);
+            assert_eq!(provider.runtime_root, runtime);
+            assert_eq!(provider.node, runtime.join("bin/node.exe"));
+            assert_eq!(provider.instructions, InstructionSource::PackageOnlyMinimal);
+            assert_eq!(provider.cache_entry, None);
+            assert!(provider.model_env.is_empty());
+            let plan = build_plan(&provider, &home);
+            assert_eq!(
+                plan.env.get("NODE_REPL_NODE_PATH").map(String::as_str),
+                Some(runtime.join("bin/node.exe").display().to_string().as_str())
+            );
+            assert_ne!(
+                plan.env.get("NODE_REPL_NODE_PATH").map(String::as_str),
+                Some(wrong.display().to_string().as_str())
+            );
+            assert_eq!(
+                plan.command,
+                runtime.join("bin/node_repl.exe").display().to_string()
+            );
+        }
+
+        #[test]
+        fn computer_use_discovery_names_wrong_cache_node_when_package_unavailable() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let wrong = home.join("cmd.exe");
+            write(&wrong, "fixture");
+            let (_cache_runtime, _cache_entry) = cache_entry(&home, None, CacheNodeEnv::Set(&wrong));
+            let desktop = DesktopInstallation::default();
+
+            let ProviderDiscovery::Unavailable(error) =
+                discover(ComputerUsePlatform::Windows, &home, &desktop)
+            else {
+                panic!("an existing-but-wrong cache node must be unavailable");
+            };
+            assert_eq!(error.kind, UnavailableKind::CacheEntryInvalid);
+            assert_eq!(error.path, wrong);
+            let rendered = error.to_string();
+            assert!(rendered.contains("cache-entry-invalid"), "{rendered}");
+            assert!(rendered.contains(&wrong.display().to_string()), "{rendered}");
+        }
+
+        #[test]
         fn computer_use_discovery_accepts_expected_cache_command_when_package_unavailable() {
             let root = tempfile::tempdir().expect("tempdir");
             let home = root.path().join("home");
@@ -5444,6 +5522,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             assert_eq!(provider.source, ProviderSource::DesktopCache);
             assert_eq!(provider.runtime_root, runtime);
             assert_eq!(provider.node_repl, runtime.join("bin/node_repl.exe"));
+            assert_eq!(provider.node, runtime.join("bin/node.exe"));
             assert_eq!(provider.cache_entry, Some(cache_entry));
             assert_eq!(provider.instructions, InstructionSource::DesktopCache);
             let plan = build_plan(&provider, &home);
@@ -5451,6 +5530,84 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
                 plan.command,
                 runtime.join("bin/node_repl.exe").display().to_string()
             );
+            assert_eq!(
+                plan.env.get("NODE_REPL_NODE_PATH").map(String::as_str),
+                Some(runtime.join("bin/node.exe").display().to_string().as_str())
+            );
+        }
+
+        #[test]
+        fn computer_use_discovery_accepts_root_cache_node_layout() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let runtime = home.join("desktop-runtime/cua_node");
+            let root_node = runtime.join("node.exe");
+            let (_runtime, _cache_entry) = cache_entry(&home, None, CacheNodeEnv::Set(&root_node));
+            std::fs::remove_file(runtime.join("bin/node.exe")).expect("remove bin node");
+            write(&root_node, "fixture");
+            let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
+            let bundle = location.join("app/resources/codex.exe");
+            write(&bundle, "fixture");
+            let desktop = desktop(location, &bundle);
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopCache);
+            assert_eq!(provider.node, root_node);
+        }
+
+        #[test]
+        fn computer_use_discovery_names_missing_cache_node_env_target() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (runtime, _cache_entry) = cache(&home);
+            let expected = runtime.join("bin/node.exe");
+            std::fs::remove_file(&expected).expect("remove runtime node");
+            let desktop = DesktopInstallation::default();
+
+            let ProviderDiscovery::Unavailable(error) =
+                discover(ComputerUsePlatform::Windows, &home, &desktop)
+            else {
+                panic!("a missing runtime node must be unavailable");
+            };
+            assert_eq!(error.kind, UnavailableKind::CacheNodeMissing);
+            assert_eq!(error.path, expected);
+            let rendered = error.to_string();
+            assert!(rendered.contains("cache-node-missing"), "{rendered}");
+            assert!(rendered.contains(&expected.display().to_string()), "{rendered}");
+        }
+
+        #[test]
+        fn computer_use_discovery_falls_back_to_resolve_node_when_cache_node_env_absent() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (runtime, _cache_entry) = cache_entry(&home, None, CacheNodeEnv::Omit);
+            let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
+            let bundle = location.join("app/resources/codex.exe");
+            write(&bundle, "fixture");
+            let desktop = desktop(location, &bundle);
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopCache);
+            assert_eq!(provider.node, runtime.join("bin/node.exe"));
+        }
+
+        #[test]
+        fn computer_use_discovery_names_missing_cache_node_when_env_absent() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (runtime, _cache_entry) = cache_entry(&home, None, CacheNodeEnv::Omit);
+            std::fs::remove_file(runtime.join("bin/node.exe")).expect("remove runtime node");
+            let desktop = DesktopInstallation::default();
+
+            let ProviderDiscovery::Unavailable(error) =
+                discover(ComputerUsePlatform::Windows, &home, &desktop)
+            else {
+                panic!("a missing runtime node must be unavailable");
+            };
+            assert_eq!(error.kind, UnavailableKind::CacheNodeMissing);
+            assert_eq!(error.path, runtime.join("bin/node.exe"));
         }
 
         #[test]
