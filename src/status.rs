@@ -699,7 +699,22 @@ pub async fn run_doctor(
     check_turn: bool,
     json: bool,
 ) -> anyhow::Result<bool> {
-    let report = doctor_checks(state, log_path, client, check_turn).await;
+    let feishu = match state.cfg() {
+        Some(cfg) => {
+            let client = crate::feishu::client::Client::new(cfg.feishu.clone());
+            feishu_checks(&client, &cfg.feishu.app_id).await
+        }
+        None => vec![Check::fail("飞书凭证", "无配置，无法检查".to_string())],
+    };
+    let local_agent = crate::preflight::local_preflight(state, client, check_turn, true).await;
+    let report = doctor_checks(
+        state,
+        log_path,
+        feishu,
+        local_agent,
+        crate::codex::computer_use::ComputerUsePlatform::current(),
+        crate::codex::discovery::Environment::from_env,
+    );
     let ready = doctor_ok(&report.checks);
     if json {
         println!("{}", serde_json::to_string_pretty(&doctor_json_value(&report))?);
@@ -709,15 +724,16 @@ pub async fn run_doctor(
     Ok(ready)
 }
 
-/// Assemble the doctor checks from the resolved config state.
-async fn doctor_checks(
+/// Assemble the doctor checks from the resolved config state and gathered I/O.
+fn doctor_checks(
     state: &ConfigState,
     log_path: &Path,
-    client: Option<&dyn Backend>,
-    check_turn: bool,
+    feishu: Vec<Check>,
+    local_agent: crate::preflight::PreflightReport,
+    platform: crate::codex::computer_use::ComputerUsePlatform,
+    environment: impl FnOnce() -> Result<crate::codex::discovery::Environment, crate::codex::error::CodexError>,
 ) -> DoctorReport {
     let mut checks = Vec::new();
-    let cfg = state.cfg();
 
     match (&state.path, &state.loaded) {
         (Some(p), Some(Ok(_))) => checks.push(Check::pass("配置文件", p.display().to_string())),
@@ -730,31 +746,10 @@ async fn doctor_checks(
         )),
     }
 
-    match cfg {
-        Some(cfg) => {
-            let client = crate::feishu::client::Client::new(cfg.feishu.clone());
-            checks.extend(feishu_checks(&client, &cfg.feishu.app_id).await);
-        }
-        None => checks.push(Check::fail("飞书凭证", "无配置，无法检查".to_string())),
-    }
-
-    let local_agent = crate::preflight::local_preflight(state, client, check_turn, true).await;
+    checks.extend(feishu);
     checks.extend(local_agent.checks.clone());
     let active = state.active_client();
-    let platform = crate::codex::computer_use::ComputerUsePlatform::current();
-    if active
-        .as_ref()
-        .is_some_and(|active| active.kind == config::ClientKind::Codex)
-    {
-        match crate::codex::discovery::Environment::from_env() {
-            Ok(environment) => checks.extend(codex_diagnostic_checks(
-                active.as_ref(),
-                Some(&environment),
-                platform,
-            )),
-            Err(error) => checks.extend(codex_environment_error_checks(active.as_ref(), &error, platform)),
-        }
-    }
+    checks.extend(codex_doctor_checks(active.as_ref(), platform, environment));
 
     checks.push(lock_check(crate::lock_state()));
     checks.push(log_check(log_path));
@@ -791,6 +786,22 @@ async fn doctor_checks(
     }
 
     DoctorReport { checks, local_agent }
+}
+
+/// Codex-only doctor rows for the active client; another client never probes
+/// the Codex environment.
+fn codex_doctor_checks(
+    active: Option<&config::ActiveClient>,
+    platform: crate::codex::computer_use::ComputerUsePlatform,
+    environment: impl FnOnce() -> Result<crate::codex::discovery::Environment, crate::codex::error::CodexError>,
+) -> Vec<Check> {
+    let Some(codex) = active.filter(|active| active.kind == config::ClientKind::Codex) else {
+        return Vec::new();
+    };
+    match environment() {
+        Ok(environment) => codex_diagnostic_checks(Some(codex), Some(&environment), platform),
+        Err(error) => codex_environment_error_checks(Some(codex), &error, platform),
+    }
 }
 
 /// Codex-only diagnostic rows at the doctor seam: runtime MCP path checks and
@@ -4194,10 +4205,6 @@ generation = "v2"
         assert_eq!(value["checks"][0]["label"], "配置文件");
     }
 
-    /// Issue #1440 acceptance 2: a filesystem fixture whose
-    /// `mcp_servers.node_repl.command` and plugin `.mcp.json` command point at
-    /// missing files makes doctor warn, naming both stale paths and the
-    /// ChatGPT Desktop refresh remedy.
     #[test]
     fn a_stale_node_repl_and_plugin_mcp_command_warn_with_paths_and_remedy() {
         let home = tempfile::tempdir().unwrap();
@@ -4444,6 +4451,119 @@ generation = "v2"
         ))
         .unwrap();
         cfg.active_client().unwrap()
+    }
+
+    fn doctor_state(body: &str) -> (tempfile::TempDir, PathBuf, ConfigState) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cola.toml");
+        std::fs::write(
+            &path,
+            format!("[feishu]\napp_id = \"cli_test\"\napp_secret = \"secret\"\n{body}"),
+        )
+        .unwrap();
+        let state = ConfigState::from_path(&path);
+        (dir, path, state)
+    }
+
+    fn empty_preflight() -> crate::preflight::PreflightReport {
+        crate::preflight::PreflightReport {
+            ready: true,
+            active_client: None,
+            clients: Vec::new(),
+            checks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn doctor_adds_the_mcp_path_row_for_an_active_codex_client() {
+        let home = tempfile::tempdir().unwrap();
+        let missing = home.path().join("missing/node_repl/node").display().to_string();
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!("[mcp_servers.node_repl]\ncommand = {missing:?}\n"),
+        )
+        .unwrap();
+        let (_dir, path, state) =
+            doctor_state("[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\n");
+        let environment = crate::codex::discovery::Environment::at_home(home.path().to_path_buf());
+
+        let report = doctor_checks(
+            &state,
+            &path,
+            Vec::new(),
+            empty_preflight(),
+            crate::codex::computer_use::ComputerUsePlatform::Windows,
+            || Ok(environment),
+        );
+
+        let check = report
+            .checks
+            .iter()
+            .find(|check| check.label == "Codex MCP 路径")
+            .expect("the MCP path row");
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(check.detail.contains(&missing), "{}", check.detail);
+    }
+
+    #[test]
+    fn doctor_skips_codex_rows_for_an_opencode_client_without_resolving_the_environment() {
+        let (_dir, path, state) = doctor_state("[bridge]\ndefault_client = \"default\"\n");
+        assert_eq!(
+            state.active_client().map(|active| active.kind),
+            Some(config::ClientKind::Opencode)
+        );
+
+        let report = doctor_checks(
+            &state,
+            &path,
+            Vec::new(),
+            empty_preflight(),
+            crate::codex::computer_use::ComputerUsePlatform::Windows,
+            || panic!("an OpenCode client must not resolve the Codex environment"),
+        );
+
+        assert!(
+            report
+                .checks
+                .iter()
+                .all(|check| !check.label.starts_with("Codex")),
+            "OpenCode gets no Codex rows: {:?}",
+            report.checks
+        );
+    }
+
+    #[test]
+    fn doctor_routes_codex_environment_errors_to_the_environment_error_row() {
+        use crate::codex::computer_use::CHECK_LABEL;
+
+        let (_dir, path, state) = doctor_state(
+            "[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\ncomputer_use = true\n",
+        );
+        let report = doctor_checks(
+            &state,
+            &path,
+            Vec::new(),
+            empty_preflight(),
+            crate::codex::computer_use::ComputerUsePlatform::Windows,
+            || {
+                Err(crate::codex::error::CodexError::Endpoint(
+                    "relative CODEX_HOME".into(),
+                ))
+            },
+        );
+
+        let check = report
+            .checks
+            .iter()
+            .find(|check| check.label == CHECK_LABEL)
+            .expect("the environment-error row");
+        assert_eq!(check.status, CheckStatus::Fail, "{check:?}");
+        assert!(check.detail.contains("relative CODEX_HOME"), "{}", check.detail);
+        assert!(
+            report.checks.iter().all(|check| check.label != "Codex MCP 路径"),
+            "an unresolved environment reports no MCP path row: {:?}",
+            report.checks
+        );
     }
 
     fn computer_use_environment(

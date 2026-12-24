@@ -4536,9 +4536,6 @@ mod tests {
         }
     }
 
-    /// Acceptance 1's projection half: connected / failed / disabled rows list
-    /// each server with its state, and the failed row exposes both its
-    /// `runtimeStatus` and its `toolsError` reason (including the stale path).
     #[test]
     fn the_summary_lists_each_server_and_exposes_failed_runtime_and_tools_error() {
         let caps = SessionCapabilities {
@@ -4582,9 +4579,6 @@ mod tests {
         );
     }
 
-    /// Acceptance 3: a Cola-created thread without Desktop-only config gets a
-    /// truthful explanation — missing `artifact_session`, unavailable browser
-    /// access host — not a pending-Desktop-approval claim.
     #[test]
     fn a_cola_thread_explains_missing_desktop_capabilities_truthfully() {
         let caps = SessionCapabilities {
@@ -4615,8 +4609,7 @@ mod tests {
         }
     }
 
-    /// Without a reported browser failure the card must not claim the browser
-    /// works: it says the app-server did not report it separately.
+    /// Without a reported browser failure the card must not claim the browser works.
     #[test]
     fn a_connected_node_repl_never_claims_the_browser_works() {
         let caps = SessionCapabilities {
@@ -4640,8 +4633,7 @@ mod tests {
         );
     }
 
-    /// A large MCP inventory is listed in full: the capability summary never
-    /// drops servers behind a hidden row cap (#1440).
+    /// The capability summary never hides servers behind a row cap.
     #[test]
     fn the_capability_summary_lists_more_than_twelve_servers() {
         let caps = SessionCapabilities {
@@ -4666,8 +4658,7 @@ mod tests {
         }
     }
 
-    /// The 150-component card limit holds with a large inventory and every
-    /// server is still listed: rows pack into fewer markdown elements.
+    /// Feishu's 150-component limit holds by packing rows into fewer elements.
     #[test]
     fn a_large_capability_inventory_lists_every_server_and_fits_one_card() {
         let caps = SessionCapabilities {
@@ -4700,8 +4691,6 @@ mod tests {
         }
     }
 
-    /// One connected and one failed/disabled computer-use server is reported
-    /// as partial, never as fully available.
     #[test]
     fn a_mixed_computer_use_state_is_reported_as_partial() {
         let caps = SessionCapabilities {
@@ -4729,8 +4718,7 @@ mod tests {
         );
     }
 
-    /// A stale executable path containing spaces is named in full by the
-    /// failure row and the remedy line, never split into path fragments.
+    /// Paths with spaces stay whole, never split into tokens.
     #[test]
     fn a_stale_path_with_spaces_is_named_in_full() {
         let path = "/Users/alice/Library/Application Support/Codex/run";
@@ -4748,8 +4736,6 @@ mod tests {
         assert!(text.contains("ChatGPT Desktop"), "the remedy is present: {text}");
     }
 
-    /// The follow lead's plain-text body carries the same capability section
-    /// as the static Session Card.
     #[test]
     fn the_follow_lead_text_carries_the_capability_section() {
         let mut read = body_read(
@@ -4780,8 +4766,7 @@ mod tests {
         assert!(text.contains("`node_repl`") && text.contains("已连接"), "{text}");
     }
 
-    /// The Codex startup-omission wording for a missing runtime path also
-    /// triggers the stale-path remedy.
+    /// Codex's startup-omission wording also signals a stale path.
     #[test]
     fn an_omitted_mcp_server_triggers_the_stale_path_remedy() {
         let caps = SessionCapabilities {

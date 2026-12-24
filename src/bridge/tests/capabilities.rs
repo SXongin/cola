@@ -484,10 +484,6 @@ async fn the_session_card_omits_compaction_when_absent() {
     );
 }
 
-/// Issue #1440 acceptance 3: a `/card` read on a Cola-created Codex thread —
-/// the backend reports `node_repl`/`cua_repl` connected, no `artifact_session`,
-/// and the browser access host unavailable — renders a truthful capability
-/// explanation instead of a pending-Desktop-approval claim.
 #[tokio::test]
 async fn the_session_card_explains_missing_desktop_capabilities_truthfully() {
     use crate::backend::types::{CapabilityServer, McpServerState, SessionCapabilities};
@@ -930,9 +926,7 @@ async fn platform_calls(platform: &RecordingPlatform) -> Vec<PlatformCall> {
     platform.calls.lock().await.clone()
 }
 
-/// Issue #1440 adversarial finding: a stalled `session_capabilities` read is
-/// bounded per-read, so `/card` still posts the status and transcript tail
-/// instead of timing out the whole gather and falling back to an empty read.
+/// A stalled capability read is bounded per-read, not by the `/card` gather deadline.
 #[tokio::test]
 async fn a_stalled_capability_read_does_not_drop_the_card_snapshot() {
     let transcript = crate::backend::SessionTranscript::new(vec![

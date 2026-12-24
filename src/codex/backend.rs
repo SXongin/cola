@@ -11878,10 +11878,6 @@ mod tests {
         );
     }
 
-    /// Issue #1440 acceptance 1's wire half: the session-scoped capability read
-    /// asks `mcpServerStatus/list` with the thread id and projects the
-    /// connected / failed / disabled rows into the neutral shape, keeping the
-    /// failed row's `runtimeStatus` and `toolsError` reason.
     #[tokio::test]
     async fn session_capabilities_project_the_thread_scoped_mcp_status_fixture() {
         let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
