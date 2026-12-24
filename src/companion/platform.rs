@@ -295,6 +295,7 @@ fn macos_unset_env(name: &str) -> anyhow::Result<()> {
 pub(crate) struct ProcessView {
     pub pid: i32,
     pub parent: Option<i32>,
+    pub start_time: u64,
     pub name: String,
     pub exe: Option<PathBuf>,
     pub cmd: Vec<String>,
@@ -370,13 +371,11 @@ pub(crate) fn desktop_topology_from(
         .filter(|process| is_chatgpt_process(process))
         .collect();
     let desktop_pids: HashSet<i32> = desktop.iter().map(|process| process.pid).collect();
-    let parent_of: std::collections::HashMap<i32, Option<i32>> = processes
-        .iter()
-        .map(|process| (process.pid, process.parent))
-        .collect();
+    let by_pid: std::collections::HashMap<i32, &ProcessView> =
+        processes.iter().map(|process| (process.pid, process)).collect();
     let mut embedded: Vec<EmbeddedChild> = processes
         .iter()
-        .filter(|process| is_embedded_codex(process, &desktop_pids, &parent_of))
+        .filter(|process| is_embedded_codex(process, &desktop_pids, &by_pid))
         .map(|process| EmbeddedChild {
             pid: process.pid,
             parent: process.parent.unwrap_or_default(),
@@ -431,6 +430,7 @@ fn process_views() -> Vec<ProcessView> {
         .map(|process| ProcessView {
             pid: process.pid().as_u32() as i32,
             parent: process.parent().map(|parent| parent.as_u32() as i32),
+            start_time: process.start_time(),
             name: process.name().to_string_lossy().into_owned(),
             exe: process.exe().map(Path::to_path_buf),
             cmd: process
@@ -457,13 +457,9 @@ fn is_chatgpt_process(process: &ProcessView) -> bool {
 fn is_embedded_codex(
     process: &ProcessView,
     desktop_pids: &HashSet<i32>,
-    parent_of: &std::collections::HashMap<i32, Option<i32>>,
+    by_pid: &std::collections::HashMap<i32, &ProcessView>,
 ) -> bool {
-    if process
-        .cmd
-        .iter()
-        .all(|arg| !arg.eq_ignore_ascii_case("app-server"))
-    {
+    if !is_embedded_server_command(&process.cmd) {
         return false;
     }
     let binary = process
@@ -479,17 +475,42 @@ fn is_embedded_codex(
     {
         return false;
     }
-    let mut current = process.parent;
+    let mut child = process;
     for _ in 0..8 {
-        let Some(pid) = current else {
+        let Some(pid) = child.parent else {
             return false;
         };
+        let Some(parent) = by_pid.get(&pid).copied() else {
+            return false;
+        };
+        if parent.start_time > child.start_time {
+            return false;
+        }
         if desktop_pids.contains(&pid) {
             return true;
         }
-        current = parent_of.get(&pid).copied().flatten();
+        child = parent;
     }
     false
+}
+
+fn is_embedded_server_command(cmd: &[String]) -> bool {
+    let Some(app_server) = cmd.iter().position(|arg| arg.eq_ignore_ascii_case("app-server")) else {
+        return false;
+    };
+    cmd[app_server + 1..].iter().all(|arg| {
+        let arg = arg.to_ascii_lowercase();
+        !matches!(
+            arg.as_str(),
+            "proxy"
+                | "daemon"
+                | "generate-ts"
+                | "generate-json-schema"
+                | "help"
+                | "--sock"
+                | "--managed-daemon"
+        ) && !arg.starts_with("--sock=")
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -1125,9 +1146,21 @@ mod tests {
     use super::*;
 
     fn process(pid: i32, parent: Option<i32>, name: &str, exe: &str, cmd: &[&str]) -> ProcessView {
+        process_started(pid, parent, 0, name, exe, cmd)
+    }
+
+    fn process_started(
+        pid: i32,
+        parent: Option<i32>,
+        start_time: u64,
+        name: &str,
+        exe: &str,
+        cmd: &[&str],
+    ) -> ProcessView {
         ProcessView {
             pid,
             parent,
+            start_time,
             name: name.to_string(),
             exe: Some(PathBuf::from(exe)),
             cmd: cmd.iter().map(|argument| argument.to_string()).collect(),
@@ -1281,6 +1314,94 @@ mod tests {
             vec![12]
         );
         assert_eq!(topology.attached, None);
+    }
+
+    #[test]
+    fn a_cola_codex_proxy_child_is_not_an_embedded_server() {
+        let processes = vec![
+            process(10, None, "ChatGPT.exe", r"C:\Apps\ChatGPT.exe", &["ChatGPT.exe"]),
+            process(
+                11,
+                Some(10),
+                "codex.exe",
+                r"C:\Apps\codex.exe",
+                &[
+                    "codex.exe",
+                    "app-server",
+                    "proxy",
+                    "--sock",
+                    r"C:\Users\u\.codex\app-server-control\app-server-control.sock",
+                ],
+            ),
+        ];
+        let topology = desktop_topology_from(&processes, None);
+        assert!(
+            topology.embedded.is_empty(),
+            "cola's app-server proxy is not Desktop's embedded server: {:?}",
+            topology.embedded
+        );
+    }
+
+    #[test]
+    fn a_managed_daemon_is_not_an_embedded_server() {
+        let processes = vec![
+            process(10, None, "ChatGPT.exe", r"C:\Apps\ChatGPT.exe", &["ChatGPT.exe"]),
+            process(
+                11,
+                Some(10),
+                "codex.exe",
+                r"C:\Apps\codex.exe",
+                &[
+                    "codex.exe",
+                    "app-server",
+                    "--listen",
+                    "unix://",
+                    "--analytics-default-enabled",
+                    "--managed-daemon",
+                ],
+            ),
+            process(
+                12,
+                Some(10),
+                "codex.exe",
+                r"C:\Apps\codex.exe",
+                &["codex.exe", "app-server", "daemon", "pid-update-loop"],
+            ),
+        ];
+        let topology = desktop_topology_from(&processes, None);
+        assert!(
+            topology.embedded.is_empty(),
+            "managed daemon processes are not Desktop's embedded server: {:?}",
+            topology.embedded
+        );
+    }
+
+    #[test]
+    fn a_reused_desktop_pid_is_not_an_ancestor_of_the_embedded_server() {
+        let processes = vec![
+            process_started(
+                10,
+                None,
+                200,
+                "ChatGPT.exe",
+                r"C:\Apps\ChatGPT.exe",
+                &["ChatGPT.exe"],
+            ),
+            process_started(
+                11,
+                Some(10),
+                100,
+                "codex.exe",
+                r"C:\Apps\codex.exe",
+                &["codex.exe", "app-server"],
+            ),
+        ];
+        let topology = desktop_topology_from(&processes, None);
+        assert!(
+            topology.embedded.is_empty(),
+            "a desktop process started after the codex child cannot be its parent: {:?}",
+            topology.embedded
+        );
     }
 
     #[test]
