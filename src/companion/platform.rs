@@ -975,17 +975,34 @@ fn windows_desktop_command(exe: &Path, standalone: bool, port: u16) -> Command {
     command
 }
 
+#[cfg(any(windows, test))]
+fn launch_desktop_windows_with(
+    processes: &[ProcessView],
+    executable: anyhow::Result<PathBuf>,
+    standalone: bool,
+    port: u16,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<()>,
+) -> anyhow::Result<bool> {
+    ensure_desktop_not_running(processes)?;
+    let exe = executable?;
+    let mut command = windows_desktop_command(&exe, standalone, port);
+    spawn(&mut command)
+        .map_err(|error| anyhow::anyhow!("cannot launch ChatGPT Desktop ({}): {error}", exe.display()))?;
+    Ok(false)
+}
+
 /// Launch (or on macOS restart) ChatGPT Desktop with the transport env for
 /// `mode`. Returns whether an existing Desktop instance was restarted.
 pub(crate) fn launch_desktop(standalone: bool, port: u16) -> anyhow::Result<bool> {
     #[cfg(windows)]
     {
-        ensure_desktop_not_running(&process_views())?;
-        let exe = desktop_executable()?;
-        windows_desktop_command(&exe, standalone, port)
-            .spawn()
-            .map_err(|error| anyhow::anyhow!("cannot launch ChatGPT Desktop ({}): {error}", exe.display()))?;
-        Ok(false)
+        launch_desktop_windows_with(
+            &process_views(),
+            desktop_executable(),
+            standalone,
+            port,
+            |command| command.spawn().map(|_| ()),
+        )
     }
     #[cfg(target_os = "macos")]
     {
@@ -1440,6 +1457,63 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn windows_launch_desktop_flow_resolves_and_spawns_chatgpt_with_transport_env() {
+        let location = PathBuf::from("/Apps/OpenAI.Codex");
+        let expected = location.join("app").join("ChatGPT.exe");
+        let executable = crate::codex::installation::desktop_executable_from(
+            crate::codex::installation::DesktopPackageQuery {
+                package_version: Some("26.1215.22330.0".to_string()),
+                install_location: Some(location),
+                error: None,
+            },
+            |path| path == expected,
+        );
+        let spawned = std::cell::Cell::new(false);
+        let result = launch_desktop_windows_with(&[], executable, false, 4500, |command| {
+            assert_eq!(command.get_program(), expected.as_os_str());
+            let envs: Vec<_> = command.get_envs().collect();
+            assert!(envs.iter().any(|(name, value)| *name == "CODEX_APP_SERVER_WS_URL"
+                && *value == Some(std::ffi::OsStr::new("ws://127.0.0.1:4500"))));
+            spawned.set(true);
+            Ok(())
+        })
+        .expect("launch Desktop");
+        assert!(spawned.get());
+        assert!(!result);
+    }
+
+    #[test]
+    fn windows_launch_desktop_refuses_a_running_desktop_before_queries() {
+        let processes = vec![process(
+            10,
+            None,
+            "ChatGPT.exe",
+            r"C:\Apps\ChatGPT.exe",
+            &["ChatGPT.exe"],
+        )];
+        let error = launch_desktop_windows_with(
+            &processes,
+            Err(anyhow::anyhow!("executable lookup must not run")),
+            false,
+            4500,
+            |_| panic!("spawn must not run"),
+        )
+        .expect_err("running Desktop must refuse");
+        assert!(error.to_string().contains("PID 10"), "{error}");
+    }
+
+    #[test]
+    fn windows_launch_desktop_reports_a_spawn_failure_with_the_executable() {
+        let exe = PathBuf::from("/Apps/OpenAI.Codex/app/ChatGPT.exe");
+        let error = launch_desktop_windows_with(&[], Ok(exe.clone()), true, 4500, |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing exe"))
+        })
+        .expect_err("spawn failure reported");
+        assert!(error.to_string().contains(&exe.display().to_string()), "{error}");
+        assert!(error.to_string().contains("missing exe"), "{error}");
     }
 
     #[test]
