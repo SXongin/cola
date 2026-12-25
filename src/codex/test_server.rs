@@ -115,15 +115,60 @@ fn socket_path_fits(root: &Path) -> bool {
 /// `/var/tmp` — and prove the deepest fixture socket still fits.
 #[cfg(unix)]
 pub(crate) fn socket_tempdir() -> tempfile::TempDir {
-    [
-        std::env::temp_dir(),
-        PathBuf::from("/tmp"),
-        PathBuf::from("/var/tmp"),
-    ]
-    .into_iter()
-    .filter_map(|base| tempfile::Builder::new().prefix("cola").tempdir_in(base).ok())
-    .find(|root| socket_path_fits(root.path()))
-    .expect("a temp base that keeps a codex fixture's control socket inside `sun_path`")
+    fixture_temp_bases()
+        .into_iter()
+        .filter(|base| !path_contains_cola(base))
+        .filter_map(|base| fixture_tempdir_in(&base).ok())
+        .find(|root| socket_path_fits(root.path()))
+        .expect("a temp base that keeps a codex fixture's control socket inside `sun_path`")
+}
+
+/// Candidate roots for fixture temp dirs, before the cola-free filter. On
+/// Windows, `SystemRoot\Temp` is the safe fallback when the user profile
+/// temp directory lives under a `cola` path segment.
+fn fixture_temp_bases() -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    bases.push(std::env::temp_dir());
+    bases.extend([PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]);
+    #[cfg(windows)]
+    {
+        let temp = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("Temp"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Temp"));
+        if !bases.contains(&temp) {
+            bases.push(temp);
+        }
+    }
+    bases
+}
+
+/// Prefix for temporary roots holding compiled or installed test fixtures.
+/// Keeping the full path free of `cola` prevents a fixture from matching the
+/// `is_cola_process` identity check when the test runner inherited
+/// `COLA_COMPANION_SUPERVISOR` from a cola launch; otherwise an unrelated
+/// companion shutdown test can SIGTERM a live fixture (#1501).
+const FIXTURE_TEMP_PREFIX: &str = "fixture";
+
+/// Whether a fixture path would match `is_cola_process`'s substring check.
+/// Resolve symlinks first, because the kernel reports the executable through
+/// its real path (`/tmp/clean` pointing at `/tmp/cola-runner` still carries it).
+fn path_contains_cola(path: &Path) -> bool {
+    let resolved = std::fs::canonicalize(path);
+    let path = resolved.as_deref().unwrap_or(path);
+    path.to_string_lossy().to_ascii_lowercase().contains("cola")
+}
+
+/// Create a fixture root under `base` whose full path does not carry `cola`
+/// (including the random suffix).
+fn fixture_tempdir_in(base: &Path) -> std::io::Result<tempfile::TempDir> {
+    loop {
+        let root = tempfile::Builder::new()
+            .prefix(FIXTURE_TEMP_PREFIX)
+            .tempdir_in(base)?;
+        if !path_contains_cola(root.path()) {
+            return Ok(root);
+        }
+    }
 }
 
 /// The source of the test proxy, compiled once by [`proxy_helper`]. Kept as a
@@ -168,14 +213,10 @@ pub(crate) fn proxy_helper() -> PathBuf {
 /// retried against the next one.
 fn proxy_fixture_bases() -> Vec<PathBuf> {
     let mut bases: Vec<PathBuf> = Vec::new();
-    for base in [
-        std::env::temp_dir(),
-        PathBuf::from("/tmp"),
-        PathBuf::from("/var/tmp"),
-    ] {
+    for base in fixture_temp_bases() {
         // Duplicates are not necessarily adjacent (`TMPDIR` can be `/var/tmp`),
         // so keep first-seen order explicitly rather than `dedup()`.
-        if !bases.contains(&base) {
+        if !path_contains_cola(&base) && !bases.contains(&base) {
             bases.push(base);
         }
     }
@@ -184,10 +225,7 @@ fn proxy_fixture_bases() -> Vec<PathBuf> {
 
 /// Compile the fixture under `base` and prove it can be executed there.
 fn build_proxy_fixture(base: &Path) -> std::result::Result<PathBuf, String> {
-    let root = tempfile::Builder::new()
-        .prefix("cola-proxy")
-        .tempdir_in(base)
-        .map_err(|error| format!("no temp dir: {error}"))?;
+    let root = fixture_tempdir_in(base).map_err(|error| format!("no temp dir: {error}"))?;
     let source = root.path().join("proxy_fixture.rs");
     let binary = root
         .path()
@@ -3167,6 +3205,30 @@ mod tests {
             root.path().join(DEEPEST_FIXTURE_SOCKET).display()
         );
     }
+
+    #[test]
+    fn the_socket_fixture_root_does_not_look_like_a_cola_process_path() {
+        let root = socket_tempdir();
+        assert!(
+            !path_contains_cola(root.path()),
+            "the fixture root must not look like a cola process path: {}",
+            root.path().display()
+        );
+    }
+
+    /// A lexical base without `cola` can still resolve into a cola-named real
+    /// directory; identity reads the resolved path, so the guard must too.
+    #[test]
+    fn a_symlinked_fixture_base_is_checked_after_resolution() {
+        let dir = fixture_tempdir_in(Path::new("/tmp")).unwrap();
+        let target = dir.path().join("cola-runner");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("clean");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(!link.to_string_lossy().contains("cola"));
+        assert!(path_contains_cola(&link));
+        assert!(!path_contains_cola(dir.path()));
+    }
 }
 
 /// The finder runs on every platform — the Windows suite is where it matters —
@@ -3180,6 +3242,18 @@ mod finder_tests {
     use tokio::process::Command;
 
     use super::*;
+
+    /// The compiled proxy fixture's full executable path must never look like
+    /// a cola process to the companion helper sweep (#1501).
+    #[test]
+    fn the_proxy_helper_path_is_not_a_cola_process_path() {
+        let helper = proxy_helper();
+        assert!(
+            !path_contains_cola(&helper),
+            "the proxy helper path must not contain `cola`: {}",
+            helper.display()
+        );
+    }
 
     /// A process that appears **after** the first refresh must still be found:
     /// the reused `System` resolves the new pid's command line as a delta
