@@ -1103,13 +1103,13 @@ pub(super) async fn flush_card_locked(
                                 }
                             }
                         }
-                        // A TERMINAL body refused by the frequency limit is
-                        // PROVEN unsent (issue #1103): claim it so the drain
-                        // retries it after the window instead of dropping the
-                        // turn's last body and its notice (#1201). A live slice
-                        // renders the tail and keeps its render-pass retry.
+                        // A rate-limited terminal body is claimable only when
+                        // tail-less: a live block would let the freeze-blind
+                        // drain wipe a typed form or revive resolved controls
+                        // (ADR-0144; #1201).
+                        let claimable = terminal && rendered.is_empty();
                         let owed =
-                            claim_rate_limited_unsent(cards, &card_id, &built.card, terminal, false, &e);
+                            claim_rate_limited_unsent(cards, &card_id, &built.card, claimable, false, &e);
                         note_cursor_write_failure(cards, session_id, Some(&card_id), &built, &e, stage).await;
                         // The delivery layer's own split (ADR-0067): a
                         // recoverable failure — or a rate limit this flush has

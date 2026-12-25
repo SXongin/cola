@@ -439,7 +439,7 @@ impl Ticket {
             }
         };
         Turn::refresh_work_context(cards, session_id).await;
-        Turn::flush_card(cards, session_id).await;
+        Turn::flush_ending(cards, session_id).await;
         // The card the ending landed on, read AFTER the flush (spec #602, review
         // finding 6; ticket #607): our own terminal flush may size-split the
         // slice onto a continuation — the SAME chain — and the notice must bind
