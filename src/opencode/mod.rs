@@ -83,6 +83,10 @@ impl Backend for OpenCodeBackend {
         OpenCodeBackend::list_sessions(self, query).await
     }
 
+    async fn readiness_probe(&self) -> Result<()> {
+        OpenCodeBackend::readiness_probe(self).await
+    }
+
     fn take_session_moves(&self) -> Vec<(String, String)> {
         OpenCodeBackend::take_session_moves(self)
     }

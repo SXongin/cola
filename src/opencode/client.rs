@@ -381,6 +381,12 @@ impl OpenCodeBackend {
         self.strategy().list_sessions(&self.transport, query).await
     }
 
+    /// The generation's lightweight readiness probe (V2 `GET /api/info`, V1
+    /// `GET /global/health`), independent of the session-list size.
+    pub async fn readiness_probe(&self) -> crate::error::Result<()> {
+        self.strategy().readiness_probe(&self.transport).await
+    }
+
     /// Session locations observed on the live event stream since the last
     /// drain (V2's `session.moved` events; empty on V1).
     pub fn take_session_moves(&self) -> Vec<(String, String)> {

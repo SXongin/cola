@@ -484,6 +484,15 @@ impl GenerationStrategy for V2Strategy {
         Ok(SessionList::new(sessions, true))
     }
 
+    async fn readiness_probe(&self, http: &Transport) -> Result<()> {
+        let _response = http
+            .client()
+            .get(http.url(super::generation::INFO_PATH))
+            .send()
+            .await?;
+        Ok(())
+    }
+
     fn take_session_moves(&self) -> Vec<(String, String)> {
         self.progress.take_moves()
     }

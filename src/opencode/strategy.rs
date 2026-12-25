@@ -39,6 +39,10 @@ use crate::backend::types::{
 pub(crate) trait GenerationStrategy: Send + Sync {
     async fn list_sessions(&self, http: &Transport, query: SessionListQuery) -> Result<SessionList>;
 
+    /// One lightweight readiness request (V2 `GET /api/info`, V1
+    /// `GET /global/health`); any HTTP status counts, a transport error does not.
+    async fn readiness_probe(&self, http: &Transport) -> Result<()>;
+
     /// Session locations observed on this generation's live event stream since
     /// the last drain. V1 has no such stream, so the default is empty.
     fn take_session_moves(&self) -> Vec<(String, String)> {

@@ -83,6 +83,8 @@ const PERMISSION: &str = "/permission";
 const QUESTION: &str = "/question";
 /// The provider catalog (models, context windows).
 const PROVIDER: &str = "/provider";
+/// The lightweight readiness probe (one request; no session-list walk).
+const HEALTH: &str = "/global/health";
 
 /// The provider route, named for the adapter-level wire tests so they do not
 /// spell a V1 path outside this strategy (the generation guard's rule,
@@ -201,6 +203,11 @@ impl GenerationStrategy for V1Strategy {
             sessions.len()
         );
         Ok(query.apply_locally(SessionList::new(sessions, true)))
+    }
+
+    async fn readiness_probe(&self, http: &Transport) -> Result<()> {
+        let _response = http.client().get(http.url(HEALTH)).send().await?;
+        Ok(())
     }
 
     /// Rename a session server-side (canonical: `PATCH /session/{id}` with

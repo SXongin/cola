@@ -153,6 +153,27 @@ fn cached_rows(strategy: &super::V2Strategy, session: &str) -> Vec<crate::backen
         .unwrap_or_default()
 }
 
+/// Readiness is one lightweight `GET /api/info` request, not a session-list
+/// walk: a large store cannot make the Lazy Start probe outlast its bound.
+#[tokio::test]
+async fn readiness_probe_uses_get_api_info() {
+    let server = TestHttpServer::start().await;
+    server.route(
+        "GET",
+        "/api/info",
+        200,
+        r#"{"version":"2.0.18","pid":7,"urls":["http://127.0.0.1:49374"],"paths":{}}"#,
+    );
+    let client = v2_wire_client(&server);
+
+    client.readiness_probe().await.unwrap();
+
+    let requests = wired_requests(&server);
+    assert_eq!(requests.len(), 1, "one lightweight request only: {requests:?}");
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/api/info");
+}
+
 /// The V2 list envelope: entries expose the directory in `location.directory`
 /// (not V1's top-level field) and the cursor in the body. The follow-up loop
 /// walks `cursor.next` to the first empty page, because the server emits `next`
