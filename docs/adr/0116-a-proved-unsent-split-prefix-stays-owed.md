@@ -9,6 +9,11 @@
 > (`owe_rate_limited_write_parked`) and `release_card_write`, so a claim over a
 > card that may still show a typed answer is owed but not delivered until the
 > answer resolves.
+>
+> **Amended by ADR-0144**: decision 2's plain-slice claim requires
+> `rendered.is_empty()` as well as a terminal state, so a terminal body carrying
+> a live Permission/Question block is never queued; only a tail-less body is
+> claimable.
 
 ## Context
 

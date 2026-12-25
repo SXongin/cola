@@ -4,6 +4,9 @@
 > when its step ends; the pending request stays answerable on that card until it
 > resolves. **Amends ADR-0100's not-supersedable exception**: any terminal card
 > carrying a live request keeps its controls, not only `LostContact`.
+> **Amends ADR-0115/ADR-0116**: a terminal body rendering a live block is not
+> claimable by the keyless drain; the card keeps that answerable body until the
+> request resolves.
 
 ## Context
 
@@ -41,7 +44,18 @@ panel treatment; only the interaction block stays live.
   which is no longer its justification for keeping controls.
 - **The typed-answer freeze applies on terminal cards too.** A pending question
   with a typed box still guards the card from repaints, so ending a turn cannot
-  wipe a draft the user is typing.
+  wipe a draft the user is typing. Every ending write (turn finish, out-of-turn
+  endings, collect, yielded settle, stale-Ending marks) defers behind the open
+  typed box: the accumulator records the ending, marks `EndingWrite::Failed`
+  and suppresses the Completion Notice, and the answer's resolution rebuilds
+  and lands the full terminal body (error line, recovery action, footer,
+  change index) in its callback ack or the sweep's flush.
+- **A rate-limited terminal body carrying a live block is not queued.** ADR-0116
+  already makes "renders no live block" the claim predicate; a terminal body
+  that renders a pending Permission/Question now keeps its live controls and so
+  is never handed to the freeze-blind drain, which could resurrect resolved
+  controls or wipe a typed form. The card keeps the answerable body until the
+  request resolves.
 - **`step_ended` remains for tool panels.** A live tool call on an ended card
   still degrades to 「⚠️ 状态未知」; that is a separate fact from a pending
   interaction. The retirement prose renderer and 「已随运行结束失效」 line are
