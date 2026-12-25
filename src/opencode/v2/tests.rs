@@ -257,13 +257,18 @@ async fn list_sessions_unwraps_the_data_envelope_and_follows_the_body_cursor() {
     assert_eq!(request_at(&server, 0).path, "/api/session");
     assert_eq!(
         request_at(&server, 0).query,
-        "order=desc",
-        "the default query asks for newest-first order and no filters"
+        "limit=200&order=desc",
+        "the default query asks for the maximum page size and newest-first order, no filters"
     );
     assert_eq!(
         request_at(&server, 1).query_param("cursor").as_deref(),
         Some("c1"),
         "the follow-up sends the body cursor"
+    );
+    assert_eq!(
+        request_at(&server, 1).query_param("limit").as_deref(),
+        Some("200"),
+        "cursor pages repeat the explicit page size"
     );
     assert_eq!(
         request_at(&server, 1).query_param("order").as_deref(),
@@ -273,6 +278,10 @@ async fn list_sessions_unwraps_the_data_envelope_and_follows_the_body_cursor() {
     assert_eq!(
         request_at(&server, 2).query_param("cursor").as_deref(),
         Some("c2")
+    );
+    assert_eq!(
+        request_at(&server, 2).query_param("limit").as_deref(),
+        Some("200")
     );
 }
 
@@ -348,7 +357,7 @@ async fn list_sessions_encodes_structural_filters_and_repeats_them_on_cursor_pag
         .unwrap();
     assert_eq!(
         last_request(&child_server).query,
-        "parentID=ses_parent&order=desc",
+        "parentID=ses_parent&limit=200&order=desc",
         "a children query sends the parent id directly"
     );
 }
@@ -433,9 +442,9 @@ async fn list_sessions_limited_query_below_the_limit_terminates_untruncated() {
     );
 }
 
-/// Issue #1392: hitting `MAX_SESSION_PAGES` with a next cursor still present
-/// is reported explicitly as a truncated list — exactly 100 requests, every
-/// fetched row kept.
+/// Issue #1392 / spec #1429: hitting `MAX_SESSION_PAGES` with a next cursor
+/// still present is reported explicitly as a truncated list — exactly 100
+/// requests, all 200 rows per page kept (the 20k-row stopgap cap).
 #[tokio::test]
 async fn list_sessions_reports_truncation_at_the_page_cap() {
     let server = TestHttpServer::start().await;
@@ -443,13 +452,18 @@ async fn list_sessions_reports_truncation_at_the_page_cap() {
     let counter = served.clone();
     server.route_dynamic("GET", "/api/session", move |_| {
         let page = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let rows: Vec<serde_json::Value> = (0..200)
+            .map(|row| {
+                serde_json::json!({
+                    "id": format!("ses_{page}_{row}"),
+                    "title": format!("page {page} row {row}"),
+                    "location": {"directory": "/work/cola"},
+                    "time": {"created": 1, "updated": 2},
+                })
+            })
+            .collect();
         let body = serde_json::json!({
-            "data": [{
-                "id": format!("ses_{page}"),
-                "title": format!("page {page}"),
-                "location": {"directory": "/work/cola"},
-                "time": {"created": 1, "updated": 2},
-            }],
+            "data": rows,
             "cursor": {"next": format!("c{page}")},
         })
         .to_string();
@@ -460,15 +474,55 @@ async fn list_sessions_reports_truncation_at_the_page_cap() {
     let list = client.list_sessions(SessionListQuery::default()).await.unwrap();
 
     assert!(list.truncated, "a next cursor after the page cap means truncated");
-    assert_eq!(list.sessions.len(), 100, "every fetched row is returned");
-    assert_eq!(list.sessions.first().unwrap().id, "ses_1");
-    assert_eq!(list.sessions.last().unwrap().id, "ses_100");
     assert_eq!(
-        wired_requests(&server).len(),
+        list.sessions.len(),
+        20_000,
+        "every fetched row across 100 pages of 200 is returned"
+    );
+    assert_eq!(list.sessions.first().unwrap().id, "ses_1_0");
+    assert_eq!(list.sessions.last().unwrap().id, "ses_100_199");
+    let requests = wired_requests(&server);
+    assert_eq!(
+        requests.len(),
         100,
         "the follow stops at exactly MAX_SESSION_PAGES requests"
     );
-    assert_eq!(request_at(&server, 0).query, "order=desc");
+    assert_eq!(request_at(&server, 0).query, "limit=200&order=desc");
+    assert_eq!(
+        request_at(&server, 99).query,
+        "limit=200&order=desc&cursor=c99",
+        "every cursor page preserves limit=200 and the previous cursor"
+    );
+}
+
+/// A full 200-row page whose cursor has no `next` terminates untruncated —
+/// the stopgap page size itself is not a truncation signal.
+#[tokio::test]
+async fn list_sessions_terminating_page_with_rows_is_not_truncated() {
+    let server = TestHttpServer::start().await;
+    let rows: Vec<serde_json::Value> = (0..200)
+        .map(|row| {
+            serde_json::json!({
+                "id": format!("ses_{row}"),
+                "location": {"directory": "/work/cola"},
+                "time": {"created": 1, "updated": 2},
+            })
+        })
+        .collect();
+    server.route(
+        "GET",
+        "/api/session",
+        200,
+        serde_json::json!({"data": rows, "cursor": {}}).to_string(),
+    );
+    let client = v2_wire_client(&server);
+
+    let list = client.list_sessions(SessionListQuery::default()).await.unwrap();
+
+    assert!(!list.truncated, "no next cursor means the list is complete");
+    assert_eq!(list.sessions.len(), 200);
+    assert_eq!(wired_requests(&server).len(), 1);
+    assert_eq!(request_at(&server, 0).query, "limit=200&order=desc");
 }
 
 /// The V2 list read has no fallback: a missing route is a loud error, and a
