@@ -268,85 +268,16 @@ pub(crate) async fn resolve_blocks(
     // 2. The card handles: every card that rendered one of the blocks is
     //    edited from its cache. The clicked card's edit is the ack; any other
     //    card's edit is patched so its controls do not linger.
-    let deferred_ack = match origin {
-        Origin::Click { clicked: Some(_) } => {
-            Turn::take_deferred_ending_ack(cards, host.as_deref().unwrap_or(session_id)).await
-        }
-        _ => None,
-    };
-    let mut ack = None;
-    let mut patches: Vec<(String, serde_json::Value)> = Vec::new();
-    // Cards that already carry a mode line; their remaining blocks are removed
-    // without one (see `residue_edit`).
-    let mut stamped_cards: std::collections::HashSet<String> = std::collections::HashSet::new();
-    {
-        let mut handles = cards.card_handles.lock().await;
-        for id in ids {
-            match origin {
-                Origin::Click {
-                    clicked: Some(clicked_id),
-                } => {
-                    // The clicked card carried the block: its edited JSON is
-                    // the atomic callback ack (ADR-0038, rule 3).
-                    if let Some(card) =
-                        residue_edit(&mut handles, clicked_id, id, &residue, &mut stamped_cards)
-                    {
-                        ack = Some(restamped_header(card, post_resolution_header.as_ref()));
-                    }
-                    // The registered card is a different one (the block moved,
-                    // or the click landed on a stale copy): repaint it so its
-                    // controls do not linger.
-                    if let Some(registered) = handles.message_of(id).map(str::to_string)
-                        && registered != clicked_id
-                    {
-                        repaint_card(
-                            &mut handles,
-                            &registered,
-                            id,
-                            &residue,
-                            &mut stamped_cards,
-                            post_resolution_header.as_ref(),
-                            &mut patches,
-                        );
-                    }
-                }
-                // A callback with no card id: the ack is rebuilt from the
-                // accumulator, so no card may be patched behind it.
-                Origin::Click { clicked: None } => {}
-                // No callback (a command resolved the block): every card that
-                // still renders it is patched — the registered one and any
-                // older copy a re-host left behind. Only the registered card
-                // (the accumulator's current card) gets the header restamp:
-                // an older copy may belong to a previous turn, and wearing
-                // another turn's live header would be a lie.
-                Origin::Command => {
-                    for card_id in handles.cards_rendering(id) {
-                        let registered = handles.message_of(id) == Some(card_id.as_str());
-                        let header = if registered {
-                            post_resolution_header.as_ref()
-                        } else {
-                            None
-                        };
-                        repaint_card(
-                            &mut handles,
-                            &card_id,
-                            id,
-                            &residue,
-                            &mut stamped_cards,
-                            header,
-                            &mut patches,
-                        );
-                    }
-                }
-            }
-            handles.forget(id);
-        }
-    }
-    if let Some(full) = deferred_ack {
-        // A deferred terminal body lands whole in the callback ack once the
-        // typed box resolves (ADR-0144), not just the cached block edit.
-        ack = Some(full);
-    }
+    let session = host.as_deref().unwrap_or(session_id);
+    let (ack, patches) = settle_card_handles(
+        cards,
+        session,
+        &origin,
+        ids,
+        &residue,
+        post_resolution_header.as_ref(),
+    )
+    .await;
     // Which cards now carry the post-resolution header, so the render gate's
     // cache may claim it for the card it describes. The eager repaints above
     // must have landed — a failed PATCH leaves the old block showing and needs
@@ -393,6 +324,97 @@ pub(crate) async fn resolve_blocks(
         }
     }
     ack
+}
+
+/// Edit every cached card that rendered one of the resolved blocks (step 2 of
+/// [`resolve_blocks`]): the clicked card's edit becomes the callback ack, and
+/// other copies are patched. A deferred terminal ending lands whole after its
+/// typed box resolves, unless it is oversized — then `Split` drops the ack so
+/// the split-capable flush fallback lands the terminal continuation.
+async fn settle_card_handles(
+    cards: &CardsHandle,
+    session: &str,
+    origin: &Origin<'_>,
+    ids: &[String],
+    residue: &Residue<'_>,
+    post_resolution_header: Option<&(String, &'static str)>,
+) -> (Option<serde_json::Value>, Vec<(String, serde_json::Value)>) {
+    let deferred_ack = match origin {
+        Origin::Click { clicked: Some(_) } => {
+            crate::bridge::turn::Turn::take_deferred_ending_ack(cards, session).await
+        }
+        _ => None,
+    };
+    let mut ack = None;
+    let mut patches: Vec<(String, serde_json::Value)> = Vec::new();
+    // Cards that already carry a mode line; their remaining blocks are removed
+    // without one (see `residue_edit`).
+    let mut stamped_cards: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut handles = cards.card_handles.lock().await;
+        for id in ids {
+            match origin {
+                Origin::Click {
+                    clicked: Some(clicked_id),
+                } => {
+                    // The clicked card carried the block: its edited JSON is
+                    // the atomic callback ack (ADR-0038, rule 3).
+                    if let Some(card) =
+                        residue_edit(&mut handles, clicked_id, id, residue, &mut stamped_cards)
+                    {
+                        ack = Some(restamped_header(card, post_resolution_header));
+                    }
+                    // The registered card is a different one (the block moved,
+                    // or the click landed on a stale copy): repaint it so its
+                    // controls do not linger.
+                    if let Some(registered) = handles.message_of(id).map(str::to_string)
+                        && registered != *clicked_id
+                    {
+                        repaint_card(
+                            &mut handles,
+                            &registered,
+                            id,
+                            residue,
+                            &mut stamped_cards,
+                            post_resolution_header,
+                            &mut patches,
+                        );
+                    }
+                }
+                // A callback with no card id: the ack is rebuilt from the
+                // accumulator, so no card may be patched behind it.
+                Origin::Click { clicked: None } => {}
+                // No callback (a command resolved the block): every card that
+                // still renders it is patched — the registered one and any
+                // older copy a re-host left behind. Only the registered card
+                // (the accumulator's current card) gets the header restamp:
+                // an older copy may belong to a previous turn, and wearing
+                // another turn's live header would be a lie.
+                Origin::Command => {
+                    for card_id in handles.cards_rendering(id) {
+                        let registered = handles.message_of(id) == Some(card_id.as_str());
+                        let header = if registered { post_resolution_header } else { None };
+                        repaint_card(
+                            &mut handles,
+                            &card_id,
+                            id,
+                            residue,
+                            &mut stamped_cards,
+                            header,
+                            &mut patches,
+                        );
+                    }
+                }
+            }
+            handles.forget(id);
+        }
+    }
+    match deferred_ack {
+        Some(crate::bridge::turn::DeferredEndingAck::Card(full)) => ack = Some(full),
+        Some(crate::bridge::turn::DeferredEndingAck::Split) => ack = None,
+        None => {}
+    }
+    (ack, patches)
 }
 
 /// Restamp an edited card's header title and template from the accumulator's

@@ -20,6 +20,14 @@ use super::{InlineResidue, Turn, TurnPinSource, state};
 /// reservation only leaves the receipt at its default position.
 const RESERVATION_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// The ack result of a deferred terminal ending after its typed box resolves.
+pub(crate) enum DeferredEndingAck {
+    /// The full terminal body fits one card and rides the callback ack.
+    Card(serde_json::Value),
+    /// The body needs a split: drop the ack and let the normal flush land it.
+    Split,
+}
+
 impl Turn {
     /// Whether ANY card session still carries a block for `request_id` (the
     /// already-surfaced probe, ADR-0038).
@@ -509,20 +517,29 @@ impl Turn {
     }
 
     /// Once the last typed answer box on a deferred-ending card resolves,
-    /// rebuild the full terminal body from the accumulator so the error line,
-    /// recovery action, footer and change index land in the callback ack
-    /// (ADR-0144). `None` while another typed box is still open or no ending
-    /// was deferred.
+    /// probe the full terminal body from the accumulator (ADR-0144). `None`
+    /// while another typed box is open or no ending was deferred; `Split` when
+    /// the body exceeds the card budget so the caller drops the ack and lets
+    /// the split-capable flush land the terminal continuation, exactly like
+    /// [`Self::ack_card`] does for an oversized card.
     pub(crate) async fn take_deferred_ending_ack(
         cards: &CardsHandle,
         session_id: &str,
-    ) -> Option<serde_json::Value> {
+    ) -> Option<DeferredEndingAck> {
         let mut card = cards.card(session_id).await?;
         if !card.acc.has_deferred_ending() || card.acc.has_open_typed_answer() {
             return None;
         }
+        let (body, full) = {
+            let mut probe = card.acc.clone();
+            probe.build_card_with_split()
+        };
         card.acc.clear_ending_deferred();
-        Some(card.acc.build_card_unsplit().card)
+        Some(if full {
+            DeferredEndingAck::Split
+        } else {
+            DeferredEndingAck::Card(body)
+        })
     }
 
     /// The clicked card's updated JSON, built from a CLONE of the session's
