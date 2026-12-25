@@ -310,22 +310,26 @@ default_client = "ada"           # 哪个 Agent Client 处于活动状态（默�
   `app/resources/codex.exe` + 内置 `unified-computer-use` 插件元数据；否则回退
   到匹配的 Desktop 启动缓存 `runtime + .mcp.json`），并只为新建的 cola 线程
   规划一份脱敏的 `mcp_servers.cua_repl` 覆盖：command
-  `<runtime>/bin/node_repl.exe`，args `["--require-browser-access",
-  "--disable-sandbox"]`，活动 `CODEX_HOME` 与解析出的 bundle 作为
-  `CODEX_CLI_PATH`，再加上校验过的最小环境变量（`NODE_REPL_NODE_PATH`、
+  `<runtime>/bin/node_repl.exe`。当 runtime 同时带有 Desktop helper
+  （`<runtime>/bin/node_modules/@oai/sky/bin/windows/codex-computer-use.exe`）时，
+  args 为 `["--require-browser-access"]`，由 cola/companion 通过
+  `\\.\pipe\cola-cua-helper-<hash>` 托管该 helper（`SKY_CUA_NATIVE_PIPE=1`、
+  `SKY_CUA_NATIVE_PIPE_DIRECTORY=<pipe>`），保持 node_repl 默认沙箱开启并转发
+  请求与审批回调；如果 helper 布局缺失或上游变化，则回退到
+  `["--require-browser-access", "--disable-sandbox"]`，且只作用于 `cua_repl`。
+  覆盖还携带活动 `CODEX_HOME` 与解析出的 bundle 作为 `CODEX_CLI_PATH`，以及
+  校验过的最小环境变量（`NODE_REPL_NODE_PATH`、
   `NODE_REPL_NODE_MODULE_DIRS`、`NODE_REPL_TRUSTED_CODE_PATHS`、
   `NODE_REPL_TRUSTED_SERVICES`、`NODE_REPL_JS_BANNER`、
   `CUA_REPL_ENABLED_SURFACES=computer`、`NODE_REPL_UNTRUSTED_ENV_ALLOWLIST`、
   `NODE_REPL_LAZY_TRUSTED_WORKER=0`）。cola 绝不复制 Desktop 的启动前环境、
-  管道或线程级覆盖（`SKY_CUA_NATIVE_PIPE*`、`BROWSER_USE_ACCESS_*`、
-  `artifact_session`、`features.*`、`node_repl`、`codex_app`）；匹配缓存里
-  的模型可见说明字段可用时会使用，否则标记为仅安装包的最小回退。
-  `--disable-sandbox` 只作用于 `cua_repl` 这一个服务，使 helper 能自行启动
-  原生应用；Desktop 的 helper 管道方案未实现。当前范围仅 Windows，不包含
-  内置浏览器与 `artifact_session`；其他平台或 runtime 缺失/失效时该选项不会
-  阻塞聊天，诊断会点名检查过的路径。只有文件里显式写了它，`cola config show`
-  才会打印。在全新的 `CODEX_HOME` 上，helper 可能向
-  `$CODEX_HOME/config.toml` 写入标准的
+  管道或线程级覆盖（`BROWSER_USE_ACCESS_*`、`artifact_session`、`features.*`、
+  `node_repl`、`codex_app`）；匹配缓存里的模型可见说明字段可用时会使用，
+  否则标记为仅安装包的最小回退。`cola doctor` 会报告 `helper-host` 或
+  `legacy-disable-sandbox` 传输模式。当前范围仅 Windows，不包含内置浏览器与
+  `artifact_session`；其他平台或 runtime 缺失/失效时该选项不会阻塞聊天，
+  诊断会点名检查过的路径。只有文件里显式写了它，`cola config show` 才会打印。
+  在全新的 `CODEX_HOME` 上，helper 可能向 `$CODEX_HOME/config.toml` 写入标准的
   `notify = [<runtime>, "turn-ended"]` 条目。
 - **给其他客户端一个全放行默认值是 Codex 自己的配置，不是 cola 的事。** 如果
   你自己的 TUI/VSCode 线程也应默认全放行，请在守护进程所用 `$CODEX_HOME` 的
@@ -427,13 +431,20 @@ default_client = "ada"
   `/autoaccept` 保持 ADR-0121 的 `Ordinary` 范围：它会应答普通权限（包括
   `mcp_tool_call`），但绝不会自动批准 `Explicit` 请求（例如浏览器授权）。关闭
   `computer_use` 或接管线程都不会改动这些由服务器拥有的状态文件。
-- **`--disable-sandbox` 代价与 `notify` 副作用。** cola 只把 `--disable-sandbox`
-  传给 `cua_repl` 这一个 MCP 服务器，使 helper 能自行启动原生应用；它不会关闭
-  线程的 `sandbox` 或 `approval_policy`，在 Desktop helper 管道宿主实现前这是
-  一项显式取舍。在全新的 `CODEX_HOME` 上，helper 可能向
-  `$CODEX_HOME/config.toml` 添加标准的 `notify = [<runtime>, "turn-ended"]` 条目；
-  cola 记录并允许该副作用，绝不内置或下载 runtime。内置浏览器与
-  `artifact_session` 仍不在范围内，它们的行绝不会从 provisioning plan 推断。
+- **helper-host 传输、回退与 `notify` 副作用。** 存在 Desktop helper 时，
+  cola/companion 提供每用户命名的管道（`\\.\pipe\cola-cua-helper-<hash>`），
+  用 `--parent-pid`、`CODEX_CLI_PATH` 与 `SKY_ENABLE_AUDIO=1` 启动 helper，并转发
+  请求与审批回调（`requestComputerUseApproval`），因此 `cua_repl` 无需
+  `--disable-sandbox`。`cola doctor` 会指出当前 `helper-host` 模式或
+  `legacy-disable-sandbox` 回退。如果 helper 可执行文件或协议发生变化，cola
+  回退到只作用于 `cua_repl` 的 `--disable-sandbox`；它不会关闭线程的 `sandbox`
+  或 `approval_policy`。协议已针对 ChatGPT Desktop `26.1218.5643.0`
+  （`@oai/sky` `0.8.8`）验证；首版宿主尚未复刻 Desktop 针对物理 Escape 键的
+  回合中断标记（helper 以 130 退出时仍会让待处理请求失败）。在全新的
+  `CODEX_HOME` 上，helper 可能向 `$CODEX_HOME/config.toml` 添加标准的
+  `notify = [<runtime>, "turn-ended"]` 条目；cola 记录并允许该副作用，绝不内置
+  或下载 runtime。内置浏览器与 `artifact_session` 仍不在范围内，它们的行绝不会
+  从 provisioning plan 推断。
 - **真实 Windows 验收清单（#1466）。** 在已安装 ChatGPT Desktop 的 Windows
   主机上：启用 `computer_use = true`，新建一个 cola 线程，并确认 `cola doctor`
   给出解析到的 runtime/bundle 路径以及 `desktop-cache-rich` 或
@@ -980,9 +991,10 @@ Codex 客户端下 doctor 还会检查 `config.toml` 的 `mcp_servers.node_repl.
 与插件 `.mcp.json` 中引用的 command 路径；失效路径以警告报告，点名失效路径并
 给出修复建议（打开并重启一次 ChatGPT Desktop 以刷新 runtime/config/plugins）。
 当活动客户端是 Codex 时，`cola doctor` 还会报告 `Codex Computer Use` 行，给出
-解析到的 runtime/bundle 路径与版本、已启用/未启用/不受支持状态，以及模型可见
+解析到的 runtime/bundle 路径与版本、已启用/未启用/不受支持状态，模型可见
 说明来自匹配的 Desktop 缓存（`desktop-cache-rich`）还是仅安装包的最小回退
-（`package-only-minimal`）。未启用但存在 runtime 是信息项；已启用但路径
+（`package-only-minimal`），以及 Computer Use 传输模式（`helper-host` 或
+`legacy-disable-sandbox`）。未启用但存在 runtime 是信息项；已启用但路径
 缺失/失效是具名失败，包含检查过的路径以及修复/重装/重启 Desktop 的建议。在
 全新的 `CODEX_HOME` 上，helper 可能向 `config.toml` 添加
 `notify = [<runtime>, "turn-ended"]`；cola 既不内置也不下载 runtime 或插件，
