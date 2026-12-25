@@ -121,10 +121,23 @@ pub(crate) fn socket_tempdir() -> tempfile::TempDir {
         PathBuf::from("/var/tmp"),
     ]
     .into_iter()
-    .filter_map(|base| tempfile::Builder::new().prefix("cola").tempdir_in(base).ok())
+    .filter_map(|base| {
+        tempfile::Builder::new()
+            .prefix(FIXTURE_TEMP_PREFIX)
+            .tempdir_in(base)
+            .ok()
+    })
     .find(|root| socket_path_fits(root.path()))
     .expect("a temp base that keeps a codex fixture's control socket inside `sun_path`")
 }
+
+/// Prefix for the temporary roots that hold compiled or installed test
+/// fixtures. It must not contain `cola`: a test launched by cola inherits
+/// `COLA_COMPANION_SUPERVISOR`, and the companion's helper sweep treats marked
+/// processes whose executable path or argv0 contains `cola` as cola helpers,
+/// so a `cola-*` root lets an unrelated companion test SIGTERM a live proxy
+/// fixture (#1501).
+const FIXTURE_TEMP_PREFIX: &str = "fixture";
 
 /// The source of the test proxy, compiled once by [`proxy_helper`]. Kept as a
 /// real file (not a string literal) so it is reviewable; `include_str!` embeds
@@ -185,7 +198,7 @@ fn proxy_fixture_bases() -> Vec<PathBuf> {
 /// Compile the fixture under `base` and prove it can be executed there.
 fn build_proxy_fixture(base: &Path) -> std::result::Result<PathBuf, String> {
     let root = tempfile::Builder::new()
-        .prefix("cola-proxy")
+        .prefix(FIXTURE_TEMP_PREFIX)
         .tempdir_in(base)
         .map_err(|error| format!("no temp dir: {error}"))?;
     let source = root.path().join("proxy_fixture.rs");
