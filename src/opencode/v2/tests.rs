@@ -507,9 +507,9 @@ async fn list_sessions_limit_above_one_page_follows_the_cursor() {
     assert_eq!(requests[1].query, "limit=200&order=desc&cursor=c1");
 }
 
-/// Issue #1392: hitting `MAX_SESSION_PAGES` with a next cursor still present
-/// is reported explicitly as a truncated list — exactly 100 requests, all 200
-/// rows per page kept (the 20k-row stopgap cap).
+/// Issue #1392 / spec #1429: hitting `MAX_SESSION_PAGES` with a next cursor
+/// still present is reported explicitly as a truncated list — exactly 100
+/// requests, all 200 rows per page kept (the 20k-row stopgap cap).
 #[tokio::test]
 async fn list_sessions_reports_truncation_at_the_page_cap() {
     let server = TestHttpServer::start().await;
