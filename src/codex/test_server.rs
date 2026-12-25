@@ -69,6 +69,33 @@ pub(crate) fn sample_computer_use_plan() -> crate::codex::computer_use::Provisio
     build_plan(&provider, Path::new("C:/Users/test/.codex"))
 }
 
+/// A large MCP result as the live event delivers it and as Codex's rollout
+/// persistence stores it (issue #1495): the live rich image result, and the
+/// truncated text-preview wrapper that drops `_meta` and leaves the JSON
+/// serialization in one text block.
+pub(crate) fn large_mcp_result_fixture() -> (Value, Value) {
+    let live = json!({
+        "content": [
+            {
+                "type": "image",
+                "data": "A".repeat(70_000),
+                "mimeType": "image/jpeg",
+                "_meta": { "codex/imageDetail": "original" }
+            }
+        ],
+        "isError": false,
+        "_meta": { "codex/nodeReplExecutionDurationMs": 9114 }
+    });
+    let preview = json!({
+        "content": [{
+            "type": "text",
+            "text": "{\"content\":[{\"type\":\"image\",\"data\":\"AAAA…1127 chars truncated…AAAA\",\"mimeType\":\"image/jpeg\",\"_meta\":{\"codex/imageDetail\":\"original\"}}],\"isError\":false,\"_meta\":{\"codex/nodeReplExecutionDurationMs\":9114}}"
+        }],
+        "isError": false
+    });
+    (live, preview)
+}
+
 /// Quote one value for `sh` with single quotes, escaping an embedded quote as
 /// `'\''`. Test-only: a fixture path is interpolated into a fake binary's
 /// script, and a temp path containing an apostrophe must not make a test fail

@@ -510,7 +510,9 @@ impl ThreadProjection {
     /// are per-turn notifications that history does not carry. Each item's own
     /// start clock survives too: the page carries only the TURN's clock, and
     /// re-timing an already-rendered item would read as new content to the
-    /// card (see the loop below).
+    /// card (see the loop below). A completed MCP result this process already
+    /// projected also survives a persisted truncation preview of the same call
+    /// ([`preserve_live_mcp_result`], issue #1495).
     pub(crate) fn resync(&mut self, turns: &[Value], boundary_seq: u64) {
         // A resync rebuilds turns from history, which does not carry Thread
         // Settings. A dropped settings broadcast must not leave old values
@@ -539,6 +541,7 @@ impl ThreadProjection {
             // item it did not have.
             if let Some(previous) = previous {
                 item.started_at_ms = previous.started_at_ms.or(item.started_at_ms);
+                preserve_live_mcp_result(item, previous);
             }
         }
         // The replayed history is the authority on the turns it carries, at the
@@ -3063,6 +3066,75 @@ fn mcp_text(result: &Option<Value>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// A completed MCP item whose persisted history is Codex's lossy preview of
+/// the result keeps the live payload instead (issue #1495). Codex caps a
+/// persisted MCP result at 64 KiB by replacing its content with one text block
+/// holding the serialized result (truncated in the middle with a `…N chars
+/// truncated…` marker, or reworded as plain output), while the live
+/// `item/completed` the card already rendered carries the full rich result.
+/// Rebuilding that item from the preview would change its `ToolCall` revision
+/// and make the card treat already-rendered work as new content.
+fn preserve_live_mcp_result(item: &mut Item, previous: &Item) {
+    if !previous.completed {
+        return;
+    }
+    let ItemKind::Mcp {
+        result: Some(result), ..
+    } = &item.kind
+    else {
+        return;
+    };
+    let ItemKind::Mcp { result: Some(_), .. } = &previous.kind else {
+        return;
+    };
+    if !mcp_result_is_persisted_preview(result) {
+        return;
+    }
+    item.kind = previous.kind.clone();
+    item.completed = previous.completed;
+    item.completed_at_ms = previous.completed_at_ms;
+    item.started_seen = previous.started_seen;
+    item.pending = previous.pending.clone();
+}
+
+/// Whether an MCP `result` is Codex's persisted truncation preview rather than
+/// the live `CallToolResult`. The live event keeps `_meta` and structured
+/// content and reports its real content blocks; the persisted preview drops
+/// those fields and puts one text block first.
+fn mcp_result_is_persisted_preview(result: &Value) -> bool {
+    let Some(object) = result.as_object() else {
+        return false;
+    };
+    if object.contains_key("_meta") || object.contains_key("structuredContent") {
+        return false;
+    }
+    let Some(first) = object
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|content| content.first())
+    else {
+        return false;
+    };
+    if first.get("type").and_then(Value::as_str) != Some("text") {
+        return false;
+    }
+    let Some(text) = first.get("text").and_then(Value::as_str) else {
+        return false;
+    };
+    text.starts_with("Truncated tool output:") || has_chars_truncated_marker(text)
+}
+
+/// The marker Codex's `truncate_middle_chars` inserts into a persisted MCP
+/// preview: `…N chars truncated…`.
+fn has_chars_truncated_marker(text: &str) -> bool {
+    const SUFFIX: &str = " chars truncated…";
+    text.match_indices(SUFFIX).any(|(index, _)| {
+        let before = &text[..index];
+        let digits_start = before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        digits_start < before.len() && before[..digits_start].ends_with('…')
+    })
+}
+
 fn turn_error(turn: &Value) -> Option<String> {
     turn_error_value(turn.get("error"))
 }
@@ -5009,6 +5081,215 @@ mod tests {
         assert_eq!(
             after, before,
             "a resync must leave the projected call — clock included — identical"
+        );
+    }
+
+    /// A projection whose completed live MCP item rendered the full image
+    /// result, for the issue #1495 resync tests.
+    fn live_completed_mcp_projection(arguments: &Value, live_result: &Value) -> ThreadProjection {
+        let mut projection = ThreadProjection::new("thread-1");
+        replay(
+            &mut projection,
+            &[
+                json!({
+                    "method": "item/started",
+                    "params": {
+                        "threadId": "thread-1",
+                        "turnId": "turn-1",
+                        "startedAtMs": 1_700_000_000_500i64,
+                        "item": {
+                            "type": "mcpToolCall",
+                            "id": "item-mcp",
+                            "server": "cua_repl",
+                            "tool": "js",
+                            "status": "inProgress",
+                            "arguments": arguments,
+                            "result": null,
+                            "error": null
+                        }
+                    }
+                }),
+                json!({
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": "thread-1",
+                        "turnId": "turn-1",
+                        "completedAtMs": 1_700_000_000_700i64,
+                        "item": {
+                            "type": "mcpToolCall",
+                            "id": "item-mcp",
+                            "server": "cua_repl",
+                            "tool": "js",
+                            "status": "completed",
+                            "arguments": arguments,
+                            "result": live_result,
+                            "error": null
+                        }
+                    }
+                }),
+            ],
+        );
+        projection
+    }
+
+    /// One persisted turn carrying [`live_completed_mcp_projection`]'s item
+    /// with the given truncation preview result, in the requested turn state.
+    fn persisted_mcp_turn(status: &str, arguments: &Value, preview: &Value) -> Value {
+        json!([{
+            "id": "turn-1",
+            "status": status,
+            "startedAt": 1_700_000_000,
+            "completedAt": (status != "inProgress").then_some(1_700_000_001),
+            "error": null,
+            "items": [{
+                "type": "mcpToolCall",
+                "id": "item-mcp",
+                "server": "cua_repl",
+                "tool": "js",
+                "status": "completed",
+                "arguments": arguments,
+                "result": preview,
+                "error": null
+            }]
+        }])
+    }
+
+    /// Issue #1495: Codex's rollout persistence caps a large MCP result by
+    /// replacing it with one text preview block (the serialized result cut in
+    /// the middle). A resync that rebuilt a completed live image result from
+    /// that lossy history would change its ToolCall revision and make the card
+    /// treat already-rendered work as new content. The live completed result
+    /// must survive the resync unchanged.
+    #[test]
+    fn a_resync_keeps_a_completed_mcp_result_when_history_has_a_truncation_preview() {
+        let arguments = json!({ "code": "await sky.get_window_state()" });
+        let (live_result, preview) = crate::codex::test_server::large_mcp_result_fixture();
+        let mut projection = live_completed_mcp_projection(&arguments, &live_result);
+        let before = projected_tool(&projection, "item-mcp");
+        assert_eq!(
+            before.output.raw,
+            Some(live_result),
+            "the live result is what the card rendered"
+        );
+
+        let history = persisted_mcp_turn("completed", &arguments, &preview);
+        projection.resync(history.as_array().unwrap(), projection.feed_seq + 1);
+
+        let after = projected_tool(&projection, "item-mcp");
+        assert_eq!(
+            after, before,
+            "a persisted truncation preview must not rewrite the already-rendered MCP result"
+        );
+    }
+
+    /// The issue's long computer-use turn is still `inProgress` when the
+    /// detached/Lagged resync runs: an earlier tool call in that live turn is
+    /// already completed live, but history seeds every item of an in-progress
+    /// turn as not-yet-completed. The live completed result still wins over
+    /// the persisted preview and its completed state survives.
+    #[test]
+    fn a_resync_keeps_a_live_mcp_result_in_an_in_progress_turn() {
+        let arguments = json!({ "code": "await sky.get_window_state()" });
+        let (live_result, preview) = crate::codex::test_server::large_mcp_result_fixture();
+        let mut projection = live_completed_mcp_projection(&arguments, &live_result);
+        let before = projected_tool(&projection, "item-mcp");
+
+        let history = persisted_mcp_turn("inProgress", &arguments, &preview);
+        projection.resync(history.as_array().unwrap(), projection.feed_seq + 1);
+
+        let after = projected_tool(&projection, "item-mcp");
+        assert_eq!(
+            after, before,
+            "an in-progress turn's preview must not rewrite the live completed MCP result"
+        );
+        assert!(
+            !projection.transcript().truncated,
+            "the resync still completes while preserving the live result"
+        );
+
+        replay(
+            &mut projection,
+            &[json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "startedAtMs": 1_700_000_000_400i64,
+                    "item": {
+                        "type": "mcpToolCall",
+                        "id": "item-mcp",
+                        "server": "cua_repl",
+                        "tool": "js",
+                        "status": "inProgress",
+                        "arguments": arguments,
+                        "result": null,
+                        "error": null
+                    }
+                }
+            })],
+        );
+        assert_eq!(
+            projected_tool(&projection, "item-mcp"),
+            before,
+            "a late queued item/started must not downgrade the restored completed result"
+        );
+    }
+
+    /// Codex's persisted preview has two shapes: the serialized JSON result
+    /// truncated in the middle with a character marker, or a plain-output
+    /// preview headed `Truncated tool output:`.
+    #[test]
+    fn persisted_mcp_preview_detection_matches_both_codex_shapes() {
+        assert!(
+            mcp_result_is_persisted_preview(&json!({
+                "content": [{
+                    "type": "text",
+                    "text": "{\"content\":[{\"type\":\"image\",\"data\":\"AAAA…1127 chars truncated…AAAA\"}]}"
+                }],
+                "isError": false
+            })),
+            "the serialized middle-truncated preview is recognized"
+        );
+        assert!(
+            mcp_result_is_persisted_preview(&json!({
+                "content": [{ "type": "text", "text": "Truncated tool output:\nlarge output" }],
+                "isError": true
+            })),
+            "the plain-output preview is recognized"
+        );
+    }
+
+    /// A live result keeps its real blocks and `_meta`, so it must not be
+    /// mistaken for a persisted truncation preview even when its text happens
+    /// to mention the marker.
+    #[test]
+    fn a_live_mcp_result_is_not_a_persisted_preview() {
+        assert!(
+            !mcp_result_is_persisted_preview(&json!({
+                "content": [{
+                    "type": "text",
+                    "text": "…1127 chars truncated… mention inside real output"
+                }],
+                "_meta": { "codex/nodeReplExecutionDurationMs": 1 }
+            })),
+            "a live result carrying `_meta` is not a preview"
+        );
+        assert!(
+            !mcp_result_is_persisted_preview(&json!({
+                "content": [{ "type": "image", "data": "AAAA", "mimeType": "image/jpeg" }],
+                "isError": false
+            })),
+            "a live rich result with an image block is not a preview"
+        );
+        assert!(
+            !mcp_result_is_persisted_preview(&json!({
+                "content": [{
+                    "type": "text",
+                    "text": "…1127 chars truncated… mention inside real output"
+                }],
+                "structuredContent": { "count": 1 }
+            })),
+            "a live result carrying `structuredContent` is not a preview"
         );
     }
 
