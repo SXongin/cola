@@ -32,7 +32,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::codex::computer_use_host::{helper_path, helper_pipe_name};
+use crate::codex::computer_use_host::{
+    SUPPORTED_HELPER_VERSION, helper_package_version, helper_path, helper_pipe_name,
+};
 use crate::codex::diagnostics;
 use crate::codex::discovery::Environment;
 use crate::codex::installation::DesktopInstallation;
@@ -223,7 +225,7 @@ pub(crate) enum ProviderDiscovery {
 /// How `cua_repl` reaches Computer Use without disabling node_repl's sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HelperMode {
-    /// cola/companion hosts the Desktop helper over a deterministic named pipe.
+    /// The cola daemon hosts the Desktop helper over a deterministic named pipe.
     HelperHost,
     /// Legacy opt-in `--disable-sandbox` fallback when the helper is absent.
     LegacyDisableSandbox,
@@ -942,7 +944,7 @@ fn helper_mode_detail(plan: &ProvisioningPlan) -> String {
     let mode = plan.helper_mode.as_str();
     match plan.helper_mode {
         HelperMode::HelperHost => format!(
-            "Computer Use 传输模式 {mode}（named pipe `{}` 由 cola/companion 托管，helper `{}`，node_repl 沙箱保持启用）",
+            "Computer Use 传输模式 {mode}（named pipe `{}` 由 cola 托管，helper `{}`，node_repl 沙箱保持启用）",
             plan.helper_pipe.as_deref().unwrap_or(""),
             plan.provider
                 .helper_command
@@ -950,10 +952,20 @@ fn helper_mode_detail(plan: &ProvisioningPlan) -> String {
                 .map(|path| path.display().to_string())
                 .unwrap_or_default()
         ),
-        HelperMode::LegacyDisableSandbox => format!(
-            "Computer Use 传输模式 {mode}（未找到 helper `{}`，回退 `--disable-sandbox`，仅作用于 `cua_repl`）",
-            helper_path(&plan.provider.runtime_root).display()
-        ),
+        HelperMode::LegacyDisableSandbox => {
+            let helper = helper_path(&plan.provider.runtime_root);
+            let reason = if helper.is_file() {
+                let version =
+                    helper_package_version(&plan.provider.runtime_root).unwrap_or_else(|| "未知".to_string());
+                format!(
+                    "helper `{}` 的 `@oai/sky` 版本 {version} 未经探针验证（需要 {SUPPORTED_HELPER_VERSION}）",
+                    helper.display()
+                )
+            } else {
+                format!("未找到 helper `{}`", helper.display())
+            };
+            format!("Computer Use 传输模式 {mode}（{reason}，回退 `--disable-sandbox`，仅作用于 `cua_repl`）")
+        }
     }
 }
 

@@ -5214,6 +5214,13 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
         fn write_helper(runtime: &Path) -> PathBuf {
             let helper = crate::codex::computer_use_host::helper_path(runtime);
             write(&helper, "helper-fixture");
+            write(
+                &runtime.join("bin/node_modules/@oai/sky/package.json"),
+                &format!(
+                    r#"{{"version":"{}"}}"#,
+                    crate::codex::computer_use_host::SUPPORTED_HELPER_VERSION
+                ),
+            );
             helper
         }
 
@@ -6067,6 +6074,30 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
                 serde_json::json!(["--require-browser-access"])
             );
             assert!(!plan.config().to_string().contains("--disable-sandbox"));
+        }
+
+        #[test]
+        fn computer_use_helper_host_falls_back_when_the_helper_package_version_differs() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, runtime, bundle) = package(root.path());
+            let helper = write_helper(&runtime);
+            write(
+                &runtime.join("bin/node_modules/@oai/sky/package.json"),
+                r#"{"version":"0.9.0"}"#,
+            );
+            let desktop = desktop(location, &bundle);
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert!(helper.is_file(), "the helper path itself still exists");
+            assert!(
+                provider.helper_command.is_none(),
+                "an unprobed helper package version must not select helper-host mode"
+            );
+            let plan = build_plan(&provider, &home);
+            assert_eq!(plan.helper_mode, HelperMode::LegacyDisableSandbox);
+            assert_eq!(plan.args, vec!["--require-browser-access", "--disable-sandbox"]);
+            assert!(!plan.env.contains_key("SKY_CUA_NATIVE_PIPE"));
         }
 
         #[test]

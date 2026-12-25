@@ -105,8 +105,6 @@ pub(crate) async fn run(config: Option<&str>, interval: Duration) -> anyhow::Res
         std::process::id(),
         crate::version::display_version()
     );
-    #[cfg(windows)]
-    let cua_helper_host = crate::codex::computer_use_host::spawn();
     let interval = interval.max(Duration::from_secs(1));
     let mut memo = Memo::default();
     let mut shutdown = ShutdownSignals::new()?;
@@ -122,8 +120,6 @@ pub(crate) async fn run(config: Option<&str>, interval: Duration) -> anyhow::Res
         "companion supervisor stopping; stopping supervised cola/helpers and leaving the shared \
          Codex daemon running"
     );
-    #[cfg(windows)]
-    cua_helper_host.abort();
     stop_supervisor_owned_helpers(&layout);
     drop(lock);
     Ok(())
