@@ -460,6 +460,35 @@ pub(crate) struct FakeCodex {
     target: Option<std::path::PathBuf>,
 }
 
+/// Stage an executable script as a sibling file and atomically rename it into
+/// place through a short-lived shell process rather than opening the target in
+/// the multithreaded test process. A concurrent test's fork can inherit a
+/// parent write descriptor, and the inode stays open for writing even after an
+/// atomic rename, so a later exec sees `ETXTBSY` (#1512).
+#[cfg(unix)]
+fn write_executable(path: &Path, content: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "staged=\"$1.staged\"; cat > \"$staged\" && chmod 755 \"$staged\" && mv -f \"$staged\" \"$1\"",
+            "sh",
+        ])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start the executable writer");
+    let mut stdin = child.stdin.take().expect("writer stdin is piped");
+    stdin
+        .write_all(content.as_bytes())
+        .expect("write executable contents");
+    drop(stdin);
+    let status = child.wait().expect("wait for the executable writer");
+    assert!(status.success(), "executable writer failed: {status}");
+}
+
 #[cfg(unix)]
 impl FakeCodex {
     /// Write the fake CLI into `directory`. `real_socket` is what `daemon
@@ -472,8 +501,6 @@ impl FakeCodex {
         daemon_pid_record: Option<&Path>,
         managed_binary: &Path,
     ) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-
         let binary = directory.join("codex");
         let log = directory.join("fake-codex.log");
         let report = json!({
@@ -545,9 +572,7 @@ impl FakeCodex {
             socket = shell_single_quote(&control_socket.display().to_string()),
             report = shell_single_quote(&report),
         );
-        std::fs::write(&binary, script).expect("write the fake codex CLI");
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
-            .expect("make the fake codex CLI executable");
+        write_executable(&binary, &script);
         Self { binary, log, target }
     }
 
