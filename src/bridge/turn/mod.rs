@@ -2691,6 +2691,7 @@ impl Turn {
         let deferred = match cards.card(session_id).await {
             Some(mut card) if card.acc.awaits_typed_answer() => {
                 card.acc.set_ending_write(state::EndingWrite::Failed);
+                card.acc.mark_ending_deferred();
                 true
             }
             _ => false,

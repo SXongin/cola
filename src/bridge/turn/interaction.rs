@@ -508,6 +508,23 @@ impl Turn {
         }
     }
 
+    /// Once the last typed answer box on a deferred-ending card resolves,
+    /// rebuild the full terminal body from the accumulator so the error line,
+    /// recovery action, footer and change index land in the callback ack
+    /// (ADR-0144). `None` while another typed box is still open or no ending
+    /// was deferred.
+    pub(crate) async fn take_deferred_ending_ack(
+        cards: &CardsHandle,
+        session_id: &str,
+    ) -> Option<serde_json::Value> {
+        let mut card = cards.card(session_id).await?;
+        if !card.acc.has_deferred_ending() || card.acc.has_open_typed_answer() {
+            return None;
+        }
+        card.acc.clear_ending_deferred();
+        Some(card.acc.build_card_unsplit().card)
+    }
+
     /// The clicked card's updated JSON, built from a CLONE of the session's
     /// accumulator — a split probe that cannot advance the live `render_from`
     /// from inside a click handler (the flush owns that flow). `None` when the

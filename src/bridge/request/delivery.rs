@@ -268,6 +268,12 @@ pub(crate) async fn resolve_blocks(
     // 2. The card handles: every card that rendered one of the blocks is
     //    edited from its cache. The clicked card's edit is the ack; any other
     //    card's edit is patched so its controls do not linger.
+    let deferred_ack = match origin {
+        Origin::Click { clicked: Some(_) } => {
+            Turn::take_deferred_ending_ack(cards, host.as_deref().unwrap_or(session_id)).await
+        }
+        _ => None,
+    };
     let mut ack = None;
     let mut patches: Vec<(String, serde_json::Value)> = Vec::new();
     // Cards that already carry a mode line; their remaining blocks are removed
@@ -335,6 +341,11 @@ pub(crate) async fn resolve_blocks(
             }
             handles.forget(id);
         }
+    }
+    if let Some(full) = deferred_ack {
+        // A deferred terminal body lands whole in the callback ack once the
+        // typed box resolves (ADR-0144), not just the cached block edit.
+        ack = Some(full);
     }
     // Which cards now carry the post-resolution header, so the render gate's
     // cache may claim it for the card it describes. The eager repaints above

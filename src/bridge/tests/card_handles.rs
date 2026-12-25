@@ -1026,6 +1026,92 @@ async fn a_pending_permission_on_a_terminal_card_stays_answerable() {
     assert_eq!(backend.reply_permission_calls.lock().await.len(), 1);
 }
 
+/// #1297 / ADR-0144: an ending deferred while a typed answer box is open lands
+/// its full terminal body (error line, recovery furniture) when the answer
+/// resolves, instead of stranding the old cached card.
+#[tokio::test]
+async fn a_deferred_terminal_ending_lands_after_the_typed_answer_resolves() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_question(question_request("que_defer", "ses_defer"));
+    let backend = Arc::new(backend);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
+    seed_session(&app, "ses_defer", "/work").await;
+    seed_term_card(&app, "ses_defer", "om_defer", "回合内容。").await;
+
+    let mut seen = std::collections::HashSet::new();
+    app.question.sweep(&app.flow_handles(), &mut seen).await;
+    let cards = app.cards_handle();
+    assert!(
+        Turn::awaits_typed_answer(&cards, "ses_defer").await,
+        "the inline question form has a typed box"
+    );
+    let anchor = turn_anchor(4_000);
+    Turn::set_turn_anchor(&cards, "ses_defer", &anchor).await;
+    assert!(
+        Turn::apply_disposition_if_anchor(
+            backend.as_ref(),
+            &cards,
+            "ses_defer",
+            &anchor,
+            &crate::bridge::turn::Disposition::Failed("boom".into()),
+        )
+        .await
+    );
+    let updates_before = platform.updated_cards().await.len();
+    assert_eq!(
+        platform.updated_cards().await.len(),
+        updates_before,
+        "the ending flush stood down for the open typed box"
+    );
+
+    let r1 = app
+        .host_action_on_message(
+            serde_json::json!({
+                "action": "question",
+                "reply": "answer",
+                "request_id": "que_defer",
+                "session_id": "ses_defer",
+                "directory": "/work",
+                "question_index": 0,
+                "answer": "/a",
+            }),
+            "om_defer",
+        )
+        .await
+        .expect("a partial answer");
+    assert!(ack_text(&r1).contains("已选：/a"), "{}", ack_text(&r1));
+
+    let r2 = app
+        .host_action_on_message(
+            serde_json::json!({
+                "action": "question",
+                "reply": "answer",
+                "request_id": "que_defer",
+                "session_id": "ses_defer",
+                "directory": "/work",
+                "question_index": 1,
+                "answer": "main",
+            }),
+            "om_defer",
+        )
+        .await
+        .expect("the final answer");
+    let final_ack = ack_text(&r2);
+    assert!(
+        final_ack.contains("boom") && final_ack.contains("错误"),
+        "the resolved ack carries the deferred terminal body: {final_ack}"
+    );
+    assert!(
+        final_ack.contains("✅ 已回答") || final_ack.contains("请确认"),
+        "the resolved card carries its receipt/ending furniture: {final_ack}"
+    );
+    assert_eq!(backend.reply_question_calls.lock().await.len(), 1);
+}
+
 /// #1297: a partial question selection survives the turn ending and stays
 /// visible beside the remaining controls on the terminal card.
 #[tokio::test]

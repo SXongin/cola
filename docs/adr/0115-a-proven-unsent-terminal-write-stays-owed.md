@@ -10,6 +10,11 @@
 > **Amended by ADR-0116**: decision 3's "only the ENDING slice" is widened — a
 > split's finalized prefix renders no tail, so a typed frequency limit claims
 > it too; the claim's predicate is "renders no live block", not "terminal".
+>
+> **Amended by ADR-0144**: a terminal body that renders a live Permission or
+> Question block is not claimed by the keyless drain — the card keeps the
+> answerable live body until the request resolves, and the unlanded ending
+> suppresses its Completion Notice. Only a tail-less terminal body is claimed.
 
 ## Context
 

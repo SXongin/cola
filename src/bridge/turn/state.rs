@@ -1119,6 +1119,10 @@ pub(super) struct StreamAccumulator {
     /// The fate of the write carrying this flush's terminal slice (spec #602,
     /// ticket #607): what the Completion Notice reads.
     ending_write: EndingWrite,
+    /// Whether a terminal ending could not be flushed because an open typed
+    /// answer box had to keep its draft (ADR-0144). The answer's resolution
+    /// rebuilds and lands the full terminal body.
+    ending_deferred: bool,
     /// The card's streamed assistant text, in arrival order — the reply body.
     text: String,
     /// The card's streamed reasoning text, in arrival order.
@@ -2433,6 +2437,21 @@ impl StreamAccumulator {
     /// Record the terminal slice's write fate.
     pub(super) fn set_ending_write(&mut self, ending: EndingWrite) {
         self.ending_write = ending;
+    }
+
+    /// Mark a terminal ending deferred behind an open typed form (ADR-0144).
+    pub(super) fn mark_ending_deferred(&mut self) {
+        self.ending_deferred = true;
+    }
+
+    /// Whether the terminal ending is waiting for the typed form to resolve.
+    pub(super) fn has_deferred_ending(&self) -> bool {
+        self.ending_deferred
+    }
+
+    /// Clear the deferred-ending marker once its full body is rebuilt.
+    pub(super) fn clear_ending_deferred(&mut self) {
+        self.ending_deferred = false;
     }
 
     /// A waiting card's collect (ADR-0059, spec #405): only a card still in
