@@ -79,8 +79,8 @@ Used by `/wayfinder`. The **map** is a single issue with **child** issues as tic
 
 `.scratch/` is a **frozen archive** of the local-markdown era (before 2026-09-12). Do not create or edit files there.
 
-- The 22 in-flight tickets were migrated to issues #98–#119; each issue body back-links its `.scratch/` source file.
+- The 22 in-flight tickets were migrated to issues #98–#119 (now all closed); each issue body back-links its `.scratch/` source file.
 - The 26 resolved tickets and all specs stay in `.scratch/` as history.
-- Four in-flight specs remain there as design docs: `.scratch/architecture-deepening/spec.md`, `command-redesign/spec.md`, `supplement-message/spec.md`, `test-surface/spec.md`. Read them when working the related issues; new specs publish to GitHub.
+- Four specs from that era stay there as historical design records: `.scratch/architecture-deepening/spec.md`, `command-redesign/spec.md`, `supplement-message/spec.md`, `test-surface/spec.md`. Their migrated issues are closed; read them for context, and new specs publish to GitHub.
 - The old `Status:` lines are inert — the issue labels are authoritative.
 - The archive cites `AGENTS.md` pitfalls by their **pre-slug numbers**; `docs/adr/0084-pitfall-slugs.md` maps them.
