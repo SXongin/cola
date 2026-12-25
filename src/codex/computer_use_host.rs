@@ -516,6 +516,12 @@ impl HostState {
         }
     }
 
+    fn register_connection(&self) -> u64 {
+        let connection_id = self.next_connection_id.fetch_add(1, Ordering::SeqCst);
+        self.active_connections.fetch_add(1, Ordering::SeqCst);
+        connection_id
+    }
+
     fn resolve_approval(&self, message: &Value) -> bool {
         let Some(id) = message.get("id").and_then(Value::as_str) else {
             return false;
@@ -603,6 +609,7 @@ impl HelperChild {
     }
 
     fn kill(&self) {
+        self.alive.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.child.lock()
             && let Some(child) = guard.as_mut()
         {
@@ -699,7 +706,7 @@ async fn read_helper_stdout(stdout: tokio::process::ChildStdout, pending: Pendin
                     &pending,
                     &format!("computer-use helper emitted invalid JSON: {line}"),
                 );
-                break;
+                continue;
             }
         };
         let Some(id) = value.get("id").and_then(Value::as_u64) else {
@@ -758,12 +765,10 @@ where
     let _ = writer.shutdown().await;
 }
 
-async fn serve_stream<S>(stream: S, state: Arc<HostState>)
+async fn serve_connection<S>(stream: S, state: Arc<HostState>, connection_id: u64)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let connection_id = state.next_connection_id.fetch_add(1, Ordering::SeqCst);
-    state.active_connections.fetch_add(1, Ordering::SeqCst);
     let (mut reader, writer) = tokio::io::split(stream);
     let (sender, receiver) = mpsc::unbounded_channel();
     let writer_task = tokio::spawn(write_frames(writer, receiver));
@@ -873,17 +878,17 @@ async fn serve_pipe(pipe_name: &str, state: Arc<HostState>) -> std::io::Result<(
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let mut first = ServerOptions::new();
-    first.first_pipe_instance(true).max_instances(32);
+    first.first_pipe_instance(true);
     let mut server = first.create(pipe_name)?;
-    let mut options = ServerOptions::new();
-    options.max_instances(32);
+    let options = ServerOptions::new();
     loop {
         server.connect().await?;
         let connected = server;
         server = options.create(pipe_name)?;
+        let connection_id = state.register_connection();
         let state = state.clone();
         tokio::spawn(async move {
-            serve_stream(connected, state).await;
+            serve_connection(connected, state, connection_id).await;
         });
     }
 }
@@ -1133,7 +1138,10 @@ done
     }
 
     #[cfg(unix)]
-    async fn read_wire_frame(reader: &mut tokio::io::ReadHalf<tokio::io::DuplexStream>) -> Value {
+    async fn read_wire_frame<R>(reader: &mut R) -> Value
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
         use tokio::io::AsyncReadExt;
 
         let mut header = [0u8; 4];
@@ -1145,7 +1153,10 @@ done
     }
 
     #[cfg(unix)]
-    async fn write_wire_frame(writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>, value: &Value) {
+    async fn write_wire_frame<W>(writer: &mut W, value: &Value)
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
         use tokio::io::AsyncWriteExt;
 
         writer.write_all(&encode_frame(value)).await.expect("write frame");
@@ -1163,7 +1174,8 @@ done
         };
         let state = Arc::new(HostState::new(Box::new(move || Some(config.clone()))));
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let server_task = tokio::spawn(serve_stream(server, state));
+        let connection_id = state.register_connection();
+        let server_task = tokio::spawn(serve_connection(server, state, connection_id));
         let (mut reader, mut writer) = tokio::io::split(client);
 
         write_wire_frame(
@@ -1219,5 +1231,139 @@ done
         drop(reader);
         server_task.abort();
         let _ = server_task.await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires Windows ChatGPT Desktop Computer Use helper"]
+    async fn windows_named_pipe_relays_real_helper_requests_and_approval() {
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        async fn read_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Value {
+            use tokio::io::AsyncReadExt;
+
+            let mut header = [0u8; 4];
+            reader.read_exact(&mut header).await.expect("frame header");
+            let mut body = vec![0u8; u32::from_le_bytes(header) as usize];
+            reader.read_exact(&mut body).await.expect("frame body");
+            serde_json::from_slice(&body).expect("frame JSON")
+        }
+        async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, value: &Value) {
+            use tokio::io::AsyncWriteExt;
+
+            writer.write_all(&encode_frame(value)).await.expect("frame");
+            writer.flush().await.expect("flush");
+        }
+
+        let desktop = crate::codex::installation::detect_desktop();
+        let home = tempfile::tempdir().expect("temp home");
+        let environment =
+            crate::codex::discovery::Environment::at_home(home.path().to_path_buf()).with_desktop(desktop);
+        let config = helper_host_config_for_environment(
+            &environment,
+            crate::codex::computer_use::ComputerUsePlatform::Windows,
+        )
+        .expect("Desktop helper must be discoverable for the live probe");
+        let state = Arc::new(HostState::new(Box::new(move || Some(config.clone()))));
+        let pipe_name = format!(r"\\.\pipe\cola-cua-helper-probe-{}", std::process::id());
+        let server_pipe = pipe_name.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve_pipe(&server_pipe, state).await;
+        });
+        let mut client = None;
+        for _ in 0..50 {
+            match ClientOptions::new().open(&pipe_name) {
+                Ok(opened) => {
+                    client = Some(opened);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        let client = client.expect("connect to the local helper pipe");
+        let (mut reader, mut writer) = tokio::io::split(client);
+        let metadata = json!({"session_id": "live-probe", "turn_id": "turn-1"});
+
+        write_frame(
+            &mut writer,
+            &json!({
+                "id": 1,
+                "jsonrpc": "2.0",
+                "method": "request",
+                "params": {"codexTurnMetadata": metadata, "method": "list_apps", "params": {}}
+            }),
+        )
+        .await;
+        let apps = read_frame(&mut reader).await;
+        assert_eq!(apps["id"], 1, "{apps}");
+        assert!(
+            apps["result"].as_array().is_some_and(|apps| !apps.is_empty()),
+            "helper must return installed apps: {apps}"
+        );
+
+        write_frame(
+            &mut writer,
+            &json!({
+                "id": 2,
+                "jsonrpc": "2.0",
+                "method": "request",
+                "params": {"codexTurnMetadata": metadata, "method": "list_windows", "params": {}}
+            }),
+        )
+        .await;
+        let windows = read_frame(&mut reader).await;
+        assert_eq!(windows["id"], 2, "{windows}");
+        if let Some(window) = windows["result"].as_array().and_then(|windows| windows.first()) {
+            write_frame(
+                &mut writer,
+                &json!({
+                    "id": 3,
+                    "jsonrpc": "2.0",
+                    "method": "request",
+                    "params": {
+                        "codexTurnMetadata": metadata,
+                        "method": "get_window_state",
+                        "params": {
+                            "window": {"app": window["app"], "id": window["id"]},
+                            "include_screenshot": false,
+                            "include_text": true
+                        }
+                    }
+                }),
+            )
+            .await;
+            let mut saw_approval = false;
+            let result = loop {
+                let message = read_frame(&mut reader).await;
+                if message.get("method").and_then(Value::as_str) == Some("requestComputerUseApproval") {
+                    saw_approval = true;
+                    write_frame(
+                        &mut writer,
+                        &json!({
+                            "id": message["id"],
+                            "jsonrpc": "2.0",
+                            "result": {"action": "accept", "_meta": {"persist": "session"}}
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
+                break message;
+            };
+            assert!(
+                saw_approval,
+                "helper app state must round-trip approval: {result}"
+            );
+            assert_eq!(result["id"], 3, "{result}");
+            assert!(
+                result.get("error").is_none(),
+                "approved app state failed: {result}"
+            );
+        }
+
+        drop(writer);
+        drop(reader);
+        server.abort();
+        let _ = server.await;
     }
 }
