@@ -409,14 +409,15 @@ default_client = "ada"           # which Agent Client is active (default: "defau
   `unified-computer-use` plugin metadata first, then a matching
   Desktop-launched cache `runtime + .mcp.json`) and plans a sanitized
   `mcp_servers.cua_repl` override for newly created cola threads only: command
-  `<runtime>/bin/node_repl.exe`. When the runtime also ships the Desktop helper
-  (`<runtime>/bin/node_modules/@oai/sky/bin/windows/codex-computer-use.exe`),
-  args are `["--require-browser-access"]` and cola/companion hosts that helper
-  over `\\.\pipe\cola-cua-helper-<hash>` (`SKY_CUA_NATIVE_PIPE=1`,
-  `SKY_CUA_NATIVE_PIPE_DIRECTORY=<pipe>`), keeping node_repl's default sandbox
-  while relaying requests and approval callbacks. If the helper layout is
-  absent or changes, the plan falls back to `["--require-browser-access",
-  "--disable-sandbox"]`, scoped only to `cua_repl`. The plan also carries the
+  `<runtime>/bin/node_repl.exe`. When the runtime also ships the probed Desktop
+  helper (`<runtime>/bin/node_modules/@oai/sky/bin/windows/codex-computer-use.exe`
+  with `@oai/sky` `0.8.8`), args are `["--require-browser-access"]` and cola
+  hosts that helper over `\\.\pipe\cola-cua-helper-<hash>`
+  (`SKY_CUA_NATIVE_PIPE=1`, `SKY_CUA_NATIVE_PIPE_DIRECTORY=<pipe>`), keeping
+  node_repl's default sandbox while relaying requests and approval callbacks.
+  If the helper layout is absent or its package version differs, the plan
+  falls back to `["--require-browser-access", "--disable-sandbox"]`, scoped
+  only to `cua_repl`. The plan also carries the
   active `CODEX_HOME` and the resolved bundle as `CODEX_CLI_PATH`, plus the
   validated minimal env (`NODE_REPL_NODE_PATH`,
   `NODE_REPL_NODE_MODULE_DIRS`, `NODE_REPL_TRUSTED_CODE_PATHS`,
@@ -551,21 +552,20 @@ the previous override layer rather than merging.
   authorization. Disabling `computer_use` or adopting a thread does not edit
   these server-owned state files.
 - **Helper-host transport, fallback, and `notify` side effect.** With the
-  Desktop helper present, cola/companion serves a per-user named pipe
+  probed Desktop helper present, cola serves a per-user named pipe
   (`\\.\pipe\cola-cua-helper-<hash>`), spawns the helper with `--parent-pid`,
   `CODEX_CLI_PATH` and `SKY_ENABLE_AUDIO=1`, and relays requests and approval
   callbacks (`requestComputerUseApproval`) so `cua_repl` runs without
   `--disable-sandbox`. `cola doctor` names the active `helper-host` mode or
-  the `legacy-disable-sandbox` fallback. If the helper executable or its
-  protocol changes, cola falls back to `--disable-sandbox` scoped only to
-  `cua_repl`; it does not disable the thread's `sandbox` or `approval_policy`.
-  The protocol was verified against ChatGPT Desktop `26.1218.5643.0`
-  (`@oai/sky` `0.8.8`); the helper path is the compatibility gate, so a future
-  Desktop layout change falls back to `legacy-disable-sandbox`, while a
-  same-path protocol change is not auto-detected and must be re-probed.
-  Desktop's per-turn interrupt marker for the physical Escape key is not
-  mirrored by the host in this first iteration (helper exit 130 still fails the
-  pending request). On a fresh `CODEX_HOME` the helper may
+  the `legacy-disable-sandbox` fallback. If the helper executable is absent or
+  its `@oai/sky` package version is not the probed `0.8.8`, cola falls back to
+  `--disable-sandbox` scoped only to `cua_repl`; it does not disable the
+  thread's `sandbox` or `approval_policy`. The protocol was verified against
+  ChatGPT Desktop `26.1218.5643.0` (`@oai/sky` `0.8.8`); a future Desktop
+  helper version falls back until re-probed. Desktop's per-turn interrupt
+  marker for the physical Escape key is not mirrored by the host in this first
+  iteration (helper exit 130 still fails the pending request). On a fresh
+  `CODEX_HOME` the helper may
   add the standard `notify = [<runtime>, "turn-ended"]` entry to
   `$CODEX_HOME/config.toml`; cola documents and allows that side effect and
   never vendors or downloads the runtime. The in-app browser and

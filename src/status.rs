@@ -4764,6 +4764,16 @@ generation = "v2"
         let helper = crate::codex::computer_use_host::helper_path(&runtime);
         std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
         std::fs::write(&helper, "fixture").unwrap();
+        let package = runtime.join("bin/node_modules/@oai/sky/package.json");
+        std::fs::create_dir_all(package.parent().unwrap()).unwrap();
+        std::fs::write(
+            &package,
+            format!(
+                r#"{{"version":"{}"}}"#,
+                crate::codex::computer_use_host::SUPPORTED_HELPER_VERSION
+            ),
+        )
+        .unwrap();
 
         let checks = codex_diagnostic_checks(Some(&active), Some(&environment), ComputerUsePlatform::Windows);
         let check = checks

@@ -1,11 +1,12 @@
 //! Windows Computer Use helper host (#1469, spec #1466).
 //!
-//! Cola and the companion supervisor keep a deterministic local named pipe
-//! that `node_repl` connects to through `SKY_CUA_NATIVE_PIPE=1`. The host
-//! spawns Desktop's `codex-computer-use.exe` over stdio and relays requests
-//! and approval callbacks, so `cua_repl` no longer needs `--disable-sandbox`.
-//! The protocol is Desktop-internal; when the helper layout is absent the
-//! provisioning plan falls back to the legacy `--disable-sandbox` mode.
+//! The cola daemon keeps a deterministic local named pipe that `node_repl`
+//! connects to through `SKY_CUA_NATIVE_PIPE=1`. The host spawns Desktop's
+//! `codex-computer-use.exe` over stdio and relays requests and approval
+//! callbacks, so `cua_repl` no longer needs `--disable-sandbox`. The protocol
+//! is Desktop-internal and verified against `@oai/sky` 0.8.8; when the helper
+//! is absent or reports another package version, the provisioning plan falls
+//! back to the legacy `--disable-sandbox` mode.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -16,10 +17,13 @@ use serde_json::{Map, Value, json};
 
 /// Prefix of cola's per-user Computer Use helper pipe.
 pub(crate) const HELPER_PIPE_PREFIX: &str = r"\\.\pipe\cola-cua-helper-";
+/// The probed `@oai/sky` helper package version this host understands.
+pub(crate) const SUPPORTED_HELPER_VERSION: &str = "0.8.8";
 const HELPER_RELATIVE_DIR: &str = "bin/node_modules/@oai/sky/bin/windows";
+const HELPER_PACKAGE: &str = "bin/node_modules/@oai/sky/package.json";
 
-/// Deterministic per-user pipe path: cola and the companion supervisor derive
-/// the same name, and only one process binds the first instance at a time.
+/// Deterministic per-user pipe path: cola derives the name identically across
+/// restarts, and only one cola process binds the first instance at a time.
 pub(crate) fn helper_pipe_name() -> String {
     helper_pipe_name_for(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
 }
@@ -50,10 +54,21 @@ pub(crate) fn helper_path(runtime_root: &Path) -> PathBuf {
     runtime_root.join(HELPER_RELATIVE_DIR).join(name)
 }
 
-/// The helper executable when the installed runtime contains it.
+/// The `@oai/sky` package version shipped beside the helper.
+pub(crate) fn helper_package_version(runtime_root: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(runtime_root.join(HELPER_PACKAGE)).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    value.get("version").and_then(Value::as_str).map(str::to_string)
+}
+
+/// The helper executable when the runtime contains it at the probed package
+/// version; a different version keeps the legacy fallback until re-probed.
 pub(crate) fn existing_helper(runtime_root: &Path) -> Option<PathBuf> {
     let path = helper_path(runtime_root);
-    path.is_file().then_some(path)
+    if !path.is_file() {
+        return None;
+    }
+    (helper_package_version(runtime_root).as_deref() == Some(SUPPORTED_HELPER_VERSION)).then_some(path)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -893,9 +908,9 @@ async fn serve_pipe(pipe_name: &str, state: Arc<HostState>) -> std::io::Result<(
     }
 }
 
-/// Run the Windows helper-pipe service for the life of the process. A second
-/// cola/companion process that finds the pipe already owned retries quietly so
-/// it can take over when the owner exits.
+/// Run the Windows helper-pipe service for the life of the cola daemon. A
+/// second cola process that finds the pipe already owned retries quietly so it
+/// can take over when the owner exits.
 #[cfg(windows)]
 pub(crate) fn spawn() -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move { run_forever(helper_pipe_name(), resolve_helper_host_config).await })

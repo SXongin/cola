@@ -310,12 +310,12 @@ default_client = "ada"           # 哪个 Agent Client 处于活动状态（默�
   `app/resources/codex.exe` + 内置 `unified-computer-use` 插件元数据；否则回退
   到匹配的 Desktop 启动缓存 `runtime + .mcp.json`），并只为新建的 cola 线程
   规划一份脱敏的 `mcp_servers.cua_repl` 覆盖：command
-  `<runtime>/bin/node_repl.exe`。当 runtime 同时带有 Desktop helper
-  （`<runtime>/bin/node_modules/@oai/sky/bin/windows/codex-computer-use.exe`）时，
-  args 为 `["--require-browser-access"]`，由 cola/companion 通过
-  `\\.\pipe\cola-cua-helper-<hash>` 托管该 helper（`SKY_CUA_NATIVE_PIPE=1`、
+  `<runtime>/bin/node_repl.exe`。当 runtime 同时带有已验证的 Desktop helper
+  （`<runtime>/bin/node_modules/@oai/sky/bin/windows/codex-computer-use.exe`，
+  `@oai/sky` 版本 `0.8.8`）时，args 为 `["--require-browser-access"]`，由 cola
+  通过 `\\.\pipe\cola-cua-helper-<hash>` 托管该 helper（`SKY_CUA_NATIVE_PIPE=1`、
   `SKY_CUA_NATIVE_PIPE_DIRECTORY=<pipe>`），保持 node_repl 默认沙箱开启并转发
-  请求与审批回调；如果 helper 布局缺失或上游变化，则回退到
+  请求与审批回调；如果 helper 布局缺失或包版本不是探针验证过的版本，则回退到
   `["--require-browser-access", "--disable-sandbox"]`，且只作用于 `cua_repl`。
   覆盖还携带活动 `CODEX_HOME` 与解析出的 bundle 作为 `CODEX_CLI_PATH`，以及
   校验过的最小环境变量（`NODE_REPL_NODE_PATH`、
@@ -431,18 +431,17 @@ default_client = "ada"
   `/autoaccept` 保持 ADR-0121 的 `Ordinary` 范围：它会应答普通权限（包括
   `mcp_tool_call`），但绝不会自动批准 `Explicit` 请求（例如浏览器授权）。关闭
   `computer_use` 或接管线程都不会改动这些由服务器拥有的状态文件。
-- **helper-host 传输、回退与 `notify` 副作用。** 存在 Desktop helper 时，
-  cola/companion 提供每用户命名的管道（`\\.\pipe\cola-cua-helper-<hash>`），
-  用 `--parent-pid`、`CODEX_CLI_PATH` 与 `SKY_ENABLE_AUDIO=1` 启动 helper，并转发
+- **helper-host 传输、回退与 `notify` 副作用。** 存在已验证的 Desktop helper 时，
+  cola 提供每用户命名的管道（`\\.\pipe\cola-cua-helper-<hash>`），用
+  `--parent-pid`、`CODEX_CLI_PATH` 与 `SKY_ENABLE_AUDIO=1` 启动 helper，并转发
   请求与审批回调（`requestComputerUseApproval`），因此 `cua_repl` 无需
   `--disable-sandbox`。`cola doctor` 会指出当前 `helper-host` 模式或
-  `legacy-disable-sandbox` 回退。如果 helper 可执行文件或协议发生变化，cola
-  回退到只作用于 `cua_repl` 的 `--disable-sandbox`；它不会关闭线程的 `sandbox`
-  或 `approval_policy`。协议已针对 ChatGPT Desktop `26.1218.5643.0`
-  （`@oai/sky` `0.8.8`）验证；helper 路径是兼容门槛，未来 Desktop 布局变化会
-  回退到 `legacy-disable-sandbox`，同路径下的协议变化不会自动检测，需要重新
-  探针。首版宿主尚未复刻 Desktop 针对物理 Escape 键的回合中断标记（helper
-  以 130 退出时仍会让待处理请求失败）。在全新的
+  `legacy-disable-sandbox` 回退。如果 helper 可执行文件缺失，或其 `@oai/sky`
+  包版本不是已验证的 `0.8.8`，cola 回退到只作用于 `cua_repl` 的
+  `--disable-sandbox`；它不会关闭线程的 `sandbox` 或 `approval_policy`。
+  协议已针对 ChatGPT Desktop `26.1218.5643.0`（`@oai/sky` `0.8.8`）验证；未来的
+  Desktop helper 版本在重新探针前都会回退。首版宿主尚未复刻 Desktop 针对物理
+  Escape 键的回合中断标记（helper 以 130 退出时仍会让待处理请求失败）。在全新的
   `CODEX_HOME` 上，helper 可能向 `$CODEX_HOME/config.toml` 添加标准的
   `notify = [<runtime>, "turn-ended"]` 条目；cola 记录并允许该副作用，绝不内置
   或下载 runtime。内置浏览器与 `artifact_session` 仍不在范围内，它们的行绝不会
