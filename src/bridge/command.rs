@@ -5234,9 +5234,10 @@ mod tests {
     #[test]
     fn normalize_directory_expands_tilde() {
         let home = dirs::home_dir().unwrap();
+        let canonical_home = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
         let sub = normalize_directory("~/.cola");
         assert!(
-            sub.starts_with(&home),
+            sub.starts_with(&home) || sub.starts_with(&canonical_home),
             "~/.cola must expand under home: {}",
             sub.display()
         );
@@ -5245,11 +5246,7 @@ mod tests {
         // which can normalize the home spelling (\\?\ prefix on Windows), so
         // compare against the canonicalized home.
         let home_only = normalize_directory("~");
-        assert_eq!(
-            home_only,
-            std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone()),
-            "bare ~ must resolve to home"
-        );
+        assert_eq!(home_only, canonical_home, "bare ~ must resolve to home");
     }
 
     #[test]
