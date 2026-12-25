@@ -7,7 +7,7 @@ Dispatch `verifier` (`opencode-go/hy4-flash#high`) instead of driving `#verify-c
 
 ## 1. Choose the feature recipes
 
-Read `.agents/skills/verify-cola/features/README.md` and its Features list (`cli-diagnostics`, `cli-config`, `cli-completions`, `feishu-setup-claim`, `feishu-turn-card`). Pick the feature(s) whose user-facing behavior this change touches, using `git merge-base main HEAD` + `git diff --stat "$BASE"` plus `git status --short` for uncommitted work, and the caller's description of the requirement when given. An explicit feature ID in the invocation selects that feature instead. If no feature can be mapped confidently, list the current IDs and stop; do not guess or run every feature by default.
+Read `.agents/skills/verify-cola/features/README.md` and its Features list (`cli-diagnostics`, `cli-config`, `cli-completions`, `feishu-setup-claim`, `feishu-turn-card`). Pick the feature(s) whose user-facing behavior this change touches, using `BASE=$(git merge-base main HEAD)` and `git diff --stat "$BASE"` plus `git status --short` for uncommitted work, and the caller's description of the requirement when given. An explicit feature ID in the invocation selects that feature instead. If no feature can be mapped confidently, list the current IDs and stop; do not guess or run every feature by default.
 
 ## 2. Dispatch
 
