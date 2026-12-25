@@ -1,5 +1,5 @@
 ---
-description: "Drives one cola verification recipe (Tier 1 or Tier 2) in an isolated context and returns compact evidence. Dispatched by /verify; never diagnoses or fixes code."
+description: "Drives one cola verification recipe (Tier 1 or Tier 2) in an isolated context and returns compact evidence. Dispatched by the `verify` skill; never diagnoses or fixes code."
 mode: subagent
 model: opencode-go/hy4-flash#high
 permissions:
