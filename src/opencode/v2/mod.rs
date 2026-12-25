@@ -4,8 +4,7 @@
 //! Attach detection (slice S3, [`super::generation`]) selects it for a `/api`
 //! server, and the capabilities landed slice by slice (S4a session reads, S4b
 //! transcript, S5 writes, S6 permissions/forms, S7 session-scoped switches).
-//! Every strategy method is implemented here — no "not implemented yet" arm
-//! remains.
+//! Every strategy method is implemented here — no "not implemented yet" arm remains.
 //!
 //! S4a is the session-level read surface: list/get/update/delete, and the run
 //! state (`session.active`) with the retry status derived from the newest
@@ -25,7 +24,8 @@
 //! Session creation (`POST /api/session`) is NOT here: both generations serve
 //! that request identically, so it lives on the generation-blind adapter
 //! (`OpenCodeBackend::create_session`). Compaction is here — the path is
-//! shared, but V2's body/response contract is not.
+//! shared, but V2's body/response contract is not. Session-list reads carry the
+//! #1429 stopgap: 200 rows per page, 100-page safety cap.
 
 mod notice;
 mod progress;
@@ -156,16 +156,16 @@ const JOB: &str = "/api/experimental/job";
 /// is a small list the render poll expects every 1.5 s, so 5 s is generous.
 const JOB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The page size every V2 session-list request asks for when the caller sets no
-/// smaller row cap — the endpoint's documented maximum. Without it the server
-/// defaults to 50 rows per page, which made a large store cost 100 sequential
-/// requests just to hit the safety cap (spec #1429).
+/// The page size every V2 session-list request asks for — the endpoint's
+/// documented maximum. Without it the server defaults to 50 rows per page,
+/// which made a large store cost 100 sequential requests just to hit the
+/// safety cap.
 const SESSION_PAGE_LIMIT: usize = 200;
 
 /// Hard stop for the body-cursor follow in [`V2Strategy::list_sessions`]: a
 /// misbehaving server must not spin the client forever. At
-/// [`SESSION_PAGE_LIMIT`] rows per page, 100 pages is 20k sessions — the #1429
-/// stopgap cap, far past any real store.
+/// [`SESSION_PAGE_LIMIT`] rows per page, 100 pages is 20k sessions — far past
+/// any real store.
 const MAX_SESSION_PAGES: usize = 100;
 
 /// Hard stop for the body-cursor follow in [`V2Strategy::transcript`], for the
@@ -219,6 +219,8 @@ pub(crate) struct V2Strategy {
 
 /// One session-list page URL: the structural query mapped onto V2's native
 /// filters, in a fixed parameter order, repeated unchanged on cursor pages.
+/// The wire page size is always [`SESSION_PAGE_LIMIT`]; a caller's smaller row
+/// cap is applied by the follow loop after the page arrives, not on the wire.
 fn session_list_url(
     http: &Transport,
     query: &SessionListQuery,
@@ -239,13 +241,7 @@ fn session_list_url(
         if let Some(directory) = &query.directory {
             pairs.append_pair("directory", directory);
         }
-        // The wire page is never larger than the endpoint maximum; a caller's
-        // row cap below that is also the page size, so a limited read does not
-        // over-fetch. Its truncation is still decided by the follow loop.
-        let page_limit = query
-            .limit
-            .map_or(SESSION_PAGE_LIMIT, |limit| limit.min(SESSION_PAGE_LIMIT));
-        pairs.append_pair("limit", &page_limit.to_string());
+        pairs.append_pair("limit", &SESSION_PAGE_LIMIT.to_string());
         pairs.append_pair("order", "desc");
         if let Some(cursor) = cursor {
             pairs.append_pair("cursor", cursor);
@@ -457,14 +453,13 @@ impl GenerationStrategy for V2Strategy {
     /// server, and attach detection already decided the generation.
     ///
     /// The structural query maps onto the server's native filters (`parentID`,
-    /// `directory`, `limit`, `order=desc`), repeated unchanged on cursor pages.
-    /// With no caller row cap, every page asks for [`SESSION_PAGE_LIMIT`] rows
-    /// (the endpoint maximum), so the 100-page safety cap covers 20k rows
-    /// (spec #1429 stopgap). Children stay in the returned set unless the query
-    /// asks for a parent relation — the child policy belongs to each caller
-    /// (ADR-0008). A limited read is reported as truncated when it kept exactly
-    /// `limit` rows, because the server emits `cursor.next` for every non-empty
-    /// page and more rows may exist beyond the cap (spec #1429).
+    /// `directory`, `order=desc`), repeated unchanged on cursor pages; every
+    /// page also asks for [`SESSION_PAGE_LIMIT`] rows. Children stay in the
+    /// returned set unless the query asks for a parent relation — the child
+    /// policy belongs to each caller (ADR-0008). A limited read is reported as
+    /// truncated when it kept exactly `limit` rows, because the server emits
+    /// `cursor.next` for every non-empty page and more rows may exist beyond
+    /// the cap.
     async fn list_sessions(&self, http: &Transport, query: SessionListQuery) -> Result<SessionList> {
         let mut sessions = Vec::new();
         let mut cursor: Option<String> = None;

@@ -333,11 +333,15 @@ async fn list_sessions_encodes_structural_filters_and_repeats_them_on_cursor_pag
     assert_eq!(requests.len(), 2, "the first page plus the terminating page");
     assert_eq!(
         requests[0].query,
-        "parentID=null&directory=%2Fwork%2Fcola&limit=5&order=desc"
+        "parentID=null&directory=%2Fwork%2Fcola&limit=200&order=desc"
     );
     assert_eq!(
         requests[1].query,
-        "parentID=null&directory=%2Fwork%2Fcola&limit=5&order=desc&cursor=c1"
+        "parentID=null&directory=%2Fwork%2Fcola&limit=200&order=desc&cursor=c1"
+    );
+    assert!(
+        list.sessions.len() < 5,
+        "the caller's row cap is applied after the full page arrives"
     );
 
     let child_server = TestHttpServer::start().await;
@@ -398,7 +402,11 @@ async fn list_sessions_limited_query_at_the_limit_is_truncated() {
         1,
         "the client stops as soon as the limit is met"
     );
-    assert_eq!(last_request(&server).query, "limit=2&order=desc");
+    assert_eq!(
+        last_request(&server).query,
+        "limit=200&order=desc",
+        "the wire page size stays 200 even when the caller caps below it"
+    );
 }
 
 /// A limited query that returns fewer rows than the limit and reaches the
@@ -442,9 +450,66 @@ async fn list_sessions_limited_query_below_the_limit_terminates_untruncated() {
     );
 }
 
-/// Issue #1392 / spec #1429: hitting `MAX_SESSION_PAGES` with a next cursor
-/// still present is reported explicitly as a truncated list — exactly 100
-/// requests, all 200 rows per page kept (the 20k-row stopgap cap).
+/// A caller cap above the 200-row wire page follows the cursor and enforces
+/// the cap locally; every request still asks for the endpoint maximum.
+#[tokio::test]
+async fn list_sessions_limit_above_one_page_follows_the_cursor() {
+    let server = TestHttpServer::start().await;
+    let first_page: Vec<serde_json::Value> = (0..200)
+        .map(|row| {
+            serde_json::json!({
+                "id": format!("ses_{row}"),
+                "location": {"directory": "/work/cola"},
+                "time": {"created": 1, "updated": 2},
+            })
+        })
+        .collect();
+    let second_page = serde_json::json!([{
+        "id": "ses_200",
+        "location": {"directory": "/work/cola"},
+        "time": {"created": 1, "updated": 1},
+    }]);
+    server.route_sequence(
+        "GET",
+        "/api/session",
+        vec![
+            MockResponse::json(
+                serde_json::json!({
+                    "data": first_page,
+                    "cursor": {"next": "c1"},
+                })
+                .to_string(),
+            ),
+            MockResponse::json(
+                serde_json::json!({
+                    "data": second_page,
+                    "cursor": {},
+                })
+                .to_string(),
+            ),
+        ],
+    );
+    let client = v2_wire_client(&server);
+
+    let list = client
+        .list_sessions(SessionListQuery {
+            limit: Some(201),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(list.sessions.len(), 201);
+    assert!(list.truncated, "keeping exactly the caller's limit is truncated");
+    let requests = wired_requests(&server);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].query, "limit=200&order=desc");
+    assert_eq!(requests[1].query, "limit=200&order=desc&cursor=c1");
+}
+
+/// Issue #1392: hitting `MAX_SESSION_PAGES` with a next cursor still present
+/// is reported explicitly as a truncated list — exactly 100 requests, all 200
+/// rows per page kept (the 20k-row stopgap cap).
 #[tokio::test]
 async fn list_sessions_reports_truncation_at_the_page_cap() {
     let server = TestHttpServer::start().await;
