@@ -2611,12 +2611,11 @@ async fn a_parked_stamp_patch_times_out_and_keeps_the_old_read_current() {
     );
 }
 
-/// `LostContact` is the one terminal card that still carries an ANSWERABLE
-/// Permission/Question (ADR-0120 §4: its run may be alive). `/card` must not
-/// replace it: the old card stays current with the block's prose and its
-/// control, and the posted read is marked TakenOver so it cannot look current.
-/// (Every other ending retires those controls to prose, so its block no longer
-/// protects it — the read replaces it, #1241.)
+/// A terminal card carrying an ANSWERABLE Permission/Question keeps its
+/// controls and stays current (ADR-0144). `/card` must not replace it: the old
+/// card stays current with its control, and the posted read is marked
+/// TakenOver so it cannot look current. A card with no live request is still
+/// replaced.
 #[tokio::test]
 async fn a_card_read_keeps_a_lost_contact_cards_live_block_current() {
     let _wd = test_work_dir();

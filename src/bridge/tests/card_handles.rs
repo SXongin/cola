@@ -117,6 +117,23 @@ async fn last_card_of(platform: &RecordingPlatform, message_id: &str) -> String 
         .unwrap_or_else(|| panic!("no update for {message_id}"))
 }
 
+/// Seed a live turn card that can host an inline interaction block (tests
+/// that only need the card state and identity).
+async fn seed_term_card(app: &Arc<App>, session_id: &str, message_id: &str, body: &str) {
+    let cards = app.cards_handle();
+    Turn::seed_card(&cards, session_id, Some(message_id)).await;
+    Turn::set_card_state(&cards, session_id, CardState::Streaming).await;
+    Turn::push_text(&cards, session_id, body).await;
+    Turn::set_reply_target(&cards, session_id, "msg_1").await;
+}
+
+/// Move a live card into its ending and flush it once.
+async fn end_card(app: &Arc<App>, session_id: &str, state: CardState) {
+    let cards = app.cards_handle();
+    Turn::set_card_state(&cards, session_id, state).await;
+    Turn::flush_card(&cards, session_id).await;
+}
+
 /// The click's ack card as a string.
 fn ack_text(result: &crate::bridge::handler::CardActionResult) -> String {
     result
@@ -394,8 +411,12 @@ async fn a_split_registers_the_continuation_card() {
         })
         .expect("a continuation card was sent");
     assert!(
-        continuation.contains("🔐 **权限请求**") && continuation.contains("已随运行结束失效"),
-        "the continuation carries the block (retired, since the step is over): {continuation}"
+        continuation.contains("🔐 **权限请求**") && continuation.contains("允许一次"),
+        "the continuation carries the still-pending block's controls: {continuation}"
+    );
+    assert!(
+        !continuation.contains("已随运行结束失效"),
+        "the pending permission is not retired: {continuation}"
     );
 
     // The turn is gone (a replaced/aborted turn): the sweep resolves the block
@@ -882,6 +903,172 @@ async fn rehost_preserves_a_questions_partial_answers() {
     assert_eq!(handles.live_count(), 0, "no orphaned live block after a resolve");
     assert_eq!(handles.cached_count(), 0);
     assert_eq!(backend.reply_question_calls.lock().await.len(), 1);
+}
+
+/// #1297: a pending question that outlives its turn keeps its controls on the
+/// terminal card and stays answerable through the request flow.
+#[tokio::test]
+async fn a_pending_question_on_a_terminal_card_stays_answerable() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_question(question_request("que_term", "ses_term"));
+    let backend = Arc::new(backend);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
+    seed_session(&app, "ses_term", "/work").await;
+    seed_term_card(&app, "ses_term", "om_term", "回合内容。").await;
+
+    let mut seen = std::collections::HashSet::new();
+    app.question.sweep(&app.flow_handles(), &mut seen).await;
+    end_card(&app, "ses_term", CardState::Done).await;
+    let card = last_card_of(&platform, "om_term").await;
+    assert!(
+        card.contains("\"action\":\"question\"") && card.contains("\"tag\":\"form\""),
+        "the Done card keeps the pending question's controls: {card}"
+    );
+    assert!(
+        !card.contains("已随运行结束失效"),
+        "a pending question is not retired: {card}"
+    );
+
+    let r1 = app
+        .host_action_on_message(
+            serde_json::json!({
+                "action": "question",
+                "reply": "answer",
+                "request_id": "que_term",
+                "session_id": "ses_term",
+                "directory": "/work",
+                "question_index": 0,
+                "answer": "/a",
+            }),
+            "om_term",
+        )
+        .await
+        .expect("a partial answer on the terminal card");
+    assert!(
+        ack_text(&r1).contains("已选：/a"),
+        "the terminal card still answers the question: {}",
+        ack_text(&r1)
+    );
+    let r2 = app
+        .host_action_on_message(
+            serde_json::json!({
+                "action": "question",
+                "reply": "answer",
+                "request_id": "que_term",
+                "session_id": "ses_term",
+                "directory": "/work",
+                "question_index": 1,
+                "answer": "main",
+            }),
+            "om_term",
+        )
+        .await
+        .expect("the final answer on the terminal card");
+    assert!(
+        ack_text(&r2).contains("✅ 已回答"),
+        "the final answer completes through the request flow: {}",
+        ack_text(&r2)
+    );
+    assert_eq!(backend.reply_question_calls.lock().await.len(), 1);
+}
+
+/// #1297: a pending permission stays answerable on its terminal card too.
+#[tokio::test]
+async fn a_pending_permission_on_a_terminal_card_stays_answerable() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permission(perm_request("per_term", "ses_perm", "ls -la"));
+    let backend = Arc::new(backend);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
+    seed_session(&app, "ses_perm", "/work").await;
+    seed_term_card(&app, "ses_perm", "om_perm", "回合内容。").await;
+
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+    end_card(&app, "ses_perm", CardState::Done).await;
+    let card = last_card_of(&platform, "om_perm").await;
+    assert!(
+        card.contains("\"action\":\"perm\"") && card.contains("允许一次"),
+        "the Done card keeps the pending permission's controls: {card}"
+    );
+    assert!(
+        !card.contains("已随运行结束失效"),
+        "a pending permission is not retired: {card}"
+    );
+
+    let result = app
+        .host_action_on_message(
+            serde_json::json!({
+                "action": "perm",
+                "reply": "once",
+                "session_id": "ses_perm",
+                "directory": "/work",
+                "request_id": "per_term",
+                "perm_label": "✅ 已允许一次",
+                "perm_color": "green",
+            }),
+            "om_perm",
+        )
+        .await
+        .expect("a permission click on the terminal card");
+    assert!(
+        ack_text(&result).contains("✅ 已允许一次"),
+        "the terminal permission card resolves through the request flow: {}",
+        ack_text(&result)
+    );
+    assert_eq!(backend.reply_permission_calls.lock().await.len(), 1);
+}
+
+/// #1297: a partial question selection survives the turn ending and stays
+/// visible beside the remaining controls on the terminal card.
+#[tokio::test]
+async fn a_terminal_card_keeps_a_questions_partial_selection() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_question(question_request("que_part", "ses_part"));
+    let backend = Arc::new(backend);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
+    seed_session(&app, "ses_part", "/work").await;
+    seed_term_card(&app, "ses_part", "om_part", "回合内容。").await;
+
+    let mut seen = std::collections::HashSet::new();
+    app.question.sweep(&app.flow_handles(), &mut seen).await;
+    app.host_action_on_message(
+        serde_json::json!({
+            "action": "question",
+            "reply": "answer",
+            "request_id": "que_part",
+            "session_id": "ses_part",
+            "directory": "/work",
+            "question_index": 0,
+            "answer": "/a",
+        }),
+        "om_part",
+    )
+    .await
+    .expect("a partial answer on the live card");
+    end_card(&app, "ses_part", CardState::Done).await;
+
+    let card = last_card_of(&platform, "om_part").await;
+    assert!(
+        card.contains("已选：/a"),
+        "the terminal card keeps the partial selection: {card}"
+    );
+    assert!(
+        card.contains("选分支") && card.contains("\"action\":\"question\""),
+        "the remaining question keeps its controls: {card}"
+    );
+    assert_eq!(backend.reply_question_calls.lock().await.len(), 0);
 }
 
 /// Two flushes racing a split (`flush_card` is called from the render poll,

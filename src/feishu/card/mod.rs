@@ -257,18 +257,13 @@ impl CardState {
         matches!(self, Self::Error | Self::Interrupted | Self::LostContact)
     }
 
-    /// Whether this ending retires its live permission/question controls
-    /// (ADR-0120 §4, #1241). The six states whose step is over — `Error`,
-    /// `Interrupted`, `Stopped`, `Done`, `FollowedUp`, `Unreceived` — render
-    /// those blocks as prose only, because the requests behind them died with
-    /// the step and a control would be an affordance that cannot work.
-    /// `LostContact` is the exception: cola lost sight of a run that may still
-    /// be alive, so an unanswered request may still be answerable and ADR-0100's
-    /// not-supersedable rule survives for exactly that ending. Deliberately NOT
-    /// `is_terminal()`, which also names the collected waiting/orphan states
-    /// (`Superseded`, `SwitchedAway`, `TakenOver`, `Idle`) that never host a
-    /// block.
-    pub(crate) fn retires_live_controls(&self) -> bool {
+    /// Whether this ending has a step that is over (`Error`, `Interrupted`,
+    /// `Stopped`, `Done`, `FollowedUp`, `Unreceived`). Used for live tool
+    /// panels, which degrade to 「⚠️ 状态未知」 on an ended step. A live
+    /// permission/question block does **not** retire: a still-pending request
+    /// stays answerable until it resolves (ADR-0144). Deliberately NOT
+    /// `is_terminal()`, which also names the collected/orphan states.
+    pub(crate) fn step_ended(&self) -> bool {
         matches!(
             self,
             Self::Error
@@ -278,21 +273,6 @@ impl CardState {
                 | Self::FollowedUp
                 | Self::Unreceived
         )
-    }
-
-    /// Whether this ending keeps its live permission/question controls
-    /// **answerable** — ADR-0120 §4's carve-out, and the only exception to
-    /// ADR-0100's not-supersedable rule: exactly `LostContact`. cola lost sight
-    /// of a run that may still be alive, so an unanswered request may still be
-    /// answered, and a card carrying one may neither be replaced nor superseded.
-    /// Every other ending's step is over, so the requests behind its blocks are
-    /// dead and were retired to prose ([`Self::retires_live_controls`], #1241):
-    /// such a card's stale request ids must not block a Wake completion or a
-    /// replacement, and its own Continue button still answers a click (a typed
-    /// `WrongState` toast, never silence). The live/waiting states are covered
-    /// by `CardSession::is_running`, so the gates read the two together.
-    pub(crate) fn keeps_live_controls(&self) -> bool {
-        matches!(self, Self::LostContact)
     }
 
     /// The reap's word in Session Sync's INFO line (ADR-0063): one match
@@ -1237,14 +1217,12 @@ mod tests {
         }
     }
 
-    /// ADR-0120 §4 (#1241): the six endings whose step is over retire a live
-    /// permission/question block's controls — the requests behind them died
-    /// with the step. `LostContact` is the one exception (its run may still be
-    /// alive and a request still answerable), and every live or waiting state
-    /// keeps its controls. This is deliberately not `is_terminal()`: the
-    /// collected/orphan terminals never host a block at all.
+    /// The six endings whose step is over are the tool-panel `step_ended`
+    /// states; a live permission/question is governed by `live_request_ids`
+    /// instead (ADR-0144). This is deliberately not `is_terminal()`: the
+    /// collected/orphan terminals never host a panel at all.
     #[test]
-    fn only_the_ended_step_retires_its_live_controls() {
+    fn the_ended_steps_are_the_six_step_over_states() {
         for state in [
             CardState::Error,
             CardState::Interrupted,
@@ -1253,7 +1231,7 @@ mod tests {
             CardState::FollowedUp,
             CardState::Unreceived,
         ] {
-            assert!(state.retires_live_controls(), "{state:?} ended its step");
+            assert!(state.step_ended(), "{state:?} ended its step");
         }
         for state in [
             CardState::LostContact,
@@ -1264,10 +1242,7 @@ mod tests {
             CardState::Waiting,
             CardState::Continued,
         ] {
-            assert!(
-                !state.retires_live_controls(),
-                "{state:?} may still have a live request"
-            );
+            assert!(!state.step_ended(), "{state:?} is not a step-over ending");
         }
     }
 

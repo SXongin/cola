@@ -241,10 +241,9 @@ async fn a_stale_lost_contact_card_is_refused_and_keeps_its_ending() {
     );
 }
 
-/// The Lost contact card keeps its controls (ADR-0120's one exception, #1241):
-/// a run cola cannot see may still be alive, so an unanswered permission stays
-/// answerable — it is NOT retired as it is on every other ending. The Continue
-/// button rides the same card.
+/// A live request keeps its controls on a terminal card (ADR-0144): an
+/// unanswered permission stays answerable on the LostContact card, and the
+/// Continue button rides the same card.
 #[tokio::test]
 async fn a_lost_contact_card_keeps_its_permission_controls() {
     let _wd = test_work_dir();

@@ -1,9 +1,7 @@
-//! A terminal card retires its live permission/question controls (ADR-0120 §4,
-//! #1241). These tests pin the bridge seam that retirement must not break: a
-//! click that races the ending still reaches the request it names and gets its
-//! typed result — never a silent drop. They drive the real render and click
-//! seams against the scripted Backend and assert external facts only: the
-//! rendered card and the Backend call.
+//! A pending permission/question stays answerable on a terminal card
+//! (ADR-0144). These tests pin the bridge seam: the ended card keeps its live
+//! controls, a click reaches the request it names, and the card stays current
+//! until the request resolves.
 
 use std::sync::Arc;
 
@@ -33,9 +31,8 @@ fn question_request(id: &str, session_id: &str) -> crate::backend::types::Questi
     }
 }
 
-/// A permission block on a card whose step has already ended renders prose only,
-/// and a click still replies to the request it names (the existing gate's
-/// racing-click answer).
+/// A permission block whose turn ends keeps its answerable controls on the
+/// card (ADR-0144), and a click still replies to the request it names.
 #[tokio::test]
 async fn a_permission_click_racing_a_terminal_ending_still_replies() {
     let _wd = test_work_dir();
@@ -58,21 +55,20 @@ async fn a_permission_click_racing_a_terminal_ending_still_replies() {
         "the live card hosts the permission block"
     );
     Turn::flush_card(&cards, "ses_test").await;
-    // The step ends while the request is still pending: the card retires the
-    // control it had already painted, but a click that was on screen must still
-    // answer the request.
+    // The step ends while the request is still pending: the card keeps the
+    // live controls so the request stays answerable.
     Turn::set_card_state(&cards, "ses_test", CardState::Error).await;
     let rendered = Turn::rendered_card(&cards, "ses_test")
         .await
         .expect("the card is still resident")
         .to_string();
     assert!(
-        rendered.contains("已随运行结束失效"),
-        "the ended card says the controls died with the step: {rendered}"
+        rendered.contains("\"action\":\"perm\""),
+        "the ended card keeps the permission control: {rendered}"
     );
     assert!(
-        !rendered.contains("\"action\":\"perm\""),
-        "the ended card renders no permission control: {rendered}"
+        !rendered.contains("已随运行结束失效"),
+        "a still-pending request is not retired: {rendered}"
     );
 
     let result = app
@@ -99,8 +95,8 @@ async fn a_permission_click_racing_a_terminal_ending_still_replies() {
     );
 }
 
-/// The same seam for a question: the ended card renders the question's prose
-/// with no form or input, and a racing click still submits the answer.
+/// The same seam for a question: the ended card keeps its form and input, and
+/// a click still submits the answer.
 #[tokio::test]
 async fn a_question_click_racing_a_terminal_ending_still_answers() {
     let _wd = test_work_dir();
@@ -134,12 +130,16 @@ async fn a_question_click_racing_a_terminal_ending_still_answers() {
         .expect("the card is still resident")
         .to_string();
     assert!(
-        rendered.contains("选择目录") && rendered.contains("已随运行结束失效"),
-        "the ended card keeps the dead request's prose: {rendered}"
+        rendered.contains("选择目录") && rendered.contains("\"tag\":\"form\""),
+        "the ended card keeps the pending question's controls: {rendered}"
     );
     assert!(
-        !rendered.contains("\"tag\":\"form\"") && !rendered.contains("\"tag\":\"input\""),
-        "the ended card renders no question control: {rendered}"
+        rendered.contains("\"tag\":\"input\""),
+        "the ended card keeps the question input: {rendered}"
+    );
+    assert!(
+        !rendered.contains("已随运行结束失效"),
+        "a still-pending request is not retired: {rendered}"
     );
 
     let result = app
@@ -188,13 +188,11 @@ async fn ended_card_with_a_live_question(app: &Arc<App>, card_id: &str, state: C
     Turn::set_card_state(&cards, "ses_test", state).await;
 }
 
-/// ADR-0120's amendment to ADR-0100: only `LostContact` keeps its live controls
-/// answerable, so only it stays un-supersedable and defers a Wake. An
-/// `Interrupted` card whose pending question was retired to prose (#1241) still
-/// carries the request id, but its step is over — the gates must let its Wake
-/// completion through and let `/card` replace it.
+/// ADR-0144: a terminal card carrying a live Permission/Question keeps its
+/// answerable controls, so neither a Wake completion nor `/card` may replace
+/// it. A terminal card with no live request still yields to both.
 #[tokio::test]
-async fn a_retired_request_blocks_neither_a_wake_nor_a_replacement() {
+async fn a_live_request_on_a_terminal_card_still_blocks_a_wake_and_replacement() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_config(&dir.path().join("sessions.json"));
@@ -213,43 +211,38 @@ async fn a_retired_request_blocks_neither_a_wake_nor_a_replacement() {
     let capabilities = app.client.capabilities();
     let transcript = crate::backend::SessionTranscript::new(Vec::new());
 
-    // The Wake completion: an Interrupted card no longer defers it forever.
+    // The Wake completion: an Interrupted card with a live request defers it.
     ended_card_with_a_live_question(&app, "om_interrupted", CardState::Interrupted).await;
-    assert!(
-        Turn::arm_wake_continuation(&cards, "ses_test", &anchor, &transcript, facts(), capabilities)
-            .await
-            .is_some(),
-        "a retired request must not defer a Wake completion"
-    );
-
-    // `/card` may replace it, and so may a read: the request behind it is dead.
-    ended_card_with_a_live_question(&app, "om_interrupted", CardState::Interrupted).await;
-    assert_eq!(
-        Turn::card_to_supersede(&cards, "ses_test").await.as_deref(),
-        Some("om_interrupted"),
-        "an Interrupted card with only retired requests is supersedable"
-    );
-    ended_card_with_a_live_question(&app, "om_interrupted", CardState::Interrupted).await;
-    assert!(
-        Turn::record_idle_card(&cards, "ses_test", "om_read", "msg_card", capabilities).await,
-        "a retired request must not refuse the read"
-    );
-
-    // `LostContact` is the exception: its run may be alive, so the request it
-    // carries is still answerable and every gate keeps refusing.
-    ended_card_with_a_live_question(&app, "om_lost", CardState::LostContact).await;
     assert!(
         Turn::arm_wake_continuation(&cards, "ses_test", &anchor, &transcript, facts(), capabilities)
             .await
             .is_none(),
-        "a LostContact card keeps deferring the Wake: its controls may still work"
+        "an answerable request must defer a Wake completion"
     );
-    assert!(
-        Turn::card_to_supersede(&cards, "ses_test").await.is_none(),
-        "a LostContact card is still un-supersedable"
+
+    // `/card` may not replace it either: the request is still answerable.
+    ended_card_with_a_live_question(&app, "om_interrupted", CardState::Interrupted).await;
+    assert_eq!(
+        Turn::card_to_supersede(&cards, "ses_test").await,
+        None,
+        "a card with a live request is not supersedable"
     );
+    ended_card_with_a_live_question(&app, "om_interrupted", CardState::Interrupted).await;
     assert!(
         !Turn::record_idle_card(&cards, "ses_test", "om_read", "msg_card", capabilities).await,
-        "a LostContact card still refuses the read"
+        "a live request must refuse the replacement read"
+    );
+
+    // Without a live request, the same terminal state still yields.
+    seed_live_card(&app, "ses_test", "om_bare").await;
+    Turn::set_card_state(&cards, "ses_test", CardState::Interrupted).await;
+    assert_eq!(
+        Turn::card_to_supersede(&cards, "ses_test").await.as_deref(),
+        Some("om_bare"),
+        "an Interrupted card with no live request is supersedable"
+    );
+    assert!(
+        Turn::record_idle_card(&cards, "ses_test", "om_read", "msg_card", capabilities).await,
+        "an Interrupted card with no live request yields to the read"
     );
 }
