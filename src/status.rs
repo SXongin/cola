@@ -4753,6 +4753,78 @@ generation = "v2"
     }
 
     #[test]
+    fn doctor_reports_helper_host_mode_when_the_desktop_helper_exists() {
+        use crate::codex::computer_use::{CHECK_LABEL, ComputerUsePlatform};
+
+        let root = tempfile::tempdir().unwrap();
+        let active = active_client(
+            "[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\ncomputer_use = true\n",
+        );
+        let (environment, runtime, _bundle) = computer_use_environment(root.path(), true);
+        let helper = crate::codex::computer_use_host::helper_path(&runtime);
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "fixture").unwrap();
+
+        let checks = codex_diagnostic_checks(Some(&active), Some(&environment), ComputerUsePlatform::Windows);
+        let check = checks
+            .iter()
+            .find(|check| check.label == CHECK_LABEL)
+            .expect("the Computer Use row");
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!(check.detail.contains("helper-host"), "{}", check.detail);
+        assert!(
+            check.detail.contains("node_repl 沙箱保持启用"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains(r"\\.\pipe\cola-cua-helper-"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains(&helper.display().to_string()),
+            "{}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("legacy-disable-sandbox"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn doctor_reports_legacy_disable_sandbox_when_the_helper_is_missing() {
+        use crate::codex::computer_use::{CHECK_LABEL, ComputerUsePlatform};
+
+        let root = tempfile::tempdir().unwrap();
+        let active = active_client(
+            "[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\ncomputer_use = true\n",
+        );
+        let (environment, runtime, _bundle) = computer_use_environment(root.path(), true);
+        let expected_helper = crate::codex::computer_use_host::helper_path(&runtime);
+
+        let checks = codex_diagnostic_checks(Some(&active), Some(&environment), ComputerUsePlatform::Windows);
+        let check = checks
+            .iter()
+            .find(|check| check.label == CHECK_LABEL)
+            .expect("the Computer Use row");
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!(
+            check.detail.contains("legacy-disable-sandbox"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("--disable-sandbox"), "{}", check.detail);
+        assert!(
+            check.detail.contains(&expected_helper.display().to_string()),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
     fn doctor_has_no_computer_use_row_for_opencode_clients() {
         use crate::codex::computer_use::{CHECK_LABEL, ComputerUsePlatform};
 

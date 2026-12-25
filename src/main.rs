@@ -1891,6 +1891,7 @@ async fn main() -> anyhow::Result<()> {
                 config::ClientSettings::Codex(settings) => settings.clone(),
                 config::ClientSettings::Opencode(_) => unreachable!("the arm selects codex settings"),
             };
+            crate::codex::computer_use_host::spawn_if_enabled(settings.capabilities.computer_use);
             let environment = codex::discovery::Environment::from_env()?;
             // ADR-0090's authorship consequence: Codex assigns its own turn
             // ids, so the record of turns cola started is durable and

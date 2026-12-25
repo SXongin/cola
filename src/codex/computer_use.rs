@@ -11,8 +11,11 @@
 //! the resolved bundle `codex.exe` as `CODEX_CLI_PATH`, never copies Desktop's
 //! per-launch environment, pipes (`SKY_CUA_NATIVE_PIPE*`,
 //! `BROWSER_USE_ACCESS_*`), `artifact_session`, `features.*`, `node_repl` or
-//! `codex_app` overrides. `--disable-sandbox` is scoped only to the `cua_repl`
-//! server because node_repl's default sandbox blocks the helper self-spawn.
+//! `codex_app` overrides. When the Desktop runtime also carries the helper
+//! executable, cola routes `cua_repl` through its own deterministic named pipe
+//! host (`SKY_CUA_NATIVE_PIPE*` point at cola's pipe) and keeps node_repl's
+//! sandbox enabled. If the helper layout is absent or changes, the plan falls
+//! back to `--disable-sandbox` scoped only to the `cua_repl` server.
 //! Model-facing instruction fields come from a cache entry only when its
 //! plugin version matches the installed package (and both runtime versions
 //! match when reported); otherwise the package-only fallback stays minimal.
@@ -29,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::codex::computer_use_host::{helper_path, helper_pipe_name};
 use crate::codex::diagnostics;
 use crate::codex::discovery::Environment;
 use crate::codex::installation::DesktopInstallation;
@@ -138,6 +142,9 @@ pub(crate) struct ComputerUseProvider {
     pub(crate) plugin_version: Option<String>,
     pub(crate) plugin_template: Option<PathBuf>,
     pub(crate) cache_entry: Option<PathBuf>,
+    /// Desktop's Windows helper when the runtime contains it (#1469); `None`
+    /// keeps the legacy `--disable-sandbox` plan.
+    pub(crate) helper_command: Option<PathBuf>,
     pub(crate) instructions: InstructionSource,
     pub(crate) model_env: BTreeMap<String, String>,
     pub(crate) model_fields: BTreeMap<String, String>,
@@ -213,6 +220,24 @@ pub(crate) enum ProviderDiscovery {
     Unavailable(ProviderUnavailable),
 }
 
+/// How `cua_repl` reaches Computer Use without disabling node_repl's sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HelperMode {
+    /// cola/companion hosts the Desktop helper over a deterministic named pipe.
+    HelperHost,
+    /// Legacy opt-in `--disable-sandbox` fallback when the helper is absent.
+    LegacyDisableSandbox,
+}
+
+impl HelperMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::HelperHost => "helper-host",
+            Self::LegacyDisableSandbox => "legacy-disable-sandbox",
+        }
+    }
+}
+
 /// A pure provisioning plan: the sanitized `mcp_servers.cua_repl` override and
 /// its provenance. Only `thread/start` for a cola-created thread carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +248,8 @@ pub(crate) struct ProvisioningPlan {
     pub(crate) args: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) model_fields: BTreeMap<String, String>,
+    pub(crate) helper_mode: HelperMode,
+    pub(crate) helper_pipe: Option<String>,
 }
 
 impl ProvisioningPlan {
@@ -336,7 +363,22 @@ fn cache_matches_package(package: &ComputerUseProvider, cache: &ComputerUseProvi
 /// added only after forbidden keys are stripped, and never overwrite required
 /// keys.
 pub(crate) fn build_plan(provider: &ComputerUseProvider, codex_home: &Path) -> ProvisioningPlan {
+    build_plan_with_helper_pipe(provider, codex_home, helper_pipe_name())
+}
+
+fn build_plan_with_helper_pipe(
+    provider: &ComputerUseProvider,
+    codex_home: &Path,
+    helper_pipe: String,
+) -> ProvisioningPlan {
     let mut env = required_env(provider, codex_home);
+    let helper_mode = if provider.helper_command.is_some() {
+        env.insert("SKY_CUA_NATIVE_PIPE".to_string(), "1".to_string());
+        env.insert("SKY_CUA_NATIVE_PIPE_DIRECTORY".to_string(), helper_pipe.clone());
+        HelperMode::HelperHost
+    } else {
+        HelperMode::LegacyDisableSandbox
+    };
     for (key, value) in &provider.model_env {
         if is_forbidden_env_key(key) {
             continue;
@@ -359,6 +401,13 @@ pub(crate) fn build_plan(provider: &ComputerUseProvider, codex_home: &Path) -> P
         .filter(|(key, _)| !is_forbidden_config_key(key))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
+    let args = match helper_mode {
+        HelperMode::HelperHost => vec![REQUIRED_ARG_BROWSER.to_string()],
+        HelperMode::LegacyDisableSandbox => {
+            vec![REQUIRED_ARG_BROWSER.to_string(), REQUIRED_ARG_SANDBOX.to_string()]
+        }
+    };
+    let helper_pipe = matches!(helper_mode, HelperMode::HelperHost).then_some(helper_pipe);
     ProvisioningPlan {
         provider: provider.clone(),
         instructions: provider.instructions,
@@ -367,9 +416,11 @@ pub(crate) fn build_plan(provider: &ComputerUseProvider, codex_home: &Path) -> P
             .join(RUNTIME_EXECUTABLE)
             .display()
             .to_string(),
-        args: vec![REQUIRED_ARG_BROWSER.to_string(), REQUIRED_ARG_SANDBOX.to_string()],
+        args,
         env,
         model_fields,
+        helper_mode,
+        helper_pipe,
     }
 }
 
@@ -483,6 +534,7 @@ fn package_provider(desktop: &DesktopInstallation) -> Result<ComputerUseProvider
             "Desktop 安装包的 unified-computer-use 插件模板缺少版本元数据".to_string(),
         )
     })?;
+    let helper_command = crate::codex::computer_use_host::existing_helper(&runtime_root);
     Ok(ComputerUseProvider {
         source: ProviderSource::DesktopPackage,
         runtime_version: manifest_version(&runtime_root.join("manifest.json")),
@@ -494,6 +546,7 @@ fn package_provider(desktop: &DesktopInstallation) -> Result<ComputerUseProvider
         codex_bundle,
         plugin_template: Some(plugin_template),
         cache_entry: None,
+        helper_command,
         instructions: InstructionSource::PackageOnlyMinimal,
         model_env: BTreeMap::new(),
         model_fields: BTreeMap::new(),
@@ -573,6 +626,7 @@ fn cache_provider(
         plugin_version: Some(version),
         plugin_template: None,
         cache_entry: Some(mcp_path),
+        helper_command: crate::codex::computer_use_host::existing_helper(&runtime_root),
         instructions: InstructionSource::DesktopCache,
         runtime_root,
         node_repl,
@@ -884,6 +938,25 @@ fn unavailable(kind: UnavailableKind, path: PathBuf, detail: String) -> Provider
     ProviderUnavailable { kind, path, detail }
 }
 
+fn helper_mode_detail(plan: &ProvisioningPlan) -> String {
+    let mode = plan.helper_mode.as_str();
+    match plan.helper_mode {
+        HelperMode::HelperHost => format!(
+            "Computer Use 传输模式 {mode}（named pipe `{}` 由 cola/companion 托管，helper `{}`，node_repl 沙箱保持启用）",
+            plan.helper_pipe.as_deref().unwrap_or(""),
+            plan.provider
+                .helper_command
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default()
+        ),
+        HelperMode::LegacyDisableSandbox => format!(
+            "Computer Use 传输模式 {mode}（未找到 helper `{}`，回退 `--disable-sandbox`，仅作用于 `cua_repl`）",
+            helper_path(&plan.provider.runtime_root).display()
+        ),
+    }
+}
+
 fn provider_summary(provider: &ComputerUseProvider) -> String {
     let runtime_version = provider.runtime_version.as_deref().unwrap_or("版本未知");
     let bundle_version = provider.bundle_version.as_deref().unwrap_or("版本未知");
@@ -936,17 +1009,18 @@ pub(crate) fn doctor_check_for_platform(
         ProviderDiscovery::Available(provider) => {
             let plan = build_plan(&provider, &environment.home);
             let summary = provider_summary(&plan.provider);
+            let transport = helper_mode_detail(&plan);
             if enabled {
                 Check::pass(
                     CHECK_LABEL,
                     format!(
-                        "已启用（computer_use = true）；{summary}；`cua_repl` 计划已解析，将只在新建的 cola 线程的 `thread/start` 上注入（adopted 线程与 `thread/resume` 从不携带）；首次在全新 CODEX_HOME 上使用时 helper 可能写入 `notify = [<runtime>, \"turn-ended\"]`"
+                        "已启用（computer_use = true）；{summary}；{transport}；`cua_repl` 计划已解析，将只在新建的 cola 线程的 `thread/start` 上注入（adopted 线程与 `thread/resume` 从不携带）；首次在全新 CODEX_HOME 上使用时 helper 可能写入 `notify = [<runtime>, \"turn-ended\"]`"
                     ),
                 )
             } else {
                 Check::pass(
                     CHECK_LABEL,
-                    format!("未启用（computer_use = false，信息项）；{summary}"),
+                    format!("未启用（computer_use = false，信息项）；{summary}；{transport}"),
                 )
             }
         }

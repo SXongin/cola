@@ -49,6 +49,7 @@ pub(crate) fn sample_computer_use_plan() -> crate::codex::computer_use::Provisio
         plugin_version: Some("26.1215.41732".to_string()),
         plugin_template: None,
         cache_entry: None,
+        helper_command: None,
         instructions: InstructionSource::PackageOnlyMinimal,
         model_env: BTreeMap::from([
             ("SKY_CUA_NATIVE_PIPE".to_string(), "private-pipe".to_string()),
