@@ -10531,6 +10531,135 @@ mod tests {
         );
     }
 
+    /// Issue #1495: an idle detach makes the next read rebuild the projection
+    /// from `thread/turns/list`. For a large MCP result that persisted history
+    /// is a 64 KiB truncation preview, so the detached read must keep the live
+    /// completed result rather than report a changed tool panel.
+    #[tokio::test]
+    async fn an_idle_detach_resync_keeps_a_large_live_mcp_result() {
+        let (server, url) = FakeServer::tcp("codex-tui/0.166.0 (test)").await;
+        server.seed_thread(ScriptedThread::adopted(
+            "thread-1",
+            "session-root",
+            "/work/cola",
+            "large mcp result",
+        ));
+        let client = connect(&url).await;
+        client.transcript("thread-1").await.expect("adopt");
+        server.wait_for_subscribers("thread-1", 1).await;
+
+        let arguments = json!({ "code": "await sky.get_window_state()" });
+        let (live_result, preview) = crate::codex::test_server::large_mcp_result_fixture();
+        assert_eq!(
+            server.push_to_thread(
+                "thread-1",
+                "item/started",
+                json!({
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "startedAtMs": 1_700_000_000_500_i64,
+                    "item": {
+                        "type": "mcpToolCall",
+                        "id": "item-mcp",
+                        "server": "cua_repl",
+                        "tool": "js",
+                        "status": "inProgress",
+                        "arguments": arguments,
+                        "result": null,
+                        "error": null
+                    }
+                }),
+            ),
+            1
+        );
+        assert_eq!(
+            server.push_to_thread(
+                "thread-1",
+                "item/completed",
+                json!({
+                    "threadId": "thread-1",
+                    "turnId": "turn-1",
+                    "completedAtMs": 1_700_000_000_700_i64,
+                    "item": {
+                        "type": "mcpToolCall",
+                        "id": "item-mcp",
+                        "server": "cua_repl",
+                        "tool": "js",
+                        "status": "completed",
+                        "arguments": arguments,
+                        "result": live_result.clone(),
+                        "error": null
+                    }
+                }),
+            ),
+            1
+        );
+        let tool_call = |transcript: &SessionTranscript| {
+            transcript
+                .messages
+                .iter()
+                .filter(|message| message.id.as_str() == "item-mcp")
+                .flat_map(|message| message.parts.iter())
+                .find_map(|part| match part {
+                    crate::backend::Part::Tool(call) => Some(call.clone()),
+                    _ => None,
+                })
+                .expect("the completed MCP item projects a tool part")
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let before = loop {
+            let transcript = client.transcript("thread-1").await.expect("live read");
+            if transcript
+                .messages
+                .iter()
+                .any(|message| message.id.as_str() == "item-mcp")
+            {
+                break tool_call(&transcript);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the live MCP item never reached the transcript"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(before.output.raw, Some(live_result));
+
+        server.set_turns(
+            "thread-1",
+            vec![json!({
+                "id": "turn-1",
+                "status": "completed",
+                "startedAt": 1_700_000_000,
+                "completedAt": 1_700_000_001,
+                "error": null,
+                "items": [{
+                    "type": "mcpToolCall",
+                    "id": "item-mcp",
+                    "server": "cua_repl",
+                    "tool": "js",
+                    "status": "completed",
+                    "arguments": arguments,
+                    "result": preview,
+                    "error": null
+                }]
+            })],
+        );
+        assert!(
+            client
+                .release_idle_session("thread-1")
+                .await
+                .expect("idle detach")
+        );
+        server.wait_for_subscribers("thread-1", 0).await;
+
+        let detached = client.transcript("thread-1").await.expect("detached read");
+        let after = tool_call(&detached);
+        assert_eq!(
+            after, before,
+            "the detached history resync must keep the live completed MCP result"
+        );
+    }
+
     /// Issue #1442 review: an active broadcast queued behind an idle release
     /// must not re-attach after a newer idle broadcast supersedes it.
     #[tokio::test]
