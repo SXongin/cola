@@ -560,9 +560,12 @@ the previous override layer rather than merging.
   protocol changes, cola falls back to `--disable-sandbox` scoped only to
   `cua_repl`; it does not disable the thread's `sandbox` or `approval_policy`.
   The protocol was verified against ChatGPT Desktop `26.1218.5643.0`
-  (`@oai/sky` `0.8.8`); Desktop's per-turn interrupt marker for the physical
-  Escape key is not mirrored by the host in this first iteration (helper exit
-  130 still fails the pending request). On a fresh `CODEX_HOME` the helper may
+  (`@oai/sky` `0.8.8`); the helper path is the compatibility gate, so a future
+  Desktop layout change falls back to `legacy-disable-sandbox`, while a
+  same-path protocol change is not auto-detected and must be re-probed.
+  Desktop's per-turn interrupt marker for the physical Escape key is not
+  mirrored by the host in this first iteration (helper exit 130 still fails the
+  pending request). On a fresh `CODEX_HOME` the helper may
   add the standard `notify = [<runtime>, "turn-ended"]` entry to
   `$CODEX_HOME/config.toml`; cola documents and allows that side effect and
   never vendors or downloads the runtime. The in-app browser and

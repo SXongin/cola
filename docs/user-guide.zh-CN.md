@@ -439,8 +439,10 @@ default_client = "ada"
   `legacy-disable-sandbox` 回退。如果 helper 可执行文件或协议发生变化，cola
   回退到只作用于 `cua_repl` 的 `--disable-sandbox`；它不会关闭线程的 `sandbox`
   或 `approval_policy`。协议已针对 ChatGPT Desktop `26.1218.5643.0`
-  （`@oai/sky` `0.8.8`）验证；首版宿主尚未复刻 Desktop 针对物理 Escape 键的
-  回合中断标记（helper 以 130 退出时仍会让待处理请求失败）。在全新的
+  （`@oai/sky` `0.8.8`）验证；helper 路径是兼容门槛，未来 Desktop 布局变化会
+  回退到 `legacy-disable-sandbox`，同路径下的协议变化不会自动检测，需要重新
+  探针。首版宿主尚未复刻 Desktop 针对物理 Escape 键的回合中断标记（helper
+  以 130 退出时仍会让待处理请求失败）。在全新的
   `CODEX_HOME` 上，helper 可能向 `$CODEX_HOME/config.toml` 添加标准的
   `notify = [<runtime>, "turn-ended"]` 条目；cola 记录并允许该副作用，绝不内置
   或下载 runtime。内置浏览器与 `artifact_session` 仍不在范围内，它们的行绝不会
