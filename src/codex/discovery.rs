@@ -5206,10 +5206,16 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
     mod computer_use_fixture {
         use super::*;
         use crate::codex::computer_use::{
-            ComputerUsePlatform, InstructionSource, ProviderDiscovery, ProviderSource, UnavailableKind,
-            build_plan, discover,
+            ComputerUsePlatform, HelperMode, InstructionSource, ProviderDiscovery, ProviderSource,
+            UnavailableKind, build_plan, discover,
         };
         use crate::codex::installation::DesktopInstallation;
+
+        fn write_helper(runtime: &Path) -> PathBuf {
+            let helper = crate::codex::computer_use_host::helper_path(runtime);
+            write(&helper, "helper-fixture");
+            helper
+        }
 
         fn write(path: &Path, body: &str) {
             if let Some(parent) = path.parent() {
@@ -5944,6 +5950,9 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let bundle_text = bundle.display().to_string();
             assert_eq!(plan.command, node_repl.display().to_string());
             assert_eq!(plan.args, vec!["--require-browser-access", "--disable-sandbox"]);
+            assert_eq!(plan.helper_mode, HelperMode::LegacyDisableSandbox);
+            assert!(plan.helper_pipe.is_none());
+            assert!(provider.helper_command.is_none());
             assert_eq!(plan.instructions, InstructionSource::PackageOnlyMinimal);
             assert_eq!(
                 plan.env.get("NODE_REPL_NODE_PATH").map(String::as_str),
@@ -6023,6 +6032,58 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
                     "plan config must not carry server override {forbidden}: {rendered}"
                 );
             }
+        }
+
+        #[test]
+        fn computer_use_helper_host_plan_keeps_node_repl_sandbox_enabled() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (location, runtime, bundle) = package(root.path());
+            let helper = write_helper(&runtime);
+            let (_cache_runtime, _cache_entry) = cache(&home);
+            let desktop = desktop(location, &bundle);
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.helper_command.as_deref(), Some(helper.as_path()));
+            let plan = build_plan(&provider, &home);
+            assert_eq!(plan.helper_mode, HelperMode::HelperHost);
+            assert_eq!(plan.args, vec!["--require-browser-access"]);
+            assert_eq!(plan.env.get("SKY_CUA_NATIVE_PIPE").map(String::as_str), Some("1"));
+            let pipe = plan
+                .env
+                .get("SKY_CUA_NATIVE_PIPE_DIRECTORY")
+                .expect("helper-host plan names cola's pipe");
+            assert!(
+                pipe.starts_with(r"\\.\pipe\cola-cua-helper-"),
+                "plan must use cola's deterministic pipe: {pipe}"
+            );
+            assert_ne!(
+                pipe, r"\\.\pipe\desktop",
+                "Desktop's private per-launch pipe must never be copied"
+            );
+            assert_eq!(plan.helper_pipe.as_deref(), Some(pipe.as_str()));
+            assert_eq!(
+                plan.config()["mcp_servers"]["cua_repl"]["args"],
+                serde_json::json!(["--require-browser-access"])
+            );
+            assert!(!plan.config().to_string().contains("--disable-sandbox"));
+        }
+
+        #[test]
+        fn computer_use_cache_provider_also_detects_the_helper_executable() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let (runtime, _cache_entry) = cache(&home);
+            let helper = write_helper(&runtime);
+            let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
+            let bundle = location.join("app/resources/codex.exe");
+            write(&bundle, "fixture");
+            let desktop = desktop(location, &bundle);
+
+            let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
+
+            assert_eq!(provider.source, ProviderSource::DesktopCache);
+            assert_eq!(provider.helper_command.as_deref(), Some(helper.as_path()));
         }
 
         #[test]

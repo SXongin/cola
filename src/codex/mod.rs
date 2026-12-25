@@ -28,6 +28,7 @@ pub(crate) mod backend;
 pub(crate) mod capabilities;
 pub(crate) mod client;
 pub(crate) mod computer_use;
+pub(crate) mod computer_use_host;
 pub(crate) mod detach;
 pub(crate) mod diagnostics;
 pub(crate) mod discovery;
