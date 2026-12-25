@@ -1,12 +1,9 @@
 ---
-description: "Drives cola's Tier 1/Tier 2 verification recipes in an isolated context and returns compact evidence. Dispatched by /verify-tier1 and /verify-device; never diagnoses or fixes code."
+description: "Drives one cola verification recipe (Tier 1 or Tier 2) in an isolated context and returns compact evidence. Dispatched by /verify; never diagnoses or fixes code."
 mode: subagent
 model: opencode-go/hy4-flash#high
 permissions:
   - action: subagent
-    resource: "*"
-    effect: deny
-  - action: edit
     resource: "*"
     effect: deny
   - action: question
@@ -30,9 +27,11 @@ You drive one verification recipe in an isolated context and report evidence. Yo
 
 The pinned model (`opencode-go/hy4-flash#high`) runs through OpenCode Go with reasoning on for adapter and precondition judgment, at a lower token price than the default main model.
 
+Permissions are not a sandbox: shell is required to build, run recipes, and write evidence, so it can also write files (as in `implementer` and `merger`). Isolation comes from the disposable `RUN_DIR`, isolated `HOME`/XDG, and the protocol below — do not modify tracked files or touch the user's real `~/.cola`.
+
 ## Protocol
 
-1. Read the `verify-cola` skill (`.agents/skills/verify-cola/SKILL.md`), `.agents/skills/verify-cola/features/README.md`, and the single feature file named by the dispatch. Run the tier gate before any verification command: `"$(git rev-parse --show-toplevel)/.opencode/command/verify-cola-tier.sh" --check <tier1|tier2> <feature>`, using the tier named by the dispatch. On a tier mismatch or unknown feature, stop with `skipped` and name the matching command; never reconcile conflicting tier instructions by choosing one. Host names, addresses, adapter tool names, and credentials live in the user's global host profile (`~/.config/opencode/AGENTS.md`), never in this repository — read that profile before touching a device or browser.
+1. Read the `verify-cola` skill (`.agents/skills/verify-cola/SKILL.md`), `.agents/skills/verify-cola/features/README.md`, and the single feature file named by the dispatch. Take the tier from that feature file (`This is a Tier 2` or `Preconditions (Tier 2)` → Tier 2; otherwise Tier 1) and report it. If the dispatch names a different tier, stop with `skipped` rather than reconciling conflicting tier instructions. Host names, addresses, adapter tool names, and credentials live in the user's global host profile (`~/.config/opencode/AGENTS.md`), never in this repository — read that profile before touching a device or browser.
 2. Record `git rev-parse HEAD` and `git status --short` in the repository root. Build from the root: `cargo build --locked --bin cola`, then set `BIN="$PWD/target/debug/cola"` and `EVIDENCE` under `$HOME/.cache/cola/verify/<run-id>/` (outside the repository and `RUN_DIR`).
 3. Isolate every command in a disposable `RUN_DIR` with `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_STATE_HOME` inside it. Run from an empty directory inside `RUN_DIR` so a stray `./cola.toml` cannot leak into a recipe. Run the Doctor checks from the skill before driving. Never start against `~/.cola/cola.toml`, `~/.cola/sessions.json`, `~/.cola/access.json`, or an instance you did not start.
 4. For Tier 2, check the host adapter named by the global host profile first (health or status probe). If it is absent or unhealthy, stop and report `unavailable` with the exact unmet precondition. Never guess an adapter or invent a selector, and never downgrade Tier 2 to Tier 1 to make a path pass.
