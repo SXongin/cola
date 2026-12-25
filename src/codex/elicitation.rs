@@ -210,6 +210,7 @@ struct ElicitationMeta<'a> {
     tool_name: Option<&'a str>,
     tool_params: Option<&'a Value>,
     tool_params_display: Option<&'a Value>,
+    connector_id: Option<&'a str>,
     connector_name: Option<&'a str>,
     requires_user_input: bool,
     /// A string or an array of offered modes (`session`, `always`).
@@ -229,6 +230,7 @@ impl<'a> ElicitationMeta<'a> {
             tool_name: text("tool_name"),
             tool_params: value("tool_params"),
             tool_params_display: value("tool_params_display"),
+            connector_id: text("connector_id"),
             connector_name: text("connector_name"),
             requires_user_input: object
                 .and_then(|meta| meta.get("codex_requires_user_input"))
@@ -315,10 +317,23 @@ fn permission_from_mcp_tool_call(elicitation: &Elicitation, meta: &ElicitationMe
         meta.offered_persist().is_some(),
     );
     // The operator's decision (2026-11-30, #1094): `/autoaccept` covers MCP
-    // tool calls like any other permission, so the card keeps the ordinary
-    // once/always/reject and Auto-Accept controls.
-    request.decision = PermissionDecision::Ordinary;
+    // tool calls like any other permission. A browser-origin grant is the
+    // exception (#1054): it is consent for a site, never implicitly accepted.
+    request.decision = if is_browser_origin_grant(meta) {
+        PermissionDecision::Explicit
+    } else {
+        PermissionDecision::Ordinary
+    };
     request
+}
+
+/// Whether an `mcp_tool_call` is a Browser site-access consent. The host
+/// raises it as `access_browser_origin` from the `browser-use` connector;
+/// matching either the tool name or the connector plus an origin keeps the
+/// consent explicit even if the other key is renamed.
+fn is_browser_origin_grant(meta: &ElicitationMeta<'_>) -> bool {
+    meta.tool_name == Some("access_browser_origin")
+        || (meta.connector_id == Some("browser-use") && meta.origin.is_some())
 }
 
 fn permission_from_browser_auth(elicitation: &Elicitation, meta: &ElicitationMeta<'_>) -> PermissionRequest {

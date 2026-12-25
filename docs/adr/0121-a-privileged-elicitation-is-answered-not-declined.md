@@ -1,8 +1,9 @@
 # A privileged elicitation is answered, not declined
 
 > **Amends ADR-0102's Auto-Accept scope** — by the operator's decision of
-> 2026-11-30, Auto-Accept covers Codex MCP tool-call approvals; a browser
-> authorization and a host-only verification stay the user's decision.
+> 2026-11-30, Auto-Accept covers ordinary Codex MCP tool-call approvals; a
+> browser authorization, a Browser site-access grant and a host-only
+> verification stay the user's decision.
 > **Follows ADR-0090's Peer Attachment** — a request cola cannot answer is never
 > resolved on another client's behalf.
 
@@ -85,6 +86,12 @@ This is an intentional amendment to #1094's original "outside `/autoaccept`"
 criterion; the alternative — the flag silently not covering the request the card
 shows — was rejected as the more misleading behavior. The decision remains the
 operator's to revisit without a model change.
+
+**Amendment (2026-12-25, #1054):** a Browser site-access consent is the
+exception. The host delivers `access_browser_origin` (connector `browser-use`,
+with an `origin`) as a `mcp_tool_call`, but it is user consent for a site, not an
+ordinary tool call, so it projects as `Explicit` and `/autoaccept` never answers
+it. Ordinary `mcp_tool_call` requests keep the `Ordinary` decision above.
 
 ## Consequences
 

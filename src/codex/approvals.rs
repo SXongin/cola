@@ -2799,6 +2799,68 @@ mod tests {
         );
     }
 
+    /// #1054: a Browser site-access grant arrives as `mcp_tool_call` but is
+    /// the user's explicit consent for a site, never `/autoaccept`'s.
+    #[test]
+    fn a_browser_origin_grant_is_an_explicit_permission() {
+        let params = json!({
+            "serverName": "browser-use",
+            "threadId": "thread-1",
+            "message": "Allow access to https://example.com?",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_approval_kind": "mcp_tool_call",
+                "connector_id": "browser-use",
+                "tool_name": "access_browser_origin",
+                "tool_params": { "origin": "https://example.com" },
+                "origin": "https://example.com",
+                "persist": "always"
+            }
+        });
+        let Decoded {
+            permission, question, ..
+        } = decode_elicitation(&params);
+        let permission = permission.expect("a permission");
+        assert!(question.is_none());
+        assert_eq!(permission.permission.as_deref(), Some("mcp_tool_call"));
+        assert_eq!(permission.decision, PermissionDecision::Explicit);
+        assert!(
+            !permission.decision.auto_acceptable(),
+            "browser-origin consent must stay outside /autoaccept"
+        );
+        assert!(
+            permission
+                .patterns
+                .iter()
+                .any(|p| p.contains("https://example.com")),
+            "the site is named: {:?}",
+            permission.patterns
+        );
+    }
+
+    /// A `browser-use` tool call that is not a site-access grant keeps the
+    /// ordinary decision surface.
+    #[test]
+    fn a_non_origin_browser_use_tool_call_stays_ordinary() {
+        let params = json!({
+            "serverName": "browser-use",
+            "threadId": "thread-1",
+            "message": "Allow read_page?",
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_approval_kind": "mcp_tool_call",
+                "connector_id": "browser-use",
+                "tool_name": "read_page",
+                "persist": "session"
+            }
+        });
+        let permission = decode_elicitation(&params).permission.expect("a permission");
+        assert_eq!(permission.decision, PermissionDecision::Ordinary);
+        assert!(permission.decision.auto_acceptable());
+    }
+
     /// #1094: browser sign-in is approvable (the host starts the flow), but it
     /// is the user's decision — never `/autoaccept`'s — and the challenge id
     /// rides both answers.
