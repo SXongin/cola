@@ -4958,6 +4958,115 @@ async fn a_typed_form_parks_the_prefix_retry_until_it_resolves() {
     );
 }
 
+/// ADR-0144: the ending write stands down while a typed answer box is open,
+/// so finalizing the turn cannot wipe the draft the Host is typing.
+#[tokio::test]
+async fn a_typed_form_blocks_the_ending_write() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = Arc::new(MockBackend::new(realistic_parts()));
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
+    seed_live_card(&app, "ses_live", "om_live").await;
+    add_typed_question(&app, "ses_live", "/work").await;
+    let cards = app.cards_handle();
+    assert!(Turn::awaits_typed_answer(&cards, "ses_live").await);
+    let anchor = turn_anchor(3_000);
+    Turn::set_turn_anchor(&cards, "ses_live", &anchor).await;
+    let updates_before = platform.updated_cards().await.len();
+
+    assert!(
+        Turn::finalize_done_if_anchor(backend.as_ref(), &cards, "ses_live", &anchor).await,
+        "the ending still applies to the accumulator"
+    );
+
+    assert_eq!(
+        platform.updated_cards().await.len(),
+        updates_before,
+        "the ending must not repaint a card whose typed answer box is open"
+    );
+    assert_eq!(Turn::card_state(&cards, "ses_live").await, Some(CardState::Done));
+}
+
+/// ADR-0144: collecting a Waiting card also stands down while its typed
+/// question box is open, so the new header cannot wipe the draft.
+#[tokio::test]
+async fn a_typed_form_blocks_the_collect_write() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = Arc::new(MockBackend::new(realistic_parts()));
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend, platform.clone()).unwrap());
+    seed_live_card(&app, "ses_live", "om_live").await;
+    add_typed_question(&app, "ses_live", "/work").await;
+    let cards = app.cards_handle();
+    Turn::set_card_state(&cards, "ses_live", CardState::Waiting).await;
+    let updates_before = platform.updated_cards().await.len();
+
+    assert!(
+        Turn::collect_waiting(
+            &cards,
+            "ses_live",
+            crate::bridge::turn::CollectReason::SwitchedAway
+        )
+        .await
+    );
+
+    assert_eq!(
+        platform.updated_cards().await.len(),
+        updates_before,
+        "collect must not repaint a card whose typed answer box is open"
+    );
+    assert_eq!(
+        Turn::card_state(&cards, "ses_live").await,
+        Some(CardState::SwitchedAway)
+    );
+}
+
+/// ADR-0144: a rate-limited terminal body that carries a live interaction
+/// block is not queued for the freeze-blind drain retry: that retry could wipe
+/// a typed form or revive controls that resolved meanwhile.
+#[tokio::test]
+async fn a_rate_limited_terminal_body_with_a_live_block_is_not_queued() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = Arc::new(MockBackend::new(realistic_parts()));
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend, platform.clone()).unwrap());
+    seed_live_card(&app, "ses_live", "om_live").await;
+    let cards = app.cards_handle();
+    assert!(
+        Turn::add_permission(
+            &cards,
+            "ses_live",
+            &perm_request("per_live", "ses_live", "ls -la"),
+            "/work",
+        )
+        .await
+    );
+    Turn::flush_card(&cards, "ses_live").await;
+    Turn::set_card_state(&cards, "ses_live", CardState::Done).await;
+    platform.fail_update(UpdateFailure::RateLimited, ALWAYS);
+
+    Turn::flush_card_unless_typed_answer(&cards, "ses_live").await;
+
+    assert!(
+        !app.core.feishu.delivery().has_pending_card_update("om_live"),
+        "a terminal body carrying a live block must not be queued for the drain"
+    );
+    platform.clear_fail_update();
+    let updates_before = platform.updated_cards().await.len();
+    app.core.feishu.delivery().drain_pending_card_updates(true).await;
+    assert_eq!(
+        platform.updated_cards().await.len(),
+        updates_before,
+        "the drain has no terminal body to repaint"
+    );
+}
+
 /// Seed the poller's inline question with a free-text answer — the box a typed
 /// answer's text lives in, which the render freeze protects (#917).
 async fn add_typed_question(app: &Arc<App>, session_id: &str, directory: &str) {

@@ -1181,7 +1181,7 @@ impl Turn {
                 card.acc.apply_ending(&Disposition::Failed(error.to_string()));
             }
         }
-        Self::flush_card(&handles.cards, &self.session_id).await;
+        Self::flush_ending(&handles.cards, &self.session_id).await;
         release_inflight(handles, &self.session_id).await;
     }
 
@@ -1612,7 +1612,7 @@ impl Turn {
             &self.session_id,
         )
         .await;
-        Self::flush_card(&handles.cards, &self.session_id).await;
+        Self::flush_ending(&handles.cards, &self.session_id).await;
         // The identity of the card this Turn's ending actually landed on (spec
         // #602, review finding 6; ticket #607): captured AFTER the ending flush,
         // so a size split that moved the terminal slice onto a continuation
@@ -2678,6 +2678,27 @@ impl Turn {
     /// and its flush inside the same critical section (ADR-0100).
     pub(crate) async fn flush_card_locked(cards: &CardsHandle, session_id: &str) -> FlushOutcome {
         flush::flush_card_locked(cards, session_id, flush::SplitPolicy::Allow).await
+    }
+
+    /// Flush an ending write. A terminal body renders a still-pending typed
+    /// question form (ADR-0144), so an open typed box defers the ending rather
+    /// than repainting the form and wiping the draft. The ending write is
+    /// marked Failed so no Completion Notice is announced over the unlanded
+    /// ending body; the form's own resolution repaints the card later.
+    pub(crate) async fn flush_ending(cards: &CardsHandle, session_id: &str) -> FlushOutcome {
+        let write_lock = cards.write_lock(session_id).await;
+        let _guard = write_lock.lock().await;
+        let deferred = match cards.card(session_id).await {
+            Some(mut card) if card.acc.awaits_typed_answer() => {
+                card.acc.set_ending_write(state::EndingWrite::Failed);
+                true
+            }
+            _ => false,
+        };
+        if deferred {
+            return FlushOutcome::Unwritten;
+        }
+        Self::flush_card_locked(cards, session_id).await
     }
 
     /// Flush a card the surfacing drain just rendered into (issue #1023),
@@ -3746,22 +3767,11 @@ impl Turn {
                     // A card rendering an unanswered free-text answer field is
                     // not refreshed: Feishu rebuilds the body on every update,
                     // so the read would wipe what the Host is typing (issue
-                    // #917). The read is not CONSUMED either — returning here
-                    // before planning, before the child reads and before the
-                    // apply keeps the delta on the transcript, so the first
-                    // read after the answer finds it and lands it. A settled
-                    // wait is the exception: the true end is content, not
-                    // progress, and falls through to settle below.
-                    if card.acc.awaits_typed_answer()
-                        && Disposition::of_quiet_settle(
-                            transcript.settle_with(
-                                card.acc.turn_anchor(),
-                                backend.capabilities().can_retire_runs(),
-                            ),
-                            stopped,
-                        )
-                        .is_none()
-                    {
+                    // #917). The ending body keeps a pending typed form too
+                    // (ADR-0144), so even a settle waits for the answer. The
+                    // read is not consumed: returning before planning/read/apply
+                    // keeps the delta on the transcript for the post-answer read.
+                    if card.acc.awaits_typed_answer() {
                         return YieldedUpdate::Unchanged;
                     }
                     (
@@ -3820,9 +3830,9 @@ impl Turn {
             // below shares: a question that surfaced while this pass spent its
             // reads brings its form onto the card, and this read must neither
             // repaint that form nor consume itself for a body nothing will
-            // write (issue #917). The admission block above covers the common
-            // case early, before the reads.
-            if settled.is_none() && card.acc.awaits_typed_answer() {
+            // write (issue #917, ADR-0144). The admission above covers the
+            // common case early, before the reads.
+            if card.acc.awaits_typed_answer() {
                 return YieldedUpdate::Unchanged;
             }
             let changed = render::apply_ledger_read(
@@ -4537,7 +4547,7 @@ impl Turn {
             return false;
         }
         Self::refresh_work_context(cards, session_id).await;
-        Self::flush_card(cards, session_id).await;
+        Self::flush_ending(cards, session_id).await;
         true
     }
 
@@ -4596,7 +4606,7 @@ impl Turn {
         }
         tracing::info!("card collect: session {session_id} collected ({reason:?})");
         Self::refresh_work_context(cards, session_id).await;
-        Self::flush_card(cards, session_id).await;
+        Self::flush_ending(cards, session_id).await;
         true
     }
 
@@ -4825,7 +4835,7 @@ impl Turn {
             )
             .await;
         }
-        Self::flush_card(&handles.cards, session_id).await;
+        Self::flush_card_unless_typed_answer(&handles.cards, session_id).await;
         follow::spawn(
             handles,
             follow::FollowFacts {
@@ -4934,7 +4944,7 @@ impl Turn {
             None,
         )
         .await;
-        Self::flush_card(&handles.cards, session_id).await;
+        Self::flush_card_unless_typed_answer(&handles.cards, session_id).await;
         follow::spawn(
             handles,
             follow::FollowFacts {
@@ -4987,7 +4997,7 @@ impl Turn {
         if let Some(mut card) = cards.card(session_id).await {
             card.acc.mark_followed_up();
         }
-        Self::flush_card(cards, session_id).await;
+        Self::flush_ending(cards, session_id).await;
     }
 
     /// Suppress a card's Continue action after a STALE click and repaint it
@@ -5016,7 +5026,9 @@ impl Turn {
             }
             _ => false,
         };
-        stamped && Self::flush_card(cards, session_id).await.accepted()
+        stamped && Self::flush_ending(cards, session_id).await.accepted()
+        // A stale Continue click on a card with an open typed form stands down
+        // (ADR-0144); the callback's marker card retires the button instead.
     }
 }
 
