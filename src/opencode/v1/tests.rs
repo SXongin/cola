@@ -485,6 +485,27 @@ async fn prompt_maps_a_failed_status_to_a_diagnostic_opencode_error() {
     assert!(message.contains("boom"), "unexpected: {message}");
 }
 
+/// Readiness is one lightweight `GET /global/health` request; V1 never walks
+/// the session list to decide whether a freshly started server answers.
+#[tokio::test]
+async fn readiness_probe_uses_global_health_without_walking_sessions() {
+    let server = TestHttpServer::start().await;
+    server.route(
+        "GET",
+        "/global/health",
+        200,
+        r#"{"healthy":true,"version":"1.18.23"}"#,
+    );
+    let client = v1_wire_client(&server, None);
+
+    client.readiness_probe().await.unwrap();
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "one lightweight request only: {requests:?}");
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/global/health");
+}
+
 #[tokio::test]
 async fn list_sessions_gets_the_experimental_route_and_parses_camelcase_entries() {
     let server = TestHttpServer::start().await;

@@ -276,6 +276,18 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     /// limit kept only a prefix.
     async fn list_sessions(&self, query: SessionListQuery) -> Result<SessionList>;
 
+    /// One lightweight request proving a freshly started server is past its
+    /// startup window, before the caller sends its first real work.
+    ///
+    /// Any HTTP response — success or error — is `Ok(())`; a transport failure
+    /// is an `Err` carrying the failure. The lifecycle retry
+    /// ([`wait_for_server_ready`]) bounds each attempt and retries a transport
+    /// failure until its outer deadline, so a server whose startup window
+    /// swallows requests recovers once it finally responds, while a wedged one
+    /// still fails. Implementations pick their generation's cheapest single
+    /// request rather than walking mutable state such as the session list.
+    async fn readiness_probe(&self) -> Result<()>;
+
     /// Session locations observed on the backend's live event stream since the
     /// last drain, as `(session_id, directory)` pairs. The default is empty:
     /// a client without a live move event (V1, Codex) reports nothing, and
@@ -1252,6 +1264,10 @@ mod core_only_client {
 
         async fn list_sessions(&self, _query: SessionListQuery) -> Result<SessionList> {
             Ok(SessionList::default())
+        }
+
+        async fn readiness_probe(&self) -> Result<()> {
+            Ok(())
         }
 
         async fn update_session_title(&self, _session_id: &str, _title: &str) -> Result<()> {

@@ -62,9 +62,12 @@ pub struct MockBackend {
     /// Lets a test let the auto-accept walk succeed and park only the common
     /// target walk. `0` is off.
     pub hang_session_info_on_call: Arc<std::sync::atomic::AtomicUsize>,
-    /// Same as `hang_list_permissions`, for `list_sessions` (the Lazy Start
-    /// readiness probe).
+    /// Same as `hang_list_permissions`, for `list_sessions` (a stalled card
+    /// refresh's read).
     pub hang_list_sessions: Arc<std::sync::atomic::AtomicUsize>,
+    /// Same as `hang_list_permissions`, for `readiness_probe` (the Lazy Start
+    /// readiness probe's wedged startup window).
+    pub hang_readiness_probe: Arc<std::sync::atomic::AtomicUsize>,
     /// While set, `list_permissions` fails with the structural 500 a deleted
     /// session directory produces (`FileSystem.realPath` ENOENT, #421) instead
     /// of serving the scripted requests. Flippable mid-test: a sweep must stop
@@ -409,6 +412,9 @@ pub struct MockBackend {
     pub fail_title_patch: bool,
     /// Counts `list_sessions` invocations (asserts the query-keyed cache).
     pub list_sessions_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Counts `readiness_probe` invocations (the Lazy Start readiness wait
+    /// probes the lightweight readiness surface, never `list_sessions`).
+    pub readiness_probe_calls: Arc<std::sync::atomic::AtomicUsize>,
     /// Records every structural query `list_sessions` received, in call order.
     pub session_list_queries: Arc<tokio::sync::Mutex<Vec<crate::backend::types::SessionListQuery>>>,
     /// Available agents served by `list_agents` (for the `/agent` card).
@@ -728,6 +734,7 @@ impl MockBackend {
             hang_session_info: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             hang_session_info_on_call: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             hang_list_sessions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            hang_readiness_probe: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fail_list_permissions: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             list_permission_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             list_question_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -825,6 +832,7 @@ impl MockBackend {
             update_title_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_title_patch: false,
             list_sessions_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            readiness_probe_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_list_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             agents: Vec::new(),
             skills: Vec::new(),
@@ -1781,10 +1789,17 @@ impl MockBackend {
         self
     }
 
-    /// Scenario: the next `count` `list_sessions` calls hang forever (the Lazy
-    /// Start readiness probe's wedged startup window).
+    /// Scenario: the next `count` `list_sessions` calls hang forever.
     pub(crate) fn hang_session_lists(&self, count: usize) -> &Self {
         self.hang_list_sessions
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    /// Scenario: the next `count` `readiness_probe` calls hang forever (the
+    /// Lazy Start readiness probe's wedged startup window).
+    pub(crate) fn hang_readiness_probes(&self, count: usize) -> &Self {
+        self.hang_readiness_probe
             .store(count, std::sync::atomic::Ordering::SeqCst);
         self
     }

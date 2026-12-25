@@ -3139,6 +3139,10 @@ impl Backend for CodexClient {
         Ok(query.apply_locally(crate::backend::types::SessionList::new(sessions, false)))
     }
 
+    async fn readiness_probe(&self) -> Result<()> {
+        Ok(()) // the app-server connection is already initialized at attach
+    }
+
     async fn update_session_title(&self, session_id: &str, title: &str) -> Result<()> {
         self.threads()
             .rename(session_id, title)
@@ -4144,6 +4148,10 @@ impl Backend for CodexLifecycle {
         query: crate::backend::types::SessionListQuery,
     ) -> Result<crate::backend::types::SessionList> {
         Backend::list_sessions(&self.current().await?, query).await
+    }
+
+    async fn readiness_probe(&self) -> Result<()> {
+        Backend::readiness_probe(&self.current().await?).await
     }
 
     async fn update_session_title(&self, session_id: &str, title: &str) -> Result<()> {

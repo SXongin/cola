@@ -351,14 +351,13 @@ where
 /// A server may accept TCP before its HTTP dispatch is fully wired up;
 /// requests landing in that startup window are swallowed silently and hang
 /// forever — the Lazy Start flow's first request always landed there, hanging
-/// the turn silently (the Lazy Start silent-hang incident). Each probe is
-/// short-bounded so a wedged attempt is abandoned and retried on a fresh
-/// connection. An **HTTP response** — success or error — counts as ready: the
-/// failure mode being dodged is a swallowed request (no response at all), and a
-/// responding server is past the window even when it answers with an error. A
-/// **transport** failure (connect/send/timeout) is not a response and keeps
-/// retrying: a connection reset between the generation probe and this probe
-/// must not be read as readiness.
+/// the turn silently (the Lazy Start silent-hang incident). Each attempt
+/// bounds the backend's lightweight [`Backend::readiness_probe`] (V2
+/// `GET /api/info`, V1 `GET /global/health`), never the full session-list
+/// walk, so a wedged attempt is abandoned and retried on a fresh connection.
+/// An **HTTP response** — success or error — counts as ready; a **transport**
+/// failure (connect/send/timeout) is not a response and keeps retrying until
+/// the outer deadline.
 pub(crate) async fn wait_for_server_ready<T>(
     backend: &T,
     timeout: Duration,
@@ -368,13 +367,8 @@ where
 {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        match tokio::time::timeout(
-            Duration::from_millis(1500),
-            backend.list_sessions(crate::backend::types::SessionListQuery::default()),
-        )
-        .await
-        {
-            Ok(Ok(_)) => return Ok(()),
+        match tokio::time::timeout(Duration::from_millis(1500), backend.readiness_probe()).await {
+            Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) if answered(&error) => return Ok(()),
             Ok(Err(_)) | Err(_) => {
                 if tokio::time::Instant::now() >= deadline {

@@ -91,6 +91,13 @@ impl crate::backend::Backend for MockBackend {
         )))
     }
 
+    async fn readiness_probe(&self) -> crate::error::Result<()> {
+        hang_if_scripted(&self.hang_readiness_probe).await;
+        self.readiness_probe_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
     fn take_session_moves(&self) -> Vec<(String, String)> {
         std::mem::take(&mut *self.pending_session_moves.lock().expect("pending moves lock"))
     }

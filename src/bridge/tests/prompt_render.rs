@@ -761,13 +761,45 @@ async fn subtitle_degrades_when_session_info_hangs() {
     assert_eq!(subtitle, "01ba0ed");
 }
 
+/// The Lazy Start readiness probe must never walk the session list: a store
+/// too large to list within the per-attempt bound must still pass on the
+/// first lightweight probe, without invoking `list_sessions` at all.
+#[tokio::test]
+async fn readiness_wait_uses_the_lightweight_probe_not_the_session_list() {
+    let mock = MockBackend::new(realistic_parts());
+    mock.hang_session_lists(usize::MAX);
+    let list_calls = mock.list_sessions_calls.clone();
+    let probe_calls = mock.readiness_probe_calls.clone();
+    let backend: Arc<dyn crate::backend::Backend> = Arc::new(mock);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        crate::backend::wait_for_server_ready(&*backend, std::time::Duration::from_secs(10)),
+    )
+    .await
+    .expect("readiness must not wait on list_sessions");
+    assert!(
+        result.is_ok(),
+        "a responding lightweight probe is readiness: {result:?}"
+    );
+    assert_eq!(
+        list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "readiness must not invoke list_sessions"
+    );
+    assert_eq!(
+        probe_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the first probe response returns Ok without retrying"
+    );
+}
+
 /// The Lazy Start readiness probe must keep retrying through wedged
 /// attempts (the spawned server's startup window) and only return once
-/// the server actually serves a request.
+/// the server actually answers the lightweight probe.
 #[tokio::test]
 async fn readiness_wait_recovers_after_wedged_attempts() {
     let mock = MockBackend::new(realistic_parts());
-    mock.hang_session_lists(2);
+    mock.hang_readiness_probes(2);
     let backend: Arc<dyn crate::backend::Backend> = Arc::new(mock);
     let result = crate::backend::wait_for_server_ready(&*backend, std::time::Duration::from_secs(10)).await;
     assert!(
@@ -782,7 +814,7 @@ async fn readiness_wait_recovers_after_wedged_attempts() {
 #[tokio::test]
 async fn readiness_wait_fails_when_server_never_serves() {
     let mock = MockBackend::new(realistic_parts());
-    mock.hang_session_lists(usize::MAX);
+    mock.hang_readiness_probes(usize::MAX);
     let backend: Arc<dyn crate::backend::Backend> = Arc::new(mock);
     let result = crate::backend::wait_for_server_ready(&*backend, std::time::Duration::from_secs(2)).await;
     assert!(
