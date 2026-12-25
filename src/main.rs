@@ -335,23 +335,25 @@ fn process_identity(pid: i32) -> Result<Option<ProcessIdentity>, sysinfo::Error>
 /// Guards the takeover path: never kill a PID that reuse has handed to an
 /// unrelated program (the lock file may carry a stale PID). Uses the
 /// executable name first (registered by the OS, not spoofable via argv), with
-/// the command-line argv as a fallback.
+/// the command-line argv as a fallback. Only the file name counts, never a
+/// parent directory that happens to carry `cola`.
 pub(crate) fn is_cola_process(pid: i32) -> bool {
     let Ok(Some((exe, argv0))) = process_identity(pid) else {
         return false;
     };
-    if exe.as_ref().is_some_and(|e| e.to_string_lossy().contains("cola")) {
-        return true;
-    }
-    if argv0.is_some_and(|a| a.contains("cola")) {
+    if exe.as_deref().is_some_and(process::is_cola_executable_name)
+        || argv0
+            .as_deref()
+            .is_some_and(|arg| process::is_cola_executable_name(std::path::Path::new(arg)))
+    {
         return true;
     }
     exe.as_deref().is_some_and(executable_matches_own_binary)
 }
 
-/// A copied/renamed cola binary (`assistant`, for example) has neither "cola"
-/// in its executable path nor argv0, so compare its bytes with the running
-/// CLI's own executable as the fallback identity.
+/// A copied/renamed cola binary (`assistant`, for example) has neither a cola
+/// executable name nor argv0, so compare its bytes with the running CLI's own
+/// executable as the fallback identity.
 fn executable_matches_own_binary(exe: &std::path::Path) -> bool {
     use std::io::Read;
     let Ok(current) = std::env::current_exe() else {
@@ -3457,6 +3459,39 @@ start_server = "never"
         // cola — the guard must recognise it (the takeover path depends on it).
         assert!(is_cola_process(std::process::id() as i32));
         assert!(!is_cola_process(i32::MAX - 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_cola_process_ignores_a_parent_directory_named_cola() {
+        let dir = tempfile::Builder::new().prefix("cola-runner").tempdir().unwrap();
+        let link = dir.path().join("codex");
+        std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+        let mut child = std::process::Command::new(&link)
+            .args(["-c", "read _line"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn codex outside a cola-named directory");
+        let pid = child.id() as i32;
+        let expected = link.to_string_lossy().into_owned();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline
+            && !crate::process::cmd(pid).is_some_and(|cmd| cmd.first() == Some(&expected))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            link.to_string_lossy().contains("cola"),
+            "the temp directory must carry the substring under test"
+        );
+        assert!(
+            !is_cola_process(pid),
+            "a cola-named parent directory must not make another executable a cola process"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

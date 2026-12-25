@@ -48,6 +48,16 @@ pub fn exe(pid: i32) -> Option<std::path::PathBuf> {
         .and_then(|p| p.exe().map(|e| e.to_path_buf()))
 }
 
+/// The executable file name cola runs under (`cola`, `cola-<suffix>`, and the
+/// Windows `.exe` forms). A directory named `cola` in the path is not identity.
+pub(crate) fn is_cola_executable_name(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    name == "cola" || name == "cola.exe" || name.starts_with("cola-")
+}
+
 /// The environment of a process, from sysinfo (`None` if not visible). Used to
 /// tell whether a supervisor owns a running cola (ADR-0021): systemd stamps
 /// `INVOCATION_ID`/`SYSTEMD_EXEC_PID` into every unit process, launchd sets
