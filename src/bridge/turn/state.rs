@@ -943,10 +943,6 @@ const MAX_CARD_ABANDONMENTS: u8 = 2;
 /// Once it expires the card keeps its previous body and the WARN names the block.
 pub(super) const BLOCK_ARRIVAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(45);
 
-/// The one line a live permission/question block collapses to on a card whose
-/// step is over (ADR-0120 §4, #1241).
-const RETIRED_CONTROLS_LINE: &str = "已随运行结束失效";
-
 /// Whether the arrival window's deadline has passed (issue #1103).
 pub(super) fn arrival_window_expired(deadline: &std::sync::atomic::AtomicU64) -> bool {
     now_ms() >= deadline.load(std::sync::atomic::Ordering::Relaxed)
@@ -3285,21 +3281,10 @@ impl StreamAccumulator {
         !self.block_arrival_owed() && self.has_open_typed_answer()
     }
 
-    /// Whether any resident question block still renders a typed answer field —
-    /// the raw premise of [`Self::awaits_typed_answer`], WITHOUT the owed
-    /// arrival window's carve-out. The finalized-prefix claim reads this
-    /// (issue #1208): its keyless retry is freeze-blind, and a card may still be
-    /// displaying an older form while a newer block's arrival is owed, so the
-    /// conservative answer is "a box may be on screen". A resolved question and
-    /// a permission block have no input, so neither counts.
+    /// Whether any resident question block renders a typed answer field —
+    /// the raw premise of [`Self::awaits_typed_answer`], without the arrival
+    /// carve-out (issue #1208). A permission or resolved block has no input.
     pub(super) fn has_open_typed_answer(&self) -> bool {
-        // A card whose step is over renders its question blocks as prose
-        // (ADR-0120 §4, #1241), so no input exists for anyone to type into —
-        // and the ending's own repaint must never be frozen by a box the card
-        // no longer shows.
-        if self.card_state.retires_live_controls() {
-            return false;
-        }
         self.interactions.iter().any(|block| match block {
             InteractionBlock::Question(q) => q.awaits_typed_answer(),
             InteractionBlock::Permission(_) | InteractionBlock::Receipt(_) => false,
@@ -4674,7 +4659,7 @@ impl StreamAccumulator {
                 && let Some(todo) = &self.todo_panel
             {
                 let session = self.session_id.as_deref();
-                let step_ended = self.card_state.retires_live_controls();
+                let step_ended = self.card_state.step_ended();
                 comps += match todo {
                     TodoPanel::List { .. } => 1,
                     // A malformed `todowrite` fallback is an ordinary Tool
@@ -4825,16 +4810,11 @@ impl StreamAccumulator {
         }
     }
 
-    /// Render the tail's live permission/question blocks (ADR-0038) onto
-    /// `builder`, returning it with each rendered block's element span. On a
-    /// card whose step is over (`retired`, ADR-0120 §4, #1241) a block keeps
-    /// its prose and loses every control, with one [`RETIRED_CONTROLS_LINE`]
-    /// saying why; the span is still recorded, so a racing click and the
-    /// repaint machinery find the block by its request id.
+    /// Render the tail's live permission/question blocks (ADR-0038) with their
+    /// spans. A pending request keeps controls on a terminal card (ADR-0144).
     fn render_interactions(
         &self,
         mut builder: CardBuilder,
-        retired: bool,
     ) -> (CardBuilder, Vec<crate::bridge::card_handles::BlockSpan>) {
         let mut spans: Vec<crate::bridge::card_handles::BlockSpan> = Vec::new();
         for block in &self.interactions {
@@ -4842,19 +4822,15 @@ impl StreamAccumulator {
             match block {
                 InteractionBlock::Permission(p) => {
                     builder = builder.with_text(&format!("🔐 **权限请求**\n{}", p.body));
-                    if retired {
-                        builder = builder.with_text(RETIRED_CONTROLS_LINE);
-                    } else {
-                        for btn in crate::feishu::card::question::permission_buttons(
-                            &p.session_id,
-                            &p.request_id,
-                            &p.directory,
-                            p.always_supported,
-                            p.decision,
-                            p.summary_digest,
-                        ) {
-                            builder = builder.with_element(btn);
-                        }
+                    for btn in crate::feishu::card::question::permission_buttons(
+                        &p.session_id,
+                        &p.request_id,
+                        &p.directory,
+                        p.always_supported,
+                        p.decision,
+                        p.summary_digest,
+                    ) {
+                        builder = builder.with_element(btn);
                     }
                 }
                 InteractionBlock::Question(q) => {
@@ -4870,33 +4846,19 @@ impl StreamAccumulator {
                     {
                         continue;
                     }
-                    let elements = if retired {
-                        crate::feishu::card::question::question_prose_elements(
-                            &q.title,
-                            q.uncollectable,
-                            &q.questions,
-                            &q.answers,
-                            &q.done,
-                        )
-                    } else {
-                        crate::feishu::card::question::question_elements(
-                            &q.title,
-                            q.uncollectable,
-                            &q.request_id,
-                            &q.session_id,
-                            &q.questions,
-                            &q.directory,
-                            &q.answers,
-                            &q.done,
-                            q.open,
-                            &q.drafts,
-                        )
-                    };
-                    for el in elements {
+                    for el in crate::feishu::card::question::question_elements(
+                        &q.title,
+                        q.uncollectable,
+                        &q.request_id,
+                        &q.session_id,
+                        &q.questions,
+                        &q.directory,
+                        &q.answers,
+                        &q.done,
+                        q.open,
+                        &q.drafts,
+                    ) {
                         builder = builder.with_element(el);
-                    }
-                    if retired {
-                        builder = builder.with_text(RETIRED_CONTROLS_LINE);
                     }
                 }
                 InteractionBlock::Receipt(_) => continue,
@@ -5133,8 +5095,7 @@ impl StreamAccumulator {
             // here — their entry is only a tombstone that keeps a racing poll
             // from re-surfacing the request. Each live block's element range is
             // recorded for the card handle.
-            let (rendered, interaction_spans) =
-                self.render_interactions(builder, state.retires_live_controls());
+            let (rendered, interaction_spans) = self.render_interactions(builder);
             builder = rendered;
             spans = interaction_spans;
 
@@ -8722,11 +8683,10 @@ mod tests {
         assert_eq!(card.live_run_count(), 1);
     }
 
-    /// ADR-0120 §4 (#1241): a question block on an ended card renders no input,
-    /// so the typed-answer freeze must not engage — otherwise the ending's own
-    /// repaint (which carries the retirement line) could never land.
+    /// ADR-0144: a pending question's typed box stays rendered on an ended
+    /// card, so the typed-answer freeze keeps protecting it there too.
     #[test]
-    fn a_terminal_card_has_no_typed_answer_to_freeze_for() {
+    fn a_terminal_card_keeps_the_typed_answer_freeze_for_its_pending_question() {
         let mut acc = StreamAccumulator::new("test");
         acc.add_interaction(pending_question_block());
         assert!(acc.awaits_typed_answer(), "a live card protects its box");
@@ -8737,16 +8697,14 @@ mod tests {
             CardState::Done,
             CardState::FollowedUp,
             CardState::Unreceived,
+            CardState::LostContact,
         ] {
             acc.set_card_state(state.clone());
             assert!(
-                !acc.awaits_typed_answer() && !acc.has_open_typed_answer(),
-                "{state:?} renders no box to freeze for"
+                acc.awaits_typed_answer() && acc.has_open_typed_answer(),
+                "{state:?} keeps the pending box and its freeze"
             );
         }
-        // Lost contact keeps the control (and so the freeze) alive.
-        acc.set_card_state(CardState::LostContact);
-        assert!(acc.awaits_typed_answer());
     }
 
     fn pending_permission_block() -> InteractionBlock {
@@ -8856,13 +8814,11 @@ mod tests {
         );
     }
 
-    /// ADR-0120 §4 / #1241: a card whose step is over renders its live
-    /// permission and question blocks as prose only — no permission button, no
-    /// question form/input — each with the 「已随运行结束失效」 line, while the
-    /// block spans stay recorded so a racing click and the repaint machinery
-    /// still find the block by request id.
+    /// ADR-0144: a still-pending permission/question block keeps its controls in
+    /// every card state — ended (`Done`, `Error`, …), `LostContact`, or live —
+    /// and its span stays recorded for the click and repaint machinery.
     #[test]
-    fn every_ended_step_retires_live_controls_but_keeps_prose_and_spans() {
+    fn every_card_state_keeps_pending_live_controls() {
         for state in [
             CardState::Error,
             CardState::Interrupted,
@@ -8870,6 +8826,8 @@ mod tests {
             CardState::Done,
             CardState::FollowedUp,
             CardState::Unreceived,
+            CardState::LostContact,
+            CardState::Streaming,
         ] {
             let mut acc = StreamAccumulator::new("test");
             acc.set_capabilities(crate::backend::AgentCapabilities::full());
@@ -8879,61 +8837,27 @@ mod tests {
             let built = acc.build_card_unsplit();
             let card = built.card.to_string();
             assert!(card.contains("🔐 **权限请求**"), "{state:?}: {card}");
-            assert!(card.contains("rm -rf target"), "{state:?}: {card}");
-            assert!(card.contains("选择目录"), "{state:?}: {card}");
-            assert!(
-                card.contains("请确认"),
-                "the question title stays: {state:?}: {card}"
-            );
-            assert!(
-                !card.contains("\"action\":\"perm\""),
-                "{state:?} must render no permission control: {card}"
-            );
-            assert!(
-                !card.contains("\"action\":\"question\"") && !card.contains("\"tag\":\"form\""),
-                "{state:?} must render no question control: {card}"
-            );
-            assert!(
-                !card.contains("\"tag\":\"input\"") && !card.contains("\"tag\":\"overflow\""),
-                "{state:?} must render no input: {card}"
-            );
-            assert_eq!(
-                card.matches("已随运行结束失效").count(),
-                2,
-                "one retirement line per block: {state:?}: {card}"
-            );
-            let ids: Vec<&str> = built.spans.iter().map(|s| s.request_id.as_str()).collect();
-            assert_eq!(
-                ids,
-                ["per_1", "que_1"],
-                "the block spans stay recorded for a racing click: {state:?}"
-            );
-        }
-    }
-
-    /// The one exception (ADR-0120 §4): a Lost contact card's run may still be
-    /// alive, so its live controls stay answerable — and a live card keeps
-    /// them too.
-    #[test]
-    fn a_lost_contact_or_live_card_keeps_its_controls() {
-        for state in [CardState::LostContact, CardState::Streaming] {
-            let mut acc = StreamAccumulator::new("test");
-            acc.set_capabilities(crate::backend::AgentCapabilities::full());
-            acc.add_interaction(pending_permission_block());
-            acc.add_interaction(pending_question_block());
-            acc.set_card_state(state.clone());
-            let card = acc.build_card_unsplit().card.to_string();
             assert!(
                 card.contains("\"action\":\"perm\""),
                 "{state:?} keeps the permission controls: {card}"
             );
             assert!(
-                card.contains("\"tag\":\"form\"") && card.contains("\"tag\":\"input\""),
+                card.contains("\"action\":\"question\"") && card.contains("\"tag\":\"form\""),
                 "{state:?} keeps the question controls: {card}"
             );
             assert!(
+                card.contains("\"tag\":\"input\""),
+                "{state:?} keeps the question input: {card}"
+            );
+            assert!(
                 !card.contains("已随运行结束失效"),
-                "{state:?} retires nothing: {card}"
+                "{state:?} retires no pending request's controls: {card}"
+            );
+            let ids: Vec<&str> = built.spans.iter().map(|s| s.request_id.as_str()).collect();
+            assert_eq!(
+                ids,
+                ["per_1", "que_1"],
+                "the block spans stay recorded for a click: {state:?}"
             );
         }
     }

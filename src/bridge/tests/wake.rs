@@ -5517,10 +5517,9 @@ async fn a_refused_resume_leaves_the_wake_unhanded_over() {
     );
 }
 
-/// A Wake's Fresh arm must not replace a `LostContact` card that still carries a
-/// live Permission/Question: cola lost sight of a run that may still be alive,
-/// so the block is still answerable and the takeover would strip it (ADR-0100,
-/// ADR-0120 §4 — this ending alone keeps its controls).
+/// A Wake's Fresh arm must not replace a terminal card that still carries a
+/// live Permission/Question: the block is still answerable and the takeover
+/// would strip it (ADR-0100, ADR-0144).
 #[tokio::test]
 async fn a_wake_does_not_replace_a_lost_contact_card_with_a_live_block() {
     let _wd = test_work_dir();

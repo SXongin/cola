@@ -13,6 +13,10 @@
 > `Unreceived`) retires them, so the not-supersedable exception below applies to
 > `LostContact` alone.
 >
+> **Amended by ADR-0144**: any terminal card carrying a live Permission/Question
+> keeps its answerable controls and stays un-supersedable until the request
+> resolves; the `LostContact`-only exception above is superseded.
+>
 > **Amended (2026-12-06, issue #1294)**: the question block is one root-level
 > `form` only when it holds a direct form submit. A folded question's switch is
 > nested in a panel and does not count for Feishu; a Boolean / External /
