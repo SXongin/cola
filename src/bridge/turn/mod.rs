@@ -17,6 +17,8 @@ mod wake;
 /// `turn/state.rs`'s card session — is unchanged by the module split.
 pub(crate) use admission::AdmitOutcome;
 
+pub(crate) use interaction::DeferredEndingAck;
+
 pub(crate) use wake::{
     ArmedTakeover, ContinuationFacts, ContinuationLine, ExternalCardLead, PreparedExternalRender,
     ProjectedSlice, WakeContinuation,

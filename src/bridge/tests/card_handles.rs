@@ -1112,6 +1112,69 @@ async fn a_deferred_terminal_ending_lands_after_the_typed_answer_resolves() {
     assert_eq!(backend.reply_question_calls.lock().await.len(), 1);
 }
 
+/// #1297 / ADR-0144: an oversized deferred terminal body is not returned as
+/// one callback card; the split-capable flush fallback lands the terminal
+/// continuation instead.
+#[tokio::test]
+async fn an_oversized_deferred_ending_falls_back_to_the_split_flush() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_question(question_request("que_long", "ses_long"));
+    let backend = Arc::new(backend);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
+    seed_session(&app, "ses_long", "/work").await;
+    seed_term_card(&app, "ses_long", "om_long", "回合内容。").await;
+
+    let mut seen = std::collections::HashSet::new();
+    app.question.sweep(&app.flow_handles(), &mut seen).await;
+    let cards = app.cards_handle();
+    Turn::push_text(&cards, "ses_long", &"很长的回答。".repeat(1500)).await;
+    let anchor = turn_anchor(5_000);
+    Turn::set_turn_anchor(&cards, "ses_long", &anchor).await;
+    assert!(
+        Turn::apply_disposition_if_anchor(
+            backend.as_ref(),
+            &cards,
+            "ses_long",
+            &anchor,
+            &crate::bridge::turn::Disposition::Failed("boom".into()),
+        )
+        .await
+    );
+    for (index, answer) in [(0, "/a"), (1, "main")] {
+        app.host_action_on_message(
+            serde_json::json!({
+                "action": "question",
+                "reply": "answer",
+                "request_id": "que_long",
+                "session_id": "ses_long",
+                "directory": "/work",
+                "question_index": index,
+                "answer": answer,
+            }),
+            "om_long",
+        )
+        .await
+        .expect("the answer click is acknowledged");
+    }
+
+    let calls = platform.calls.lock().await.clone();
+    let terminal_landed = calls.iter().any(|call| match call {
+        PlatformCall::ReplyCard { card, .. } | PlatformCall::SendCard { card, .. } => {
+            card_text(card).contains("boom")
+        }
+        PlatformCall::UpdateMessage { card, .. } => card_text(card).contains("boom"),
+        _ => false,
+    });
+    assert!(
+        terminal_landed,
+        "the split flush lands the deferred terminal body on a card: {calls:?}"
+    );
+}
+
 /// #1297: a partial question selection survives the turn ending and stays
 /// visible beside the remaining controls on the terminal card.
 #[tokio::test]
