@@ -52,8 +52,10 @@ fn decided_ack(
     decided: Decided,
 ) -> CardActionResult {
     if decided == Decided::Running {
+        let card = card_replay_card(decisions, key)
+            .unwrap_or_else(|| build_progress_card(&clicked_target(value), SELECTOR_ALREADY_LEAD));
         return CardActionResult {
-            card: Some(build_progress_card(&clicked_target(value), SELECTOR_ALREADY_LEAD)),
+            card: Some(card),
             toast: None,
         };
     }
@@ -162,6 +164,10 @@ pub(crate) fn run<'a>(
             return Some(decided_ack(decisions, &key, value, decided));
         }
         let target_id = clicked_target(value);
+        // Remember the target on the Running surface so a pager callback (which
+        // carries no target id) cannot replace it with a `?` title.
+        let running_replay = build_progress_card(&target_id, SELECTOR_ALREADY_LEAD);
+        sync_selector_replay_card(decisions, &clicked, running_replay);
         let patch_after = callback_started + crate::feishu::ws::CARD_ACK_BUDGET;
         let decisions = Arc::clone(&app.restart_cards);
         let thread_key = thread_key_from_value(value);

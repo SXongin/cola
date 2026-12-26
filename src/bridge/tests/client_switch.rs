@@ -3315,6 +3315,10 @@ async fn pager_replay_after_selector_running_does_not_overwrite_progress() {
         "the progress surface stays standing: {text}"
     );
     assert!(
+        text.contains("Agent Client `client_00`") && !text.contains("`?`"),
+        "the replayed progress surface keeps the running target id: {text}"
+    );
+    assert!(
         card_buttons(&card).is_empty(),
         "the selector page with live switch buttons is not resurrected: {card}"
     );
@@ -3327,4 +3331,247 @@ async fn pager_replay_after_selector_running_does_not_overwrite_progress() {
     .await;
     assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
     assert_eq!(restart.calls(), 1);
+}
+
+/// The confirm/progress/result/cancelled and notice builders clip long target
+/// ids and split unbounded body/error text so every card fits one message.
+#[test]
+fn client_switch_card_builders_bound_long_ids_and_error_text() {
+    use crate::config::ClientKind;
+    use crate::feishu::card::client_switch::{
+        TARGET_LABEL_CHARS, build_cancelled_card, build_confirm_card, build_progress_card, build_result_card,
+        build_selector_notice_card,
+    };
+    use crate::feishu::card::{MAX_CARD_COMPONENTS, MAX_CARD_JSON_CHARS};
+    let key = ThreadKey::new("chat_1".into(), "chat_1".into());
+    let long_id = format!("client_{}", "x".repeat(10_000 - "client_".len()));
+
+    let confirm = build_confirm_card(
+        &long_id,
+        ClientKind::Opencode,
+        "将中断 1 个正在进行的回合。",
+        &key,
+    );
+    let progress = build_progress_card(
+        &long_id,
+        &format!("正在切换到 Agent Client `{long_id}` 并重启 cola，稍候…"),
+    );
+    let result = build_result_card(
+        &long_id,
+        &format!("✅ 已切换到 Agent Client `{long_id}`（opencode）并重启 cola，稍候…"),
+    );
+    let cancelled = build_cancelled_card(&long_id);
+    let huge_error = format!("⚠️ 无法解析配置文件：{}", "e".repeat(30_000));
+    let notice = build_selector_notice_card(&huge_error);
+    let huge_result = build_result_card("ada", &huge_error);
+
+    for (name, card) in [
+        ("confirm", &confirm),
+        ("progress", &progress),
+        ("result", &result),
+        ("cancelled", &cancelled),
+        ("notice", &notice),
+        ("huge-result", &huge_result),
+    ] {
+        assert!(
+            card.to_string().len() <= MAX_CARD_JSON_CHARS,
+            "{name}: card exceeds the JSON budget: {}",
+            card.to_string().len()
+        );
+        assert!(
+            crate::feishu::card::session::card_components(card) <= MAX_CARD_COMPONENTS,
+            "{name}: card exceeds the component budget"
+        );
+        let text = card_text(card);
+        assert!(
+            !text.contains(&long_id),
+            "{name}: visible copy clips the long id: {text}"
+        );
+    }
+
+    let confirm_text = card_text(&confirm);
+    assert!(
+        confirm_text.contains('…'),
+        "the long id is clipped in confirm copy: {confirm_text}"
+    );
+    assert_eq!(
+        click(
+            &confirm,
+            crate::feishu::card::client_switch::CLIENT_SWITCH_CONFIRM_OP
+        )["target_client"],
+        long_id,
+        "the confirm callback carries the exact target id"
+    );
+    let cancel_target = click(
+        &confirm,
+        crate::feishu::card::client_switch::CLIENT_SWITCH_CANCEL_OP,
+    )["target_client"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        cancel_target.chars().count(),
+        TARGET_LABEL_CHARS + 1,
+        "cancel still names the clipped target without repeating the full id"
+    );
+    assert_eq!(
+        confirm.to_string().matches(&long_id).count(),
+        1,
+        "the full target id is carried only by the confirm callback"
+    );
+    assert!(
+        card_text(&progress).contains('…')
+            && card_text(&result).contains('…')
+            && card_text(&cancelled).contains('…'),
+        "long ids are clipped in progress/result/cancelled titles"
+    );
+    assert!(
+        card_text(&notice).contains('…') || card_text(&huge_result).contains('…'),
+        "oversized error text is clipped to the card budget"
+    );
+}
+
+/// An id whose full callback value cannot fit any card is refused explicitly
+/// with a fitting buttonless card rather than an oversize confirmation.
+#[test]
+fn confirm_card_refuses_an_impossible_id_explicitly_with_a_fitting_card() {
+    use crate::config::ClientKind;
+    use crate::feishu::card::client_switch::build_confirm_card;
+    use crate::feishu::card::{MAX_CARD_COMPONENTS, MAX_CARD_JSON_CHARS};
+    let key = ThreadKey::new("chat_1".into(), "chat_1".into());
+    let huge = "z".repeat(30_000);
+    let card = build_confirm_card(&huge, ClientKind::Opencode, "将中断 1 个正在进行的回合。", &key);
+    assert!(
+        card.to_string().len() <= MAX_CARD_JSON_CHARS,
+        "refusal card stays inside the JSON budget: {}",
+        card.to_string().len()
+    );
+    assert!(
+        crate::feishu::card::session::card_components(&card) <= MAX_CARD_COMPONENTS,
+        "refusal card stays inside the component budget"
+    );
+    let text = card_text(&card);
+    assert!(
+        text.contains("超出卡片容量") && text.contains("Agent Client id"),
+        "the refusal is explicit: {text}"
+    );
+    assert!(
+        card_buttons(&card).is_empty(),
+        "an impossible confirmation offers no dead confirm control"
+    );
+    assert!(
+        !card.to_string().contains(&huge),
+        "the impossible id is not repeated into the refusal card"
+    );
+}
+
+/// A busy `/client <long id>` posts a bounded confirmation (clipping visible
+/// copies, carrying the exact id once in confirm), and confirming switches
+/// end-to-end with bounded cards and the exact id written to the config.
+#[tokio::test(start_paused = true)]
+async fn busy_client_with_long_id_confirms_and_switches_end_to_end() {
+    let _wd = test_work_dir();
+    let long_id = format!("client_{}", "x".repeat(10_000 - "client_".len()));
+    let clients = format!("[clients.ada]\nkind = \"opencode\"\n\n[clients.{long_id}]\nkind = \"opencode\"\n");
+    let content = config_text(Some("ada"), &clients);
+    let expected = content.replace(
+        "default_client = \"ada\"",
+        &format!("default_client = \"{long_id}\""),
+    );
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    env.app.inflight.lock().await.insert("ses_busy".into());
+    send_command(&env.app, &format!("/client {long_id}"), "msg_busy_long").await;
+
+    let card = posted_card(&env.platform)
+        .await
+        .expect("busy long target asks for confirmation");
+    assert!(
+        card.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "confirmation card exceeds the JSON budget: {}",
+        card.to_string().len()
+    );
+    assert!(
+        crate::feishu::card::session::card_components(&card) <= crate::feishu::card::MAX_CARD_COMPONENTS,
+        "confirmation card exceeds the component budget"
+    );
+    let text = card_text(&card);
+    assert!(text.contains("将中断 1 个正在进行的回合"), "{text}");
+    assert!(text.contains('…'), "visible copy clips the long id: {text}");
+    assert!(!text.contains(&long_id), "visible copy is bounded: {text}");
+    let confirm_payload = click(
+        &card,
+        crate::feishu::card::client_switch::CLIENT_SWITCH_CONFIRM_OP,
+    );
+    assert_eq!(confirm_payload["target_client"], long_id);
+
+    let ack = env
+        .app
+        .host_action_on_message(confirm_payload, "om_busy_long")
+        .await
+        .expect("confirm is answered")
+        .card
+        .expect("confirm acks progress");
+    assert!(
+        ack.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "progress card exceeds the JSON budget"
+    );
+    wait_for_done(&env.app, "om_busy_long").await;
+    let patches = wait_for_patch_text(&env.platform, "om_busy_long", "已切换到 Agent Client").await;
+    let result_card = patches_to(&env.platform, "om_busy_long")
+        .await
+        .last()
+        .cloned()
+        .expect("result card was patched");
+    assert!(
+        result_card.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "result card exceeds the JSON budget: {}",
+        result_card.to_string().len()
+    );
+    assert!(
+        crate::feishu::card::session::card_components(&result_card)
+            <= crate::feishu::card::MAX_CARD_COMPONENTS
+    );
+    let result_text = card_text(&result_card);
+    assert!(
+        result_text.contains("已切换到 Agent Client") && !result_text.contains(&long_id),
+        "result copy clips the long id: {result_text}"
+    );
+    assert!(patches.iter().all(|text| !text.contains(&long_id)), "{patches:?}");
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
+    let cfg: Config = toml::from_str(&std::fs::read_to_string(&env.config_path).unwrap()).unwrap();
+    assert_eq!(cfg.bridge.default_client.as_deref(), Some(long_id.as_str()));
+    assert_eq!(restart.calls(), 1);
+}
+
+/// A busy `/client <id>` whose exact id cannot fit a confirmation card
+/// refuses with explicit text and leaves the config, Pending Sessions and
+/// restart hook untouched.
+#[tokio::test]
+async fn busy_client_with_impossible_id_refuses_with_explicit_text() {
+    let _wd = test_work_dir();
+    let huge = format!("z{}", "z".repeat(29_999));
+    let clients = format!("[clients.ada]\nkind = \"opencode\"\n\n[clients.{huge}]\nkind = \"opencode\"\n");
+    let content = config_text(Some("ada"), &clients);
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    seed_two_pendings(&env.app).await;
+    env.app.inflight.lock().await.insert("ses_busy".into());
+
+    send_command(&env.app, &format!("/client {huge}"), "msg_busy_impossible").await;
+
+    let texts = replied_texts(&env.platform).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains("超出卡片容量") && texts[0].contains("Agent Client id"),
+        "the refusal is explicit: {}",
+        texts[0]
+    );
+    assert!(
+        posted_card(&env.platform).await.is_none(),
+        "no rejected card is posted"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
 }

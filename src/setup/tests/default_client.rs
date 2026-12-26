@@ -1,11 +1,21 @@
 //! Direct tests for the shared `bridge.default_client` config writer (#1554).
 
 use crate::config::{ClientKind, Config};
-use crate::setup::default_client::{
-    DefaultClientSource, write_bridge_default_client, write_bridge_default_client_with,
-};
+use crate::setup::default_client::{DefaultClientSource, write_bridge_default_client_with};
 
 const FEISHU: &str = "[feishu]\napp_id = \"a\"\napp_secret = \"s\"\n";
+
+fn write_bridge_default_client(
+    path: &std::path::Path,
+    target_id: &str,
+    expected_kind: ClientKind,
+) -> anyhow::Result<()> {
+    let written = write_bridge_default_client_with(path, target_id, expected_kind, |content| {
+        Ok(DefaultClientSource::Write(content.to_string()))
+    })?;
+    assert!(written, "the identity preparation always writes on success");
+    Ok(())
+}
 
 fn codex_client(id: &str) -> String {
     format!("\n[clients.{id}]\nkind = \"codex\"\n")

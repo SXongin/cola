@@ -28,28 +28,10 @@ pub(crate) enum DefaultClientSource {
 /// backup; validation failure or persistent concurrent edits leave the
 /// original bytes untouched.
 ///
-/// The `/client` flow pairs [`prepare_bridge_default_client`] with
-/// [`commit_prepared_default_client`] instead, so its target Preflight runs
-/// on the exact bytes the commit checks; this identity form stays the shared
-/// writer contract exercised directly by the setup writer tests.
-#[allow(dead_code)]
-pub(crate) fn write_bridge_default_client(
-    path: &Path,
-    target_id: &str,
-    expected_kind: ClientKind,
-) -> anyhow::Result<()> {
-    let written = write_bridge_default_client_with(path, target_id, expected_kind, |content| {
-        Ok(DefaultClientSource::Write(content.to_string()))
-    })?;
-    debug_assert!(written, "the identity preparation always writes on success");
-    Ok(())
-}
-
-/// The shared retry loop behind [`write_bridge_default_client`]. `prepare`
-/// lets `cola setup` add its `[clients.codex]` scaffold to the freshly read
-/// source before the `default_client` merge; returning [`DefaultClientSource::Skip`]
-/// means a concurrent change made the scaffold unnecessary, so nothing is
-/// written.
+/// `prepare` lets `cola setup` add its `[clients.codex]` scaffold to the
+/// freshly read source before the `default_client` merge; returning
+/// [`DefaultClientSource::Skip`] means a concurrent change made the scaffold
+/// unnecessary, so nothing is written.
 pub(crate) fn write_bridge_default_client_with(
     path: &Path,
     target_id: &str,
