@@ -27,6 +27,12 @@ pub(crate) enum DefaultClientSource {
 /// `expected_kind`. Writes atomically with 0600 permissions and leaves no
 /// backup; validation failure or persistent concurrent edits leave the
 /// original bytes untouched.
+///
+/// The `/client` flow pairs [`prepare_bridge_default_client`] with
+/// [`commit_prepared_default_client`] instead, so its target Preflight runs
+/// on the exact bytes the commit checks; this identity form stays the shared
+/// writer contract exercised directly by the setup writer tests.
+#[allow(dead_code)]
 pub(crate) fn write_bridge_default_client(
     path: &Path,
     target_id: &str,
@@ -81,13 +87,14 @@ pub(crate) fn write_bridge_default_client_with(
 
 /// Apply the shared textual `bridge.default_client` rewrite to `content`,
 /// parse the full candidate and require `Config::active_client()` to resolve
-/// to `target_id`, without writing. The `/client` switch runs its target
-/// Preflight on the candidate before the shared atomic writer commits it.
+/// to `target_id`, without writing. Returns the candidate text alongside the
+/// parsed config and resolved client so the `/client` flow can run its target
+/// Preflight on the exact bytes it commits.
 pub(crate) fn prepare_bridge_default_client(
     path: &Path,
     content: &str,
     target_id: &str,
-) -> anyhow::Result<(Config, ActiveClient)> {
+) -> anyhow::Result<(String, Config, ActiveClient)> {
     let candidate = merge_bridge_default_client(content, target_id).ok_or_else(|| {
         anyhow::anyhow!(merge_refusal_message(
             path,
@@ -108,7 +115,19 @@ pub(crate) fn prepare_bridge_default_client(
             )
         );
     }
-    Ok((cfg, active))
+    Ok((candidate, cfg, active))
+}
+
+/// Commit a pre-Preflighted candidate atomically only while `source` is still
+/// the file's exact bytes. `false` means the source changed and the caller
+/// must re-read and re-run the full validation/Preflight before retrying, so a
+/// commit never lands on bytes whose Preflight was not run.
+pub(crate) fn commit_prepared_default_client(
+    path: &Path,
+    source: &str,
+    candidate: &str,
+) -> anyhow::Result<bool> {
+    write_if_source_unchanged(path, Some(source), candidate.as_bytes())
 }
 
 fn parse_and_resolve_candidate(path: &Path, candidate: &str) -> anyhow::Result<(Config, ActiveClient)> {

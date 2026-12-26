@@ -598,6 +598,140 @@ async fn restart_failure_keeps_config_and_a_later_old_client_switches_back() {
     assert_eq!(notify.target_client.as_deref(), Some("ada"));
 }
 
+/// A hand edit that changes the target's viability while Preflight is
+/// awaiting its probe is caught by the commit loop: the source-unchanged
+/// write refuses the stale candidate, and the retry re-runs structural
+/// validation and target Preflight on the changed bytes, refusing before any
+/// write/clear/restart.
+#[tokio::test]
+async fn source_change_during_preflight_is_rechecked_and_refused() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let blocking_content = config_text(
+        Some("ada"),
+        "[clients.ada]\nkind = \"opencode\"\n\n[clients.bob]\nkind = \"opencode\"\nstart_server = \"never\"\n",
+    );
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join(".cola")).unwrap();
+    let config_path = write_config(root.path(), &content);
+    let cfg = app_config_for(root.path(), &content);
+    let platform = Arc::new(RecordingPlatform::new());
+    let layout =
+        crate::state::StateLayout::new(cfg.bridge.session_file.clone(), Some(root.path().to_path_buf()));
+    let restart = ScriptedRestart::new();
+    let probe_path = config_path.clone();
+    let probe_content = blocking_content.clone();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_closure = Arc::clone(&probe_calls);
+    let service = services(restart.clone(), move |_id| {
+        let call = calls_for_closure.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == 2 {
+            std::fs::write(&probe_path, &probe_content).unwrap();
+        }
+        if call >= 3 {
+            Some(opencode_failing_probe())
+        } else {
+            Some(opencode_attached_probe())
+        }
+    });
+    let app = Arc::new(
+        App::with_layout_and_services(
+            cfg,
+            layout,
+            config_path.clone(),
+            Arc::new(MockBackend::new(realistic_parts())),
+            platform.clone(),
+            service,
+        )
+        .unwrap(),
+    );
+    app.completion_notice_delay_ms.store(0, Ordering::Relaxed);
+    let sessions_path = root.path().join("sessions.json");
+    seed_two_pendings(&app).await;
+
+    send_command(&app, "/client bob", "msg_switch_race").await;
+
+    let texts = replied_texts(&platform).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains("Startup-viability Preflight 未通过")
+            && texts[0].contains("共享 OpenCode 服务器")
+            && texts[0].contains("process table unavailable"),
+        "the changed target's failed Preflight is named: {}",
+        texts[0]
+    );
+    assert!(
+        probe_calls.load(Ordering::SeqCst) >= 3,
+        "the commit retry re-ran Preflight on the changed bytes"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        blocking_content,
+        "the concurrent hand edit is preserved, not overwritten"
+    );
+    assert_eq!(saved_pending_dirs(&sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert!(!crate::bridge::command::restart_notify_path(&app.layout).exists());
+}
+
+/// A failed post-write notification reply is best-effort: the committed
+/// switch still requests the restart exactly once.
+#[tokio::test]
+async fn progress_reply_failure_still_restarts_after_committed_switch() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+    env.platform.fail_reply_text_count.store(1, Ordering::SeqCst);
+
+    send_command(&env.app, "/client bob", "msg_switch_reply_fail").await;
+
+    let updated = std::fs::read_to_string(&env.config_path).unwrap();
+    let parsed: Config = toml::from_str(&updated).unwrap();
+    assert_eq!(parsed.bridge.default_client.as_deref(), Some("bob"));
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+    assert_eq!(restart.calls(), 1);
+    assert_eq!(read_notify(&env.app).target_client.as_deref(), Some("bob"));
+}
+
+/// A failed progress reply still attempts the restart, and a failed restart
+/// reports its error reply when the transport recovers.
+#[tokio::test]
+async fn progress_reply_failure_still_reports_a_restart_failure() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::failing(1, "spawn denied");
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+    env.platform.fail_reply_text_count.store(1, Ordering::SeqCst);
+
+    send_command(&env.app, "/client bob", "msg_switch_reply_fail_err").await;
+
+    let texts = replied_texts(&env.platform).await;
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("配置已更新，但重启失败：spawn denied")),
+        "{texts:?}"
+    );
+    let updated = std::fs::read_to_string(&env.config_path).unwrap();
+    let parsed: Config = toml::from_str(&updated).unwrap();
+    assert_eq!(parsed.bridge.default_client.as_deref(), Some("bob"));
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+    assert_eq!(restart.calls(), 1);
+}
+
 /// A config write failure leaves the file, Pending Sessions, and restart
 /// untouched.
 #[cfg(unix)]
