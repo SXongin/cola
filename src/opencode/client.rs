@@ -643,6 +643,13 @@ impl OpenCodeBackend {
         self.strategy().resume_supported()
     }
 
+    /// Whether the attached generation serves the background write
+    /// (`POST /api/session/{id}/background`, V2). See
+    /// [`crate::backend::Backend::background_supported`].
+    pub fn background_supported(&self) -> bool {
+        self.strategy().background_supported()
+    }
+
     pub async fn session_status(
         &self,
         session_id: &str,
@@ -778,6 +785,13 @@ impl OpenCodeBackend {
     /// [`Self::resume_supported`] is true.
     pub async fn resume(&self, session_id: &str) -> crate::error::Result<()> {
         self.strategy().resume(&self.transport, session_id).await
+    }
+
+    /// Move a session's blocking foreground work into the background
+    /// (`POST /api/session/{id}/background`, V2). Only called where
+    /// [`Self::background_supported`] is true.
+    pub async fn background(&self, session_id: &str) -> crate::error::Result<()> {
+        self.strategy().background(&self.transport, session_id).await
     }
 
     /// Compact a session's context. The `/api/session/{id}/compact` path is

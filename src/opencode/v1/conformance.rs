@@ -21,6 +21,7 @@ pub(crate) fn case() -> SessionCase {
         keeps_session_selection: false,
         reuse_continues_an_admitted_turn: true,
         resume_supported: false,
+        background_supported: false,
         capabilities: crate::backend::AgentCapabilities {
             background_runs: false,
             child_agents: crate::backend::ChildAgentMode::ChildSessions,

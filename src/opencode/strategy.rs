@@ -248,6 +248,12 @@ pub(crate) trait GenerationStrategy: Send + Sync {
     /// errors rather than silently doing nothing.
     async fn resume(&self, http: &Transport, session_id: &str) -> Result<()>;
 
+    /// Whether this generation serves the background write (`V2` only).
+    fn background_supported(&self) -> bool;
+
+    /// Move blocking foreground work into the background (`POST …/background`, V2).
+    async fn background(&self, http: &Transport, session_id: &str) -> Result<()>;
+
     async fn session_status(
         &self,
         http: &Transport,

@@ -1578,6 +1578,26 @@ async fn mcp_server_statuses_are_not_applicable_on_v1() {
     );
 }
 
+/// V1 carries no background endpoint: the capability answers false and a
+/// bypassed write errors instead of faking success, neither reaching the wire.
+#[tokio::test]
+async fn background_is_unsupported_and_spends_no_v1_request() {
+    let server = TestHttpServer::start().await;
+    let client = v1_wire_client(&server, None);
+
+    assert!(!client.background_supported());
+    let error = client.background("ses_1").await.unwrap_err();
+    assert!(
+        matches!(error, BridgeError::OpenCode(_)),
+        "V1's background write must be unreachable, not a silent success: {error:?}"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "V1's background write must not reach the wire: {:?}",
+        server.requests()
+    );
+}
+
 /// V1 carries no Background Tasks (no child sessions), so the child-evidence
 /// read answers no evidence without a request (#591, issue #464). The caller's
 /// subagent list is empty there anyway; this arm exists so the trait has no

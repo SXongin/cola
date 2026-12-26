@@ -540,6 +540,12 @@ pub struct MockBackend {
     /// false (V1: no resume endpoint, so the 重新发起 action degrades to a new
     /// Turn); a V2 scenario sets it true.
     pub resume_supported: bool,
+    /// Whether the mock speaks a generation with the background endpoint (V2)
+    /// — what [`crate::backend::Backend::background_supported`] answers.
+    /// Default false (V1 and Codex have no background write).
+    pub background_supported: bool,
+    /// Records every `background` call's session id (the `/background` path).
+    pub background_calls: Arc<tokio::sync::Mutex<Vec<String>>>,
     /// Records every `resume` call's session id (the 重新发起 action, #437).
     pub resume_calls: Arc<tokio::sync::Mutex<Vec<String>>>,
     /// The ordered recovery-write sequence the 重新发起 action issues
@@ -879,6 +885,8 @@ impl MockBackend {
             session_selection_error: None,
             reuse_continues_an_admitted_turn: true,
             resume_supported: false,
+            background_supported: false,
+            background_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             resume_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             recovery_ops: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_resume_count: std::sync::atomic::AtomicUsize::new(0).into(),
@@ -1145,6 +1153,13 @@ impl MockBackend {
     /// a new Turn.
     pub(crate) fn with_resume_supported(&mut self, supported: bool) -> &mut Self {
         self.resume_supported = supported;
+        self
+    }
+
+    /// Scenario: the mock speaks a generation with the background endpoint
+    /// (V2) — `/background` then issues its write instead of answering 不可用.
+    pub(crate) fn with_background_supported(&mut self, supported: bool) -> &mut Self {
+        self.background_supported = supported;
         self
     }
 

@@ -467,6 +467,21 @@ impl GenerationStrategy for V1Strategy {
         )))
     }
 
+    /// V1 has no background endpoint (nor `jobs.block` foreground blocking
+    /// tools): the bridge refuses `/background` before touching the network.
+    fn background_supported(&self) -> bool {
+        false
+    }
+
+    /// Unreachable by contract: [`Self::background_supported`] is false on V1,
+    /// so no caller may reach this. An Err keeps a bypass from looking like the
+    /// write landed.
+    async fn background(&self, _http: &Transport, session_id: &str) -> Result<()> {
+        Err(crate::error::BridgeError::OpenCode(format!(
+            "background {session_id}: V1 has no background endpoint"
+        )))
+    }
+
     /// The server's per-session run state for ONE session (canonical:
     /// `GET /session/status`, which returns `Record<sessionID, SessionStatus>`).
     ///
