@@ -494,6 +494,35 @@ async fn bare_client_refuses_missing_config_file_without_a_card() {
     assert_eq!(restart.calls(), 0);
 }
 
+/// A config whose single client id cannot fit any card is refused explicitly
+/// through bare `/client` instead of propagating a rejected card post.
+#[tokio::test]
+async fn bare_client_refuses_an_impossible_single_id_with_explicit_text() {
+    let _wd = test_work_dir();
+    let huge = "z".repeat(30_000);
+    let content = config_text(None, &format!("[clients.{huge}]\nkind = \"opencode\"\n\n"));
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+
+    send_command(&env.app, "/client", "msg_selector_impossible").await;
+
+    let texts = replied_texts(&env.platform).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains("Agent Client") && texts[0].contains("超出卡片容量"),
+        "the refusal is explicit: {}",
+        texts[0]
+    );
+    assert!(posted_card(&env.platform).await.is_none());
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(restart.calls(), 0);
+}
+
 /// A selector click on a non-current client while idle performs the same
 /// observable switch as `/client <id>`: only `bridge.default_client` changes,
 /// Pending Sessions clear, the notice carries the target, and the restart hook
@@ -1549,6 +1578,32 @@ fn selector_button_value(card: &serde_json::Value, target_id: &str) -> serde_jso
         .clone()
 }
 
+fn selector_page_value(card: &serde_json::Value, page: u64) -> serde_json::Value {
+    card_buttons(card)
+        .into_iter()
+        .find(|button| {
+            button["value"]["op"].as_str() == Some(crate::feishu::card::client_switch::CLIENT_SELECT_PAGE_OP)
+                && button["value"]["page"].as_u64() == Some(page)
+        })
+        .unwrap_or_else(|| panic!("no selector pager button for page {page} on {card}"))["value"]
+        .clone()
+}
+
+fn selector_switch_targets(card: &serde_json::Value) -> Vec<String> {
+    card_buttons(card)
+        .into_iter()
+        .filter(|button| {
+            button["value"]["op"].as_str() == Some(crate::feishu::card::client_switch::CLIENT_SELECT_OP)
+        })
+        .map(|button| {
+            button["value"]["target_client"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect()
+}
+
 async fn posted_card(platform: &RecordingPlatform) -> Option<serde_json::Value> {
     platform.calls.lock().await.iter().find_map(|call| match call {
         PlatformCall::ReplyCard { card, .. } => Some(card.clone()),
@@ -1567,13 +1622,30 @@ async fn wait_for_done(app: &Arc<App>, message_id: &str) {
             .lock()
             .unwrap()
             .get(message_id)
-            .is_some_and(|(decided, _, _)| *decided == crate::bridge::restart::Decided::Done)
+            .is_some_and(|record| record.decided == crate::bridge::restart::Decided::Done)
         {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("card {message_id} did not reach Done");
+}
+
+async fn wait_for_selector_done(app: &Arc<App>, message_id: &str) {
+    let key = format!("client_select:{message_id}");
+    for _ in 0..200 {
+        if app
+            .restart_cards
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|record| record.decided == crate::bridge::restart::Decided::Done)
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("selector card {message_id} did not reach Done");
 }
 
 async fn wait_for_patch_text(platform: &RecordingPlatform, message_id: &str, needle: &str) -> Vec<String> {
@@ -2562,11 +2634,15 @@ async fn replayed_selector_click_after_switch_is_a_no_op() {
         .host_action_on_message(payload, "om_selector_replay")
         .await
         .expect("replay is answered");
+    let replay_card = replay
+        .card
+        .expect("a done selector replay re-acks the result card");
+    let replay_text = card_text(&replay_card);
     assert!(
-        replay.card.is_none(),
-        "a done selector replay keeps the current card"
+        replay_text.contains("已切换到 Agent Client `bob`"),
+        "the replay ack carries the stored outcome: {replay_text}"
     );
-    assert!(replay.toast.is_some(), "the replay is acknowledged with a toast");
+    assert!(replay.toast.is_none(), "no generic toast replaces the outcome");
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(restart.calls(), 1, "no second restart");
     assert_eq!(
@@ -2714,5 +2790,317 @@ async fn selector_card_clips_long_ids_and_stays_within_card_budget() {
     assert_eq!(
         value["target_client"], long_id,
         "callback carries the exact target id"
+    );
+}
+
+/// A selector outcome that failed to PATCH is still recovered by a Done replay,
+/// whose ack carries the result card instead of a generic toast.
+#[tokio::test(start_paused = true)]
+async fn selector_done_replay_recovers_outcome_when_result_patch_fails() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    seed_two_pendings(&env.app).await;
+    env.platform.fail_update(UpdateFailure::Permanent, ALWAYS);
+
+    env.app
+        .host_action_on_message(selector_payload("ada"), "om_selector_lost")
+        .await
+        .expect("no-op selector click is answered");
+    wait_for_selector_done(&env.app, "om_selector_lost").await;
+
+    let replay = env
+        .app
+        .host_action_on_message(selector_payload("ada"), "om_selector_lost")
+        .await
+        .expect("replay is answered");
+    let card = replay.card.expect("Done replay re-acks the stored outcome card");
+    let text = card_text(&card);
+    assert!(
+        text.contains("已是当前活动项") && text.contains("Agent Client"),
+        "the replay ack carries the lost outcome: {text}"
+    );
+    assert!(replay.toast.is_none(), "no generic toast replaces the outcome");
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+}
+
+/// A busy selector click whose confirmation PATCH failed still re-surfaces the
+/// confirmation card on a Done replay.
+#[tokio::test(start_paused = true)]
+async fn selector_busy_done_replay_resurfaces_confirmation_when_patch_fails() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    seed_two_pendings(&env.app).await;
+    env.app.inflight.lock().await.insert("ses_busy".into());
+    send_command(&env.app, "/client", "msg_selector_busy_lost").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let payload = selector_button_value(&selector, "bob");
+    env.platform.fail_update(UpdateFailure::Permanent, ALWAYS);
+
+    env.app
+        .host_action_on_message(payload.clone(), "om_selector_busy_lost")
+        .await
+        .expect("selector click is answered");
+    wait_for_selector_done(&env.app, "om_selector_busy_lost").await;
+
+    let replay = env
+        .app
+        .host_action_on_message(payload, "om_selector_busy_lost")
+        .await
+        .expect("replay is answered");
+    let card = replay.card.expect("Done replay re-acks the confirmation card");
+    let text = card_text(&card);
+    assert!(
+        text.contains("将中断 1 个正在进行的回合") && text.contains("`bob`"),
+        "the confirmation surface is restored: {text}"
+    );
+    assert_eq!(card_buttons(&card).len(), 2, "confirm and cancel controls return");
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+}
+
+/// A config with ~100 clients paginates the selector card within the card
+/// byte/component budgets; the command posts page 1 and its pager rebuilds page
+/// 2, so every client remains reachable.
+#[tokio::test]
+async fn bare_client_with_many_clients_paginates_within_card_budget() {
+    let _wd = test_work_dir();
+    let mut clients = String::new();
+    for index in 0..100 {
+        clients.push_str(&format!("[clients.client_{index:03}]\nkind = \"opencode\"\n\n"));
+    }
+    let content = config_text(None, &clients);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+
+    send_command(&env.app, "/client", "msg_selector_many").await;
+
+    let first = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card even with many clients");
+    assert!(
+        first.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "first page exceeds the JSON budget: {}",
+        first.to_string().len()
+    );
+    assert!(
+        crate::feishu::card::session::card_components(&first) <= crate::feishu::card::MAX_CARD_COMPONENTS,
+        "first page exceeds the component budget"
+    );
+    let text = card_text(&first);
+    assert!(text.contains("第 1/"), "the page position is named: {text}");
+    assert!(text.contains("共 101 个 Agent Client"), "{text}");
+    let first_targets = selector_switch_targets(&first);
+    assert!(!first_targets.is_empty(), "page one lists switchable clients");
+    assert!(
+        first_targets.len() <= crate::feishu::card::picker::MAX_PICKER_BUTTONS_PER_CARD - 2,
+        "page one stays inside the switch-button budget"
+    );
+
+    let next = selector_page_value(&first, 2);
+    let page_two = env
+        .app
+        .host_action_on_message(next, "om_selector_many")
+        .await
+        .expect("next-page click is answered")
+        .card
+        .expect("pager ack replaces the selector card");
+    assert!(
+        page_two.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "second page exceeds the JSON budget: {}",
+        page_two.to_string().len()
+    );
+    assert!(
+        crate::feishu::card::session::card_components(&page_two) <= crate::feishu::card::MAX_CARD_COMPONENTS,
+        "second page exceeds the component budget"
+    );
+    let second_text = card_text(&page_two);
+    assert!(
+        second_text.contains("第 2/") && second_text.contains("`client_099`"),
+        "{second_text}"
+    );
+
+    let mut entries = vec![(
+        crate::config::DEFAULT_CLIENT_ID.to_string(),
+        crate::config::ClientKind::Opencode,
+    )];
+    entries.extend((0..100).map(|index| (format!("client_{index:03}"), crate::config::ClientKind::Opencode)));
+    let thread_key = ThreadKey::new("chat_1".into(), "chat_1".into());
+    let cards = crate::feishu::card::client_switch::build_selector_cards(
+        &entries,
+        crate::config::DEFAULT_CLIENT_ID,
+        crate::config::ClientKind::Opencode,
+        &thread_key,
+    )
+    .expect("many clients paginate");
+    assert!(cards.len() >= 2, "100 clients need multiple pages");
+    let mut targets = std::collections::BTreeSet::new();
+    for page in &cards {
+        assert!(page.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS);
+        assert!(
+            crate::feishu::card::session::card_components(page) <= crate::feishu::card::MAX_CARD_COMPONENTS
+        );
+        for target in selector_switch_targets(page) {
+            assert!(targets.insert(target), "a client appears on two pages");
+        }
+    }
+    assert_eq!(
+        targets.len(),
+        100,
+        "every configured non-current client is represented"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(restart.calls(), 0);
+}
+
+/// A config with ~30 long client ids still yields bounded pages, every client
+/// represented, and bare `/client` posts a card instead of failing the send.
+#[tokio::test]
+async fn bare_client_with_many_long_ids_posts_a_bounded_card() {
+    let _wd = test_work_dir();
+    let mut clients = String::new();
+    let mut ids = Vec::new();
+    for index in 0..30 {
+        let id = format!("long_{index:02}_{}", "x".repeat(490));
+        clients.push_str(&format!("[clients.{id}]\nkind = \"opencode\"\n\n"));
+        ids.push(id);
+    }
+    let content = config_text(None, &clients);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+
+    send_command(&env.app, "/client", "msg_selector_long_many").await;
+
+    let card = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card for long ids");
+    assert!(
+        card.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "long-id page exceeds the JSON budget: {}",
+        card.to_string().len()
+    );
+    assert!(
+        crate::feishu::card::session::card_components(&card) <= crate::feishu::card::MAX_CARD_COMPONENTS,
+        "long-id page exceeds the component budget"
+    );
+    assert!(card_text(&card).contains('…'), "visible copy clips the long id");
+    assert_eq!(restart.calls(), 0);
+
+    let mut entries = vec![(
+        crate::config::DEFAULT_CLIENT_ID.to_string(),
+        crate::config::ClientKind::Opencode,
+    )];
+    entries.extend(
+        ids.iter()
+            .cloned()
+            .map(|id| (id, crate::config::ClientKind::Opencode)),
+    );
+    let thread_key = ThreadKey::new("chat_1".into(), "chat_1".into());
+    let cards = crate::feishu::card::client_switch::build_selector_cards(
+        &entries,
+        crate::config::DEFAULT_CLIENT_ID,
+        crate::config::ClientKind::Opencode,
+        &thread_key,
+    )
+    .expect("long ids paginate");
+    assert!(cards.len() >= 2, "30 long ids need multiple pages");
+    let mut targets = std::collections::BTreeSet::new();
+    for page in &cards {
+        assert!(page.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS);
+        assert!(
+            crate::feishu::card::session::card_components(page) <= crate::feishu::card::MAX_CARD_COMPONENTS
+        );
+        for target in selector_switch_targets(page) {
+            assert!(targets.insert(target), "a client appears on two pages");
+        }
+    }
+    assert_eq!(
+        targets.len(),
+        30,
+        "every configured non-current client has a switch"
+    );
+    for id in &ids {
+        assert!(targets.contains(id), "missing long id {id}");
+    }
+}
+
+/// The selector builder splits the row markdown into multiple elements when a
+/// page's rows cross the per-element text budget, while keeping the card under
+/// both card ceilings.
+#[test]
+fn selector_builder_exercises_multi_chunk_row_markdown() {
+    let thread_key = ThreadKey::new("chat_1".into(), "chat_1".into());
+    let mut entries = vec![(
+        crate::config::DEFAULT_CLIENT_ID.to_string(),
+        crate::config::ClientKind::Opencode,
+    )];
+    for index in 0..50 {
+        let id = format!("client_{index:02}_{}", "y".repeat(50));
+        entries.push((id, crate::config::ClientKind::Opencode));
+    }
+    let cards = crate::feishu::card::client_switch::build_selector_cards(
+        &entries,
+        crate::config::DEFAULT_CLIENT_ID,
+        crate::config::ClientKind::Opencode,
+        &thread_key,
+    )
+    .expect("selector pages build");
+    let first = &cards[0];
+    assert!(
+        crate::bridge::test_support::card_tags(first, ElementTag::Markdown).len() >= 3,
+        "intro plus at least two row chunks exercise the multi-chunk path"
+    );
+    for card in &cards {
+        assert!(
+            card.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+            "multi-chunk page exceeds the JSON budget"
+        );
+        assert!(
+            crate::feishu::card::session::card_components(card) <= crate::feishu::card::MAX_CARD_COMPONENTS,
+            "multi-chunk page exceeds the component budget"
+        );
+    }
+}
+
+/// A single impossible client id refuses explicitly through bare `/client`
+/// instead of propagating a rejected card post.
+#[test]
+fn selector_builder_refuses_an_impossible_single_id_explicitly() {
+    let thread_key = ThreadKey::new("chat_1".into(), "chat_1".into());
+    let entries = vec![
+        (
+            crate::config::DEFAULT_CLIENT_ID.to_string(),
+            crate::config::ClientKind::Opencode,
+        ),
+        ("z".repeat(30_000), crate::config::ClientKind::Opencode),
+    ];
+    let error = crate::feishu::card::client_switch::build_selector_cards(
+        &entries,
+        crate::config::DEFAULT_CLIENT_ID,
+        crate::config::ClientKind::Opencode,
+        &thread_key,
+    )
+    .expect_err("an impossible card is refused explicitly");
+    assert!(
+        error.contains("Agent Client") && error.contains("超出卡片容量"),
+        "{error}"
     );
 }

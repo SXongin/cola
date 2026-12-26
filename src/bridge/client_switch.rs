@@ -457,6 +457,28 @@ pub(crate) async fn run_text(
     Ok(())
 }
 
+/// The selector card pages for the current config file, shared by bare
+/// `/client` and its pager clicks. Unreadable/malformed config or an
+/// impossible card renders as an error text without touching anything.
+pub(crate) fn selector_cards_for(
+    handles: &CommandHandles,
+    thread_key: &ThreadKey,
+) -> std::result::Result<Vec<serde_json::Value>, String> {
+    let (_, current) = read_current_config(&handles.config_path)?;
+    let clients = current.configured_clients().map_err(|error| {
+        format!(
+            "⚠️ 无法解析配置文件 {}：配置错误：{error}",
+            handles.config_path.display()
+        )
+    })?;
+    crate::feishu::card::client_switch::build_selector_cards(
+        &clients,
+        &handles.active_client_id,
+        handles.active_client_kind,
+        thread_key,
+    )
+}
+
 /// Bare `/client`: read and validate the current config file, then post the
 /// selector card. An unreadable or malformed file refuses with the error and
 /// posts no card.
@@ -465,30 +487,17 @@ async fn run_selector(
     thread_key: &ThreadKey,
     message_id: &str,
 ) -> crate::error::Result<()> {
-    let (_, current) = match read_current_config(&handles.config_path) {
-        Ok(value) => value,
+    let cards = match selector_cards_for(handles, thread_key) {
+        Ok(cards) => cards,
         Err(text) => {
             handles.flow.platform.reply_text(message_id, &text).await?;
             return Ok(());
         }
     };
-    let clients = match current.configured_clients() {
-        Ok(clients) => clients,
-        Err(error) => {
-            let text = format!(
-                "⚠️ 无法解析配置文件 {}：配置错误：{error}",
-                handles.config_path.display()
-            );
-            handles.flow.platform.reply_text(message_id, &text).await?;
-            return Ok(());
-        }
-    };
-    let card = crate::feishu::card::client_switch::build_selector_card(
-        &clients,
-        &handles.active_client_id,
-        handles.active_client_kind,
-        thread_key,
-    );
+    let card = cards
+        .into_iter()
+        .next()
+        .expect("the selector builder always returns at least one page");
     handles.flow.platform.reply_card(message_id, &card).await?;
     Ok(())
 }

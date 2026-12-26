@@ -13,33 +13,51 @@ use crate::bridge::card_action::VerbFuture;
 use crate::bridge::card_action::client_switch::clicked_target;
 use crate::bridge::client_switch::{
     CLAIM_HELD_CARD_LEAD, SwitchExecution, SwitchPlan, already_active_text, execute_switch_under_claim,
-    plan_switch, request_restart, switched_result_text,
+    plan_switch, request_restart, selector_cards_for, switched_result_text,
 };
 use crate::bridge::handler::{App, CardActionResult, thread_key_from_value};
 use crate::bridge::handles::CommandHandles;
-use crate::bridge::restart::{CardClaim, Decided, claim_card_decision, mark_done, patch_after_ack};
+use crate::bridge::restart::{
+    CardClaim, CardDecisions, Decided, card_outcome, card_replay_card, claim_card_decision,
+    mark_done_with_card, patch_after_ack,
+};
 use crate::config::ThreadKey;
-use crate::feishu::card::client_switch::{build_confirm_card, build_progress_card, build_result_card};
+use crate::feishu::card::client_switch::{
+    CLIENT_SELECT_PAGE_OP, build_confirm_card, build_progress_card, build_result_card,
+    build_selector_notice_card,
+};
 
 const SELECTOR_PROGRESS_LEAD: &str = "正在切换到 Agent Client，稍候…";
 const SELECTOR_ALREADY_LEAD: &str = "已经在处理这个 Agent Client 切换了，稍候…";
-const SELECTOR_DONE_TOAST: &str = "此选择卡片已处理，请使用当前卡片。";
 const SELECTOR_CONFIRM_DONE: &str = "已发出 Agent Client 切换确认。";
 
 fn selector_decision_key(message_id: &str) -> String {
     format!("client_select:{message_id}")
 }
 
-fn decided_ack(value: &serde_json::Value, decided: Decided) -> CardActionResult {
-    match decided {
-        Decided::Running => CardActionResult {
+fn decided_ack(
+    decisions: &CardDecisions,
+    key: &str,
+    value: &serde_json::Value,
+    decided: Decided,
+) -> CardActionResult {
+    if decided == Decided::Running {
+        return CardActionResult {
             card: Some(build_progress_card(&clicked_target(value), SELECTOR_ALREADY_LEAD)),
             toast: None,
-        },
-        Decided::Done | Decided::Cancelled => CardActionResult {
-            card: None,
-            toast: Some(SELECTOR_DONE_TOAST.to_string()),
-        },
+        };
+    }
+    let target_id = clicked_target(value);
+    let card = card_replay_card(decisions, key).unwrap_or_else(|| {
+        let outcome = card_outcome(decisions, key);
+        build_result_card(
+            &target_id,
+            outcome.as_deref().unwrap_or("Agent Client 切换已完成。"),
+        )
+    });
+    CardActionResult {
+        card: Some(card),
+        toast: None,
     }
 }
 
@@ -48,25 +66,26 @@ async fn plan_and_execute(
     thread_key: &ThreadKey,
     clicked: &str,
     target_id: &str,
-) -> (serde_json::Value, String) {
+) -> (serde_json::Value, String, Option<serde_json::Value>) {
     match plan_switch(handles, target_id).await {
-        SwitchPlan::Refused(text) => (build_result_card(target_id, &text), text),
+        SwitchPlan::Refused(text) => (build_result_card(target_id, &text), text, None),
         SwitchPlan::AlreadyActive { target_id, kind } => {
             let text = already_active_text(&target_id, kind);
-            (build_result_card(&target_id, &text), text)
+            (build_result_card(&target_id, &text), text, None)
         }
         SwitchPlan::ClaimHeld => (
             build_progress_card(target_id, CLAIM_HELD_CARD_LEAD),
             CLAIM_HELD_CARD_LEAD.to_string(),
+            None,
         ),
         SwitchPlan::NeedsConfirm {
             target_id,
             kind,
             interruption,
-        } => (
-            build_confirm_card(&target_id, kind, &interruption, thread_key),
-            SELECTOR_CONFIRM_DONE.to_string(),
-        ),
+        } => {
+            let card = build_confirm_card(&target_id, kind, &interruption, thread_key);
+            (card.clone(), SELECTOR_CONFIRM_DONE.to_string(), Some(card))
+        }
         SwitchPlan::Ready { target_id, claim } => {
             let execution = execute_switch_under_claim(handles, thread_key, clicked, &target_id).await;
             let text = match execution {
@@ -82,8 +101,25 @@ async fn plan_and_execute(
                 SwitchExecution::Failed(failure) => failure.message(),
             };
             drop(claim);
-            (build_result_card(&target_id, &text), text)
+            (build_result_card(&target_id, &text), text, None)
         }
+    }
+}
+
+fn page_ack(app: &Arc<App>, value: &serde_json::Value) -> CardActionResult {
+    let handles = app.command_handles();
+    let thread_key = thread_key_from_value(value);
+    let page = value.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+    let card = match selector_cards_for(&handles, &thread_key) {
+        Ok(mut cards) => {
+            let page = page.clamp(1, cards.len());
+            cards.remove(page - 1)
+        }
+        Err(text) => build_selector_notice_card(&text),
+    };
+    CardActionResult {
+        card: Some(card),
+        toast: None,
     }
 }
 
@@ -94,6 +130,9 @@ pub(crate) fn run<'a>(
     callback_started: Instant,
 ) -> VerbFuture<'a> {
     Box::pin(async move {
+        if value.get("op").and_then(|v| v.as_str()) == Some(CLIENT_SELECT_PAGE_OP) {
+            return Some(page_ack(app, value));
+        }
         let handles = app.command_handles();
         let flow = handles.flow.clone();
         let clicked = value
@@ -104,7 +143,7 @@ pub(crate) fn run<'a>(
         let key = selector_decision_key(&clicked);
         let decisions = &app.restart_cards;
         if let CardClaim::Already(decided) = claim_card_decision(decisions, &key, Decided::Running) {
-            return Some(decided_ack(value, decided));
+            return Some(decided_ack(decisions, &key, value, decided));
         }
         let target_id = clicked_target(value);
         let patch_after = callback_started + crate::feishu::ws::CARD_ACK_BUDGET;
@@ -112,9 +151,10 @@ pub(crate) fn run<'a>(
         let thread_key = thread_key_from_value(value);
         let target_for_task = target_id.clone();
         tokio::spawn(async move {
-            let (card, outcome) = plan_and_execute(&handles, &thread_key, &clicked, &target_for_task).await;
+            let (card, outcome, replay_card) =
+                plan_and_execute(&handles, &thread_key, &clicked, &target_for_task).await;
             patch_after_ack(&flow, &clicked, &card, patch_after).await;
-            mark_done(&decisions, &key, &outcome);
+            mark_done_with_card(&decisions, &key, &outcome, replay_card);
         });
         Some(CardActionResult {
             card: Some(build_progress_card(&target_id, SELECTOR_PROGRESS_LEAD)),

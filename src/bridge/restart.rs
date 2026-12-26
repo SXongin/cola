@@ -311,9 +311,19 @@ pub(crate) enum Decided {
     Done,
 }
 
+/// One card's recorded decision, its outcome text, and an optional exact card
+/// surface a replay should re-ack with (e.g. a busy selector confirmation that
+/// has not landed on the message yet).
+#[derive(Debug, Clone)]
+pub(crate) struct CardDecisionRecord {
+    pub(crate) decided: Decided,
+    at: std::time::Instant,
+    outcome: Option<String>,
+    replay_card: Option<serde_json::Value>,
+}
+
 /// The map a [`Decided`] is recorded in, keyed by the card's message id.
-pub(crate) type CardDecisions =
-    std::sync::Mutex<std::collections::HashMap<String, (Decided, std::time::Instant, Option<String>)>>;
+pub(crate) type CardDecisions = std::sync::Mutex<std::collections::HashMap<String, CardDecisionRecord>>;
 
 /// Who owns a confirmation card's decision: [`CardClaim::Claimed`] is returned
 /// only to the caller that inserted it, while [`CardClaim::Already`] carries
@@ -337,11 +347,19 @@ pub(crate) fn claim_card_decision(decisions: &CardDecisions, message_id: &str, w
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();
-    map.retain(|_, (_, at, _)| now.duration_since(*at) < CARD_DECISION_TTL);
-    if let Some((decided, _, _)) = map.get(message_id) {
-        return CardClaim::Already(*decided);
+    map.retain(|_, record| now.duration_since(record.at) < CARD_DECISION_TTL);
+    if let Some(record) = map.get(message_id) {
+        return CardClaim::Already(record.decided);
     }
-    map.insert(message_id.to_string(), (wanted, now, None));
+    map.insert(
+        message_id.to_string(),
+        CardDecisionRecord {
+            decided: wanted,
+            at: now,
+            outcome: None,
+            replay_card: None,
+        },
+    );
     CardClaim::Claimed(wanted)
 }
 
@@ -356,11 +374,19 @@ pub(crate) fn decide_card(decisions: &CardDecisions, message_id: &str, wanted: D
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();
-    map.retain(|_, (_, at, _)| now.duration_since(*at) < CARD_DECISION_TTL);
-    if let Some((decided, _, _)) = map.get(message_id) {
-        return Some(*decided);
+    map.retain(|_, record| now.duration_since(record.at) < CARD_DECISION_TTL);
+    if let Some(record) = map.get(message_id) {
+        return Some(record.decided);
     }
-    map.insert(message_id.to_string(), (wanted, now, None));
+    map.insert(
+        message_id.to_string(),
+        CardDecisionRecord {
+            decided: wanted,
+            at: now,
+            outcome: None,
+            replay_card: None,
+        },
+    );
     Some(wanted)
 }
 
@@ -370,8 +396,8 @@ pub(crate) fn card_decision(decisions: &CardDecisions, message_id: &str) -> Opti
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();
-    map.retain(|_, (_, at, _)| now.duration_since(*at) < CARD_DECISION_TTL);
-    map.get(message_id).map(|(decided, _, _)| *decided)
+    map.retain(|_, record| now.duration_since(record.at) < CARD_DECISION_TTL);
+    map.get(message_id).map(|record| record.decided)
 }
 
 /// The outcome text already written to `message_id`'s card, so a replayed
@@ -382,12 +408,34 @@ pub(crate) fn card_outcome(decisions: &CardDecisions, message_id: &str) -> Optio
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();
-    map.retain(|_, (_, at, _)| now.duration_since(*at) < CARD_DECISION_TTL);
-    map.get(message_id).and_then(|(_, _, text)| text.clone())
+    map.retain(|_, record| now.duration_since(record.at) < CARD_DECISION_TTL);
+    map.get(message_id).and_then(|record| record.outcome.clone())
+}
+
+/// The exact card a Done replay should re-ack with when a plain result card
+/// built from [`card_outcome`] would not restore the same surface (a busy
+/// confirmation's controls).
+pub(crate) fn card_replay_card(decisions: &CardDecisions, message_id: &str) -> Option<serde_json::Value> {
+    let mut map = decisions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    map.retain(|_, record| now.duration_since(record.at) < CARD_DECISION_TTL);
+    map.get(message_id).and_then(|record| record.replay_card.clone())
 }
 
 /// Mark `message_id`'s card finished with the text that landed on it.
 pub(crate) fn mark_done(decisions: &CardDecisions, message_id: &str, text: &str) {
+    mark_done_with_card(decisions, message_id, text, None);
+}
+
+/// [`mark_done`] plus an optional exact card surface a Done replay re-acks.
+pub(crate) fn mark_done_with_card(
+    decisions: &CardDecisions,
+    message_id: &str,
+    text: &str,
+    replay_card: Option<serde_json::Value>,
+) {
     if message_id.is_empty() {
         return;
     }
@@ -395,9 +443,10 @@ pub(crate) fn mark_done(decisions: &CardDecisions, message_id: &str, text: &str)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(entry) = map.get_mut(message_id)
-        && entry.0 == Decided::Running
+        && entry.decided == Decided::Running
     {
-        entry.0 = Decided::Done;
-        entry.2 = Some(text.to_string());
+        entry.decided = Decided::Done;
+        entry.outcome = Some(text.to_string());
+        entry.replay_card = replay_card;
     }
 }
