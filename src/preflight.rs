@@ -250,7 +250,6 @@ pub(crate) async fn local_preflight(
 /// mismatch between the candidate's active client and `target_id` is a failed
 /// check. The top-level installation-profile row remains a `setup`/`doctor`
 /// addition.
-#[allow(dead_code)] // consumed by the `/client` switch (#1555)
 pub(crate) async fn preflight_for_target(
     cfg: &config::Config,
     target_id: &str,

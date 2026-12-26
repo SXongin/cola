@@ -12,6 +12,7 @@ pub(crate) mod card_map;
 pub(crate) mod card_pull;
 pub(crate) mod child;
 pub(crate) mod cleanup;
+pub(crate) mod client_switch;
 pub(crate) mod collect;
 pub(crate) mod compaction;
 pub(crate) mod config_commands;

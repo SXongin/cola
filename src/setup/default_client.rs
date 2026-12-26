@@ -9,7 +9,7 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::config::{ClientKind, Config};
+use crate::config::{ActiveClient, ClientKind, Config};
 
 use super::config::{merge_refusal_message, write_if_source_unchanged};
 use super::merge_bridge_default_client;
@@ -27,7 +27,6 @@ pub(crate) enum DefaultClientSource {
 /// `expected_kind`. Writes atomically with 0600 permissions and leaves no
 /// backup; validation failure or persistent concurrent edits leave the
 /// original bytes untouched.
-#[allow(dead_code)] // consumed by the `/client` switch (#1555)
 pub(crate) fn write_bridge_default_client(
     path: &Path,
     target_id: &str,
@@ -80,12 +79,39 @@ pub(crate) fn write_bridge_default_client_with(
     )
 }
 
-fn validate_candidate(
+/// Apply the shared textual `bridge.default_client` rewrite to `content`,
+/// parse the full candidate and require `Config::active_client()` to resolve
+/// to `target_id`, without writing. The `/client` switch runs its target
+/// Preflight on the candidate before the shared atomic writer commits it.
+pub(crate) fn prepare_bridge_default_client(
     path: &Path,
-    candidate: &str,
+    content: &str,
     target_id: &str,
-    expected_kind: ClientKind,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(Config, ActiveClient)> {
+    let candidate = merge_bridge_default_client(content, target_id).ok_or_else(|| {
+        anyhow::anyhow!(merge_refusal_message(
+            path,
+            "无法安全写入 `bridge.default_client`"
+        ))
+    })?;
+    let (cfg, active) = parse_and_resolve_candidate(path, &candidate)?;
+    if active.id != target_id {
+        anyhow::bail!(
+            "{}",
+            merge_refusal_message(
+                path,
+                &format!(
+                    "合并后的配置解析为活动客户端 `{}`（kind = {}），不是目标 `{target_id}`；未改写该文件",
+                    active.id,
+                    active.kind.as_str()
+                )
+            )
+        );
+    }
+    Ok((cfg, active))
+}
+
+fn parse_and_resolve_candidate(path: &Path, candidate: &str) -> anyhow::Result<(Config, ActiveClient)> {
     let cfg: Config = toml::from_str(candidate).map_err(|error: toml::de::Error| {
         anyhow::anyhow!(merge_refusal_message(
             path,
@@ -98,6 +124,16 @@ fn validate_candidate(
             &format!("合并后的配置无法解析活动 Agent 客户端：{error}")
         ))
     })?;
+    Ok((cfg, active))
+}
+
+fn validate_candidate(
+    path: &Path,
+    candidate: &str,
+    target_id: &str,
+    expected_kind: ClientKind,
+) -> anyhow::Result<()> {
+    let (_, active) = parse_and_resolve_candidate(path, candidate)?;
     if active.id != target_id || active.kind != expected_kind {
         anyhow::bail!(
             "{}",

@@ -75,6 +75,9 @@ pub struct SharedCore {
     pub active_client_id: String,
     /// The active Agent Client kind this process booted with.
     pub active_client_kind: crate::config::ClientKind,
+    /// The composition-root services: the target Agent Client Preflight probe
+    /// (adapter-neutral) and the process-restart action.
+    pub services: crate::bridge::services::BridgeServices,
     /// session_id → the session's one live card (accumulator + card id chain).
     /// [`crate::bridge::handles::card_map::CardMap`]'s private map is the raw
     /// state; the per-session and whole-map doors are its accessors (ticket
@@ -382,6 +385,23 @@ fn boot_notice_rules(
     )
 }
 
+/// The shared notice timing atomics: the long-task threshold and the
+/// Completion Notice repaint delay (ADR-0060, #650). Created once per core so
+/// the Turn, Session Sync and notice rules read the SAME values, and a test's
+/// tiny injection moves all of them.
+fn notice_delays() -> (
+    Arc<std::sync::atomic::AtomicU64>,
+    Arc<std::sync::atomic::AtomicU64>,
+) {
+    let long_task_notice_ms = Arc::new(std::sync::atomic::AtomicU64::new(
+        crate::bridge::turn::LONG_TASK_NOTICE_MS,
+    ));
+    let completion_notice_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(
+        crate::bridge::turn::COMPLETION_NOTICE_DELAY_MS,
+    ));
+    (long_task_notice_ms, completion_notice_delay_ms)
+}
+
 impl SharedCore {
     pub fn new(
         cfg: &crate::config::Config,
@@ -389,6 +409,7 @@ impl SharedCore {
         config_path: std::path::PathBuf,
         client: Arc<dyn crate::backend::Backend>,
         feishu: Arc<dyn feishu::Platform>,
+        services: crate::bridge::services::BridgeServices,
     ) -> anyhow::Result<Self> {
         // ADR-0090 decision 5 / ADR-0091: the active client's id is durable
         // state, recorded beside every Session-keyed record.
@@ -408,18 +429,7 @@ impl SharedCore {
             layout.interactive_surfaces(),
             client_id,
         )?);
-        // The long-task notice threshold, created once: the Turn config and
-        // Session Sync's quiet true-end settle (ADR-0060) must read the SAME
-        // atomic, so a test's tiny injection moves both.
-        let long_task_notice_ms = Arc::new(std::sync::atomic::AtomicU64::new(
-            crate::bridge::turn::LONG_TASK_NOTICE_MS,
-        ));
-        // The Completion Notice's repaint delay (#650): created once beside the
-        // threshold, for the same reason — the Turn's endings and Session Sync's
-        // quiet true-end settle must read the SAME atomic.
-        let completion_notice_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(
-            crate::bridge::turn::COMPLETION_NOTICE_DELAY_MS,
-        ));
+        let (long_task_notice_ms, completion_notice_delay_ms) = notice_delays();
         // The durable Chain Record, created once beside the Background Task
         // State handle that seeds from it (ADR-0069/0079).
         let chains = Arc::new(crate::bridge::chain::ChainRecords::load_for(
@@ -533,6 +543,7 @@ impl SharedCore {
             )),
             layout,
             config_path,
+            services,
             active_client_id: active.id.clone(),
             active_client_kind: active.kind,
         })
@@ -586,6 +597,8 @@ impl SharedCore {
             config_path: self.config_path.clone(),
             active_client_id: self.active_client_id.clone(),
             active_client_kind: self.active_client_kind,
+            target_probe: Arc::clone(&self.services.target_probe),
+            restart: Arc::clone(&self.services.restart),
             question: Arc::clone(&self.question),
             config: self.turn_config(),
             external: Arc::clone(&self.external),

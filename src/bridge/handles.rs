@@ -3257,14 +3257,15 @@ pub(crate) struct CommandHandles {
     pub(crate) flow: FlowHandles,
     /// The exact config-file path resolved at daemon startup (`--config`, cwd
     /// `cola.toml`, or the home fallback): the file the daemon actually loaded.
-    #[allow(dead_code)] // consumed by the `/client` switch (#1555)
     pub(crate) config_path: std::path::PathBuf,
     /// The active Agent Client id this process booted with (ADR-0090 §5).
-    #[allow(dead_code)] // consumed by the `/client` switch (#1555)
     pub(crate) active_client_id: String,
     /// The active Agent Client kind this process booted with.
-    #[allow(dead_code)] // consumed by the `/client` switch (#1555)
     pub(crate) active_client_kind: crate::config::ClientKind,
+    /// Composition-root target probe for the shared Preflight evaluator.
+    pub(crate) target_probe: crate::bridge::services::TargetProbeFactory,
+    /// Composition-root process-restart action (`/restart`, `/client`).
+    pub(crate) restart: Arc<dyn crate::bridge::services::RestartAction>,
     /// The question flow, for the command-layer reads that need its durable
     /// Location Form decisions (`/mcp`'s dismissal state and reopen).
     pub(crate) question: Arc<crate::bridge::request::flow::RequestFlow>,

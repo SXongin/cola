@@ -175,6 +175,7 @@ pub(crate) fn core_with(
             std::path::PathBuf::from("cola.toml"),
             Arc::new(backend),
             platform,
+            crate::bridge::services::BridgeServices::production(),
         )
         .expect("the test core builds"),
     )

@@ -118,6 +118,10 @@ pub enum Command {
     /// CLI). A runtime another tool launched is never touched.
     /// `/restart-opencode` is a hidden alias.
     RestartRuntime,
+    /// `/client [id]` — switch the active Agent Client (ADR-0145) by editing
+    /// `bridge.default_client` and restarting cola; bare `/client` lists the
+    /// configured clients (temporary usage text until the selector card).
+    Client(Option<String>),
     /// Update cola (ADR-0015, ADR-0030): check the install channel. A GitHub
     /// Releases install downloads, verifies, replaces the running binary, and
     /// restarts; a cargo-tracked install is told which cargo command updates it.
@@ -497,61 +501,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         // ends flag parsing so a command may start with `-`; a bare `/run` or a
         // refused flag form answers usage and runs nothing.
         "/run" => Some(Command::Run(parse_run_arg(arg))),
-        "/topic" => match arg {
-            Some(a) => {
-                // `/topic --worktree [--name …] [--branch …] [--base …]` — a
-                // topic whose first message creates a checkout (ADR-0095).
-                if a.split_whitespace().next() == Some("--worktree") {
-                    return Some(parse_topic_worktree(a));
-                }
-                // `/topic --adopt <keyword> [--force]` — adopt an existing
-                // session into a new topic; `/topic --adopt` pops the card.
-                if a.split_whitespace().next() == Some("--adopt") {
-                    let mut words: Vec<&str> = Vec::new();
-                    let mut force = false;
-                    for w in a.split_whitespace().skip(1) {
-                        if w == "--worktree" {
-                            // ADR-0095 decision 8: adopting an existing
-                            // session never creates a checkout.
-                            return Some(Command::WorktreeUsage);
-                        }
-                        if w == "--force" {
-                            force = true;
-                        } else {
-                            words.push(w);
-                        }
-                    }
-                    let keyword = words.join(" ");
-                    if keyword.is_empty() {
-                        Some(Command::TopicAdoptCard)
-                    } else {
-                        Some(Command::TopicAdopt { keyword, force })
-                    }
-                } else if a.trim_start().starts_with("--") {
-                    // `--base` without `--worktree`, or any other unknown flag.
-                    Some(Command::WorktreeUsage)
-                } else {
-                    // `/topic <dir>` or `/topic <dir> <name>`
-                    let mut it = a.splitn(2, ' ');
-                    let dir = it.next().unwrap_or("").trim();
-                    let name = it.next().map(|s| s.trim()).filter(|s| !s.is_empty());
-                    if dir.is_empty() {
-                        Some(Command::Help(Some("topic".into())))
-                    } else {
-                        Some(Command::Topic {
-                            directory: Some(dir.to_string()),
-                            name: name.map(|s| s.to_string()),
-                        })
-                    }
-                }
-            }
-            // `/topic` (no args) — a topic in the conversation's current
-            // project (the active session's directory), like `/new`.
-            None => Some(Command::Topic {
-                directory: None,
-                name: None,
-            }),
-        },
+        "/topic" => Some(parse_topic_command(arg)),
         "/name" => match arg {
             Some(p) => Some(Command::Name(p.to_string())),
             None => Some(Command::Help(Some("name".into()))),
@@ -592,6 +542,8 @@ pub fn parse_command(text: &str) -> Option<Command> {
         // `/restart-runtime` is the neutral name (ADR-0128); the old
         // provider-specific one parses too, but `/help` lists only the new one.
         "/restart-runtime" | "/restart-opencode" => Some(Command::RestartRuntime),
+        // `/client [id]` — switch the active Agent Client (ADR-0145).
+        "/client" => Some(Command::Client(arg.map(|s| s.to_string()))),
         "/update" => Some(Command::Update),
         "/version" => Some(Command::Version),
         "/status" => Some(Command::Status),
@@ -629,6 +581,57 @@ fn parse_dir_command(arg: Option<&str>) -> Command {
         // with trailing words.
         [word, ..] if word.eq_ignore_ascii_case("clean") => Command::Help(Some("dir".into())),
         _ => Command::Dir(a.to_string()),
+    }
+}
+
+/// `/topic`'s forms: the worktree opener, `--adopt` takeover (or its card),
+/// and a plain `[dir] [name]` topic in the current project.
+fn parse_topic_command(arg: Option<&str>) -> Command {
+    let Some(a) = arg else {
+        return Command::Topic {
+            directory: None,
+            name: None,
+        };
+    };
+    if a.split_whitespace().next() == Some("--worktree") {
+        return parse_topic_worktree(a);
+    }
+    if a.split_whitespace().next() == Some("--adopt") {
+        return parse_topic_adopt(a);
+    }
+    if a.trim_start().starts_with("--") {
+        return Command::WorktreeUsage;
+    }
+    let mut it = a.splitn(2, ' ');
+    let dir = it.next().unwrap_or("").trim();
+    let name = it.next().map(str::trim).filter(|s| !s.is_empty());
+    if dir.is_empty() {
+        return Command::Help(Some("topic".into()));
+    }
+    Command::Topic {
+        directory: Some(dir.to_string()),
+        name: name.map(|s| s.to_string()),
+    }
+}
+
+fn parse_topic_adopt(a: &str) -> Command {
+    let mut words: Vec<&str> = Vec::new();
+    let mut force = false;
+    for w in a.split_whitespace().skip(1) {
+        if w == "--worktree" {
+            return Command::WorktreeUsage;
+        }
+        if w == "--force" {
+            force = true;
+        } else {
+            words.push(w);
+        }
+    }
+    let keyword = words.join(" ");
+    if keyword.is_empty() {
+        Command::TopicAdoptCard
+    } else {
+        Command::TopicAdopt { keyword, force }
     }
 }
 
@@ -899,6 +902,7 @@ pub fn help_text() -> String {
 `/autoaccept` · Show auto-approve status; `/autoaccept on|off` switches
 `/restart` · Restart cola (keeps startup args + log redirect)
 `/restart-runtime` · Restart this Agent Client's runtime where cola may touch it (an Owned server or the V2 Shared Service, which cola restarts through its own CLI); another tool's server and Codex's daemon are never restarted
+`/client [id]` · Switch the active Agent Client: `/client` lists configured clients (temporary usage text), `/client <id>` rewrites `bridge.default_client`, clears every Pending Session, and restarts cola (not the runtime)
 `/update` · Update cola (GitHub Releases self-update; cargo installs get the cargo command)
 `/version` · Show cola version & build provenance (release / crates.io / dev build)
 `/status` · Show this conversation's current model/effort, next-turn pending, and session summary
@@ -986,6 +990,9 @@ pub fn command_help(name: &str) -> Option<String> {
         }
         "restart-opencode" => {
             "/restart-opencode\nAlias for `/restart-runtime` (the neutral name, ADR-0128). Restart the active Agent Client's runtime where cola may touch it."
+        }
+        "client" => {
+            "/client [id]\n切换 cola 当前进程活动的 Agent Client（ADR-0145）：改写配置里的 `bridge.default_client` 并重启 cola 本身。这是进程级的 Agent Client 切换，不是 `/restart-runtime`——后者只重启当前 Agent Client 连接的运行环境（OpenCode 服务器 / Codex app-server daemon），不重载配置。\n- `/client` — 列出当前配置中的 Agent Client（含隐式 OpenCode `default`）并标记活动项；当前项不可切换（选择卡片随后补齐，此版先返回本帮助）\n- `/client <id>` — 切换到指定 Agent Client；写入前先校验：未知 id 会列出可用 id（含 `default`），候选配置结构错误会指出出错的键，目标 Agent Client 的 Startup-viability Preflight 失败会指出失败的检查项；`start_server` 策略可在需要时启动的缺席服务只作为提示（Warn hint），不阻止切换。当前已激活的 id 是空操作，不写文件、不清 Pending Session、不重启。\n写入只改 `bridge.default_client`（切回隐式 OpenCode 客户端时显式写 `default_client = \"default\"`），保留其余配置表、注释、格式和换行，原子写入且仅机主可读写、不留备份；写入失败不改变文件，也不清 Pending Session、不重启。\n有进行中的工作时会先发确认卡片（与 `/restart-runtime` 相同的全 cola 中断计数），确认后才写入并重启；取消不改变任何东西。\n成功切换会清除所有 Pending Session（未落地的 `/new`/`/dir`/`/topic` 意图），不添加 `client_id` 字段；Session 映射、Chain Record、交互界面和终端记录保留各自的 `client_id`，切回时恢复。写入后不会自动回滚：重启启动失败会回复错误，配置保留新值，当前进程继续运行旧的 Agent Client，可用 `/client <旧 id>` 切回。Topic 内发起的切换在重启后回到该 Topic 宣布实际激活的 Agent Client（失败时回退到聊天）。\nExample: `/client default`, `/client codex`"
         }
         "update" => {
             "/update\nUpdate cola to the latest version (ADR-0030).\n- GitHub Releases install: check GitHub Releases; if newer, download, verify (SHA256SUMS), replace the running binary and restart. When running as a systemd unit, the restart hands back to `Restart=on-failure`; otherwise the new process re-execs with --replace.\n- cargo install (`cargo install colark` / `cargo binstall colark`, detected from cargo's install receipt): nothing is replaced; cola reports the crates.io version and the command to run (`cargo install colark`; binstall users `cargo binstall colark`; add `--force` if cargo says already installed).\nCLI equivalent: `cola update [--check]`."
@@ -1120,32 +1127,45 @@ pub(crate) struct RestartNotify {
     /// The new version, present only after `/update`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) version: Option<String>,
+    /// The requested Agent Client target after `/client` (ADR-0145); the
+    /// successor compares it against the client it actually activated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_client: Option<String>,
 }
 
 impl RestartNotify {
-    fn new(thread_key: &ThreadKey, message_id: &str) -> Self {
+    pub(crate) fn new(thread_key: &ThreadKey, message_id: &str) -> Self {
         Self {
             chat_id: thread_key.chat_id.clone(),
             message_id: Some(message_id.to_string()),
             thread_id: Some(thread_key.thread_id.clone()),
             kind: RestartKind::Restart,
             version: None,
+            target_client: None,
         }
+    }
+
+    pub(crate) fn client_switch(thread_key: &ThreadKey, message_id: &str, target_client: &str) -> Self {
+        let mut notify = Self::new(thread_key, message_id);
+        notify.kind = RestartKind::ClientSwitch;
+        notify.target_client = Some(target_client.to_string());
+        notify
     }
 }
 
 /// Which restart flow wrote a [`RestartNotify`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum RestartKind {
     #[default]
     Restart,
     Update,
+    ClientSwitch,
 }
 
 /// Persist the announcement for the successor process. Best effort: a failed
 /// write only means the restart isn't announced.
-fn write_restart_notify(layout: &crate::state::StateLayout, notify: &RestartNotify) {
+pub(crate) fn write_restart_notify(layout: &crate::state::StateLayout, notify: &RestartNotify) {
     if let Ok(raw) = serde_json::to_string(notify) {
         let _ = std::fs::write(restart_notify_path(layout), raw);
     }
@@ -2650,52 +2670,14 @@ pub(crate) async fn handle_command(
             }
         }
         Command::Restart => {
-            // Reply BEFORE exiting, then re-exec ourselves with the SAME
-            // startup args and inherited stdio (so the log redirect to
-            // test.log keeps working in the new process).
-            handles
-                .flow
-                .platform
-                .reply_text(message_id, "♻️ 正在重启，稍候…")
-                .await?;
-            // Remember where to announce the restart: the chat, plus the
-            // command message/thread so an in-Topic command announces back
-            // inside its topic.
-            write_restart_notify(&handles.flow.layout, &RestartNotify::new(&thread_key, message_id));
-            // Under a systemd unit, do NOT spawn a child: `KillMode=control-group`
-            // would kill it when the unit stops. Exit with the supervisor-restart
-            // code and let `Restart=on-failure` bring the unit back up from the
-            // same ExecStart (ADR-0015, ADR-0021 — same as `/update`).
-            if let Some(code) = crate::update::supervisor_restart_code() {
-                // Hand back what this process holds before the unit brings the
-                // replacement up (issue #918). Best effort and bounded: the
-                // reply is already sent, and a wedged runtime must not hold the
-                // restart.
-                handles.flow.detach_for_exit().await;
-                std::process::exit(code);
-            }
-            // The replacement spawns inside `restart_process`, so hand the
-            // runtime back FIRST: a new connection that re-adopts a held thread
-            // before this one lets go would keep it loaded, and the handback
-            // would not start the grace window. A failed spawn leaves this
-            // process running with its subscriptions released; the next read
-            // re-adopts (a released thread is explicitly incomplete, never a
-            // lost session).
-            handles.flow.detach_for_exit().await;
-            match restart_process() {
-                Ok(()) => std::process::exit(0),
-                Err(e) => {
-                    tracing::error!("restart spawn failed: {}", e);
-                    handles
-                        .flow
-                        .platform
-                        .reply_text(message_id, &format!("重启失败：{}", e))
-                        .await?;
-                }
-            }
+            crate::bridge::services::handle_restart_command(handles, &thread_key, message_id).await?;
         }
         Command::RestartRuntime => {
             handle_restart_runtime(handles, &thread_key, message_id).await?;
+        }
+        Command::Client(target) => {
+            crate::bridge::client_switch::run_command(handles, &thread_key, message_id, target.as_deref())
+                .await?;
         }
         Command::Update => {
             // Self-update (ADR-0015): progress reports come back as text
@@ -4336,6 +4318,58 @@ mod tests {
         );
     }
 
+    /// ADR-0145: `/client` takes an optional Agent Client id; the bare form
+    /// parses too (usage text now, the selector card later).
+    #[test]
+    fn parse_client_switches_to_target_or_bare_usage() {
+        assert_eq!(parse_command("/client"), Some(Command::Client(None)));
+        assert_eq!(parse_command(" /client "), Some(Command::Client(None)));
+        assert_eq!(
+            parse_command("/client ada"),
+            Some(Command::Client(Some("ada".into())))
+        );
+        assert_eq!(
+            parse_command("/CLIENT default"),
+            Some(Command::Client(Some("default".into())))
+        );
+    }
+
+    /// The help index lists `/client` and its detail page explains both
+    /// forms, Agent Client terminology, validation, pending clearing, restart,
+    /// and the distinction from `/restart-runtime`.
+    #[test]
+    fn client_help_names_both_forms_and_the_agent_client_contract() {
+        let index = help_text();
+        assert!(index.contains("/client"), "the index lists /client: {index}");
+        let help = command_help("client").expect("client has a help topic");
+        for expected in [
+            "/client [id]",
+            "/client <id>",
+            "Agent Client",
+            "bridge.default_client",
+            "default",
+            "Startup-viability Preflight",
+            "Pending Session",
+            "确认",
+            "重启",
+            "/restart-runtime",
+            "client_id",
+        ] {
+            assert!(help.contains(expected), "client help names {expected}: {help}");
+        }
+    }
+
+    #[test]
+    fn client_switch_notify_payload_carries_kind_and_target() {
+        let topic = ThreadKey::new("oc_1".into(), "omt_1".into());
+        let notify = RestartNotify::client_switch(&topic, "om_cmd", "bob");
+        assert_eq!(notify.kind, RestartKind::ClientSwitch);
+        assert_eq!(notify.target_client.as_deref(), Some("bob"));
+        let raw = serde_json::to_value(&notify).unwrap();
+        assert_eq!(raw["kind"], "client_switch");
+        assert_eq!(raw["target_client"], "bob");
+    }
+
     /// The help index lists only the neutral name; the old name still answers
     /// its own detail page and says it is an alias.
     #[test]
@@ -4364,6 +4398,7 @@ mod tests {
         assert_eq!(notify.message_id.as_deref(), Some("om_cmd"));
         assert_eq!(notify.kind, RestartKind::Restart);
         assert_eq!(notify.version, None);
+        assert_eq!(notify.target_client, None);
     }
 
     /// A payload written by an older cola carries only `chat_id`: it must still
@@ -4377,6 +4412,7 @@ mod tests {
         assert_eq!(notify.thread_id, None);
         assert_eq!(notify.kind, RestartKind::Restart);
         assert_eq!(notify.version, None);
+        assert_eq!(notify.target_client, None);
     }
 
     /// Poll `done` every 20 ms until it returns true, bounded at 5 s (the
