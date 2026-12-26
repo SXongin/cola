@@ -796,7 +796,7 @@ async fn readiness_wait_uses_the_lightweight_probe_not_the_session_list() {
 /// The Lazy Start readiness probe must keep retrying through wedged
 /// attempts (the spawned server's startup window) and only return once
 /// the server actually answers the lightweight probe.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn readiness_wait_recovers_after_wedged_attempts() {
     let mock = MockBackend::new(realistic_parts());
     mock.hang_readiness_probes(2);
@@ -811,7 +811,7 @@ async fn readiness_wait_recovers_after_wedged_attempts() {
 /// A server that never serves a request must fail the readiness wait, so
 /// the lazy start reports the failure instead of hanging the turn
 /// silently.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn readiness_wait_fails_when_server_never_serves() {
     let mock = MockBackend::new(realistic_parts());
     mock.hang_readiness_probes(usize::MAX);
@@ -820,6 +820,67 @@ async fn readiness_wait_fails_when_server_never_serves() {
     assert!(
         result.is_err(),
         "readiness wait must fail when the server never serves"
+    );
+}
+
+/// A slow-but-live cold start: one lightweight probe that takes longer than
+/// the old 1.5 s bound but answers inside the attempt bound must be accepted,
+/// not cancelled forever as "never served a request" (#1394).
+#[tokio::test(start_paused = true)]
+async fn readiness_wait_accepts_a_slow_but_answering_probe() {
+    let mock = MockBackend::new(realistic_parts());
+    mock.delay_readiness_probes(std::time::Duration::from_secs(2));
+    let probes = mock.readiness_probe_calls.clone();
+    let backend: Arc<dyn crate::backend::Backend> = Arc::new(mock);
+    let result = crate::backend::wait_for_server_ready(&*backend, std::time::Duration::from_secs(10)).await;
+    assert!(
+        result.is_ok(),
+        "a probe that answers after 2 s is readiness: {result:?}"
+    );
+    assert!(
+        probes.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the slow probe must be allowed to finish"
+    );
+}
+
+/// Timeout evidence must let a slow start be distinguished from a wedged one:
+/// it names the attempt count and the last transport failure (#1394).
+#[tokio::test]
+async fn readiness_wait_timeout_evidence_names_attempts_and_last_failure() {
+    let mock = MockBackend::new(realistic_parts());
+    mock.fail_readiness_probes();
+    let backend: Arc<dyn crate::backend::Backend> = Arc::new(mock);
+    let error = crate::backend::wait_for_server_ready(&*backend, std::time::Duration::from_millis(700))
+        .await
+        .expect_err("a failing probe never becomes ready");
+    assert!(
+        error.contains("accepted connections but never served a request within 700ms"),
+        "the neutral evidence keeps its prefix: {error}"
+    );
+    let (_, last_failure) = error
+        .split_once("probes; last failure: ")
+        .expect("the evidence names the attempt count and last failure");
+    let last_failure = last_failure.to_ascii_lowercase();
+    assert!(
+        last_failure.contains("connect") || last_failure.contains("refused"),
+        "the transport cause itself is in the evidence, not just the prefix: {error}"
+    );
+}
+
+/// The per-attempt bound is what turns a wedged probe into a diagnosable
+/// failure; the evidence must name it instead of looking like an empty wait
+/// (#1394).
+#[tokio::test(start_paused = true)]
+async fn readiness_wait_timeout_reports_an_unanswered_probe_bound() {
+    let mock = MockBackend::new(realistic_parts());
+    mock.hang_readiness_probes(usize::MAX);
+    let backend: Arc<dyn crate::backend::Backend> = Arc::new(mock);
+    let error = crate::backend::wait_for_server_ready(&*backend, std::time::Duration::from_secs(6))
+        .await
+        .expect_err("a wedged probe never becomes ready");
+    assert!(
+        error.contains("last failure: no response within 5000ms"),
+        "the evidence names the per-attempt timeout: {error}"
     );
 }
 

@@ -190,7 +190,8 @@ impl OpenCodeBackend {
                 // silently. Boot skips this: `spawn_own_server` already
                 // resolved the generation against the live server.
                 if !request.boot
-                    && let Err(evidence) = wait_for_server_ready(self, Duration::from_secs(20)).await
+                    && let Err(evidence) =
+                        wait_for_server_ready(self, discovery::SELF_START_READY_TIMEOUT).await
                 {
                     // The helper reports neutral evidence; the adapter owns
                     // the runtime-specific error text and its existing wording.

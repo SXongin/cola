@@ -31,6 +31,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::error::Result;
 
@@ -345,6 +346,29 @@ where
     }
 }
 
+/// How long one in-flight readiness probe may take. A slow host or a
+/// cold-starting server can take seconds to answer one lightweight request;
+/// the generation probe allows 5 s, and a shorter bound would cancel a valid
+/// response forever and misreport the server as never having served a request.
+const READINESS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often a fresh readiness probe is launched while an earlier one is still
+/// unanswered. A server in its startup window swallows requests forever, so
+/// waiting out the full attempt bound before launching the next probe would
+/// make every Lazy Start pay that bound; hedging recovers as soon as any probe
+/// lands after the window while still giving a slow-but-live probe its full
+/// attempt bound.
+const READINESS_HEDGE_INTERVAL: Duration = Duration::from_millis(300);
+
+/// What one readiness probe established.
+enum ReadinessAttempt {
+    /// The server answered HTTP (success or error), or the backend reported it
+    /// ready.
+    Ready,
+    /// The probe stayed unanswered or failed at the transport layer.
+    Failed(String),
+}
+
 /// Wait until a freshly spawned server actually serves requests, within
 /// `timeout`.
 ///
@@ -352,12 +376,17 @@ where
 /// requests landing in that startup window are swallowed silently and hang
 /// forever — the Lazy Start flow's first request always landed there, hanging
 /// the turn silently (the Lazy Start silent-hang incident). Each attempt
-/// bounds the backend's lightweight [`Backend::readiness_probe`] (V2
+/// probes the backend's lightweight [`Backend::readiness_probe`] (V2
 /// `GET /api/info`, V1 `GET /global/health`), never the full session-list
-/// walk, so a wedged attempt is abandoned and retried on a fresh connection.
-/// An **HTTP response** — success or error — counts as ready; a **transport**
-/// failure (connect/send/timeout) is not a response and keeps retrying until
-/// the outer deadline.
+/// walk, on a fresh connection. Attempts are hedged at
+/// [`READINESS_HEDGE_INTERVAL`] so one swallowed probe cannot hide a server
+/// that is already answering, and each attempt is bounded by
+/// [`READINESS_ATTEMPT_TIMEOUT`] so a slow response still completes instead of
+/// being cancelled at 1.5 s. An **HTTP response** — success or error — counts
+/// as ready; a **transport** failure (connect/send/timeout) is not a response
+/// and keeps retrying until the outer deadline. On timeout the evidence names
+/// the probe count and the last failure, so a slow start is distinguishable
+/// from a wedged one.
 pub(crate) async fn wait_for_server_ready<T>(
     backend: &T,
     timeout: Duration,
@@ -366,20 +395,78 @@ where
     T: Backend + ?Sized,
 {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut next_launch = tokio::time::Instant::now();
+    let mut attempts = 0u32;
+    let mut last_failure: Option<String> = None;
+    let mut in_flight = FuturesUnordered::new();
     loop {
-        match tokio::time::timeout(Duration::from_millis(1500), backend.readiness_probe()).await {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(error)) if answered(&error) => return Ok(()),
-            Ok(Err(_)) | Err(_) => {
-                if tokio::time::Instant::now() >= deadline {
-                    // The adapter owns the runtime's error vocabulary; this
-                    // helper only reports the neutral evidence.
-                    return Err("accepted connections but never served a request".into());
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(readiness_timeout(timeout, attempts, last_failure.as_deref()));
+        }
+        if now >= next_launch {
+            attempts += 1;
+            in_flight.push(async move {
+                match tokio::time::timeout(READINESS_ATTEMPT_TIMEOUT, backend.readiness_probe()).await {
+                    Ok(Ok(())) => ReadinessAttempt::Ready,
+                    Ok(Err(error)) if answered(&error) => ReadinessAttempt::Ready,
+                    Ok(Err(error)) => ReadinessAttempt::Failed(failure_reason(&error)),
+                    Err(_) => ReadinessAttempt::Failed(format!(
+                        "no response within {}ms",
+                        READINESS_ATTEMPT_TIMEOUT.as_millis()
+                    )),
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+            });
+            next_launch = now + READINESS_HEDGE_INTERVAL;
+        }
+        if in_flight.is_empty() {
+            tokio::time::sleep_until(next_launch.min(deadline)).await;
+            continue;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(readiness_timeout(timeout, attempts, last_failure.as_deref()));
             }
+            _ = tokio::time::sleep_until(next_launch) => {}
+            Some(attempt) = in_flight.next() => match attempt {
+                ReadinessAttempt::Ready => return Ok(()),
+                ReadinessAttempt::Failed(reason) => last_failure = Some(reason),
+            },
         }
     }
+}
+
+/// The neutral evidence for a readiness wait that ran out its budget: how
+/// many probes were launched and why the latest completed one failed. The
+/// adapter owns the runtime's error vocabulary; this helper only reports the
+/// neutral facts.
+fn readiness_timeout(timeout: Duration, attempts: u32, last_failure: Option<&str>) -> String {
+    let last = last_failure.unwrap_or("no probe completed before the deadline");
+    format!(
+        "accepted connections but never served a request within {timeout:?} ({attempts} probes; last failure: {last})"
+    )
+}
+
+/// The failure text for one probe, including its underlying causes.
+///
+/// `reqwest::Error`'s own Display is only the kind and URL; the concrete
+/// transport cause (connection refused, TLS, DNS) lives in its `source()`
+/// chain. Append the unseen causes (bounded depth) so the timeout evidence can
+/// tell a slow start from a refused or broken connection.
+fn failure_reason(error: &crate::error::BridgeError) -> String {
+    const MAX_CAUSES: usize = 8;
+    let mut reason = error.to_string();
+    let mut source = std::error::Error::source(error);
+    for _ in 0..MAX_CAUSES {
+        let Some(cause) = source else { break };
+        let text = cause.to_string();
+        if !reason.contains(&text) {
+            reason.push_str(": ");
+            reason.push_str(&text);
+        }
+        source = cause.source();
+    }
+    reason
 }
 
 /// Whether an error proves the server answered, as opposed to a transport
@@ -483,9 +570,15 @@ mod tests {
             .send()
             .await
             .expect_err("port 1 must refuse the connection");
+        let bridge_error = crate::error::BridgeError::Http(error);
         assert!(
-            !answered(&crate::error::BridgeError::Http(error)),
+            !answered(&bridge_error),
             "a connect/send failure is not an HTTP response"
+        );
+        let reason = failure_reason(&bridge_error).to_ascii_lowercase();
+        assert!(
+            reason.contains("connect") || reason.contains("refused"),
+            "the failure reason must carry the transport cause: {reason}"
         );
     }
 
