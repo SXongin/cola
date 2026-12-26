@@ -411,6 +411,26 @@ async fn write_failure(
     ))
 }
 
+/// POST one status-only session write (`interrupt` / `resume` / `background`):
+/// any 2xx is success (the idle no-op included), anything else maps through
+/// [`write_failure`] under `what`.
+async fn status_only_session_write(
+    http: &Transport,
+    session_id: &str,
+    suffix: &str,
+    what: &str,
+) -> Result<()> {
+    let response = http
+        .client()
+        .post(http.url(&format!("{SESSION}/{session_id}{suffix}")))
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(write_failure(response, session_id, what).await);
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl GenerationStrategy for V2Strategy {
     /// V2's explicit capability declaration (ADR-0106). Every axis names the
@@ -1246,15 +1266,7 @@ impl GenerationStrategy for V2Strategy {
     /// deliberately ignored: `false` is the idle no-op (nothing to interrupt),
     /// which is a success, not a failure.
     async fn interrupt(&self, http: &Transport, session_id: &str) -> Result<()> {
-        let response = http
-            .client()
-            .post(http.url(&format!("{SESSION}/{session_id}{SESSION_INTERRUPT_SUFFIX}")))
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(write_failure(response, session_id, "interrupt").await);
-        }
-        Ok(())
+        status_only_session_write(http, session_id, SESSION_INTERRUPT_SUFFIX, "interrupt").await
     }
 
     /// Resume the session (`POST /api/session/{id}/resume`): a message queued
@@ -1265,15 +1277,7 @@ impl GenerationStrategy for V2Strategy {
     /// bridge's SessionNotFound, anything else an OpenCode error naming the
     /// operation.
     async fn resume(&self, http: &Transport, session_id: &str) -> Result<()> {
-        let response = http
-            .client()
-            .post(http.url(&format!("{SESSION}/{session_id}{SESSION_RESUME_SUFFIX}")))
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(write_failure(response, session_id, "resume").await);
-        }
-        Ok(())
+        status_only_session_write(http, session_id, SESSION_RESUME_SUFFIX, "resume").await
     }
 
     /// Move the session's blocking foreground shell/subagent work into the
@@ -1282,15 +1286,7 @@ impl GenerationStrategy for V2Strategy {
     /// and resume routes: a tagged `SessionNotFoundError` 404 becomes
     /// SessionNotFound, anything else an OpenCode error naming the operation.
     async fn background(&self, http: &Transport, session_id: &str) -> Result<()> {
-        let response = http
-            .client()
-            .post(http.url(&format!("{SESSION}/{session_id}{SESSION_BACKGROUND_SUFFIX}")))
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(write_failure(response, session_id, "background").await);
-        }
-        Ok(())
+        status_only_session_write(http, session_id, SESSION_BACKGROUND_SUFFIX, "background").await
     }
 
     /// Compact the session's context (`POST /api/session/{id}/compact`). V2

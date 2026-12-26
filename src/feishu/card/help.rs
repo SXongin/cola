@@ -72,6 +72,10 @@ fn command_groups() -> &'static [(&'static str, &'static [(&'static str, &'stati
                 ("/skill", "技能选择卡片：列出全部已注册技能"),
                 ("/autoaccept [on|off]", "查看或切换自动授权"),
                 ("/stop", "中断当前执行"),
+                (
+                    "/background",
+                    "把前台阻塞的 shell/subagent 转入后台：继续运行，本回合不再等待",
+                ),
                 ("/compact", "压缩上下文"),
                 (
                     "/card",
@@ -147,6 +151,7 @@ mod tests {
             "/skill",
             "/autoaccept",
             "/stop",
+            "/background",
             "/compact",
             "/card",
             "/mcp",

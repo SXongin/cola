@@ -1,5 +1,12 @@
 # An Agent Client declares its capabilities; surfaces degrade, never guess
 
+> **Amended (2026-12-27, #1304)**: decision 1's "one capability read" governs
+> card-renderable surfaces. A one-shot command write that renders no card surface
+> is not an `AgentCapabilities` axis; `/background` follows the existing
+> `resume_supported` / `resume` precedent with its own `background_supported` /
+> `background` pair on the Backend and GenerationStrategy. V2 answers true, V1
+> and Codex keep the default false, and the command gates before any read.
+
 > **Amended by ADR-0108 (2026-11-16)**: decision 5's `background_tasks_supported`
 > is **removed, not delegated** (the ticket allowed removal), and its
 > per-client overrides went with it; `reports_live_runs` remains the derived
@@ -138,6 +145,17 @@ delegations, removed when no caller remains. Landing this ADR changes no renderi
   ("Codex V2: no background runs") rather than only a boolean. Deferred until
   `/status` grows a per-Agent-Client row; the boolean is what the card needs
   today.
+
+## Amendment (2026-12-27, #1304): write-only commands stay per-subsystem
+
+`POST /api/session/{id}/background` moves blocking foreground work into the
+background; it renders no card surface of its own (the card settles the tool
+parts on its existing render read). The issue therefore keeps `AgentCapabilities`
+unchanged and gates `/background` on `Backend::background_supported()` /
+`GenerationStrategy::background_supported()`, matching `resume_supported`
+(#437): V2 serves the write, V1 and Codex answer false, and the bridge refuses
+before any status read or wire write. The capability axes remain the card
+surfaces decision 1 enumerates.
 
 ## Amendment (2026-11-15): `background_tasks_supported` is removed, not delegating
 
