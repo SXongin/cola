@@ -1607,7 +1607,8 @@ fn client_switch_announcement(
         Some(requested) if requested == actual_id => (
             "✅ 已切换 Agent Client".to_string(),
             format!(
-                "Agent Client 已切换为 `{actual_id}`（{}）。",
+                "Agent Client 已切换为 `{}`（{}）。",
+                crate::feishu::card::client_switch::display_target(actual_id),
                 actual_kind.as_str()
             ),
             "green",
@@ -1615,7 +1616,9 @@ fn client_switch_announcement(
         Some(requested) => (
             "⚠️ Agent Client 切换未生效".to_string(),
             format!(
-                "请求切换到 Agent Client `{requested}`，但重启后实际激活的是 `{actual_id}`（{}）。",
+                "请求切换到 Agent Client `{}`，但重启后实际激活的是 `{}`（{}）。",
+                crate::feishu::card::client_switch::display_target(requested),
+                crate::feishu::card::client_switch::display_target(actual_id),
                 actual_kind.as_str()
             ),
             "orange",
@@ -1623,7 +1626,8 @@ fn client_switch_announcement(
         None => (
             "⚠️ Agent Client 切换未确认".to_string(),
             format!(
-                "重启后实际激活的 Agent Client 为 `{actual_id}`（{}）；重启通知未携带目标 Agent Client。",
+                "重启后实际激活的 Agent Client 为 `{}`（{}）；重启通知未携带目标 Agent Client。",
+                crate::feishu::card::client_switch::display_target(actual_id),
                 actual_kind.as_str()
             ),
             "orange",
@@ -1776,11 +1780,16 @@ impl App {
                 notify.target_client.as_deref(),
             ),
         };
-        let card = crate::feishu::card::shell::card_shell(
-            &title,
-            template,
-            vec![crate::feishu::card::element::CardElement::markdown(body).into_value()],
-        );
+        let card = match notify.kind {
+            command::RestartKind::ClientSwitch => {
+                crate::feishu::card::client_switch::build_announcement_card(&title, template, &body)
+            }
+            _ => crate::feishu::card::shell::card_shell(
+                &title,
+                template,
+                vec![crate::feishu::card::element::CardElement::markdown(body).into_value()],
+            ),
+        };
         // A topic command carries its `thread_id`; the command message itself
         // lives inside the topic, so replying to it keeps the card there.
         let topic_reply_to = notify

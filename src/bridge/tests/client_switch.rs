@@ -1484,6 +1484,162 @@ async fn client_switch_announcement_topic_failure_falls_back_to_chat() {
     }
 }
 
+/// A successor announcement for a 30k-character actual id clips the id and
+/// stays inside the one-card byte/component budgets while still reporting the
+/// activated Agent Client.
+#[tokio::test]
+async fn client_switch_announcement_with_long_ids_stays_within_card_budget() {
+    let _wd = test_work_dir();
+    let actual_id = format!("client_{}", "a".repeat(30_000 - "client_".len()));
+    let clients =
+        format!("[clients.ada]\nkind = \"opencode\"\n\n[clients.{actual_id}]\nkind = \"opencode\"\n");
+    let content = config_text(Some(&actual_id), &clients);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart, |_| Some(opencode_attached_probe())),
+    )
+    .await;
+
+    env.app
+        .announce_restart(&RestartNotify::client_switch(
+            &ThreadKey::new("oc_1".into(), "oc_1".into()),
+            "om_cmd",
+            &actual_id,
+        ))
+        .await;
+
+    let calls = env.platform.calls.lock().await.clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    match &calls[0] {
+        PlatformCall::SendCard { card, .. } => {
+            assert!(
+                card.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+                "announcement card exceeds the JSON budget: {}",
+                card.to_string().len()
+            );
+            assert!(
+                crate::feishu::card::session::card_components(card)
+                    <= crate::feishu::card::MAX_CARD_COMPONENTS,
+                "announcement card exceeds the component budget"
+            );
+            let text = card_text(card);
+            assert!(text.contains("Agent Client 已切换为 `client_aaa"), "{text}");
+            assert!(text.contains('…'), "the long id is clipped: {text}");
+            assert!(!text.contains(&actual_id), "the full id is not echoed: {text}");
+            assert_eq!(card["header"]["template"], "green");
+        }
+        other => panic!("expected a lobby card, got {other:?}"),
+    }
+}
+
+/// A mismatch announcement with long requested and actual ids clips both,
+/// stays inside the card budget, and still states that the switch took no
+/// effect.
+#[tokio::test]
+async fn client_switch_announcement_mismatch_with_long_ids_is_bounded() {
+    let _wd = test_work_dir();
+    let actual_id = format!("actual_{}", "a".repeat(30_000 - "actual_".len()));
+    let requested = format!("requested_{}", "b".repeat(30_000 - "requested_".len()));
+    let clients =
+        format!("[clients.ada]\nkind = \"opencode\"\n\n[clients.{actual_id}]\nkind = \"opencode\"\n");
+    let content = config_text(Some(&actual_id), &clients);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart, |_| Some(opencode_attached_probe())),
+    )
+    .await;
+
+    env.app
+        .announce_restart(&RestartNotify::client_switch(
+            &ThreadKey::new("oc_1".into(), "oc_1".into()),
+            "om_cmd",
+            &requested,
+        ))
+        .await;
+
+    let calls = env.platform.calls.lock().await.clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    match &calls[0] {
+        PlatformCall::SendCard { card, .. } => {
+            assert!(
+                card.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+                "mismatch card exceeds the JSON budget: {}",
+                card.to_string().len()
+            );
+            assert!(
+                crate::feishu::card::session::card_components(card)
+                    <= crate::feishu::card::MAX_CARD_COMPONENTS,
+                "mismatch card exceeds the component budget"
+            );
+            let text = card_text(card);
+            assert!(text.contains("切换未生效"), "{text}");
+            assert!(
+                text.contains("请求切换到 Agent Client `requested_bb")
+                    && text.contains("实际激活的是 `actual_aa"),
+                "{text}"
+            );
+            assert!(text.contains('…'), "both long ids are clipped: {text}");
+            assert!(
+                !text.contains(&requested) && !text.contains(&actual_id),
+                "neither full id is echoed: {text}"
+            );
+            assert_eq!(card["header"]["template"], "orange");
+        }
+        other => panic!("expected a lobby card, got {other:?}"),
+    }
+}
+
+/// The missing-target warning arm also clips a long actual id and fits one
+/// card.
+#[tokio::test]
+async fn client_switch_announcement_unconfirmed_with_long_id_is_bounded() {
+    let _wd = test_work_dir();
+    let actual_id = format!("client_{}", "c".repeat(30_000 - "client_".len()));
+    let clients =
+        format!("[clients.ada]\nkind = \"opencode\"\n\n[clients.{actual_id}]\nkind = \"opencode\"\n");
+    let content = config_text(Some(&actual_id), &clients);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart, |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    let mut notify = RestartNotify::new(&ThreadKey::new("oc_1".into(), "oc_1".into()), "om_cmd");
+    notify.kind = RestartKind::ClientSwitch;
+
+    env.app.announce_restart(&notify).await;
+
+    let calls = env.platform.calls.lock().await.clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    match &calls[0] {
+        PlatformCall::SendCard { card, .. } => {
+            assert!(
+                card.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+                "unconfirmed card exceeds the JSON budget: {}",
+                card.to_string().len()
+            );
+            assert!(
+                crate::feishu::card::session::card_components(card)
+                    <= crate::feishu::card::MAX_CARD_COMPONENTS,
+                "unconfirmed card exceeds the component budget"
+            );
+            let text = card_text(card);
+            assert!(text.contains("切换未确认"), "{text}");
+            assert!(text.contains("重启通知未携带目标 Agent Client"), "{text}");
+            assert!(text.contains("`client_ccc"), "{text}");
+            assert!(text.contains('…'), "the long id is clipped: {text}");
+            assert!(!text.contains(&actual_id), "the full id is not echoed: {text}");
+            assert_eq!(card["header"]["template"], "orange");
+        }
+        other => panic!("expected a lobby card, got {other:?}"),
+    }
+}
+
 /// A topic-issued `/client` notice carries the topic reply target.
 #[tokio::test]
 async fn topic_issued_switch_notice_targets_the_topic() {
