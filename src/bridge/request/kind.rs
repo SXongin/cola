@@ -910,10 +910,9 @@ pub(crate) const AUTOACCEPT_RECEIPT: &str =
 const PERMISSION_TARGET_OBJECT_CHARS: usize = 60;
 
 /// Whether `summary_object` displays the complete `raw` target on one line
-/// (no clipping, no newline structure, no backtick substitution): the detail
-/// body may then omit that target.
+/// (no clipping, no newline structure, no backtick substitution, no edge
+/// whitespace dropped): the detail body may then omit that target.
 fn summary_object_matches(summary_object: &str, raw: &str) -> bool {
-    let raw = raw.trim();
     !raw.contains(['`', '\n', '\r']) && summary_object == raw
 }
 
@@ -924,7 +923,12 @@ fn summary_object_matches(summary_object: &str, raw: &str) -> bool {
 fn permission_object(p: &crate::backend::types::PermissionRequest) -> Option<String> {
     let action = p.permission.as_deref().unwrap_or("?");
     let clip_object = |object: &str| {
-        let flattened = object.replace("\r\n", "\n").replace(['\r', '\n'], " ");
+        let flattened = object.replace("\r\n", "\n").replace(
+            [
+                '\r', '\n', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
+            ],
+            " ",
+        );
         let safe = flattened.trim().replace('`', "'");
         clip::clip(&safe).cut(SurfaceBudget::chars(PERMISSION_TARGET_OBJECT_CHARS))
     };
@@ -1365,9 +1369,9 @@ const PERMISSION_REASON_MAX_CHARS: usize = 150;
 /// card's one shared word (ADR-0107 §6).
 const PERMISSION_INPUT_CAPTION: &str = crate::feishu::card::vocab::INPUT_LABEL;
 
-/// A friendly description of what a permission request asks to do, shown on the
-/// permission card (and reused verbatim by its inline block, so the two look and
-/// behave alike).
+/// A friendly description of what a permission request asks to do: the full
+/// result/stale-summary body and the source text whose action/object prefix a
+/// permission card's detail omits ([`describe_permission_details`]).
 pub(crate) fn describe_permission(p: &crate::backend::types::PermissionRequest) -> String {
     describe_permission_with(p, false)
 }
@@ -2241,25 +2245,53 @@ Index: /proj/src/main.rs
         }
     }
 
-    /// Consecutive spaces inside a path are preserved in the summary (and the
-    /// unchanged one-line path is not repeated in the detail).
+    /// Consecutive spaces inside a path or command are preserved in the
+    /// summary (and an unchanged one-line target is not repeated in detail).
     #[test]
-    fn permission_target_preserves_consecutive_spaces_inside_a_path() {
-        let p = crate::backend::types::PermissionRequest {
-            request_id: "per_spaces".into(),
-            session_id: Some("ses_1".into()),
-            permission: Some("read".into()),
-            patterns: vec!["/proj/a  b.rs".into()],
-            metadata: None,
-            always: Vec::new(),
-            always_supported: true,
-            decision: Default::default(),
-        };
-        assert_eq!(permission_target(&p), "📖 读取文件 `/proj/a  b.rs`");
-        assert_eq!(
-            describe_permission_details(&p),
-            crate::feishu::card::vocab::PERMISSION_ASK
-        );
+    fn permission_target_preserves_consecutive_spaces_inside_paths_and_commands() {
+        for (action, pattern, expected) in [
+            ("read", "/proj/a  b.rs", "📖 读取文件 `/proj/a  b.rs`"),
+            ("bash", "echo \"a  b\"", "⚡ 执行 Shell 命令 `echo \"a  b\"`"),
+        ] {
+            let p = crate::backend::types::PermissionRequest {
+                request_id: "per_spaces".into(),
+                session_id: Some("ses_1".into()),
+                permission: Some(action.into()),
+                patterns: vec![pattern.into()],
+                metadata: None,
+                always: Vec::new(),
+                always_supported: true,
+                decision: Default::default(),
+            };
+            assert_eq!(permission_target(&p), expected);
+            assert_eq!(
+                describe_permission_details(&p),
+                crate::feishu::card::vocab::PERMISSION_ASK
+            );
+        }
+    }
+
+    /// Edge whitespace is part of the exact target: a target that only trims
+    /// to the summary stays verbatim in the detail below the controls.
+    #[test]
+    fn permission_card_details_keep_targets_with_edge_whitespace() {
+        for raw in ["foo ", " foo", "foo\n"] {
+            let p = crate::backend::types::PermissionRequest {
+                request_id: "per_edge".into(),
+                session_id: Some("ses_1".into()),
+                permission: Some("read".into()),
+                patterns: vec![raw.into()],
+                metadata: None,
+                always: Vec::new(),
+                always_supported: true,
+                decision: Default::default(),
+            };
+            let details = describe_permission_details(&p);
+            assert!(
+                details.contains(&format!("- `{raw}`")),
+                "the exact target with edge whitespace stays below: {details:?}"
+            );
+        }
     }
 
     /// An edit keeps its change line and fenced diff below the controls, while

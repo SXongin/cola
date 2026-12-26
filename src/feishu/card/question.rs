@@ -2865,7 +2865,7 @@ mod tests {
             decision: Default::default(),
         };
         let summary = crate::bridge::request::kind::permission_target(&request);
-        let body = crate::bridge::request::kind::describe_permission(&request);
+        let body = crate::bridge::request::companion::describe_permission_card_body(&request, None);
         let card = build_permission_card(
             "ses",
             "per_1",
