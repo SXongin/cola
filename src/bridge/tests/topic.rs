@@ -87,7 +87,7 @@ async fn topic_command_opens_a_pending_topic() {
     let pending = store.pending_for(&topic_key).cloned().expect("pending recorded");
     assert_eq!(
         pending.directory,
-        std::fs::canonicalize(proj.path()).unwrap().to_string_lossy()
+        crate::paths::canonical_or_plain(proj.path()).to_string_lossy()
     );
     assert_eq!(pending.title.as_deref(), Some("api-refactor"));
     assert_eq!(pending.topic_anchor.as_deref(), Some("msg_topic_reply"));
@@ -125,8 +125,7 @@ async fn first_message_in_pending_topic_materialises_and_completes_the_cover() {
     let title_calls = backend.update_title_calls.clone();
     let (app, platform) = build_app(cfg, backend).await;
     let proj = tempfile::tempdir().unwrap();
-    let proj_dir = std::fs::canonicalize(proj.path())
-        .unwrap()
+    let proj_dir = crate::paths::canonical_or_plain(proj.path())
         .to_string_lossy()
         .to_string();
 
@@ -381,12 +380,10 @@ async fn dir_inside_pending_topic_keeps_the_topic_anchors() {
     let (app, _platform) = build_app(cfg, backend).await;
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
-    let first_dir = std::fs::canonicalize(first.path())
-        .unwrap()
+    let first_dir = crate::paths::canonical_or_plain(first.path())
         .to_string_lossy()
         .to_string();
-    let second_dir = std::fs::canonicalize(second.path())
-        .unwrap()
+    let second_dir = crate::paths::canonical_or_plain(second.path())
         .to_string_lossy()
         .to_string();
 
@@ -673,7 +670,7 @@ async fn topic_command_bare_inherits_current_project_directory() {
         .expect("bare /topic should record a pending for the created topic");
     assert_eq!(
         pending.directory,
-        std::fs::canonicalize(proj.path()).unwrap().to_string_lossy(),
+        crate::paths::canonical_or_plain(proj.path()).to_string_lossy(),
         "bare /topic must inherit the active session's directory"
     );
     assert_eq!(pending.topic_anchor.as_deref(), Some("msg_topic_reply"));
@@ -2671,8 +2668,7 @@ async fn a_topic_cover_marks_a_linked_worktree() {
         repo.path(),
         &["worktree", "add", "-b", "wt/cover", ".worktrees/cover"],
     );
-    let checkout =
-        crate::git::plain_path(std::fs::canonicalize(repo.path().join(".worktrees/cover")).unwrap());
+    let checkout = crate::paths::canonical_or_plain(&repo.path().join(".worktrees/cover"));
     let cfg = test_config(&sessions.path().join("sessions.json"));
     let backend = MockBackend::new(realistic_parts());
     let (app, platform) = build_app(cfg, backend).await;

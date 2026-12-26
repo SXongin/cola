@@ -33,6 +33,7 @@ pub(crate) mod message_pins;
 pub(crate) mod misc;
 pub(crate) mod mode;
 pub(crate) mod model_provider;
+pub(crate) mod paths;
 pub(crate) mod pending;
 pub(crate) mod permission;
 pub(crate) mod prompt_render;

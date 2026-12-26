@@ -146,7 +146,7 @@ impl Thread {
         SessionListInfo {
             id: self.id.clone(),
             title: self.title().to_string(),
-            directory: self.cwd.clone(),
+            directory: crate::paths::plain_display(&self.cwd),
             parent_id: self.parent_thread_id.clone(),
             agent: None,
             model: None,

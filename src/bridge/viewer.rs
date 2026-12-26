@@ -71,7 +71,7 @@ pub(crate) fn resolve_cat_path(input: &str, session_dir: &str) -> PathBuf {
     let lexical = crate::bridge::command::lexical_normalize(&expanded);
     #[cfg(test)]
     crate::bridge::handler::park_viewer_resolve(&lexical);
-    std::fs::canonicalize(&expanded).unwrap_or(lexical)
+    crate::paths::canonical_plain(&expanded).unwrap_or(lexical)
 }
 
 /// What a resolved path turned out to be.
@@ -1499,7 +1499,7 @@ mod tests {
         );
 
         let home = dirs::home_dir().unwrap();
-        let canonical_home = std::fs::canonicalize(&home).unwrap();
+        let canonical_home = crate::paths::canonical_or_plain(&home);
         assert_eq!(
             resolve_cat_path("~/notes.md", &session_dir),
             home.join("notes.md")
@@ -1519,7 +1519,7 @@ mod tests {
         // `real.txt/../real.txt` exists as a file only after the `..` is
         // resolved, which canonicalize does and a lexical join does not.
         let spellings = resolve_cat_path("./real.txt", &session_dir);
-        assert_eq!(spellings, std::fs::canonicalize(&file).unwrap());
+        assert_eq!(spellings, crate::paths::canonical_or_plain(&file));
 
         let missing = resolve_cat_path("nope/missing.txt", &session_dir);
         assert_eq!(missing, session.path().join("nope").join("missing.txt"));

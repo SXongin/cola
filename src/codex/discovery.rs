@@ -458,7 +458,7 @@ fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
     loop {
         match std::fs::canonicalize(current) {
             Ok(canonical) => {
-                let mut measured = normalize_verbatim_prefix(canonical);
+                let mut measured = crate::paths::plain_path(canonical);
                 for component in missing.iter().rev() {
                     measured.push(component);
                 }
@@ -470,28 +470,6 @@ fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
             }
         }
     }
-}
-
-/// Drop the `\\?\` device prefix Rust's `canonicalize` can add, matching the
-/// normalised path upstream binds (`AbsolutePathBuf` strips it). The verbatim
-/// form is four bytes longer and would overstate the AF_UNIX address.
-///
-/// Pure string manipulation, so it compiles and is tested on every platform;
-/// only Windows produces such a prefix.
-#[cfg(any(windows, test))]
-fn normalize_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let Some(text) = path.to_str() else {
-        return path;
-    };
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    if let Some(rest) = text.strip_prefix(r"\\?\")
-        && rest.as_bytes().get(1) == Some(&b':')
-    {
-        return PathBuf::from(rest);
-    }
-    path
 }
 
 /// Check a resolved control-socket path against an AF_UNIX address budget.
@@ -3237,29 +3215,12 @@ mod tests {
         let published = link_home.join(CONTROL_DIR).join(CONTROL_SOCKET);
 
         let measured = measured_socket_path(&published);
-        let expected = std::fs::canonicalize(&real_home)
-            .expect("canonical home")
+        let expected = crate::paths::canonical_or_plain(&real_home)
             .join(CONTROL_DIR)
             .join(CONTROL_SOCKET);
         assert_eq!(measured, expected);
         assert_ne!(measured, published);
         socket_path_budget(&published, 108).expect("the canonical path fits");
-    }
-
-    /// Rust's `canonicalize` can return a `\\?\` verbatim path; upstream
-    /// normalises it away before binding, so the budget must too.
-    #[test]
-    fn a_verbatim_prefix_is_stripped() {
-        assert_eq!(
-            normalize_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\u\.codex")).to_string_lossy(),
-            r"C:\Users\u\.codex"
-        );
-        assert_eq!(
-            normalize_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\.codex")).to_string_lossy(),
-            r"\\server\share\.codex"
-        );
-        let plain = PathBuf::from(r"C:\Users\u\.codex");
-        assert_eq!(normalize_verbatim_prefix(plain.clone()), plain);
     }
 
     /// A home that does not exist yet is measured from its nearest existing
@@ -3271,8 +3232,7 @@ mod tests {
         let home = root.path().join("not-created");
         let socket = home.join(CONTROL_DIR).join(CONTROL_SOCKET);
         let measured = measured_socket_path(&socket);
-        let expected = std::fs::canonicalize(root.path())
-            .expect("canonical root")
+        let expected = crate::paths::canonical_or_plain(root.path())
             .join("not-created")
             .join(CONTROL_DIR)
             .join(CONTROL_SOCKET);

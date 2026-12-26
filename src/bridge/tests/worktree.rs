@@ -39,7 +39,7 @@ fn init_repo() -> tempfile::TempDir {
 /// The repository path as cola stores it: canonical, without Windows' verbatim
 /// prefix (git rejects `\\?\` paths, so production strips it too).
 fn repo_canonical(repo: &tempfile::TempDir) -> std::path::PathBuf {
-    crate::git::plain_path(std::fs::canonicalize(repo.path()).unwrap())
+    crate::paths::canonical_or_plain(repo.path())
 }
 
 /// `git rev-parse …` in a test repository, trimmed.

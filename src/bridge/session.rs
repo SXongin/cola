@@ -936,9 +936,9 @@ impl SessionStore {
         &mut self,
         locations: &[(String, String)],
     ) -> crate::error::Result<Vec<(String, String)>> {
-        let listed: std::collections::HashMap<&str, &str> = locations
+        let listed: std::collections::HashMap<&str, String> = locations
             .iter()
-            .map(|(session_id, directory)| (session_id.as_str(), directory.as_str()))
+            .map(|(session_id, directory)| (session_id.as_str(), crate::paths::plain_display(directory)))
             .collect();
         let client_id = self.client_id.clone();
         let mut moved = Vec::new();
@@ -952,7 +952,7 @@ impl SessionStore {
             if same_directory(&entry.directory, directory) {
                 continue;
             }
-            let previous = std::mem::replace(&mut entry.directory, (*directory).to_string());
+            let previous = std::mem::replace(&mut entry.directory, directory.clone());
             moved.push((entry.session_id.clone(), previous));
         }
         if !moved.is_empty() {
@@ -1759,13 +1759,36 @@ impl SessionStore {
 /// as the store did before ADR-0091.
 fn parse_store(raw: &str, path: &std::path::Path) -> Option<(Vec<SessionEntry>, Vec<PendingEntry>)> {
     match serde_json::from_str::<LoadedStore>(raw) {
-        Ok(loaded) => Some(loaded.into_parts()),
+        Ok(loaded) => {
+            let (mut entries, mut pending) = loaded.into_parts();
+            normalize_stored_directories(&mut entries, &mut pending);
+            Some((entries, pending))
+        }
         Err(err) => {
             tracing::warn!(
                 "could not parse {} ({err}); starting with an empty mapping",
                 path.display()
             );
             None
+        }
+    }
+}
+
+/// Migrate already-persisted Windows verbatim spellings (`\\?\…`) to the plain
+/// form on load, so existing sessions show plain directories in `/status`,
+/// cards and prompts and the next state write persists the plain form.
+fn normalize_stored_directories(entries: &mut [SessionEntry], pending: &mut [PendingEntry]) {
+    use crate::paths::plain_display;
+    for entry in entries {
+        entry.directory = plain_display(&entry.directory);
+    }
+    for pending in pending {
+        pending.directory = plain_display(&pending.directory);
+        if let Some(intent) = &mut pending.worktree {
+            intent.target = plain_display(&intent.target);
+            if let Some(path) = &mut intent.path {
+                *path = plain_display(path);
+            }
         }
     }
 }
@@ -2088,6 +2111,46 @@ mod tests {
         let entry = store.get_active(&key).expect("legacy entry loads");
         assert_eq!(entry.session_id, "ses_legacy");
         assert_eq!(entry.directory, "/tmp/legacy");
+    }
+
+    #[test]
+    fn legacy_verbatim_directories_load_plain() {
+        // A pre-fix Windows state file can carry `\\?\` spellings in entries,
+        // pending directories and worktree paths; loading migrates them all.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "entries": [{
+                    "thread_key": { "chat_id": "oc_1", "thread_id": "oc_1" },
+                    "session_id": "ses_legacy",
+                    "directory": "\\\\?\\C:\\work\\legacy",
+                    "auto_accept": false
+                }],
+                "pending": [{
+                    "thread_key": { "chat_id": "oc_1", "thread_id": "oc_2" },
+                    "directory": "\\\\?\\C:\\work\\pending",
+                    "worktree": {
+                        "base": "main",
+                        "base_sha": "0123456789abcdef",
+                        "slug": "wt",
+                        "target": "\\\\?\\C:\\work\\wt",
+                        "path": "\\\\?\\C:\\work\\wt"
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let store = SessionStore::new(path).unwrap();
+        let entry_key = ThreadKey::new("oc_1".into(), "oc_1".into());
+        assert_eq!(store.get_active(&entry_key).unwrap().directory, r"C:\work\legacy");
+        let pending_key = ThreadKey::new("oc_1".into(), "oc_2".into());
+        let pending = store.pending_for(&pending_key).unwrap();
+        assert_eq!(pending.directory, r"C:\work\pending");
+        let intent = pending.worktree.as_ref().unwrap();
+        assert_eq!(intent.target, r"C:\work\wt");
+        assert_eq!(intent.path.as_deref(), Some(r"C:\work\wt"));
     }
 
     #[test]

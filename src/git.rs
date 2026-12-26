@@ -1,5 +1,7 @@
 //! Best-effort git state capture for the Turn Footer (ADR-0019).
 
+use crate::paths::{canonical_or_plain, plain_path};
+
 /// The git state of a working directory, shown on the Turn Footer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitState {
@@ -176,25 +178,6 @@ impl std::fmt::Display for WorktreeError {
 }
 
 impl std::error::Error for WorktreeError {}
-
-/// Strip Windows' verbatim (`\\?\`) prefix from a canonicalized path.
-/// `std::fs::canonicalize` returns one on Windows, and git rejects those paths
-/// for `worktree add` (`could not create leading directories … Invalid
-/// argument`); the card and the session store should also carry a path a user
-/// can recognise.
-pub(crate) fn plain_path(path: std::path::PathBuf) -> std::path::PathBuf {
-    #[cfg(windows)]
-    {
-        let text = path.to_string_lossy();
-        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-            return format!(r"\\{rest}").into();
-        }
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return rest.into();
-        }
-    }
-    path
-}
 
 /// The parent directory of a project's worktrees, resolved against the
 /// repository's **primary checkout** (ADR-0088): the session's own directory
@@ -573,10 +556,9 @@ pub(crate) async fn root_is_ignored(dir: &str, root: &std::path::Path) -> bool {
     let Some(primary) = common.parent() else {
         return true;
     };
-    let Ok(relative) = root
-        .canonicalize()
-        .unwrap_or_else(|_| root.to_path_buf())
-        .strip_prefix(primary.canonicalize().unwrap_or_else(|_| primary.to_path_buf()))
+    let primary = canonical_or_plain(primary);
+    let Ok(relative) = canonical_or_plain(root)
+        .strip_prefix(&primary)
         .map(std::path::Path::to_path_buf)
     else {
         return true;
@@ -1061,7 +1043,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             root,
-            plain_path(std::fs::canonicalize(&dir).unwrap()).join(".worktrees"),
+            canonical_or_plain(&dir).join(".worktrees"),
             "the root must not nest inside the linked worktree"
         );
 
@@ -1344,7 +1326,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             root,
-            plain_path(std::fs::canonicalize(&sub).unwrap()).join(".worktrees"),
+            canonical_or_plain(&sub).join(".worktrees"),
             "the root belongs to the submodule's checkout, not .git/modules"
         );
 

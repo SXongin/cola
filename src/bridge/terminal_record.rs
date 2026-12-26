@@ -123,6 +123,7 @@ pub(crate) struct TerminalRunRecord {
     /// The **Terminal Log** the run writes and 「📄 完整输出」 delivers.
     pub(crate) log_path: String,
     pub(crate) command: String,
+    #[serde(deserialize_with = "crate::paths::deserialize_plain_directory")]
     pub(crate) cwd: String,
     /// The run's cap in ms: 「↻ 重跑」 replays exactly this.
     pub(crate) timeout_ms: u64,

@@ -880,16 +880,18 @@ async fn run_claimed(
     // exists**, the same resolution `/cat` applies to a path (spec #821 user
     // story 10), so the card, the record, the rerun and the child all name one
     // spelling — macOS's `/var` → `/private/var` is exactly the shape a raw
-    // spelling gets wrong. A base that does not exist is left exactly as
-    // requested: the spawn failure then names the directory the Host asked for,
-    // not one `canonicalize` invented. This applies to a rerun's recorded cwd
-    // too (idempotent for an existing directory), so both runs behave alike.
+    // spelling gets wrong. The resolved path is then plain (no Windows `\\?\`
+    // verbatim prefix), so the card, the persisted record and the Ask AI prompt
+    // all name the same user-facing spelling. A base that does not exist is
+    // left exactly as requested: the spawn failure then names the directory the
+    // Host asked for, not one `canonicalize` invented. This applies to a rerun's
+    // recorded cwd too (idempotent for an existing directory), so both runs
+    // behave alike.
     let cwd = match cwd {
         Some(cwd) => cwd,
         None => handles.current_project_directory(thread_key).await,
     };
-    let cwd = std::fs::canonicalize(&cwd)
-        .ok()
+    let cwd = crate::paths::canonical_plain(std::path::Path::new(&cwd))
         .and_then(|resolved| resolved.to_str().map(str::to_string))
         .unwrap_or(cwd);
     // The log root is `~/.cola/terminal` (ADR-0086 §7). No home means nowhere

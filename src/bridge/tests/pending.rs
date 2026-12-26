@@ -265,7 +265,7 @@ async fn a_stalled_writer_does_not_stall_the_browse_pick_callback() {
         elapsed < crate::feishu::ws::CARD_ACK_BUDGET,
         "the callback answered inside the ack budget with the write stalled: {elapsed:?}"
     );
-    let expected = std::fs::canonicalize(proj.path()).unwrap();
+    let expected = crate::paths::canonical_or_plain(proj.path());
     let toast = result.toast.unwrap_or_default();
     assert!(
         toast.contains(&expected.to_string_lossy().to_string()),
@@ -443,8 +443,7 @@ async fn dir_declares_a_pending_and_supersedes_the_active_session() {
     let created = backend.created_session_dirs.clone();
     let (app, platform) = build_app(cfg, backend).await;
     let proj = tempfile::tempdir().unwrap();
-    let proj_dir = std::fs::canonicalize(proj.path())
-        .unwrap()
+    let proj_dir = crate::paths::canonical_or_plain(proj.path())
         .to_string_lossy()
         .to_string();
     seed_entry(
@@ -567,12 +566,10 @@ async fn second_dir_before_the_first_prompt_replaces_the_pending() {
     let (app, _platform) = build_app(cfg, backend).await;
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
-    let first_dir = std::fs::canonicalize(first.path())
-        .unwrap()
+    let first_dir = crate::paths::canonical_or_plain(first.path())
         .to_string_lossy()
         .to_string();
-    let second_dir = std::fs::canonicalize(second.path())
-        .unwrap()
+    let second_dir = crate::paths::canonical_or_plain(second.path())
         .to_string_lossy()
         .to_string();
 
@@ -627,8 +624,7 @@ async fn new_defers_creation_to_the_first_message() {
     let created = backend.created_session_dirs.clone();
     let (app, platform) = build_app(cfg, backend).await;
     let proj = tempfile::tempdir().unwrap();
-    let proj_dir = std::fs::canonicalize(proj.path())
-        .unwrap()
+    let proj_dir = crate::paths::canonical_or_plain(proj.path())
         .to_string_lossy()
         .to_string();
     seed_entry(

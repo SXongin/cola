@@ -168,8 +168,7 @@ fn entry(key: &ThreadKey, directory: &std::path::Path) -> SessionEntry {
 /// ran in is the resolved one.
 #[cfg(unix)]
 fn canonical(path: &std::path::Path) -> String {
-    std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
+    crate::paths::canonical_or_plain(path)
         .to_string_lossy()
         .to_string()
 }

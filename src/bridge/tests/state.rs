@@ -514,8 +514,7 @@ async fn creation_records_cola_created_origin_after_reload() {
     let cfg = test_config(&sessions_path);
     let (app, _platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
     let proj = tempfile::tempdir().unwrap();
-    let proj_dir = std::fs::canonicalize(proj.path())
-        .unwrap()
+    let proj_dir = crate::paths::canonical_or_plain(proj.path())
         .to_string_lossy()
         .to_string();
     seed_entry(
@@ -563,8 +562,7 @@ async fn fresh_session_creation_records_cola_created_origin_after_reload() {
     backend.stale_session_mapping();
     let (app, _platform) = build_app(cfg, backend).await;
     let proj = tempfile::tempdir().unwrap();
-    let proj_dir = std::fs::canonicalize(proj.path())
-        .unwrap()
+    let proj_dir = crate::paths::canonical_or_plain(proj.path())
         .to_string_lossy()
         .to_string();
     seed_entry(

@@ -77,9 +77,10 @@ async fn new_command_inherits_active_sessions_directory() {
         .cloned()
         .expect("/new declares a pending");
     // normalize_directory canonicalizes the project path (resolving
-    // /private/var on macOS and \\?\ / 8.3 short names on Windows), so
-    // compare against the canonicalized form — not the raw tempdir path.
-    let canonical = std::fs::canonicalize(proj.path()).unwrap();
+    // /private/var on macOS and 8.3 short names on Windows) and returns the
+    // plain spelling (no Windows `\\?\` verbatim prefix), so compare against
+    // that form — not the raw tempdir path.
+    let canonical = crate::paths::canonical_or_plain(proj.path());
     assert_eq!(
         pending.directory,
         canonical.to_string_lossy(),
@@ -1263,7 +1264,7 @@ async fn dir_browse_pick_declares_a_pending_in_the_child() {
     assert!(result.card.is_some(), "pick refreshes the browse card");
     let toast = result.toast.unwrap_or_default();
     assert!(toast.contains("下一条消息"), "pick toasts the pending: {toast}");
-    let canonical = std::fs::canonicalize(&child).unwrap();
+    let canonical = crate::paths::canonical_or_plain(&child);
     assert_eq!(
         app.sessions
             .lock()
@@ -1382,11 +1383,11 @@ async fn dir_browse_pick_recognises_an_equivalent_current_path() {
     let cfg = test_config(&dir.path().join("sessions.json"));
     let (app, _platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
     let key = crate::config::ThreadKey::new("chat_1".into(), "chat_1".into());
-    // The store holds the canonical directory; the click names the same
+    // The store holds the plain canonical directory; the click names the same
     // directory with a trailing `.`. Append it to the RAW path, not the
-    // canonical one: on Windows the canonical form carries a `\\?\` verbatim
-    // prefix, which does NOT resolve `.` (the path would not be a directory).
-    let canonical = std::fs::canonicalize(proj.path()).unwrap();
+    // canonical one: on Windows the canonical form resolves symlinks and
+    // 8.3 short names, which the raw spelling need not match.
+    let canonical = crate::paths::canonical_or_plain(proj.path());
     seed_entry(&app, seeded_entry(&key, &canonical.to_string_lossy())).await;
     let equivalent = proj.path().join(".");
 
@@ -2189,7 +2190,7 @@ fn dir_browse_row_path_resolves_only_symlink_entries() {
     // A symlink entry IS resolved: its row names the target it followed.
     assert_eq!(
         crate::bridge::handler::row_path_for(&linked, link.clone(), true),
-        std::fs::canonicalize(&target).unwrap(),
+        crate::paths::canonical_or_plain(&target),
         "a symlink file row names the resolved target"
     );
     // A directory row is never resolved here — its click re-resolves through the
@@ -2566,7 +2567,7 @@ async fn dir_card_every_op_pins_its_exact_result() {
         .host_action(browse_action("pick", &alpha.to_string_lossy()))
         .await
         .expect("browse pick answers");
-    let canonical_alpha = std::fs::canonicalize(&alpha).unwrap();
+    let canonical_alpha = crate::paths::canonical_or_plain(&alpha);
     assert!(result.card.is_some(), "browse pick refreshes the card");
     let expected_pick = format!(
         "下一条消息将在目录 `{}` 创建会话",
