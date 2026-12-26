@@ -16,6 +16,9 @@
 > **Amended by ADR-0142**: peer attachment on Codex is a per-surface sync
 > contract, not symmetric mirroring — thread settings, capability provisioning,
 > and client attachment have separate owners and no adopt-time override.
+> **Amended by ADR-0145**: the active Agent Client is switched by the Feishu
+> `/client` command, which rewrites `bridge.default_client` and restarts cola;
+> per-chat multi-client routing and per-card client labels remain deferred.
 > The body below is the historical record and is not rewritten; this banner is
 > authoritative (convention: #1065).
 
