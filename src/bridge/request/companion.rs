@@ -8,7 +8,7 @@ use crate::bridge::handles::FlowHandles;
 use crate::bridge::pollers::{CardTarget, resolve_card_target};
 use crate::bridge::surfaces::{CompanionDelivery, CompanionLane, Surfaces};
 
-use super::kind::{PermissionOverflow, describe_permission, permission_overflow};
+use super::kind::{PermissionOverflow, describe_permission, permission_overflow, permission_target};
 use crate::feishu::card::tool_view::{PermissionView, permission_view};
 
 /// The exact content a companion carries and the digest covers.
@@ -70,14 +70,16 @@ fn text_digest(text: &str) -> u64 {
 /// Keeping the head here means the delivered summary and the fallback summary
 /// cannot describe the same request differently.
 pub(crate) fn describe_permission_target_summary(p: &PermissionRequest) -> String {
-    let action = p.permission.as_deref().unwrap_or("?");
-    let PermissionView { icon, label, .. } = permission_view(action);
     // The excerpt is the target text, not the rendered body: the body's first
     // line already repeats the action above, and the full content (including
     // its chrome) travels in the companion.
     let excerpt: String = joined_patterns(p).chars().take(120).collect();
+    // The first line is the one-line target summary (#1263): the permission
+    // cards split it above the controls so the folded PC card still names the
+    // target it is asking about.
     format!(
-        "{icon} **{label}**\n**目标长度**: {} 字符\n**摘要**:\n{}",
+        "{}\n**目标长度**: {} 字符\n**摘要**:\n{}",
+        permission_target(p),
         p.total_target_len(),
         crate::feishu::card::fenced_code(&excerpt, None)
     )
