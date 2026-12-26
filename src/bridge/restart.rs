@@ -315,6 +315,36 @@ pub(crate) enum Decided {
 pub(crate) type CardDecisions =
     std::sync::Mutex<std::collections::HashMap<String, (Decided, std::time::Instant, Option<String>)>>;
 
+/// Who owns a confirmation card's decision: [`CardClaim::Claimed`] is returned
+/// only to the caller that inserted it, while [`CardClaim::Already`] carries
+/// the decision that already stood — including an identical `Decided::Running`
+/// from a racing confirm, which must not spawn a second action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardClaim {
+    Claimed(Decided),
+    Already(Decided),
+}
+
+/// Atomically claim `message_id`'s confirmation-card decision, pruning entries
+/// past [`CARD_DECISION_TTL`]. Unlike [`decide_card`], a fresh insert and an
+/// existing decision of the same value are distinguishable, so two racing
+/// confirm callbacks cannot both proceed to the destructive action.
+pub(crate) fn claim_card_decision(decisions: &CardDecisions, message_id: &str, wanted: Decided) -> CardClaim {
+    if message_id.is_empty() {
+        return CardClaim::Claimed(wanted);
+    }
+    let mut map = decisions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    map.retain(|_, (_, at, _)| now.duration_since(*at) < CARD_DECISION_TTL);
+    if let Some((decided, _, _)) = map.get(message_id) {
+        return CardClaim::Already(*decided);
+    }
+    map.insert(message_id.to_string(), (wanted, now, None));
+    CardClaim::Claimed(wanted)
+}
+
 /// Decide `message_id`'s card if it has not decided yet, pruning entries past
 /// [`CARD_DECISION_TTL`]. Returns the decision that stands — the existing one
 /// when the card already decided, so two racing clicks cannot both "win".

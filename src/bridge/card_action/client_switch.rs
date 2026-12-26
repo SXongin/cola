@@ -19,10 +19,11 @@ use crate::bridge::client_switch::{
 };
 use crate::bridge::handler::{App, CardActionResult, thread_key_from_value};
 use crate::bridge::restart::{
-    Decided, RestartClaim, card_decision, card_outcome, decide_card, mark_done, patch_after_ack,
+    CardClaim, Decided, RestartClaim, card_outcome, claim_card_decision, mark_done, patch_after_ack,
 };
 use crate::feishu::card::client_switch::{
-    CLIENT_SWITCH_CANCEL_OP, build_cancelled_card, build_progress_card, build_result_card,
+    CLIENT_SWITCH_CANCEL_OP, CLIENT_SWITCH_CONFIRM_OP, build_cancelled_card, build_progress_card,
+    build_result_card,
 };
 
 /// The action tag's target id, accepting the payload spellings a persisted or
@@ -84,35 +85,39 @@ pub(crate) fn run<'a>(
         let target_id = clicked_target(value);
         let decisions = &app.restart_cards;
 
-        // A card that already decided is terminal, whatever arrives now.
-        if let Some(decided) = card_decision(decisions, &clicked) {
-            let outcome = card_outcome(decisions, &clicked);
-            return Some(decided_ack(&target_id, decided, outcome.as_deref()));
+        match value.get("op").and_then(|v| v.as_str()).unwrap_or("") {
+            CLIENT_SWITCH_CANCEL_OP => {
+                // Cancel decides its own card and never takes the restart
+                // claim. The atomic claim makes cancel/confirm on one card a
+                // race with one winner: whoever records first is the decision.
+                let decided = match claim_card_decision(decisions, &clicked, Decided::Cancelled) {
+                    CardClaim::Claimed(decided) | CardClaim::Already(decided) => decided,
+                };
+                return Some(decided_ack(
+                    &target_id,
+                    decided,
+                    card_outcome(decisions, &clicked).as_deref(),
+                ));
+            }
+            CLIENT_SWITCH_CONFIRM_OP => {}
+            _ => return None,
         }
 
-        if value.get("op").and_then(|v| v.as_str()) == Some(CLIENT_SWITCH_CANCEL_OP) {
-            // Cancel decides its own card and never takes the restart claim.
-            // The compare-and-set makes cancel/confirm on one card a race with
-            // one winner: whoever records first is the decision.
-            let decided = decide_card(decisions, &clicked, Decided::Cancelled).unwrap_or(Decided::Cancelled);
-            return Some(decided_ack(
-                &target_id,
-                decided,
-                card_outcome(decisions, &clicked).as_deref(),
-            ));
-        }
-
-        // Reserve this card before anything that can wait; the claim and the
-        // switch run in the spawned task so the callback always acks inside
-        // Feishu's budget.
-        let decided = decide_card(decisions, &clicked, Decided::Running).unwrap_or(Decided::Running);
-        if decided != Decided::Running {
-            return Some(decided_ack(
-                &target_id,
-                decided,
-                card_outcome(decisions, &clicked).as_deref(),
-            ));
-        }
+        // Reserve this card before anything that can wait; or accept the
+        // decision already standing. Only the callback that inserts `Running`
+        // owns the action; a concurrent confirm that finds an existing Running
+        // (or any later decision) acks it and spawns nothing.
+        let decided = match claim_card_decision(decisions, &clicked, Decided::Running) {
+            CardClaim::Claimed(decided) => decided,
+            CardClaim::Already(decided) => {
+                return Some(decided_ack(
+                    &target_id,
+                    decided,
+                    card_outcome(decisions, &clicked).as_deref(),
+                ));
+            }
+        };
+        debug_assert_eq!(decided, Decided::Running);
         // Another restart/switch already holds the claim: answer now instead
         // of queuing a second one behind it.
         if flow

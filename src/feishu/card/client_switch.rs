@@ -86,17 +86,18 @@ pub(crate) fn build_cancelled_card(target_id: &str) -> serde_json::Value {
 }
 
 fn button(label: &str, kind: &str, thread_key: &ThreadKey, target_id: &str, op: &str) -> serde_json::Value {
-    json!({
-        "tag": "button",
-        "text": { "tag": "plain_text", "content": label },
-        "type": kind,
-        "width": "fill",
-        "value": {
+    let mut button = CardElement::button(
+        label,
+        kind,
+        json!({
             "action": CLIENT_SWITCH_ACTION,
             "op": op,
             "target_client": target_id,
             "chat_id": thread_key.chat_id,
             "thread_id": thread_key.thread_id,
-        },
-    })
+        }),
+    )
+    .into_value();
+    button["width"] = json!("fill");
+    button
 }
