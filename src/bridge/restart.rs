@@ -424,6 +424,23 @@ pub(crate) fn card_replay_card(decisions: &CardDecisions, message_id: &str) -> O
     map.get(message_id).and_then(|record| record.replay_card.clone())
 }
 
+/// Replace the replay card stored for an existing decision record, so a
+/// later replay acknowledges the current settled surface (for example a
+/// selector record following its confirmation card's transition).
+pub(crate) fn set_replay_card(decisions: &CardDecisions, message_id: &str, card: serde_json::Value) {
+    if message_id.is_empty() {
+        return;
+    }
+    let mut map = decisions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    map.retain(|_, record| now.duration_since(record.at) < CARD_DECISION_TTL);
+    if let Some(record) = map.get_mut(message_id) {
+        record.replay_card = Some(card);
+    }
+}
+
 /// Mark `message_id`'s card finished with the text that landed on it.
 pub(crate) fn mark_done(decisions: &CardDecisions, message_id: &str, text: &str) {
     mark_done_with_card(decisions, message_id, text, None);

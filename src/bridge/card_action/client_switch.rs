@@ -13,13 +13,15 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use crate::bridge::card_action::VerbFuture;
+use crate::bridge::card_action::client_select::sync_selector_replay_card;
 use crate::bridge::client_switch::{
     CLAIM_HELD_CARD_LEAD, SwitchExecution, already_active_text, execute_switch_under_claim, request_restart,
     switched_result_text,
 };
 use crate::bridge::handler::{App, CardActionResult, thread_key_from_value};
 use crate::bridge::restart::{
-    CardClaim, Decided, RestartClaim, card_outcome, claim_card_decision, mark_done, patch_after_ack,
+    CardClaim, CardDecisions, Decided, RestartClaim, card_outcome, claim_card_decision, mark_done,
+    patch_after_ack,
 };
 use crate::feishu::card::client_switch::{
     CLIENT_SWITCH_CANCEL_OP, CLIENT_SWITCH_CONFIRM_OP, build_cancelled_card, build_progress_card,
@@ -68,6 +70,15 @@ fn decided_ack(target_id: &str, decided: Decided, outcome: Option<&str>) -> Card
     }
 }
 
+/// Follow a settled confirmation surface into the selector record on the same
+/// message id, so a late selector-card replay cannot resurrect old controls.
+fn sync_selector_ack(decisions: &CardDecisions, message_id: &str, ack: CardActionResult) -> CardActionResult {
+    if let Some(card) = ack.card.clone() {
+        sync_selector_replay_card(decisions, message_id, card);
+    }
+    ack
+}
+
 pub(crate) fn run<'a>(
     app: &'a Arc<App>,
     value: &'a serde_json::Value,
@@ -93,11 +104,8 @@ pub(crate) fn run<'a>(
                 let decided = match claim_card_decision(decisions, &clicked, Decided::Cancelled) {
                     CardClaim::Claimed(decided) | CardClaim::Already(decided) => decided,
                 };
-                return Some(decided_ack(
-                    &target_id,
-                    decided,
-                    card_outcome(decisions, &clicked).as_deref(),
-                ));
+                let ack = decided_ack(&target_id, decided, card_outcome(decisions, &clicked).as_deref());
+                return Some(sync_selector_ack(decisions, &clicked, ack));
             }
             CLIENT_SWITCH_CONFIRM_OP => {}
             _ => return None,
@@ -110,11 +118,8 @@ pub(crate) fn run<'a>(
         let decided = match claim_card_decision(decisions, &clicked, Decided::Running) {
             CardClaim::Claimed(decided) => decided,
             CardClaim::Already(decided) => {
-                return Some(decided_ack(
-                    &target_id,
-                    decided,
-                    card_outcome(decisions, &clicked).as_deref(),
-                ));
+                let ack = decided_ack(&target_id, decided, card_outcome(decisions, &clicked).as_deref());
+                return Some(sync_selector_ack(decisions, &clicked, ack));
             }
         };
         debug_assert_eq!(decided, Decided::Running);
@@ -125,13 +130,16 @@ pub(crate) fn run<'a>(
             .restart_in_progress
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            return Some(decided_ack(&target_id, Decided::Running, None));
+            let ack = decided_ack(&target_id, Decided::Running, None);
+            return Some(sync_selector_ack(decisions, &clicked, ack));
         }
 
         let progress_lead = format!(
             "正在切换到 Agent Client `{}` 并重启 cola，稍候…",
             display_target(&target_id)
         );
+        let progress = build_progress_card(&target_id, &progress_lead);
+        sync_selector_replay_card(decisions, &clicked, progress.clone());
         let patch_after = callback_started + crate::feishu::ws::CARD_ACK_BUDGET;
         let decisions = Arc::clone(&app.restart_cards);
         let thread_key = thread_key_from_value(value);
@@ -139,6 +147,7 @@ pub(crate) fn run<'a>(
         tokio::spawn(async move {
             let Some(claim) = RestartClaim::take(&flow).await else {
                 let card = build_progress_card(&target_for_task, CLAIM_HELD_CARD_LEAD);
+                sync_selector_replay_card(decisions.as_ref(), &clicked, card.clone());
                 patch_after_ack(&flow, &clicked, &card, patch_after).await;
                 return;
             };
@@ -160,13 +169,14 @@ pub(crate) fn run<'a>(
             // only the card write waits for the ack budget.
             drop(claim);
             let card = build_result_card(&target_for_task, &text);
+            sync_selector_replay_card(decisions.as_ref(), &clicked, card.clone());
             patch_after_ack(&flow, &clicked, &card, patch_after).await;
             // Recorded even when the write failed: a replay's ack re-writes
             // the result, the one channel that cannot be lost.
             mark_done(&decisions, &clicked, &text);
         });
         Some(CardActionResult {
-            card: Some(build_progress_card(&target_id, &progress_lead)),
+            card: Some(progress),
             toast: None,
         })
     })
