@@ -92,9 +92,32 @@ impl crate::backend::Backend for MockBackend {
     }
 
     async fn readiness_probe(&self) -> crate::error::Result<()> {
+        let delay_ms = self
+            .readiness_probe_delay_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
         hang_if_scripted(&self.hang_readiness_probe).await;
         self.readiness_probe_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .fail_readiness_probe
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // A real refused connection yields the `BridgeError::Http` transport
+            // shape `answered` classifies as "no response" (the lifecycle helper
+            // is backend-neutral and must not read it as readiness).
+            let error = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client")
+                .get("http://127.0.0.1:1/")
+                .send()
+                .await
+                .expect_err("port 1 must refuse the connection");
+            return Err(crate::error::BridgeError::Http(error));
+        }
         Ok(())
     }
 

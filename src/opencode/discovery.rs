@@ -701,12 +701,10 @@ pub async fn wait_for_port(port: u16) -> anyhow::Result<()> {
     anyhow::bail!("OpenCode server did not start on port {}", port)
 }
 
-/// The startup budget for resolving a freshly spawned server's generation: it
-/// accepts TCP a beat before it answers HTTP, and V2 answers 503 while it
-/// migrates. Bounded like the Lazy Start readiness wait. On timeout a live
-/// child is left recorded (a later reconcile attaches to it by probing again);
-/// a child that exited is forgotten immediately and fails the spawn at once.
-const SELF_START_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The startup budget for each phase after a spawn: resolving the server's
+/// generation and the Lazy Start readiness wait. A genuinely wedged server
+/// still fails within one budget per phase.
+pub(crate) const SELF_START_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The startup budget for a fresh Shared Service to publish a registration for
 /// a live `serve --service`. A warm daemon lands in well under a second; a cold
@@ -1385,7 +1383,7 @@ impl<H: ServiceHost> ServerStarter for OpencodeStarter<H> {
             &transport,
             &candidate,
             generation_override,
-            SELF_START_PROBE_TIMEOUT,
+            SELF_START_READY_TIMEOUT,
         )
         .await
         {
@@ -1431,7 +1429,7 @@ impl<H: ServiceHost> ServerStarter for OpencodeStarter<H> {
             &transport,
             &candidate,
             generation_override,
-            SELF_START_PROBE_TIMEOUT,
+            SELF_START_READY_TIMEOUT,
         )
         .await
         .map_err(|failure| {

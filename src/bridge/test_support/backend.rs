@@ -68,6 +68,12 @@ pub struct MockBackend {
     /// Same as `hang_list_permissions`, for `readiness_probe` (the Lazy Start
     /// readiness probe's wedged startup window).
     pub hang_readiness_probe: Arc<std::sync::atomic::AtomicUsize>,
+    /// Delay every answered `readiness_probe` by this many milliseconds (a
+    /// slow-but-live cold start that still answers within the attempt bound).
+    pub readiness_probe_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// When set, `readiness_probe` fails at the transport layer with a
+    /// distinct reason (exercises the timeout evidence).
+    pub fail_readiness_probe: Arc<std::sync::atomic::AtomicBool>,
     /// While set, `list_permissions` fails with the structural 500 a deleted
     /// session directory produces (`FileSystem.realPath` ENOENT, #421) instead
     /// of serving the scripted requests. Flippable mid-test: a sweep must stop
@@ -735,6 +741,8 @@ impl MockBackend {
             hang_session_info_on_call: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             hang_list_sessions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             hang_readiness_probe: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            readiness_probe_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            fail_readiness_probe: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_list_permissions: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             list_permission_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             list_question_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1801,6 +1809,21 @@ impl MockBackend {
     pub(crate) fn hang_readiness_probes(&self, count: usize) -> &Self {
         self.hang_readiness_probe
             .store(count, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    /// Scenario: every `readiness_probe` takes `delay` to answer (a slow but
+    /// live cold start).
+    pub(crate) fn delay_readiness_probes(&self, delay: std::time::Duration) -> &Self {
+        self.readiness_probe_delay_ms
+            .store(delay.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    /// Scenario: every `readiness_probe` fails with a transport error.
+    pub(crate) fn fail_readiness_probes(&self) -> &Self {
+        self.fail_readiness_probe
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self
     }
 
