@@ -3104,3 +3104,227 @@ fn selector_builder_refuses_an_impossible_single_id_explicitly() {
         "{error}"
     );
 }
+
+fn selector_many_clients_config(count: usize) -> String {
+    let mut clients = String::new();
+    for index in 0..count {
+        clients.push_str(&format!("[clients.client_{index:02}]\nkind = \"opencode\"\n\n"));
+    }
+    config_text(Some("default"), &clients)
+}
+
+/// After a busy selector-opened confirmation is confirmed and finishes, a
+/// late replay of the original selector callback returns the result card, not
+/// stale confirmation controls.
+#[tokio::test(start_paused = true)]
+async fn selector_replay_after_busy_confirmation_confirm_returns_result_not_controls() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let expected = content.replace("default_client = \"ada\"", "default_client = \"bob\"");
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    seed_two_pendings(&env.app).await;
+    env.app.inflight.lock().await.insert("ses_busy".into());
+    send_command(&env.app, "/client", "msg_selector_confirm_replay").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let selector_click = selector_button_value(&selector, "bob");
+    env.app
+        .host_action_on_message(selector_click.clone(), "om_selector_confirm_replay")
+        .await
+        .expect("selector click is answered");
+    wait_for_patch_text(
+        &env.platform,
+        "om_selector_confirm_replay",
+        "将中断 1 个正在进行的回合",
+    )
+    .await;
+    let confirm_card = patches_to(&env.platform, "om_selector_confirm_replay")
+        .await
+        .last()
+        .cloned()
+        .expect("confirmation card was patched");
+    env.app
+        .host_action_on_message(click(&confirm_card, "confirm"), "om_selector_confirm_replay")
+        .await
+        .expect("confirm is answered");
+    wait_for_done(&env.app, "om_selector_confirm_replay").await;
+    wait_for_patch_text(
+        &env.platform,
+        "om_selector_confirm_replay",
+        "已切换到 Agent Client `bob`",
+    )
+    .await;
+
+    let replay = env
+        .app
+        .host_action_on_message(selector_click, "om_selector_confirm_replay")
+        .await
+        .expect("late selector replay is answered");
+    let card = replay.card.expect("selector replay acks the settled surface");
+    let text = card_text(&card);
+    assert!(
+        text.contains("已切换到 Agent Client `bob`"),
+        "the result surface is returned: {text}"
+    );
+    assert!(
+        !text.contains("确认切换") && card_buttons(&card).is_empty(),
+        "confirmation controls are not resurrected: {card}"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
+    assert_eq!(restart.calls(), 1);
+}
+
+/// After a busy selector-opened confirmation is cancelled, a late replay of
+/// the original selector callback returns the cancelled card, not stale
+/// confirmation controls.
+#[tokio::test(start_paused = true)]
+async fn selector_replay_after_busy_confirmation_cancel_returns_cancelled_not_controls() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    seed_two_pendings(&env.app).await;
+    env.app.inflight.lock().await.insert("ses_busy".into());
+    send_command(&env.app, "/client", "msg_selector_cancel_replay").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let selector_click = selector_button_value(&selector, "bob");
+    env.app
+        .host_action_on_message(selector_click.clone(), "om_selector_cancel_replay")
+        .await
+        .expect("selector click is answered");
+    wait_for_patch_text(
+        &env.platform,
+        "om_selector_cancel_replay",
+        "将中断 1 个正在进行的回合",
+    )
+    .await;
+    let confirm_card = patches_to(&env.platform, "om_selector_cancel_replay")
+        .await
+        .last()
+        .cloned()
+        .expect("confirmation card was patched");
+    env.app
+        .host_action_on_message(click(&confirm_card, "cancel"), "om_selector_cancel_replay")
+        .await
+        .expect("cancel is answered");
+
+    let replay = env
+        .app
+        .host_action_on_message(selector_click, "om_selector_cancel_replay")
+        .await
+        .expect("late selector replay is answered");
+    let card = replay.card.expect("selector replay acks the settled surface");
+    let text = card_text(&card);
+    assert!(
+        text.contains("已取消") && text.contains("Agent Client"),
+        "the cancelled surface is returned: {text}"
+    );
+    assert!(
+        !text.contains("确认切换") && card_buttons(&card).is_empty(),
+        "confirmation controls are not resurrected: {card}"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+}
+
+/// A replayed pager callback after a selector decision settled returns the
+/// result surface instead of a fresh selector page with live switch buttons.
+#[tokio::test(start_paused = true)]
+async fn pager_replay_after_selector_done_returns_result_not_selector_page() {
+    let _wd = test_work_dir();
+    let content = selector_many_clients_config(60);
+    let expected = content.replace("default_client = \"default\"", "default_client = \"client_00\"");
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    send_command(&env.app, "/client", "msg_selector_pager_done").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let pager = selector_page_value(&selector, 2);
+    let switch = selector_button_value(&selector, "client_00");
+
+    env.app
+        .host_action_on_message(switch, "om_selector_pager_done")
+        .await
+        .expect("selector click is answered");
+    wait_for_patch_text(
+        &env.platform,
+        "om_selector_pager_done",
+        "已切换到 Agent Client `client_00`",
+    )
+    .await;
+
+    let replay = env
+        .app
+        .host_action_on_message(pager, "om_selector_pager_done")
+        .await
+        .expect("pager replay is answered");
+    let card = replay.card.expect("pager replay acks the settled surface");
+    let text = card_text(&card);
+    assert!(
+        text.contains("已切换到 Agent Client `client_00`"),
+        "the result surface is returned: {text}"
+    );
+    assert!(
+        card_buttons(&card).is_empty(),
+        "the selector page with live switch buttons is not resurrected: {card}"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
+    assert_eq!(restart.calls(), 1);
+}
+
+/// A pager callback arriving while a selector decision is Running answers with
+/// the progress surface, not a fresh selector page that would overwrite it.
+#[tokio::test(start_paused = true)]
+async fn pager_replay_after_selector_running_does_not_overwrite_progress() {
+    let _wd = test_work_dir();
+    let content = selector_many_clients_config(60);
+    let expected = content.replace("default_client = \"default\"", "default_client = \"client_00\"");
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    send_command(&env.app, "/client", "msg_selector_pager_running").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let pager = selector_page_value(&selector, 2);
+    let switch = selector_button_value(&selector, "client_00");
+
+    let click = env
+        .app
+        .host_action_on_message(switch, "om_selector_pager_running")
+        .await
+        .expect("selector click is answered");
+    assert!(card_text(&click.card.expect("click acks progress")).contains("正在切换到 Agent Client"));
+
+    let replay = env
+        .app
+        .host_action_on_message(pager, "om_selector_pager_running")
+        .await
+        .expect("pager replay is answered");
+    let card = replay
+        .card
+        .expect("pager replay acks the standing progress surface");
+    let text = card_text(&card);
+    assert!(
+        text.contains("已经在处理这个 Agent Client 切换"),
+        "the progress surface stays standing: {text}"
+    );
+    assert!(
+        card_buttons(&card).is_empty(),
+        "the selector page with live switch buttons is not resurrected: {card}"
+    );
+
+    wait_for_patch_text(
+        &env.platform,
+        "om_selector_pager_running",
+        "已切换到 Agent Client `client_00`",
+    )
+    .await;
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
+    assert_eq!(restart.calls(), 1);
+}
