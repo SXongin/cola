@@ -39,6 +39,7 @@ use crate::bridge::handler::{App, CardActionResult};
 mod agent;
 mod autoaccept;
 mod cleanup;
+mod client_select;
 mod client_switch;
 mod r#continue;
 mod dir;
@@ -253,6 +254,14 @@ pub(crate) const VERBS: &[Entry] = &[
         op: None,
         gate: Gate::Always,
         run: client_switch::run,
+    },
+    // Bare `/client`'s selector row (ADR-0145): runs the same shared switch
+    // flow as `/client <id>`.
+    Entry {
+        action: crate::feishu::card::client_switch::CLIENT_SELECT_ACTION,
+        op: Some(crate::feishu::card::client_switch::CLIENT_SELECT_OP),
+        gate: Gate::Always,
+        run: client_select::run,
     },
     Entry {
         action: "model",

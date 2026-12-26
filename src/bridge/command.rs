@@ -119,8 +119,8 @@ pub enum Command {
     /// `/restart-opencode` is a hidden alias.
     RestartRuntime,
     /// `/client [id]` — switch the active Agent Client (ADR-0145) by editing
-    /// `bridge.default_client` and restarting cola; bare `/client` lists the
-    /// configured clients (temporary usage text until the selector card).
+    /// `bridge.default_client` and restarting cola; bare `/client` posts the
+    /// configured-client selector card.
     Client(Option<String>),
     /// Update cola (ADR-0015, ADR-0030): check the install channel. A GitHub
     /// Releases install downloads, verifies, replaces the running binary, and
@@ -902,7 +902,7 @@ pub fn help_text() -> String {
 `/autoaccept` · Show auto-approve status; `/autoaccept on|off` switches
 `/restart` · Restart cola (keeps startup args + log redirect)
 `/restart-runtime` · Restart this Agent Client's runtime where cola may touch it (an Owned server or the V2 Shared Service, which cola restarts through its own CLI); another tool's server and Codex's daemon are never restarted
-`/client [id]` · Switch the active Agent Client: `/client` lists configured clients (temporary usage text), `/client <id>` rewrites `bridge.default_client`, clears every Pending Session, and restarts cola (not the runtime)
+`/client [id]` · Switch the active Agent Client: `/client` posts a selector card of configured clients (the active one is not switchable), `/client <id>` or a card button rewrites `bridge.default_client`, clears every Pending Session, and restarts cola (not the runtime)
 `/update` · Update cola (GitHub Releases self-update; cargo installs get the cargo command)
 `/version` · Show cola version & build provenance (release / crates.io / dev build)
 `/status` · Show this conversation's current model/effort, next-turn pending, and session summary
@@ -992,7 +992,7 @@ pub fn command_help(name: &str) -> Option<String> {
             "/restart-opencode\nAlias for `/restart-runtime` (the neutral name, ADR-0128). Restart the active Agent Client's runtime where cola may touch it."
         }
         "client" => {
-            "/client [id]\n切换 cola 当前进程活动的 Agent Client（ADR-0145）：改写配置里的 `bridge.default_client` 并重启 cola 本身。这是进程级的 Agent Client 切换，不是 `/restart-runtime`——后者只重启当前 Agent Client 连接的运行环境（OpenCode 服务器 / Codex app-server daemon），不重载配置。\n- `/client` — 列出当前配置中的 Agent Client（含隐式 OpenCode `default`）并标记活动项；当前项不可切换（选择卡片随后补齐，此版先返回本帮助）\n- `/client <id>` — 切换到指定 Agent Client；写入前先校验：未知 id 会列出可用 id（含 `default`），候选配置结构错误会指出出错的键，目标 Agent Client 的 Startup-viability Preflight 失败会指出失败的检查项；`start_server` 策略可在需要时启动的缺席服务只作为提示（Warn hint），不阻止切换。当前已激活的 id 是空操作，不写文件、不清 Pending Session、不重启。\n写入只改 `bridge.default_client`（切回隐式 OpenCode 客户端时显式写 `default_client = \"default\"`），保留其余配置表、注释、格式和换行，原子写入且仅机主可读写、不留备份；写入失败不改变文件，也不清 Pending Session、不重启。\n有进行中的工作时会先发确认卡片（与 `/restart-runtime` 相同的全 cola 中断计数），确认后才写入并重启；取消不改变任何东西。\n成功切换会清除所有 Pending Session（未落地的 `/new`/`/dir`/`/topic` 意图），不添加 `client_id` 字段；Session 映射、Chain Record、交互界面和终端记录保留各自的 `client_id`，切回时恢复。写入后不会自动回滚：重启启动失败会回复错误，配置保留新值，当前进程继续运行旧的 Agent Client，可用 `/client <旧 id>` 切回。Topic 内发起的切换在重启后回到该 Topic 宣布实际激活的 Agent Client（失败时回退到聊天）。\nExample: `/client default`, `/client codex`"
+            "/client [id]\n切换 cola 当前进程活动的 Agent Client（ADR-0145）：改写配置里的 `bridge.default_client` 并重启 cola 本身。这是进程级的 Agent Client 切换，不是 `/restart-runtime`——后者只重启当前 Agent Client 连接的运行环境（OpenCode 服务器 / Codex app-server daemon），不重载配置。\n- `/client` — 发出选择卡片，列出当前配置中的 Agent Client（含隐式 OpenCode `default`，按 `default` 优先再按 id 排序），显示 id 与 kind 并标记当前活动的 Agent Client（以运行中进程为准，不是文件里的默认值）；当前项没有切换按钮，其余每项带切换按钮，点击与 `/client <id>` 走同一流程。当前配置无法读取或解析时直接拒绝并指出错误，不显示过期列表。\n- `/client <id>` — 切换到指定 Agent Client；写入前先校验：未知 id 会列出可用 id（含 `default`），候选配置结构错误会指出出错的键，目标 Agent Client 的 Startup-viability Preflight 失败会指出失败的检查项；`start_server` 策略可在需要时启动的缺席服务只作为提示（Warn hint），不阻止切换。当前已激活的 id 是空操作，不写文件、不清 Pending Session、不重启。\n写入只改 `bridge.default_client`（切回隐式 OpenCode 客户端时显式写 `default_client = \"default\"`），保留其余配置表、注释、格式和换行，原子写入且仅机主可读写、不留备份；写入失败不改变文件，也不清 Pending Session、不重启。\n有进行中的工作时会先发确认卡片（与 `/restart-runtime` 相同的全 cola 中断计数），确认后才写入并重启；取消不改变任何东西。\n成功切换会清除所有 Pending Session（未落地的 `/new`/`/dir`/`/topic` 意图），不添加 `client_id` 字段；Session 映射、Chain Record、交互界面和终端记录保留各自的 `client_id`，切回时恢复。写入后不会自动回滚：重启启动失败会回复错误，配置保留新值，当前进程继续运行旧的 Agent Client，可用 `/client <旧 id>` 切回。Topic 内发起的切换在重启后回到该 Topic 宣布实际激活的 Agent Client（失败时回退到聊天）。\nExample: `/client default`, `/client codex`"
         }
         "update" => {
             "/update\nUpdate cola to the latest version (ADR-0030).\n- GitHub Releases install: check GitHub Releases; if newer, download, verify (SHA256SUMS), replace the running binary and restart. When running as a systemd unit, the restart hands back to `Restart=on-failure`; otherwise the new process re-execs with --replace.\n- cargo install (`cargo install colark` / `cargo binstall colark`, detected from cargo's install receipt): nothing is replaced; cola reports the crates.io version and the command to run (`cargo install colark`; binstall users `cargo binstall colark`; add `--force` if cargo says already installed).\nCLI equivalent: `cola update [--check]`."
@@ -4319,9 +4319,9 @@ mod tests {
     }
 
     /// ADR-0145: `/client` takes an optional Agent Client id; the bare form
-    /// parses too (usage text now, the selector card later).
+    /// parses to the selector card path.
     #[test]
-    fn parse_client_switches_to_target_or_bare_usage() {
+    fn parse_client_switches_to_target_or_bare_selector() {
         assert_eq!(parse_command("/client"), Some(Command::Client(None)));
         assert_eq!(parse_command(" /client "), Some(Command::Client(None)));
         assert_eq!(
@@ -4334,17 +4334,29 @@ mod tests {
         );
     }
 
-    /// The help index lists `/client` and its detail page explains both
-    /// forms, Agent Client terminology, validation, pending clearing, restart,
-    /// and the distinction from `/restart-runtime`.
+    /// The help index lists `/client` and its detail page explains the final
+    /// selector-card form plus `/client <id>`, Agent Client terminology,
+    /// validation, pending clearing, restart, and the distinction from
+    /// `/restart-runtime`.
     #[test]
     fn client_help_names_both_forms_and_the_agent_client_contract() {
         let index = help_text();
         assert!(index.contains("/client"), "the index lists /client: {index}");
+        assert!(
+            !index.contains("temporary usage text"),
+            "the index no longer advertises the temporary bare form: {index}"
+        );
+        assert!(
+            index.contains("selector card"),
+            "the index names the selector card: {index}"
+        );
         let help = command_help("client").expect("client has a help topic");
         for expected in [
             "/client [id]",
             "/client <id>",
+            "选择卡片",
+            "切换按钮",
+            "当前活动",
             "Agent Client",
             "bridge.default_client",
             "default",
@@ -4357,6 +4369,10 @@ mod tests {
         ] {
             assert!(help.contains(expected), "client help names {expected}: {help}");
         }
+        assert!(
+            !help.contains("选择卡片随后补齐"),
+            "client help describes the final selector card: {help}"
+        );
     }
 
     #[test]

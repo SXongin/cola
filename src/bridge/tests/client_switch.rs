@@ -248,10 +248,346 @@ async fn seed_mapped_session(app: &Arc<App>, session_id: &str) {
     .await;
 }
 
-/// Bare `/client` returns temporary usage text (the selector card follows)
-/// without touching the config, Pending Sessions, or restart action.
+/// Bare `/client` posts one form-free selector card listing every configured
+/// Agent Client plus implicit `default` in deterministic order, marks the
+/// running process's active client, and gives every non-current client a switch
+/// button carrying the dedicated action/op, target id and thread key.
 #[tokio::test]
-async fn bare_client_returns_usage_without_mutating_anything() {
+async fn bare_client_posts_selector_card_with_all_clients_order_and_controls() {
+    let _wd = test_work_dir();
+    let content = config_text(
+        Some("ada"),
+        "[clients.ada]\nkind = \"opencode\"\n\n[clients.bob]\nkind = \"opencode\"\n\n\
+         [clients.zed]\nkind = \"codex\"\n",
+    );
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+
+    send_command(&env.app, "/client", "msg_selector").await;
+
+    assert!(
+        replied_texts(&env.platform).await.is_empty(),
+        "bare /client posts a card, not text"
+    );
+    let card = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let text = card_text(&card);
+    assert!(text.contains("Agent Client"), "{text}");
+    assert!(!text.contains("runtime") && !text.contains("运行时"), "{text}");
+    assert!(card_header(&card).contains("Agent Client"), "{text}");
+    assert!(!card_has_tag(&card, ElementTag::Form), "{card}");
+    assert!(card_inputs(&card).is_empty(), "{card}");
+    let rows: Vec<&str> = text.lines().filter(|line| line.starts_with("- ")).collect();
+    let expected_rows = ["- `default`", "- `ada`", "- `bob`", "- `zed`"];
+    let positions: Vec<usize> = expected_rows
+        .iter()
+        .map(|row| {
+            rows.iter()
+                .position(|line| line.starts_with(row))
+                .unwrap_or_else(|| panic!("missing row {row}: {text}"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "rows follow default-then-declared deterministic order: {text}"
+    );
+    assert!(text.contains("（opencode）"), "{text}");
+    assert!(text.contains("（codex）"), "{text}");
+    let active_line = rows
+        .iter()
+        .find(|line| line.starts_with("- `ada`"))
+        .expect("active row is rendered");
+    assert!(active_line.contains("当前活动"), "{active_line}");
+    assert_eq!(
+        selector_targets(&card),
+        vec!["default", "bob", "zed"],
+        "the active client has no switch control"
+    );
+    for target in ["default", "bob", "zed"] {
+        let value = selector_button_value(&card, target);
+        assert_eq!(
+            value["action"],
+            crate::feishu::card::client_switch::CLIENT_SELECT_ACTION
+        );
+        assert_eq!(value["op"], crate::feishu::card::client_switch::CLIENT_SELECT_OP);
+        assert_eq!(value["target_client"], target);
+        assert_eq!(value["chat_id"], "chat_1");
+        assert_eq!(value["thread_id"], "chat_1");
+    }
+    assert!(
+        card.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "selector card stays inside the cola card budget: {}",
+        card.to_string().len()
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+}
+
+/// Selector buttons carry the Topic's thread key so a click routes its switch
+/// and successor announcement back to the Topic.
+#[tokio::test]
+async fn selector_card_buttons_carry_the_topic_thread_key() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    let topic = ThreadKey::new("oc_1".into(), "omt_1".into());
+
+    send_command_in(
+        &env.app,
+        "/client",
+        topic,
+        "om_selector_topic",
+        crate::config::ConversationKind::Topic,
+    )
+    .await;
+
+    let card = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let value = selector_button_value(&card, "bob");
+    assert_eq!(value["chat_id"], "oc_1");
+    assert_eq!(value["thread_id"], "omt_1");
+    assert_eq!(restart.calls(), 0);
+}
+
+/// The selector marks the Agent Client active in the RUNNING PROCESS, not the
+/// file's `bridge.default_client` when a hand edit moved the file.
+#[tokio::test]
+async fn selector_marks_running_active_client_not_file_default() {
+    let _wd = test_work_dir();
+    let app_content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let disk_content = config_text(Some("bob"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &disk_content,
+        Some(&app_content),
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+
+    send_command(&env.app, "/client", "msg_selector_running").await;
+
+    let card = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let text = card_text(&card);
+    let active_line = text
+        .lines()
+        .find(|line| line.starts_with("- `ada`"))
+        .expect("running-active row is rendered");
+    assert!(active_line.contains("当前活动"), "{active_line}");
+    let file_default_line = text
+        .lines()
+        .find(|line| line.starts_with("- `bob`"))
+        .expect("file default row is rendered");
+    assert!(
+        !file_default_line.contains("当前活动"),
+        "the file's default_client is not the running active marker: {file_default_line}"
+    );
+    assert_eq!(
+        selector_targets(&card),
+        vec!["default", "bob"],
+        "only clients other than the running active client are switchable"
+    );
+}
+
+/// A malformed current config file refuses with the parse error and posts no
+/// selector card.
+#[tokio::test]
+async fn bare_client_refuses_malformed_config_naming_error_and_posts_no_card() {
+    let _wd = test_work_dir();
+    let app_content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let disk_content = "this is not toml = [\n";
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        disk_content,
+        Some(&app_content),
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+
+    send_command(&env.app, "/client", "msg_selector_malformed").await;
+
+    let texts = replied_texts(&env.platform).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("无法解析配置文件"), "{}", texts[0]);
+    assert!(texts[0].contains("TOML"), "{}", texts[0]);
+    assert!(
+        posted_card(&env.platform).await.is_none(),
+        "a malformed config posts no selector card"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), disk_content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+}
+
+/// A semantically invalid current config refuses naming the offending key and
+/// posts no selector card.
+#[tokio::test]
+async fn bare_client_refuses_invalid_config_naming_key_and_posts_no_card() {
+    let _wd = test_work_dir();
+    let app_content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let disk_content = config_text(
+        Some("ada"),
+        "[clients.ada]\nkind = \"opencode\"\n\n[clients.bob]\nkind = \"opencode\"\nunknown_setting = 1\n",
+    );
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &disk_content,
+        Some(&app_content),
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+
+    send_command(&env.app, "/client", "msg_selector_invalid").await;
+
+    let texts = replied_texts(&env.platform).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains("clients.bob.unknown_setting"),
+        "the offending key is named: {}",
+        texts[0]
+    );
+    assert!(
+        posted_card(&env.platform).await.is_none(),
+        "an invalid config posts no selector card"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), disk_content);
+    assert_eq!(restart.calls(), 0);
+}
+
+/// An unreadable current config file refuses without a selector card.
+#[tokio::test]
+async fn bare_client_refuses_missing_config_file_without_a_card() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    std::fs::remove_file(&env.config_path).unwrap();
+
+    send_command(&env.app, "/client", "msg_selector_missing").await;
+
+    let texts = replied_texts(&env.platform).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("不存在"), "{}", texts[0]);
+    assert!(posted_card(&env.platform).await.is_none());
+    assert_eq!(restart.calls(), 0);
+}
+
+/// A selector click on a non-current client while idle performs the same
+/// observable switch as `/client <id>`: only `bridge.default_client` changes,
+/// Pending Sessions clear, the notice carries the target, and the restart hook
+/// runs once.
+#[tokio::test(start_paused = true)]
+async fn selector_click_idle_switches_like_the_text_command() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let expected = content.replace(
+        "default_client = \"ada\" # current agent client",
+        "default_client = \"bob\" # current agent client",
+    );
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_mapped_session(&env.app, "ses_keep").await;
+    seed_two_pendings(&env.app).await;
+    send_command(&env.app, "/client", "msg_selector_idle").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let selector_click = selector_button_value(&selector, "bob");
+
+    let result = env
+        .app
+        .host_action_on_message(selector_click, "om_selector_idle")
+        .await
+        .expect("selector click is answered");
+    let ack = result.card.expect("selector click acks progress");
+    let ack_text = card_text(&ack);
+    assert!(
+        ack_text.contains("正在切换到 Agent Client") && ack_text.contains("`bob`"),
+        "{ack_text}"
+    );
+    assert!(
+        !ack_text.contains("runtime") && !ack_text.contains("运行时"),
+        "{ack_text}"
+    );
+    assert!(card_buttons(&ack).is_empty(), "progress is buttonless");
+
+    wait_for_patch_text(&env.platform, "om_selector_idle", "已切换到 Agent Client `bob`").await;
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+    assert_eq!(saved_entry_ids(&env.sessions_path), vec!["ses_keep"]);
+    assert_eq!(restart.calls(), 1);
+    let notify = read_notify(&env.app);
+    assert_eq!(notify.kind, RestartKind::ClientSwitch);
+    assert_eq!(notify.target_client.as_deref(), Some("bob"));
+    assert_eq!(notify.chat_id, "chat_1");
+    assert_eq!(notify.thread_id.as_deref(), Some("chat_1"));
+    assert_eq!(notify.message_id.as_deref(), Some("om_selector_idle"));
+    assert_eq!(env.app.active_client_id, "ada", "the test process never exits");
+}
+
+/// A selector click on a current client (forged or replayed card) is a no-op
+/// with no write, no Pending clear, and no restart.
+#[tokio::test(start_paused = true)]
+async fn selector_click_on_current_client_is_a_no_op() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&probe_calls);
+    let service = services(restart.clone(), move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Some(opencode_attached_probe())
+    });
+    let env = build_env(&content, None, service).await;
+    seed_two_pendings(&env.app).await;
+    let payload = selector_payload("ada");
+
+    let result = env
+        .app
+        .host_action_on_message(payload, "om_selector_current")
+        .await
+        .expect("forged current click is answered");
+    assert!(result.card.is_some(), "the click is acknowledged");
+
+    wait_for_patch_text(&env.platform, "om_selector_current", "已是当前活动项").await;
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0, "no target validation ran");
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+}
+
+/// An unknown selector target refuses cleanly, naming the available ids, with
+/// no mutation.
+#[tokio::test(start_paused = true)]
+async fn selector_click_unknown_target_refuses_without_mutation() {
     let _wd = test_work_dir();
     let content = config_text(Some("ada"), OPENCODE_CLIENTS);
     let restart = ScriptedRestart::new();
@@ -263,15 +599,59 @@ async fn bare_client_returns_usage_without_mutating_anything() {
     .await;
     seed_two_pendings(&env.app).await;
 
-    send_command(&env.app, "/client", "msg_client_help").await;
+    let result = env
+        .app
+        .host_action_on_message(selector_payload("ghost"), "om_selector_ghost")
+        .await
+        .expect("forged unknown click is answered");
+    assert!(result.card.is_some());
 
-    let texts = replied_texts(&env.platform).await;
-    assert_eq!(texts.len(), 1, "{texts:?}");
-    assert!(texts[0].contains("/client [id]"), "{}", texts[0]);
-    assert!(texts[0].contains("Agent Client"), "{}", texts[0]);
+    let patches = wait_for_patch_text(&env.platform, "om_selector_ghost", "ghost").await;
+    let text = patches.last().cloned().unwrap_or_default();
+    for expected in ["ghost", "default", "ada", "bob"] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
     assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
     assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
     assert_eq!(restart.calls(), 0);
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+}
+
+/// A selector click against a config file that became malformed refuses naming
+/// the parse error and mutates nothing.
+#[tokio::test(start_paused = true)]
+async fn selector_click_malformed_config_refuses_without_mutation() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+    send_command(&env.app, "/client", "msg_selector_badclick").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let selector_click = selector_button_value(&selector, "bob");
+    let broken = "not toml = [\n";
+    std::fs::write(&env.config_path, broken).unwrap();
+
+    let result = env
+        .app
+        .host_action_on_message(selector_click, "om_selector_badclick")
+        .await
+        .expect("selector click is answered");
+    assert!(result.card.is_some());
+
+    let patches = wait_for_patch_text(&env.platform, "om_selector_badclick", "无法解析配置文件").await;
+    assert!(patches.iter().any(|text| text.contains("TOML")), "{patches:?}");
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), broken);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
 }
 
 /// An unknown id refuses with the configured ids (including the implicit
@@ -1137,7 +1517,37 @@ async fn restart_command_uses_the_action_seam_and_reports_failure() {
     assert_eq!(notify.target_client, None);
 }
 
-// ---- busy confirmation tests (#1556) ----
+// ---- selector card and busy confirmation tests (#1556, #1557) ----
+
+fn selector_payload(target_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "action": crate::feishu::card::client_switch::CLIENT_SELECT_ACTION,
+        "op": crate::feishu::card::client_switch::CLIENT_SELECT_OP,
+        "target_client": target_id,
+        "chat_id": "chat_1",
+        "thread_id": "chat_1",
+    })
+}
+
+fn selector_targets(card: &serde_json::Value) -> Vec<String> {
+    card_buttons(card)
+        .into_iter()
+        .map(|button| {
+            button["value"]["target_client"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect()
+}
+
+fn selector_button_value(card: &serde_json::Value, target_id: &str) -> serde_json::Value {
+    card_buttons(card)
+        .into_iter()
+        .find(|button| button["value"]["target_client"].as_str() == Some(target_id))
+        .unwrap_or_else(|| panic!("no selector button for `{target_id}` on {card}"))["value"]
+        .clone()
+}
 
 async fn posted_card(platform: &RecordingPlatform) -> Option<serde_json::Value> {
     platform.calls.lock().await.iter().find_map(|call| match call {
@@ -1906,4 +2316,403 @@ async fn concurrent_confirm_callbacks_write_and_restart_once() {
     let notify = read_notify(&env.app);
     assert_eq!(notify.kind, RestartKind::ClientSwitch);
     assert_eq!(notify.target_client.as_deref(), Some("bob"));
+}
+
+/// A selector click on a non-current client while busy patches the shared
+/// busy confirmation card after the ack budget, without writing config,
+/// clearing Pending Sessions, or restarting.
+#[tokio::test(start_paused = true)]
+async fn selector_click_busy_posts_shared_confirmation_without_mutating() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    seed_two_pendings(&env.app).await;
+    env.app.inflight.lock().await.insert("ses_busy".into());
+    send_command(&env.app, "/client", "msg_selector_busy").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let selector_click = selector_button_value(&selector, "bob");
+
+    let result = env
+        .app
+        .host_action_on_message(selector_click, "om_selector_busy")
+        .await
+        .expect("selector click is answered");
+    let ack = result.card.expect("selector click acks progress");
+    assert!(card_text(&ack).contains("正在切换到 Agent Client"));
+    assert!(
+        patches_to(&env.platform, "om_selector_busy").await.is_empty(),
+        "no replacement card is patched before the ack budget"
+    );
+
+    let patches = wait_for_patch_text(&env.platform, "om_selector_busy", "将中断 1 个正在进行的回合").await;
+    assert!(
+        patches
+            .iter()
+            .all(|text| !text.contains("runtime") && !text.contains("运行时"))
+    );
+    let confirm_card = patches_to(&env.platform, "om_selector_busy")
+        .await
+        .last()
+        .cloned()
+        .expect("confirmation card was patched");
+    let text = card_text(&confirm_card);
+    assert!(text.contains("Agent Client") && text.contains("`bob`"), "{text}");
+    assert!(!text.contains("runtime") && !text.contains("运行时"), "{text}");
+    assert!(!card_has_tag(&confirm_card, ElementTag::Form), "{confirm_card}");
+    let confirm = click(&confirm_card, "confirm");
+    let cancel = click(&confirm_card, "cancel");
+    for (value, op) in [(&confirm, "confirm"), (&cancel, "cancel")] {
+        assert_eq!(value["action"], "client_switch");
+        assert_eq!(value["op"], op);
+        assert_eq!(value["target_client"], "bob");
+        assert_eq!(value["chat_id"], "chat_1");
+        assert_eq!(value["thread_id"], "chat_1");
+    }
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+}
+
+/// Cancelling the confirmation opened by a selector click changes nothing.
+#[tokio::test(start_paused = true)]
+async fn selector_busy_confirmation_cancel_changes_nothing() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    seed_two_pendings(&env.app).await;
+    env.app.inflight.lock().await.insert("ses_busy".into());
+    send_command(&env.app, "/client", "msg_selector_cancel").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let selector_click = selector_button_value(&selector, "bob");
+    env.app
+        .host_action_on_message(selector_click, "om_selector_cancel")
+        .await
+        .expect("selector click is answered");
+    wait_for_patch_text(&env.platform, "om_selector_cancel", "将中断 1 个正在进行的回合").await;
+    let confirm_card = patches_to(&env.platform, "om_selector_cancel")
+        .await
+        .last()
+        .cloned()
+        .expect("confirmation card was patched");
+
+    let cancelled = env
+        .app
+        .host_action_on_message(click(&confirm_card, "cancel"), "om_selector_cancel")
+        .await
+        .expect("cancel is answered");
+    let cancelled_card = cancelled.card.expect("cancel acks");
+    let cancelled_text = card_text(&cancelled_card);
+    assert!(cancelled_text.contains("已取消") && cancelled_text.contains("Agent Client"));
+    assert!(!cancelled_text.contains("runtime") && !cancelled_text.contains("运行时"));
+    assert!(card_buttons(&cancelled_card).is_empty());
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+}
+
+/// Confirming the confirmation opened by a selector click writes, clears
+/// Pending Sessions, notifies and restarts exactly once through the shared
+/// claim/revalidation path.
+#[tokio::test(start_paused = true)]
+async fn selector_busy_confirmation_confirm_switches_clears_and_restarts_once() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let expected = content.replace(
+        "default_client = \"ada\" # current agent client",
+        "default_client = \"bob\" # current agent client",
+    );
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    seed_mapped_session(&env.app, "ses_keep").await;
+    seed_two_pendings(&env.app).await;
+    env.app.inflight.lock().await.insert("ses_busy".into());
+    send_command(&env.app, "/client", "msg_selector_confirm").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let selector_click = selector_button_value(&selector, "bob");
+    env.app
+        .host_action_on_message(selector_click, "om_selector_confirm")
+        .await
+        .expect("selector click is answered");
+    wait_for_patch_text(&env.platform, "om_selector_confirm", "将中断 1 个正在进行的回合").await;
+    let confirm_card = patches_to(&env.platform, "om_selector_confirm")
+        .await
+        .last()
+        .cloned()
+        .expect("confirmation card was patched");
+
+    let result = env
+        .app
+        .host_action_on_message(click(&confirm_card, "confirm"), "om_selector_confirm")
+        .await
+        .expect("confirm is answered");
+    let ack = result.card.expect("confirm acks progress");
+    assert!(card_text(&ack).contains("正在切换到 Agent Client `bob`"));
+    wait_for_done(&env.app, "om_selector_confirm").await;
+    let patches = wait_for_patch_text(
+        &env.platform,
+        "om_selector_confirm",
+        "已切换到 Agent Client `bob`",
+    )
+    .await;
+    assert!(patches.iter().all(|text| !text.contains("runtime")));
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+    assert_eq!(saved_entry_ids(&env.sessions_path), vec!["ses_keep"]);
+    assert_eq!(restart.calls(), 1);
+    let notify = read_notify(&env.app);
+    assert_eq!(notify.kind, RestartKind::ClientSwitch);
+    assert_eq!(notify.target_client.as_deref(), Some("bob"));
+    assert_eq!(notify.message_id.as_deref(), Some("om_selector_confirm"));
+}
+
+/// A selector-opened confirmation revalidates against the fresh config file
+/// under the claim and refuses a now-invalid target without mutation.
+#[tokio::test(start_paused = true)]
+async fn selector_busy_confirmation_revalidates_against_fresh_config() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let invalid = config_text(
+        Some("ada"),
+        "[clients.ada]\nkind = \"opencode\"\n\n[clients.bob]\nkind = \"opencode\"\nunknown_setting = 1\n",
+    );
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    seed_two_pendings(&env.app).await;
+    env.app.inflight.lock().await.insert("ses_busy".into());
+    send_command(&env.app, "/client", "msg_selector_stale").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let selector_click = selector_button_value(&selector, "bob");
+    env.app
+        .host_action_on_message(selector_click, "om_selector_stale")
+        .await
+        .expect("selector click is answered");
+    wait_for_patch_text(&env.platform, "om_selector_stale", "将中断 1 个正在进行的回合").await;
+    let confirm_card = patches_to(&env.platform, "om_selector_stale")
+        .await
+        .last()
+        .cloned()
+        .expect("confirmation card was patched");
+    std::fs::write(&env.config_path, &invalid).unwrap();
+
+    let result = env
+        .app
+        .host_action_on_message(click(&confirm_card, "confirm"), "om_selector_stale")
+        .await
+        .expect("confirm is answered");
+    assert!(result.card.is_some());
+    wait_for_done(&env.app, "om_selector_stale").await;
+    let patches =
+        wait_for_patch_text(&env.platform, "om_selector_stale", "clients.bob.unknown_setting").await;
+    assert!(
+        patches
+            .iter()
+            .any(|text| text.contains("clients.bob.unknown_setting"))
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), invalid);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+}
+
+/// A replayed selector click after the switch finished is acknowledged with no
+/// second validation, write or restart.
+#[tokio::test(start_paused = true)]
+async fn replayed_selector_click_after_switch_is_a_no_op() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let expected = content.replace("default_client = \"ada\"", "default_client = \"bob\"");
+    let restart = ScriptedRestart::new();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&probe_calls);
+    let service = services(restart.clone(), move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Some(opencode_attached_probe())
+    });
+    let env = build_env(&content, None, service).await;
+    seed_two_pendings(&env.app).await;
+    send_command(&env.app, "/client", "msg_selector_replay").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let payload = selector_button_value(&selector, "bob");
+
+    env.app
+        .host_action_on_message(payload.clone(), "om_selector_replay")
+        .await
+        .expect("first selector click is answered");
+    wait_for_patch_text(&env.platform, "om_selector_replay", "已切换到 Agent Client `bob`").await;
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
+    assert_eq!(restart.calls(), 1);
+    let probes_after_first = probe_calls.load(Ordering::SeqCst);
+
+    let replay = env
+        .app
+        .host_action_on_message(payload, "om_selector_replay")
+        .await
+        .expect("replay is answered");
+    assert!(
+        replay.card.is_none(),
+        "a done selector replay keeps the current card"
+    );
+    assert!(replay.toast.is_some(), "the replay is acknowledged with a toast");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(restart.calls(), 1, "no second restart");
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        probes_after_first,
+        "replay revalidated nothing"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+}
+
+/// Two concurrent selector callbacks on one card have one winner: exactly one
+/// writes the config, clears Pending Sessions, notifies and restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_selector_clicks_write_and_restart_once() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let expected = content.replace("default_client = \"ada\"", "default_client = \"bob\"");
+    let restart = ScriptedRestart::new();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&probe_calls);
+    let service = services(restart.clone(), move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Some(opencode_attached_probe())
+    });
+    let env = build_env(&content, None, service).await;
+    seed_mapped_session(&env.app, "ses_keep").await;
+    seed_two_pendings(&env.app).await;
+    send_command(&env.app, "/client", "msg_selector_race").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let payload = selector_button_value(&selector, "bob");
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let app = Arc::clone(&env.app);
+        let payload = payload.clone();
+        let barrier = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            app.host_action_on_message(payload, "om_selector_race").await
+        }));
+    }
+    let mut progress = 0;
+    let mut already = 0;
+    for task in tasks {
+        let result = task.await.unwrap().expect("selector callback answered");
+        let text = card_text(&result.card.expect("selector callback acks"));
+        if text.contains("正在切换到 Agent Client") {
+            progress += 1;
+        }
+        if text.contains("已经在处理这个 Agent Client 切换") {
+            already += 1;
+        }
+    }
+    assert_eq!(progress, 1, "exactly one selector click owns the action");
+    assert_eq!(already, 1, "the concurrent duplicate acks the standing claim");
+
+    wait_for_patch_text(&env.platform, "om_selector_race", "已切换到 Agent Client `bob`").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(restart.calls(), 1, "only one restart hook invocation");
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        2,
+        "one plan validation and one commit revalidation ran"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+    assert_eq!(saved_entry_ids(&env.sessions_path), vec!["ses_keep"]);
+    let notify = read_notify(&env.app);
+    assert_eq!(notify.kind, RestartKind::ClientSwitch);
+    assert_eq!(notify.target_client.as_deref(), Some("bob"));
+    assert_eq!(notify.message_id.as_deref(), Some("om_selector_race"));
+}
+
+/// The selector click acks progress immediately; its result replacement waits
+/// for the ack budget so Feishu's pre-click card restore cannot overwrite it.
+#[tokio::test(start_paused = true)]
+async fn selector_click_acks_progress_and_result_patch_waits_for_ack_budget() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    send_command(&env.app, "/client", "msg_selector_timing").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let payload = selector_button_value(&selector, "bob");
+
+    let result = env
+        .app
+        .host_action_on_message(payload, "om_selector_timing")
+        .await
+        .expect("selector click is answered");
+    let ack = result.card.expect("selector click acks progress");
+    assert!(card_text(&ack).contains("正在切换到 Agent Client"));
+    assert!(card_buttons(&ack).is_empty());
+    assert!(card_inputs(&ack).is_empty());
+    assert!(patches_to(&env.platform, "om_selector_timing").await.is_empty());
+
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        patches_to(&env.platform, "om_selector_timing").await.is_empty(),
+        "no PATCH before the ack budget has passed"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+    wait_for_patch_text(&env.platform, "om_selector_timing", "已切换到 Agent Client `bob`").await;
+    assert_eq!(restart.calls(), 1);
+}
+
+/// Overlong client ids are clipped in visible selector copy while the callback
+/// still carries the exact target id, and the card stays within the byte
+/// budget.
+#[tokio::test]
+async fn selector_card_clips_long_ids_and_stays_within_card_budget() {
+    let _wd = test_work_dir();
+    let long_id = format!("client_{}", "x".repeat(180));
+    let clients = format!("[clients.ada]\nkind = \"opencode\"\n\n[clients.{long_id}]\nkind = \"codex\"\n");
+    let content = config_text(Some("ada"), &clients);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+
+    send_command(&env.app, "/client", "msg_selector_long").await;
+
+    let card = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    assert!(
+        card.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "selector card stays inside the cola card budget: {}",
+        card.to_string().len()
+    );
+    let text = card_text(&card);
+    assert!(
+        text.contains('…'),
+        "the long id is clipped in visible copy: {text}"
+    );
+    let value = selector_button_value(&card, &long_id);
+    assert_eq!(
+        value["target_client"], long_id,
+        "callback carries the exact target id"
+    );
 }

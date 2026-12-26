@@ -28,7 +28,7 @@ use crate::feishu::card::client_switch::{
 
 /// The action tag's target id, accepting the payload spellings a persisted or
 /// hand-built callback might carry.
-fn clicked_target(value: &serde_json::Value) -> String {
+pub(crate) fn clicked_target(value: &serde_json::Value) -> String {
     for key in [
         "target_client",
         "target_id",
