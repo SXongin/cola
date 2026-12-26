@@ -2051,6 +2051,47 @@ async fn resume_posts_the_durable_route_and_maps_failures_like_interrupt() {
     );
 }
 
+/// Background (`POST /api/session/{id}/background`, 204): moves active
+/// blocking foreground shell/subagent work into the background (the idle
+/// no-op is 204 too). It carries no body, and non-success maps through the
+/// same write failure as interrupt/resume: a server 500 is an Err, and a
+/// tagged 404 is the missing session.
+#[tokio::test]
+async fn background_posts_the_route_and_reports_non_success() {
+    let server = TestHttpServer::start().await;
+    server.route("POST", "/api/session/ses_1/background", 204, "");
+    server.route(
+        "POST",
+        "/api/session/ses_broken/background",
+        500,
+        r#"{"message":"boom"}"#,
+    );
+    server.route(
+        "POST",
+        "/api/session/ses_gone/background",
+        404,
+        r#"{"_tag":"SessionNotFoundError","message":"gone"}"#,
+    );
+    let client = v2_wire_client(&server);
+
+    client.background("ses_1").await.unwrap();
+    let background = request_at(&server, 0);
+    assert_eq!(background.method, "POST");
+    assert_eq!(background.path, "/api/session/ses_1/background");
+    assert_eq!(background.body, "", "background carries no body");
+
+    let error = client.background("ses_broken").await.unwrap_err();
+    assert!(
+        matches!(error, BridgeError::OpenCode(_)),
+        "a 500 background write is an error: {error:?}"
+    );
+    let error = client.background("ses_gone").await.unwrap_err();
+    assert!(
+        matches!(error, BridgeError::SessionNotFound(_)),
+        "a tagged background 404 is SessionNotFound: {error:?}"
+    );
+}
+
 /// The durable-selection read: `GET /api/session/{id}`'s `{data}` envelope
 /// carries the model ref (variant inside it) and the selected agent — the
 /// state the effective-model ladder and the footer read.

@@ -227,6 +227,10 @@ impl Backend for OpenCodeBackend {
         OpenCodeBackend::resume_supported(self)
     }
 
+    fn background_supported(&self) -> bool {
+        OpenCodeBackend::background_supported(self)
+    }
+
     async fn session_status(
         &self,
         session_id: &str,
@@ -307,6 +311,10 @@ impl Backend for OpenCodeBackend {
 
     async fn resume(&self, session_id: &str) -> Result<()> {
         OpenCodeBackend::resume(self, session_id).await
+    }
+
+    async fn background(&self, session_id: &str) -> Result<()> {
+        OpenCodeBackend::background(self, session_id).await
     }
 
     async fn compact(&self, session_id: &str) -> Result<()> {

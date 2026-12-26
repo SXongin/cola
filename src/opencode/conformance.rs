@@ -37,6 +37,11 @@ pub(crate) struct SessionCase {
     /// `POST /api/session/{id}/resume`, `false` on V1, which has no resume
     /// endpoint). Drives the resume-capability conformance scenario.
     pub(crate) resume_supported: bool,
+    /// Whether this generation serves the background write (`true` on V2's
+    /// `POST /api/session/{id}/background`, `false` on V1, which has no
+    /// background endpoint). Drives the background-capability conformance
+    /// scenario.
+    pub(crate) background_supported: bool,
     /// This generation's explicit capability declaration (ADR-0106, spec
     /// #1057 P5): every axis this client claims, pinned here so a change to
     /// the strategy's own declaration is a test failure.
@@ -1173,6 +1178,29 @@ async fn resume_support_matches_the_generation() {
             backend.resume_supported(),
             case.resume_supported,
             "{generation}: the resume contract must match the generation"
+        );
+        assert!(
+            server.requests().is_empty(),
+            "{generation}: the capability must answer without a wire read: {:?}",
+            server.requests()
+        );
+    }
+}
+
+/// The background contract is generation-dependent: V2 serves the background
+/// write, while V1 has no background endpoint so `/background` answers
+/// unavailable before touching the network. The capability must answer
+/// without a wire read.
+#[tokio::test]
+async fn background_support_matches_the_generation() {
+    for case in cases() {
+        let generation = case.generation.as_str();
+        let server = TestHttpServer::start().await;
+        let backend = case.backend(&server);
+        assert_eq!(
+            backend.background_supported(),
+            case.background_supported,
+            "{generation}: the background contract must match the generation"
         );
         assert!(
             server.requests().is_empty(),

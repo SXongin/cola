@@ -79,6 +79,9 @@ pub enum Command {
     Name(String),
     /// Interrupt the current session execution
     Stop,
+    /// Move blocking foreground shell/subagent work into the background
+    /// (`/background`; `/bg` is a hidden alias)
+    Background,
     /// Compact the current session context
     Compact,
     /// Pull the live card back to the newest position: split the Card Chain at
@@ -554,6 +557,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
             None => Some(Command::Help(Some("name".into()))),
         },
         "/stop" => Some(Command::Stop),
+        "/background" | "/bg" => Some(Command::Background),
         "/compact" => Some(Command::Compact),
         "/card" => Some(Command::Card),
         "/agent" => match arg {
@@ -883,6 +887,7 @@ pub fn help_text() -> String {
 `/topic --adopt <kw> [--force]` · Open a topic around an existing session
 `/name <name>` · Rename current session server-side (on a pending, set the creation title)
 `/stop` · Interrupt execution
+`/background` · Move blocking foreground shell/subagent work into the background
 `/compact` · Compact context
 `/card` · Pull the live card back to the newest position, read the Session when no Turn is rendering, or follow a run cola did not start
 `/agent <name>` · Switch agent (takes effect next message)
@@ -947,6 +952,8 @@ pub fn command_help(name: &str) -> Option<String> {
         "stop" => {
             "/stop\nInterrupt the current execution (aborts the running prompt, e.g. a stuck question or tool)."
         }
+        "background" => crate::bridge::background::HELP,
+        "bg" => crate::bridge::background::ALIAS_HELP,
         "compact" => {
             "/compact\nCompact the current session's context: summarize older messages to free context window."
         }
@@ -2281,6 +2288,9 @@ pub(crate) async fn handle_command(
                     .reply_text(message_id, "当前没有正在执行的会话。")
                     .await?;
             }
+        }
+        Command::Background => {
+            crate::bridge::background::run(handles, &thread_key, message_id).await?;
         }
         Command::Compact => {
             if !handles.flow.backend.capabilities().compaction {
@@ -4619,6 +4629,49 @@ mod tests {
     #[test]
     fn parse_stop() {
         assert_eq!(parse_command("/stop"), Some(Command::Stop));
+    }
+
+    #[test]
+    fn parse_background_and_its_hidden_alias() {
+        assert_eq!(parse_command("/background"), Some(Command::Background));
+        assert_eq!(parse_command("/bg"), Some(Command::Background));
+        assert_eq!(parse_command("/BACKGROUND"), Some(Command::Background));
+        // Like `/stop`, a stray argument is ignored.
+        assert_eq!(parse_command("/background now"), Some(Command::Background));
+    }
+
+    #[test]
+    fn help_lists_background_and_distinguishes_it_from_stop() {
+        let index = help_text();
+        assert!(
+            index.contains("`/background`"),
+            "the index lists /background: {index}"
+        );
+        assert!(
+            !index.contains("`/bg`"),
+            "/bg stays a hidden alias, not an indexed command: {index}"
+        );
+        let background = command_help("background").expect("background has a help topic");
+        let stop = command_help("stop").expect("stop has a help topic");
+        assert_ne!(background, stop);
+        for expected in [
+            "/background",
+            "/stop",
+            "shell/subagent",
+            "idle no-op",
+            "V2",
+            "不可用",
+        ] {
+            assert!(
+                background.contains(expected),
+                "background help names {expected}: {background}"
+            );
+        }
+        let alias = command_help("bg").expect("the alias keeps a help page");
+        assert!(
+            alias.contains("Alias for `/background`"),
+            "the alias page points at the canonical name: {alias}"
+        );
     }
 
     #[test]

@@ -225,7 +225,8 @@ pub enum SteerOutcome {
 /// [`Self::session_selection`], [`Self::session_last_run_model`],
 /// [`Self::switch_session_model`], [`Self::switch_session_agent`],
 /// [`Self::keeps_session_selection`], [`Self::reuse_continues_an_admitted_turn`],
-/// [`Self::resume_supported`], [`Self::resume`], [`Self::session_diff`],
+/// [`Self::resume_supported`], [`Self::resume`],
+/// [`Self::background_supported`], [`Self::background`], [`Self::session_diff`],
 /// [`Self::task_runtime`], [`Self::shell_output`], [`Self::child_evidence`],
 /// [`Self::mcp_server_statuses`], [`Self::session_capabilities`],
 /// [`Self::thread_settings`], [`Self::update_thread_settings`],
@@ -838,6 +839,27 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         Ok(())
     }
 
+    /// Whether this client can move a Session's blocking foreground
+    /// shell/subagent work into the background (`POST
+    /// /api/session/{id}/background`, V2). V1 has no `jobs.block` foreground
+    /// surface and Codex has no equivalent, so the default answers `false`.
+    fn background_supported(&self) -> bool {
+        false
+    }
+
+    /// Move the Session's active blocking foreground shell/subagent work into
+    /// the background: it keeps running and the Turn stops waiting for it.
+    /// Only called where [`Self::background_supported`] is true.
+    ///
+    /// The default is a no-op (`Ok(())`): a client with no background surface
+    /// has no such write, so the no-op is **not applicable to this client**.
+    /// It is reachable only where [`Self::background_supported`] is true, so a
+    /// defaulted pair is never called; a client that answers `true` overrides
+    /// this, and a background write that was attempted and failed is its `Err`.
+    async fn background(&self, _session_id: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Reply to a pending permission with a decision (`once` / `always` /
     /// `reject`). `session_id` is the requesting session (the child session for
     /// a sub-task ask): V2's reply is session-scoped and needs it; V1 routes by
@@ -1439,6 +1461,7 @@ mod core_only_client {
         assert!(!client.keeps_session_selection());
         assert!(!client.reuse_continues_an_admitted_turn());
         assert!(!client.resume_supported());
+        assert!(!client.background_supported());
         assert!(!client.owns_next_turn_pending());
         assert!(!client.tracks_thread_provider());
         assert_eq!(client.configured_provider("/work/cola"), None);
@@ -1452,6 +1475,7 @@ mod core_only_client {
             "a client without a move event stream reports no reconnect epoch"
         );
         client.resume("ses_core").await.unwrap();
+        client.background("ses_core").await.unwrap();
         client.switch_session_model("ses_core", &model).await.unwrap();
         client.switch_session_agent("ses_core", "build").await.unwrap();
         assert!(client.shell_output("sh_1", None).await.unwrap().is_none());
