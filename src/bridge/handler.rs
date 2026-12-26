@@ -1604,8 +1604,20 @@ impl App {
         client: Arc<dyn crate::backend::Backend>,
         feishu: Arc<dyn feishu::Platform>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_config_path(cfg, std::path::PathBuf::from("cola.toml"), client, feishu)
+    }
+
+    /// Test constructor for an app that carries a specific resolved config
+    /// path; production threads its startup path through [`Self::with_layout`].
+    #[cfg(test)]
+    pub fn new_with_config_path(
+        cfg: Config,
+        config_path: std::path::PathBuf,
+        client: Arc<dyn crate::backend::Backend>,
+        feishu: Arc<dyn feishu::Platform>,
+    ) -> anyhow::Result<Self> {
         let layout = crate::state::StateLayout::from_config(&cfg);
-        Self::with_layout(cfg, layout, client, feishu)
+        Self::with_layout(cfg, layout, config_path, client, feishu)
     }
 
     /// The daemon's constructor: it builds the layout once and shares it with
@@ -1614,10 +1626,11 @@ impl App {
     pub fn with_layout(
         cfg: Config,
         layout: crate::state::StateLayout,
+        config_path: std::path::PathBuf,
         client: Arc<dyn crate::backend::Backend>,
         feishu: Arc<dyn feishu::Platform>,
     ) -> anyhow::Result<Self> {
-        let core = Arc::new(SharedCore::new(&cfg, layout, client, feishu)?);
+        let core = Arc::new(SharedCore::new(&cfg, layout, config_path, client, feishu)?);
         let access = tokio::sync::Mutex::new(Access::new(cfg.bridge.access_file.clone()));
         Ok(Self {
             self_weak: std::sync::OnceLock::new(),

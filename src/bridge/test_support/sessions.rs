@@ -169,8 +169,14 @@ pub(crate) fn core_with(
     let layout = crate::state::StateLayout::from_config(cfg);
     let platform = Arc::new(RecordingPlatform::new());
     Arc::new(
-        crate::bridge::core::SharedCore::new(cfg, layout, Arc::new(backend), platform)
-            .expect("the test core builds"),
+        crate::bridge::core::SharedCore::new(
+            cfg,
+            layout,
+            std::path::PathBuf::from("cola.toml"),
+            Arc::new(backend),
+            platform,
+        )
+        .expect("the test core builds"),
     )
 }
 

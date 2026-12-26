@@ -1615,23 +1615,28 @@ fn wait_for_new_daemon(old_pid: Option<i32>) -> bool {
     }
 }
 
-/// Build the active client for a read-only introspection command. The
-/// composition root is the one place allowed to name the adapter; the report
-/// only sees its [`backend::ServerLifecycle`].
+/// Composition root: the one place allowed to name the adapter for introspection.
 fn status_client(state: &status::ConfigState) -> Option<Arc<dyn backend::Backend>> {
-    status_client_with_environment(state, || codex::discovery::Environment::from_env().ok())
+    let cfg = state.cfg()?;
+    target_client(cfg, &state.active_client()?.id)
 }
 
-/// The injectable core of [`status_client`]: `codex_environment` resolves the
-/// shared Codex home lazily so tests can pass one without reading the ambient
-/// `CODEX_HOME`.
-fn status_client_with_environment(
-    state: &status::ConfigState,
+/// Composition root: build the read-only probe for an explicit target Agent Client.
+pub(crate) fn target_client(cfg: &config::Config, target_id: &str) -> Option<Arc<dyn backend::Backend>> {
+    target_client_with_environment(cfg, target_id, || codex::discovery::Environment::from_env().ok())
+}
+
+fn target_client_with_environment(
+    cfg: &config::Config,
+    target_id: &str,
     codex_environment: impl FnOnce() -> Option<codex::discovery::Environment>,
 ) -> Option<Arc<dyn backend::Backend>> {
-    let active = state.active_client()?;
+    let active = cfg.active_client().ok().filter(|active| active.id == target_id)?;
     match active.kind {
-        config::ClientKind::Opencode => Some(Arc::new(status_backend(state)?)),
+        config::ClientKind::Opencode => {
+            let settings = active.opencode()?;
+            Some(Arc::new(opencode_backend(cfg, settings)))
+        }
         config::ClientKind::Codex => {
             let environment = codex_environment()?;
             Some(Arc::new(codex::lifecycle::CodexLifecycle::new(
@@ -1643,24 +1648,16 @@ fn status_client_with_environment(
     }
 }
 
-/// The concrete backend `status_client` wraps, kept as one construction seam
-/// so a test can assert which settings the probe was built with.
-///
-/// The settings come from [`status::ConfigState::effective_opencode`] — the
-/// active Agent Client's fold, exactly what boot applies — not the raw
-/// `[opencode]` table. A named `kind = "opencode"` client's `url`, generation
-/// and model must be the ones `cola status`/`doctor` probe. Only an OpenCode
-/// client has a server lifecycle to report today; a broken or unsupported
-/// config yields `None` instead of an error.
-fn status_backend(state: &status::ConfigState) -> Option<opencode::client::OpenCodeBackend> {
-    let cfg = state.cfg()?;
-    let settings = state.effective_opencode()?;
-    Some(opencode::client::OpenCodeBackend::with_tasks(
+fn opencode_backend(
+    cfg: &config::Config,
+    settings: &config::OpenCodeConfig,
+) -> opencode::client::OpenCodeBackend {
+    opencode::client::OpenCodeBackend::with_tasks(
         settings.model.as_deref(),
-        &settings,
+        settings,
         state::StateLayout::from_config(cfg),
         bridge::tasks::TasksHandle::new(),
-    ))
+    )
 }
 
 /// `cola status` (ADR-0081): resolve the config leniently, gather the snapshot,
@@ -1923,6 +1920,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Arc::new(bridge::App::with_layout(
         cfg.clone(),
         layout,
+        config_path,
         backend,
         Arc::new(feishu_client),
     )?);
@@ -3076,7 +3074,11 @@ model = "ada/model"
         .unwrap();
 
         let state = status::ConfigState::from_env(path.to_str());
-        let backend = status_backend(&state).expect("the active OpenCode client builds");
+        let cfg = state.cfg().expect("the config loads");
+        let effective = state
+            .effective_opencode()
+            .expect("the active OpenCode settings fold");
+        let backend = opencode_backend(cfg, &effective);
         let settings = backend.settings();
 
         assert_eq!(
@@ -3127,7 +3129,7 @@ kind = "codex"
         .unwrap();
         let state = status::ConfigState::from_env(codex.to_str());
         assert!(
-            status_backend(&state).is_none(),
+            state.effective_opencode().is_none(),
             "a kind with no OpenCode server lifecycle reports nothing"
         );
     }
@@ -3156,10 +3158,172 @@ start_server = "never"
         )
         .unwrap();
         let state = status::ConfigState::from_env(path.to_str());
+        let cfg = state.cfg().expect("the config loads");
         let environment = codex::discovery::Environment::at_home(dir.path().join("codex-home"));
         assert!(
-            status_client_with_environment(&state, || Some(environment)).is_some(),
+            target_client_with_environment(cfg, "c", || Some(environment)).is_some(),
             "the active Codex client builds a lifecycle without the ambient CODEX_HOME"
+        );
+    }
+
+    fn toml_quote(value: &str) -> String {
+        let mut out = String::from("\"");
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    fn write_boot_config(
+        path: &std::path::Path,
+        state_dir: &std::path::Path,
+        default_client: Option<&str>,
+        clients: &str,
+    ) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(state_dir).unwrap();
+        let sessions = state_dir.join("sessions.json");
+        let access = state_dir.join("access.json");
+        let mut bridge = format!(
+            "session_file = {}\naccess_file = {}\n",
+            toml_quote(&sessions.to_string_lossy()),
+            toml_quote(&access.to_string_lossy())
+        );
+        if let Some(id) = default_client {
+            bridge.push_str(&format!("default_client = {}\n", toml_quote(id)));
+        }
+        let content =
+            format!("[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n\n[bridge]\n{bridge}\n{clients}");
+        std::fs::write(path, content).unwrap();
+    }
+
+    /// #1554: the daemon resolves the exact config path (`--config`, cwd
+    /// `cola.toml`, or the home fallback) and carries it, with the boot-time
+    /// active client id/kind, into the shared runtime state.
+    #[tokio::test]
+    async fn daemon_shared_state_carries_the_resolved_config_path_for_each_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("cwd");
+        let home = dir.path().join("home");
+        let explicit = dir.path().join("explicit").join("custom.toml");
+        let cwd_config = cwd.join("cola.toml");
+        let home_config = home.join(".cola").join("cola.toml");
+
+        write_boot_config(
+            &explicit,
+            &dir.path().join("state-explicit"),
+            Some("ada"),
+            "[clients.ada]\nkind = \"opencode\"\nurl = \"http://localhost:2222\"\n",
+        );
+        write_boot_config(&cwd_config, &dir.path().join("state-cwd"), None, "");
+        write_boot_config(&home_config, &dir.path().join("state-home"), None, "");
+
+        let explicit_arg = explicit.to_string_lossy().into_owned();
+        let resolved_explicit = match setup::decide_bare_entry(Some(&explicit_arg), &cwd, &home, false) {
+            setup::BareDecision::Ready(path) => path,
+            other => panic!("explicit config did not resolve ready: {other:?}"),
+        };
+        assert_eq!(resolved_explicit, explicit);
+        let cfg = config::load(&resolved_explicit).unwrap();
+        let (app, _platform) = crate::bridge::test_support::build_app_with_config_path(
+            cfg,
+            resolved_explicit.clone(),
+            crate::bridge::test_support::MockBackend::new(Vec::new()),
+        )
+        .await;
+        assert_eq!(app.config_path, explicit);
+        assert_eq!(app.active_client_id, "ada");
+        assert_eq!(app.active_client_kind, config::ClientKind::Opencode);
+        let handles = app.command_handles();
+        assert_eq!(handles.config_path, explicit);
+        assert_eq!(handles.active_client_id, "ada");
+        assert_eq!(handles.active_client_kind, config::ClientKind::Opencode);
+
+        let resolved_cwd = match setup::decide_bare_entry(None, &cwd, &home, false) {
+            setup::BareDecision::Ready(path) => path,
+            other => panic!("cwd config did not resolve ready: {other:?}"),
+        };
+        assert_eq!(resolved_cwd, cwd_config);
+        let cfg = config::load(&resolved_cwd).unwrap();
+        let (app, _platform) = crate::bridge::test_support::build_app_with_config_path(
+            cfg,
+            resolved_cwd.clone(),
+            crate::bridge::test_support::MockBackend::new(Vec::new()),
+        )
+        .await;
+        assert_eq!(app.config_path, cwd_config);
+        assert_eq!(app.active_client_id, config::DEFAULT_CLIENT_ID);
+        assert_eq!(app.active_client_kind, config::ClientKind::Opencode);
+
+        std::fs::remove_file(&cwd_config).unwrap();
+        let resolved_home = match setup::decide_bare_entry(None, &cwd, &home, false) {
+            setup::BareDecision::Ready(path) => path,
+            other => panic!("home config did not resolve ready: {other:?}"),
+        };
+        assert_eq!(resolved_home, home_config);
+        let cfg = config::load(&resolved_home).unwrap();
+        let (app, _platform) = crate::bridge::test_support::build_app_with_config_path(
+            cfg,
+            resolved_home.clone(),
+            crate::bridge::test_support::MockBackend::new(Vec::new()),
+        )
+        .await;
+        assert_eq!(app.config_path, home_config);
+        assert_eq!(app.active_client_id, config::DEFAULT_CLIENT_ID);
+    }
+
+    /// #1554: the composition root's target probe builds the explicit target
+    /// Agent Client from a candidate config for either supported kind.
+    #[test]
+    fn composition_root_builds_the_target_probe_for_either_supported_kind() {
+        let opencode: config::Config = toml::from_str(
+            r#"
+[feishu]
+app_id = "a"
+app_secret = "b"
+
+[bridge]
+default_client = "ada"
+
+[clients.ada]
+kind = "opencode"
+url = "http://localhost:2222"
+start_server = "never"
+"#,
+        )
+        .unwrap();
+        assert!(target_client(&opencode, "ada").is_some());
+        assert!(
+            target_client(&opencode, "other").is_none(),
+            "a probe is built only for the candidate's active target"
+        );
+
+        let codex: config::Config = toml::from_str(
+            r#"
+[feishu]
+app_id = "a"
+app_secret = "b"
+
+[bridge]
+default_client = "c"
+
+[clients.c]
+kind = "codex"
+start_server = "never"
+"#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let environment = codex::discovery::Environment::at_home(dir.path().join("codex-home"));
+        assert!(target_client_with_environment(&codex, "c", || Some(environment.clone())).is_some());
+        assert!(
+            target_client_with_environment(&codex, "missing", || Some(environment)).is_none(),
+            "a stale target id yields no probe"
         );
     }
 
