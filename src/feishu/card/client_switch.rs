@@ -414,6 +414,12 @@ pub(crate) fn build_result_card(target_id: &str, text: &str) -> serde_json::Valu
     fit_text_card(|body| card_shell(&header, "orange", markdown_chunks(body)), &text)
 }
 
+/// A client-switch successor announcement card: the caller supplies already
+/// clipped copy, and the body is split/fitted within one card's ceilings.
+pub(crate) fn build_announcement_card(title: &str, template: &str, text: &str) -> serde_json::Value {
+    fit_text_card(|body| card_shell(title, template, markdown_chunks(body)), text)
+}
+
 /// The cancel ack.
 pub(crate) fn build_cancelled_card(target_id: &str) -> serde_json::Value {
     let header = title(target_id);
