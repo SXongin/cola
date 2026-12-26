@@ -2,7 +2,14 @@
 
 This directory is the maintained source for verifying cola's user-facing
 behavior. Read this index before driving the app, then use the matching feature
-file as the recipe.
+file as the recipe (or the dispatch's change-specific scope when no feature
+matches).
+
+These recipes are read and driven by the `verifier` sub-agent dispatched by
+cola's verification orchestration, never directly by the orchestrating session.
+When no feature below matches a concrete requested verification, that
+orchestration passes the `verifier` a change-specific scope instead of
+stretching a feature recipe.
 
 ## Baseline preconditions
 
@@ -41,8 +48,9 @@ file as the recipe.
   and the state before and after the action.
 - Mutation proof includes a read-only second view of the stored value or side
   effect (file, command output, log line, state file).
-- Record the feature ID, entry point, tier, and evidence path with every
-  artifact. Redact `app_secret`, claim codes, tokens, and personal open IDs.
+- Record the feature ID or `change-specific` scope, entry point, tier, and
+  evidence path with every artifact. Redact `app_secret`, claim codes, tokens,
+  and personal open IDs.
 - Report an unreachable path with the attempted command and the unmet
   precondition. Do not report a skipped entry point as verified through a
   different path.

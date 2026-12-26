@@ -31,6 +31,17 @@ Keep steps 1–3 in one unbroken context window, so the grilling, spec, and tick
 
 All of it runs under `CONTRIBUTING.md`'s branch workflow and verification loop.
 
+## Verification
+
+Real-binary / real-device verification (`verify` / Feishu `#verify`) always
+dispatches the `verifier` sub-agent to drive the `verify-cola` map; the
+orchestrating session never drives `verify-cola` itself. This includes
+post-merge and ad-hoc follow-ups, and "do not change the PR" constrains only
+delivery (no PR/head edits; relay the report in chat and record it in the issue
+handoff), not dispatch. When no feature recipe matches a concrete requested
+check, dispatch a change-specific scope rather than weakening the check. Tier 0
+stays the verification loop above.
+
 ## Handoff between sessions
 
 A session that stops mid-work leaves its state where the work already lives: a

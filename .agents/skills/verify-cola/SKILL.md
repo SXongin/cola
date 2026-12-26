@@ -1,13 +1,18 @@
 ---
 name: verify-cola
-description: "Drive the real cola binary and, when the host exposes device or browser adapters, the real Feishu surfaces to capture evidence. Use when verifying user-facing CLI or bridge behavior before a PR."
+description: "Recipe map for verifying the real cola binary and, when the host exposes device or browser adapters, the real Feishu surfaces. Read and driven by the verifier sub-agent dispatched by cola's verification orchestration; do not drive it directly in the orchestrating session."
 ---
 
 # Verify cola
 
-This skill is cola's project-local verification map. Read the feature map in
-`features/README.md` before driving the app, then follow the matching feature
-file. The map is written for the next agent, not for a human.
+This skill is cola's project-local verification **map**: what to verify and
+what evidence proves it. The **driver** is the `verifier` sub-agent dispatched
+by cola's verification orchestration. An orchestrating session must use that
+orchestration; if its client exposes no verifier dispatcher, stop and report
+verification unavailable rather than running recipes directly. Never read this
+map to drive the binary yourself. The verifier reads `features/README.md`, then
+follows the matching feature file (or the dispatch's change-specific scope).
+The map is written for that driver, not for a human.
 
 The repository owns **what** to verify and **what evidence proves it**. The
 user's host profile owns **which machine and tools** can drive it. Never put
@@ -91,11 +96,16 @@ a selector.
 
 ## Drive
 
-- Start from the baseline preconditions in `features/README.md` and read the
-  matching feature file before running its recipe.
-- Use the literal commands in the feature file; quote every path. These recipes
-  are POSIX shell; on Windows use Git Bash/WSL, or translate the environment
-  setup to PowerShell and record which shell ran.
+- Start from the baseline preconditions in `features/README.md`. If the
+  dispatch names a feature, read that feature file and follow its literal
+  recipe. If the dispatch names a **change-specific scope** (no feature file),
+  derive literal commands for its stated observable from the requirement/diff,
+  record them and their exit codes in the report, and never label it as a
+  feature ID; the dispatch supplies the tier and observable (see `verify`).
+- Use the literal commands from the feature file or the change-specific scope;
+  quote every path. These protocols are POSIX shell; on Windows use Git
+  Bash/WSL, or translate the environment setup to PowerShell and record which
+  shell ran.
 - Exercise the real user path. Do not replace a user action with an internal
   setter, a test-only endpoint, or a dry-run name without observing what it
   actually did.
@@ -115,12 +125,13 @@ Write evidence under `$EVIDENCE`, outside the repository, for example:
 echo $? > "$EVIDENCE/cli-diagnostics.status.exit"
 ```
 
-Record the feature ID, entry point, tier, command, exit code, and evidence path
-for every proof. Save stdout, stderr, exit codes, JSON snapshots, terminal
-transcripts, screenshots, and logs. Redact Feishu `app_secret`, claim codes,
-tokens, and personal open IDs before sharing. Never commit credentials or
-transient evidence to the repository; put a concise Before → After result and
-the evidence path in the PR body's `## How tested` section.
+Record the feature ID or `change-specific` scope, entry point, tier, command,
+exit code, and evidence path for every proof. Save stdout, stderr, exit codes,
+JSON snapshots, terminal transcripts, screenshots, and logs. Redact Feishu
+`app_secret`, claim codes, tokens, and personal open IDs before sharing. Never
+commit credentials or transient evidence to the repository; put a concise
+Before → After result and the evidence path in the PR body's `## How tested`
+section.
 
 Cleanup removes scratch state but **never** `$EVIDENCE`; confirm the evidence
 files still exist after cleanup.
