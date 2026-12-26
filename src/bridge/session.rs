@@ -1525,6 +1525,27 @@ impl SessionStore {
         Ok((removed_entries, removed_pendings))
     }
 
+    /// Clear every Pending Session across all conversations in ONE persisted
+    /// write (ADR-0145). Every Session Mapping (all clients) stays untouched;
+    /// each removed pending's materialisation claim is dropped and its epoch
+    /// bumped so a stale pick or creation cannot land on the cleared pending.
+    /// Pending Entries keep their schema (no `client_id` is added).
+    pub(crate) fn clear_pendings(&mut self) -> crate::error::Result<usize> {
+        if self.pending.is_empty() {
+            return Ok(0);
+        }
+        let removed = (*self.pending).clone();
+        let entries = (*self.entries).clone();
+        self.commit_state(entries, Vec::new())?;
+        for pending in &removed {
+            let key = &pending.thread_key;
+            self.creating.remove(key);
+            self.bump_pending_epoch(key);
+            self.prune_pending_epoch(key);
+        }
+        Ok(removed.len())
+    }
+
     /// Find the ThreadKey for a given session ID.
     pub fn thread_for_session(&self, session_id: &str) -> Option<ThreadKey> {
         self.entries

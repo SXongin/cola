@@ -558,6 +558,7 @@ mod tests {
                 std::path::PathBuf::from("cola.toml"),
                 Arc::new(MockBackend::new(Vec::new())),
                 platform,
+                crate::bridge::services::BridgeServices::production(),
             )
             .unwrap(),
         );
@@ -711,6 +712,7 @@ mod tests {
                 std::path::PathBuf::from("cola.toml"),
                 backend,
                 platform,
+                crate::bridge::services::BridgeServices::production(),
             )
             .unwrap(),
         );
@@ -781,6 +783,7 @@ mod tests {
                 std::path::PathBuf::from("cola.toml"),
                 Arc::new(backend),
                 platform,
+                crate::bridge::services::BridgeServices::production(),
             )
             .unwrap(),
         )

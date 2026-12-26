@@ -93,6 +93,10 @@ fn command_groups() -> &'static [(&'static str, &'static [(&'static str, &'stati
                 ("/help [命令]", "全部命令，或单命令详情"),
                 ("/restart", "重启 cola"),
                 ("/restart-runtime", "重启当前 runtime（自有或 V2 托管服务）"),
+                (
+                    "/client [id]",
+                    "切换当前活动的 Agent Client（写配置并重启 cola，不是重启 runtime）",
+                ),
                 ("/update", "检查并应用自更新"),
                 (
                     "/version",
@@ -158,6 +162,7 @@ mod tests {
             "/help",
             "/restart",
             "/restart-runtime",
+            "/client",
             "/update",
             "/version",
         ] {

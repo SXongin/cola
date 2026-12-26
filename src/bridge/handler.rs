@@ -1595,6 +1595,42 @@ fn denial_text(reason: &DenyReason) -> &'static str {
     }
 }
 
+/// The successor announcement for a `/client` switch: report the Agent Client
+/// this process actually activated, never echoing the requested target as if
+/// it had taken effect.
+fn client_switch_announcement(
+    actual_id: &str,
+    actual_kind: crate::config::ClientKind,
+    requested: Option<&str>,
+) -> (String, String, &'static str) {
+    match requested {
+        Some(requested) if requested == actual_id => (
+            "✅ 已切换 Agent Client".to_string(),
+            format!(
+                "Agent Client 已切换为 `{actual_id}`（{}）。",
+                actual_kind.as_str()
+            ),
+            "green",
+        ),
+        Some(requested) => (
+            "⚠️ Agent Client 切换未生效".to_string(),
+            format!(
+                "请求切换到 Agent Client `{requested}`，但重启后实际激活的是 `{actual_id}`（{}）。",
+                actual_kind.as_str()
+            ),
+            "orange",
+        ),
+        None => (
+            "⚠️ Agent Client 切换未确认".to_string(),
+            format!(
+                "重启后实际激活的 Agent Client 为 `{actual_id}`（{}）；重启通知未携带目标 Agent Client。",
+                actual_kind.as_str()
+            ),
+            "orange",
+        ),
+    }
+}
+
 impl App {
     /// The test-suite constructor: the production daemon builds the layout once
     /// and calls [`Self::with_layout`].
@@ -1608,9 +1644,8 @@ impl App {
         Self::with_layout(cfg, layout, std::path::PathBuf::from("cola.toml"), client, feishu)
     }
 
-    /// The daemon's constructor: it builds the layout once and shares it with
-    /// the boot-time server resolution. The test suite uses the layout-building
-    /// `new` instead.
+    /// The daemon's constructor: builds the layout once and shares it with the
+    /// boot-time server resolution, using the production services.
     pub fn with_layout(
         cfg: Config,
         layout: crate::state::StateLayout,
@@ -1618,7 +1653,34 @@ impl App {
         client: Arc<dyn crate::backend::Backend>,
         feishu: Arc<dyn feishu::Platform>,
     ) -> anyhow::Result<Self> {
-        let core = Arc::new(SharedCore::new(&cfg, layout, config_path, client, feishu)?);
+        Self::with_layout_and_services(
+            cfg,
+            layout,
+            config_path,
+            client,
+            feishu,
+            crate::bridge::services::BridgeServices::production(),
+        )
+    }
+
+    /// The production constructor with injectable composition-root services
+    /// (the target Preflight probe and the restart action).
+    pub fn with_layout_and_services(
+        cfg: Config,
+        layout: crate::state::StateLayout,
+        config_path: std::path::PathBuf,
+        client: Arc<dyn crate::backend::Backend>,
+        feishu: Arc<dyn feishu::Platform>,
+        services: crate::bridge::services::BridgeServices,
+    ) -> anyhow::Result<Self> {
+        let core = Arc::new(SharedCore::new(
+            &cfg,
+            layout,
+            config_path,
+            client,
+            feishu,
+            services,
+        )?);
         let access = tokio::sync::Mutex::new(Access::new(cfg.bridge.access_file.clone()));
         Ok(Self {
             self_weak: std::sync::OnceLock::new(),
@@ -1708,6 +1770,11 @@ impl App {
             command::RestartKind::Restart => {
                 ("♻️ 已重启".to_string(), "cola 已重启完成。".to_string(), "green")
             }
+            command::RestartKind::ClientSwitch => client_switch_announcement(
+                &self.active_client_id,
+                self.active_client_kind,
+                notify.target_client.as_deref(),
+            ),
         };
         let card = crate::feishu::card::shell::card_shell(
             &title,
@@ -1738,7 +1805,6 @@ impl App {
     }
 
     /// Startup recovery for **Terminal Commands** (ADR-0086 decisions 5 and 10).
-    ///
     /// A restart loses the run: the child may be an orphan (a hand-launched
     /// cola) or may have gone with the process (a supervised one), and cola
     /// cannot know which. So every record a previous process left `running` is

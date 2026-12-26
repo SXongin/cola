@@ -1320,6 +1320,7 @@ async fn restart_announce_replies_inside_the_topic() {
         message_id: Some("om_cmd".into()),
         kind: RestartKind::Update,
         version: Some(version.clone()),
+        target_client: None,
     })
     .await;
 
@@ -1354,6 +1355,7 @@ async fn restart_announce_reports_an_update_that_did_not_take_effect() {
         message_id: Some("om_cmd".into()),
         kind: RestartKind::Update,
         version: Some("9.9.9".into()),
+        target_client: None,
     })
     .await;
 
@@ -1385,6 +1387,7 @@ async fn restart_announce_lobby_sends_to_the_chat() {
         message_id: Some("om_cmd".into()),
         kind: RestartKind::Restart,
         version: None,
+        target_client: None,
     })
     .await;
 
@@ -1439,6 +1442,7 @@ async fn restart_announce_topic_failure_falls_back_to_chat() {
         message_id: Some("om_cmd".into()),
         kind: RestartKind::Restart,
         version: None,
+        target_client: None,
     })
     .await;
 
