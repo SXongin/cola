@@ -17,8 +17,8 @@ An AI code agent provider (e.g. OpenCode, Codex). Handles session management, pr
 _Avoid_: Engine, model, provider
 
 **Agent Client**:
-A configured **Backend** instance — one `[clients.<id>]` table plus the adapter `kind` behind it. One is active per cola process in the first iteration; switching clients is a config change plus a restart (ADR-0090).
-_Avoid_: client (bare — the Platform's users and the Codex/VS Code clients both use the word), adapter (the adapter is what an Agent Client's `kind` selects)
+A configured **Backend** instance — one `[clients.<id>]` table plus the adapter `kind` behind it. One is active per cola process; switching the active one rewrites `bridge.default_client` and restarts cola (ADR-0090, ADR-0145).
+_Avoid_: client (bare — the Platform's users and the Codex/VS Code clients both use the word; `/client` is the slash command name), adapter (the adapter is what an Agent Client's `kind` selects)
 
 **Agent Capabilities** (`AgentCapabilities`):
 The one declaration an **Agent Client** makes about what its attachment can produce — the axes ADR-0106 records (background runs, child-agent mode, **child evidence**, plan, compaction, usage, questions, modes, session/turn diffs, MCP), plus the derived `reports_live_runs()` the live-run ledger reads. The permission always-scope is **not** here: it is per request (`PermissionRequest::always_supported`, ADR-0018). Read per attachment, not per **Session**, because a reattach can change it. Every capability-gated card surface gates on it and is omitted — never rendered empty and never guessed — when its gate is false (ADR-0106). Distinct from the **Model Surface**, which describes *choices* rather than the presence of a surface.
@@ -736,6 +736,7 @@ _Avoid_: Notification, message, signal
 
 - A **Bot** contains one **Platform** and one or more **Backend** adapters
 - A cola process has one active **Agent Client**: a supported client attaches to a runtime as a **Peer Attachment** (one **Session**, two faces, both able to answer the same pending **Permission**), while an **Owned Runtime** client is the only face on the agent it started (ADR-0090)
+- `/client` switches the one active **Agent Client** by rewriting `bridge.default_client` and restarting cola; **Session Mapping**s, **Chain Record**s, surfaces and terminal records stay scoped to their client id, while a successful switch clears every **Pending Session** (ADR-0091, ADR-0145)
 - A **Backend** attachment speaks exactly one **Generation**; its **Generation Strategy** is the adapter-internal module that owns it, and the **Attached Generation** is a property of the attachment, never of a **Session** (ADR-0055)
 - Every inbound message or card action carries exactly one **Principal** (its sender or clicking user), which the **Access List** authorizes
 - A **Claim** writes the **Host** into the **Access List**: the first admits the machine, and a later machine-local Claim replaces the Host; **App Binding** is a separate fact and never names the Host
