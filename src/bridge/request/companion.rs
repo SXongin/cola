@@ -105,11 +105,13 @@ pub(crate) fn describe_permission_summary(
     s
 }
 
-/// The body a permission surface renders: the summary when a companion carried
-/// the full content, the ordinary full description otherwise. ONE chooser, so
-/// the card, the inline block and the stale summary cannot disagree.
+/// The body a permission result card and stale summary render: the companion
+/// summary when a companion carried the full content, the ordinary full
+/// description otherwise. Card detail surfaces use
+/// [`describe_permission_card_body`] instead so they can omit the summary line
+/// already shown above the controls.
 pub(crate) fn describe_permission_for(
-    p: &crate::backend::types::PermissionRequest,
+    p: &PermissionRequest,
     companion: Option<&CompanionDelivery>,
 ) -> String {
     match companion {
@@ -123,7 +125,7 @@ pub(crate) fn describe_permission_for(
 /// separately) or the full description without the action/object line already
 /// shown in the one-line summary.
 pub(crate) fn describe_permission_card_body(
-    p: &crate::backend::types::PermissionRequest,
+    p: &PermissionRequest,
     companion: Option<&CompanionDelivery>,
 ) -> String {
     match companion {
