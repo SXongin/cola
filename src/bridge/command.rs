@@ -3829,13 +3829,15 @@ async fn report_adoption_failure(
 /// relative paths against the working directory, and canonicalize (`..`,
 /// symlinks) when the path exists. OpenCode sessions are keyed by their
 /// directory and the server fails on a session created with a `~`-style or
-/// relative path, so cola must hand it a real absolute directory.
+/// relative path, so cola must hand it a real absolute directory. The returned
+/// path is plain (no Windows `\\?\` verbatim prefix) because it is stored in
+/// session state and shown to the user.
 pub(crate) fn normalize_directory(input: &str) -> std::path::PathBuf {
     let expanded = expand_directory(input);
     // Canonicalize (resolving `..` and symlinks) when the directory exists;
     // otherwise keep the normalized absolute form — the caller checks
     // `is_dir()` and reports it as missing.
-    std::fs::canonicalize(&expanded).unwrap_or(expanded)
+    crate::paths::canonical_or_plain(&expanded)
 }
 
 /// Expand a user-supplied directory to an absolute path WITHOUT canonicalizing:
@@ -5234,7 +5236,7 @@ mod tests {
     #[test]
     fn normalize_directory_expands_tilde() {
         let home = dirs::home_dir().unwrap();
-        let canonical_home = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+        let canonical_home = crate::paths::canonical_or_plain(&home);
         let sub = normalize_directory("~/.cola");
         assert!(
             sub.starts_with(&home) || sub.starts_with(&canonical_home),
@@ -5242,9 +5244,9 @@ mod tests {
             sub.display()
         );
         assert!(sub.ends_with(".cola"));
-        // Bare `~` resolves to home itself. normalize_directory canonicalizes,
-        // which can normalize the home spelling (\\?\ prefix on Windows), so
-        // compare against the canonicalized home.
+        // Bare `~` resolves to home itself. normalize_directory canonicalizes
+        // and returns the plain spelling (no Windows `\\?\` verbatim prefix), so
+        // compare against the plain canonical home.
         let home_only = normalize_directory("~");
         assert_eq!(home_only, canonical_home, "bare ~ must resolve to home");
     }
@@ -5265,11 +5267,11 @@ mod tests {
     fn normalize_directory_keeps_existing_absolute_path() {
         let cwd = std::env::current_dir().unwrap();
         let abs = normalize_directory(&cwd.to_string_lossy());
-        // normalize_directory canonicalizes the cwd; on Windows that adds a
-        // \\?\ verbatim prefix, so compare against the canonicalized form.
+        // normalize_directory canonicalizes the cwd and returns the plain
+        // spelling (no Windows `\\?\` verbatim prefix).
         assert_eq!(
             abs,
-            std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone()),
+            crate::paths::canonical_or_plain(&cwd),
             "an existing absolute path canonicalizes to itself"
         );
         // A nonexistent absolute path is preserved (caller reports it missing).

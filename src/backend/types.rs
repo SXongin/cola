@@ -42,7 +42,7 @@ pub struct SessionListInfo {
     pub id: String,
     #[serde(default)]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::paths::deserialize_plain_directory")]
     pub directory: String,
     #[serde(rename = "parentID", default)]
     pub parent_id: Option<String>,
@@ -380,7 +380,7 @@ pub struct SessionInfo {
     /// The session's current working directory (V1's top-level `directory`, V2's
     /// `location.directory`, Codex's thread `cwd`). Empty when the source carries
     /// none.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::paths::deserialize_plain_directory")]
     pub directory: String,
     /// The server-managed session title (what OpenChamber shows).
     #[serde(default)]
@@ -404,7 +404,7 @@ impl SessionInfo {
         SessionListInfo {
             id: self.id,
             title: self.title.unwrap_or_default(),
-            directory: self.directory,
+            directory: crate::paths::plain_display(&self.directory),
             parent_id: self.parent_id,
             agent: self.agent,
             model: self.model.map(|model| {

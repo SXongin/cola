@@ -1533,10 +1533,8 @@ fn setup_claim_anchors_a_relative_access_file_at_the_config_dir() {
     .unwrap();
     let paths = SetupPaths::new(config_path, home);
     let configured = config::access_file_path(&paths.config_path, &paths.home);
-    let config_access = std::fs::canonicalize(&config_dir)
-        .unwrap()
-        .join("state/access.json");
-    assert_eq!(configured, config_access);
+    let expected = crate::paths::canonical_or_plain(&config_dir).join("state/access.json");
+    assert_eq!(configured, expected);
     assert!(configured.is_absolute());
 
     let daemon_access = daemon_cwd.join("state/access.json");
@@ -1715,7 +1713,7 @@ fn setup_lock_aliases_dotdot_and_absolute_config_paths_to_one_lock() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("cola.toml");
     std::fs::write(&config_path, "[feishu]\napp_id = \"a\"\napp_secret = \"b\"\n").unwrap();
-    let absolute = std::fs::canonicalize(&config_path).unwrap();
+    let absolute = crate::paths::canonical_or_plain(&config_path);
     let nested = absolute.parent().unwrap().join("nested");
     std::fs::create_dir_all(&nested).unwrap();
     let dotdot_alias = nested.join("..").join("cola.toml");
@@ -1748,7 +1746,7 @@ fn setup_lock_aliases_dotdot_and_absolute_config_paths_to_one_lock() {
 #[test]
 fn setup_lock_aliases_missing_config_paths_through_their_parent() {
     let dir = tempfile::tempdir().unwrap();
-    let canonical_dir = std::fs::canonicalize(dir.path()).unwrap();
+    let canonical_dir = crate::paths::canonical_or_plain(dir.path());
     let absolute = canonical_dir.join("cola.toml");
     let alias = canonical_dir.join(".").join("cola.toml");
 
@@ -1785,7 +1783,7 @@ fn setup_lock_aliases_symlinked_config_paths_to_one_lock() {
         message.contains("另一个 `cola setup` 正在写入配置文件"),
         "{message}"
     );
-    let identity = std::fs::canonicalize(&real_path).unwrap();
+    let identity = crate::paths::canonical_or_plain(&real_path);
     assert!(setup_lock_path(&identity).exists());
     assert!(
         !setup_lock_path(&link_path).exists(),

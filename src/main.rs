@@ -15,6 +15,7 @@ mod feishu;
 mod git;
 mod logging;
 mod opencode;
+mod paths;
 mod preflight;
 mod process;
 mod review;
@@ -1314,7 +1315,7 @@ fn normalize_config_path(path: &std::path::Path, base: &std::path::Path) -> std:
     } else {
         base.join(path)
     };
-    std::fs::canonicalize(&absolute).unwrap_or(absolute)
+    crate::paths::canonical_or_plain(&absolute)
 }
 
 /// The observed daemon is proven to load a different config file: an
@@ -2231,9 +2232,7 @@ mod tests {
             "[feishu]\napp_id=\"a\"\napp_secret=\"s\"\n[bridge]\naccess_file=\"state/access.json\"\n",
         )
         .unwrap();
-        let config_access = std::fs::canonicalize(&config_dir)
-            .unwrap()
-            .join("state/access.json");
+        let config_access = crate::paths::canonical_or_plain(&config_dir).join("state/access.json");
         let mut config_list = crate::bridge::access::AccessList::load(&config_access);
         assert!(config_list.claim("ou_config_host").unwrap());
         let old_cli_access = old_cli_cwd.join("state/access.json");
@@ -2435,9 +2434,7 @@ mod tests {
             "[feishu]\napp_id=\"a\"\napp_secret=\"s\"\n[bridge]\naccess_file=\"state/access.json\"\n",
         )
         .unwrap();
-        let config_access = std::fs::canonicalize(&config_dir)
-            .unwrap()
-            .join("state/access.json");
+        let config_access = crate::paths::canonical_or_plain(&config_dir).join("state/access.json");
         let daemon_access = daemon_cwd.join("state/access.json");
         let cli_access = cli_cwd.join("state/access.json");
         let mut config_list = crate::bridge::access::AccessList::load(&config_access);

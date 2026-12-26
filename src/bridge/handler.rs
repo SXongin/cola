@@ -903,7 +903,7 @@ pub(crate) fn row_path_for(
     is_file: bool,
 ) -> std::path::PathBuf {
     if is_file && entry_is_symlink(entry, &path) {
-        std::fs::canonicalize(&path).unwrap_or(path)
+        crate::paths::canonical_or_plain(&path)
     } else {
         path
     }
@@ -979,11 +979,11 @@ pub(crate) async fn build_dir_browse_card_for(
 /// when nothing on the path exists.
 fn resolve_browse_path(input: &str) -> Option<std::path::PathBuf> {
     let expanded = crate::bridge::command::expand_directory(input);
-    if let Ok(canonical) = std::fs::canonicalize(&expanded) {
+    if let Some(canonical) = crate::paths::canonical_plain(&expanded) {
         return Some(canonical);
     }
     let ancestor = nearest_existing_dir(&expanded)?;
-    let resolved = std::fs::canonicalize(&ancestor).ok()?;
+    let resolved = crate::paths::canonical_plain(&ancestor)?;
     let tail = expanded.strip_prefix(&ancestor).ok()?;
     Some(crate::bridge::command::lexical_normalize(&resolved.join(tail)))
 }
@@ -3202,8 +3202,8 @@ impl App {
                     // collision (ADR-0095 decision 3). Best-effort: the
                     // checkout is already made, and a failed notice must not
                     // fail materialisation.
-                    let collision = crate::git::plain_path(std::path::PathBuf::from(&created.path))
-                        != crate::git::plain_path(std::path::PathBuf::from(&intent.target));
+                    let collision = crate::paths::plain_path(std::path::PathBuf::from(&created.path))
+                        != crate::paths::plain_path(std::path::PathBuf::from(&intent.target));
                     let lead = if collision {
                         "目标目录已被占用，"
                     } else {

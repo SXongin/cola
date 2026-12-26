@@ -3591,8 +3591,8 @@ async fn a_followed_move_repoints_the_live_card_footer() {
         repo.path(),
         &["worktree", "add", "-b", "wt/moved", ".worktrees/moved"],
     );
-    let old = crate::git::plain_path(std::fs::canonicalize(repo.path()).unwrap());
-    let new = crate::git::plain_path(std::fs::canonicalize(repo.path().join(".worktrees/moved")).unwrap());
+    let old = crate::paths::canonical_or_plain(repo.path());
+    let new = crate::paths::canonical_or_plain(&repo.path().join(".worktrees/moved"));
 
     let mut mock = MockBackend::new(realistic_parts());
     mock.with_session_directory("ses_moved_card", &new.to_string_lossy());
@@ -3661,10 +3661,10 @@ async fn a_followed_move_to_a_plain_directory_clears_the_old_git_state() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
     let repo = git_repo();
-    let old = crate::git::plain_path(std::fs::canonicalize(repo.path()).unwrap());
+    let old = crate::paths::canonical_or_plain(repo.path());
     // A real directory with no repository in it.
     let plain = tempfile::tempdir().unwrap();
-    let new = crate::git::plain_path(std::fs::canonicalize(plain.path()).unwrap());
+    let new = crate::paths::canonical_or_plain(plain.path());
     assert_ne!(old, new);
 
     let mut mock = MockBackend::new(realistic_parts());
@@ -3724,7 +3724,7 @@ async fn a_followed_move_to_a_vanished_target_still_moves_the_card() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
     let repo = git_repo();
-    let old = crate::git::plain_path(std::fs::canonicalize(repo.path()).unwrap());
+    let old = crate::paths::canonical_or_plain(repo.path());
     // The target exists in the session list but not on disk: removed between
     // that read and the follow.
     let parent = tempfile::tempdir().unwrap();

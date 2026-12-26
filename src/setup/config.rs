@@ -1803,7 +1803,7 @@ fn replace_target(path: &Path) -> PathBuf {
 /// parent (or nearest existing ancestor) and re-attaches the remaining path.
 fn canonical_config_target(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
-        return canonical;
+        return crate::paths::plain_path(canonical);
     }
     let absolute = lexical_absolute(path);
     canonicalize_with_missing_tail(&absolute)
@@ -1838,11 +1838,15 @@ fn canonicalize_with_missing_tail(path: &Path) -> PathBuf {
     let mut missing = Vec::new();
     let mut current = path;
     loop {
+        // Append the missing tail to the still-verbatim canonical ancestor,
+        // then normalize the whole path: a missing component such as `folder.`
+        // must keep the verbatim spelling rather than becoming a reinterpreted
+        // Win32 path.
         if let Ok(mut canonical) = std::fs::canonicalize(current) {
             for part in missing.iter().rev() {
                 canonical.push(part);
             }
-            return canonical;
+            return crate::paths::plain_path(canonical);
         }
         let Some(name) = current.file_name() else {
             return path.to_path_buf();

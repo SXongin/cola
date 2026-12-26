@@ -65,7 +65,7 @@ pub(crate) fn resolve_access_file_path(
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(parent)
     };
-    let directory = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+    let directory = crate::paths::canonical_or_plain(&absolute);
     directory.join(configured)
 }
 
@@ -1256,9 +1256,7 @@ mod tests {
 
         let cfg = load(&path).unwrap();
 
-        let expected = std::fs::canonicalize(&config_dir)
-            .unwrap()
-            .join("state/access.json");
+        let expected = crate::paths::canonical_or_plain(&config_dir).join("state/access.json");
         assert_eq!(cfg.bridge.access_file, expected);
         assert!(cfg.bridge.access_file.is_absolute());
     }

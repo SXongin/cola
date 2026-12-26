@@ -3930,7 +3930,7 @@ impl Backend for CodexClient {
         Ok(SessionInfo {
             id: thread.id,
             parent_id: thread.parent_thread_id,
-            directory: thread.cwd,
+            directory: crate::paths::plain_display(&thread.cwd),
             title,
             agent: None,
             model,

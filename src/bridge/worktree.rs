@@ -251,7 +251,7 @@ pub(crate) async fn intent(
 /// The planned checkout path. Both the declaration and the adjuster use this
 /// one expression, so their target cannot drift.
 fn target_for(root: &std::path::Path, slug: &str) -> String {
-    crate::git::plain_path(root.join(slug))
+    crate::paths::plain_path(root.join(slug))
         .to_string_lossy()
         .to_string()
 }

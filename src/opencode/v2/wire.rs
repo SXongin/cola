@@ -128,7 +128,7 @@ impl RawSessionInfo {
             title: self.title.unwrap_or_default(),
             directory: self
                 .location
-                .map(|location| location.directory)
+                .map(|location| crate::paths::plain_display(&location.directory))
                 .unwrap_or_default(),
             parent_id: self.parent_id,
             agent: self.agent,
@@ -145,7 +145,7 @@ impl RawSessionInfo {
             parent_id: self.parent_id,
             directory: self
                 .location
-                .map(|location| location.directory)
+                .map(|location| crate::paths::plain_display(&location.directory))
                 .unwrap_or_default(),
             title: self.title,
             agent: self.agent,
