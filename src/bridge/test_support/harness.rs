@@ -6,8 +6,19 @@ pub(crate) async fn build_app(
     cfg: crate::config::Config,
     backend: MockBackend,
 ) -> (Arc<App>, Arc<RecordingPlatform>) {
+    build_app_with_config_path(cfg, std::path::PathBuf::from("cola.toml"), backend).await
+}
+
+/// [`build_app`] with the exact config-file path the daemon resolved: the seam
+/// for `/client` tests that read and rewrite a real temporary `cola.toml`.
+pub(crate) async fn build_app_with_config_path(
+    cfg: crate::config::Config,
+    config_path: std::path::PathBuf,
+    backend: MockBackend,
+) -> (Arc<App>, Arc<RecordingPlatform>) {
     let platform = Arc::new(RecordingPlatform::new());
-    let app = Arc::new(App::new(cfg, Arc::new(backend), platform.clone()).unwrap());
+    let app =
+        Arc::new(App::new_with_config_path(cfg, config_path, Arc::new(backend), platform.clone()).unwrap());
     // The Completion Notice's repaint delay (#650) is a production timing
     // constant, like the cadences `scripted_app_with` injects: the tests that pin
     // it store their own value, and every other notice test runs without the

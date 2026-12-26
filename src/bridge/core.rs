@@ -67,6 +67,14 @@ pub struct SharedCore {
     /// the Session sidecars, the Terminal Run Records, the Terminal Log root,
     /// the pid record and the restart notice — is read from here.
     pub layout: crate::state::StateLayout,
+    /// The exact config-file path resolved at daemon startup (`--config`,
+    /// working-directory `cola.toml`, or the home fallback), threaded from the
+    /// composition root so command and card surfaces never guess it.
+    pub config_path: std::path::PathBuf,
+    /// The active Agent Client id this process booted with (ADR-0090 §5).
+    pub active_client_id: String,
+    /// The active Agent Client kind this process booted with.
+    pub active_client_kind: crate::config::ClientKind,
     /// session_id → the session's one live card (accumulator + card id chain).
     /// [`crate::bridge::handles::card_map::CardMap`]'s private map is the raw
     /// state; the per-session and whole-map doors are its accessors (ticket
@@ -361,10 +369,24 @@ fn request_flows(
     )
 }
 
+fn boot_notice_rules(
+    cfg: &crate::config::Config,
+    long_task_notice_ms: &Arc<std::sync::atomic::AtomicU64>,
+    completion_notice_delay_ms: &Arc<std::sync::atomic::AtomicU64>,
+) -> crate::bridge::handles::NoticeRules {
+    crate::bridge::handles::NoticeRules::new(
+        cfg.bridge.group_completion_notice,
+        cfg.bridge.long_task_notice,
+        Arc::clone(long_task_notice_ms),
+        Arc::clone(completion_notice_delay_ms),
+    )
+}
+
 impl SharedCore {
     pub fn new(
         cfg: &crate::config::Config,
         layout: crate::state::StateLayout,
+        config_path: std::path::PathBuf,
         client: Arc<dyn crate::backend::Backend>,
         feishu: Arc<dyn feishu::Platform>,
     ) -> anyhow::Result<Self> {
@@ -414,12 +436,7 @@ impl SharedCore {
         let tasks = client.tasks().clone();
         tasks.attach_chains(Arc::clone(&chains));
         // The notice rules the external flow's settle path reads.
-        let notice_rules = crate::bridge::handles::NoticeRules::new(
-            cfg.bridge.group_completion_notice,
-            cfg.bridge.long_task_notice,
-            Arc::clone(&long_task_notice_ms),
-            Arc::clone(&completion_notice_delay_ms),
-        );
+        let notice_rules = boot_notice_rules(cfg, &long_task_notice_ms, &completion_notice_delay_ms);
         let (permission, question) = request_flows(&surfaces);
         Ok(Self {
             sessions: Arc::new(Mutex::new(session_store)),
@@ -515,6 +532,9 @@ impl SharedCore {
                 crate::bridge::viewer::MAX_CONCURRENT_VIEWER_FS_READS,
             )),
             layout,
+            config_path,
+            active_client_id: active.id.clone(),
+            active_client_kind: active.kind,
         })
     }
 
@@ -563,6 +583,9 @@ impl SharedCore {
     pub(crate) fn command_handles(&self) -> crate::bridge::handles::CommandHandles {
         crate::bridge::handles::CommandHandles {
             flow: self.flow_handles(),
+            config_path: self.config_path.clone(),
+            active_client_id: self.active_client_id.clone(),
+            active_client_kind: self.active_client_kind,
             question: Arc::clone(&self.question),
             config: self.turn_config(),
             external: Arc::clone(&self.external),

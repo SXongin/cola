@@ -4061,6 +4061,212 @@ generation = "v2"
     }
 
     #[tokio::test]
+    async fn target_preflight_reports_the_target_client_and_accepts_a_non_blocking_warning() {
+        let cfg: Config = toml::from_str(
+            r#"
+[feishu]
+app_id = "a"
+app_secret = "b"
+
+[opencode]
+url = "http://localhost:1111"
+
+[clients.ada]
+kind = "opencode"
+url = "http://localhost:2222"
+start_server = "auto"
+
+[bridge]
+default_client = "ada"
+"#,
+        )
+        .unwrap();
+        let mut mock = crate::bridge::test_support::MockBackend::new(Vec::new());
+        mock.attachment = Some(crate::backend::lifecycle::AttachmentStatus {
+            url: "http://localhost:2222".into(),
+            pid: 5,
+            generation: Some("v2".into()),
+            evidence: String::new(),
+            other_servers: vec![crate::backend::lifecycle::OtherServer {
+                url: "http://localhost:4096".into(),
+                pid: 7,
+            }],
+        });
+
+        let report = crate::preflight::preflight_for_target(&cfg, "ada", Some(&mock), false, false).await;
+
+        assert!(report.ready, "warnings do not block readiness: {report:?}");
+        assert_eq!(report.active_client.as_deref(), Some("ada"));
+        let active = report
+            .checks
+            .iter()
+            .find(|check| check.label == "Agent 客户端")
+            .expect("the active-client row");
+        assert_eq!(active.status, CheckStatus::Pass, "{active:?}");
+        assert!(active.detail.contains("ada"), "{}", active.detail);
+        let multiple = report
+            .checks
+            .iter()
+            .find(|check| check.label == "多个默认存储服务器")
+            .expect("the warning row");
+        assert_eq!(multiple.status, CheckStatus::Warn, "{multiple:?}");
+        let ada = report.clients.iter().find(|client| client.id == "ada").unwrap();
+        assert!(ada.active, "{:?}", report.clients);
+        let default = report
+            .clients
+            .iter()
+            .find(|client| client.id == "default")
+            .unwrap();
+        assert!(!default.active, "{:?}", report.clients);
+        assert!(
+            report.checks.iter().all(|check| check.label != "Codex 安装画像"),
+            "target preflight omits the top-level installation row: {:?}",
+            report.checks
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn target_preflight_allows_a_startable_absent_codex_target_as_a_hint() {
+        let cfg: Config = toml::from_str(
+            r#"
+[feishu]
+app_id = "a"
+app_secret = "b"
+
+[clients.ada]
+kind = "codex"
+start_server = "auto"
+
+[bridge]
+default_client = "ada"
+"#,
+        )
+        .unwrap();
+        let mut mock = crate::bridge::test_support::MockBackend::new(Vec::new());
+        mock.client_report = Some(codex_report(ClientState::Absent, Vec::new()));
+
+        let report = crate::preflight::preflight_for_target(&cfg, "ada", Some(&mock), false, false).await;
+
+        assert!(report.ready, "a startable absent service is a hint: {report:?}");
+        assert_eq!(report.active_client.as_deref(), Some("ada"));
+        let daemon = report
+            .checks
+            .iter()
+            .find(|check| check.label == "Codex daemon")
+            .expect("the daemon row");
+        assert_eq!(daemon.status, CheckStatus::Warn, "{daemon:?}");
+        assert!(daemon.detail.contains("提示"), "{}", daemon.detail);
+        let connection = report
+            .checks
+            .iter()
+            .find(|check| check.label == "Codex 连接")
+            .expect("the connection row");
+        assert_eq!(connection.status, CheckStatus::Warn, "{connection:?}");
+        assert!(
+            report
+                .checks
+                .iter()
+                .all(|check| check.status != CheckStatus::Fail),
+            "{report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn target_preflight_surfaces_a_failed_target_check_with_label_and_detail() {
+        let cfg: Config = toml::from_str(
+            r#"
+[feishu]
+app_id = "a"
+app_secret = "b"
+
+[clients.ada]
+kind = "opencode"
+
+[bridge]
+default_client = "ada"
+"#,
+        )
+        .unwrap();
+        let mut mock = crate::bridge::test_support::MockBackend::new(Vec::new());
+        mock.attachment_error = Some("process table unavailable".into());
+
+        let report = crate::preflight::preflight_for_target(&cfg, "ada", Some(&mock), false, false).await;
+
+        assert!(!report.ready, "a failed check must refuse: {report:?}");
+        assert_eq!(report.active_client.as_deref(), Some("ada"));
+        let server = report
+            .checks
+            .iter()
+            .find(|check| check.label == "共享 OpenCode 服务器")
+            .expect("the failing row");
+        assert_eq!(server.status, CheckStatus::Fail, "{server:?}");
+        assert!(
+            server.detail.contains("process table unavailable"),
+            "the failure detail is available for replies: {}",
+            server.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn target_preflight_refuses_an_unknown_or_mismatched_target() {
+        let unknown: Config = toml::from_str(
+            r#"
+[feishu]
+app_id = "a"
+app_secret = "b"
+
+[bridge]
+default_client = "ghost"
+"#,
+        )
+        .unwrap();
+        let report = crate::preflight::preflight_for_target(&unknown, "ghost", None, false, false).await;
+        assert!(!report.ready, "{report:?}");
+        assert_eq!(report.active_client.as_deref(), Some("ghost"));
+        let active = report
+            .checks
+            .iter()
+            .find(|check| check.label == "Agent 客户端")
+            .expect("the active-client row");
+        assert_eq!(active.status, CheckStatus::Fail, "{active:?}");
+        assert!(
+            active.detail.contains("bridge.default_client"),
+            "{}",
+            active.detail
+        );
+
+        let cfg: Config = toml::from_str(
+            r#"
+[feishu]
+app_id = "a"
+app_secret = "b"
+
+[clients.ada]
+kind = "opencode"
+
+[bridge]
+default_client = "ada"
+"#,
+        )
+        .unwrap();
+        let report = crate::preflight::preflight_for_target(&cfg, "bob", None, false, false).await;
+        assert!(!report.ready, "{report:?}");
+        assert_eq!(report.active_client.as_deref(), Some("bob"));
+        let active = report
+            .checks
+            .iter()
+            .find(|check| check.label == "Agent 客户端")
+            .expect("the active-client row");
+        assert_eq!(active.status, CheckStatus::Fail, "{active:?}");
+        assert!(
+            active.detail.contains("ada") && active.detail.contains("bob"),
+            "the mismatch names both the candidate and target: {}",
+            active.detail
+        );
+    }
+
+    #[tokio::test]
     async fn local_preflight_fails_a_broken_active_client_with_a_config_validate_pointer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cola.toml");

@@ -552,7 +552,14 @@ mod tests {
         let layout = crate::state::StateLayout::from_config(&cfg);
         let platform = Arc::new(RecordingPlatform::new());
         let core = Arc::new(
-            SharedCore::new(&cfg, layout, Arc::new(MockBackend::new(Vec::new())), platform).unwrap(),
+            SharedCore::new(
+                &cfg,
+                layout,
+                std::path::PathBuf::from("cola.toml"),
+                Arc::new(MockBackend::new(Vec::new())),
+                platform,
+            )
+            .unwrap(),
         );
 
         assert!(
@@ -697,7 +704,16 @@ mod tests {
         let platform = Arc::new(RecordingPlatform::new());
         let backend = Arc::new(MockBackend::new(Vec::new()));
         let calls = Arc::clone(&backend.ensure_attached_calls);
-        let core = Arc::new(SharedCore::new(&cfg, layout, backend, platform).unwrap());
+        let core = Arc::new(
+            SharedCore::new(
+                &cfg,
+                layout,
+                std::path::PathBuf::from("cola.toml"),
+                backend,
+                platform,
+            )
+            .unwrap(),
+        );
         let handles = core.flow_handles();
         let cadence = std::sync::atomic::AtomicU64::new(1);
         let mut poll = reconnect_loop(&cadence);
@@ -758,7 +774,16 @@ mod tests {
         let cfg = test_config(&dir.path().join("sessions.json"));
         let layout = crate::state::StateLayout::from_config(&cfg);
         let platform = Arc::new(RecordingPlatform::new());
-        Arc::new(SharedCore::new(&cfg, layout, Arc::new(backend), platform).unwrap())
+        Arc::new(
+            SharedCore::new(
+                &cfg,
+                layout,
+                std::path::PathBuf::from("cola.toml"),
+                Arc::new(backend),
+                platform,
+            )
+            .unwrap(),
+        )
     }
 
     #[tokio::test]

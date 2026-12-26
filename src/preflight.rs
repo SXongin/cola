@@ -240,10 +240,59 @@ pub(crate) async fn local_preflight(
         let detail = state.load_error().unwrap_or_else(|| "未找到配置文件".to_string());
         return PreflightReport::new(None, Vec::new(), vec![broken_client_check(detail)]);
     };
+    preflight_config(cfg, None, client, check_turn, include_turn_row, true).await
+}
+
+/// The shared read-only Startup-viability Preflight for an explicit target
+/// Agent Client from a candidate `Config` (ADR-0145). The composition root
+/// supplies `client`, the target's read-only probe; this evaluator never
+/// names a concrete adapter. `active_client` reports the target id, and a
+/// mismatch between the candidate's active client and `target_id` is a failed
+/// check. The top-level installation-profile row remains a `setup`/`doctor`
+/// addition.
+#[allow(dead_code)] // consumed by the `/client` switch (#1555)
+pub(crate) async fn preflight_for_target(
+    cfg: &config::Config,
+    target_id: &str,
+    client: Option<&dyn Backend>,
+    check_turn: bool,
+    include_turn_row: bool,
+) -> PreflightReport {
+    preflight_config(cfg, Some(target_id), client, check_turn, include_turn_row, false).await
+}
+
+async fn preflight_config(
+    cfg: &config::Config,
+    target_id: Option<&str>,
+    client: Option<&dyn Backend>,
+    check_turn: bool,
+    include_turn_row: bool,
+    include_installation: bool,
+) -> PreflightReport {
     let (selected, clients) = configured_clients(cfg);
     match cfg.active_client() {
-        Err(error) => PreflightReport::new(selected, clients, vec![broken_client_check(error.to_string())]),
+        Err(error) => {
+            let active_client = target_id.map(str::to_string).or(selected);
+            PreflightReport::new(
+                active_client,
+                clients,
+                vec![broken_client_check(error.to_string())],
+            )
+        }
         Ok(active) => {
+            if let Some(target) = target_id
+                && active.id != target
+            {
+                return PreflightReport::new(
+                    Some(target.to_string()),
+                    clients,
+                    vec![broken_client_check(format!(
+                        "候选配置的活动客户端为 `{}`（kind = {}），不是请求的目标 Agent 客户端 `{target}`",
+                        active.id,
+                        active.kind.as_str()
+                    ))],
+                );
+            }
             let mut checks = vec![Check::pass(
                 "Agent 客户端",
                 format!("{} (kind = {})", active.id, active.kind.as_str()),
@@ -254,12 +303,17 @@ pub(crate) async fn local_preflight(
             checks.extend(
                 client_branch_checks(&active, client, check_turn, include_turn_row, preconditions).await,
             );
-            if matches!(active.kind, config::ClientKind::Codex)
+            if include_installation
+                && matches!(active.kind, config::ClientKind::Codex)
                 && let Some(check) = codex_installation_check().await
             {
                 checks.push(check);
             }
-            PreflightReport::new(Some(active.id.clone()), clients, checks)
+            let active_client = Some(match target_id {
+                Some(target) => target.to_string(),
+                None => active.id,
+            });
+            PreflightReport::new(active_client, clients, checks)
         }
     }
 }
