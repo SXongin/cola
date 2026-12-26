@@ -11,10 +11,10 @@ use super::tool_render::json_escaped_len;
 /// The most options one question renders as buttons when the card has room.
 const MAX_OPTIONS_PER_QUESTION: usize = 12;
 
-/// The most questions one card renders. The form, its headings and the folded
-/// panels share Feishu's 200-component limit with the option buttons, so a
-/// pathological multi-question form is truncated with a note (#1280).
-const MAX_RENDERED_QUESTIONS: usize = 8;
+/// The most questions one page of a question card renders. A longer form pages
+/// through its questions inside the same block/card, so every question stays
+/// reachable without blowing Feishu's 200-component limit (#1428, #1280).
+const MAX_QUESTIONS_PER_PAGE: usize = 8;
 
 /// The most option buttons one card renders across every question. Feishu
 /// rejects a card over 200 components, and every button costs a button plus its
@@ -986,6 +986,7 @@ fn question_elements_with(
         // the panels (the legal direction) and the switch button—a submit—lives
         // inside the folded panel's body.
         let current = open_index(questions.len(), done, open);
+        let page = question_page(questions.len(), done, open);
         // The only DIRECT form submit a question block can carry is the open
         // question's typed box (or its numeric field). A folded question's
         // switch is a submit only while that box exists, because its job is to
@@ -994,12 +995,12 @@ fn question_elements_with(
         // panel never makes a form legal on its own (#1294, live 230099).
         let open_typed = current.is_some_and(|index| questions.get(index).is_some_and(renders_typed_input));
         let mut form: Vec<serde_json::Value> = Vec::new();
-        // One budget for the whole card: the headings and panels of every
+        // One budget for the whole page: the headings and panels of every
         // question share the 200-component limit with the option buttons, so a
         // request cannot buy more buttons by asking more questions (#1280).
         let mut option_budget = MAX_RENDERED_OPTION_BUTTONS;
-        let rendered_questions = questions.len().min(MAX_RENDERED_QUESTIONS);
-        for (i, q) in questions.iter().take(rendered_questions).enumerate() {
+        for i in page.start..page.end {
+            let q = &questions[i];
             let multi = q.is_multi();
             let finalized = is_done(i);
             let block_start = form.len();
@@ -1203,15 +1204,17 @@ fn question_elements_with(
             }
         }
 
-        if questions.len() > rendered_questions {
-            form.push(json!({
-                "tag": "markdown",
-                "content": md.clean(&format!(
-                    "⚠️ 表单过长，只显示前 {rendered_questions} 题；完整的 {} 题请在终端客户端作答。",
-                    questions.len()
-                )),
-            }));
-        }
+        push_question_pager(
+            &mut form,
+            &mut *md,
+            request_id,
+            session_id,
+            questions.len(),
+            done,
+            page,
+            current,
+            open_typed,
+        );
 
         // Submit appears only when something is picked while questions remain
         // open ("跳过剩余"). A multi-select question is finalized by its own
@@ -1350,6 +1353,115 @@ pub(crate) fn open_index(n: usize, done: &[bool], chosen: usize) -> Option<usize
     (0..n).find(|i| !is_done(*i))
 }
 
+/// One rendered page of a multi-question form (#1428).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QuestionPage {
+    page: usize,
+    start: usize,
+    end: usize,
+    total_pages: usize,
+}
+
+/// The open question's page (or page 1 when all are answered), derived from
+/// the same `open_index` predicate the typed-answer freeze uses.
+fn question_page(questions_len: usize, done: &[bool], chosen: usize) -> QuestionPage {
+    let total_pages = questions_len.div_ceil(MAX_QUESTIONS_PER_PAGE).max(1);
+    let page = open_index(questions_len, done, chosen)
+        .map(|index| index / MAX_QUESTIONS_PER_PAGE)
+        .unwrap_or(0)
+        .min(total_pages - 1);
+    let start = page * MAX_QUESTIONS_PER_PAGE;
+    let end = (start + MAX_QUESTIONS_PER_PAGE).min(questions_len);
+    QuestionPage {
+        page,
+        start,
+        end,
+        total_pages,
+    }
+}
+
+/// The first unanswered question on a page's range, if any. A page whose
+/// questions are all finalized has no open question and no page-switch target.
+fn first_unanswered_on_page(questions_len: usize, done: &[bool], page: usize) -> Option<usize> {
+    let start = page * MAX_QUESTIONS_PER_PAGE;
+    let end = (start + MAX_QUESTIONS_PER_PAGE).min(questions_len);
+    (start..end).find(|i| !done.get(*i).copied().unwrap_or(false))
+}
+
+/// First unanswered question on the nearest page in that direction, skipping
+/// fully answered pages; `None` at the boundary.
+fn adjacent_unanswered_question(
+    questions_len: usize,
+    done: &[bool],
+    page: QuestionPage,
+    forward: bool,
+) -> Option<usize> {
+    let mut cursor = page.page;
+    loop {
+        if forward {
+            cursor += 1;
+            if cursor >= page.total_pages {
+                return None;
+            }
+        } else {
+            if cursor == 0 {
+                return None;
+            }
+            cursor -= 1;
+        }
+        if let Some(index) = first_unanswered_on_page(questions_len, done, cursor) {
+            return Some(index);
+        }
+    }
+}
+
+/// Page indicator plus previous/next turns to the first unanswered question on
+/// the nearest page. A turn is a form submit while the open question has a
+/// typed box, so the draft rides along; boundary turns disable (ADR-0052).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pager needs form, routing and page #1428"
+)]
+fn push_question_pager(
+    form: &mut Vec<serde_json::Value>,
+    md: &mut super::sanitize::CardMarkdown,
+    request_id: &str,
+    session_id: &str,
+    questions_len: usize,
+    done: &[bool],
+    page: QuestionPage,
+    current: Option<usize>,
+    open_typed: bool,
+) {
+    if page.total_pages <= 1 {
+        return;
+    }
+    form.push(json!({
+        "tag": "markdown",
+        "content": md.clean(&format!(
+            "第 {}/{} 页 · 共 {} 题",
+            page.page + 1,
+            page.total_pages,
+            questions_len
+        )),
+    }));
+    let from = current.unwrap_or(0);
+    let previous = adjacent_unanswered_question(questions_len, done, page, false);
+    let next = adjacent_unanswered_question(questions_len, done, page, true);
+    for (label, target) in [("上一页", previous), ("下一页", next)] {
+        let button = match target {
+            Some(index) => switch_button_with_label(label, request_id, session_id, index, from, open_typed),
+            None => json!({
+                "tag": "button",
+                "text": { "tag": "plain_text", "content": label },
+                "type": "default",
+                "disabled": true,
+            }),
+        };
+        form.push(button);
+    }
+}
+
 /// The unsubmitted text recorded for question `index`, or an empty seed.
 fn draft_of(drafts: &[String], index: usize) -> &str {
     drafts.get(index).map(String::as_str).unwrap_or("")
@@ -1371,9 +1483,22 @@ fn switch_button(
     from: usize,
     submit: bool,
 ) -> serde_json::Value {
+    switch_button_with_label("▸ 作答这道题", request_id, session_id, index, from, submit)
+}
+
+/// One question-opening control (a folded-question switch or a pager turn):
+/// the same `open` action and routing payload, differing only in label.
+fn switch_button_with_label(
+    label: &str,
+    request_id: &str,
+    session_id: &str,
+    index: usize,
+    from: usize,
+    submit: bool,
+) -> serde_json::Value {
     let mut button = json!({
         "tag": "button",
-        "text": { "tag": "plain_text", "content": "▸ 作答这道题" },
+        "text": { "tag": "plain_text", "content": label },
         "type": "default",
         "value": {
             "action": "question",
@@ -2160,8 +2285,165 @@ mod tests {
             text.contains("终端客户端"),
             "the host-client pointer is named: {text}"
         );
-        assert!(text.contains("表单过长"), "the question cap is named: {text}");
-        assert!(!text.contains("Q16"), "the question tail is not rendered: {text}");
+        assert!(
+            text.contains("第 1/3 页 · 共 17 题"),
+            "the page indicator replaces the truncation note: {text}"
+        );
+        assert!(
+            !text.contains("表单过长"),
+            "the form is paged, not truncated: {text}"
+        );
+        assert!(
+            !text.contains("Q16"),
+            "the question tail is on another page: {text}"
+        );
+    }
+
+    /// #1428: a request past the 8-question page size pages inside the same
+    /// card. Page 1 renders questions 1–8 with a pager whose next turn opens
+    /// question 9; a typed open question turns the page via a form submit so
+    /// its draft rides along.
+    #[test]
+    fn a_long_form_pages_questions_in_the_same_card() {
+        let questions: Vec<_> = (1..=17).map(string_question).collect();
+        let n = questions.len();
+        let first = build_question_card(
+            "",
+            "que_pages",
+            "ses_1",
+            &questions,
+            "/tmp/proj",
+            &vec![None; n],
+            &vec![false; n],
+            0,
+            &[],
+        );
+        let text = first.to_string();
+        assert!(text.contains("第 1/3 页 · 共 17 题"), "page 1 indicator: {text}");
+        assert!(text.contains("**8. h8**"), "page 1 reaches question 8: {text}");
+        assert!(!text.contains("**9. h9**"), "question 9 is on page 2: {text}");
+        let elements = form_elements(&first);
+        let prev = elements
+            .iter()
+            .find(|e| e["tag"] == "button" && e["text"]["content"] == "上一页")
+            .expect("page 1 keeps a previous turn");
+        assert_eq!(prev["disabled"], json!(true), "no page before page 1: {prev}");
+        let next = elements
+            .iter()
+            .find(|e| e["tag"] == "button" && e["text"]["content"] == "下一页")
+            .expect("page 1 offers the next page");
+        assert_eq!(next["value"]["reply"], "open");
+        assert_eq!(next["value"]["question_index"], 8);
+        assert_eq!(next["value"]["from_index"], 0);
+        assert_eq!(
+            next["form_action_type"], "submit",
+            "a typed open question rides the page turn: {next}"
+        );
+        assert_eq!(
+            next["name"], "open|que_pages|ses_1|8|0",
+            "the page turn routes like a switch: {next}"
+        );
+
+        let second = build_question_card(
+            "",
+            "que_pages",
+            "ses_1",
+            &questions,
+            "/tmp/proj",
+            &vec![None; n],
+            &vec![false; n],
+            8,
+            &[],
+        );
+        let text = second.to_string();
+        assert!(text.contains("第 2/3 页 · 共 17 题"), "page 2 indicator: {text}");
+        assert!(text.contains("**9. h9**"), "page 2 starts at question 9: {text}");
+        assert!(text.contains("**16. h16**"), "page 2 ends at question 16: {text}");
+        assert!(!text.contains("**1. h1**"), "page 1 is off the card: {text}");
+        let elements = form_elements(&second);
+        let prev = elements
+            .iter()
+            .find(|e| e["tag"] == "button" && e["text"]["content"] == "上一页")
+            .expect("page 2 offers the previous page");
+        assert_eq!(prev["value"]["question_index"], 0);
+        assert_eq!(prev["name"], "open|que_pages|ses_1|0|8");
+        let next = elements
+            .iter()
+            .find(|e| e["tag"] == "button" && e["text"]["content"] == "下一页")
+            .expect("page 2 offers the next page");
+        assert_eq!(next["value"]["question_index"], 16);
+        assert_eq!(next["name"], "open|que_pages|ses_1|16|8");
+    }
+
+    /// A fully answered page in the middle cannot dead-end navigation: the
+    /// page turn targets the next page that still has an unanswered question.
+    #[test]
+    fn a_page_turn_skips_fully_answered_pages() {
+        let questions: Vec<_> = (1..=17).map(string_question).collect();
+        let n = questions.len();
+        let mut done = vec![false; n];
+        for flag in done.iter_mut().take(16).skip(8) {
+            *flag = true;
+        }
+        let card = build_question_card(
+            "",
+            "que_skip",
+            "ses_1",
+            &questions,
+            "/tmp/proj",
+            &vec![None; n],
+            &done,
+            0,
+            &[],
+        );
+        let next = form_elements(&card)
+            .iter()
+            .find(|e| e["tag"] == "button" && e["text"]["content"] == "下一页")
+            .expect("page 1 still offers the next page");
+        assert_eq!(
+            next["value"]["question_index"], 16,
+            "the fully answered middle page is skipped: {next}"
+        );
+    }
+
+    /// A page turn over an open question with no typed box is an ordinary
+    /// action (not a submit), so a submit-less card stays unwrapped (#1294).
+    #[test]
+    fn a_page_turn_without_a_typed_box_is_not_a_submit() {
+        let boolean = |n: usize| crate::backend::types::QuestionInfo {
+            question: format!("确认 {n}"),
+            header: format!("h{n}"),
+            kind: crate::backend::types::FormFieldKind::Boolean,
+            ..Default::default()
+        };
+        let questions: Vec<_> = (1..=9).map(boolean).collect();
+        let n = questions.len();
+        let card = build_question_card(
+            "",
+            "que_bool_pages",
+            "ses_1",
+            &questions,
+            "/tmp/proj",
+            &vec![None; n],
+            &vec![false; n],
+            0,
+            &[],
+        );
+        assert_eq!(
+            count_tag(&card, "form"),
+            0,
+            "no direct submit means no form wrapper: {card}"
+        );
+        let next = all_elements(&card)
+            .into_iter()
+            .find(|e| e["tag"] == "button" && e["text"]["content"] == "下一页")
+            .expect("page 1 offers the next page");
+        assert_eq!(next["value"]["reply"], "open");
+        assert_eq!(next["value"]["question_index"], 8);
+        assert!(
+            next.get("form_action_type").is_none(),
+            "a page turn with no box to carry does not submit: {next}"
+        );
     }
 
     #[test]

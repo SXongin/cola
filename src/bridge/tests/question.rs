@@ -2940,6 +2940,128 @@ async fn switching_questions_carries_the_typed_draft() {
     );
 }
 
+/// #1428: a request past the 8-question page size is answerable from Feishu
+/// across pages inside the same card. A page turn carries the typed draft and
+/// returns it; answering the first eight questions advances the card to page 2
+/// on its own, and the last answer submits all nine together.
+#[tokio::test]
+async fn a_nine_question_request_is_answerable_across_pages() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = Arc::new(MockBackend::new(realistic_parts()));
+    let app = Arc::new(App::new(cfg, backend.clone(), Arc::new(RecordingPlatform::new())).unwrap());
+    let typed = |n: usize| crate::backend::types::QuestionInfo {
+        question: format!("问题 {n}"),
+        header: format!("h{n}"),
+        options: vec![crate::backend::types::QuestionOption {
+            label: format!("/a{n}"),
+            ..Default::default()
+        }],
+        kind: crate::backend::types::FormFieldKind::String,
+        custom: None,
+        ..Default::default()
+    };
+    app.question
+        .remember_question(
+            &crate::backend::types::QuestionRequest {
+                id: "que_pages".into(),
+                session_id: "ses_1".into(),
+                questions: (1..=9).map(typed).collect(),
+                ..Default::default()
+            },
+            "/work",
+        )
+        .await;
+
+    let page_turn = |target: u64, from: u64, draft: &str| {
+        let payload = serde_json::json!({
+            "schema": "2.0",
+            "event": {
+                "action": {
+                    "tag": "button",
+                    "name": format!("open|que_pages|ses_1|{target}|{from}"),
+                    "form_value": { format!("custom_{from}"): draft },
+                }
+            }
+        });
+        crate::feishu::ws::extract_card_action_value(payload.to_string().as_bytes())
+            .expect("the page-turn submit decodes")
+    };
+
+    // Page 1 -> page 2: question 9 opens, question 1 leaves the card.
+    let turned = app
+        .host_action(page_turn(8, 0, "九题草稿"))
+        .await
+        .expect("a card");
+    assert_eq!(turned.toast.as_deref(), Some("已切到第 9 题"));
+    let card = turned.card.expect("a repainted card");
+    let text = card_text(&card);
+    assert!(text.contains("第 2/2 页 · 共 9 题"), "page 2 indicator: {text}");
+    assert!(text.contains("**9. h9**"), "question 9 is visible: {text}");
+    assert!(!text.contains("**1. h1**"), "question 1 is on page 1: {text}");
+    assert_eq!(card_inputs(&card)[0]["name"], "custom_8");
+    assert!(
+        backend.reply_question_calls.lock().await.is_empty(),
+        "turning a page must not answer anything"
+    );
+
+    // A stale turn from the old page is refused without repainting the open box.
+    let stale = app.host_action(page_turn(8, 0, "过期")).await.expect("an ack");
+    assert_eq!(stale.toast.as_deref(), Some("已按最新的选择更新"));
+    assert!(
+        stale.card.is_none(),
+        "a stale page turn must not repaint the open box"
+    );
+
+    // Page 2 -> page 1 brings question 1's draft back.
+    let back = app.host_action(page_turn(0, 8, "")).await.expect("a card");
+    let card = back.card.expect("a repainted card");
+    let inputs = card_inputs(&card);
+    assert_eq!(inputs[0]["name"], "custom_0");
+    assert_eq!(
+        inputs[0]["default_value"], "九题草稿",
+        "the page turn preserved the draft: {}",
+        card
+    );
+
+    // Answer questions 1..8; after the eighth, the card advances to page 2.
+    let answer = |index: u64| {
+        serde_json::json!({
+            "action": "question",
+            "reply": "answer",
+            "request_id": "que_pages",
+            "session_id": "ses_1",
+            "directory": "/work",
+            "question_index": index,
+            "answer": format!("/a{}", index + 1),
+        })
+    };
+    for index in 0..8u64 {
+        let result = app.host_action(answer(index)).await.expect("an ack");
+        assert!(
+            backend.reply_question_calls.lock().await.is_empty(),
+            "questions remain open after {index}"
+        );
+        if index == 7 {
+            let card = result.card.expect("the eighth answer repaints");
+            let text = card_text(&card);
+            assert!(text.contains("第 2/2 页 · 共 9 题"), "advanced to page 2: {text}");
+            assert!(text.contains("**9. h9**"), "question 9 is open: {text}");
+            assert_eq!(card_inputs(&card)[0]["name"], "custom_8");
+        }
+    }
+
+    // The ninth answer submits every question's answer once.
+    let done = app.host_action(answer(8)).await.expect("the completion ack");
+    let text = card_text(done.card.as_ref().expect("a completion card"));
+    assert!(text.contains("已回答"), "the request completed: {text}");
+    let calls = backend.reply_question_calls.lock().await.clone();
+    assert_eq!(calls.len(), 1, "one reply for the whole request");
+    let expected: Vec<Vec<String>> = (1..=9).map(|n| vec![format!("/a{n}")]).collect();
+    assert_eq!(calls[0].1, expected, "all nine answers landed");
+}
+
 /// The same switch, but on the STREAMING card: the clicked card's ack is the
 /// repaint, and the block in the accumulator must carry the new open question
 /// and the drafts — otherwise the next render tick reverts the card.
