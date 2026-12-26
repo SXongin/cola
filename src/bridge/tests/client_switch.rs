@@ -1793,3 +1793,117 @@ async fn confirmation_progress_rides_ack_and_result_patch_waits_for_ack_budget()
     );
     assert_eq!(restart.calls(), 1);
 }
+
+/// Regression for #1556 review: the card-decision claim must distinguish the
+/// caller that inserts a decision from a concurrent caller that finds the same
+/// `Running` decision, so only one racing confirm can proceed.
+#[test]
+fn racing_card_decision_claim_has_one_winner() {
+    use crate::bridge::restart::{CardClaim, CardDecisions, Decided, claim_card_decision};
+    let decisions: CardDecisions = std::sync::Mutex::new(std::collections::HashMap::new());
+    let barrier = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let first = {
+            let decisions = &decisions;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                claim_card_decision(decisions, "om_race_claim", Decided::Running)
+            })
+        };
+        let second = {
+            let decisions = &decisions;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                claim_card_decision(decisions, "om_race_claim", Decided::Running)
+            })
+        };
+        vec![first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, CardClaim::Claimed(Decided::Running)))
+            .count(),
+        1,
+        "exactly one caller owns the action: {results:?}"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, CardClaim::Already(Decided::Running)))
+            .count(),
+        1,
+        "the racing loser sees the standing Running decision: {results:?}"
+    );
+}
+
+/// Regression for #1556 review: two confirm callbacks arriving concurrently on
+/// different worker threads cannot both spawn the switch; exactly one acks the
+/// progress card, writes/restarts once, and the duplicate acks the standing
+/// decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_confirm_callbacks_write_and_restart_once() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let expected = content.replace("default_client = \"ada\"", "default_client = \"bob\"");
+    let restart = ScriptedRestart::new();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&probe_calls);
+    let service = services(restart.clone(), move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Some(opencode_attached_probe())
+    });
+    let env = build_env(&content, None, service).await;
+    seed_two_pendings(&env.app).await;
+    seed_mapped_session(&env.app, "ses_keep").await;
+    let payload = serde_json::json!({
+        "action": "client_switch",
+        "op": "confirm",
+        "target_client": "bob",
+        "chat_id": "chat_1",
+        "thread_id": "chat_1",
+    });
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let app = Arc::clone(&env.app);
+        let payload = payload.clone();
+        let barrier = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            app.host_action_on_message(payload, "om_concurrent_confirm").await
+        }));
+    }
+    let mut progress = 0;
+    let mut already = 0;
+    for task in tasks {
+        let result = task.await.unwrap().expect("confirm callback answered");
+        let text = card_text(&result.card.expect("callback acks"));
+        if text.contains("正在切换到 Agent Client") {
+            progress += 1;
+        }
+        if text.contains("已经在重启或切换 Agent Client") {
+            already += 1;
+        }
+    }
+    assert_eq!(progress, 1, "exactly one confirm owns the action");
+    assert_eq!(already, 1, "the concurrent duplicate acks the standing decision");
+
+    wait_for_done(&env.app, "om_concurrent_confirm").await;
+    // Give any erroneously spawned loser time to act before asserting.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(restart.calls(), 1, "only one restart hook invocation");
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        1,
+        "only one target validation ran"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+    assert_eq!(saved_entry_ids(&env.sessions_path), vec!["ses_keep"]);
+    let notify = read_notify(&env.app);
+    assert_eq!(notify.kind, RestartKind::ClientSwitch);
+    assert_eq!(notify.target_client.as_deref(), Some("bob"));
+}
