@@ -8,7 +8,10 @@ use crate::bridge::handles::FlowHandles;
 use crate::bridge::pollers::{CardTarget, resolve_card_target};
 use crate::bridge::surfaces::{CompanionDelivery, CompanionLane, Surfaces};
 
-use super::kind::{PermissionOverflow, describe_permission, permission_overflow, permission_target};
+use super::kind::{
+    PermissionOverflow, describe_permission, describe_permission_details, permission_overflow,
+    permission_target,
+};
 use crate::feishu::card::tool_view::{PermissionView, permission_view};
 
 /// The exact content a companion carries and the digest covers.
@@ -112,6 +115,20 @@ pub(crate) fn describe_permission_for(
     match companion {
         Some(delivery) => describe_permission_summary(p, delivery),
         None => describe_permission(p),
+    }
+}
+
+/// The detail body a permission **card** renders below its summary and
+/// controls: a companion body (whose leading summary line the card strips
+/// separately) or the full description without the action/object line already
+/// shown in the one-line summary.
+pub(crate) fn describe_permission_card_body(
+    p: &crate::backend::types::PermissionRequest,
+    companion: Option<&CompanionDelivery>,
+) -> String {
+    match companion {
+        Some(delivery) => describe_permission_summary(p, delivery),
+        None => describe_permission_details(p),
     }
 }
 

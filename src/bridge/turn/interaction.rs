@@ -128,7 +128,7 @@ impl Turn {
         asked_at: Option<i64>,
     ) -> bool {
         let summary = crate::bridge::request::kind::permission_target(p);
-        let body = crate::bridge::request::companion::describe_permission_for(p, companion.as_ref());
+        let body = crate::bridge::request::companion::describe_permission_card_body(p, companion.as_ref());
         let block = state::InteractionBlock::Permission(state::PendingPermission {
             session_id: p.session_id.clone().unwrap_or_default(),
             request_id: p.request_id.clone(),
