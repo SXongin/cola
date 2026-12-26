@@ -17,8 +17,9 @@ pub(crate) async fn build_app_with_config_path(
     backend: MockBackend,
 ) -> (Arc<App>, Arc<RecordingPlatform>) {
     let platform = Arc::new(RecordingPlatform::new());
+    let layout = crate::state::StateLayout::from_config(&cfg);
     let app =
-        Arc::new(App::new_with_config_path(cfg, config_path, Arc::new(backend), platform.clone()).unwrap());
+        Arc::new(App::with_layout(cfg, layout, config_path, Arc::new(backend), platform.clone()).unwrap());
     // The Completion Notice's repaint delay (#650) is a production timing
     // constant, like the cadences `scripted_app_with` injects: the tests that pin
     // it store their own value, and every other notice test runs without the
