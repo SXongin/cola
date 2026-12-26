@@ -4640,11 +4640,14 @@ impl StreamAccumulator {
         for block in &self.interactions {
             if let InteractionBlock::Permission(p) = block {
                 components += crate::feishu::card::question::permission_block_components(
+                    &p.body,
+                    &p.target,
                     p.always_supported,
                     p.decision,
                 );
                 size += crate::feishu::card::question::permission_block_estimate(
                     &p.body,
+                    &p.target,
                     p.always_supported,
                     p.decision,
                     p.summary_digest.is_some(),
@@ -4840,7 +4843,11 @@ impl StreamAccumulator {
             let start = builder.body_len();
             match block {
                 InteractionBlock::Permission(p) => {
-                    builder = builder.with_text(&format!("🔐 **权限请求**\n{}", p.body));
+                    // Summary above the controls, full target below them (#1263):
+                    // a folded PC card keeps the decision buttons reachable while
+                    // the complete body stays readable after them.
+                    let summary = crate::feishu::card::question::inline_permission_summary(&p.target);
+                    builder = builder.with_text(&summary);
                     for btn in crate::feishu::card::question::permission_buttons(
                         &p.session_id,
                         &p.request_id,
@@ -4851,6 +4858,7 @@ impl StreamAccumulator {
                     ) {
                         builder = builder.with_element(btn);
                     }
+                    builder = builder.with_text(&p.body);
                 }
                 InteractionBlock::Question(q) => {
                     // A client that no longer declares a question surface must
@@ -8879,6 +8887,76 @@ mod tests {
                 "the block spans stay recorded for a click: {state:?}"
             );
         }
+    }
+
+    /// #1263: an inline permission block renders its one-line summary above
+    /// the controls and its full body below, and its split estimate covers the
+    /// exact elements and bytes the card builds.
+    #[test]
+    fn inline_permission_summary_leads_controls_and_its_estimate_covers_the_rendered_block() {
+        let mut acc = StreamAccumulator::new("test");
+        acc.set_capabilities(crate::backend::AgentCapabilities::full());
+        let body = "✏️ **编辑文件**\n**改动**: 📄 `src/main.rs` (+2 −1)\n```rust\n@@ -1 +1 @@\n-old\n+new\n```\n\nAI 想要执行这个操作，是否允许？";
+        acc.add_interaction(InteractionBlock::Permission(PendingPermission {
+            session_id: "s".into(),
+            request_id: "per_diff".into(),
+            body: body.into(),
+            target: "✏️ 编辑文件 `src/main.rs`".into(),
+            directory: "/w".into(),
+            always_supported: true,
+            decision: Default::default(),
+            summary_digest: None,
+            asked_at: None,
+        }));
+        let (components, size) = acc.charge_permission_blocks();
+        let built = acc.build_card_unsplit();
+        let span = &built.spans[0];
+        let elements = built.card["body"]["elements"].as_array().expect("body elements");
+        let block = &elements[span.start..span.end];
+        assert!(element::is(&block[0], ElementTag::Markdown));
+        assert_eq!(
+            block[0]["content"], "🔐 **权限请求** · ✏️ 编辑文件 `src/main.rs`",
+            "the one-line summary names the path above the controls: {}",
+            built.card
+        );
+        assert!(
+            element::is(&block[1], ElementTag::Button),
+            "the summary is the only markdown above the controls: {}",
+            built.card
+        );
+        let last_button = block
+            .iter()
+            .rposition(|element| element::is(element, ElementTag::Button))
+            .expect("the permission buttons");
+        let body_index = block
+            .iter()
+            .rposition(|element| {
+                element::is(element, ElementTag::Markdown)
+                    && element["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("+new"))
+            })
+            .expect("the complete target body after the controls");
+        assert!(
+            body_index > last_button,
+            "the full target body follows the buttons: {}",
+            built.card
+        );
+        assert_eq!(
+            block[body_index]["content"].as_str(),
+            Some(body),
+            "the full target body renders unchanged below the controls"
+        );
+        assert_eq!(
+            components,
+            block.len(),
+            "the component estimate is exactly what the block renders"
+        );
+        let rendered: usize = block.iter().map(|element| element.to_string().len()).sum();
+        assert!(
+            size >= rendered,
+            "estimate {size} under rendered block {rendered} bytes"
+        );
     }
 
     /// Issue #1103: a live block whose carrying write Feishu refused is not on

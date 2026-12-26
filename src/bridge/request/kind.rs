@@ -914,6 +914,7 @@ pub(crate) const AUTOACCEPT_RECEIPT: &str =
 pub(crate) fn permission_target(p: &crate::backend::types::PermissionRequest) -> String {
     let action = p.permission.as_deref().unwrap_or("?");
     let PermissionView { icon, label, .. } = permission_view(action);
+    let clip_object = |object: &str| clip::clip(object.trim()).cut(SurfaceBudget::chars(60));
     let pattern = p
         .patterns
         .first()
@@ -926,11 +927,19 @@ pub(crate) fn permission_target(p: &crate::backend::types::PermissionRequest) ->
         .and_then(|m| m.get("filepath"))
         .and_then(|v| v.as_str())
         .filter(|f| !f.is_empty())
-        .map(|f| clip::clip(f).cut(SurfaceBudget::chars(60)));
+        .map(clip_object);
     // An edit/patch is about the file (the body shows its diff); every other
-    // action is about its first pattern.
+    // action is about its first pattern. A diff carrying its path only in the
+    // patch (V2 `files`) still names that file in the summary.
     let object = if permission_view(action).renders_diff_body {
-        file.or(pattern)
+        file.or_else(|| {
+            diff_from_metadata(p.metadata.as_ref())
+                .and_then(|diff| parse_edit_diff(&diff))
+                .and_then(|diff| diff.path)
+                .filter(|path| !path.is_empty())
+                .map(|path| clip_object(&path))
+        })
+        .or(pattern)
     } else {
         pattern.or(file)
     };
@@ -1028,11 +1037,15 @@ fn permission_card(
 ) -> serde_json::Value {
     let companion = flow.companion_for(&PendingRequest::Permission(p.clone()));
     let body = describe_permission_for(p, companion.as_ref());
+    let summary = permission_target(p);
     let summary_digest = companion.as_ref().map(|_| patterns_target_digest(p));
     crate::feishu::card::question::build_permission_card(
         p.session_id.as_deref().unwrap_or(""),
         &p.request_id,
-        &body,
+        crate::feishu::card::question::PermissionCardBody {
+            summary: &summary,
+            body: &body,
+        },
         dir,
         p.always_supported,
         p.decision,
@@ -2039,6 +2052,29 @@ Index: /proj/src/main.rs
         assert!(
             !s.contains("**详情**"),
             "the diff never falls through to the generic metadata dump: {s}"
+        );
+    }
+
+    /// #1263: when an edit's only file path lives inside the patch (`files`),
+    /// the one-line card summary still names that file instead of only the
+    /// action.
+    #[test]
+    fn permission_target_names_the_diff_path_when_no_pattern_or_filepath_exists() {
+        let mut p = perm(
+            "edit",
+            serde_json::json!({
+                "files": [{
+                    "file": "/proj/src/from_patch.rs",
+                    "patch": "--- /proj/src/from_patch.rs\n+++ /proj/src/from_patch.rs\n@@ -1 +1 @@\n-old\n+new",
+                    "status": "modified"
+                }]
+            }),
+        );
+        p.patterns.clear();
+        let target = permission_target(&p);
+        assert!(
+            target.contains("编辑文件") && target.contains("/proj/src/from_patch.rs"),
+            "the summary names the tool and patch path: {target}"
         );
     }
 

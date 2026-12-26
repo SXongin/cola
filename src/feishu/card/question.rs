@@ -1,12 +1,13 @@
 use serde_json::json;
 
-use crate::backend::types::{PermissionDecision, UncollectableReason};
+use crate::backend::types::UncollectableReason;
 
 use super::budget::SurfaceBudget;
 use super::clip;
 use super::sanitize::CardMarkdown;
 use super::shell::card_shell;
-use super::tool_render::json_escaped_len;
+
+pub(crate) use super::permission::*;
 
 /// The most options one question renders as buttons when the card has room.
 const MAX_OPTIONS_PER_QUESTION: usize = 12;
@@ -36,13 +37,6 @@ pub(crate) const NUMERIC_INPUT_MAX_CHARS: usize = 40;
 /// value keep the raw text.
 const CUSTOM_ANSWER_LABEL_CHARS: usize = 20;
 
-/// The copy that explains what the Always button means. Pinned here, beside
-/// the button, so the card cannot describe a scope it does not offer — and an
-/// adapter never writes UI copy. The scope is the request's own (`session` or
-/// `always`); the card says "按服务端提供的范围" rather than claiming session
-/// for a permanent offer.
-pub(crate) const ALWAYS_SCOPE_NOTE: &str = "🔁 始终允许：按服务端提供的范围记住该选择";
-
 /// How many characters a standalone card's Session identity line may carry.
 /// Wide enough for the short hash plus an ordinary absolute directory; a
 /// deeper path is clipped `…` at its end, and the hash (first) survives.
@@ -52,124 +46,6 @@ const SESSION_SUBTITLE_MAX_CHARS: usize = 120;
 /// title itself: a subtitle is a header strip, so a long title must leave room
 /// for the hash and directory that disambiguate it.
 const SESSION_TITLE_MAX_CHARS: usize = 40;
-
-use super::vocab::PERMISSION_ASK;
-
-/// The permission controls, as body elements: Allow Once / Allow Always (only
-/// when the backend advertised a session-scoped grant) / Deny / Auto-Accept.
-/// Shared by the standalone permission card and the inline section on the
-/// streaming card. The fourth turns on the session's Auto-Accept (cola-side,
-/// `/autoaccept`), distinct from "Allow Always" which is a backend-side
-/// session rule.
-pub fn permission_buttons(
-    session_id: &str,
-    request_id: &str,
-    directory: &str,
-    always_supported: bool,
-    decision: PermissionDecision,
-    target_digest: Option<u64>,
-) -> Vec<serde_json::Value> {
-    // The callback carries routing plus the decision and its display labels —
-    // never the body. The body is the largest part of the block, and echoing it
-    // into every button multiplied the card's JSON by the button count; a click
-    // rebuilds the result body from what it already has (the verified pending
-    // request, or the block's recorded target).
-    let summary_digest = target_digest.map(target_digest_hex);
-    permission_control_elements(always_supported, decision, |reply, _decision, label, color| {
-        let mut value = json!({
-            "action": "perm",
-            "reply": reply,
-            "session_id": session_id,
-            "request_id": request_id,
-            "directory": directory,
-            "perm_label": label,
-            "perm_color": color,
-        });
-        if let Some(digest) = &summary_digest {
-            // A summary surface proves itself again at the click: the marker
-            // and the digest let the guard reject a request whose target
-            // changed after the companion was delivered.
-            value["summary"] = json!(true);
-            value["target_digest"] = json!(digest);
-        }
-        value
-    })
-}
-
-/// The four permission controls in their shared order: Allow Once / Allow
-/// Always (only when the backend advertised a session-scoped grant) / Deny /
-/// Auto-Accept. `value` supplies each button's callback payload, so the
-/// ordinary card and the fallback card share every label, type and ordering
-/// decision and differ only in what a click means.
-fn permission_control_elements(
-    always_supported: bool,
-    decision: PermissionDecision,
-    mut value: impl FnMut(&str, Option<&str>, &str, &str) -> serde_json::Value,
-) -> Vec<serde_json::Value> {
-    let (session_scope, auto_acceptable) = permission_control_plan(always_supported, decision);
-    let mut elements = Vec::new();
-    if session_scope {
-        elements.push(json!({ "tag": "markdown", "content": ALWAYS_SCOPE_NOTE }));
-    }
-    elements.push(json!({
-        "tag": "button",
-        "text": { "tag": "plain_text", "content": "✅ 允许一次" },
-        "type": "primary",
-        "value": value("once", Some("once"), "✅ 已允许一次", "green"),
-    }));
-    if session_scope {
-        elements.push(json!({
-            "tag": "button",
-            "text": { "tag": "plain_text", "content": "🔁 始终允许" },
-            "type": "default",
-            "value": value("always", Some("always"), "✅ 已始终允许", "green"),
-        }));
-    }
-    elements.push(json!({
-        "tag": "button",
-        "text": { "tag": "plain_text", "content": "🚫 拒绝" },
-        "type": "danger",
-        "value": value("reject", None, "🚫 已拒绝", "red"),
-    }));
-    // A privileged approval is never `/autoaccept`'s decision, so offering the
-    // toggle beside it would promise an approval it will not make.
-    if auto_acceptable {
-        elements.push(json!({
-            "tag": "button",
-            "text": { "tag": "plain_text", "content": "⚡ 开启自动授权" },
-            "type": "primary",
-            "value": value("autoaccept", None, "✅ 已开启自动授权", "blue"),
-        }));
-    }
-    elements
-}
-
-/// Build the interactive permission card (JSON 2.0). Buttons sit directly in
-/// `body.elements` — the v1 `action` container is gone in schema 2.0. Each
-/// button carries the request id, session id and owning directory so the card
-/// callback (`action: "perm"`) can route the reply back to the right instance;
-/// the body is rendered once above the controls, never echoed into them.
-pub fn build_permission_card(
-    session_id: &str,
-    request_id: &str,
-    body: &str,
-    directory: &str,
-    always_supported: bool,
-    decision: PermissionDecision,
-    target_digest: Option<u64>,
-) -> serde_json::Value {
-    let body = super::sanitize::CardMarkdown::new().clean(body);
-    let mut elements = vec![json!({ "tag": "markdown", "content": body })];
-    elements.extend(permission_buttons(
-        session_id,
-        request_id,
-        directory,
-        always_supported,
-        decision,
-        target_digest,
-    ));
-    card_shell("🔐 权限请求", "orange", elements)
-}
 
 /// The identity line a **standalone** request card carries (issue #815): the
 /// Session's title when the caller has one, its short hash, and the owning
@@ -227,360 +103,6 @@ pub(crate) fn name_session(
             super::element::CardElement::plain_text(&line).into_value(),
         );
     }
-}
-
-/// The risk paragraph the fallback card and its confirmation step share when
-/// the companion definitely failed (ADR-0102 / #1013). It is deliberately
-/// explicit that approval approves the command the card could not show, and
-/// points at the original client where the full request can be read.
-pub(crate) fn fallback_permission_risk_note() -> &'static str {
-    "完整目标未能送达；批准即批准未能在卡片上完整显示的完整命令。\
-     建议先在原始客户端查看详情。"
-}
-
-/// The risk paragraph for the cause at hand: the definite wording above, or a
-/// neutral wording when the send may have landed. The unknown case must not
-/// claim a failure the companion cannot prove.
-fn fallback_permission_risk_note_for(loss: FallbackLoss) -> &'static str {
-    match loss {
-        FallbackLoss::NotDelivered => fallback_permission_risk_note(),
-        FallbackLoss::OutcomeUnknown => {
-            "完整目标未能确认送达；批准即批准未能在卡片上完整显示的完整命令。\
-             建议先在原始客户端查看详情。"
-        }
-        FallbackLoss::PreviousDelivered => {
-            "完整目标已变化；批准即批准未能在卡片上完整显示的完整命令。\
-             建议先在原始客户端查看详情。"
-        }
-    }
-}
-
-/// The header of the standalone card shown when neither companion lane could
-/// deliver a permission's full target.
-pub(crate) const FALLBACK_PERMISSION_HEADER: &str = "🔐 权限请求（目标未完整展示）";
-
-/// The header of the second-step confirmation card. The risk is named in the
-/// body by [`fallback_permission_risk_note_for`].
-pub(crate) const FALLBACK_PERMISSION_CONFIRM_HEADER: &str = "⚠️ 确认批准（目标未完整展示）";
-
-/// Why the full target is absent from the fallback card. The distinction is
-/// the companion outcome's own: a definite failure is not the same claim as an
-/// unknown send, and the fallback copy must not turn one into the other
-/// (ADR-0102).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum FallbackLoss {
-    /// No lane delivered; the complete target definitely did not land.
-    #[default]
-    NotDelivered,
-    /// A send may have landed; there is no delivery proof.
-    OutcomeUnknown,
-    /// A confirmed companion carried the *previous* target; the target has
-    /// since changed, so the current one is not on the card.
-    PreviousDelivered,
-}
-
-impl FallbackLoss {
-    /// The callback key the fallback card carries so the confirmation and the
-    /// result card keep the same claim.
-    pub(crate) fn key(self) -> &'static str {
-        match self {
-            Self::NotDelivered => "not_delivered",
-            Self::OutcomeUnknown => "outcome_unknown",
-            Self::PreviousDelivered => "previous_delivered",
-        }
-    }
-
-    /// Parse a callback key. Only the explicit `not_delivered` key may claim a
-    /// definite failure; a missing or malformed key is treated as unknown, so a
-    /// legacy or malformed card cannot turn an ambiguous send into a false
-    /// claim that nothing arrived.
-    pub(crate) fn from_key(key: Option<&str>) -> Self {
-        match key {
-            Some("not_delivered") => Self::NotDelivered,
-            Some("previous_delivered") => Self::PreviousDelivered,
-            _ => Self::OutcomeUnknown,
-        }
-    }
-
-    /// The content line under the target head. The risk paragraph follows both.
-    fn content_line(self) -> &'static str {
-        match self {
-            Self::NotDelivered => "未能送达。",
-            Self::OutcomeUnknown => "发送结果未知，可能已送达。",
-            Self::PreviousDelivered => "之前的目标已完整送达；当前目标已变化，未能完整展示。",
-        }
-    }
-}
-
-/// The fallback body WITHOUT the ask/final confirmation line, so the card
-/// builders own the one place that appends their prompt. The target head comes
-/// from the bridge ([`crate::bridge::request::companion::describe_permission_target_summary`]);
-/// this copy table adds the content claim, the risk and — when the user comes
-/// back after a digest mismatch — the changed-target note.
-pub(crate) fn fallback_permission_summary(target_summary: &str, loss: FallbackLoss, changed: bool) -> String {
-    let mut summary = format!(
-        "{target_summary}\n**完整内容**: {}\n\n**风险**: {}",
-        loss.content_line(),
-        fallback_permission_risk_note_for(loss)
-    );
-    if changed {
-        summary.push_str(concat!(
-            "\n\n**目标已变化**: 在你确认之后目标发生了变化，原来的确认不再有效；",
-            "请重新查看并再次确认。"
-        ));
-    }
-    summary
-}
-
-/// The fallback card's controls: allow-once / allow-always are FIRST-STEP
-/// buttons that only open [`build_fallback_permission_confirm_card`]; deny and
-/// Auto-Accept stay one click. Each button carries the routing triple, the
-/// loss cause, the risk digest of the request's patterns (as a hex string, so
-/// a 64-bit value survives Feishu's JSON round-trip), and `fallback: true` so
-/// the click handler never treats the ack as a streaming-card update.
-fn fallback_permission_buttons(
-    session_id: &str,
-    request_id: &str,
-    directory: &str,
-    always_supported: bool,
-    surface: PermissionDecision,
-    target_digest: u64,
-    loss: FallbackLoss,
-) -> Vec<serde_json::Value> {
-    let digest = target_digest_hex(target_digest);
-    permission_control_elements(always_supported, surface, |reply, decision, label, color| {
-        let first_step = matches!(reply, "once" | "always");
-        // The allow buttons are a first step, not a decision: the click opens
-        // the confirmation card and never reaches the backend.
-        let callback_reply = if first_step { "confirm" } else { reply };
-        // Deny and Auto-Accept keep their ordinary wording; the three
-        // decisions that touch the unseen target name it.
-        let label = if first_step || reply == "reject" {
-            format!("{label}（目标未完整展示）")
-        } else {
-            label.to_string()
-        };
-        let mut value = json!({
-            "action": "perm",
-            "reply": callback_reply,
-            "session_id": session_id,
-            "request_id": request_id,
-            "directory": directory,
-            "perm_label": label,
-            "perm_color": color,
-            "fallback": true,
-            "always_supported": always_supported,
-            "target_digest": digest,
-            "loss": loss.key(),
-            "permission_decision": surface.callback_key(),
-        });
-        if let Some(decision) = decision {
-            value["decision"] = json!(decision);
-        }
-        value
-    })
-}
-
-/// A digest's callback spelling: lowercase hex, fixed width. `value` is only
-/// guaranteed to be a JSON object, and a `u64` above 2^53 does not survive a
-/// double/string round-trip; the guard parses this back, and a parse failure is
-/// a mismatch, never a panic.
-pub(crate) fn target_digest_hex(digest: u64) -> String {
-    format!("{digest:016x}")
-}
-
-/// Build the standalone fallback card for a permission whose complete target
-/// no companion lane delivered. `summary` is
-/// [`fallback_permission_summary`], so the risk and the target summary cannot
-/// drift from the confirmation or result.
-///
-/// It is standalone by construction: the click ack replaces *this* card, never
-/// a streaming card that happens to be live for the same session.
-#[allow(clippy::too_many_arguments)] // routing triple, target, scope and loss — #1094
-pub(crate) fn build_fallback_permission_card(
-    session_id: &str,
-    request_id: &str,
-    directory: &str,
-    summary: &str,
-    always_supported: bool,
-    decision: PermissionDecision,
-    target_digest: u64,
-    loss: FallbackLoss,
-) -> serde_json::Value {
-    let summary = super::sanitize::CardMarkdown::new().clean(summary);
-    let body = format!("{summary}\n\n{PERMISSION_ASK}");
-    let mut elements = vec![json!({ "tag": "markdown", "content": body })];
-    elements.extend(fallback_permission_buttons(
-        session_id,
-        request_id,
-        directory,
-        always_supported,
-        decision,
-        target_digest,
-        loss,
-    ));
-    card_shell(FALLBACK_PERMISSION_HEADER, "orange", elements)
-}
-
-/// Build the second-step confirmation card: the same summary and risk, then
-/// 确认批准 (which carries the original decision, `risk_confirmed`, and the
-/// target digest) and 取消 (which returns to the fallback card without a reply).
-#[allow(clippy::too_many_arguments)] // routing, summary, decision and surface — #1094
-pub(crate) fn build_fallback_permission_confirm_card(
-    session_id: &str,
-    request_id: &str,
-    directory: &str,
-    summary: &str,
-    target_digest: u64,
-    decision: &str,
-    surface: PermissionDecision,
-    always_supported: bool,
-    loss: FallbackLoss,
-) -> serde_json::Value {
-    let body = format!(
-        "{}\n\n确认批准将执行上面这个未能在卡片上完整显示的目标。",
-        super::sanitize::CardMarkdown::new().clean(summary)
-    );
-    let digest = target_digest_hex(target_digest);
-    let perm_label = if decision == "always" {
-        "✅ 已始终允许（目标未完整展示）"
-    } else {
-        "✅ 已允许一次（目标未完整展示）"
-    };
-    let confirm = json!({
-        "action": "perm",
-        "reply": decision,
-        "session_id": session_id,
-        "request_id": request_id,
-        "directory": directory,
-        "perm_label": perm_label,
-        "perm_color": "green",
-        "fallback": true,
-        "risk_confirmed": true,
-        "target_digest": digest,
-        "always_supported": always_supported,
-        "loss": loss.key(),
-        "permission_decision": surface.callback_key(),
-    });
-    let cancel = json!({
-        "action": "perm",
-        "reply": "cancel_confirm",
-        "session_id": session_id,
-        "request_id": request_id,
-        "directory": directory,
-        "perm_label": "已取消",
-        "perm_color": "grey",
-        "fallback": true,
-        "target_digest": digest,
-        "always_supported": always_supported,
-        "loss": loss.key(),
-        "permission_decision": surface.callback_key(),
-    });
-    card_shell(
-        FALLBACK_PERMISSION_CONFIRM_HEADER,
-        "red",
-        vec![
-            json!({ "tag": "markdown", "content": body }),
-            json!({
-                "tag": "button",
-                "text": { "tag": "plain_text", "content": "✅ 确认批准" },
-                "type": "danger",
-                "value": confirm,
-            }),
-            json!({
-                "tag": "button",
-                "text": { "tag": "plain_text", "content": "取消" },
-                "type": "default",
-                "value": cancel,
-            }),
-        ],
-    )
-}
-
-/// The receipt an inline block collapses to when its request moves to the
-/// standalone fallback card. The request is still pending; this line only
-/// stops the old block's controls from lingering on the streaming card.
-pub(crate) const FALLBACK_PERMISSION_MOVED_RECEIPT: &str = "🔄 已改为单独的风险确认卡片";
-
-/// How many body elements one permission block adds: its description element
-/// plus every element [`permission_buttons`] renders (the scope note when the
-/// session decision is advertised, then the buttons).
-///
-/// The streaming card's split estimate charges this beside the build, so a
-/// near-budget card reserves room for the block instead of appending it past
-/// Feishu's limit.
-pub(crate) fn permission_block_components(always_supported: bool, decision: PermissionDecision) -> usize {
-    1 + permission_button_count(always_supported, decision)
-}
-
-/// The controls a permission surface offers: `(session_scope,
-/// auto_acceptable)`. [`permission_control_elements`] and
-/// [`permission_button_count`] read this ONE plan, so the render and its count
-/// cannot disagree.
-fn permission_control_plan(always_supported: bool, decision: PermissionDecision) -> (bool, bool) {
-    (always_supported, decision.auto_acceptable())
-}
-
-/// How many elements [`permission_buttons`] renders: `once`, `always` (only
-/// when advertised), `reject`, `autoaccept` (only when `/autoaccept` may
-/// answer this request), plus the scope note.
-fn permission_button_count(always_supported: bool, decision: PermissionDecision) -> usize {
-    let (session_scope, auto_acceptable) = permission_control_plan(always_supported, decision);
-    2 + 2 * usize::from(session_scope) + usize::from(auto_acceptable)
-}
-
-/// The serialized-JSON size estimate of one permission block.
-///
-/// The body is rendered **once**, as the block's own markdown element; the
-/// buttons no longer echo it, so it is charged once. Every button still carries
-/// the whole routing triple (`session_id`, `request_id`, `directory`) in its
-/// callback value, so each of those appears once as the block's element and
-/// once per button. The routing values come from the caller — a long directory
-/// is the common case, and a fixed overhead would let the streaming card's
-/// split underestimate itself past Feishu's limit.
-///
-/// The body is estimated **as the card renders it**, not as authored:
-/// [`CardMarkdown::element`] is what both the standalone card and the streaming
-/// body apply, and it expands `<` to `&#60;` (five bytes for one), so a
-/// 150-char reason of `<` adds 600 bytes to the element that a raw-length
-/// estimate would miss. The result is then charged at its JSON-escaped length
-/// ([`json_escaped_len`]), taking the larger of the cleaned and fenced element
-/// so the content-rejection fallback is covered too.
-pub(crate) fn permission_block_estimate(
-    body: &str,
-    always_supported: bool,
-    decision: PermissionDecision,
-    summary: bool,
-    request_id: &str,
-    session_id: &str,
-    directory: &str,
-) -> usize {
-    // A button's own labels, action, reply, colour and JSON punctuation. CJK
-    // labels cost three bytes a character, which is why this is generous.
-    const BUTTON_OVERHEAD: usize = 360;
-    // A summary block's buttons also carry the surface marker and the
-    // hex digest. Charge them explicitly so a split estimate cannot drift
-    // behind the rendered callback.
-    let summary_keys = if summary {
-        json_escaped_len("\"summary\":true,\"target_digest\":\"0123456789abcdef\",")
-    } else {
-        0
-    };
-    // The element is rendered either cleaned (normal) or fenced (the card's
-    // content-rejection fallback, which wraps the body in a fence sized to its
-    // longest backtick run — a 3,000-backtick command gains ~6 KB). Charge the
-    // larger of the two so neither path can outgrow the reserve.
-    let cleaned = json_escaped_len(&CardMarkdown::new().element(body));
-    let fenced = json_escaped_len(body) + crate::feishu::card::fenced_block_overhead(body);
-    let element = cleaned.max(fenced);
-    let routing = json_escaped_len(request_id) + json_escaped_len(session_id) + json_escaped_len(directory);
-    let buttons = permission_button_count(always_supported, decision);
-    let note = if always_supported {
-        json_escaped_len(&CardMarkdown::new().element(ALWAYS_SCOPE_NOTE)) + 60
-    } else {
-        0
-    };
-    element + buttons * (routing + BUTTON_OVERHEAD + summary_keys) + note
 }
 
 /// Compact one-line target for a question's Interaction Receipt: each
@@ -2000,6 +1522,9 @@ pub fn build_uncollectable_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::types::PermissionDecision;
+    use crate::feishu::card::tool_render::json_escaped_len;
+    use crate::feishu::card::vocab::PERMISSION_ASK;
 
     /// #1094's gate finding: the fallback confirmation's Cancel must carry the
     /// surface decision, or its rebuild treats an Explicit request as Ordinary
@@ -3300,7 +2825,10 @@ mod tests {
         let explicit = build_permission_card(
             "ses",
             "per",
-            "body",
+            PermissionCardBody {
+                summary: "summary",
+                body: "body",
+            },
             "/w",
             true,
             PermissionDecision::Explicit,
@@ -3316,12 +2844,208 @@ mod tests {
         assert_eq!(replies, vec!["once", "always", "reject"]);
     }
 
+    /// #1263: a standalone permission card leads with its one-line target
+    /// summary above the decision controls, and keeps the complete target body
+    /// after them — a long diff folded on PC cannot push the buttons out of
+    /// reach, and the reader still sees what it is approving above them.
+    #[test]
+    fn permission_card_puts_the_summary_above_controls_and_the_full_body_below() {
+        use crate::backend::types::PermissionRequest;
+        let request = PermissionRequest {
+            request_id: "per_1".into(),
+            session_id: Some("ses".into()),
+            permission: Some("edit".into()),
+            patterns: vec!["/proj/src/main.rs".into()],
+            metadata: Some(serde_json::json!({
+                "filepath": "/proj/src/main.rs",
+                "diff": "--- /proj/src/main.rs\n+++ /proj/src/main.rs\n@@ -1 +1 @@\n-old line\n+new line\n",
+            })),
+            always: Vec::new(),
+            always_supported: true,
+            decision: Default::default(),
+        };
+        let summary = crate::bridge::request::kind::permission_target(&request);
+        let body = crate::bridge::request::kind::describe_permission(&request);
+        let card = build_permission_card(
+            "ses",
+            "per_1",
+            PermissionCardBody {
+                summary: &summary,
+                body: &body,
+            },
+            "/proj",
+            true,
+            PermissionDecision::Ordinary,
+            None,
+        );
+        let elements = card["body"]["elements"].as_array().expect("body elements");
+        assert_eq!(elements[0]["tag"], "markdown");
+        assert_eq!(elements[0]["content"], summary);
+        assert!(
+            summary.contains("编辑文件") && summary.contains("src/main.rs"),
+            "the summary names the action and path: {summary}"
+        );
+        let first_button = elements
+            .iter()
+            .position(|element| element["tag"] == "button")
+            .expect("the permission buttons");
+        assert_eq!(
+            first_button, 1,
+            "only the one-line summary markdown precedes the button row: {card}"
+        );
+        let last_button = elements
+            .iter()
+            .rposition(|element| element["tag"] == "button")
+            .expect("the permission buttons");
+        let body_index = elements
+            .iter()
+            .rposition(|element| element["tag"] == "markdown")
+            .expect("the full target body markdown");
+        assert!(
+            body_index > last_button,
+            "the complete target body follows the buttons (last button {last_button}, body {body_index}): {card}"
+        );
+        let full = elements[body_index]["content"]
+            .as_str()
+            .expect("markdown content");
+        assert!(
+            full.contains("**改动**") && full.contains("+new line") && full.contains("@@ -1 +1 @@"),
+            "the full target body stays complete below the buttons: {full}"
+        );
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|element| element["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("+new line")))
+                .count(),
+            1,
+            "the target is rendered once, below the buttons, not duplicated above them: {card}"
+        );
+    }
+
+    /// #1263: the fallback card leads with the same one-line target summary
+    /// from `describe_permission_target_summary` and keeps the full summary,
+    /// risk paragraph and ask below the buttons.
+    #[test]
+    fn fallback_permission_card_puts_the_summary_above_controls_and_the_body_below() {
+        use crate::backend::types::PermissionRequest;
+        let command = "echo ".to_owned() + &"x".repeat(4_000);
+        let excerpt: String = command.chars().take(120).collect();
+        let request = PermissionRequest {
+            request_id: "per_long".into(),
+            session_id: Some("ses".into()),
+            permission: Some("bash".into()),
+            patterns: vec![command],
+            metadata: None,
+            always: Vec::new(),
+            always_supported: true,
+            decision: Default::default(),
+        };
+        let target = crate::bridge::request::kind::permission_target(&request);
+        let target_summary = crate::bridge::request::companion::describe_permission_target_summary(&request);
+        let summary = fallback_permission_summary(&target_summary, FallbackLoss::NotDelivered, false);
+        let summary_line = summary.lines().next().expect("the summary line");
+        assert_eq!(
+            summary_line, target,
+            "the card summary is the request's own one-line target"
+        );
+        let card = build_fallback_permission_card(
+            "ses",
+            "per_long",
+            "/proj",
+            &summary,
+            true,
+            PermissionDecision::Ordinary,
+            42,
+            FallbackLoss::NotDelivered,
+        );
+        let elements = card["body"]["elements"].as_array().expect("body elements");
+        assert_eq!(elements[0]["tag"], "markdown");
+        assert_eq!(elements[0]["content"], summary_line);
+        let first_button = elements
+            .iter()
+            .position(|element| element["tag"] == "button")
+            .expect("the fallback buttons");
+        assert_eq!(
+            first_button, 1,
+            "only the one-line summary markdown precedes the control row: {card}"
+        );
+        let last_button = elements
+            .iter()
+            .rposition(|element| element["tag"] == "button")
+            .expect("the fallback buttons");
+        let body_index = elements
+            .iter()
+            .rposition(|element| element["tag"] == "markdown")
+            .expect("the full target body markdown");
+        assert!(
+            body_index > last_button,
+            "the full target follows the controls: {card}"
+        );
+        let full = elements[body_index]["content"]
+            .as_str()
+            .expect("markdown content");
+        assert!(
+            full.contains("**目标长度**")
+                && full.contains("**摘要**")
+                && full.contains(&excerpt)
+                && full.contains("**风险**")
+                && full.contains(PERMISSION_ASK),
+            "the complete summary, risk and ask follow the buttons: {full}"
+        );
+    }
+
+    /// #1263: the second-step confirmation card keeps the same summary above
+    /// its confirm/cancel buttons and the full risk detail below them, with the
+    /// confirmation payload unchanged.
+    #[test]
+    fn fallback_confirmation_card_puts_the_summary_above_controls_and_the_body_below() {
+        let summary = format!(
+            "⚡ **执行 Shell 命令** `echo long`\n**目标长度**: 4005 字符\n**摘要**:\n```txt\necho long\n```\n**完整内容**: 未能送达。\n\n**风险**: {}",
+            fallback_permission_risk_note()
+        );
+        let card = build_fallback_permission_confirm_card(
+            "ses",
+            "per_long",
+            "/proj",
+            &summary,
+            42,
+            "once",
+            PermissionDecision::Explicit,
+            true,
+            FallbackLoss::NotDelivered,
+        );
+        let elements = card["body"]["elements"].as_array().expect("body elements");
+        assert_eq!(elements[0]["tag"], "markdown");
+        assert_eq!(elements[0]["content"], "⚡ **执行 Shell 命令** `echo long`");
+        assert_eq!(elements[1]["tag"], "button");
+        assert_eq!(elements[1]["text"]["content"], "✅ 确认批准");
+        assert_eq!(elements[2]["tag"], "button");
+        assert_eq!(elements[2]["text"]["content"], "取消");
+        assert_eq!(elements[3]["tag"], "markdown");
+        let detail = elements[3]["content"].as_str().expect("markdown content");
+        assert!(
+            detail.contains("**目标长度**")
+                && detail.contains(fallback_permission_risk_note())
+                && detail.contains("确认批准将执行上面这个未能在卡片上完整显示的目标。"),
+            "the full risk detail follows the buttons: {detail}"
+        );
+        let confirm = &elements[1]["value"];
+        assert_eq!(confirm["risk_confirmed"], true);
+        assert_eq!(confirm["target_digest"], target_digest_hex(42));
+        assert_eq!(confirm["permission_decision"], "explicit");
+    }
+
     #[test]
     fn permission_card_carries_reply_payload() {
         let card = build_permission_card(
             "ses_abc",
             "per_123",
-            "AI 想要执行 bash",
+            PermissionCardBody {
+                summary: "AI 想要执行 bash",
+                body: "AI 想要执行 bash",
+            },
             "/tmp/proj/lib",
             true,
             PermissionDecision::Ordinary,
@@ -3438,7 +3162,10 @@ mod tests {
         let mut card = build_permission_card(
             "ses_dc9f9ae6cffeF3r1JsqbJCdDmL",
             "per_1",
-            "body",
+            PermissionCardBody {
+                summary: "body",
+                body: "body",
+            },
             "/root/workspace/dev/cola",
             true,
             PermissionDecision::Ordinary,
@@ -3463,7 +3190,10 @@ mod tests {
         let mut card = build_permission_card(
             "",
             "per_1",
-            "body",
+            PermissionCardBody {
+                summary: "body",
+                body: "body",
+            },
             "/w",
             true,
             PermissionDecision::Ordinary,
@@ -3484,7 +3214,10 @@ mod tests {
         let card = build_permission_card(
             "ses_abc",
             "per_123",
-            "AI 想要申请额外权限",
+            PermissionCardBody {
+                summary: "AI 想要申请额外权限",
+                body: "AI 想要申请额外权限",
+            },
             "/tmp/proj/lib",
             false,
             PermissionDecision::Ordinary,
@@ -3520,7 +3253,10 @@ mod tests {
         let card = build_permission_card(
             "ses_abc",
             "n:1",
-            &body,
+            PermissionCardBody {
+                summary: "⚡ **执行 Shell 命令**",
+                body: &body,
+            },
             "/tmp/proj",
             true,
             PermissionDecision::Ordinary,
@@ -3561,7 +3297,10 @@ mod tests {
         let full_card = build_permission_card(
             "ses",
             "n:1",
-            &full_body,
+            PermissionCardBody {
+                summary: "⚡ **执行 Shell 命令**",
+                body: &full_body,
+            },
             "/tmp/proj",
             true,
             PermissionDecision::Ordinary,
@@ -3586,7 +3325,10 @@ mod tests {
         let summary_card = build_permission_card(
             "ses",
             "n:1",
-            &summary,
+            PermissionCardBody {
+                summary: "⚡ **执行 Shell 命令**",
+                body: &summary,
+            },
             "/tmp/proj",
             true,
             PermissionDecision::Ordinary,
@@ -3618,7 +3360,10 @@ mod tests {
         let card = build_permission_card(
             "ses_abc",
             "n:1",
-            &body,
+            PermissionCardBody {
+                summary: "summary",
+                body: &body,
+            },
             "/tmp/proj",
             true,
             PermissionDecision::Ordinary,
@@ -3684,7 +3429,10 @@ mod tests {
             let card = build_permission_card(
                 "ses",
                 "n:1",
-                body,
+                PermissionCardBody {
+                    summary: "summary",
+                    body,
+                },
                 directory,
                 always,
                 PermissionDecision::Ordinary,
@@ -3694,6 +3442,7 @@ mod tests {
             let rendered: usize = elements.iter().map(|element| element.to_string().len()).sum();
             let estimate = permission_block_estimate(
                 body,
+                "summary",
                 always,
                 PermissionDecision::Ordinary,
                 digest.is_some(),
@@ -3706,7 +3455,7 @@ mod tests {
                 "estimate {estimate} under the block's {rendered} bytes (directory {directory:?})"
             );
             assert_eq!(
-                permission_block_components(always, PermissionDecision::Ordinary),
+                permission_block_components(body, "summary", always, PermissionDecision::Ordinary),
                 elements.len(),
                 "the component count is exactly what the block renders"
             );
@@ -3720,6 +3469,7 @@ mod tests {
     fn a_summary_block_estimate_charges_its_callback_keys() {
         let plain = permission_block_estimate(
             "body",
+            "summary",
             true,
             PermissionDecision::Ordinary,
             false,
@@ -3729,6 +3479,7 @@ mod tests {
         );
         let summary = permission_block_estimate(
             "body",
+            "summary",
             true,
             PermissionDecision::Ordinary,
             true,
@@ -3760,7 +3511,10 @@ mod tests {
         let card = build_permission_card(
             "ses",
             "n:1",
-            &body,
+            PermissionCardBody {
+                summary: "summary",
+                body: &body,
+            },
             "/d",
             true,
             PermissionDecision::Ordinary,
@@ -3770,6 +3524,7 @@ mod tests {
         let rendered: usize = elements.iter().map(|element| element.to_string().len()).sum();
         let estimate = permission_block_estimate(
             &body,
+            "summary",
             true,
             PermissionDecision::Ordinary,
             false,
@@ -3802,6 +3557,7 @@ mod tests {
         );
         let estimate = permission_block_estimate(
             &body,
+            "summary",
             false,
             PermissionDecision::Ordinary,
             false,
@@ -3830,7 +3586,7 @@ mod tests {
         })
         .to_string()
         .len();
-        let buttons = permission_block_components(false, PermissionDecision::Ordinary) - 1;
+        let buttons = permission_button_count(false, PermissionDecision::Ordinary);
         assert!(
             estimate >= element + buttons * echoed,
             "estimate {estimate} under the fallback's {} bytes",
@@ -3845,6 +3601,7 @@ mod tests {
     fn a_long_directory_is_charged_in_the_permission_block_estimate() {
         let short = permission_block_estimate(
             "body",
+            "summary",
             true,
             PermissionDecision::Ordinary,
             false,
@@ -3855,6 +3612,7 @@ mod tests {
         let directory = format!("/work/{}", "a-project-directory/".repeat(12));
         let long = permission_block_estimate(
             "body",
+            "summary",
             true,
             PermissionDecision::Ordinary,
             false,
@@ -3862,7 +3620,7 @@ mod tests {
             "ses",
             &directory,
         );
-        let buttons = permission_block_components(true, PermissionDecision::Ordinary) - 1;
+        let buttons = permission_button_count(true, PermissionDecision::Ordinary);
         assert_eq!(
             long - short,
             buttons * json_escaped_len(&directory).saturating_sub(2),
