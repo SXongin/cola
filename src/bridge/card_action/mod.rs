@@ -255,11 +255,17 @@ pub(crate) const VERBS: &[Entry] = &[
         gate: Gate::Always,
         run: client_switch::run,
     },
-    // Bare `/client`'s selector row (ADR-0145): runs the same shared switch
-    // flow as `/client <id>`.
+    // Bare `/client`'s selector row and pager (ADR-0145): a row runs the same
+    // shared switch flow as `/client <id>`; a pager click rebuilds a page.
     Entry {
         action: crate::feishu::card::client_switch::CLIENT_SELECT_ACTION,
         op: Some(crate::feishu::card::client_switch::CLIENT_SELECT_OP),
+        gate: Gate::Always,
+        run: client_select::run,
+    },
+    Entry {
+        action: crate::feishu::card::client_switch::CLIENT_SELECT_ACTION,
+        op: Some(crate::feishu::card::client_switch::CLIENT_SELECT_PAGE_OP),
         gate: Gate::Always,
         run: client_select::run,
     },

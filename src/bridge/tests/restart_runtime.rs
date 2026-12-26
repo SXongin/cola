@@ -757,7 +757,7 @@ async fn a_replay_after_the_outcome_landed_keeps_the_result() {
             .lock()
             .unwrap()
             .get("om_done")
-            .is_some_and(|(decided, _, _)| *decided == crate::bridge::restart::Decided::Done)
+            .is_some_and(|record| record.decided == crate::bridge::restart::Decided::Done)
         {
             break;
         }
