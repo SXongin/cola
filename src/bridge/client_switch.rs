@@ -10,6 +10,7 @@ use std::path::Path;
 use crate::bridge::handles::CommandHandles;
 use crate::bridge::restart::RestartClaim;
 use crate::config::{ClientKind, Config, DEFAULT_CLIENT_ID, ThreadKey};
+use crate::feishu::card::client_switch::display_target;
 use crate::status::CheckStatus;
 
 /// The claim-contention reply shared by the text command and the click
@@ -126,8 +127,10 @@ fn read_current_config(path: &Path) -> std::result::Result<(String, Config), Str
 }
 
 fn unknown_target_text(target_id: &str, available: &[String]) -> String {
+    let available: Vec<String> = available.iter().map(|id| display_target(id)).collect();
     format!(
-        "⚠️ 未知的 Agent Client `{target_id}`；可用的 Agent Client：{}。",
+        "⚠️ 未知的 Agent Client `{}`；可用的 Agent Client：{}。",
+        display_target(target_id),
         available.join("、")
     )
 }
@@ -143,7 +146,10 @@ fn preflight_failure_text(target_id: &str, checks: &[crate::status::Check]) -> S
     } else {
         failed.join("；")
     };
-    format!("⚠️ 无法切换到 Agent Client `{target_id}`：Startup-viability Preflight 未通过：{detail}")
+    format!(
+        "⚠️ 无法切换到 Agent Client `{}`：Startup-viability Preflight 未通过：{detail}",
+        display_target(target_id)
+    )
 }
 
 /// Validate `target_id` against the supplied config bytes: shared textual
@@ -157,7 +163,12 @@ async fn validate_target_content(
 ) -> std::result::Result<(String, ClientKind, Vec<String>), String> {
     let (candidate, candidate_cfg, active) =
         crate::setup::default_client::prepare_bridge_default_client(&handles.config_path, content, target_id)
-            .map_err(|error| format!("⚠️ 无法切换到 Agent Client `{target_id}`：{error}"))?;
+            .map_err(|error| {
+                format!(
+                    "⚠️ 无法切换到 Agent Client `{}`：{error}",
+                    display_target(target_id)
+                )
+            })?;
     let probe = (handles.target_probe)(&candidate_cfg, target_id);
     let report =
         crate::preflight::preflight_for_target(&candidate_cfg, target_id, probe.as_deref(), false, false)
@@ -312,7 +323,8 @@ pub(crate) async fn execute_switch_under_claim(
             Ok(true) => {
                 if let Err(error) = handles.flow.sessions.store.lock().await.clear_pendings() {
                     return SwitchExecution::Failed(SwitchFailure::PendingClear(format!(
-                        "⚠️ 配置已写入 `bridge.default_client = \"{target_id}\"`，但清除 Pending Session 失败：{error}；当前进程继续运行旧的 Agent Client，未重启。"
+                        "⚠️ 配置已写入 `bridge.default_client = \"{}\"`，但清除 Pending Session 失败：{error}；当前进程继续运行旧的 Agent Client，未重启。",
+                        display_target(target_id)
                     )));
                 }
                 let notify =
@@ -355,11 +367,17 @@ pub(crate) async fn request_restart(handles: &CommandHandles) -> std::result::Re
 
 /// The no-op notice shared by the command and the confirmation click.
 pub(crate) fn already_active_text(target_id: &str, kind: ClientKind) -> String {
-    format!("ℹ️ Agent Client `{target_id}`（{kind}）已是当前活动项，无需切换。")
+    format!(
+        "ℹ️ Agent Client `{}`（{kind}）已是当前活动项，无需切换。",
+        display_target(target_id)
+    )
 }
 
 fn switched_text(target_id: &str, kind: ClientKind, hints: &[String]) -> String {
-    let mut text = format!("♻️ 正在切换到 Agent Client `{target_id}`（{kind}）并重启 cola，稍候…");
+    let mut text = format!(
+        "♻️ 正在切换到 Agent Client `{}`（{kind}）并重启 cola，稍候…",
+        display_target(target_id)
+    );
     for hint in hints {
         text.push_str(&format!("\n⚠️ {hint}"));
     }
@@ -369,7 +387,10 @@ fn switched_text(target_id: &str, kind: ClientKind, hints: &[String]) -> String 
 /// The completed-switch result text on the confirmation card after the
 /// restart hook accepted the request.
 pub(crate) fn switched_result_text(target_id: &str, kind: ClientKind, hints: &[String]) -> String {
-    let mut text = format!("✅ 已切换到 Agent Client `{target_id}`（{kind}）并重启 cola，稍候…");
+    let mut text = format!(
+        "✅ 已切换到 Agent Client `{}`（{kind}）并重启 cola，稍候…",
+        display_target(target_id)
+    );
     for hint in hints {
         text.push_str(&format!("\n⚠️ {hint}"));
     }
@@ -406,13 +427,19 @@ pub(crate) async fn run_text(
             kind,
             interruption,
         } => {
-            let card = crate::feishu::card::client_switch::build_confirm_card(
+            match crate::feishu::card::client_switch::try_build_confirm_card(
                 &target_id,
                 kind,
                 &interruption,
                 thread_key,
-            );
-            handles.flow.platform.reply_card(message_id, &card).await?;
+            ) {
+                Ok(card) => {
+                    handles.flow.platform.reply_card(message_id, &card).await?;
+                }
+                Err(text) => {
+                    handles.flow.platform.reply_text(message_id, &text).await?;
+                }
+            }
         }
         SwitchPlan::Ready { target_id, claim } => {
             let execution = execute_switch_under_claim(handles, thread_key, message_id, &target_id).await;

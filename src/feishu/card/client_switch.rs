@@ -6,12 +6,12 @@
 
 use serde_json::json;
 
+use super::MAX_CARD_JSON_CHARS;
 use super::picker::MAX_PICKER_BUTTONS_PER_CARD;
 use super::sanitize::serialized_len;
-use super::session::card_components;
-use super::{MAX_CARD_COMPONENTS, MAX_CARD_JSON_CHARS};
+use super::session::fits_card;
 use crate::config::{ClientKind, ThreadKey};
-use crate::feishu::card::budget::SurfaceBudget;
+use crate::feishu::card::budget::{self, SurfaceBudget};
 use crate::feishu::card::clip;
 use crate::feishu::card::element::CardElement;
 use crate::feishu::card::sanitize::sanitize_markdown;
@@ -28,9 +28,12 @@ pub(crate) const CLIENT_SELECT_ACTION: &str = "client_select";
 pub(crate) const CLIENT_SELECT_OP: &str = "switch";
 pub(crate) const CLIENT_SELECT_PAGE_OP: &str = "page";
 
+/// How much of a target id visible copy (title, label, body) keeps before
+/// clipping; callbacks still carry the exact target id where they need it.
+pub(crate) const TARGET_LABEL_CHARS: usize = 60;
 /// One selector row/button label keeps before clipping; the callback still
 /// carries the exact target id.
-const SELECTOR_LABEL_CHARS: usize = 60;
+const SELECTOR_LABEL_CHARS: usize = TARGET_LABEL_CHARS;
 /// Conservative per-row and per-button JSON overhead beyond the measured text.
 const SELECTOR_ROW_OVERHEAD: usize = 80;
 const SELECTOR_BUTTON_OVERHEAD: usize = 80;
@@ -42,8 +45,63 @@ const SELECTOR_CARD_RESERVE_BYTES: usize = 1_000;
 /// family's measured button-per-card budget.
 const SELECTOR_MAX_SWITCH_BUTTONS: usize = MAX_PICKER_BUTTONS_PER_CARD - 2;
 
-fn display_target(target_id: &str) -> &str {
-    if target_id.is_empty() { "?" } else { target_id }
+/// The clipped, human-visible name of a target Agent Client id.
+pub(crate) fn display_target(target_id: &str) -> String {
+    let label = clip::clip(target_id).cut(SurfaceBudget::chars(TARGET_LABEL_CHARS));
+    if label.is_empty() { "?".to_string() } else { label }
+}
+
+fn clip_target_mentions(text: &str, target_id: &str) -> String {
+    let label = display_target(target_id);
+    if target_id.is_empty() || label == target_id {
+        text.to_string()
+    } else {
+        text.replace(target_id, &label)
+    }
+}
+
+/// Split sanitized card markdown into construct-aware [`budget::CARD_ELEMENT`]
+/// chunks, so unbounded bodies never exceed one element's budget.
+fn markdown_chunks(text: &str) -> Vec<serde_json::Value> {
+    let sanitized = sanitize_markdown(text);
+    let chunks = clip::clip(&sanitized).split(budget::CARD_ELEMENT);
+    if chunks.is_empty() {
+        vec![CardElement::markdown(sanitized).into_value()]
+    } else {
+        chunks
+            .into_iter()
+            .map(|chunk| CardElement::markdown(chunk).into_value())
+            .collect()
+    }
+}
+
+/// Build a single-text card and, if the body pushes it over the card ceilings,
+/// cut the text to the largest prefix that still fits (with the clip marker).
+/// Every returned card is validated with [`fits_card`].
+fn fit_text_card(build: impl Fn(&str) -> serde_json::Value, text: &str) -> serde_json::Value {
+    let card = build(text);
+    if fits_card(&card) {
+        return card;
+    }
+    let total = text.chars().count();
+    let (mut lo, mut hi) = (0usize, total);
+    let mut best = None;
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let candidate = clip::clip(text).cut(SurfaceBudget::chars(mid));
+        let card = build(&candidate);
+        if fits_card(&card) {
+            best = Some(card);
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best.unwrap_or_else(|| {
+        let card = build(&clip::clip(text).cut(SurfaceBudget::chars(0)));
+        debug_assert!(fits_card(&card), "client card shell exceeds one-card budget");
+        card
+    })
 }
 
 fn selector_label(text: &str) -> String {
@@ -206,10 +264,6 @@ fn render_selector_page(
     card_shell("🌐 选择 Agent Client", "blue", elements)
 }
 
-fn selector_card_fits(card: &serde_json::Value) -> bool {
-    card.to_string().len() <= MAX_CARD_JSON_CHARS && card_components(card) <= MAX_CARD_COMPONENTS
-}
-
 /// The bare `/client` selector pages: every configured Agent Client in display
 /// order, each row naming id and kind and marking the running process's active
 /// client, with only non-current rows carrying a switch button. Pages are
@@ -241,7 +295,7 @@ pub(crate) fn build_selector_cards(
                 )
             })
             .collect();
-        if cards.iter().all(selector_card_fits) {
+        if cards.iter().all(fits_card) {
             return Ok(cards);
         }
         if windows.iter().all(|page| page.len() <= 1) || byte_budget <= 1_500 {
@@ -257,43 +311,52 @@ pub(crate) fn build_selector_cards(
 /// A buttonless selector refusal/notice body for a pager click whose config
 /// can no longer be rendered.
 pub(crate) fn build_selector_notice_card(text: &str) -> serde_json::Value {
-    card_shell(
-        "🌐 选择 Agent Client",
-        "grey",
-        vec![CardElement::markdown(sanitize_markdown(text)).into_value()],
-    )
+    let header = "🌐 选择 Agent Client";
+    fit_text_card(|body| card_shell(header, "grey", markdown_chunks(body)), text)
 }
 
 fn title(target_id: &str) -> String {
     format!("♻️ 切换 Agent Client `{}`", display_target(target_id))
 }
 
-/// The confirmation card a busy `/client <id>` posts. `interruption` is the
-/// already-rendered [`crate::bridge::restart::Interruption::sentence`] shared
-/// with `/restart-runtime`; both controls carry the target id and the
-/// Chat/Topic routing.
-pub(crate) fn build_confirm_card(
+fn confirm_refusal_text(target_id: &str) -> String {
+    format!(
+        "⚠️ 无法显示切换到 Agent Client `{}` 的确认卡片：目标 Agent Client id 超出卡片容量，请缩短配置中的 Agent Client id。",
+        display_target(target_id)
+    )
+}
+
+fn render_confirm_card(
     target_id: &str,
     kind: ClientKind,
     interruption: &str,
     thread_key: &ThreadKey,
+    cancel_target: &str,
 ) -> serde_json::Value {
     let target = display_target(target_id);
-    let elements = vec![
+    let mut elements = vec![
         CardElement::markdown(format!("将切换到 Agent Client `{target}`（{kind}）并重启 cola。"))
             .into_value(),
-        CardElement::markdown(interruption).into_value(),
+    ];
+    elements.extend(markdown_chunks(&clip_target_mentions(interruption, target_id)));
+    elements.push(
         CardElement::markdown("以上是发起时的状态；点击确认时 cola 会重新核对配置与目标 Agent Client。")
             .into_value(),
-        button(
-            "确认切换",
-            "danger",
-            thread_key,
-            target_id,
-            CLIENT_SWITCH_CONFIRM_OP,
-        ),
-        button("取消", "default", thread_key, target_id, CLIENT_SWITCH_CANCEL_OP),
-    ];
+    );
+    elements.push(button(
+        "确认切换",
+        "danger",
+        thread_key,
+        target_id,
+        CLIENT_SWITCH_CONFIRM_OP,
+    ));
+    elements.push(button(
+        "取消",
+        "default",
+        thread_key,
+        cancel_target,
+        CLIENT_SWITCH_CANCEL_OP,
+    ));
     card_shell(
         &format!("♻️ 切换到 Agent Client `{target}`？"),
         "orange",
@@ -301,31 +364,62 @@ pub(crate) fn build_confirm_card(
     )
 }
 
+/// The confirmation card a busy `/client <id>` posts, or an explicit refusal
+/// text when the full target id needed by the confirm callback cannot fit one
+/// card.
+pub(crate) fn try_build_confirm_card(
+    target_id: &str,
+    kind: ClientKind,
+    interruption: &str,
+    thread_key: &ThreadKey,
+) -> Result<serde_json::Value, String> {
+    let cancel_target = display_target(target_id);
+    let card = render_confirm_card(target_id, kind, interruption, thread_key, &cancel_target);
+    if fits_card(&card) {
+        Ok(card)
+    } else {
+        Err(confirm_refusal_text(target_id))
+    }
+}
+
+/// The confirmation card a busy `/client <id>` posts. If the exact target id
+/// required by the confirm callback cannot fit any card, returns a fitting
+/// explicit-refusal card instead of a card Feishu rejects.
+pub(crate) fn build_confirm_card(
+    target_id: &str,
+    kind: ClientKind,
+    interruption: &str,
+    thread_key: &ThreadKey,
+) -> serde_json::Value {
+    try_build_confirm_card(target_id, kind, interruption, thread_key).unwrap_or_else(|text| {
+        fit_text_card(
+            |body| card_shell("♻️ 切换 Agent Client", "grey", markdown_chunks(body)),
+            &text,
+        )
+    })
+}
+
 /// The click's ack: what is happening now. Buttonless, because the click is
 /// already spent.
 pub(crate) fn build_progress_card(target_id: &str, lead: &str) -> serde_json::Value {
-    card_shell(
-        &title(target_id),
-        "orange",
-        vec![CardElement::markdown(lead).into_value()],
-    )
+    let header = title(target_id);
+    let text = clip_target_mentions(lead, target_id);
+    fit_text_card(|body| card_shell(&header, "orange", markdown_chunks(body)), &text)
 }
 
 /// The switch's outcome, PATCHed onto the same message after the ack budget.
 pub(crate) fn build_result_card(target_id: &str, text: &str) -> serde_json::Value {
-    card_shell(
-        &title(target_id),
-        "orange",
-        vec![CardElement::markdown(text).into_value()],
-    )
+    let header = title(target_id);
+    let text = clip_target_mentions(text, target_id);
+    fit_text_card(|body| card_shell(&header, "orange", markdown_chunks(body)), &text)
 }
 
 /// The cancel ack.
 pub(crate) fn build_cancelled_card(target_id: &str) -> serde_json::Value {
-    card_shell(
-        &title(target_id),
-        "grey",
-        vec![CardElement::markdown("已取消切换 Agent Client；配置未改写，cola 未重启。").into_value()],
+    let header = title(target_id);
+    fit_text_card(
+        |body| card_shell(&header, "grey", markdown_chunks(body)),
+        "已取消切换 Agent Client；配置未改写，cola 未重启。",
     )
 }
 

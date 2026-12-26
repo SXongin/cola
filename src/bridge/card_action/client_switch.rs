@@ -25,7 +25,7 @@ use crate::bridge::restart::{
 };
 use crate::feishu::card::client_switch::{
     CLIENT_SWITCH_CANCEL_OP, CLIENT_SWITCH_CONFIRM_OP, build_cancelled_card, build_progress_card,
-    build_result_card,
+    build_result_card, display_target,
 };
 
 /// The action tag's target id, accepting the payload spellings a persisted or
@@ -48,10 +48,6 @@ pub(crate) fn clicked_target(value: &serde_json::Value) -> String {
         }
     }
     String::new()
-}
-
-fn display_target(target_id: &str) -> &str {
-    if target_id.is_empty() { "?" } else { target_id }
 }
 
 /// What a card that already decided answers: the same surface its decision
