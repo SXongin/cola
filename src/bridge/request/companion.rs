@@ -129,7 +129,12 @@ pub(crate) fn describe_permission_card_body(
     companion: Option<&CompanionDelivery>,
 ) -> String {
     match companion {
-        Some(delivery) => describe_permission_summary(p, delivery),
+        Some(delivery) => {
+            let body = describe_permission_summary(p, delivery);
+            body.strip_suffix(&format!("\n\n{}", crate::feishu::card::vocab::PERMISSION_ASK))
+                .unwrap_or(&body)
+                .to_string()
+        }
         None => describe_permission_details(p),
     }
 }

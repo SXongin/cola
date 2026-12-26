@@ -1376,11 +1376,12 @@ pub(crate) fn describe_permission(p: &crate::backend::types::PermissionRequest) 
     describe_permission_with(p, false)
 }
 
-/// The detail body below a permission card's summary and controls: the same
-/// complete description minus the action heading and any target bullet or
-/// metadata line that just repeats the one-line summary already shown above.
-/// The full pattern stays when the summary clipped it, and reason, diff,
-/// counts, remaining metadata and the ask stay intact.
+/// The detail body below a permission card's summary, prompt and controls: the
+/// same complete description minus the action heading, any target bullet or
+/// metadata line that just repeats the one-line summary already shown above,
+/// and the decision prompt (the card puts that above the controls). The full
+/// pattern stays when the summary clipped it, and reason, diff, counts and
+/// remaining metadata stay intact.
 pub(crate) fn describe_permission_details(p: &crate::backend::types::PermissionRequest) -> String {
     describe_permission_with(p, true)
 }
@@ -1447,13 +1448,12 @@ fn describe_permission_with(p: &crate::backend::types::PermissionRequest, detail
         append_permission_metadata(&mut s, p, details_only, summary_object.as_deref());
     }
 
+    if details_only {
+        return s.trim_end_matches('\n').to_string();
+    }
     s.push('\n');
     s.push_str(crate::feishu::card::vocab::PERMISSION_ASK);
-    if details_only {
-        s.trim_start_matches('\n').to_string()
-    } else {
-        s
-    }
+    s
 }
 
 /// Append the unified diff (and its change counts) of an edit/patch
@@ -2192,7 +2192,8 @@ Index: /proj/src/main.rs
     }
 
     /// A short target shown whole above the controls is not repeated in the
-    /// detail below them: only the ask remains.
+    /// A short target shown whole above the controls leaves no detail body;
+    /// the card renders the decision prompt above the controls too.
     #[test]
     fn permission_card_details_omit_the_action_and_a_whole_short_target() {
         let p = crate::backend::types::PermissionRequest {
@@ -2211,8 +2212,8 @@ Index: /proj/src/main.rs
         );
         assert_eq!(
             describe_permission_details(&p),
-            crate::feishu::card::vocab::PERMISSION_ASK,
-            "the action heading and whole target stay only above the controls"
+            "",
+            "the action heading, whole target and decision prompt stay out of the detail"
         );
     }
 
@@ -2266,7 +2267,8 @@ Index: /proj/src/main.rs
             assert_eq!(permission_target(&p), expected);
             assert_eq!(
                 describe_permission_details(&p),
-                crate::feishu::card::vocab::PERMISSION_ASK
+                "",
+                "an unchanged one-line target leaves no detail body"
             );
         }
     }
@@ -2338,8 +2340,8 @@ Index: /proj/src/main.rs
         );
         assert!(
             details.contains("**目录**: `/work`")
-                && details.contains(crate::feishu::card::vocab::PERMISSION_ASK),
-            "other metadata and the ask stay: {details}"
+                && !details.contains(crate::feishu::card::vocab::PERMISSION_ASK),
+            "other metadata stays and the decision prompt is left to the card header: {details}"
         );
     }
 

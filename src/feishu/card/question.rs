@@ -2880,7 +2880,7 @@ mod tests {
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
         assert!(element::is(&elements[0], ElementTag::Markdown));
-        assert_eq!(elements[0]["content"], summary);
+        assert_eq!(elements[0]["content"], format!("{summary}\n{PERMISSION_ASK}"));
         assert!(
             summary.contains("编辑文件") && summary.contains("src/main.rs"),
             "the summary names the action and path: {summary}"
@@ -2891,7 +2891,7 @@ mod tests {
             .expect("the permission buttons");
         assert_eq!(
             first_button, 1,
-            "only the one-line summary markdown precedes the button row: {card}"
+            "only the summary-and-prompt markdown precedes the button row: {card}"
         );
         let last_button = elements
             .iter()
@@ -2912,6 +2912,10 @@ mod tests {
             full.contains("**改动**") && full.contains("+new line") && full.contains("@@ -1 +1 @@"),
             "the full target body stays complete below the buttons: {full}"
         );
+        assert!(
+            !full.contains(PERMISSION_ASK),
+            "the decision prompt is above the controls, not repeated in the detail: {full}"
+        );
         assert_eq!(
             elements
                 .iter()
@@ -2924,8 +2928,8 @@ mod tests {
         );
     }
 
-    /// On a short in-budget permission, the card shows the action/target once
-    /// above the controls and only the ask below them.
+    /// On a short in-budget permission, the card shows the action/target and
+    /// decision prompt once above the controls and no repeated detail below.
     #[test]
     fn short_permission_card_does_not_repeat_its_action_and_target_below_the_controls() {
         use crate::backend::types::PermissionRequest;
@@ -2956,16 +2960,21 @@ mod tests {
         let elements = card["body"]["elements"].as_array().expect("body elements");
         assert_eq!(
             elements[0]["content"],
-            "📖 读取文件 `/tmp/opencode/permission-demo.env`"
+            format!("📖 读取文件 `/tmp/opencode/permission-demo.env`\n{PERMISSION_ASK}")
         );
         assert!(element::is(&elements[1], ElementTag::Button));
-        let detail = elements
-            .last()
-            .and_then(|element| element["content"].as_str())
-            .expect("the detail markdown after the controls");
         assert_eq!(
-            detail, PERMISSION_ASK,
-            "the short card repeats neither the action heading nor its path below the controls: {card}"
+            elements
+                .iter()
+                .filter(|element| element::is(element, ElementTag::Markdown))
+                .count(),
+            2,
+            "only the summary-and-prompt markdown and the scope note remain: {card}"
+        );
+        assert_eq!(
+            elements.last().and_then(|element| element["content"].as_str()),
+            Some(ALWAYS_SCOPE_NOTE),
+            "no detail element follows the controls: {card}"
         );
         assert_eq!(
             card.to_string()
@@ -2973,6 +2982,11 @@ mod tests {
                 .count(),
             1,
             "the path is shown once in the card: {card}"
+        );
+        assert_eq!(
+            card.to_string().matches(PERMISSION_ASK).count(),
+            1,
+            "the decision prompt appears once, before the controls: {card}"
         );
     }
 
@@ -2999,10 +3013,15 @@ mod tests {
             target_digest: 0,
         };
         let summary = crate::bridge::request::kind::permission_target(&request);
-        let body = crate::bridge::request::companion::describe_permission_summary(&request, &delivery);
+        let body =
+            crate::bridge::request::companion::describe_permission_card_body(&request, Some(&delivery));
         assert!(
             body.starts_with(&summary),
-            "the companion body begins with the target summary: {body}"
+            "the companion card body begins with the target summary: {body}"
+        );
+        assert!(
+            !body.contains(PERMISSION_ASK),
+            "the card chooser strips the companion's trailing prompt: {body}"
         );
         let card = build_permission_card(
             "ses",
@@ -3017,7 +3036,11 @@ mod tests {
             Some(42),
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
-        assert_eq!(elements[0]["content"], summary);
+        assert_eq!(
+            elements[0]["content"],
+            format!("{summary}\n{PERMISSION_ASK}"),
+            "summary and prompt lead the controls"
+        );
         let full = elements
             .last()
             .and_then(|element| element["content"].as_str())
@@ -3029,6 +3052,10 @@ mod tests {
         assert!(
             full.contains("**目标长度**") && full.contains("**完整内容**"),
             "the detail still carries the target summary fields: {full}"
+        );
+        assert!(
+            !full.contains(PERMISSION_ASK),
+            "the prompt is not repeated at the end of the detail: {full}"
         );
         assert_eq!(
             elements
@@ -3083,14 +3110,17 @@ mod tests {
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
         assert!(element::is(&elements[0], ElementTag::Markdown));
-        assert_eq!(elements[0]["content"], summary_line);
+        assert_eq!(
+            elements[0]["content"],
+            format!("{summary_line}\n{PERMISSION_ASK}")
+        );
         let first_button = elements
             .iter()
             .position(|element| element::is(element, ElementTag::Button))
             .expect("the fallback buttons");
         assert_eq!(
             first_button, 1,
-            "only the one-line summary markdown precedes the control row: {card}"
+            "only the summary-and-prompt markdown precedes the control row: {card}"
         );
         let last_button = elements
             .iter()
@@ -3112,8 +3142,8 @@ mod tests {
                 && full.contains("**摘要**")
                 && full.contains(&excerpt)
                 && full.contains("**风险**")
-                && full.contains(PERMISSION_ASK),
-            "the complete summary, risk and ask follow the buttons: {full}"
+                && !full.contains(PERMISSION_ASK),
+            "the complete summary and risk follow the controls, without the prompt repeated: {full}"
         );
     }
 
@@ -3138,7 +3168,10 @@ mod tests {
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
         assert!(element::is(&elements[0], ElementTag::Markdown));
-        assert_eq!(elements[0]["content"], "⚡ **执行 Shell 命令** `echo long`");
+        assert_eq!(
+            elements[0]["content"],
+            "⚡ **执行 Shell 命令** `echo long`\n确认批准将执行上面这个未能在卡片上完整显示的目标。"
+        );
         assert!(element::is(&elements[1], ElementTag::Button));
         assert_eq!(elements[1]["text"]["content"], "✅ 确认批准");
         assert!(element::is(&elements[2], ElementTag::Button));
@@ -3148,8 +3181,8 @@ mod tests {
         assert!(
             detail.contains("**目标长度**")
                 && detail.contains(fallback_permission_risk_note())
-                && detail.contains("确认批准将执行上面这个未能在卡片上完整显示的目标。"),
-            "the full risk detail follows the buttons: {detail}"
+                && !detail.contains("确认批准将执行上面这个未能在卡片上完整显示的目标。"),
+            "the full risk detail follows the buttons without repeating the confirmation prompt: {detail}"
         );
     }
 
