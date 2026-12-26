@@ -21,7 +21,7 @@ use crate::feishu::card::permission::FallbackLoss;
 use crate::feishu::card::tool_render::{DIFF_TRUNCATION_NOTE, diff_from_metadata, parse_edit_diff};
 use crate::feishu::card::tool_view::{PermissionView, permission_view};
 
-use super::companion::{describe_permission_for, patterns_target_digest};
+use super::companion::{describe_permission_card_body, describe_permission_for, patterns_target_digest};
 use super::delivery::RECEIPT_MAX_CHARS;
 
 use super::flow::{RequestFlow, session_belongs_to};
@@ -909,19 +909,23 @@ pub(crate) const AUTOACCEPT_RECEIPT: &str =
 /// A one-line label, not the target budget the full body carries.
 const PERMISSION_TARGET_OBJECT_CHARS: usize = 60;
 
-/// Compact one-line target for a permission's receipt and card summary: the
-/// action plus the first pattern (or the edited file for edit/patch) — what the
-/// decision was about, for when the position alone cannot say (a sub-task
-/// child's block has no command panel on the parent card; a toggle resolves
-/// several at once). Whitespace is flattened to one line and backticks become
-/// apostrophes, so server-provided content cannot break the markdown element
-/// or split the card's summary line.
-pub(crate) fn permission_target(p: &crate::backend::types::PermissionRequest) -> String {
+/// Whether `summary_object` displays the complete `raw` target on one line
+/// (no clipping, no newline structure, no backtick substitution): the detail
+/// body may then omit that target.
+fn summary_object_matches(summary_object: &str, raw: &str) -> bool {
+    let raw = raw.trim();
+    !raw.contains(['`', '\n', '\r']) && summary_object == raw
+}
+
+/// The card summary's one-line object (pattern, edited file or diff path),
+/// flattened to one line with backticks made safe and clipped to the summary
+/// column. Only embedded line breaks become spaces, so a valid path or command
+/// with consecutive spaces keeps them (and can still match the body exactly).
+fn permission_object(p: &crate::backend::types::PermissionRequest) -> Option<String> {
     let action = p.permission.as_deref().unwrap_or("?");
-    let PermissionView { icon, label, .. } = permission_view(action);
     let clip_object = |object: &str| {
-        let flattened = object.split_whitespace().collect::<Vec<_>>().join(" ");
-        let safe = flattened.replace('`', "'");
+        let flattened = object.replace("\r\n", "\n").replace(['\r', '\n'], " ");
+        let safe = flattened.trim().replace('`', "'");
         clip::clip(&safe).cut(SurfaceBudget::chars(PERMISSION_TARGET_OBJECT_CHARS))
     };
     let pattern = p
@@ -939,7 +943,7 @@ pub(crate) fn permission_target(p: &crate::backend::types::PermissionRequest) ->
     // An edit/patch is about the file (the body shows its diff); every other
     // action is about its first pattern. A diff carrying its path only in the
     // patch (V2 `files`) still names that file in the summary.
-    let object = if permission_view(action).renders_diff_body {
+    if permission_view(action).renders_diff_body {
         file.or_else(|| {
             diff_from_metadata(p.metadata.as_ref())
                 .and_then(|diff| parse_edit_diff(&diff))
@@ -950,8 +954,20 @@ pub(crate) fn permission_target(p: &crate::backend::types::PermissionRequest) ->
         .or(pattern)
     } else {
         pattern.or(file)
-    };
-    match object {
+    }
+}
+
+/// Compact one-line target for a permission's receipt and card summary: the
+/// action plus the first pattern (or the edited file for edit/patch) — what the
+/// decision was about, for when the position alone cannot say (a sub-task
+/// child's block has no command panel on the parent card; a toggle resolves
+/// several at once). Whitespace line breaks are flattened to one line and
+/// backticks become apostrophes, so server-provided content cannot break the
+/// markdown element or split the card's summary line.
+pub(crate) fn permission_target(p: &crate::backend::types::PermissionRequest) -> String {
+    let action = p.permission.as_deref().unwrap_or("?");
+    let PermissionView { icon, label, .. } = permission_view(action);
+    match permission_object(p) {
         Some(object) => format!("{icon} {label} `{object}`"),
         None => format!("{icon} {label}"),
     }
@@ -1044,7 +1060,7 @@ fn permission_card(
     dir: &str,
 ) -> serde_json::Value {
     let companion = flow.companion_for(&PendingRequest::Permission(p.clone()));
-    let body = describe_permission_for(p, companion.as_ref());
+    let body = describe_permission_card_body(p, companion.as_ref());
     let summary = permission_target(p);
     let summary_digest = companion.as_ref().map(|_| patterns_target_digest(p));
     crate::feishu::card::permission::build_permission_card(
@@ -1353,6 +1369,19 @@ const PERMISSION_INPUT_CAPTION: &str = crate::feishu::card::vocab::INPUT_LABEL;
 /// permission card (and reused verbatim by its inline block, so the two look and
 /// behave alike).
 pub(crate) fn describe_permission(p: &crate::backend::types::PermissionRequest) -> String {
+    describe_permission_with(p, false)
+}
+
+/// The detail body below a permission card's summary and controls: the same
+/// complete description minus the action heading and any target bullet or
+/// metadata line that just repeats the one-line summary already shown above.
+/// The full pattern stays when the summary clipped it, and reason, diff,
+/// counts, remaining metadata and the ask stay intact.
+pub(crate) fn describe_permission_details(p: &crate::backend::types::PermissionRequest) -> String {
+    describe_permission_with(p, true)
+}
+
+fn describe_permission_with(p: &crate::backend::types::PermissionRequest, details_only: bool) -> String {
     let action = p.permission.as_deref().unwrap_or("?");
     let PermissionView {
         icon,
@@ -1360,7 +1389,12 @@ pub(crate) fn describe_permission(p: &crate::backend::types::PermissionRequest) 
         renders_diff_body,
         ..
     } = permission_view(action);
-    let mut s = format!("{icon} **{label}**\n");
+    let summary_object = details_only.then(|| permission_object(p)).flatten();
+    let mut s = if details_only {
+        String::new()
+    } else {
+        format!("{icon} **{label}**\n")
+    };
 
     // A client-agnostic explanatory line: Codex's approval requests carry a
     // `reason` (a network rule, extra write access), and showing it is the
@@ -1380,107 +1414,152 @@ pub(crate) fn describe_permission(p: &crate::backend::types::PermissionRequest) 
     }
 
     if !p.patterns.is_empty() {
-        s.push_str("**对象**:\n");
         // Every target shares the one display budget, charged against their
         // SUM. The permission flow proves the sum fits before offering the card
         // (`PermissionRequest::targets_are_fully_shown`), so a per-pattern clip
         // here is only reachable on a surface that bypasses that proof — never
         // on a button a user can approve.
         let budget = crate::backend::PERMISSION_TARGET_MAX_CHARS;
-        for r in &p.patterns {
-            s.push_str(&format!(
-                "- `{}`\n",
-                clip::clip(r).cut(SurfaceBudget::chars(budget))
-            ));
+        let targets: Vec<String> = p
+            .patterns
+            .iter()
+            .filter(|pattern| {
+                !(details_only
+                    && summary_object
+                        .as_deref()
+                        .is_some_and(|object| summary_object_matches(object, pattern)))
+            })
+            .map(|pattern| clip::clip(pattern).cut(SurfaceBudget::chars(budget)))
+            .collect();
+        if !targets.is_empty() {
+            s.push_str("**对象**:\n");
+            for target in targets {
+                s.push_str(&format!("- `{target}`\n"));
+            }
         }
     }
 
+    if !append_permission_diff(&mut s, p, renders_diff_body) {
+        append_permission_metadata(&mut s, p, details_only, summary_object.as_deref());
+    }
+
+    s.push('\n');
+    s.push_str(crate::feishu::card::vocab::PERMISSION_ASK);
+    if details_only {
+        s.trim_start_matches('\n').to_string()
+    } else {
+        s
+    }
+}
+
+/// Append the unified diff (and its change counts) of an edit/patch
+/// permission. Returns whether a diff was rendered.
+fn append_permission_diff(
+    s: &mut String,
+    p: &crate::backend::types::PermissionRequest,
+    renders_diff_body: bool,
+) -> bool {
     // An edit/patch/apply_patch permission carries its unified diff — V1's
     // `{filepath, diff}`, V2's `{files: [{file, patch, …}]}` — and that IS the
     // request, so show the actual changed lines instead of dumping raw metadata
     // JSON (which used to make the card show a wall of escaped diff text).
     let diff = diff_from_metadata(p.metadata.as_ref());
-    if renders_diff_body && let Some(diff) = diff.as_deref() {
-        let parsed = parse_edit_diff(diff);
-        let metadata_filepath = p
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("filepath"))
-            .and_then(|v| v.as_str());
-        let path = metadata_filepath
-            .or_else(|| parsed.as_ref().and_then(|d| d.path.as_deref()))
-            .or_else(|| p.patterns.first().map(String::as_str))
-            .unwrap_or("?");
-        let shown_path = clip::clip(path).cut(SurfaceBudget::chars(200));
-        match parsed.as_ref() {
-            Some(d) => s.push_str(&format!(
-                "**改动**: 📄 `{shown_path}` (+{} −{})\n",
-                d.additions, d.deletions
-            )),
-            None => s.push_str(&format!("**改动**: 📄 `{shown_path}`\n")),
-        }
-        // The fence language follows the ONE path the card already selected for
-        // its header — metadata `filepath`, else the diff's own path, else the
-        // first pattern (#794). No agreement check runs across every touched
-        // file, so a multi-file patch fences with the selected file's grammar.
-        let language = language_for_path(path);
-        let body = parsed.map(|d| d.body).unwrap_or_else(|| diff.to_string());
-        // Clip BARE, then say so outside the fence: the `…` a marked cut
-        // appends immediately before the closing fence stops Feishu rendering
-        // the block as code at all (#788) — and this is the card where a reader
-        // decides whether to approve the change, so losing the code block is
-        // worse here than anywhere. The budget is the Tool Panel's own escaped
-        // byte cap (#792): the same diff renders under the same limit on both
-        // surfaces, and bytes are what the card's JSON budget counts. The
-        // language passed here is the same one the fence below is given, so the
-        // opening tag's bytes are inside the cap, not beside it.
-        let clipped = clip::clip(&body).cut_fenced(Some(language), budget::DIFF_FENCED);
-        let was_clipped = clipped.len() != body.len();
-        s.push_str(&crate::feishu::card::fenced_code(&clipped, Some(language)));
+    let Some(diff) = diff.as_deref().filter(|_| renders_diff_body) else {
+        return false;
+    };
+    let parsed = parse_edit_diff(diff);
+    let metadata_filepath = p
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("filepath"))
+        .and_then(|v| v.as_str());
+    let path = metadata_filepath
+        .or_else(|| parsed.as_ref().and_then(|d| d.path.as_deref()))
+        .or_else(|| p.patterns.first().map(String::as_str))
+        .unwrap_or("?");
+    let shown_path = clip::clip(path).cut(SurfaceBudget::chars(200));
+    match parsed.as_ref() {
+        Some(d) => s.push_str(&format!(
+            "**改动**: 📄 `{shown_path}` (+{} −{})\n",
+            d.additions, d.deletions
+        )),
+        None => s.push_str(&format!("**改动**: 📄 `{shown_path}`\n")),
+    }
+    // The fence language follows the ONE path the card already selected for
+    // its header — metadata `filepath`, else the diff's own path, else the
+    // first pattern (#794). No agreement check runs across every touched
+    // file, so a multi-file patch fences with the selected file's grammar.
+    let language = language_for_path(path);
+    let body = parsed.map(|d| d.body).unwrap_or_else(|| diff.to_string());
+    // Clip BARE, then say so outside the fence: the `…` a marked cut
+    // appends immediately before the closing fence stops Feishu rendering
+    // the block as code at all (#788) — and this is the card where a reader
+    // decides whether to approve the change, so losing the code block is
+    // worse here than anywhere. The budget is the Tool Panel's own escaped
+    // byte cap (#792): the same diff renders under the same limit on both
+    // surfaces, and bytes are what the card's JSON budget counts. The
+    // language passed here is the same one the fence below is given, so the
+    // opening tag's bytes are inside the cap, not beside it.
+    let clipped = clip::clip(&body).cut_fenced(Some(language), budget::DIFF_FENCED);
+    let was_clipped = clipped.len() != body.len();
+    s.push_str(&crate::feishu::card::fenced_code(&clipped, Some(language)));
+    s.push('\n');
+    if was_clipped {
+        s.push_str(DIFF_TRUNCATION_NOTE);
         s.push('\n');
-        if was_clipped {
-            s.push_str(DIFF_TRUNCATION_NOTE);
-            s.push('\n');
-        }
-    } else if let Some(meta) = &p.metadata {
-        // Metadata often carries richer context (e.g. bash command, tool input)
-        let mut shown = 0;
-        for (key, label) in [
-            ("command", "命令"),
-            ("cwd", "目录"),
-            ("description", "说明"),
-            ("input", PERMISSION_INPUT_CAPTION),
-            ("path", "路径"),
-        ] {
-            if let Some(v) = meta.get(key) {
-                let val = v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string());
-                s.push_str(&format!(
-                    "**{}**: `{}`\n",
-                    label,
-                    clip::clip(&val).cut(SurfaceBudget::chars(200))
-                ));
-                shown += 1;
-                if shown >= 3 {
-                    break;
-                }
+    }
+    true
+}
+
+/// Append the non-diff metadata block (or its compact fallback), skipping a
+/// value the detail-only body already shows whole in its summary.
+fn append_permission_metadata(
+    s: &mut String,
+    p: &crate::backend::types::PermissionRequest,
+    details_only: bool,
+    summary_object: Option<&str>,
+) {
+    let Some(meta) = &p.metadata else {
+        return;
+    };
+    // Metadata often carries richer context (e.g. bash command, tool input)
+    let mut present = 0;
+    let mut shown = 0;
+    for (key, label) in [
+        ("command", "命令"),
+        ("cwd", "目录"),
+        ("description", "说明"),
+        ("input", PERMISSION_INPUT_CAPTION),
+        ("path", "路径"),
+    ] {
+        if let Some(v) = meta.get(key) {
+            present += 1;
+            let val = v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string());
+            if details_only && summary_object.is_some_and(|object| summary_object_matches(object, &val)) {
+                continue;
             }
-        }
-        if shown == 0 {
-            let compact = serde_json::to_string(meta).unwrap_or_default();
-            if compact.len() > 300 {
-                s.push_str(&format!(
-                    "**详情**: `{}`",
-                    clip::clip(&compact).cut(SurfaceBudget::chars(300))
-                ));
-            } else if !compact.is_empty() && compact != "{}" {
-                s.push_str(&format!("**详情**: `{}`", compact));
+            s.push_str(&format!(
+                "**{}**: `{}`\n",
+                label,
+                clip::clip(&val).cut(SurfaceBudget::chars(200))
+            ));
+            shown += 1;
+            if shown >= 3 {
+                break;
             }
         }
     }
-
-    s.push('\n');
-    s.push_str(crate::feishu::card::vocab::PERMISSION_ASK);
-    s
+    if present == 0 {
+        let compact = serde_json::to_string(meta).unwrap_or_default();
+        if compact.len() > 300 {
+            s.push_str(&format!(
+                "**详情**: `{}`",
+                clip::clip(&compact).cut(SurfaceBudget::chars(300))
+            ));
+        } else if !compact.is_empty() && compact != "{}" {
+            s.push_str(&format!("**详情**: `{}`", compact));
+        }
+    }
 }
 
 /// The character count of the body `describe_permission` renders, after the
@@ -2105,6 +2184,130 @@ Index: /proj/src/main.rs
         assert!(
             target.contains("`echo ok 'rm -rf /'`") && !target.contains('\n'),
             "the summary is one line with a safe code span: {target:?}"
+        );
+    }
+
+    /// A short target shown whole above the controls is not repeated in the
+    /// detail below them: only the ask remains.
+    #[test]
+    fn permission_card_details_omit_the_action_and_a_whole_short_target() {
+        let p = crate::backend::types::PermissionRequest {
+            request_id: "per_short".into(),
+            session_id: Some("ses_1".into()),
+            permission: Some("read".into()),
+            patterns: vec!["/tmp/opencode/permission-demo.env".into()],
+            metadata: None,
+            always: Vec::new(),
+            always_supported: true,
+            decision: Default::default(),
+        };
+        assert_eq!(
+            permission_target(&p),
+            "📖 读取文件 `/tmp/opencode/permission-demo.env`"
+        );
+        assert_eq!(
+            describe_permission_details(&p),
+            crate::feishu::card::vocab::PERMISSION_ASK,
+            "the action heading and whole target stay only above the controls"
+        );
+    }
+
+    /// A clipped, multiline or backtick-bearing target is not represented
+    /// wholly by the one-line summary, so the detail still carries it verbatim
+    /// below the controls (without repeating the action heading).
+    #[test]
+    fn permission_card_details_keep_long_multiline_and_backtick_targets() {
+        let long = "echo ".to_owned() + &"x".repeat(100);
+        for target in [long.as_str(), "echo ok\nrm -rf /", "echo `x`"] {
+            let p = crate::backend::types::PermissionRequest {
+                request_id: "per_long".into(),
+                session_id: Some("ses_1".into()),
+                permission: Some("bash".into()),
+                patterns: vec![target.into()],
+                metadata: None,
+                always: Vec::new(),
+                always_supported: true,
+                decision: Default::default(),
+            };
+            let details = describe_permission_details(&p);
+            assert!(
+                details.contains(&format!("- `{target}`")),
+                "the unclipped target stays below: {details}"
+            );
+            assert!(
+                !details.contains("**执行 Shell 命令**"),
+                "the action heading is not repeated: {details}"
+            );
+        }
+    }
+
+    /// Consecutive spaces inside a path are preserved in the summary (and the
+    /// unchanged one-line path is not repeated in the detail).
+    #[test]
+    fn permission_target_preserves_consecutive_spaces_inside_a_path() {
+        let p = crate::backend::types::PermissionRequest {
+            request_id: "per_spaces".into(),
+            session_id: Some("ses_1".into()),
+            permission: Some("read".into()),
+            patterns: vec!["/proj/a  b.rs".into()],
+            metadata: None,
+            always: Vec::new(),
+            always_supported: true,
+            decision: Default::default(),
+        };
+        assert_eq!(permission_target(&p), "📖 读取文件 `/proj/a  b.rs`");
+        assert_eq!(
+            describe_permission_details(&p),
+            crate::feishu::card::vocab::PERMISSION_ASK
+        );
+    }
+
+    /// An edit keeps its change line and fenced diff below the controls, while
+    /// the action heading and the single path bullet already shown in the
+    /// summary are not repeated.
+    #[test]
+    fn permission_card_details_keep_the_diff_without_repeating_the_summary() {
+        let diff = "--- /proj/src/main.rs\n+++ /proj/src/main.rs\n@@ -1 +1 @@\n-old\n+new";
+        let p = perm(
+            "edit",
+            serde_json::json!({ "filepath": "/proj/src/main.rs", "diff": diff }),
+        );
+        let details = describe_permission_details(&p);
+        assert!(
+            !details.contains("**编辑文件**") && !details.contains("**对象**"),
+            "the action and duplicate single target are omitted: {details}"
+        );
+        assert!(
+            details.contains("**改动**: 📄 `/proj/src/main.rs` (+1 −1)")
+                && details.contains("```rust\n@@ -1 +1 @@")
+                && details.contains("+new"),
+            "the diff and its counts stay below: {details}"
+        );
+    }
+
+    /// Metadata already carried whole by the summary is omitted from the
+    /// detail, while other metadata keys stay.
+    #[test]
+    fn permission_card_details_skip_metadata_equal_to_the_summary() {
+        let p = crate::backend::types::PermissionRequest {
+            request_id: "per_bash".into(),
+            session_id: Some("ses_1".into()),
+            permission: Some("bash".into()),
+            patterns: vec!["ls -la".into()],
+            metadata: Some(serde_json::json!({ "command": "ls -la", "cwd": "/work" })),
+            always: Vec::new(),
+            always_supported: true,
+            decision: Default::default(),
+        };
+        let details = describe_permission_details(&p);
+        assert!(
+            !details.contains("**命令**: `ls -la`") && !details.contains("**对象**"),
+            "the duplicate command and bullet are omitted: {details}"
+        );
+        assert!(
+            details.contains("**目录**: `/work`")
+                && details.contains(crate::feishu::card::vocab::PERMISSION_ASK),
+            "other metadata and the ask stay: {details}"
         );
     }
 

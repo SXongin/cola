@@ -54,6 +54,15 @@ async fn permission_poller_sends_card_and_card_action_replies() {
         "permission body missing: {}",
         card_text
     );
+    assert_eq!(
+        card_text.matches("ls -la").count(),
+        1,
+        "the short inline summary is shown once, not repeated below the controls: {card_text}"
+    );
+    assert!(
+        !card_text.contains("**执行 Shell 命令**"),
+        "the action heading is not repeated below the controls: {card_text}"
+    );
     assert!(
         card_text.contains("允许一次"),
         "allow button missing: {}",

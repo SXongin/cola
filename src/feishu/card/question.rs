@@ -2924,6 +2924,58 @@ mod tests {
         );
     }
 
+    /// On a short in-budget permission, the card shows the action/target once
+    /// above the controls and only the ask below them.
+    #[test]
+    fn short_permission_card_does_not_repeat_its_action_and_target_below_the_controls() {
+        use crate::backend::types::PermissionRequest;
+        let request = PermissionRequest {
+            request_id: "per_short".into(),
+            session_id: Some("ses".into()),
+            permission: Some("read".into()),
+            patterns: vec!["/tmp/opencode/permission-demo.env".into()],
+            metadata: None,
+            always: Vec::new(),
+            always_supported: true,
+            decision: Default::default(),
+        };
+        let summary = crate::bridge::request::kind::permission_target(&request);
+        let details = crate::bridge::request::companion::describe_permission_card_body(&request, None);
+        let card = build_permission_card(
+            "ses",
+            "per_short",
+            PermissionCardBody {
+                summary: &summary,
+                body: &details,
+            },
+            "/proj",
+            true,
+            PermissionDecision::Ordinary,
+            None,
+        );
+        let elements = card["body"]["elements"].as_array().expect("body elements");
+        assert_eq!(
+            elements[0]["content"],
+            "📖 读取文件 `/tmp/opencode/permission-demo.env`"
+        );
+        assert!(element::is(&elements[1], ElementTag::Button));
+        let detail = elements
+            .last()
+            .and_then(|element| element["content"].as_str())
+            .expect("the detail markdown after the controls");
+        assert_eq!(
+            detail, PERMISSION_ASK,
+            "the short card repeats neither the action heading nor its path below the controls: {card}"
+        );
+        assert_eq!(
+            card.to_string()
+                .matches("/tmp/opencode/permission-demo.env")
+                .count(),
+            1,
+            "the path is shown once in the card: {card}"
+        );
+    }
+
     /// A companion-delivered standalone card shows its target summary once
     /// above the controls; the body below starts at the summary's detail rather
     /// than repeating the same target line.
