@@ -143,11 +143,16 @@ async fn background_proceeds_when_the_status_read_fails() {
     backend.with_background_supported(true);
     backend.status_read_fails("status endpoint down");
     let background_calls = backend.background_calls.clone();
+    let status_reads = backend.session_status_reads.clone();
     let (app, platform) = build_app(cfg, backend).await;
     seed_session(&app, "ses_test", "/work").await;
 
     send_command(&app, "/background", "msg_background_read_failed").await;
 
+    assert!(
+        status_reads.lock().await.iter().any(|id| id == "ses_test"),
+        "the command must attempt the best-effort status read"
+    );
     assert_eq!(
         background_calls.lock().await.as_slice(),
         ["ses_test".to_string()],

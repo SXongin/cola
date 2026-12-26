@@ -1424,10 +1424,6 @@ impl crate::backend::Backend for MockBackend {
 
     async fn background(&self, session_id: &str) -> crate::error::Result<()> {
         self.background_calls.lock().await.push(session_id.to_string());
-        self.recovery_ops
-            .lock()
-            .await
-            .push(format!("background:{session_id}"));
         Ok(())
     }
 
