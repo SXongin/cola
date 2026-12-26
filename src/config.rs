@@ -957,6 +957,19 @@ impl Config {
         })
     }
 
+    /// Every configured Agent Client in display order: the implicit `default`
+    /// first, then declared ids in `BTreeMap` order, each with its kind.
+    /// Validates the whole config (including `bridge.default_client`) first.
+    pub(crate) fn configured_clients(&self) -> Result<Vec<(String, ClientKind)>, ClientConfigError> {
+        self.active_client()?;
+        let mut clients = vec![(DEFAULT_CLIENT_ID.to_string(), ClientKind::Opencode)];
+        for (id, entry) in &self.clients {
+            let kind = entry.kind_for(id)?;
+            clients.push((id.clone(), kind));
+        }
+        Ok(clients)
+    }
+
     /// Resolve the active client and fold its OpenCode options into
     /// [`Config::opencode`], the field every existing call site already reads.
     ///

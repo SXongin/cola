@@ -457,9 +457,44 @@ pub(crate) async fn run_text(
     Ok(())
 }
 
-/// The command entry point for `/client [id]`: the bare form returns
-/// temporary usage/help text until the selector card; the id form runs the
-/// shared text switch flow.
+/// Bare `/client`: read and validate the current config file, then post the
+/// selector card. An unreadable or malformed file refuses with the error and
+/// posts no card.
+async fn run_selector(
+    handles: &CommandHandles,
+    thread_key: &ThreadKey,
+    message_id: &str,
+) -> crate::error::Result<()> {
+    let (_, current) = match read_current_config(&handles.config_path) {
+        Ok(value) => value,
+        Err(text) => {
+            handles.flow.platform.reply_text(message_id, &text).await?;
+            return Ok(());
+        }
+    };
+    let clients = match current.configured_clients() {
+        Ok(clients) => clients,
+        Err(error) => {
+            let text = format!(
+                "⚠️ 无法解析配置文件 {}：配置错误：{error}",
+                handles.config_path.display()
+            );
+            handles.flow.platform.reply_text(message_id, &text).await?;
+            return Ok(());
+        }
+    };
+    let card = crate::feishu::card::client_switch::build_selector_card(
+        &clients,
+        &handles.active_client_id,
+        handles.active_client_kind,
+        thread_key,
+    );
+    handles.flow.platform.reply_card(message_id, &card).await?;
+    Ok(())
+}
+
+/// The command entry point for `/client [id]`: bare `/client` posts the
+/// selector card; the id form runs the shared text switch flow.
 pub(crate) async fn run_command(
     handles: &CommandHandles,
     thread_key: &ThreadKey,
@@ -467,11 +502,7 @@ pub(crate) async fn run_command(
     target: Option<&str>,
 ) -> crate::error::Result<()> {
     match target {
-        None => {
-            let text = crate::bridge::command::command_help("client").unwrap_or_default();
-            handles.flow.platform.reply_text(message_id, &text).await?;
-            Ok(())
-        }
+        None => run_selector(handles, thread_key, message_id).await,
         Some(target_id) => run_text(handles, thread_key, message_id, target_id).await,
     }
 }

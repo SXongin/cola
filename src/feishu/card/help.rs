@@ -95,7 +95,7 @@ fn command_groups() -> &'static [(&'static str, &'static [(&'static str, &'stati
                 ("/restart-runtime", "重启当前 runtime（自有或 V2 托管服务）"),
                 (
                     "/client [id]",
-                    "切换当前活动的 Agent Client（写配置并重启 cola，不是重启 runtime）",
+                    "切换当前活动的 Agent Client（无参弹选择卡片；写配置并重启 cola，不是重启 runtime）",
                 ),
                 ("/update", "检查并应用自更新"),
                 (
@@ -168,6 +168,10 @@ mod tests {
         ] {
             assert!(text.contains(cmd), "missing command {cmd} in help card: {text}");
         }
+        assert!(
+            text.contains("选择卡片"),
+            "the help card describes the bare /client selector card: {text}"
+        );
         // Pure reference: no execution/preview buttons anywhere.
         assert!(
             !text.contains("试试") && !text.contains("看卡"),

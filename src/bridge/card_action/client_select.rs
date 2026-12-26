@@ -1,0 +1,124 @@
+//! Bare `/client`'s selector-card click (ADR-0145): runs the same shared
+//! switch flow as `/client <id>` — idle switches immediately, busy patches
+//! the shared confirmation card after the ack budget, and invalid/current
+//! targets refuse without mutation. Selector decisions use a prefixed key so
+//! they cannot collide with the confirmation card's own decision record on
+//! the same message id.
+
+use std::sync::Arc;
+
+use tokio::time::Instant;
+
+use crate::bridge::card_action::VerbFuture;
+use crate::bridge::card_action::client_switch::clicked_target;
+use crate::bridge::client_switch::{
+    CLAIM_HELD_CARD_LEAD, SwitchExecution, SwitchPlan, already_active_text, execute_switch_under_claim,
+    plan_switch, request_restart, switched_result_text,
+};
+use crate::bridge::handler::{App, CardActionResult, thread_key_from_value};
+use crate::bridge::handles::CommandHandles;
+use crate::bridge::restart::{CardClaim, Decided, claim_card_decision, mark_done, patch_after_ack};
+use crate::config::ThreadKey;
+use crate::feishu::card::client_switch::{build_confirm_card, build_progress_card, build_result_card};
+
+const SELECTOR_PROGRESS_LEAD: &str = "正在切换到 Agent Client，稍候…";
+const SELECTOR_ALREADY_LEAD: &str = "已经在处理这个 Agent Client 切换了，稍候…";
+const SELECTOR_DONE_TOAST: &str = "此选择卡片已处理，请使用当前卡片。";
+const SELECTOR_CONFIRM_DONE: &str = "已发出 Agent Client 切换确认。";
+
+fn selector_decision_key(message_id: &str) -> String {
+    format!("client_select:{message_id}")
+}
+
+fn decided_ack(value: &serde_json::Value, decided: Decided) -> CardActionResult {
+    match decided {
+        Decided::Running => CardActionResult {
+            card: Some(build_progress_card(&clicked_target(value), SELECTOR_ALREADY_LEAD)),
+            toast: None,
+        },
+        Decided::Done | Decided::Cancelled => CardActionResult {
+            card: None,
+            toast: Some(SELECTOR_DONE_TOAST.to_string()),
+        },
+    }
+}
+
+async fn plan_and_execute(
+    handles: &CommandHandles,
+    thread_key: &ThreadKey,
+    clicked: &str,
+    target_id: &str,
+) -> (serde_json::Value, String) {
+    match plan_switch(handles, target_id).await {
+        SwitchPlan::Refused(text) => (build_result_card(target_id, &text), text),
+        SwitchPlan::AlreadyActive { target_id, kind } => {
+            let text = already_active_text(&target_id, kind);
+            (build_result_card(&target_id, &text), text)
+        }
+        SwitchPlan::ClaimHeld => (
+            build_progress_card(target_id, CLAIM_HELD_CARD_LEAD),
+            CLAIM_HELD_CARD_LEAD.to_string(),
+        ),
+        SwitchPlan::NeedsConfirm {
+            target_id,
+            kind,
+            interruption,
+        } => (
+            build_confirm_card(&target_id, kind, &interruption, thread_key),
+            SELECTOR_CONFIRM_DONE.to_string(),
+        ),
+        SwitchPlan::Ready { target_id, claim } => {
+            let execution = execute_switch_under_claim(handles, thread_key, clicked, &target_id).await;
+            let text = match execution {
+                SwitchExecution::Switched {
+                    target_id,
+                    kind,
+                    hints,
+                } => match request_restart(handles).await {
+                    Ok(()) => switched_result_text(&target_id, kind, &hints),
+                    Err(error) => error,
+                },
+                SwitchExecution::AlreadyActive { target_id, kind } => already_active_text(&target_id, kind),
+                SwitchExecution::Failed(failure) => failure.message(),
+            };
+            drop(claim);
+            (build_result_card(&target_id, &text), text)
+        }
+    }
+}
+
+pub(crate) fn run<'a>(
+    app: &'a Arc<App>,
+    value: &'a serde_json::Value,
+    _deadline: Instant,
+    callback_started: Instant,
+) -> VerbFuture<'a> {
+    Box::pin(async move {
+        let handles = app.command_handles();
+        let flow = handles.flow.clone();
+        let clicked = value
+            .get("open_message_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let key = selector_decision_key(&clicked);
+        let decisions = &app.restart_cards;
+        if let CardClaim::Already(decided) = claim_card_decision(decisions, &key, Decided::Running) {
+            return Some(decided_ack(value, decided));
+        }
+        let target_id = clicked_target(value);
+        let patch_after = callback_started + crate::feishu::ws::CARD_ACK_BUDGET;
+        let decisions = Arc::clone(&app.restart_cards);
+        let thread_key = thread_key_from_value(value);
+        let target_for_task = target_id.clone();
+        tokio::spawn(async move {
+            let (card, outcome) = plan_and_execute(&handles, &thread_key, &clicked, &target_for_task).await;
+            patch_after_ack(&flow, &clicked, &card, patch_after).await;
+            mark_done(&decisions, &key, &outcome);
+        });
+        Some(CardActionResult {
+            card: Some(build_progress_card(&target_id, SELECTOR_PROGRESS_LEAD)),
+            toast: None,
+        })
+    })
+}
