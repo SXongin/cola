@@ -101,8 +101,9 @@ Three existing facts shape the answer:
   unlikely to remember or want; clearing Pending Sessions is simpler and lets
   the user declare a fresh intent with confidence.
 - **Add a CLI `cola config set-client` in this slice.** Deferred: a narrow CLI
-  switch is hard to distinguish from hand-editing and belongs with #1409's
-  unified deterministic config surface.
+  switch adds little over hand-editing today and scripted cola use is rare
+  since a Session follows; a unified deterministic CLI config surface belongs
+  with #1409.
 - **Write config first and ask later, or roll back a failed restart.** Rejected:
   a cancelled confirmation must not leave config pointing at another client,
   and automatic rollback cannot cover a supervisor restart where this process
