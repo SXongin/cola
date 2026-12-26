@@ -382,6 +382,32 @@ pub(crate) fn build_terminal_card(view: TerminalCard<'_>) -> serde_json::Value {
             "content": markdown.clean(&format!("_（{what}过长，已截断显示）_")),
         }));
     }
+    // The controls sit above the output tail (#1262): PC Feishu folds a tall
+    // card, and a 2,500-character tail below them can push 终止 or 完整输出 past
+    // the fold — exactly when the button is most needed. The status line and
+    // truncation notice stay below the output.
+    if let Some(full_output) = &view.full_output {
+        // The payload carries the text the elements SHOW, not the raw input: a
+        // multi-kilobyte command must not be duplicated into the card's JSON.
+        // Clipping twice is idempotent, so the rebuilt card renders the same.
+        // The body each element actually shows, from the same clips it renders
+        // through, so the payload cannot disagree with the card.
+        let cwd = fenced_preview("**目录**", view.cwd);
+        let command = fenced_preview("**命令**", view.command);
+        // The 「问 AI」 window is exactly the fenced element's body, so the
+        // submission quotes what the reader sees (ADR-0086 decision 9).
+        let window = tail_fenced_preview(&format!("**{OUTPUT_LABEL}**"), &output);
+        elements.push(settled_buttons_row(
+            full_output,
+            &cwd,
+            &command,
+            &window,
+            truncated || fence_clipped,
+        ));
+    }
+    if controls && !view.run_id.is_empty() {
+        elements.push(run_controls_row(&view));
+    }
     elements.push(output_element);
     if truncated || fence_clipped {
         elements.push(json!({
@@ -415,28 +441,6 @@ pub(crate) fn build_terminal_card(view: TerminalCard<'_>) -> serde_json::Value {
             "tag": "markdown",
             "content": markdown.clean(notice),
         }));
-    }
-    if let Some(full_output) = &view.full_output {
-        // The payload carries the text the elements SHOW, not the raw input: a
-        // multi-kilobyte command must not be duplicated into the card's JSON.
-        // Clipping twice is idempotent, so the rebuilt card renders the same.
-        // The body each element actually shows, from the same clips it renders
-        // through, so the payload cannot disagree with the card.
-        let cwd = fenced_preview("**目录**", view.cwd);
-        let command = fenced_preview("**命令**", view.command);
-        // The 「问 AI」 window is exactly the fenced element's body, so the
-        // submission quotes what the reader sees (ADR-0086 decision 9).
-        let window = tail_fenced_preview(&format!("**{OUTPUT_LABEL}**"), &output);
-        elements.push(settled_buttons_row(
-            full_output,
-            &cwd,
-            &command,
-            &window,
-            truncated || fence_clipped,
-        ));
-    }
-    if controls && !view.run_id.is_empty() {
-        elements.push(run_controls_row(&view));
     }
     card_shell(header, template, elements)
 }
@@ -1196,6 +1200,208 @@ mod tests {
             output,
             &format!("**{OUTPUT_LABEL}**\n{block}"),
             "the output element is the shared block"
+        );
+    }
+
+    /// #1262: the controls sit above the output tail, so PC Feishu's fold can
+    /// never push 终止 / 继续 (live) or 重跑 / 完整输出 / 问 AI (settled) below
+    /// the first screen. The labels, types and payloads stay unchanged; only
+    /// the row's position moves. The status line and truncation notice stay
+    /// below the output.
+    #[test]
+    fn terminal_controls_render_before_the_output_tail() {
+        fn output_index(elements: &[serde_json::Value]) -> usize {
+            elements
+                .iter()
+                .position(|element| {
+                    element["tag"] == "markdown"
+                        && element["content"]
+                            .as_str()
+                            .is_some_and(|content| content.starts_with(&format!("**{OUTPUT_LABEL}**")))
+                })
+                .expect("the card carries an output element")
+        }
+        fn controls_index(elements: &[serde_json::Value]) -> usize {
+            elements
+                .iter()
+                .position(|element| {
+                    element["tag"] == "column_set" && element.to_string().contains("\"action\":\"terminal\"")
+                })
+                .expect("the card carries a control row")
+        }
+        fn labels_and_types(row: &serde_json::Value) -> Vec<(String, String)> {
+            row["columns"]
+                .as_array()
+                .expect("a control row has columns")
+                .iter()
+                .map(|column| {
+                    let button = &column["elements"][0];
+                    (
+                        button["text"]["content"].as_str().unwrap_or("").to_string(),
+                        button["type"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect()
+        }
+        fn button_value(column: &serde_json::Value) -> &serde_json::Value {
+            &column["elements"][0]["value"]
+        }
+        fn element_index(elements: &[serde_json::Value], needle: &str) -> usize {
+            elements
+                .iter()
+                .position(|element| {
+                    element["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains(needle))
+                })
+                .unwrap_or_else(|| panic!("no element contains {needle:?}"))
+        }
+
+        let long_output = "output line\n".repeat(300);
+
+        let live = build_terminal_card(TerminalCard {
+            cwd: "/work",
+            command: "tail -f big.log",
+            output: &long_output,
+            output_truncated: false,
+            output_over_limit: false,
+            full_output: None,
+            notice: None,
+            state: TerminalState::Live {
+                past_cap: true,
+                survivors: false,
+            },
+            run_id: "run-1262",
+            chat_id: "chat_1",
+            thread_id: "thread_1",
+        });
+        let elements = live["body"]["elements"].as_array().expect("a card body");
+        let controls = controls_index(elements);
+        let output = output_index(elements);
+        assert!(
+            controls < output,
+            "live controls ({controls}) must precede the output ({output})"
+        );
+        assert!(
+            element_index(elements, "⏳ 已达时限，仍在等待命令退出…") > output,
+            "the status line stays below the output"
+        );
+        assert!(
+            element_index(elements, "输出过长，已截断显示") > output,
+            "the truncation notice stays below the output"
+        );
+        let row = &elements[controls];
+        assert_eq!(
+            labels_and_types(row),
+            [
+                ("⏹ 终止".to_string(), "danger".to_string()),
+                ("继续".to_string(), "primary".to_string()),
+            ]
+        );
+        let columns = row["columns"].as_array().expect("columns");
+        assert_eq!(
+            button_value(&columns[0]),
+            &json!({
+                "action": "terminal",
+                "op": "kill",
+                "run_id": "run-1262",
+                "chat_id": "chat_1",
+                "thread_id": "thread_1",
+            })
+        );
+        assert_eq!(
+            button_value(&columns[1]),
+            &json!({
+                "action": "terminal",
+                "op": "continue",
+                "run_id": "run-1262",
+                "chat_id": "chat_1",
+                "thread_id": "thread_1",
+            })
+        );
+
+        let settled = build_terminal_card(TerminalCard {
+            cwd: "/work",
+            command: "make",
+            output: &long_output,
+            output_truncated: false,
+            output_over_limit: false,
+            full_output: Some(TerminalFullOutput {
+                log_path: "/logs/run.log",
+                run_id: "run-1262",
+                rerun_run_id: Some("run-1262"),
+                chat_id: "chat_1",
+                thread_id: "thread_1",
+                lost: false,
+                is_group: false,
+                exit_code: Some(0),
+                elapsed: Duration::from_secs(1),
+                output_over_limit: false,
+            }),
+            notice: None,
+            state: TerminalState::Settled {
+                exit_code: Some(0),
+                spawn_error: None,
+                elapsed: Duration::from_secs(1),
+                stopped: false,
+                survivors: false,
+            },
+            run_id: "run-1262",
+            chat_id: "chat_1",
+            thread_id: "thread_1",
+        });
+        let elements = settled["body"]["elements"].as_array().expect("a card body");
+        let controls = controls_index(elements);
+        let output = output_index(elements);
+        assert!(
+            controls < output,
+            "settled controls ({controls}) must precede the output ({output})"
+        );
+        assert!(
+            element_index(elements, "✅ 退出码 0") > output,
+            "the status line stays below the output"
+        );
+        let row = &elements[controls];
+        assert_eq!(
+            labels_and_types(row),
+            [
+                ("↻ 重跑".to_string(), "primary".to_string()),
+                ("📄 完整输出".to_string(), "default".to_string()),
+                ("问 AI".to_string(), "primary".to_string()),
+            ]
+        );
+        let columns = row["columns"].as_array().expect("columns");
+        assert_eq!(
+            button_value(&columns[0]),
+            &json!({
+                "action": "terminal",
+                "op": "rerun",
+                "run_id": "run-1262",
+                "chat_id": "chat_1",
+                "thread_id": "thread_1",
+            })
+        );
+        let full_output = button_value(&columns[1]);
+        assert_eq!(full_output["action"], "terminal");
+        assert_eq!(full_output["op"], "full_output");
+        assert_eq!(full_output["run_id"], "run-1262");
+        assert_eq!(full_output["chat_id"], "chat_1");
+        assert_eq!(full_output["thread_id"], "thread_1");
+        assert_eq!(full_output["chat_type"], "p2p");
+        assert_eq!(full_output["path"], "/logs/run.log");
+        assert_eq!(full_output["terminal_card"]["cwd"], "/work");
+        assert_eq!(full_output["terminal_card"]["command"], "make");
+        assert_eq!(full_output["terminal_card"]["exit_code"], 0);
+        let ask_ai = button_value(&columns[2]);
+        assert_eq!(ask_ai["action"], "terminal");
+        assert_eq!(ask_ai["op"], "ask_ai");
+        assert_eq!(ask_ai["run_id"], "run-1262");
+        assert_eq!(ask_ai["output_truncated"], true);
+        assert!(
+            ask_ai["output"]
+                .as_str()
+                .is_some_and(|window| window.contains("output line")),
+            "问 AI still carries the rendered output window: {ask_ai}"
         );
     }
 
