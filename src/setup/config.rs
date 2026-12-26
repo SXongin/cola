@@ -108,7 +108,7 @@ pub(crate) fn malformed_message(path: &Path, detail: &str) -> String {
     )
 }
 
-fn merge_refusal_message(path: &Path, detail: &str) -> String {
+pub(super) fn merge_refusal_message(path: &Path, detail: &str) -> String {
     format!(
         "无法安全更新配置文件 {}：{detail}\n未改写该文件；请运行 `cola config validate` 检查并修复。",
         path.display()
@@ -169,17 +169,17 @@ pub(crate) fn ensure_minimal_client_scaffold(
             });
         }
         let use_codex = codex_on_path && !opencode_on_path;
-        let (candidate, client) = if use_codex {
-            let candidate = build_codex_scaffold(&content).ok_or_else(|| {
-                anyhow::anyhow!(merge_refusal_message(
-                    path,
-                    "无法安全写入 `bridge.default_client`"
-                ))
-            })?;
-            (candidate, "codex")
-        } else {
-            (build_opencode_scaffold(&content), "opencode")
-        };
+        if use_codex {
+            if !build_codex_scaffold(path)? {
+                continue;
+            }
+            return Ok(ScaffoldOutcome {
+                path: path.to_path_buf(),
+                written: true,
+                client: Some("codex".to_string()),
+            });
+        }
+        let candidate = build_opencode_scaffold(&content);
         let cfg: Config = toml::from_str(&candidate).map_err(|error: toml::de::Error| {
             anyhow::anyhow!(merge_refusal_message(
                 path,
@@ -192,11 +192,7 @@ pub(crate) fn ensure_minimal_client_scaffold(
                 &format!("合并后的配置无法解析活动 Agent 客户端：{error}"),
             ))
         })?;
-        let expected = if use_codex {
-            crate::config::ClientKind::Codex
-        } else {
-            crate::config::ClientKind::Opencode
-        };
+        let expected = crate::config::ClientKind::Opencode;
         if active.kind != expected {
             anyhow::bail!(
                 "{}",
@@ -215,7 +211,7 @@ pub(crate) fn ensure_minimal_client_scaffold(
             return Ok(ScaffoldOutcome {
                 path: path.to_path_buf(),
                 written: true,
-                client: Some(client.to_string()),
+                client: Some("opencode".to_string()),
             });
         }
     }
@@ -254,15 +250,39 @@ fn build_opencode_scaffold(content: &str) -> String {
     )
 }
 
-fn build_codex_scaffold(content: &str) -> Option<String> {
-    let with_clients = match replace_empty_inline_clients_with_codex(content) {
-        Some(replaced) => replaced,
-        None => append_scaffold_block(
-            content,
-            "# Agent Client (minimal scaffold; only `codex` was found on PATH)\n[clients.codex]\nkind = \"codex\"",
-        ),
-    };
-    merge_bridge_default_client(&with_clients, "codex")
+fn build_codex_scaffold(path: &Path) -> anyhow::Result<bool> {
+    use super::default_client::{DefaultClientSource, write_bridge_default_client_with};
+
+    write_bridge_default_client_with(path, "codex", crate::config::ClientKind::Codex, |content| {
+        let table: toml::Table = content.parse().map_err(|error: toml::de::Error| {
+            anyhow::anyhow!(merge_refusal_message(
+                path,
+                &format!("TOML 解析失败：{}", error.message())
+            ))
+        })?;
+        let declared_clients = table
+            .get("clients")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|clients| !clients.is_empty());
+        let explicit_default = table
+            .get("bridge")
+            .and_then(|bridge| bridge.get("default_client"))
+            .and_then(toml::Value::as_str);
+        if table.contains_key("opencode")
+            || declared_clients
+            || explicit_default.is_some_and(|id| id != DEFAULT_CLIENT_ID)
+        {
+            return Ok(DefaultClientSource::Skip);
+        }
+        let with_clients = match replace_empty_inline_clients_with_codex(content) {
+            Some(replaced) => replaced,
+            None => append_scaffold_block(
+                content,
+                "# Agent Client (minimal scaffold; only `codex` was found on PATH)\n[clients.codex]\nkind = \"codex\"",
+            ),
+        };
+        Ok(DefaultClientSource::Write(with_clients))
+    })
 }
 
 fn replace_empty_inline_clients_with_codex(content: &str) -> Option<String> {
@@ -302,7 +322,7 @@ fn replace_empty_inline_clients_with_codex(content: &str) -> Option<String> {
     Some(out)
 }
 
-fn merge_bridge_default_client(content: &str, id: &str) -> Option<String> {
+pub(crate) fn merge_bridge_default_client(content: &str, id: &str) -> Option<String> {
     let newline = detect_newline(content);
     let lines: Vec<String> = content.split_inclusive('\n').map(str::to_string).collect();
     let masked = mask_multiline_strings_and_comments(content);

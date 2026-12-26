@@ -8,6 +8,7 @@ use url::Url;
 
 mod choose;
 mod cli;
+mod default_client;
 mod optional;
 mod preflight;
 

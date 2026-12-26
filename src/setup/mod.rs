@@ -6,6 +6,7 @@
 //! on a non-interactive or failed flow.
 
 mod config;
+pub(crate) mod default_client;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use crate::feishu::manifest;
 use crate::feishu::readback::{ApiReadError, AppInfo, AppVersionInfo, ScopeGrant};
 use crate::preflight::{PreflightReport, render_preflight};
 
-pub(crate) use config::{ConfigState, ScaffoldOutcome};
+pub(crate) use config::{ConfigState, ScaffoldOutcome, merge_bridge_default_client};
 
 /// The standard streams `cola setup` writes progress to and reads prompts from.
 /// Cloning shares the same buffers and input cursor so async paths and the
