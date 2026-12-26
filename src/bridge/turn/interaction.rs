@@ -127,10 +127,13 @@ impl Turn {
         companion: Option<crate::bridge::surfaces::CompanionDelivery>,
         asked_at: Option<i64>,
     ) -> bool {
+        let summary = crate::bridge::request::kind::permission_target(p);
+        let body = crate::bridge::request::companion::describe_permission_for(p, companion.as_ref());
         let block = state::InteractionBlock::Permission(state::PendingPermission {
             session_id: p.session_id.clone().unwrap_or_default(),
             request_id: p.request_id.clone(),
-            body: crate::bridge::request::companion::describe_permission_for(p, companion.as_ref()),
+            summary: summary.clone(),
+            body: crate::feishu::card::permission::strip_summary_head(&summary, &body).to_string(),
             target: crate::bridge::request::kind::permission_receipt_target(p, companion.as_ref()),
             directory: directory.to_string(),
             always_supported: p.always_supported,

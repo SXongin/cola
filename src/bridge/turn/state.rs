@@ -557,7 +557,9 @@ fn panel_file_hash(panel: &ToolPanel, index: usize) -> Option<u64> {
 pub(super) struct PendingPermission {
     pub(super) session_id: String,
     pub(super) request_id: String,
-    /// The full markdown body the block renders (action, patterns/diff).
+    /// One-line target summary rendered above the inline controls.
+    pub(super) summary: String,
+    /// The full body below the controls, without a repeated summary line.
     pub(super) body: String,
     /// Compact one-line form for the Interaction Receipt (ADR-0038).
     pub(super) target: String,
@@ -4630,24 +4632,27 @@ impl StreamAccumulator {
     }
 
     /// The element count and byte estimate of the live permission blocks. The
-    /// body is charged once and its routing triple once per button (see
-    /// [`crate::feishu::card::question::permission_block_estimate`]), so
-    /// charging only the element would let a near-budget card append a long
-    /// command or a long directory past Feishu's hard limit.
+    /// one-line summary and the target body are both charged (see
+    /// [`crate::feishu::card::permission::permission_block_estimate`]), and the
+    /// routing triple once per button, so charging only the elements would let
+    /// a near-budget card append a long command or a long directory past
+    /// Feishu's hard limit.
     fn charge_permission_blocks(&self) -> (usize, usize) {
         let mut components = 0;
         let mut size = 0;
         for block in &self.interactions {
             if let InteractionBlock::Permission(p) = block {
-                components += crate::feishu::card::question::permission_block_components(
-                    &p.body,
-                    &p.target,
+                let content = crate::feishu::card::permission::PermissionCardBody {
+                    summary: &p.summary,
+                    body: &p.body,
+                };
+                components += crate::feishu::card::permission::permission_block_components(
+                    content,
                     p.always_supported,
                     p.decision,
                 );
-                size += crate::feishu::card::question::permission_block_estimate(
-                    &p.body,
-                    &p.target,
+                size += crate::feishu::card::permission::permission_block_estimate(
+                    content,
                     p.always_supported,
                     p.decision,
                     p.summary_digest.is_some(),
@@ -4843,12 +4848,12 @@ impl StreamAccumulator {
             let start = builder.body_len();
             match block {
                 InteractionBlock::Permission(p) => {
-                    // Summary above the controls, full target below them (#1263):
-                    // a folded PC card keeps the decision buttons reachable while
+                    // Summary above the controls, full target below them: a
+                    // folded PC card keeps the decision buttons reachable while
                     // the complete body stays readable after them.
-                    let summary = crate::feishu::card::question::inline_permission_summary(&p.target);
+                    let summary = crate::feishu::card::permission::inline_permission_summary(&p.summary);
                     builder = builder.with_text(&summary);
-                    for btn in crate::feishu::card::question::permission_buttons(
+                    for btn in crate::feishu::card::permission::permission_buttons(
                         &p.session_id,
                         &p.request_id,
                         &p.directory,
@@ -8641,6 +8646,7 @@ mod tests {
         acc.add_interaction(InteractionBlock::Permission(PendingPermission {
             session_id: "s".into(),
             request_id: "p".into(),
+            summary: "⚡ 执行 Shell 命令 `ls -la`".into(),
             body: "bash".into(),
             target: "⚡ 执行 Shell 命令 `ls -la`".into(),
             directory: "/w".into(),
@@ -8738,6 +8744,7 @@ mod tests {
         InteractionBlock::Permission(PendingPermission {
             session_id: "s".into(),
             request_id: "per_1".into(),
+            summary: "⚡ 执行 Shell 命令 `rm -rf target`".into(),
             body: "rm -rf target".into(),
             target: "⚡ 执行 Shell 命令 `rm -rf target`".into(),
             directory: "/w".into(),
@@ -8889,26 +8896,34 @@ mod tests {
         }
     }
 
-    /// #1263: an inline permission block renders its one-line summary above
-    /// the controls and its full body below, and its split estimate covers the
-    /// exact elements and bytes the card builds.
-    #[test]
-    fn inline_permission_summary_leads_controls_and_its_estimate_covers_the_rendered_block() {
+    fn permission_card_acc(summary: &str, body: &str, target: &str) -> StreamAccumulator {
         let mut acc = StreamAccumulator::new("test");
         acc.set_capabilities(crate::backend::AgentCapabilities::full());
-        let body = "✏️ **编辑文件**\n**改动**: 📄 `src/main.rs` (+2 −1)\n```rust\n@@ -1 +1 @@\n-old\n+new\n```\n\nAI 想要执行这个操作，是否允许？";
         acc.add_interaction(InteractionBlock::Permission(PendingPermission {
             session_id: "s".into(),
             request_id: "per_diff".into(),
+            summary: summary.into(),
             body: body.into(),
-            target: "✏️ 编辑文件 `src/main.rs`".into(),
+            target: target.into(),
             directory: "/w".into(),
             always_supported: true,
             decision: Default::default(),
             summary_digest: None,
             asked_at: None,
         }));
-        let (components, size) = acc.charge_permission_blocks();
+        acc
+    }
+
+    /// An inline permission block renders its one-line summary above the
+    /// controls and its full body below.
+    #[test]
+    fn inline_permission_summary_leads_controls_and_the_body_follows() {
+        let body = "✏️ **编辑文件**\n**改动**: 📄 `src/main.rs` (+2 −1)\n```rust\n@@ -1 +1 @@\n-old\n+new\n```\n\nAI 想要执行这个操作，是否允许？";
+        let acc = permission_card_acc(
+            "✏️ 编辑文件 `src/main.rs`",
+            body,
+            "✏️ 编辑文件 `src/main.rs` · 4000 字符 · 富文本消息（Rich Text Message）",
+        );
         let built = acc.build_card_unsplit();
         let span = &built.spans[0];
         let elements = built.card["body"]["elements"].as_array().expect("body elements");
@@ -8947,16 +8962,33 @@ mod tests {
             Some(body),
             "the full target body renders unchanged below the controls"
         );
-        assert_eq!(
-            components,
-            block.len(),
-            "the component estimate is exactly what the block renders"
-        );
-        let rendered: usize = block.iter().map(|element| element.to_string().len()).sum();
-        assert!(
-            size >= rendered,
-            "estimate {size} under rendered block {rendered} bytes"
-        );
+    }
+
+    /// The permission block's split estimate covers the exact elements and
+    /// bytes the card builds, including a body long enough to split across
+    /// markdown elements.
+    #[test]
+    fn inline_permission_block_estimate_covers_the_rendered_block() {
+        let short = "⚡ **执行 Shell 命令**\n**对象**:\n- `ls`\n";
+        let long = "x".repeat(3_050);
+        for body in [short, long.as_str()] {
+            let acc = permission_card_acc("⚡ 执行 Shell 命令 `ls`", body, "⚡ 执行 Shell 命令 `ls`");
+            let (components, size) = acc.charge_permission_blocks();
+            let built = acc.build_card_unsplit();
+            let span = &built.spans[0];
+            let elements = built.card["body"]["elements"].as_array().expect("body elements");
+            let block = &elements[span.start..span.end];
+            assert_eq!(
+                components,
+                block.len(),
+                "the component estimate is exactly what the block renders"
+            );
+            let rendered: usize = block.iter().map(|element| element.to_string().len()).sum();
+            assert!(
+                size >= rendered,
+                "estimate {size} under rendered block {rendered} bytes"
+            );
+        }
     }
 
     /// Issue #1103: a live block whose carrying write Feishu refused is not on
@@ -9256,6 +9288,7 @@ mod tests {
         acc.add_interaction(InteractionBlock::Permission(PendingPermission {
             session_id: "s".into(),
             request_id: "p".into(),
+            summary: "⚡ 执行 Shell 命令 `ls -la`".into(),
             body: "bash".into(),
             target: "⚡ 执行 Shell 命令 `ls -la`".into(),
             directory: "/w".into(),
@@ -9436,6 +9469,7 @@ mod tests {
         acc.add_interaction(InteractionBlock::Permission(PendingPermission {
             session_id: "s".into(),
             request_id: "p".into(),
+            summary: "⚡ ls".into(),
             body: String::new(),
             target: "⚡ ls".into(),
             directory: "/w".into(),

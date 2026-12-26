@@ -10,7 +10,7 @@ use crate::bridge::surfaces::CompanionDelivery;
 use crate::bridge::turn::Turn;
 use crate::feishu::card::budget::SurfaceBudget;
 use crate::feishu::card::clip;
-use crate::feishu::card::question::FallbackLoss;
+use crate::feishu::card::permission::FallbackLoss;
 
 use super::companion::{
     companion_target_digest, describe_permission_for, describe_permission_target_summary,
@@ -723,7 +723,7 @@ pub(super) async fn finish_permission_click(
             // The whole fallback summary — target summary, content claim and
             // risk paragraph — so the result names what was not fully shown
             // and why.
-            crate::feishu::card::question::fallback_permission_summary(
+            crate::feishu::card::permission::fallback_permission_summary(
                 &describe_permission_target_summary(request),
                 click.loss,
                 false,
@@ -798,7 +798,7 @@ pub(super) async fn fallback_confirmation_card(
     if summary.is_empty() {
         return None;
     }
-    let mut card = crate::feishu::card::question::build_fallback_permission_confirm_card(
+    let mut card = crate::feishu::card::permission::build_fallback_permission_confirm_card(
         session_id,
         req_id,
         directory,
@@ -910,9 +910,9 @@ pub(super) async fn recover_from_risk_mismatch(
     // The changed-target note is ephemeral to the card that says it: the
     // stored summary (which seeds the next confirmation) stays clean.
     let stored_summary =
-        crate::feishu::card::question::fallback_permission_summary(&target_summary, loss, false);
+        crate::feishu::card::permission::fallback_permission_summary(&target_summary, loss, false);
     let card_summary =
-        crate::feishu::card::question::fallback_permission_summary(&target_summary, loss, changed);
+        crate::feishu::card::permission::fallback_permission_summary(&target_summary, loss, changed);
     let digest = patterns_target_digest(p);
     // Refresh the standalone record once. `set_standalone` stamps the owning
     // client scope, so the empty placeholder here is not persisted as-is.
@@ -986,7 +986,7 @@ pub(super) async fn recover_from_risk_mismatch(
         }
         return failed_result_card(true, "无法发送新的权限卡片，请重试。", "无法发送新的权限卡片");
     }
-    let mut card = crate::feishu::card::question::build_fallback_permission_card(
+    let mut card = crate::feishu::card::permission::build_fallback_permission_card(
         session_id,
         req_id,
         dir,
@@ -1020,7 +1020,7 @@ pub(super) fn fallback_card_from_callback(
     let decision = crate::backend::types::PermissionDecision::from_callback_key(
         value.get("permission_decision").and_then(|v| v.as_str()),
     );
-    crate::feishu::card::question::build_fallback_permission_card(
+    crate::feishu::card::permission::build_fallback_permission_card(
         session_id,
         req_id,
         directory.unwrap_or(""),

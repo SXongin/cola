@@ -7,8 +7,6 @@ use super::clip;
 use super::sanitize::CardMarkdown;
 use super::shell::card_shell;
 
-pub(crate) use super::permission::*;
-
 /// The most options one question renders as buttons when the card has room.
 const MAX_OPTIONS_PER_QUESTION: usize = 12;
 
@@ -1523,6 +1521,8 @@ pub fn build_uncollectable_card(
 mod tests {
     use super::*;
     use crate::backend::types::PermissionDecision;
+    use crate::feishu::card::element::{self, ElementTag};
+    use crate::feishu::card::permission::*;
     use crate::feishu::card::tool_render::json_escaped_len;
     use crate::feishu::card::vocab::PERMISSION_ASK;
 
@@ -2844,10 +2844,10 @@ mod tests {
         assert_eq!(replies, vec!["once", "always", "reject"]);
     }
 
-    /// #1263: a standalone permission card leads with its one-line target
-    /// summary above the decision controls, and keeps the complete target body
-    /// after them — a long diff folded on PC cannot push the buttons out of
-    /// reach, and the reader still sees what it is approving above them.
+    /// A standalone permission card leads with its one-line target summary
+    /// above the decision controls, and keeps the complete target body after
+    /// them — a long diff folded on PC cannot push the buttons out of reach,
+    /// and the reader still sees what it is approving above them.
     #[test]
     fn permission_card_puts_the_summary_above_controls_and_the_full_body_below() {
         use crate::backend::types::PermissionRequest;
@@ -2879,7 +2879,7 @@ mod tests {
             None,
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
-        assert_eq!(elements[0]["tag"], "markdown");
+        assert!(element::is(&elements[0], ElementTag::Markdown));
         assert_eq!(elements[0]["content"], summary);
         assert!(
             summary.contains("编辑文件") && summary.contains("src/main.rs"),
@@ -2887,7 +2887,7 @@ mod tests {
         );
         let first_button = elements
             .iter()
-            .position(|element| element["tag"] == "button")
+            .position(|element| element::is(element, ElementTag::Button))
             .expect("the permission buttons");
         assert_eq!(
             first_button, 1,
@@ -2895,11 +2895,11 @@ mod tests {
         );
         let last_button = elements
             .iter()
-            .rposition(|element| element["tag"] == "button")
+            .rposition(|element| element::is(element, ElementTag::Button))
             .expect("the permission buttons");
         let body_index = elements
             .iter()
-            .rposition(|element| element["tag"] == "markdown")
+            .rposition(|element| element::is(element, ElementTag::Markdown))
             .expect("the full target body markdown");
         assert!(
             body_index > last_button,
@@ -2924,13 +2924,78 @@ mod tests {
         );
     }
 
-    /// #1263: the fallback card leads with the same one-line target summary
+    /// A companion-delivered standalone card shows its target summary once
+    /// above the controls; the body below starts at the summary's detail rather
+    /// than repeating the same target line.
+    #[test]
+    fn companion_delivered_card_does_not_repeat_its_summary_line() {
+        use crate::backend::types::PermissionRequest;
+        use crate::bridge::surfaces::CompanionLane;
+        let request = PermissionRequest {
+            request_id: "per_long".into(),
+            session_id: Some("ses".into()),
+            permission: Some("bash".into()),
+            patterns: vec!["echo ".to_owned() + &"x".repeat(4_000)],
+            metadata: None,
+            always: Vec::new(),
+            always_supported: true,
+            decision: Default::default(),
+        };
+        let delivery = crate::bridge::surfaces::CompanionDelivery {
+            message_id: "om_post".into(),
+            lane: CompanionLane::RichText,
+            target_digest: 0,
+        };
+        let summary = crate::bridge::request::kind::permission_target(&request);
+        let body = crate::bridge::request::companion::describe_permission_summary(&request, &delivery);
+        assert!(
+            body.starts_with(&summary),
+            "the companion body begins with the target summary: {body}"
+        );
+        let card = build_permission_card(
+            "ses",
+            "per_long",
+            PermissionCardBody {
+                summary: &summary,
+                body: &body,
+            },
+            "/proj",
+            true,
+            PermissionDecision::Ordinary,
+            Some(42),
+        );
+        let elements = card["body"]["elements"].as_array().expect("body elements");
+        assert_eq!(elements[0]["content"], summary);
+        let full = elements
+            .last()
+            .and_then(|element| element["content"].as_str())
+            .expect("the detail markdown after the controls");
+        assert!(
+            !full.starts_with(&summary),
+            "the body does not repeat the summary line already shown above: {full}"
+        );
+        assert!(
+            full.contains("**目标长度**") && full.contains("**完整内容**"),
+            "the detail still carries the target summary fields: {full}"
+        );
+        assert_eq!(
+            elements
+                .iter()
+                .filter_map(|element| element["content"].as_str())
+                .filter(|content| content.lines().any(|line| line == summary))
+                .count(),
+            1,
+            "the summary line appears once in the card: {card}"
+        );
+    }
+
+    /// The fallback card leads with the same one-line target summary
     /// from `describe_permission_target_summary` and keeps the full summary,
     /// risk paragraph and ask below the buttons.
     #[test]
     fn fallback_permission_card_puts_the_summary_above_controls_and_the_body_below() {
         use crate::backend::types::PermissionRequest;
-        let command = "echo ".to_owned() + &"x".repeat(4_000);
+        let command = "echo ok\n".to_owned() + &"x".repeat(4_000);
         let excerpt: String = command.chars().take(120).collect();
         let request = PermissionRequest {
             request_id: "per_long".into(),
@@ -2943,6 +3008,10 @@ mod tests {
             decision: Default::default(),
         };
         let target = crate::bridge::request::kind::permission_target(&request);
+        assert!(
+            !target.contains('\n'),
+            "a multiline command still has a one-line summary: {target:?}"
+        );
         let target_summary = crate::bridge::request::companion::describe_permission_target_summary(&request);
         let summary = fallback_permission_summary(&target_summary, FallbackLoss::NotDelivered, false);
         let summary_line = summary.lines().next().expect("the summary line");
@@ -2961,11 +3030,11 @@ mod tests {
             FallbackLoss::NotDelivered,
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
-        assert_eq!(elements[0]["tag"], "markdown");
+        assert!(element::is(&elements[0], ElementTag::Markdown));
         assert_eq!(elements[0]["content"], summary_line);
         let first_button = elements
             .iter()
-            .position(|element| element["tag"] == "button")
+            .position(|element| element::is(element, ElementTag::Button))
             .expect("the fallback buttons");
         assert_eq!(
             first_button, 1,
@@ -2973,11 +3042,11 @@ mod tests {
         );
         let last_button = elements
             .iter()
-            .rposition(|element| element["tag"] == "button")
+            .rposition(|element| element::is(element, ElementTag::Button))
             .expect("the fallback buttons");
         let body_index = elements
             .iter()
-            .rposition(|element| element["tag"] == "markdown")
+            .rposition(|element| element::is(element, ElementTag::Markdown))
             .expect("the full target body markdown");
         assert!(
             body_index > last_button,
@@ -2996,9 +3065,8 @@ mod tests {
         );
     }
 
-    /// #1263: the second-step confirmation card keeps the same summary above
-    /// its confirm/cancel buttons and the full risk detail below them, with the
-    /// confirmation payload unchanged.
+    /// The second-step confirmation card keeps the same summary above its
+    /// confirm/cancel buttons and the full risk detail below them.
     #[test]
     fn fallback_confirmation_card_puts_the_summary_above_controls_and_the_body_below() {
         let summary = format!(
@@ -3017,13 +3085,13 @@ mod tests {
             FallbackLoss::NotDelivered,
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
-        assert_eq!(elements[0]["tag"], "markdown");
+        assert!(element::is(&elements[0], ElementTag::Markdown));
         assert_eq!(elements[0]["content"], "⚡ **执行 Shell 命令** `echo long`");
-        assert_eq!(elements[1]["tag"], "button");
+        assert!(element::is(&elements[1], ElementTag::Button));
         assert_eq!(elements[1]["text"]["content"], "✅ 确认批准");
-        assert_eq!(elements[2]["tag"], "button");
+        assert!(element::is(&elements[2], ElementTag::Button));
         assert_eq!(elements[2]["text"]["content"], "取消");
-        assert_eq!(elements[3]["tag"], "markdown");
+        assert!(element::is(&elements[3], ElementTag::Markdown));
         let detail = elements[3]["content"].as_str().expect("markdown content");
         assert!(
             detail.contains("**目标长度**")
@@ -3031,10 +3099,38 @@ mod tests {
                 && detail.contains("确认批准将执行上面这个未能在卡片上完整显示的目标。"),
             "the full risk detail follows the buttons: {detail}"
         );
+    }
+
+    /// The confirmation card's decision and cancel callbacks keep their
+    /// routing, labels, colours, digest and confirmed-risk marker.
+    #[test]
+    fn fallback_confirmation_keeps_its_decision_payloads() {
+        let card = build_fallback_permission_confirm_card(
+            "ses",
+            "per_long",
+            "/proj",
+            "summary",
+            42,
+            "once",
+            PermissionDecision::Explicit,
+            true,
+            FallbackLoss::NotDelivered,
+        );
+        let elements = card["body"]["elements"].as_array().expect("body elements");
         let confirm = &elements[1]["value"];
+        assert_eq!(confirm["action"], "perm");
+        assert_eq!(confirm["reply"], "once");
+        assert_eq!(confirm["perm_label"], "✅ 已允许一次（目标未完整展示）");
+        assert_eq!(confirm["perm_color"], "green");
         assert_eq!(confirm["risk_confirmed"], true);
         assert_eq!(confirm["target_digest"], target_digest_hex(42));
         assert_eq!(confirm["permission_decision"], "explicit");
+        let cancel = &elements[2]["value"];
+        assert_eq!(cancel["action"], "perm");
+        assert_eq!(cancel["reply"], "cancel_confirm");
+        assert_eq!(cancel["perm_label"], "已取消");
+        assert_eq!(cancel["perm_color"], "grey");
+        assert_eq!(cancel["permission_decision"], "explicit");
     }
 
     #[test]
@@ -3441,8 +3537,10 @@ mod tests {
             let elements = card["body"]["elements"].as_array().expect("body elements");
             let rendered: usize = elements.iter().map(|element| element.to_string().len()).sum();
             let estimate = permission_block_estimate(
-                body,
-                "summary",
+                PermissionCardBody {
+                    summary: "summary",
+                    body,
+                },
                 always,
                 PermissionDecision::Ordinary,
                 digest.is_some(),
@@ -3455,7 +3553,14 @@ mod tests {
                 "estimate {estimate} under the block's {rendered} bytes (directory {directory:?})"
             );
             assert_eq!(
-                permission_block_components(body, "summary", always, PermissionDecision::Ordinary),
+                permission_block_components(
+                    PermissionCardBody {
+                        summary: "summary",
+                        body
+                    },
+                    always,
+                    PermissionDecision::Ordinary,
+                ),
                 elements.len(),
                 "the component count is exactly what the block renders"
             );
@@ -3468,8 +3573,10 @@ mod tests {
     #[test]
     fn a_summary_block_estimate_charges_its_callback_keys() {
         let plain = permission_block_estimate(
-            "body",
-            "summary",
+            PermissionCardBody {
+                summary: "summary",
+                body: "body",
+            },
             true,
             PermissionDecision::Ordinary,
             false,
@@ -3478,8 +3585,10 @@ mod tests {
             "/d",
         );
         let summary = permission_block_estimate(
-            "body",
-            "summary",
+            PermissionCardBody {
+                summary: "summary",
+                body: "body",
+            },
             true,
             PermissionDecision::Ordinary,
             true,
@@ -3523,8 +3632,10 @@ mod tests {
         let elements = card["body"]["elements"].as_array().expect("body elements");
         let rendered: usize = elements.iter().map(|element| element.to_string().len()).sum();
         let estimate = permission_block_estimate(
-            &body,
-            "summary",
+            PermissionCardBody {
+                summary: "summary",
+                body: &body,
+            },
             true,
             PermissionDecision::Ordinary,
             false,
@@ -3556,8 +3667,10 @@ mod tests {
             "`".repeat(crate::backend::types::PERMISSION_TARGET_MAX_CHARS)
         );
         let estimate = permission_block_estimate(
-            &body,
-            "summary",
+            PermissionCardBody {
+                summary: "summary",
+                body: &body,
+            },
             false,
             PermissionDecision::Ordinary,
             false,
@@ -3600,8 +3713,10 @@ mod tests {
     #[test]
     fn a_long_directory_is_charged_in_the_permission_block_estimate() {
         let short = permission_block_estimate(
-            "body",
-            "summary",
+            PermissionCardBody {
+                summary: "summary",
+                body: "body",
+            },
             true,
             PermissionDecision::Ordinary,
             false,
@@ -3611,8 +3726,10 @@ mod tests {
         );
         let directory = format!("/work/{}", "a-project-directory/".repeat(12));
         let long = permission_block_estimate(
-            "body",
-            "summary",
+            PermissionCardBody {
+                summary: "summary",
+                body: "body",
+            },
             true,
             PermissionDecision::Ordinary,
             false,

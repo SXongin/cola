@@ -117,6 +117,23 @@ pub(crate) fn card_shell(title: &str, template: &str, elements: Vec<serde_json::
     )
 }
 
+/// Markdown element contents `CardBuilder::with_text` pushes for `text`, shared
+/// with the split estimates that mirror the builder's output.
+pub(crate) fn markdown_text_chunks(markdown: &mut CardMarkdown, text: &str) -> Vec<String> {
+    if markdown.is_fenced() {
+        // Fallback mode: fence each chunk separately, so no element holds an
+        // unclosed fence.
+        clip::clip(text)
+            .split(budget::PLAIN_ELEMENT)
+            .into_iter()
+            .map(|chunk| fenced_code(&chunk, None))
+            .collect()
+    } else {
+        let text = markdown.clean(text);
+        clip::clip(&text).split(budget::CARD_ELEMENT)
+    }
+}
+
 impl CardBuilder {
     pub fn new() -> Self {
         Self {
@@ -200,17 +217,7 @@ impl CardBuilder {
         // one blob (per-card table budget), then chunked self-containedly: a
         // construct the cut crosses is closed on one element and re-opened on
         // the next, since Feishu parses each element on its own (#1096).
-        if self.markdown.is_fenced() {
-            // Fallback mode: fence each chunk separately, so no element holds
-            // an unclosed fence.
-            for chunk in clip::clip(text).split(budget::PLAIN_ELEMENT) {
-                self.body
-                    .push(CardElement::markdown(fenced_code(&chunk, None)).into_value());
-            }
-            return self;
-        }
-        let text = self.markdown.clean(text);
-        for chunk in clip::clip(&text).split(budget::CARD_ELEMENT) {
+        for chunk in markdown_text_chunks(&mut self.markdown, text) {
             self.body.push(CardElement::markdown(chunk).into_value());
         }
         self

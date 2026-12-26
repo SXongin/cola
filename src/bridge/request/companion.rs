@@ -74,7 +74,7 @@ pub(crate) fn describe_permission_target_summary(p: &PermissionRequest) -> Strin
     // line already repeats the action above, and the full content (including
     // its chrome) travels in the companion.
     let excerpt: String = joined_patterns(p).chars().take(120).collect();
-    // The first line is the one-line target summary (#1263): the permission
+    // The first line is the one-line target summary: the permission
     // cards split it above the controls so the folded PC card still names the
     // target it is asking about.
     format!(

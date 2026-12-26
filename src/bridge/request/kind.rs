@@ -17,7 +17,7 @@ use crate::bridge::turn::Turn;
 use crate::feishu::card::budget::{self, SurfaceBudget};
 use crate::feishu::card::clip;
 use crate::feishu::card::lang::language_for_path;
-use crate::feishu::card::question::FallbackLoss;
+use crate::feishu::card::permission::FallbackLoss;
 use crate::feishu::card::tool_render::{DIFF_TRUNCATION_NOTE, diff_from_metadata, parse_edit_diff};
 use crate::feishu::card::tool_view::{PermissionView, permission_view};
 
@@ -905,28 +905,36 @@ fn log_unshowable_auto_accept(p: &crate::backend::types::PermissionRequest) {
 pub(crate) const AUTOACCEPT_RECEIPT: &str =
     "🔄 已开启自动授权：后续权限请求将自动批准（卡片无法完整显示的也会批准）";
 
-/// Compact one-line target for a permission's receipt: the action plus the
-/// first pattern (or the edited file for edit/patch) — what the decision was
-/// about, for when the position alone cannot say (a sub-task child's block has
-/// no command panel on the parent card; a toggle resolves several at once).
-/// Backticks in a pattern are flattened so the markdown element cannot be
-/// broken by server-provided content.
+/// How many characters the permission summary spends on its target object.
+/// A one-line label, not the target budget the full body carries.
+const PERMISSION_TARGET_OBJECT_CHARS: usize = 60;
+
+/// Compact one-line target for a permission's receipt and card summary: the
+/// action plus the first pattern (or the edited file for edit/patch) — what the
+/// decision was about, for when the position alone cannot say (a sub-task
+/// child's block has no command panel on the parent card; a toggle resolves
+/// several at once). Whitespace is flattened to one line and backticks become
+/// apostrophes, so server-provided content cannot break the markdown element
+/// or split the card's summary line.
 pub(crate) fn permission_target(p: &crate::backend::types::PermissionRequest) -> String {
     let action = p.permission.as_deref().unwrap_or("?");
     let PermissionView { icon, label, .. } = permission_view(action);
-    let clip_object = |object: &str| clip::clip(object.trim()).cut(SurfaceBudget::chars(60));
+    let clip_object = |object: &str| {
+        let flattened = object.split_whitespace().collect::<Vec<_>>().join(" ");
+        let safe = flattened.replace('`', "'");
+        clip::clip(&safe).cut(SurfaceBudget::chars(PERMISSION_TARGET_OBJECT_CHARS))
+    };
     let pattern = p
         .patterns
         .first()
-        .map(|s| s.trim().replace('`', "'"))
-        .filter(|s| !s.is_empty())
-        .map(|s| clip::clip(&s).cut(SurfaceBudget::chars(60)));
+        .map(|pattern| clip_object(pattern))
+        .filter(|object| !object.is_empty());
     let file = p
         .metadata
         .as_ref()
         .and_then(|m| m.get("filepath"))
         .and_then(|v| v.as_str())
-        .filter(|f| !f.is_empty())
+        .filter(|file| !file.trim().is_empty())
         .map(clip_object);
     // An edit/patch is about the file (the body shows its diff); every other
     // action is about its first pattern. A diff carrying its path only in the
@@ -936,7 +944,7 @@ pub(crate) fn permission_target(p: &crate::backend::types::PermissionRequest) ->
             diff_from_metadata(p.metadata.as_ref())
                 .and_then(|diff| parse_edit_diff(&diff))
                 .and_then(|diff| diff.path)
-                .filter(|path| !path.is_empty())
+                .filter(|path| !path.trim().is_empty())
                 .map(|path| clip_object(&path))
         })
         .or(pattern)
@@ -1039,10 +1047,10 @@ fn permission_card(
     let body = describe_permission_for(p, companion.as_ref());
     let summary = permission_target(p);
     let summary_digest = companion.as_ref().map(|_| patterns_target_digest(p));
-    crate::feishu::card::question::build_permission_card(
+    crate::feishu::card::permission::build_permission_card(
         p.session_id.as_deref().unwrap_or(""),
         &p.request_id,
-        crate::feishu::card::question::PermissionCardBody {
+        crate::feishu::card::permission::PermissionCardBody {
             summary: &summary,
             body: &body,
         },
@@ -2055,7 +2063,7 @@ Index: /proj/src/main.rs
         );
     }
 
-    /// #1263: when an edit's only file path lives inside the patch (`files`),
+    /// when an edit's only file path lives inside the patch (`files`),
     /// the one-line card summary still names that file instead of only the
     /// action.
     #[test]
@@ -2075,6 +2083,28 @@ Index: /proj/src/main.rs
         assert!(
             target.contains("编辑文件") && target.contains("/proj/src/from_patch.rs"),
             "the summary names the tool and patch path: {target}"
+        );
+    }
+
+    /// A multiline target still yields a one-line summary: newlines flatten to
+    /// spaces and backticks are flattened, so the card summary cannot split or
+    /// leave an unclosed code span above the controls.
+    #[test]
+    fn permission_target_flattens_multiline_targets_into_one_safe_line() {
+        let p = crate::backend::types::PermissionRequest {
+            request_id: "per_multi".into(),
+            session_id: Some("ses_1".into()),
+            permission: Some("bash".into()),
+            patterns: vec!["echo ok\n`rm -rf /`".into()],
+            metadata: None,
+            always: Vec::new(),
+            always_supported: true,
+            decision: Default::default(),
+        };
+        let target = permission_target(&p);
+        assert!(
+            target.contains("`echo ok 'rm -rf /'`") && !target.contains('\n'),
+            "the summary is one line with a safe code span: {target:?}"
         );
     }
 

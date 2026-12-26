@@ -4,15 +4,15 @@
 //! Every permission surface leads with a one-line target summary above its
 //! decision controls and keeps the complete target body below them, so a tall
 //! PC card that Feishu folds still shows what is being approved and its
-//! buttons (#1263).
+//! buttons.
 
 use serde_json::json;
 
 use crate::backend::types::PermissionDecision;
 
-use super::clip;
+use super::element::CardElement;
 use super::sanitize::CardMarkdown;
-use super::shell::card_shell;
+use super::shell::{card_shell, markdown_text_chunks};
 use super::tool_render::json_escaped_len;
 use super::vocab::PERMISSION_ASK;
 
@@ -106,18 +106,18 @@ fn permission_control_elements(
             "value": value("autoaccept", None, "✅ 已开启自动授权", "blue"),
         }));
     }
-    // The scope note stays with the controls, AFTER the buttons (#1263): a PC
-    // card folds below the summary, so the markdown above the button row is
-    // the one-line target summary only.
+    // The scope note stays with the controls, AFTER the buttons: a PC card
+    // folds below the summary, so the markdown above the button row is the
+    // one-line target summary only.
     if session_scope {
         elements.push(json!({ "tag": "markdown", "content": ALWAYS_SCOPE_NOTE }));
     }
     elements
 }
 
-/// The one-line target summary and the complete permission body (#1263): the
-/// summary sits above the decision controls so a folded PC card still shows
-/// what is being approved; the full target body follows the controls.
+/// The one-line target summary and the complete permission body: the summary
+/// sits above the decision controls so a folded PC card still shows what is
+/// being approved; the full target body follows the controls.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PermissionCardBody<'a> {
     pub summary: &'a str,
@@ -125,14 +125,22 @@ pub(crate) struct PermissionCardBody<'a> {
 }
 
 /// The inline permission block's summary markdown: the section label and the
-/// one-line target in a single line above the controls (#1263).
+/// one-line target in a single line above the controls.
 pub(crate) fn inline_permission_summary(summary: &str) -> String {
     format!("🔐 **权限请求** · {summary}")
 }
 
+/// Drop a leading line that restates the card summary already rendered above
+/// the controls, so a companion-delivered body does not show it twice.
+pub(crate) fn strip_summary_head<'a>(summary: &str, body: &'a str) -> &'a str {
+    body.strip_prefix(summary)
+        .and_then(|rest| rest.strip_prefix('\n'))
+        .unwrap_or(body)
+}
+
 /// Split a fallback/confirmation summary body into its one-line target (first
 /// line, from [`crate::bridge::request::kind::permission_target`]) and the
-/// complete target detail below it (#1263).
+/// complete target detail below it.
 fn permission_summary_and_detail(summary: &str) -> (&str, &str) {
     let summary = summary.trim_start();
     match summary.split_once('\n') {
@@ -141,11 +149,24 @@ fn permission_summary_and_detail(summary: &str) -> (&str, &str) {
     }
 }
 
+/// Sanitize a fallback/confirmation summary and append its prompt to the
+/// detail below the summary line, so the two builders cannot drift.
+fn permission_card_prompt_parts(summary: &str, prompt: &str) -> (String, String) {
+    let summary = CardMarkdown::new().clean(summary);
+    let (summary_line, detail) = permission_summary_and_detail(&summary);
+    let detail = if detail.is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{detail}\n\n{prompt}")
+    };
+    (summary_line.to_string(), detail)
+}
+
 /// Build the interactive permission card (JSON 2.0). Buttons sit directly in
 /// `body.elements` — the v1 `action` container is gone in schema 2.0. Each
 /// button carries the request id, session id and owning directory so the card
 /// callback (`action: "perm"`) can route the reply back to the right instance;
-/// the summary leads the controls and the full body follows them (#1263).
+/// the summary leads the controls and the full body follows them.
 pub(crate) fn build_permission_card(
     session_id: &str,
     request_id: &str,
@@ -155,9 +176,9 @@ pub(crate) fn build_permission_card(
     decision: PermissionDecision,
     target_digest: Option<u64>,
 ) -> serde_json::Value {
-    let summary = super::sanitize::CardMarkdown::new().clean(content.summary);
-    let body = super::sanitize::CardMarkdown::new().clean(content.body);
-    let mut elements = vec![json!({ "tag": "markdown", "content": summary })];
+    let summary = CardMarkdown::new().clean(content.summary);
+    let body = CardMarkdown::new().clean(strip_summary_head(content.summary, content.body));
+    let mut elements = vec![CardElement::markdown(summary).into_value()];
     elements.extend(permission_buttons(
         session_id,
         request_id,
@@ -166,7 +187,7 @@ pub(crate) fn build_permission_card(
         decision,
         target_digest,
     ));
-    elements.push(json!({ "tag": "markdown", "content": body }));
+    elements.push(CardElement::markdown(body).into_value());
     card_shell("🔐 权限请求", "orange", elements)
 }
 
@@ -348,14 +369,8 @@ pub(crate) fn build_fallback_permission_card(
     target_digest: u64,
     loss: FallbackLoss,
 ) -> serde_json::Value {
-    let summary = super::sanitize::CardMarkdown::new().clean(summary);
-    let (summary_line, detail) = permission_summary_and_detail(&summary);
-    let detail = if detail.is_empty() {
-        PERMISSION_ASK.to_string()
-    } else {
-        format!("{detail}\n\n{PERMISSION_ASK}")
-    };
-    let mut elements = vec![json!({ "tag": "markdown", "content": summary_line })];
+    let (summary_line, detail) = permission_card_prompt_parts(summary, PERMISSION_ASK);
+    let mut elements = vec![CardElement::markdown(summary_line).into_value()];
     elements.extend(fallback_permission_buttons(
         session_id,
         request_id,
@@ -365,7 +380,7 @@ pub(crate) fn build_fallback_permission_card(
         target_digest,
         loss,
     ));
-    elements.push(json!({ "tag": "markdown", "content": detail }));
+    elements.push(CardElement::markdown(detail).into_value());
     card_shell(FALLBACK_PERMISSION_HEADER, "orange", elements)
 }
 
@@ -384,14 +399,8 @@ pub(crate) fn build_fallback_permission_confirm_card(
     always_supported: bool,
     loss: FallbackLoss,
 ) -> serde_json::Value {
-    let summary = super::sanitize::CardMarkdown::new().clean(summary);
-    let (summary_line, detail) = permission_summary_and_detail(&summary);
-    let confirm_note = "确认批准将执行上面这个未能在卡片上完整显示的目标。";
-    let detail = if detail.is_empty() {
-        confirm_note.to_string()
-    } else {
-        format!("{detail}\n\n{confirm_note}")
-    };
+    let (summary_line, detail) =
+        permission_card_prompt_parts(summary, "确认批准将执行上面这个未能在卡片上完整显示的目标。");
     let digest = target_digest_hex(target_digest);
     let perm_label = if decision == "always" {
         "✅ 已始终允许（目标未完整展示）"
@@ -431,7 +440,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
         FALLBACK_PERMISSION_CONFIRM_HEADER,
         "red",
         vec![
-            json!({ "tag": "markdown", "content": summary_line }),
+            CardElement::markdown(summary_line).into_value(),
             json!({
                 "tag": "button",
                 "text": { "tag": "plain_text", "content": "✅ 确认批准" },
@@ -444,7 +453,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
                 "type": "default",
                 "value": cancel,
             }),
-            json!({ "tag": "markdown", "content": detail }),
+            CardElement::markdown(detail).into_value(),
         ],
     )
 }
@@ -454,33 +463,19 @@ pub(crate) fn build_fallback_permission_confirm_card(
 /// stops the old block's controls from lingering on the streaming card.
 pub(crate) const FALLBACK_PERMISSION_MOVED_RECEIPT: &str = "🔄 已改为单独的风险确认卡片";
 
-/// The markdown element contents [`CardBuilder::with_text`] pushes for
-/// `text`: cleaned and split at the element budget, or fenced per chunk in the
-/// content-rejection fallback.
-fn markdown_element_chunks(text: &str, fenced: bool) -> Vec<String> {
-    if fenced {
-        clip::clip(text)
-            .split(super::budget::PLAIN_ELEMENT)
-            .into_iter()
-            .map(|chunk| crate::feishu::card::fenced_code(&chunk, None))
-            .collect()
-    } else {
-        let cleaned = CardMarkdown::new().clean(text);
-        clip::clip(&cleaned).split(super::budget::CARD_ELEMENT)
-    }
-}
-
 fn markdown_element_json_len(content: &str) -> usize {
-    super::element::CardElement::markdown(content)
-        .into_value()
-        .to_string()
-        .len()
+    CardElement::markdown(content).into_value().to_string().len()
 }
 
 /// Serialized bytes of the markdown elements [`CardBuilder::with_text`] would
 /// push for `text`.
 fn markdown_elements_bytes(text: &str, fenced: bool) -> usize {
-    markdown_element_chunks(text, fenced)
+    let mut markdown = if fenced {
+        CardMarkdown::fenced()
+    } else {
+        CardMarkdown::new()
+    };
+    markdown_text_chunks(&mut markdown, text)
         .iter()
         .map(|content| markdown_element_json_len(content))
         .sum()
@@ -490,13 +485,15 @@ fn markdown_elements_bytes(text: &str, fenced: bool) -> usize {
 /// permission block's summary and body; the larger of the normal and fenced
 /// render paths, so the split estimate cannot lag a card that splits either
 /// way.
-fn permission_block_markdown_components(body: &str, summary_line: &str) -> usize {
-    let summary_text = inline_permission_summary(summary_line);
-    let cleaned =
-        markdown_element_chunks(&summary_text, false).len() + markdown_element_chunks(body, false).len();
-    let fenced =
-        markdown_element_chunks(&summary_text, true).len() + markdown_element_chunks(body, true).len();
-    cleaned.max(fenced)
+fn permission_block_markdown_components(content: PermissionCardBody<'_>) -> usize {
+    let summary_text = inline_permission_summary(content.summary);
+    let mut cleaned = CardMarkdown::new();
+    let normal = markdown_text_chunks(&mut cleaned, &summary_text).len()
+        + markdown_text_chunks(&mut cleaned, content.body).len();
+    let mut fenced = CardMarkdown::fenced();
+    let folded = markdown_text_chunks(&mut fenced, &summary_text).len()
+        + markdown_text_chunks(&mut fenced, content.body).len();
+    normal.max(folded)
 }
 
 /// The controls a permission surface offers: `(session_scope,
@@ -516,42 +513,38 @@ pub(crate) fn permission_button_count(always_supported: bool, decision: Permissi
 }
 
 /// How many body elements one permission block adds: its one-line summary
-/// markdown, the target body markdown after the controls (#1263), plus every
-/// element [`permission_buttons`] renders (the buttons, then the scope note
-/// when the session decision is advertised). A long body that the card
-/// builder splits at the element budget charges each resulting markdown
-/// element, so the component estimate cannot lag the render.
+/// markdown, the target body markdown after the controls, plus every element
+/// [`permission_buttons`] renders (the buttons, then the scope note when the
+/// session decision is advertised). A long body that the card builder splits
+/// at the element budget charges each resulting markdown element, so the
+/// component estimate cannot lag the render.
 ///
 /// The streaming card's split estimate charges this beside the build, so a
 /// near-budget card reserves room for the block instead of appending it past
 /// Feishu's limit.
 pub(crate) fn permission_block_components(
-    body: &str,
-    summary_line: &str,
+    content: PermissionCardBody<'_>,
     always_supported: bool,
     decision: PermissionDecision,
 ) -> usize {
-    permission_block_markdown_components(body, summary_line)
-        + permission_button_count(always_supported, decision)
+    permission_block_markdown_components(content) + permission_button_count(always_supported, decision)
 }
 
 /// The serialized-JSON size estimate of one permission block.
 ///
-/// The inline block renders **two** markdown elements around the controls
-/// (#1263): the one-line summary above them, and the complete body below. Both
-/// are charged at the serialized size of the markdown elements the card
-/// builder actually pushes — cleaned and split at the element budget, or
-/// fenced per chunk in the content-rejection fallback — plus the scope note
-/// when advertised. The buttons do not echo the body, but every button still
-/// carries the whole routing triple (`session_id`, `request_id`, `directory`)
-/// in its callback value, so each of those appears once as the block's element
-/// and once per button. The routing values come from the caller — a long
-/// directory is the common case, and a fixed overhead would let the streaming
-/// card's split underestimate itself past Feishu's limit.
-#[allow(clippy::too_many_arguments)] // summary + body, routing triple and surface — #1263
+/// The inline block renders **two** markdown elements around the controls: the
+/// one-line summary above them, and the complete body below. Both are charged
+/// at the serialized size of the markdown elements the card builder actually
+/// pushes — cleaned and split at the element budget, or fenced per chunk in
+/// the content-rejection fallback — plus the scope note when advertised. The
+/// buttons do not echo the body, but every button still carries the whole
+/// routing triple (`session_id`, `request_id`, `directory`) in its callback
+/// value, so each of those appears once as the block's element and once per
+/// button. The routing values come from the caller — a long directory is the
+/// common case, and a fixed overhead would let the streaming card's split
+/// underestimate itself past Feishu's limit.
 pub(crate) fn permission_block_estimate(
-    body: &str,
-    summary_line: &str,
+    content: PermissionCardBody<'_>,
     always_supported: bool,
     decision: PermissionDecision,
     summary: bool,
@@ -570,15 +563,16 @@ pub(crate) fn permission_block_estimate(
     } else {
         0
     };
-    let summary_text = inline_permission_summary(summary_line);
-    let cleaned = markdown_elements_bytes(&summary_text, false) + markdown_elements_bytes(body, false);
-    let fenced = markdown_elements_bytes(&summary_text, true) + markdown_elements_bytes(body, true);
+    let summary_text = inline_permission_summary(content.summary);
+    let cleaned =
+        markdown_elements_bytes(&summary_text, false) + markdown_elements_bytes(content.body, false);
+    let fenced = markdown_elements_bytes(&summary_text, true) + markdown_elements_bytes(content.body, true);
     let markdown = cleaned.max(fenced);
     let routing = json_escaped_len(request_id) + json_escaped_len(session_id) + json_escaped_len(directory);
     let buttons = permission_button_count(always_supported, decision);
     let note = if always_supported {
         let note = CardMarkdown::new().element(ALWAYS_SCOPE_NOTE);
-        json_escaped_len(&note) + markdown_element_json_len(&note) + 60
+        markdown_element_json_len(&note) + 60
     } else {
         0
     };

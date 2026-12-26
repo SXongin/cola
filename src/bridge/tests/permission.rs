@@ -1810,7 +1810,7 @@ async fn fallback_surface(
         .expect("the fallback card is recorded")
         .message_id
         .clone();
-    let header = crate::feishu::card::question::FALLBACK_PERMISSION_HEADER;
+    let header = crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER;
     let card = platform
         .calls
         .lock()
@@ -1909,7 +1909,7 @@ async fn a_failed_companion_surfaces_a_fallback_card_instead_of_rejecting() {
         "the fallback card is the recorded standalone surface"
     );
     assert!(
-        text.contains(crate::feishu::card::question::fallback_permission_risk_note()),
+        text.contains(crate::feishu::card::permission::fallback_permission_risk_note()),
         "the card names the risk: {text}"
     );
     assert!(text.contains("目标长度"), "the target summary is shown: {text}");
@@ -1970,7 +1970,7 @@ async fn a_fallback_allow_first_click_only_confirms() {
         .expect("the first step returns a card");
     let confirmation = card_text(result.card.as_ref().expect("the confirmation card"));
     assert!(
-        confirmation.contains(crate::feishu::card::question::FALLBACK_PERMISSION_CONFIRM_HEADER),
+        confirmation.contains(crate::feishu::card::permission::FALLBACK_PERMISSION_CONFIRM_HEADER),
         "the ack replaces the fallback card with the confirmation: {confirmation}"
     );
     assert!(
@@ -1978,7 +1978,7 @@ async fn a_fallback_allow_first_click_only_confirms() {
         "the confirmation carries its two controls: {confirmation}"
     );
     assert!(
-        confirmation.contains(crate::feishu::card::question::fallback_permission_risk_note()),
+        confirmation.contains(crate::feishu::card::permission::fallback_permission_risk_note()),
         "and repeats the risk: {confirmation}"
     );
     assert!(
@@ -2242,7 +2242,7 @@ async fn a_summary_allow_refuses_a_target_that_shrank() {
             PlatformCall::ReplyCard { card, .. }
                 | PlatformCall::SendCard { card, .. }
                 if card_text(card)
-                    .contains(crate::feishu::card::question::FALLBACK_PERMISSION_HEADER)
+                    .contains(crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER)
         )),
         "the click posts a fresh fallback card"
     );
@@ -2250,7 +2250,7 @@ async fn a_summary_allow_refuses_a_target_that_shrank() {
         Turn::rendered_card(&app.cards_handle(), "ses_test")
             .await
             .is_some_and(|card| card_text(&card)
-                .contains(crate::feishu::card::question::FALLBACK_PERMISSION_MOVED_RECEIPT)),
+                .contains(crate::feishu::card::permission::FALLBACK_PERMISSION_MOVED_RECEIPT)),
         "the old summary block is withdrawn to its move receipt"
     );
 
@@ -2323,7 +2323,7 @@ async fn a_legacy_numeric_digest_rebuilds_the_fallback_card() {
     let rebuilt = result.card.as_ref().expect("the rebuilt fallback card");
     let text = card_text(rebuilt);
     assert!(
-        text.contains(crate::feishu::card::question::FALLBACK_PERMISSION_HEADER),
+        text.contains(crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER),
         "the ack is a fallback card, not a failure card: {text}"
     );
     assert!(text.contains("✅ 允许一次"), "the card stays actionable: {text}");
@@ -2458,7 +2458,7 @@ async fn a_shrink_before_surfacing_prunes_the_stale_companion() {
     );
     assert!(
         !platform.replied_cards().await.iter().any(|card| {
-            card_text(card).contains(crate::feishu::card::question::FALLBACK_PERMISSION_HEADER)
+            card_text(card).contains(crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER)
         }),
         "no fallback card is invented for a fully-shown target"
     );
@@ -2479,7 +2479,7 @@ async fn a_rebuilt_fallback_without_a_record_posts_a_fresh_card() {
         .replied_cards()
         .await
         .iter()
-        .filter(|card| card_text(card).contains(crate::feishu::card::question::FALLBACK_PERMISSION_HEADER))
+        .filter(|card| card_text(card).contains(crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER))
         .count();
     let once = button_with_label(&card, "✅ 允许一次");
 
@@ -2496,7 +2496,7 @@ async fn a_rebuilt_fallback_without_a_record_posts_a_fresh_card() {
         .replied_cards()
         .await
         .iter()
-        .filter(|card| card_text(card).contains(crate::feishu::card::question::FALLBACK_PERMISSION_HEADER))
+        .filter(|card| card_text(card).contains(crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER))
         .count();
     assert_eq!(after, before + 1, "a fresh card is posted");
     let (new_message, new_card) = fallback_surface(&app, &platform, "per_long").await;
@@ -2668,7 +2668,7 @@ async fn an_inline_recovery_keeps_the_new_card_when_withdrawal_fails() {
     );
     assert!(
         platform.replied_cards().await.iter().any(|card| {
-            card_text(card).contains(crate::feishu::card::question::FALLBACK_PERMISSION_HEADER)
+            card_text(card).contains(crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER)
         }),
         "the replacement fallback card was posted"
     );
@@ -2730,7 +2730,7 @@ async fn a_fallback_confirmation_cancel_returns_to_the_fallback_card() {
     let rebuilt = result.card.as_ref().expect("the fallback card again");
     let text = card_text(rebuilt);
     assert!(
-        text.contains(crate::feishu::card::question::FALLBACK_PERMISSION_HEADER),
+        text.contains(crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER),
         "cancel restores the fallback card: {text}"
     );
     for label in ["✅ 允许一次", "🔁 始终允许", "🚫 拒绝", "⚡ 开启自动授权"] {
@@ -2918,7 +2918,7 @@ async fn a_fallback_withdraws_an_existing_block_to_its_move_receipt() {
     );
     assert!(
         !platform.replied_cards().await.iter().any(|card| {
-            card_text(card).contains(crate::feishu::card::question::FALLBACK_PERMISSION_HEADER)
+            card_text(card).contains(crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER)
         }),
         "no fallback card is posted before the withdrawal lands"
     );
@@ -2943,7 +2943,7 @@ async fn a_fallback_withdraws_an_existing_block_to_its_move_receipt() {
         .expect("the streaming card renders");
     let text = card_text(&streaming);
     assert!(
-        text.contains(crate::feishu::card::question::FALLBACK_PERMISSION_MOVED_RECEIPT),
+        text.contains(crate::feishu::card::permission::FALLBACK_PERMISSION_MOVED_RECEIPT),
         "the streaming card carries the move receipt: {text}"
     );
     assert!(
@@ -3831,6 +3831,11 @@ async fn an_over_budget_permission_surfaces_with_a_post_companion_and_approves()
         .expect("the streaming card renders");
     let text = card_text(&card);
     assert!(text.contains("执行 Shell 命令"), "action missing: {text}");
+    assert_eq!(
+        text.matches("⚡ 执行 Shell 命令").count(),
+        1,
+        "the inline block names its target summary once, not above and below the controls: {text}"
+    );
     assert!(
         text.contains(&format!("{} 字符", command.chars().count())),
         "the summary names the total length: {text}"
@@ -4619,7 +4624,7 @@ async fn an_ambiguous_companion_send_surfaces_the_fallback_card_and_is_not_retri
         .replied_cards()
         .await
         .into_iter()
-        .filter(|card| card_text(card).contains(crate::feishu::card::question::FALLBACK_PERMISSION_HEADER))
+        .filter(|card| card_text(card).contains(crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER))
         .count();
     assert_eq!(fallback_cards, 1, "the fallback card is surfaced once");
     let (_, card) = fallback_surface(&app, &platform, "per_long").await;
@@ -4817,7 +4822,7 @@ async fn an_ambiguous_file_after_a_definite_post_failure_is_uncertain() {
         .replied_cards()
         .await
         .into_iter()
-        .filter(|card| card_text(card).contains(crate::feishu::card::question::FALLBACK_PERMISSION_HEADER))
+        .filter(|card| card_text(card).contains(crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER))
         .count();
     assert_eq!(fallback_cards, 1, "the fallback card is surfaced");
 }
@@ -5351,7 +5356,7 @@ async fn a_failed_companion_and_failed_fallback_send_keep_the_request_retryable(
     );
     assert!(
         platform.replied_cards().await.iter().any(|card| {
-            card_text(card).contains(crate::feishu::card::question::fallback_permission_risk_note())
+            card_text(card).contains(crate::feishu::card::permission::fallback_permission_risk_note())
         }),
         "the retry surfaces the fallback card"
     );

@@ -2948,6 +2948,7 @@ mod tests {
         acc.add_interaction(InteractionBlock::Permission(PendingPermission {
             session_id: "s".into(),
             request_id: "p".into(),
+            summary: "⚡ ls".into(),
             body: String::new(),
             target: "⚡ ls".into(),
             directory: "/w".into(),
@@ -3049,6 +3050,7 @@ mod tests {
         acc.add_interaction(InteractionBlock::Permission(PendingPermission {
             session_id: "s".into(),
             request_id: "p".into(),
+            summary: "⚡ ls".into(),
             body: String::new(),
             target: "⚡ ls".into(),
             directory: "/w".into(),
