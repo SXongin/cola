@@ -39,6 +39,7 @@ use crate::bridge::handler::{App, CardActionResult};
 mod agent;
 mod autoaccept;
 mod cleanup;
+mod client_switch;
 mod r#continue;
 mod dir;
 mod file;
@@ -244,6 +245,14 @@ pub(crate) const VERBS: &[Entry] = &[
         op: None,
         gate: Gate::Always,
         run: restart_runtime::run,
+    },
+    // `/client`'s busy-switch confirmation (ADR-0145): `confirm` switches and
+    // restarts, `cancel` just closes the card. Both are the same body.
+    Entry {
+        action: crate::feishu::card::client_switch::CLIENT_SWITCH_ACTION,
+        op: None,
+        gate: Gate::Always,
+        run: client_switch::run,
     },
     Entry {
         action: "model",
