@@ -995,12 +995,23 @@ fn question_elements_with(
         // panel never makes a form legal on its own (#1294, live 230099).
         let open_typed = current.is_some_and(|index| questions.get(index).is_some_and(renders_typed_input));
         let mut form: Vec<serde_json::Value> = Vec::new();
+        // Pager sits above questions so a typed box stays near the card's end (ADR-0100).
+        push_question_pager(
+            &mut form,
+            &mut *md,
+            request_id,
+            session_id,
+            questions.len(),
+            done,
+            page,
+            current,
+            open_typed,
+        );
         // One budget for the whole page: the headings and panels of every
         // question share the 200-component limit with the option buttons, so a
         // request cannot buy more buttons by asking more questions (#1280).
         let mut option_budget = MAX_RENDERED_OPTION_BUTTONS;
-        for i in page.start..page.end {
-            let q = &questions[i];
+        for (i, q) in questions.iter().enumerate().take(page.end).skip(page.start) {
             let multi = q.is_multi();
             let finalized = is_done(i);
             let block_start = form.len();
@@ -1199,22 +1210,10 @@ fn question_elements_with(
             }
 
             // A divider separates question blocks so options never mix visually.
-            if i + 1 < questions.len() {
+            if i + 1 < page.end {
                 form.push(json!({ "tag": "hr" }));
             }
         }
-
-        push_question_pager(
-            &mut form,
-            &mut *md,
-            request_id,
-            session_id,
-            questions.len(),
-            done,
-            page,
-            current,
-            open_typed,
-        );
 
         // Submit appears only when something is picked while questions remain
         // open ("跳过剩余"). A multi-select question is finalized by its own
@@ -2403,6 +2402,74 @@ mod tests {
         assert_eq!(
             next["value"]["question_index"], 16,
             "the fully answered middle page is skipped: {next}"
+        );
+    }
+
+    /// Backward navigation also skips a fully answered middle page, so a user
+    /// on a later page reaches the earlier unanswered page.
+    #[test]
+    fn a_backward_page_turn_skips_fully_answered_pages() {
+        let questions: Vec<_> = (1..=17).map(string_question).collect();
+        let n = questions.len();
+        let mut done = vec![false; n];
+        for flag in done.iter_mut().take(16).skip(8) {
+            *flag = true;
+        }
+        let card = build_question_card(
+            "",
+            "que_skip_back",
+            "ses_1",
+            &questions,
+            "/tmp/proj",
+            &vec![None; n],
+            &done,
+            16,
+            &[],
+        );
+        let prev = form_elements(&card)
+            .iter()
+            .find(|e| e["tag"] == "button" && e["text"]["content"] == "上一页")
+            .expect("page 3 offers the previous page");
+        assert_eq!(
+            prev["value"]["question_index"], 0,
+            "the fully answered middle page is skipped: {prev}"
+        );
+    }
+
+    /// ADR-0100: moving the pager above the questions keeps the typed box at
+    /// the card's end even when the open question is the page's last one.
+    #[test]
+    fn the_open_questions_input_stays_at_the_card_end_with_a_pager() {
+        let questions: Vec<_> = (1..=9).map(string_question).collect();
+        let n = questions.len();
+        let card = build_question_card(
+            "",
+            "que_end",
+            "ses_1",
+            &questions,
+            "/tmp/proj",
+            &vec![None; n],
+            &vec![false; n],
+            7,
+            &[],
+        );
+        let elements = form_elements(&card);
+        let input_at = elements
+            .iter()
+            .position(|e| e["tag"] == "input")
+            .expect("question 8 renders its box");
+        let next_at = elements
+            .iter()
+            .position(|e| e["tag"] == "button" && e["text"]["content"] == "下一页")
+            .expect("the pager is rendered");
+        assert!(
+            next_at < input_at,
+            "the pager must sit above the open question's input: {card}"
+        );
+        let after_input = elements.len() - input_at - 1;
+        assert!(
+            after_input <= 2,
+            "only the input's submit and the reject sit below the box ({after_input}): {card}"
         );
     }
 
