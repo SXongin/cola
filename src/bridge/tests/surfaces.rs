@@ -1267,7 +1267,7 @@ async fn a_superseded_withdrawal_keeps_the_uncertain_companion_marker() {
     );
     assert!(
         posted_cards(&platform).await.iter().any(|card| {
-            card_text(card).contains(crate::feishu::card::question::FALLBACK_PERMISSION_HEADER)
+            card_text(card).contains(crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER)
         }),
         "the fresh path surfaces the fallback card"
     );
@@ -1714,7 +1714,7 @@ async fn a_failed_withdrawal_keeps_the_uncertain_companion_marker() {
     );
     assert!(
         posted_cards(&platform).await.iter().any(|card| {
-            card_text(card).contains(crate::feishu::card::question::FALLBACK_PERMISSION_HEADER)
+            card_text(card).contains(crate::feishu::card::permission::FALLBACK_PERMISSION_HEADER)
         }),
         "the fresh path surfaces the fallback card"
     );

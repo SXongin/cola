@@ -2064,7 +2064,7 @@ impl RequestFlow {
         // replace it without touching a streaming card.
         let mut fallback_summary: Option<String> = None;
         let mut fallback_cause: Option<DeclineReason> = None;
-        let mut fallback_loss = crate::feishu::card::question::FallbackLoss::NotDelivered;
+        let mut fallback_loss = crate::feishu::card::permission::FallbackLoss::NotDelivered;
         if let PendingRequest::Permission(p) = req
             && let Some(overflow) = permission_overflow(p)
             && self.companion_for(req).is_none()
@@ -2082,8 +2082,8 @@ impl RequestFlow {
                 CompanionOutcome::Delivered => {}
                 CompanionOutcome::Uncertain => {
                     fallback_cause = Some(DeclineReason::CompanionUncertain);
-                    fallback_loss = crate::feishu::card::question::FallbackLoss::OutcomeUnknown;
-                    fallback_summary = Some(crate::feishu::card::question::fallback_permission_summary(
+                    fallback_loss = crate::feishu::card::permission::FallbackLoss::OutcomeUnknown;
+                    fallback_summary = Some(crate::feishu::card::permission::fallback_permission_summary(
                         &describe_permission_target_summary(p),
                         fallback_loss,
                         false,
@@ -2091,7 +2091,7 @@ impl RequestFlow {
                 }
                 CompanionOutcome::Failed => {
                     fallback_cause = Some(DeclineReason::Overflow(overflow));
-                    fallback_summary = Some(crate::feishu::card::question::fallback_permission_summary(
+                    fallback_summary = Some(crate::feishu::card::permission::fallback_permission_summary(
                         &describe_permission_target_summary(p),
                         fallback_loss,
                         false,
@@ -2978,7 +2978,7 @@ impl RequestFlow {
         handles: &FlowHandles,
         p: &crate::backend::types::PermissionRequest,
         dir: &str,
-        loss: crate::feishu::card::question::FallbackLoss,
+        loss: crate::feishu::card::permission::FallbackLoss,
         changed: bool,
     ) -> bool {
         let target = crate::bridge::bounded_call(
@@ -3029,10 +3029,10 @@ impl RequestFlow {
             let _guard = owning_lock.lock().await;
             let target_summary = describe_permission_target_summary(p);
             let stored_summary =
-                crate::feishu::card::question::fallback_permission_summary(&target_summary, loss, false);
+                crate::feishu::card::permission::fallback_permission_summary(&target_summary, loss, false);
             let card_summary =
-                crate::feishu::card::question::fallback_permission_summary(&target_summary, loss, changed);
-            let mut card = crate::feishu::card::question::build_fallback_permission_card(
+                crate::feishu::card::permission::fallback_permission_summary(&target_summary, loss, changed);
+            let mut card = crate::feishu::card::permission::build_fallback_permission_card(
                 p.session_id.as_deref().unwrap_or(""),
                 &p.request_id,
                 dir,
@@ -3316,7 +3316,7 @@ impl RequestFlow {
     ) -> bool {
         let id = req.id();
         let session = host.unwrap_or(req.session_id());
-        let receipt = crate::feishu::card::question::FALLBACK_PERMISSION_MOVED_RECEIPT;
+        let receipt = crate::feishu::card::permission::FALLBACK_PERMISSION_MOVED_RECEIPT;
         let timeout_ms = self
             .withdrawal_timeout_ms
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -4118,9 +4118,9 @@ fn fallback_permission_card(
     p: &crate::backend::types::PermissionRequest,
     dir: &str,
     summary: &str,
-    loss: crate::feishu::card::question::FallbackLoss,
+    loss: crate::feishu::card::permission::FallbackLoss,
 ) -> serde_json::Value {
-    crate::feishu::card::question::build_fallback_permission_card(
+    crate::feishu::card::permission::build_fallback_permission_card(
         p.session_id.as_deref().unwrap_or(""),
         &p.request_id,
         dir,
