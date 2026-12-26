@@ -4863,7 +4863,9 @@ impl StreamAccumulator {
                     ) {
                         builder = builder.with_element(btn);
                     }
-                    builder = builder.with_text(&p.body);
+                    if !p.body.is_empty() {
+                        builder = builder.with_text(&p.body);
+                    }
                 }
                 InteractionBlock::Question(q) => {
                     // A client that no longer declares a question surface must
@@ -8914,11 +8916,11 @@ mod tests {
         acc
     }
 
-    /// An inline permission block renders its one-line summary above the
-    /// controls and its full body below.
+    /// An inline permission block renders its summary and decision prompt above
+    /// the controls and its full detail below.
     #[test]
     fn inline_permission_summary_leads_controls_and_the_body_follows() {
-        let body = "✏️ **编辑文件**\n**改动**: 📄 `src/main.rs` (+2 −1)\n```rust\n@@ -1 +1 @@\n-old\n+new\n```\n\nAI 想要执行这个操作，是否允许？";
+        let body = "**改动**: 📄 `src/main.rs` (+2 −1)\n```rust\n@@ -1 +1 @@\n-old\n+new\n```";
         let acc = permission_card_acc(
             "✏️ 编辑文件 `src/main.rs`",
             body,
@@ -8930,13 +8932,14 @@ mod tests {
         let block = &elements[span.start..span.end];
         assert!(element::is(&block[0], ElementTag::Markdown));
         assert_eq!(
-            block[0]["content"], "🔐 **权限请求** · ✏️ 编辑文件 `src/main.rs`",
-            "the one-line summary names the path above the controls: {}",
+            block[0]["content"],
+            "🔐 **权限请求** · ✏️ 编辑文件 `src/main.rs`\nAI 想要执行这个操作，是否允许？",
+            "the summary and decision prompt lead the controls: {}",
             built.card
         );
         assert!(
             element::is(&block[1], ElementTag::Button),
-            "the summary is the only markdown above the controls: {}",
+            "the summary-and-prompt markdown is the only markdown above the controls: {}",
             built.card
         );
         let last_button = block
@@ -8971,7 +8974,7 @@ mod tests {
     fn inline_permission_block_estimate_covers_the_rendered_block() {
         let short = "⚡ **执行 Shell 命令**\n**对象**:\n- `ls`\n";
         let long = "x".repeat(3_050);
-        for body in [short, long.as_str()] {
+        for body in [short, long.as_str(), ""] {
             let acc = permission_card_acc("⚡ 执行 Shell 命令 `ls`", body, "⚡ 执行 Shell 命令 `ls`");
             let (components, size) = acc.charge_permission_blocks();
             let built = acc.build_card_unsplit();

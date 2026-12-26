@@ -124,10 +124,11 @@ pub(crate) struct PermissionCardBody<'a> {
     pub body: &'a str,
 }
 
-/// The inline permission block's summary markdown: the section label and the
-/// one-line target in a single line above the controls.
+/// The inline permission block's summary markdown: the section label, the
+/// one-line target, and the decision prompt in one markdown element above the
+/// controls.
 pub(crate) fn inline_permission_summary(summary: &str) -> String {
-    format!("🔐 **权限请求** · {summary}")
+    format!("🔐 **权限请求** · {summary}\n{PERMISSION_ASK}")
 }
 
 /// Drop a leading line that restates the card summary already rendered above
@@ -149,24 +150,21 @@ fn permission_summary_and_detail(summary: &str) -> (&str, &str) {
     }
 }
 
-/// Sanitize a fallback/confirmation summary and append its prompt to the
-/// detail below the summary line, so the two builders cannot drift.
+/// Sanitize a fallback/confirmation summary and put its prompt above the
+/// controls with the summary line, leaving the rest of the summary as the
+/// detail below them. One chooser, so the two builders cannot drift.
 fn permission_card_prompt_parts(summary: &str, prompt: &str) -> (String, String) {
     let summary = CardMarkdown::new().clean(summary);
     let (summary_line, detail) = permission_summary_and_detail(&summary);
-    let detail = if detail.is_empty() {
-        prompt.to_string()
-    } else {
-        format!("{detail}\n\n{prompt}")
-    };
-    (summary_line.to_string(), detail)
+    (format!("{summary_line}\n{prompt}"), detail.to_string())
 }
 
 /// Build the interactive permission card (JSON 2.0). Buttons sit directly in
 /// `body.elements` — the v1 `action` container is gone in schema 2.0. Each
 /// button carries the request id, session id and owning directory so the card
 /// callback (`action: "perm"`) can route the reply back to the right instance;
-/// the summary leads the controls and the full body follows them.
+/// the summary and decision prompt lead the controls and the full body follows
+/// them.
 pub(crate) fn build_permission_card(
     session_id: &str,
     request_id: &str,
@@ -178,7 +176,7 @@ pub(crate) fn build_permission_card(
 ) -> serde_json::Value {
     let summary = CardMarkdown::new().clean(content.summary);
     let body = CardMarkdown::new().clean(strip_summary_head(content.summary, content.body));
-    let mut elements = vec![CardElement::markdown(summary).into_value()];
+    let mut elements = vec![CardElement::markdown(format!("{summary}\n{PERMISSION_ASK}")).into_value()];
     elements.extend(permission_buttons(
         session_id,
         request_id,
@@ -187,7 +185,9 @@ pub(crate) fn build_permission_card(
         decision,
         target_digest,
     ));
-    elements.push(CardElement::markdown(body).into_value());
+    if !body.is_empty() {
+        elements.push(CardElement::markdown(body).into_value());
+    }
     card_shell("🔐 权限请求", "orange", elements)
 }
 
@@ -380,7 +380,9 @@ pub(crate) fn build_fallback_permission_card(
         target_digest,
         loss,
     ));
-    elements.push(CardElement::markdown(detail).into_value());
+    if !detail.is_empty() {
+        elements.push(CardElement::markdown(detail).into_value());
+    }
     card_shell(FALLBACK_PERMISSION_HEADER, "orange", elements)
 }
 
@@ -436,10 +438,8 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "loss": loss.key(),
         "permission_decision": surface.callback_key(),
     });
-    card_shell(
-        FALLBACK_PERMISSION_CONFIRM_HEADER,
-        "red",
-        vec![
+    card_shell(FALLBACK_PERMISSION_CONFIRM_HEADER, "red", {
+        let mut elements = vec![
             CardElement::markdown(summary_line).into_value(),
             json!({
                 "tag": "button",
@@ -453,9 +453,12 @@ pub(crate) fn build_fallback_permission_confirm_card(
                 "type": "default",
                 "value": cancel,
             }),
-            CardElement::markdown(detail).into_value(),
-        ],
-    )
+        ];
+        if !detail.is_empty() {
+            elements.push(CardElement::markdown(detail).into_value());
+        }
+        elements
+    })
 }
 
 /// The receipt an inline block collapses to when its request moves to the
