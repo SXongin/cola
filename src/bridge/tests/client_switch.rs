@@ -504,6 +504,41 @@ async fn bare_client_refuses_invalid_config_naming_key_and_posts_no_card() {
     assert_eq!(restart.calls(), 0);
 }
 
+/// A bare `/client` selector card refuses an inactive client missing `kind`
+/// naming the offending key and posts no card.
+#[tokio::test]
+async fn bare_client_refuses_invalid_inactive_client_missing_kind_naming_key() {
+    let _wd = test_work_dir();
+    let app_content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let disk_content = config_text(
+        Some("ada"),
+        "[clients.ada]\nkind = \"opencode\"\n\n[clients.bob]\n",
+    );
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &disk_content,
+        Some(&app_content),
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+
+    send_command(&env.app, "/client", "msg_selector_invalid_kind").await;
+
+    let texts = replied_texts(&env.platform).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains("clients.bob.kind"),
+        "the offending key is named: {}",
+        texts[0]
+    );
+    assert!(
+        posted_card(&env.platform).await.is_none(),
+        "an invalid config posts no selector card"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), disk_content);
+    assert_eq!(restart.calls(), 0);
+}
+
 /// An unreadable current config file refuses without a selector card.
 #[tokio::test]
 async fn bare_client_refuses_missing_config_file_without_a_card() {
@@ -914,6 +949,96 @@ async fn structural_error_refuses_naming_the_offending_key() {
     assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), disk_content);
     assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
     assert_eq!(restart.calls(), 0);
+}
+
+/// An already-active text target still validates the full parsed config: an
+/// inert client table missing `kind` refuses naming the offending key, before
+/// the no-op notice and without probing or mutating anything.
+#[tokio::test]
+async fn already_active_refuses_structurally_invalid_inactive_client_naming_key() {
+    let _wd = test_work_dir();
+    let app_content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let disk_content = config_text(
+        Some("ada"),
+        "[clients.ada]\nkind = \"opencode\"\n\n[clients.bob]\n",
+    );
+    let restart = ScriptedRestart::new();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&probe_calls);
+    let env = build_env(
+        &disk_content,
+        Some(&app_content),
+        services(restart.clone(), move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(opencode_attached_probe())
+        }),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+
+    send_command(&env.app, "/client ada", "msg_client_active_invalid").await;
+
+    let texts = replied_texts(&env.platform).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains("clients.bob.kind"),
+        "the offending key is named: {}",
+        texts[0]
+    );
+    assert!(
+        !texts[0].contains("无需切换"),
+        "an invalid config refuses instead of a no-op notice: {}",
+        texts[0]
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), disk_content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0, "no target probe ran");
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+}
+
+/// A selector click on the running active client still validates the full
+/// parsed config: an inert client table missing `kind` refuses naming the
+/// offending key instead of reporting a no-op.
+#[tokio::test(start_paused = true)]
+async fn selector_click_already_active_refuses_structurally_invalid_inactive_client() {
+    let _wd = test_work_dir();
+    let app_content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let disk_content = config_text(
+        Some("ada"),
+        "[clients.ada]\nkind = \"opencode\"\n\n[clients.bob]\n",
+    );
+    let restart = ScriptedRestart::new();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&probe_calls);
+    let env = build_env(
+        &disk_content,
+        Some(&app_content),
+        services(restart.clone(), move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(opencode_attached_probe())
+        }),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+
+    let result = env
+        .app
+        .host_action_on_message(selector_payload("ada"), "om_selector_active_invalid")
+        .await
+        .expect("selector click is answered");
+    assert!(result.card.is_some(), "the click is acknowledged");
+
+    let patches = wait_for_patch_text(&env.platform, "om_selector_active_invalid", "clients.bob.kind").await;
+    assert!(
+        patches.iter().all(|text| !text.contains("无需切换")),
+        "an invalid config refuses instead of a no-op: {patches:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), disk_content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0, "no target probe ran");
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
 }
 
 /// A failed target Preflight refuses naming the failed check label and

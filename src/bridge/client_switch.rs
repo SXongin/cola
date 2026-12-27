@@ -222,12 +222,22 @@ enum CurrentTarget {
     Refused(String),
 }
 
+fn current_config_error_text(path: &Path, error: impl std::fmt::Display) -> String {
+    format!("⚠️ 无法解析配置文件 {}：配置错误：{error}", path.display())
+}
+
 fn inspect_current_target(
     handles: &CommandHandles,
     target_id: &str,
     current: &Config,
     origin: SwitchOrigin,
 ) -> CurrentTarget {
+    // Validate the whole parsed config (including inert client tables) before
+    // any early no-op or id check, so a structural error is always refused
+    // naming its offending key even when the target is already active.
+    if let Err(error) = current.active_client() {
+        return CurrentTarget::Refused(current_config_error_text(&handles.config_path, error));
+    }
     let available = configured_client_ids(current);
     if !available.iter().any(|id| id == target_id) {
         return CurrentTarget::Refused(unknown_target_text(target_id, &available));
@@ -558,12 +568,9 @@ pub(crate) fn selector_cards_for(
     thread_key: &ThreadKey,
 ) -> std::result::Result<Vec<serde_json::Value>, String> {
     let (_, current) = read_current_config(&handles.config_path)?;
-    let clients = current.configured_clients().map_err(|error| {
-        format!(
-            "⚠️ 无法解析配置文件 {}：配置错误：{error}",
-            handles.config_path.display()
-        )
-    })?;
+    let clients = current
+        .configured_clients()
+        .map_err(|error| current_config_error_text(&handles.config_path, error))?;
     crate::feishu::card::client_switch::build_selector_cards(
         &clients,
         &handles.active_client_id,
