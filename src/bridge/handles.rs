@@ -2550,6 +2550,13 @@ pub(crate) struct WaitsHandle {
     /// sets `restart_in_progress`. See
     /// [`crate::bridge::restart::RestartClaim::take`].
     pub(crate) submission_gate: Arc<tokio::sync::RwLock<()>>,
+    /// The declaration gate: a fresh-topic opening holds a read guard across
+    /// cover/seed/set_pending; the restart/switch claim drains it before
+    /// freezing `restart_in_progress`.
+    pub(crate) declaration_gate: Arc<tokio::sync::RwLock<()>>,
+    /// A restart/switch claim reservation held from `take` before the drain;
+    /// the freeze flag stays false until the drain completes.
+    pub(crate) restart_claim_reserved: Arc<std::sync::atomic::AtomicBool>,
     /// Prompt submissions currently holding the gate's read guard (ADR-0128).
     pub(crate) inflight_submissions: Arc<std::sync::atomic::AtomicUsize>,
     /// Per-session out-of-turn renderer leases (ADR-0109): see

@@ -2449,6 +2449,13 @@ async fn pending_declarations_between_clear_and_restart_are_refused() {
             .is_none_or(Vec::is_empty),
         "the persisted session-mapping file contains no Pending Session"
     );
+    assert!(
+        !env.platform.calls.lock().await.iter().any(|call| matches!(
+            call,
+            PlatformCall::SendCard { .. } | PlatformCall::ReplyInThread { .. }
+        )),
+        "a refused fresh topic sends no cover or seed"
+    );
     assert_eq!(restart.calls(), 0);
 
     release.notify_one();
@@ -2457,11 +2464,13 @@ async fn pending_declarations_between_clear_and_restart_are_refused() {
     assert!(saved_pending_dirs(&env.sessions_path).is_empty());
 }
 
-/// A pending declaration already in flight when the switch clears Pending
-/// Sessions is refused at its declaration commit while the restart claim is
-/// held, so it cannot persist a Pending Session after the clear.
+/// A fresh `/topic` paused in its cover send holds the declaration read guard:
+/// the switch claim drains it before clearing, so the topic declaration
+/// completes (cover, seed, pending, cover record) and the pending is then
+/// cleared in the switch's one commit — never refused after side effects with
+/// an orphan topic.
 #[tokio::test]
-async fn in_flight_topic_declaration_is_refused_after_switch_clear() {
+async fn fresh_topic_cover_race_completes_declaration_before_switch_clear() {
     let _wd = test_work_dir();
     let content = config_text(Some("ada"), OPENCODE_CLIENTS);
     let expected = content.replace("default_client = \"ada\"", "default_client = \"bob\"");
@@ -2488,20 +2497,118 @@ async fn in_flight_topic_declaration_is_refused_after_switch_clear() {
     let switch_task = tokio::spawn(async move {
         send_command(&switch_app, "/client bob", "msg_client_restart_hook").await;
     });
+    // The switch claim must wait on the declaration guard, so it cannot clear
+    // pendings or reach its restart hook while the fresh topic is mid-cover.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(80), restart.entered.notified())
+            .await
+            .is_err(),
+        "the switch waited for the in-flight topic declaration"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+
+    release.notify_one();
+    topic_task.await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), restart.entered.notified())
         .await
         .expect("the switch reached its restart hook after clearing pendings");
     assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
-    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
-
-    release.notify_one();
-    topic_task.await.unwrap();
-
+    assert!(
+        saved_store(&env.sessions_path)["pending"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "the persisted session-mapping file contains no Pending Session"
+    );
+    let calls = env.platform.calls.lock().await.clone();
+    assert!(
+        calls
+            .iter()
+            .any(|call| matches!(call, PlatformCall::SendCard { .. })),
+        "the completed topic sent its cover"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| matches!(call, PlatformCall::ReplyInThread { .. })),
+        "the completed topic sent its seed"
+    );
+    assert!(
+        env.app
+            .cover_titles
+            .lock()
+            .await
+            .values()
+            .any(|cover| cover.pending),
+        "the completed topic recorded its pending cover"
+    );
     let texts = replied_texts(&env.platform).await;
     assert!(
-        texts.iter().any(|text| text.contains("暂不能声明新的待建会话")),
-        "the in-flight declaration is refused after the clear: {texts:?}"
+        !texts.iter().any(|text| text.contains("暂不能声明新的待建会话")),
+        "the in-flight topic completed instead of refusing after side effects: {texts:?}"
     );
+
+    restart.release.notify_one();
+    switch_task.await.unwrap();
+    assert_eq!(restart.calls(), 1);
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+}
+
+/// The `/dir` card's 建话题 path shares `open_topic`'s declaration gate: a
+/// paused cover send completes its declaration before the switch clears it,
+/// leaving no refused-after-side-effect orphan topic.
+#[tokio::test]
+async fn dir_card_fresh_topic_cover_race_completes_declaration_before_switch_clear() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let expected = content.replace("default_client = \"ada\"", "default_client = \"bob\"");
+    let restart = GatedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (entered, release) = env.platform.pause("send", "chat_1");
+    let payload = serde_json::json!({
+        "action": "dir",
+        "op": "topic",
+        "chat_id": "chat_1",
+        "thread_id": "chat_1",
+        "directory": dir.path().to_string_lossy(),
+        "open_message_id": "om_dir_card",
+    });
+    let card_app = Arc::clone(&env.app);
+    let card_task =
+        tokio::spawn(async move { card_app.host_action_on_message(payload, "om_dir_card").await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("the dir card topic reached its cover send before declaring the pending");
+
+    let switch_app = Arc::clone(&env.app);
+    let switch_task = tokio::spawn(async move {
+        send_command(&switch_app, "/client bob", "msg_client_card_race").await;
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(80), restart.entered.notified())
+            .await
+            .is_err(),
+        "the switch waited for the in-flight card topic declaration"
+    );
+
+    release.notify_one();
+    let card_result = card_task.await.unwrap().expect("the dir card topic is answered");
+    let toast = card_result.toast.unwrap_or_default();
+    assert!(
+        toast.contains("已建话题") && !toast.contains("暂不能声明新的待建会话"),
+        "the card topic completed its declaration: {toast}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), restart.entered.notified())
+        .await
+        .expect("the switch reached its restart hook after clearing pendings");
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
     assert!(
         saved_store(&env.sessions_path)["pending"]
             .as_array()

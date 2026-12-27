@@ -6,7 +6,7 @@
 use std::sync::atomic::Ordering;
 
 use crate::bridge::command::Command;
-use crate::bridge::handles::{CommandHandles, PENDING_DECLARATION_FROZEN_TEXT};
+use crate::bridge::handles::{CommandHandles, PENDING_DECLARATION_FROZEN_TEXT, TopicHandles};
 use crate::bridge::session::PendingEntry;
 use crate::bridge::topic::OpenTopicError;
 use crate::config::ThreadKey;
@@ -75,6 +75,25 @@ pub(crate) async fn refuse_frozen<T>(
 /// froze, which the command surface answers with the shared refusal.
 pub(crate) fn frozen_open_topic(error: &OpenTopicError) -> bool {
     matches!(error, OpenTopicError::Failed(inner) if inner.is_pending_frozen())
+}
+
+/// Enter a fresh-topic opening under the declaration read guard, refusing
+/// before any cover/seed side effect when a restart/switch claim already
+/// started. The claim drains this guard before freezing and clearing, so a
+/// declaration that wins the guard completes and is then cleared; one that
+/// arrives after the freeze sees the flag on the recheck and refuses here.
+pub(crate) async fn begin_topic_declaration(
+    handles: &TopicHandles,
+) -> std::result::Result<tokio::sync::RwLockReadGuard<'_, ()>, OpenTopicError> {
+    let waits = &handles.flow.waits;
+    if waits.restart_in_progress.load(Ordering::SeqCst) {
+        return Err(crate::error::BridgeError::PendingFrozen.into());
+    }
+    let guard = waits.declaration_gate.read().await;
+    if waits.restart_in_progress.load(Ordering::SeqCst) {
+        return Err(crate::error::BridgeError::PendingFrozen.into());
+    }
+    Ok(guard)
 }
 
 impl CommandHandles {
