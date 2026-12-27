@@ -19,8 +19,8 @@ use crate::config::{ConversationKind, ThreadKey};
 /// The `/skill` picker's callback (#664). A `search`/`page` op rebuilds the
 /// card in place; anything else is a row tap. The click must ack within 3s
 /// while a turn runs for the length of a model reply, so the submission is
-/// spawned off the ack; the picker card stays put (the dedicated loaded-skill
-/// card replies under the ORIGINAL user message, spec #655), and the
+/// spawned off the ack; the picker card stays put (the Turn card replies
+/// under the ORIGINAL user message, spec #655), and the
 /// agent/autoaccept toasts already established that a picker does not replace
 /// itself on a pick.
 pub(crate) fn run<'a>(
@@ -65,9 +65,9 @@ pub(crate) fn run<'a>(
                 .get("operator_open_id")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            // The loaded-skill card (and the turn's card) must reply under the
-            // ORIGINAL user message the picker was sent under, exactly like a
-            // typed dispatch — not under the picker card. The picker's buttons
+            // The Turn card must reply under the ORIGINAL user message the
+            // picker was sent under, exactly like a typed dispatch — not under
+            // the picker card. The picker's buttons
             // carry that id (`reply_message_id`, see `build_skill_card`); a card
             // built before that field existed falls back to the picker's own
             // message.
@@ -116,8 +116,8 @@ pub(crate) fn run<'a>(
 /// `/dir`, which reads the local store — scoped to the Chat/Topic's project
 /// directory. Best-effort: a failed read degrades to the no-skills state.
 /// The `chat_type` + `reply_message_id` the picker carries ride back onto the
-/// fresh rows, so a later tap still replies the loaded-skill card under the
-/// ORIGINAL user message (spec #655). No Lazy Start here: a rebuild never
+/// fresh rows, so a later tap still replies the Turn card under the ORIGINAL
+/// user message (spec #655). No Lazy Start here: a rebuild never
 /// submits a prompt, and the ack must stay fast.
 async fn rebuild_skill_card(app: &Arc<App>, value: &serde_json::Value) -> CardActionResult {
     let thread_key = thread_key_from_value(value);

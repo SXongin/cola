@@ -430,6 +430,7 @@ fn turn_ctx(session_id: &str) -> PromptContext {
         cola_message_id: None,
         files: Vec::new(),
         skills: Vec::new(),
+        skill_notices: Vec::new(),
         advisory_live: false,
     }
 }

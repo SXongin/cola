@@ -730,8 +730,8 @@ pub fn build_think_card(
 /// How many characters a skill row's button label shows before clipping. A
 /// button is a single line, so a long frontmatter description is clipped with a
 /// "…" rather than bloating the card; the skill's `name` always leads. The
-/// loaded-skill fold reuses it to bound the `name` in its panel title (spec
-/// #652, ticket #655).
+/// loaded-skill receipt reuses it to bound each `name` (spec #652, ticket
+/// #655; #1272).
 pub(crate) const SKILL_ROW_LABEL_CHARS: usize = 60;
 
 /// The one-line skill description both the picker row and its text fallback
@@ -851,7 +851,7 @@ pub(crate) fn filter_skills(
 /// ride every row — and the search/pager buttons, so a rebuild re-stamps the
 /// fresh rows — reconstructing the
 /// [`ConversationKind`](crate::config::ConversationKind) the picker was sent in
-/// and replying the loaded-skill card under the ORIGINAL user message, exactly
+/// and replying the Turn card under the ORIGINAL user message, exactly
 /// like a typed dispatch (spec #655). `error`, when set, leads the intro so the
 /// SAME card answers both a bare `/skill` and an unknown id; a rebuild passes
 /// `None`. An empty list opens the no-skills state (`无匹配技能` under a

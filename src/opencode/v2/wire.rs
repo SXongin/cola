@@ -242,10 +242,9 @@ impl RawAgentInfo {
 /// `GET /api/skill` — one `Skill.Info` (spec #652, tickets #656/#655). `id` is
 /// the wire identity the structured prompt `skills` request carries and the
 /// picker sends back; `name` is the human-facing name. `description` and
-/// `content` are optional (a description-less skill must still list; a skill's
-/// own markdown is the loaded-skill card's fold body). `path`/`autoinvoke` are
-/// ignored: the list only needs what the picker shows, the prompt resolution
-/// attaches, and the fold renders, and the read is deliberately unfiltered.
+/// `content` are optional (a description-less skill must still list). `path`/
+/// `autoinvoke` are ignored: the list only needs what the picker shows and the
+/// prompt resolution attaches, and the read is deliberately unfiltered.
 #[derive(Debug, Deserialize)]
 pub(super) struct RawSkillInfo {
     pub(super) id: String,

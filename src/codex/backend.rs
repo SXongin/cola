@@ -3858,8 +3858,8 @@ impl Backend for CodexClient {
                     id: skill.name.clone(),
                     name: skill.name,
                     description: (!skill.description.trim().is_empty()).then_some(skill.description),
-                    // The list route carries no body; the loaded-skill card's
-                    // content fold therefore has none to show.
+                    // The list route carries no body, so the neutral view has
+                    // none to expose.
                     content: None,
                 });
             }

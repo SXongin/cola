@@ -1008,9 +1008,8 @@ pub(crate) async fn send_skill_card(
 /// Reply one card under `message_id`, degrading to `fallback_text` when Feishu
 /// rejects it (spec #652, ticket #655): a rejected card must not leave the
 /// command dead — the same refusal-degrades-to-text shape `send_help_card`'s
-/// `help_text()` fallback uses, shared by the `/skill` picker and the
-/// loaded-skill card. The reply failure itself is not surfaced: the fallback is
-/// the command's recovery.
+/// `help_text()` fallback uses, owned by the `/skill` picker. The reply failure
+/// itself is not surfaced: the fallback is the command's recovery.
 async fn reply_card_or_text(
     handles: &CommandHandles,
     message_id: &str,
@@ -1067,56 +1066,6 @@ fn skill_list_text(skills: &[crate::backend::SkillInfo], error: Option<&str>) ->
     }
     text.push_str("用法：`#<id>`");
     super::clip::clip(&text).cut(SurfaceBudget::chars(super::skill::FALLBACK_TEXT_CHARS))
-}
-
-/// Reply the dedicated loaded-skill card (spec #652, ticket #655, acceptance
-/// reversal) under the user's `/skill` message: one folded
-/// `🧩 已加载技能：<name>` panel per distinct loaded skill, the body the skill's
-/// own markdown from the skill-list read's `content`. `error`, when set, leads
-/// the card — a mixed dispatch that resolved SOME ids but not others names the
-/// unknown ones here, so nothing is dropped silently. Both the typed command
-/// and a picker-row tap go through here, so the feedback is identical. A
-/// rejected card must not leave the command dead, so — like
-/// [`send_skill_card`] — the failure degrades to a plain-text listing of the
-/// same skills.
-pub(crate) async fn send_loaded_skill_card(
-    handles: &CommandHandles,
-    message_id: &str,
-    skills: &[crate::backend::SkillInfo],
-    error: Option<&str>,
-) -> Result<()> {
-    let card = super::skill::build_loaded_skill_card(skills, error);
-    let fallback = loaded_skill_text(skills, error);
-    reply_card_or_text(handles, message_id, &card, "loaded-skill card", &fallback).await?;
-    Ok(())
-}
-
-/// The plain-text fallback for [`send_loaded_skill_card`]: the same leading error
-/// line the card would show, then one section per loaded skill — the
-/// `🧩 已加载技能：<name>` title AND its body, exactly what the card fold shows
-/// (both consume [`super::skill::plan_skill_folds`] and
-/// [`super::skill::fold_body`], so they never disagree on the extent). The
-/// overflow past [`super::skill::SKILL_FOLD_MAX`] is named in one elision line,
-/// mirroring the card's summary fold, so the degraded text is bounded as a
-/// whole.
-fn loaded_skill_text(skills: &[crate::backend::SkillInfo], error: Option<&str>) -> String {
-    let mut text = String::new();
-    if let Some(error) = error {
-        text.push_str(error);
-        text.push('\n');
-    }
-    let (allowed, hidden) = super::skill::plan_skill_folds(skills);
-    for (skill, allowed) in skills.iter().zip(&allowed) {
-        let name =
-            super::clip::clip(&skill.name).cut(SurfaceBudget::chars(super::picker::SKILL_ROW_LABEL_CHARS));
-        text.push_str(&format!("🧩 已加载技能：{name}\n"));
-        text.push_str(&super::skill::fold_body(skill, *allowed));
-        text.push('\n');
-    }
-    if hidden > 0 {
-        text.push_str(&format!("…等 {hidden} 个技能未列出\n"));
-    }
-    super::clip::clip(text.trim_end()).cut(SurfaceBudget::chars(super::skill::FALLBACK_TEXT_CHARS))
 }
 
 #[cfg(test)]

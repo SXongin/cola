@@ -8,8 +8,8 @@ use super::shell::card_shell;
 /// client on the same store) has posted a new user message to a session.
 /// Kept deliberately small and link-free — cola doesn't couple to OpenChamber.
 /// The preview is text only: a skill attached from another client is NOT
-/// rendered here (the loaded-skill fold lives only on the dedicated
-/// `/skill` card, ADR-0077's acceptance reversal).
+/// rendered here (the loaded-skill receipt rides only the sender's Turn card,
+/// ADR-0077's 2026-12-27 amendment).
 pub fn build_external_message_card(session_name: &str, preview: &str) -> serde_json::Value {
     let session_name = clean_session_label(session_name);
     let mut content = String::new();

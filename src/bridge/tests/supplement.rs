@@ -1961,6 +1961,7 @@ async fn a_supplement_failed_split_refuses_an_ended_card() {
         "ses_test",
         "msg_sup",
         crate::bridge::turn::SplitKind::SupplementFailed,
+        &[],
     )
     .await;
 
