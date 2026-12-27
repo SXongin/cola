@@ -337,7 +337,7 @@ async fn bare_client_posts_selector_card_with_all_clients_order_and_controls() {
         .iter()
         .find(|line| line.starts_with("- `ada`"))
         .expect("active row is rendered");
-    assert!(active_line.contains("当前活动"), "{active_line}");
+    assert!(active_line.contains("当前"), "{active_line}");
     assert_eq!(
         selector_targets(&card),
         vec!["default", "bob", "zed"],
@@ -422,13 +422,13 @@ async fn selector_marks_running_active_client_not_file_default() {
         .lines()
         .find(|line| line.starts_with("- `ada`"))
         .expect("running-active row is rendered");
-    assert!(active_line.contains("当前活动"), "{active_line}");
+    assert!(active_line.contains("当前"), "{active_line}");
     let file_default_line = text
         .lines()
         .find(|line| line.starts_with("- `bob`"))
         .expect("file default row is rendered");
     assert!(
-        !file_default_line.contains("当前活动"),
+        !file_default_line.contains("当前"),
         "the file's default_client is not the running active marker: {file_default_line}"
     );
     assert_eq!(
