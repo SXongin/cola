@@ -815,7 +815,7 @@ async fn restart_recovers_a_persisted_pending_request_replayed_on_reattach() {
     let _wd = test_work_dir();
     let dir = tempfile::tempdir().unwrap();
     let session_file = dir.path().join("sessions.json");
-    seed_stale_surface(&session_file, "per_1", false, "om_perm");
+    seed_stale_surface(&session_file, "n:0@oldtag", false, "om_perm");
 
     let (app, platform, backend) = restart_app(&session_file, |backend| {
         backend.pending_request_recovery = crate::backend::PendingRequestRecovery::Reattach;
@@ -825,7 +825,7 @@ async fn restart_recovers_a_persisted_pending_request_replayed_on_reattach() {
         .pending_recovery_permissions
         .lock()
         .await
-        .push(perm_request("per_1", "ses_1", "ls -la"));
+        .push(perm_request("n:0@newtag", "ses_1", "ls -la"));
     seed_session(&app, "ses_1", "/work").await;
 
     let (_, first_logs) = capture_logs(async {
@@ -844,6 +844,11 @@ async fn restart_recovers_a_persisted_pending_request_replayed_on_reattach() {
         !second_logs.contains("not recovered after reattach"),
         "the replayed request is not reported lost: {second_logs}"
     );
+    assert_eq!(
+        backend.permissions.lock().await[0].request_id,
+        "n:0@oldtag",
+        "the replay is re-keyed to the persisted card id"
+    );
     assert!(
         posted_cards(&platform).await.is_empty(),
         "the replayed request re-adopts its persisted standalone card, never a duplicate"
@@ -851,7 +856,7 @@ async fn restart_recovers_a_persisted_pending_request_replayed_on_reattach() {
 
     // Once the replayed request is listed and later resolved elsewhere, the
     // startup memory is gone: no second reattach and no false loss warning.
-    backend.permission_resolved_by_another("per_1").await;
+    backend.permission_resolved_by_another("n:0@oldtag").await;
     let (_, third_logs) = capture_logs(async {
         sweep(&app.permission, &app).await;
     })
@@ -891,7 +896,7 @@ async fn restart_recovers_a_persisted_pending_question_replayed_on_reattach() {
         "interactive_surfaces.json",
     ))
     .set_standalone(
-        "que_1",
+        "n:1@oldtag",
         StandaloneSurface {
             client_id: String::new(),
             kind: InteractionKind::Question,
@@ -911,7 +916,7 @@ async fn restart_recovers_a_persisted_pending_question_replayed_on_reattach() {
         .pending_recovery_questions
         .lock()
         .await
-        .push(question_request("que_1", "ses_1"));
+        .push(question_request("n:1@newtag", "ses_1"));
     seed_session(&app, "ses_1", "/work").await;
 
     let (_, first_logs) = capture_logs(async {
@@ -931,6 +936,11 @@ async fn restart_recovers_a_persisted_pending_question_replayed_on_reattach() {
         backend.recover_pending_calls.lock().await.as_slice(),
         &[("ses_1".to_string(), Some("/work".to_string()))],
         "the question flow reattached its Session once"
+    );
+    assert_eq!(
+        backend.recovered_questions.lock().await[0].id,
+        "n:1@oldtag",
+        "the replayed question is re-keyed to the persisted card id"
     );
     assert!(
         posted_cards(&platform).await.is_empty(),

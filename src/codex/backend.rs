@@ -32,9 +32,9 @@ use serde_json::{Value, json};
 
 use crate::backend::lifecycle::{AttachOutcome, EnsureAttached, ServerLifecycle};
 use crate::backend::types::{
-    AgentInfo, ChangeScope, CreateSessionInput, FormAnswer, ModelInfo, ModelOption, ModelScope, ModelSurface,
-    ModelSurfaceQuery, PermissionRequest, PickKind, PromptFile, ProviderModels, QuestionRequest, Session,
-    SessionCapabilities, SessionInfo, SessionModel, SessionStatus, ThreadSettings, ThreadSettingsPatch,
+    AgentInfo, CreateSessionInput, FormAnswer, ModelInfo, ModelOption, ModelSurface, ModelSurfaceQuery,
+    PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionCapabilities,
+    SessionInfo, SessionModel, SessionStatus, ThreadSettings, ThreadSettingsPatch,
 };
 use crate::backend::{
     Backend, BackendDirectory, ChildEvidence, ModelIdentity, PromptSkill, SessionTranscript, SkillInfo,
@@ -48,6 +48,7 @@ pub(crate) use super::capabilities::codex_capabilities;
 use super::client::CodexClient;
 use super::error::{CodexError, Result as CodexResult};
 use super::lifecycle::CodexLifecycle;
+use super::model_surface::unattached_surface;
 use super::read_model::{DiffSnapshot, ThreadProjection, ThreadStatus, decode_thread_status};
 use super::threads::{Thread, ThreadEvent, ThreadSubscription, Threads};
 use super::transport::{Endpoint, Inbound, RpcConnection};
@@ -2487,30 +2488,6 @@ const IMAGE_MODEL_READ_TIMEOUT: Duration = Duration::from_millis(200);
 /// `/think` variant lookup asks for). The real surface is
 /// [`super::model_surface::build_surface`], which adds the config default and
 /// the current channel's probed models.
-/// The card before a Codex daemon is attached. Its catalog, `config/read` and
-/// probes all live behind that connection, so the honest answer is a reason —
-/// not an empty "no models" list, which reads as if the client had none. The
-/// daemon attaches (or starts under the client's policy) on the first message;
-/// [`crate::feishu::card::command::send_model_card`] also runs that demand pass
-/// before asking for this surface.
-fn unattached_surface(query: &ModelSurfaceQuery<'_>) -> ModelSurface {
-    ModelSurface {
-        current: query.current.clone(),
-        scopes: vec![ModelScope {
-            id: "model".into(),
-            title: "模型".into(),
-            changeable: ChangeScope::ThisTurn,
-            pick: PickKind::Model,
-            options: Vec::new(),
-            note: Some(
-                "Codex 尚未连接（daemon 未运行）；先发一条消息完成连接，再打开 `/model`。".to_string(),
-            ),
-            free_text: None,
-            intro: None,
-        }],
-    }
-}
-
 #[cfg(test)] // the unattached surface no longer uses it; its shape test still does
 fn model_surface_from_catalog(providers: &[ProviderModels], query: &ModelSurfaceQuery<'_>) -> ModelSurface {
     super::model_surface::build_surface(
@@ -3759,6 +3736,9 @@ impl Backend for CodexClient {
     async fn recover_pending_requests(&self, session_id: &str, _directory: Option<&str>) -> Result<()> {
         self.ensure_subscription(session_id).await.map_err(client_error)
     }
+    async fn rekey_pending_request(&self, from: &str, to: &str) -> bool {
+        self.approvals.rekey(from, to)
+    }
 
     /// A child thread's own terminal item (spec #1057's P4, ADR-0080): a child
     /// agent that ends with no Wake still has to retire its run and settle the
@@ -4328,6 +4308,12 @@ impl Backend for CodexLifecycle {
     }
     async fn recover_pending_requests(&self, session_id: &str, directory: Option<&str>) -> Result<()> {
         Backend::recover_pending_requests(&self.current().await?, session_id, directory).await
+    }
+    async fn rekey_pending_request(&self, from: &str, to: &str) -> bool {
+        match self.current().await {
+            Ok(client) => Backend::rekey_pending_request(&client, from, to).await,
+            Err(_) => false,
+        }
     }
 
     async fn child_evidence(&self, child_id: &str) -> Result<ChildEvidence> {

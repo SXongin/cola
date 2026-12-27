@@ -818,7 +818,8 @@ unload grace. Active turns and pending requests are never released. A pending
 permission/question raised before cola re-subscribes is recovered on reattach
 when the server replays it — the pinned Codex app-server replays the request on
 `thread/resume` while the thread is loaded, and cola attempts that reattach for
-persisted pending surfaces (#1298). A server that does not replay, or a thread
+persisted pending surfaces and re-adopts the existing card under its old id
+(#1298). A server that does not replay, or a thread
 that unloaded, leaves the request answerable only in Desktop/CLI or by
 re-triggering; a closed Codex connection logs a warning naming the requests cola
 can no longer answer on that connection, and a restarted cola warns if a
