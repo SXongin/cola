@@ -57,9 +57,18 @@ use crate::feishu;
 /// store lock, drops it, then clears the cache — so no ordering between them
 /// can invert. Every accessor clones what it needs out of the store and
 /// releases it before returning.
+/// The refusal shown when a Pending Session declaration arrives while a
+/// restart or Client switch holds the shared claim.
+pub(crate) const PENDING_DECLARATION_FROZEN_TEXT: &str =
+    "♻️ 正在重启或切换 Agent Client，暂不能声明新的待建会话，请稍后再试。";
+
 #[derive(Clone)]
 pub(crate) struct SessionsHandle {
     pub(crate) store: Arc<Mutex<SessionStore>>,
+    /// The shared restart/switch claim flag (ADR-0128, ADR-0145): Pending
+    /// declarations are refused while it is set, so none can land between a
+    /// switch's clear_pendings and the process restart.
+    restart_in_progress: Arc<std::sync::atomic::AtomicBool>,
     /// The per-session model/thinking-level serialization points (issue #910):
     /// the `/model` and `/think` writes take their session's gate and re-read
     /// before writing, so a delayed pick cannot overwrite a switch's model.
@@ -292,13 +301,24 @@ impl SessionsHandle {
         cache: Arc<Mutex<HashMap<crate::backend::types::SessionListQuery, SessionListCache>>>,
         default_auto_accept: bool,
         session_gates: crate::bridge::session_gates::SessionGates,
+        restart_in_progress: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         Self {
             store,
+            restart_in_progress,
             cache,
             default_auto_accept,
             session_gates,
         }
+    }
+
+    /// Whether Pending Session declarations are frozen by an in-flight
+    /// restart or Client switch claim (ADR-0128, ADR-0145). Checked under the
+    /// store lock immediately before any declaration mutation: a declaration
+    /// that wins the lock first is cleared by `clear_pendings` after it, and
+    /// one that arrives after refuses here.
+    fn pending_declarations_frozen(&self) -> bool {
+        self.restart_in_progress.load(Ordering::SeqCst)
     }
 
     /// The configured create-time Auto-Accept default (#513), for the paths
@@ -504,7 +524,11 @@ impl SessionsHandle {
     /// (ADR-0041). The session-list cache is untouched: a pending is not a
     /// server session, so `/switch` has nothing new to show.
     pub(crate) async fn set_pending(&self, pending: PendingEntry) -> crate::error::Result<()> {
-        self.store.lock().await.set_pending(pending)
+        let mut store = self.store.lock().await;
+        if self.pending_declarations_frozen() {
+            return Err(crate::error::BridgeError::PendingFrozen);
+        }
+        store.set_pending(pending)
     }
 
     /// Declare (or replace) a Pending Session rooted at an explicit `directory`
@@ -541,10 +565,11 @@ impl SessionsHandle {
     ) -> crate::error::Result<Option<PendingEntry>> {
         let mut pending = self.new_pending(thread_key, directory, title);
         pending.worktree = Some(worktree);
-        self.store
-            .lock()
-            .await
-            .set_pending_if_epoch(pending, expected_epoch)
+        let mut store = self.store.lock().await;
+        if self.pending_declarations_frozen() {
+            return Err(crate::error::BridgeError::PendingFrozen);
+        }
+        store.set_pending_if_epoch(pending, expected_epoch)
     }
 
     /// The one pending-declaration body both public forms share.
@@ -555,15 +580,16 @@ impl SessionsHandle {
         title: Option<String>,
     ) -> crate::error::Result<PendingEntry> {
         let mut pending = self.new_pending(thread_key, directory, title);
-        {
-            let store = self.store.lock().await;
-            if let Some(replaced) = store.pending_for(thread_key) {
-                pending.topic_anchor = replaced.topic_anchor.clone();
-                pending.topic_root = replaced.topic_root.clone();
-                pending.cover_root = replaced.cover_root.clone();
-            }
+        let mut store = self.store.lock().await;
+        if self.pending_declarations_frozen() {
+            return Err(crate::error::BridgeError::PendingFrozen);
         }
-        self.set_pending(pending.clone()).await?;
+        if let Some(replaced) = store.pending_for(thread_key) {
+            pending.topic_anchor = replaced.topic_anchor.clone();
+            pending.topic_root = replaced.topic_root.clone();
+            pending.cover_root = replaced.cover_root.clone();
+        }
+        store.set_pending(pending.clone())?;
         Ok(pending)
     }
 
@@ -594,6 +620,9 @@ impl SessionsHandle {
         // hard HERE — the one place a mutation could still slip through.
         if tokio::time::Instant::now() >= deadline {
             return Ok(None);
+        }
+        if self.pending_declarations_frozen() {
+            return Err(crate::error::BridgeError::PendingFrozen);
         }
         if let Some(replaced) = store.pending_for(thread_key) {
             pending.topic_anchor = replaced.topic_anchor.clone();

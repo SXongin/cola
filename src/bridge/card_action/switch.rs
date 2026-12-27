@@ -243,44 +243,10 @@ impl App {
                 ),
                 toast: None,
             }),
-            "new" => {
-                // Lazy Session Creation (ADR-0041): the card form of `/new` —
-                // declare a Pending Session; the first message materialises it.
-                // The active filter survives (ADR-0052), so the refreshed list
-                // stays on the same keyword/scope/page.
-                //
-                // The declaration and its write ride the click's ONE deadline
-                // (ADR-0089): a click must never commit a pending after Feishu
-                // has stopped listening for its answer.
-                let toast = match core
-                    .command_handles()
-                    .declare_pending_in_current_project_until(&thread_key, None, deadline)
-                    .await
-                {
-                    Ok(Some(_)) => "下一条消息创建会话".to_string(),
-                    // The store lock was still held: nothing changed, so there
-                    // is no refreshed card to show.
-                    Ok(None) => {
-                        return Some(CardActionResult {
-                            card: None,
-                            toast: Some(CARD_STORE_TIMEOUT.to_string()),
-                        });
-                    }
-                    // The pending IS declared in memory; only the save failed.
-                    Err(e) => {
-                        tracing::warn!("switch card new: persist failed: {}", e);
-                        format!("⚠️ 已新建待创建会话，但保存失败（重启后会丢失）：{e}")
-                    }
-                };
-                Some(CardActionResult {
-                    card: card_before(
-                        deadline,
-                        self.build_switch_card_for(core, &thread_key, &keyword, scope, page),
-                    )
+            "new" => Some(
+                self.handle_switch_new(core, &thread_key, &keyword, scope, page, deadline)
                     .await,
-                    toast: Some(toast),
-                })
-            }
+            ),
             "search" => {
                 // A search is an explicit refresh request: drop the session-list
                 // cache so the re-filter sees newly created/adopted sessions.
@@ -364,6 +330,51 @@ impl App {
                 )
             }
             _ => None,
+        }
+    }
+
+    /// `/switch` card's 新建 op (ADR-0041): declare a Pending Session on the
+    /// click's ONE deadline (ADR-0089) and refresh the list at the same filter.
+    /// A frozen declaration is refused with the shared toast and no card.
+    async fn handle_switch_new(
+        self: &Arc<Self>,
+        core: &Arc<SharedCore>,
+        thread_key: &ThreadKey,
+        keyword: &str,
+        scope: crate::feishu::card::session::SwitchScope,
+        page: usize,
+        deadline: Instant,
+    ) -> CardActionResult {
+        let toast = match core
+            .command_handles()
+            .declare_pending_in_current_project_until(thread_key, None, deadline)
+            .await
+        {
+            Ok(Some(_)) => "下一条消息创建会话".to_string(),
+            Ok(None) => {
+                return CardActionResult {
+                    card: None,
+                    toast: Some(CARD_STORE_TIMEOUT.to_string()),
+                };
+            }
+            Err(error) if error.is_pending_frozen() => {
+                return CardActionResult {
+                    card: None,
+                    toast: Some(crate::bridge::handles::PENDING_DECLARATION_FROZEN_TEXT.to_string()),
+                };
+            }
+            Err(e) => {
+                tracing::warn!("switch card new: persist failed: {}", e);
+                format!("⚠️ 已新建待创建会话，但保存失败（重启后会丢失）：{e}")
+            }
+        };
+        CardActionResult {
+            card: card_before(
+                deadline,
+                self.build_switch_card_for(core, thread_key, keyword, scope, page),
+            )
+            .await,
+            toast: Some(toast),
         }
     }
 

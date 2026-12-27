@@ -626,6 +626,7 @@ impl SharedCore {
             Arc::clone(&self.session_list_cache),
             self.default_auto_accept,
             self.session_gates.clone(),
+            Arc::clone(&self.restart_in_progress),
         )
     }
 

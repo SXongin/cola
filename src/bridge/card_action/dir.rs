@@ -515,6 +515,12 @@ async fn open_topic_from_card(
                     .to_string(),
             ),
         }),
+        Err(crate::bridge::topic::OpenTopicError::Failed(error)) if error.is_pending_frozen() => {
+            Err(CardActionResult {
+                card: None,
+                toast: Some(crate::bridge::handles::PENDING_DECLARATION_FROZEN_TEXT.to_string()),
+            })
+        }
         Err(crate::bridge::topic::OpenTopicError::Failed(e)) => {
             tracing::warn!("dir card topic: create topic failed: {}", e);
             Err(CardActionResult {

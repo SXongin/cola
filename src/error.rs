@@ -73,6 +73,12 @@ pub enum BridgeError {
     #[error("state error: {0}")]
     State(String),
 
+    /// A Pending Session declaration was refused because a restart or Client
+    /// switch holds the shared claim and is clearing Pending Sessions
+    /// (ADR-0128, ADR-0145). Nothing was persisted.
+    #[error("pending session declaration refused while a restart or switch is in progress")]
+    PendingFrozen,
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -142,6 +148,12 @@ impl BridgeError {
     /// unsubmitted text was replaced) and worthwhile.
     pub(crate) fn is_rate_limited(&self) -> bool {
         matches!(self, BridgeError::FeishuRateLimited { .. })
+    }
+
+    /// Whether this refusal is the restart/switch Pending Session freeze: the
+    /// caller refuses the user without claiming a pending was persisted.
+    pub(crate) fn is_pending_frozen(&self) -> bool {
+        matches!(self, Self::PendingFrozen)
     }
 
     /// Whether a failed card write may succeed on a retry (ADR-0067): transport

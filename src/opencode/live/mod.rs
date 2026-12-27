@@ -968,6 +968,7 @@ async fn live_v2_scripted_selection_chain() {
         std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         false,
         crate::bridge::session_gates::SessionGates::default(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     );
     let pick_backend = std::sync::Arc::new(backend.clone()) as std::sync::Arc<dyn crate::backend::Backend>;
 

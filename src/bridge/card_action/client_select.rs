@@ -117,19 +117,47 @@ async fn plan_and_execute(
     }
 }
 
-fn page_ack(app: &Arc<App>, value: &serde_json::Value) -> CardActionResult {
+/// Ack a pager click immediately with a buttonless loading card, rebuild the
+/// requested page off the callback path, and PATCH it after the ack budget.
+/// The callback itself reads no config and renders no page, so a large valid
+/// config cannot spend Feishu's ack budget before the ack lands.
+fn spawn_page_patch(
+    app: &Arc<App>,
+    value: &serde_json::Value,
+    page: usize,
+    callback_started: Instant,
+) -> CardActionResult {
+    let clicked = value
+        .get("open_message_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let key = selector_decision_key(&clicked);
     let handles = app.command_handles();
+    let flow = handles.flow.clone();
     let thread_key = thread_key_from_value(value);
-    let page = value.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-    let card = match selector_cards_for(&handles, &thread_key) {
-        Ok(mut cards) => {
-            let page = page.clamp(1, cards.len());
-            cards.remove(page - 1)
+    let decisions = Arc::clone(&app.restart_cards);
+    let patch_after = callback_started + crate::feishu::ws::CARD_ACK_BUDGET;
+    tokio::spawn(async move {
+        let card = match selector_cards_for(&handles, &thread_key) {
+            Ok(mut cards) => {
+                let page = page.clamp(1, cards.len());
+                cards.remove(page - 1)
+            }
+            Err(text) => build_selector_notice_card(&text),
+        };
+        if patch_after > Instant::now() {
+            tokio::time::sleep_until(patch_after).await;
         }
-        Err(text) => build_selector_notice_card(&text),
-    };
+        // A selector decision that started while the page rebuilt owns the
+        // surface; never overwrite its progress/result with a fresh page.
+        if card_decision(&decisions, &key).is_some() {
+            return;
+        }
+        patch_after_ack(&flow, &clicked, &card, patch_after).await;
+    });
     CardActionResult {
-        card: Some(card),
+        card: Some(build_selector_notice_card(&format!("⏳ 正在加载第 {page} 页…"))),
         toast: None,
     }
 }
@@ -152,7 +180,8 @@ pub(crate) fn run<'a>(
             return Some(decided_ack(decisions, &key, value, decided));
         }
         if value.get("op").and_then(|v| v.as_str()) == Some(CLIENT_SELECT_PAGE_OP) {
-            let ack = page_ack(app, value);
+            let page = value.get("page").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+            let ack = spawn_page_patch(app, value, page, callback_started);
             if let Some(decided) = card_decision(decisions, &key) {
                 return Some(decided_ack(decisions, &key, value, decided));
             }
