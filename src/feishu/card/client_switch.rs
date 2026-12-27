@@ -171,11 +171,7 @@ fn prepare_selector_entries(
         .iter()
         .map(|(id, kind)| {
             let label = selector_label(id);
-            let marker = if id == active_id {
-                " · ✅ 当前活动（不可切换）"
-            } else {
-                ""
-            };
+            let marker = if id == active_id { " · ✅ 当前" } else { "" };
             let row = format!("- `{label}`（{kind}）{marker}\n");
             let button = (id != active_id).then(|| selector_switch_button(id, *kind, thread_key));
             let row_bytes = serialized_len(&sanitize_markdown(&row)) + SELECTOR_ROW_OVERHEAD;
