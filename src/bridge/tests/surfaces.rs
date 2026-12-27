@@ -865,6 +865,42 @@ async fn restart_recovers_a_persisted_pending_request_replayed_on_reattach() {
     );
 }
 
+/// A resolution that lands between the list snapshot and the rekey drops the
+/// stale replayed copy, reconciles the old card, and does not report loss.
+#[tokio::test]
+async fn a_replay_resolved_before_rekey_is_not_surfaced_or_reported_lost() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, platform, backend) = restarted_with_replayed_permission(&dir, "n:0@oldtag", "n:0@newtag").await;
+    sweep(&app.permission, &app).await;
+    backend
+        .rekey_pending_misses
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let (_, logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+
+    assert!(
+        !logs.contains("not recovered after reattach"),
+        "a resolved replay is not reported lost: {logs}"
+    );
+    assert!(
+        posted_cards(&platform).await.is_empty(),
+        "the stale replayed copy posts no card"
+    );
+    assert_eq!(
+        backend.recover_pending_calls.lock().await.len(),
+        1,
+        "the resolved replay triggers no further reattach"
+    );
+    assert!(
+        last_update_of(&platform, "om_perm").await.is_some(),
+        "the old persisted card is reconciled as stale"
+    );
+}
+
 /// Once the replayed request is listed and later resolved elsewhere, the
 /// startup memory is gone: no second reattach and no false loss warning.
 #[tokio::test]
