@@ -1066,6 +1066,12 @@ async fn failed_preflight_refuses_naming_the_check_and_detail() {
 
     let texts = replied_texts(&env.platform).await;
     assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].starts_with("❌"),
+        "a Preflight failure is marked as failed: {}",
+        texts[0]
+    );
+    assert!(texts[0].contains("失败项"), "{}", texts[0]);
     assert!(texts[0].contains("共享 OpenCode 服务器"), "{}", texts[0]);
     assert!(texts[0].contains("process table unavailable"), "{}", texts[0]);
     assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
@@ -1101,7 +1107,10 @@ async fn startable_absent_service_is_allowed_as_a_hint() {
         texts[0].contains("Agent Client") && texts[0].contains("`bob`"),
         "{texts:?}"
     );
-    assert!(texts[0].contains("提示"), "the Warn hint is surfaced: {texts:?}");
+    assert!(
+        texts[0].contains("⚠️ 提示（不阻止切换）："),
+        "the Warn hint is surfaced and distinguished from a failure: {texts:?}"
+    );
     let parsed: Config = toml::from_str(&std::fs::read_to_string(&env.config_path).unwrap()).unwrap();
     assert_eq!(parsed.active_client().unwrap().id, "bob");
     assert_eq!(restart.calls(), 1);

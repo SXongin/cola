@@ -175,7 +175,7 @@ fn preflight_failure_text(target_id: &str, checks: &[crate::status::Check]) -> S
         failed.join("；")
     };
     format!(
-        "⚠️ 无法切换到 Agent Client `{}`：Startup-viability Preflight 未通过：{detail}",
+        "❌ 无法切换到 Agent Client `{}`：Startup-viability Preflight 未通过（失败项：{detail}）",
         display_target(target_id)
     )
 }
@@ -208,7 +208,7 @@ async fn validate_target_content(
         .checks
         .iter()
         .filter(|check| check.status == CheckStatus::Warn)
-        .map(|check| format!("{}：{}", check.label, check.detail))
+        .map(|check| format!("提示（不阻止切换）：{}：{}", check.label, check.detail))
         .collect();
     Ok((candidate, active.kind, hints))
 }
