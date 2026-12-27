@@ -62,6 +62,18 @@ impl Interruption {
 /// wedged runtime.
 const SUBMISSION_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The outcome of acquiring the shared claim for a client switch.
+pub(crate) enum SwitchClaim {
+    /// The claim is held, declarations are frozen, and the declaration drain
+    /// completed within the settle bound.
+    Claimed(RestartClaim),
+    /// Another restart or switch holds the shared claim.
+    Held,
+    /// A fresh-topic declaration held the declaration gate past the settle
+    /// bound; the reservation was released and nothing was frozen or cleared.
+    DeclarationsBusy,
+}
+
 /// The claim that makes "cola is idle" and "the restart starts" one instant
 /// (ADR-0128). Held from before the interruption recount to the end of the
 /// restart; [`crate::bridge::turn::Turn::try_admit`] reads the flag under the
@@ -69,12 +81,13 @@ const SUBMISSION_SETTLE: std::time::Duration = std::time::Duration::from_secs(5)
 /// count that promised an idle runtime and the restart that would kill it.
 pub(crate) struct RestartClaim {
     flag: Arc<AtomicBool>,
-    /// The reservation that rejects a concurrent claim while the declaration
-    /// drain runs before `flag` is frozen true.
+    declarations_frozen: Arc<AtomicBool>,
+    /// The reservation that rejects a concurrent claim while the bounded
+    /// declaration drain runs before `flag` is frozen true.
     reserved: Arc<AtomicBool>,
-    /// The write-guard wait timed out: some submission was still in flight when
-    /// the claim proceeded, so the recount must treat it as work it cannot
-    /// prove gone.
+    /// The submission-gate wait timed out: some submission was still in flight
+    /// when the claim proceeded, so the recount must treat it as work it
+    /// cannot prove gone.
     unsettled: bool,
 }
 
@@ -82,10 +95,11 @@ impl RestartClaim {
     /// Take the claim, or `None` when a restart already holds it (a replayed
     /// click, a second command).
     ///
-    /// It sets the flag first, then waits (bounded) for prompt submissions to
-    /// finish: a submission counts itself before it reads the flag, so one that
-    /// already started is visible to the recount and one that arrives after
-    /// refuses. There is no check-then-await window on either side.
+    /// `/restart-runtime`'s claim: it sets the flag first, then waits
+    /// (bounded) for prompt submissions to finish. A submission counts itself
+    /// before it reads the flag, so one that already started is visible to the
+    /// recount and one that arrives after refuses. There is no check-then-await
+    /// window on either side. Pending declarations are not frozen.
     pub(crate) async fn take(flow: &FlowHandles) -> Option<Self> {
         Self::take_within(flow, SUBMISSION_SETTLE).await
     }
@@ -93,25 +107,7 @@ impl RestartClaim {
     /// [`Self::take`] with the gate wait spelled out, so a test can exercise the
     /// timeout path without spending the production bound.
     pub(crate) async fn take_within(flow: &FlowHandles, settle: std::time::Duration) -> Option<Self> {
-        // Reserve the claim first: a concurrent claim fails immediately, while
-        // `restart_in_progress` stays false until in-flight fresh-topic
-        // declarations below have finished.
-        let reserved = Arc::clone(&flow.waits.restart_claim_reserved);
-        reserved
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()?;
-        let mut claim = Self {
-            flag: Arc::clone(&flow.waits.restart_in_progress),
-            reserved: Arc::clone(&reserved),
-            unsettled: false,
-        };
-        // Drain fresh-topic declarations before freezing: one that already
-        // holds the read guard finishes cover/seed/set_pending while the flag
-        // is still false, then lets this write guard in; an opening that
-        // queued behind the writer sees the flag on its recheck and refuses
-        // before side effects.
-        let declaration_gate = Arc::clone(&flow.waits.declaration_gate);
-        let declaration_guard = declaration_gate.write().await;
+        let mut claim = Self::reserve(flow)?;
         // The flag is set under the `inflight` lock `Turn::try_admit` reads it
         // under, and only then does the claim wait for the submission gate.
         // That order closes the timeout window: a submission increments its
@@ -126,9 +122,64 @@ impl RestartClaim {
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .ok()?;
         }
+        claim.unsettled = Self::wait_for_submissions(flow, settle).await;
+        Some(claim)
+    }
+
+    /// Take the shared claim for a client switch, draining fresh-topic
+    /// declarations with a bounded wait before freezing them. On timeout the
+    /// reservation is released and the switch refuses; no freeze, write, clear
+    /// or restart happens, and the in-flight topic later completes normally.
+    pub(crate) async fn take_for_switch(flow: &FlowHandles) -> SwitchClaim {
+        Self::take_for_switch_within(flow, SUBMISSION_SETTLE).await
+    }
+
+    /// [`Self::take_for_switch`] with the declaration/submission settle
+    /// spelled out for timeout-path tests.
+    pub(crate) async fn take_for_switch_within(
+        flow: &FlowHandles,
+        settle: std::time::Duration,
+    ) -> SwitchClaim {
+        let Some(mut claim) = Self::reserve(flow) else {
+            return SwitchClaim::Held;
+        };
+        let declaration_gate = Arc::clone(&flow.waits.declaration_gate);
+        let Ok(declaration_guard) = tokio::time::timeout(settle, declaration_gate.write()).await else {
+            // Drop releases the reservation; nothing was frozen or cleared.
+            return SwitchClaim::DeclarationsBusy;
+        };
+        {
+            let _inflight = flow.waits.inflight.lock().await;
+            if claim
+                .flag
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return SwitchClaim::Held;
+            }
+            claim.declarations_frozen.store(true, Ordering::SeqCst);
+        }
         drop(declaration_guard);
+        claim.unsettled = Self::wait_for_submissions(flow, settle).await;
+        SwitchClaim::Claimed(claim)
+    }
+
+    fn reserve(flow: &FlowHandles) -> Option<Self> {
+        let reserved = Arc::clone(&flow.waits.restart_claim_reserved);
+        reserved
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()?;
+        Some(Self {
+            flag: Arc::clone(&flow.waits.restart_in_progress),
+            declarations_frozen: Arc::clone(&flow.waits.declarations_frozen),
+            reserved,
+            unsettled: false,
+        })
+    }
+
+    async fn wait_for_submissions(flow: &FlowHandles, settle: std::time::Duration) -> bool {
         let gate = Arc::clone(&flow.waits.submission_gate);
-        claim.unsettled = match tokio::time::timeout(settle, gate.write()).await {
+        match tokio::time::timeout(settle, gate.write()).await {
             Ok(guard) => {
                 drop(guard);
                 false
@@ -139,8 +190,7 @@ impl RestartClaim {
                 tracing::warn!("restart claim: a submission is still in flight after {settle:?}; proceeding");
                 true
             }
-        };
-        Some(claim)
+        }
     }
 
     /// Whether the claim proceeded past a submission it could not wait for.
@@ -152,6 +202,7 @@ impl RestartClaim {
 impl Drop for RestartClaim {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::SeqCst);
+        self.declarations_frozen.store(false, Ordering::SeqCst);
         self.reserved.store(false, Ordering::SeqCst);
     }
 }

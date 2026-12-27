@@ -58,17 +58,18 @@ use crate::feishu;
 /// can invert. Every accessor clones what it needs out of the store and
 /// releases it before returning.
 /// The refusal shown when a Pending Session declaration arrives while a
-/// restart or Client switch holds the shared claim.
+/// Client switch froze declarations.
 pub(crate) const PENDING_DECLARATION_FROZEN_TEXT: &str =
-    "♻️ 正在重启或切换 Agent Client，暂不能声明新的待建会话，请稍后再试。";
+    "♻️ 正在切换 Agent Client，暂不能声明新的待建会话，请稍后再试。";
 
 #[derive(Clone)]
 pub(crate) struct SessionsHandle {
     pub(crate) store: Arc<Mutex<SessionStore>>,
-    /// The shared restart/switch claim flag (ADR-0128, ADR-0145): Pending
+    /// The Client-switch declaration freeze flag (ADR-0145): Pending
     /// declarations are refused while it is set, so none can land between a
-    /// switch's clear_pendings and the process restart.
-    restart_in_progress: Arc<std::sync::atomic::AtomicBool>,
+    /// switch's clear_pendings and the process restart. `/restart-runtime`
+    /// leaves it clear.
+    declarations_frozen: Arc<std::sync::atomic::AtomicBool>,
     /// The per-session model/thinking-level serialization points (issue #910):
     /// the `/model` and `/think` writes take their session's gate and re-read
     /// before writing, so a delayed pick cannot overwrite a switch's model.
@@ -301,24 +302,24 @@ impl SessionsHandle {
         cache: Arc<Mutex<HashMap<crate::backend::types::SessionListQuery, SessionListCache>>>,
         default_auto_accept: bool,
         session_gates: crate::bridge::session_gates::SessionGates,
-        restart_in_progress: Arc<std::sync::atomic::AtomicBool>,
+        declarations_frozen: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         Self {
             store,
-            restart_in_progress,
+            declarations_frozen,
             cache,
             default_auto_accept,
             session_gates,
         }
     }
 
-    /// Whether Pending Session declarations are frozen by an in-flight
-    /// restart or Client switch claim (ADR-0128, ADR-0145). Checked under the
-    /// store lock immediately before any declaration mutation: a declaration
-    /// that wins the lock first is cleared by `clear_pendings` after it, and
-    /// one that arrives after refuses here.
+    /// Whether Pending Session declarations are frozen by an in-flight Client
+    /// switch claim (ADR-0145). Checked under the store lock immediately
+    /// before any declaration mutation: a declaration that wins the lock
+    /// first is cleared by `clear_pendings` after it, and one that arrives
+    /// after refuses here.
     fn pending_declarations_frozen(&self) -> bool {
-        self.restart_in_progress.load(Ordering::SeqCst)
+        self.declarations_frozen.load(Ordering::SeqCst)
     }
 
     /// The configured create-time Auto-Accept default (#513), for the paths
@@ -2541,21 +2542,25 @@ pub(crate) struct WaitsHandle {
     /// Session ids with a prompt currently in flight (serializes prompts per
     /// session so concurrent messages don't clobber each other's cards).
     pub(crate) inflight: Arc<Mutex<HashSet<String>>>,
-    /// Whether a `/restart-runtime` is in flight (ADR-0128), set under
-    /// `inflight` so admission and the restart cannot interleave: an admitted
-    /// Turn is exactly what a restart kills.
+    /// Whether a `/restart-runtime` or client switch is in flight (ADR-0128),
+    /// set under `inflight` so admission and the restart cannot interleave: an
+    /// admitted Turn is exactly what a restart kills.
     pub(crate) restart_in_progress: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether a client switch froze Pending declarations (ADR-0145). Only a
+    /// client switch sets it; `/restart-runtime` leaves pending declarations
+    /// allowed.
+    pub(crate) declarations_frozen: Arc<std::sync::atomic::AtomicBool>,
     /// The submission gate (ADR-0128): a prompt holds a read guard across its
     /// backend submission; the restart's claim takes the write guard while it
     /// sets `restart_in_progress`. See
     /// [`crate::bridge::restart::RestartClaim::take`].
     pub(crate) submission_gate: Arc<tokio::sync::RwLock<()>>,
     /// The declaration gate: a fresh-topic opening holds a read guard across
-    /// cover/seed/set_pending; the restart/switch claim drains it before
-    /// freezing `restart_in_progress`.
+    /// cover/seed/set_pending; a client-switch claim drains it (bounded)
+    /// before freezing declarations.
     pub(crate) declaration_gate: Arc<tokio::sync::RwLock<()>>,
-    /// A restart/switch claim reservation held from `take` before the drain;
-    /// the freeze flag stays false until the drain completes.
+    /// A restart/switch claim reservation held from acquisition; the freeze
+    /// flag stays false until the bounded declaration drain completes.
     pub(crate) restart_claim_reserved: Arc<std::sync::atomic::AtomicBool>,
     /// Prompt submissions currently holding the gate's read guard (ADR-0128).
     pub(crate) inflight_submissions: Arc<std::sync::atomic::AtomicUsize>,

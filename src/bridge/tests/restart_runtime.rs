@@ -364,6 +364,51 @@ async fn a_prompt_during_the_restart_is_refused_without_submitting() {
     drop(claim);
 }
 
+/// `/restart-runtime`'s claim does not freeze pending declarations: only a
+/// Client switch clears Pending Sessions and freezes new declarations, so
+/// `/new` keeps working during a runtime restart.
+#[tokio::test]
+async fn a_restart_runtime_claim_does_not_freeze_pending_declarations() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, platform) = build_app(cfg, restartable_backend(RestartOutcome::Restarted)).await;
+    let claim = crate::bridge::restart::RestartClaim::take(&app.flow_handles())
+        .await
+        .expect("nothing else holds the claim");
+    assert!(
+        !app.flow_handles()
+            .waits
+            .declarations_frozen
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "a runtime restart leaves declarations unfrozen"
+    );
+
+    send_command_in(
+        &app,
+        "/new",
+        key(),
+        "msg_new_runtime_restart",
+        ConversationKind::P2p,
+    )
+    .await;
+
+    let texts = replied_texts(&platform).await;
+    assert!(
+        texts.iter().any(|text| text.contains("下一条消息将创建会话")),
+        "the pending declaration succeeded during the runtime restart: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("暂不能声明新的待建会话")),
+        "the runtime restart does not freeze pending declarations: {texts:?}"
+    );
+    assert!(
+        app.sessions.lock().await.pending_for(&key()).is_some(),
+        "the pending was persisted"
+    );
+    drop(claim);
+}
+
 /// ADR-0128: a cancelled confirmation is remembered by card id, so a replayed
 /// confirm callback from that card cannot start the restart the user declined.
 #[tokio::test]

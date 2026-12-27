@@ -2554,6 +2554,137 @@ async fn fresh_topic_cover_race_completes_declaration_before_switch_clear() {
     assert!(saved_pending_dirs(&env.sessions_path).is_empty());
 }
 
+/// A client-switch claim that cannot drain a stalled fresh-topic declaration
+/// within its bound releases the reservation and refuses explicitly; nothing
+/// is frozen, written, cleared or restarted, and the topic later completes
+/// normally with its pending.
+#[tokio::test]
+async fn client_switch_claim_declaration_timeout_refuses_and_releases_reservation() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (entered, release) = env.platform.pause("send", "chat_1");
+    let topic_app = Arc::clone(&env.app);
+    let topic_text = format!("/topic {}", dir.path().display());
+    let topic_task = tokio::spawn(async move {
+        send_command(&topic_app, &topic_text, "msg_topic_stalled").await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("the topic reached its cover send before declaring the pending");
+    tokio::time::pause();
+
+    send_command(&env.app, "/client bob", "msg_client_stalled").await;
+
+    let texts = replied_texts(&env.platform).await;
+    assert!(
+        texts.iter().any(|text| text.contains("这次切换没有执行")),
+        "the switch refused explicitly after the bounded drain: {texts:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+    let flow = env.app.flow_handles();
+    assert!(!flow.waits.restart_claim_reserved.load(Ordering::SeqCst));
+    assert!(!flow.waits.restart_in_progress.load(Ordering::SeqCst));
+    assert!(!flow.waits.declarations_frozen.load(Ordering::SeqCst));
+
+    release.notify_one();
+    topic_task.await.unwrap();
+    let persisted = saved_store(&env.sessions_path);
+    let pending = persisted["pending"].as_array().expect("pending array");
+    assert!(
+        pending
+            .iter()
+            .any(|entry| entry["directory"].as_str() == dir.path().to_str()),
+        "the in-flight topic later persisted its pending: {pending:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(restart.calls(), 0);
+}
+
+/// The busy-confirmation confirm click also refuses explicitly when the
+/// bounded declaration drain times out, patching a result card and releasing
+/// the claim without touching config, pendings or restart.
+#[tokio::test]
+async fn confirm_click_declaration_timeout_patches_explicit_refusal() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (entered, release) = env.platform.pause("send", "chat_1");
+    let topic_app = Arc::clone(&env.app);
+    let topic_text = format!("/topic {}", dir.path().display());
+    let topic_task = tokio::spawn(async move {
+        send_command(&topic_app, &topic_text, "msg_topic_stalled_confirm").await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("the topic reached its cover send before declaring the pending");
+    tokio::time::pause();
+
+    let payload = serde_json::json!({
+        "action": "client_switch",
+        "op": "confirm",
+        "target_client": "bob",
+        "chat_id": "chat_1",
+        "thread_id": "chat_1",
+    });
+    let ack = env
+        .app
+        .host_action_on_message(payload, "om_confirm_stalled")
+        .await
+        .expect("confirm is answered");
+    assert!(card_text(&ack.card.expect("confirm acks progress")).contains("正在切换到 Agent Client"));
+    // Let the spawned claim register its 5 s declaration timeout, then jump
+    // past it on the paused clock.
+    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+
+    let patches = wait_for_patch_text(&env.platform, "om_confirm_stalled", "这次切换没有执行").await;
+    assert!(
+        patches.iter().any(|text| text.contains("这次切换没有执行")),
+        "the confirm click patches an explicit refusal card: {patches:?}"
+    );
+    wait_for_done(&env.app, "om_confirm_stalled").await;
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+    let flow = env.app.flow_handles();
+    assert!(!flow.waits.restart_claim_reserved.load(Ordering::SeqCst));
+    assert!(!flow.waits.restart_in_progress.load(Ordering::SeqCst));
+    assert!(!flow.waits.declarations_frozen.load(Ordering::SeqCst));
+
+    release.notify_one();
+    topic_task.await.unwrap();
+    let persisted = saved_store(&env.sessions_path);
+    let pending = persisted["pending"].as_array().expect("pending array");
+    assert!(
+        pending
+            .iter()
+            .any(|entry| entry["directory"].as_str() == dir.path().to_str()),
+        "the in-flight topic later persisted its pending: {pending:?}"
+    );
+    assert_eq!(restart.calls(), 0);
+}
+
 /// The `/dir` card's 建话题 path shares `open_topic`'s declaration gate: a
 /// paused cover send completes its declaration before the switch clears it,
 /// leaving no refused-after-side-effect orphan topic.

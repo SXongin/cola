@@ -15,13 +15,13 @@ use tokio::time::Instant;
 use crate::bridge::card_action::VerbFuture;
 use crate::bridge::card_action::client_select::sync_selector_replay_card;
 use crate::bridge::client_switch::{
-    CLAIM_HELD_CARD_LEAD, SwitchExecution, already_active_text, execute_switch_under_claim, request_restart,
-    switched_result_text,
+    CLAIM_HELD_CARD_LEAD, DECLARATION_BUSY_TEXT, SwitchExecution, already_active_text,
+    execute_switch_under_claim, request_restart, switched_result_text,
 };
 use crate::bridge::handler::{App, CardActionResult, thread_key_from_value};
 use crate::bridge::restart::{
-    CardClaim, CardDecisions, Decided, RestartClaim, card_outcome, claim_card_decision, mark_done,
-    patch_after_ack,
+    CardClaim, CardDecisions, Decided, RestartClaim, SwitchClaim, card_outcome, claim_card_decision,
+    mark_done, patch_after_ack,
 };
 use crate::feishu::card::client_switch::{
     CLIENT_SWITCH_CANCEL_OP, CLIENT_SWITCH_CONFIRM_OP, build_cancelled_card, build_progress_card,
@@ -141,11 +141,21 @@ pub(crate) fn run<'a>(
         let thread_key = thread_key_from_value(value);
         let target_for_task = target_id.clone();
         tokio::spawn(async move {
-            let Some(claim) = RestartClaim::take(&flow).await else {
-                let card = build_progress_card(&target_for_task, CLAIM_HELD_CARD_LEAD);
-                sync_selector_replay_card(decisions.as_ref(), &clicked, card.clone());
-                patch_after_ack(&flow, &clicked, &card, patch_after).await;
-                return;
+            let claim = match RestartClaim::take_for_switch(&flow).await {
+                SwitchClaim::Claimed(claim) => claim,
+                SwitchClaim::Held => {
+                    let card = build_progress_card(&target_for_task, CLAIM_HELD_CARD_LEAD);
+                    sync_selector_replay_card(decisions.as_ref(), &clicked, card.clone());
+                    patch_after_ack(&flow, &clicked, &card, patch_after).await;
+                    return;
+                }
+                SwitchClaim::DeclarationsBusy => {
+                    let card = build_result_card(&target_for_task, DECLARATION_BUSY_TEXT);
+                    sync_selector_replay_card(decisions.as_ref(), &clicked, card.clone());
+                    patch_after_ack(&flow, &clicked, &card, patch_after).await;
+                    mark_done(&decisions, &clicked, DECLARATION_BUSY_TEXT);
+                    return;
+                }
             };
             let execution =
                 execute_switch_under_claim(&handles, &thread_key, &clicked, &target_for_task).await;
