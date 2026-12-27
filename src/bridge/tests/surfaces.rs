@@ -807,16 +807,15 @@ async fn restart_does_not_warn_about_a_pending_request_the_client_lists_again() 
     );
 }
 
-/// A connection-scoped client that replays the pending request on reattach
-/// (#1298) recovers it: the reattach attempt brings the request back on the
-/// next sweep, the persisted surface is re-adopted, and no warning is emitted.
-#[tokio::test]
-async fn restart_recovers_a_persisted_pending_request_replayed_on_reattach() {
-    let _wd = test_work_dir();
-    let dir = tempfile::tempdir().unwrap();
+/// A restarted app holding one persisted standalone permission whose replay
+/// arrives under a fresh connection-tagged id.
+async fn restarted_with_replayed_permission(
+    dir: &tempfile::TempDir,
+    old_id: &str,
+    new_id: &str,
+) -> (Arc<App>, Arc<RecordingPlatform>, Arc<MockBackend>) {
     let session_file = dir.path().join("sessions.json");
-    seed_stale_surface(&session_file, "n:0@oldtag", false, "om_perm");
-
+    seed_stale_surface(&session_file, old_id, false, "om_perm");
     let (app, platform, backend) = restart_app(&session_file, |backend| {
         backend.pending_request_recovery = crate::backend::PendingRequestRecovery::Reattach;
     })
@@ -825,8 +824,19 @@ async fn restart_recovers_a_persisted_pending_request_replayed_on_reattach() {
         .pending_recovery_permissions
         .lock()
         .await
-        .push(perm_request("n:0@newtag", "ses_1", "ls -la"));
+        .push(perm_request(new_id, "ses_1", "ls -la"));
     seed_session(&app, "ses_1", "/work").await;
+    (app, platform, backend)
+}
+
+/// A connection-scoped client that replays the pending request on reattach
+/// (#1298) recovers it: the reattach attempt brings the request back on the
+/// next sweep, the persisted surface is re-adopted, and no warning is emitted.
+#[tokio::test]
+async fn restart_recovers_a_persisted_pending_request_replayed_on_reattach() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, platform, backend) = restarted_with_replayed_permission(&dir, "n:0@oldtag", "n:0@newtag").await;
 
     let (_, first_logs) = capture_logs(async {
         sweep(&app.permission, &app).await;
@@ -853,9 +863,18 @@ async fn restart_recovers_a_persisted_pending_request_replayed_on_reattach() {
         posted_cards(&platform).await.is_empty(),
         "the replayed request re-adopts its persisted standalone card, never a duplicate"
     );
+}
 
-    // Once the replayed request is listed and later resolved elsewhere, the
-    // startup memory is gone: no second reattach and no false loss warning.
+/// Once the replayed request is listed and later resolved elsewhere, the
+/// startup memory is gone: no second reattach and no false loss warning.
+#[tokio::test]
+async fn a_resolved_replayed_request_is_not_recovered_again() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, platform, backend) = restarted_with_replayed_permission(&dir, "n:0@oldtag", "n:0@newtag").await;
+    sweep(&app.permission, &app).await;
+    sweep(&app.permission, &app).await;
+
     backend.permission_resolved_by_another("n:0@oldtag").await;
     let (_, third_logs) = capture_logs(async {
         sweep(&app.permission, &app).await;
@@ -878,6 +897,50 @@ async fn restart_recovers_a_persisted_pending_request_replayed_on_reattach() {
     assert!(
         last_update_of(&platform, "om_perm").await.is_some(),
         "after resolution the stale standalone card is reconciled again"
+    );
+}
+
+/// A persisted card from an older build has no Session id to reattach; the
+/// connection-scoped recovery path must report it rather than drop it silently.
+#[tokio::test]
+async fn a_legacy_persisted_request_without_a_session_is_reported() {
+    use crate::bridge::request::kind::InteractionKind;
+    use crate::bridge::surfaces::{StandaloneSurface, Surfaces};
+
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    Surfaces::load(crate::state::StateLayout::beside(
+        &session_file,
+        "interactive_surfaces.json",
+    ))
+    .set_standalone(
+        "legacy_1",
+        StandaloneSurface {
+            client_id: String::new(),
+            kind: InteractionKind::Permission,
+            message_id: "om_legacy".into(),
+            summary: "旧权限请求".into(),
+            directory: "/work".into(),
+            session_id: String::new(),
+            session_title: String::new(),
+        },
+    );
+    let (app, _platform, backend) = restart_app(&session_file, |backend| {
+        backend.pending_request_recovery = crate::backend::PendingRequestRecovery::Reattach;
+    })
+    .await;
+    seed_session(&app, "ses_1", "/work").await;
+    let (_, logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+
+    let line = assert_line_level(&logs, "not recovered after reattach", "WARN");
+    assert!(line.contains("legacy_1"), "the legacy request is named: {line}");
+    assert!(
+        backend.recover_pending_calls.lock().await.is_empty(),
+        "a legacy record with no Session id cannot be reattached"
     );
 }
 

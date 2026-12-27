@@ -59,13 +59,17 @@ pub(super) fn plan_recovery(
             continue;
         }
         match mode {
-            PendingRequestRecovery::Reattach if !entry.session_id.is_empty() => {
+            PendingRequestRecovery::Reattach => {
+                if entry.session_id.is_empty() {
+                    lost.push(id.clone());
+                    continue;
+                }
                 attempts
                     .entry((entry.session_id.clone(), entry.directory.clone()))
                     .or_default()
                     .push(id.clone());
             }
-            _ => silent.push(id.clone()),
+            PendingRequestRecovery::ServerListed => silent.push(id.clone()),
         }
     }
     RecoveryPlan {
