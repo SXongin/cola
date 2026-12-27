@@ -58,7 +58,7 @@ use types::{
 /// own space — V2's `Skill.ID`, the only field its structured prompt `skills`
 /// request carries — while `name` is the human-facing name. V1 has neither the
 /// field nor a skill prompt part, so its strategy folds `name` into the prompt
-/// text; the loaded-skill receipt names it on the Turn card too.
+/// text; the loaded-skill fold names it on the Turn card too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptSkill {
     pub id: String,

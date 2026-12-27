@@ -414,7 +414,7 @@ async fn submit(
         cola_message_id: None,
         files: Vec::new(),
         skills: Vec::new(),
-        skill_notices: Vec::new(),
+        skill_display: crate::feishu::card::skill::SkillDisplay::default(),
         advisory_live: false,
     };
     // `Turn::start` marks the ended card FollowedUp through the in-memory map.

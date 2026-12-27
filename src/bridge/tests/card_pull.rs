@@ -3144,7 +3144,7 @@ async fn seed_done_card_owing_continuation(app: &Arc<App>, platform: &RecordingP
         "ses_test",
         "msg_pull",
         crate::bridge::turn::SplitKind::Pull,
-        &[],
+        &Default::default(),
     )
     .await;
     assert!(

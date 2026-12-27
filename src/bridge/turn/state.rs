@@ -27,6 +27,7 @@ use crate::bridge::tasks::TaskCell;
 use crate::feishu::card::first_n_chars_bytes;
 use crate::feishu::card::ledger::{TaskCompletionEntry, TaskEnding, TaskKind, TaskLedgerRow};
 use crate::feishu::card::shell::{CardBuilder, RunningToolView};
+use crate::feishu::card::skill::SkillDisplay;
 use crate::feishu::card::tool_render::{
     FileDelivery, TodoPanel, ToolPanel, is_plan_call, todo_panel_estimate, tool_display_name,
 };
@@ -421,6 +422,10 @@ fn hash_slice_content(
         | TimelineKind::Reasoning(text)
         | TimelineKind::Receipt(text)
         | TimelineKind::UserMessage(text) => text.hash(hasher),
+        TimelineKind::SkillFold(fold) => {
+            fold.title.hash(hasher);
+            fold.body.hash(hasher);
+        }
         TimelineKind::Tool(call_id) => {
             call_id.hash(hasher);
             // A settled panel is otherwise immutable, but its File Delivery
@@ -702,9 +707,9 @@ pub(super) struct PendingSplit {
     pub(super) reply_to: String,
     pub(super) kind: super::SplitKind,
     pub(super) receipt_pushed: bool,
-    /// Extra receipt lines the continuation opens with after the cause's own
-    /// receipt (a skill dispatch's loaded-skill / unknown-id lines, #1272).
-    pub(super) notices: Vec<String>,
+    /// Skill presentation lines/folds the continuation opens with after the
+    /// cause's own receipt (#1272).
+    pub(super) skill_display: SkillDisplay,
     /// The timeline key the receipt takes when it must sort at a SERVER time: a
     /// Wake continuation's 承接 line precedes work whose server times are already
     /// past (ADR-0059). `None` keeps the resolution-moment key.
@@ -1239,9 +1244,9 @@ pub(super) struct StreamAccumulator {
     /// The skills this turn loaded into the prompt (spec #652), so a retry
     /// re-submits the prompt with them.
     skills: Vec<PromptSkill>,
-    /// The skill receipt lines the original card carried (#1272), repeated on
+    /// The skill notices/folds the original card carried (#1272), repeated on
     /// the Unreceived resubmit's card.
-    skill_notices: Vec<String>,
+    skill_display: SkillDisplay,
     /// Whether this card's terminal recovery action or its waiting-card cleanup
     /// has been claimed. The claim is checked and set under the cards lock, so
     /// exactly one click runs the action; the cleanup's pipeline releases it
@@ -1388,12 +1393,12 @@ pub(super) fn file_content_hash(content: &FileContent, bytes: &[u8]) -> u64 {
 }
 
 /// The Loading card a fresh attempt replies: its subtitle plus any opening
-/// receipt lines (the merge opening and a skill dispatch's receipts) before the
-/// first render flush re-renders the same lines from the accumulator.
+/// lines/folds (the merge opening and a skill dispatch's display) before the
+/// first render flush re-renders the same content from the accumulator.
 pub(super) fn loading_card(
     subtitle: &str,
     advisory_live: bool,
-    skill_notices: &[String],
+    skill_display: &SkillDisplay,
 ) -> serde_json::Value {
     let mut loading = CardBuilder::new()
         .with_state(CardState::Loading)
@@ -1401,8 +1406,11 @@ pub(super) fn loading_card(
     if advisory_live {
         loading = loading.with_text(super::MERGE_OPENING);
     }
-    for line in skill_notices {
+    for line in &skill_display.notices {
         loading = loading.with_text(line);
+    }
+    for (index, fold) in skill_display.folds.iter().enumerate() {
+        loading = loading.with_skill_fold(fold, Some(&format!("loaded_skill_{index}")));
     }
     loading.build()
 }
@@ -1939,14 +1947,23 @@ impl StreamAccumulator {
         self.skills = skills.to_vec();
     }
 
-    pub(super) fn skill_notices(&self) -> &[String] {
-        &self.skill_notices
+    pub(super) fn skill_display(&self) -> &SkillDisplay {
+        &self.skill_display
     }
 
-    pub(super) fn set_skill_notices(&mut self, notices: &[String]) {
-        self.skill_notices = notices.to_vec();
-        for line in notices {
-            self.push_receipt_at(Some(0), line);
+    pub(super) fn set_skill_display(&mut self, display: &SkillDisplay) {
+        self.skill_display = display.clone();
+        self.push_skill_display_at(Some(0), display);
+    }
+
+    pub(super) fn push_skill_display_at(&mut self, at_ms: Option<i64>, display: &SkillDisplay) {
+        for line in &display.notices {
+            self.push_receipt_at(at_ms, line);
+        }
+        for fold in &display.folds {
+            let _ = self
+                .timeline
+                .synthetic(SyntheticEntry::SkillFold { fold, at: at_ms });
         }
     }
 
@@ -2522,7 +2539,7 @@ impl StreamAccumulator {
         self.prompt = None;
         // No question to re-ask, so no attachment to re-attach either.
         self.skills = Vec::new();
-        self.skill_notices = Vec::new();
+        self.skill_display = SkillDisplay::default();
         self.release_recovery_claim();
         self.mark_wake_continuation();
         self.card_fallback = CardFallback::None;
@@ -4801,6 +4818,9 @@ impl StreamAccumulator {
                 }
                 // A receipt is one small markdown line.
                 TimelineKind::Receipt(line) => (1, line.len() + 40, 0),
+                TimelineKind::SkillFold(fold) => {
+                    (2, crate::feishu::card::skill::loaded_skill_fold_estimate(fold), 0)
+                }
                 // The External Message's user block is one quoted markdown
                 // element (the preview is capped at 80 characters on the arm
                 // path, so it never chunks).
@@ -4944,6 +4964,29 @@ impl StreamAccumulator {
         (builder, spans)
     }
 
+    fn base_card_builder(&self, state: CardState) -> CardBuilder {
+        // The header shows the Turn's running tool even when THIS slice has no
+        // panel for it (a split continuation after `sleep 30` started): pass
+        // the accumulator's global selection as the builder's override.
+        let mut builder = CardBuilder::new()
+            .with_state(state)
+            .with_progress(self.header_progress())
+            .with_fenced_markdown(self.card_fallback.fenced())
+            .with_header_running_tool_view(self.running_tool());
+        // The card is a reply to the user's message, so the session/thread name
+        // goes in the subtitle and the question is NOT echoed again. The date
+        // anchor is the turn's SERVER time (#183 follow-up) — never cola's —
+        // so it cannot disagree with the panels and stays stable across flushes.
+        builder = builder.with_subtitle(&self.title);
+        if let Some(date) = self
+            .turn_anchor()
+            .and_then(|anchor| crate::feishu::card::fmt_local_date(anchor.created_ms))
+        {
+            builder = builder.with_date(&date);
+        }
+        builder
+    }
+
     /// Assemble the card JSON for `timeline[start..end]`. `include_tail` adds
     /// the non-timeline sections (inline permission/question, error, retry
     /// button) — only the live card should carry them. `state_override` forces
@@ -4970,28 +5013,7 @@ impl StreamAccumulator {
         // #569): per body, never per accumulator — a gap split across cards
         // must not read as delivered.
         let gap = self.gap_coverage(end);
-        // The header shows the Turn's running tool even when THIS slice has no
-        // panel for it (a split continuation after `sleep 30` started): pass
-        // the accumulator's global selection as the builder's override. The
-        // state is cloned for the builder so the tail below can keep reading
-        // the EFFECTIVE state through `omitted_live_seeded` after the move.
-        let mut builder = CardBuilder::new()
-            .with_state(state.clone())
-            .with_progress(self.header_progress())
-            .with_fenced_markdown(self.card_fallback.fenced())
-            .with_header_running_tool_view(self.running_tool());
-
-        // The card is a reply to the user's message, so the session/thread name
-        // goes in the subtitle and the question is NOT echoed again. The date
-        // anchor is the turn's SERVER time (#183 follow-up) — never cola's —
-        // so it can't disagree with the panels and stays stable across flushes.
-        builder = builder.with_subtitle(&self.title);
-        if let Some(date) = self
-            .turn_anchor()
-            .and_then(|anchor| crate::feishu::card::fmt_local_date(anchor.created_ms))
-        {
-            builder = builder.with_date(&date);
-        }
+        let mut builder = self.base_card_builder(state.clone());
 
         // Render text, reasoning, tool panels and receipts in the timeline's
         // key order (interleaved), like OpenChamber shows the parts. Text is
@@ -5064,6 +5086,13 @@ impl StreamAccumulator {
                         pending.clear();
                     }
                     builder = builder.with_text(line);
+                }
+                TimelineKind::SkillFold(fold) => {
+                    if !pending.is_empty() {
+                        builder = builder.with_text(&pending);
+                        pending.clear();
+                    }
+                    builder = builder.with_skill_fold(fold, Some(&format!("loaded_skill_{}", item.seq())));
                 }
                 // The External Message's own block (ADR-0028): its own element,
                 // never merged into the reply's text run, and quoted so the

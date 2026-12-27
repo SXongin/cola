@@ -730,7 +730,7 @@ pub fn build_think_card(
 /// How many characters a skill row's button label shows before clipping. A
 /// button is a single line, so a long frontmatter description is clipped with a
 /// "…" rather than bloating the card; the skill's `name` always leads. The
-/// loaded-skill receipt reuses it to bound each `name` (spec #652, ticket
+/// loaded-skill fold reuses it to bound the title's `name` (spec #652, ticket
 /// #655; #1272).
 pub(crate) const SKILL_ROW_LABEL_CHARS: usize = 60;
 

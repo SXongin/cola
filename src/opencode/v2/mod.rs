@@ -1563,7 +1563,7 @@ impl V2Strategy {
             // array (the server's `PromptInput.SkillAttachment`, `{ id,
             // mention? }`), which the server resolves and injects
             // deterministically. Only the id rides the wire; `name` is a
-            // neutral-view fact (V1's text fallback, the loaded-skill receipt).
+            // neutral-view fact (V1's text fallback, the loaded-skill fold).
             body["skills"] = serde_json::Value::Array(
                 skills
                     .iter()

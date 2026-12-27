@@ -58,7 +58,7 @@ fn prompt_context(thread_key: ThreadKey, text: &str) -> PromptContext {
         cola_message_id: Some("msg_cola_anchor".into()),
         files: Vec::new(),
         skills: Vec::new(),
-        skill_notices: Vec::new(),
+        skill_display: crate::feishu::card::skill::SkillDisplay::default(),
         advisory_live: false,
     }
 }

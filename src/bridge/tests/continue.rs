@@ -56,7 +56,7 @@ fn context(session_id: &str, text: &str, cola_message_id: Option<&str>) -> Promp
         cola_message_id: cola_message_id.map(str::to_string),
         files: Vec::new(),
         skills: Vec::new(),
-        skill_notices: Vec::new(),
+        skill_display: crate::feishu::card::skill::SkillDisplay::default(),
         advisory_live: false,
     }
 }

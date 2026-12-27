@@ -7,6 +7,7 @@ use super::ledger::{
     task_ledger_text, task_ledger_title,
 };
 use super::sanitize::CardMarkdown;
+use super::skill::LoadedSkillFold;
 use super::tool_render::{
     TodoPanel, ToolPanel, file_image_elements, todo_panel_element, tool_display_name, tool_panel_element,
 };
@@ -345,6 +346,15 @@ impl CardBuilder {
             self.body
                 .push(collapsible_panel(&title, &content, Some(TASK_LEDGER_ELEMENT_ID)));
         }
+        self
+    }
+
+    /// One loaded-skill fold (#1272): a folded `🧩 已加载技能：<name>` panel
+    /// whose body is the skill's own markdown, clipped under the skill fold
+    /// budget. `element_id` keeps the reader's fold state across re-renders.
+    pub(crate) fn with_skill_fold(mut self, fold: &LoadedSkillFold, element_id: Option<&str>) -> Self {
+        let body = self.markdown.element(&fold.body);
+        self.body.push(collapsible_panel(&fold.title, &body, element_id));
         self
     }
 
