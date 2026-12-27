@@ -2188,9 +2188,8 @@ pub(super) fn delegation_input(input: &serde_json::Value) -> String {
 /// through unchanged.
 ///
 /// The body is authored **Markdown**, not literal tool output, so it uses
-/// [`BodyStyle::Markdown`]: its headings and lists render the way the
-/// loaded-skill fold renders them (`skill.rs`), and the heading rule that keeps
-/// a script comment literal never turns the skill into source (#1068).
+/// [`BodyStyle::Markdown`], and the heading rule that keeps a script comment
+/// literal never turns the skill into source (#1068).
 pub(super) fn skill_output(output: &str) -> (Option<String>, BodyStyle, String) {
     if output.starts_with("<skill_content ")
         && let Some(body) = parse_skill_envelope(output)
@@ -2400,9 +2399,7 @@ fn parse_subagent_envelope(output: &str) -> Option<String> {
 /// Strip a `skill` tool's XML envelope: `<skill_content name=…>` around the
 /// skill's own markdown, dropping the sampled `<skill_files>` inventory (a
 /// file list the reader can't use). `None` when the wrapper isn't there, so the
-/// caller shows the output unchanged. Shared with the loaded-skill fold (spec
-/// #652, ticket #655), which unwraps the same envelope from a user message's
-/// attached skill.
+/// caller shows the output unchanged.
 pub(super) fn parse_skill_envelope(output: &str) -> Option<String> {
     let mut body = String::new();
     let mut in_files = false;
@@ -5825,8 +5822,7 @@ boom
     /// shows the skill's instructions alone (the sampled `<skill_files>` list is
     /// a file inventory the reader can't use). The body is authored **Markdown**,
     /// not literal tool output, so its headings render instead of tripping the
-    /// heading fence (#1068) — the same treatment `skill.rs` gives the
-    /// loaded-skill fold.
+    /// heading fence (#1068).
     #[test]
     fn skill_output_strips_the_envelope_and_file_list() {
         let raw = "\

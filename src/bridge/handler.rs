@@ -251,6 +251,7 @@ fn fresh_prompt_context(
     is_group: bool,
     files: Vec<crate::backend::types::PromptFile>,
     skills: Vec<PromptSkill>,
+    skill_notices: Vec<String>,
 ) -> PromptContext {
     PromptContext {
         session_id,
@@ -265,6 +266,7 @@ fn fresh_prompt_context(
         cola_message_id: None,
         files,
         skills,
+        skill_notices,
         advisory_live: false,
     }
 }
@@ -1545,10 +1547,10 @@ pub(crate) async fn card_before(
     tokio::time::timeout_at(deadline, build).await.ok()
 }
 
-/// The whole `⚠️ 未找到技能：…` line's clip. The line is passed into the picker
-/// card and the dedicated loaded-skill card OUTSIDE the fold budget, so a
-/// dispatch naming many or very long unknown ids must still be bounded well
-/// under Feishu's 30 KB card limit (AGENTS.md pitfall `card-budgets`).
+/// The whole `⚠️ 未找到技能：…` line's clip, shared by the picker card and the
+/// Turn card's receipt, so a dispatch naming many or very long unknown ids
+/// stays bounded well under Feishu's 30 KB card limit (AGENTS.md pitfall
+/// `card-budgets`).
 const UNKNOWN_IDS_LINE_CHARS: usize = 500;
 
 /// Resolve one Skill Token id against the read skill list (spec #662). The
@@ -1568,11 +1570,10 @@ fn resolve_skill<'a>(skills: &'a [SkillInfo], id: &str) -> Option<&'a SkillInfo>
 }
 
 /// The `⚠️ 未找到技能：<id>、…` line a `/skill` dispatch with unresolvable ids
-/// shows — on the picker card when NOTHING resolved, and on the dedicated
-/// loaded-skill card when some did (Q19). `None` when every typed id resolved
-/// (the bare `/skill` case included). Bounded here (each id and the whole line)
-/// because the card renderers do not budget this leading line; each id reuses
-/// the picker's own row-label clip so the two cannot drift.
+/// shows — on the picker card when NOTHING resolved, and on the Turn card as a
+/// receipt when some did (Q19). `None` when every typed id resolved (the bare
+/// `/skill` case included). Bounded here (each id and the whole line); each id
+/// reuses the picker's own row-label clip so the two cannot drift.
 fn unknown_skill_error(unknown: &[String]) -> Option<String> {
     if unknown.is_empty() {
         return None;
@@ -2129,7 +2130,10 @@ impl App {
                     omitted: msg.omitted,
                     requester_open_id: None,
                 };
-                if let Err(e) = self.handle_prompt(thread_key, forward, kind, Vec::new()).await {
+                if let Err(e) = self
+                    .handle_prompt(thread_key, forward, kind, Vec::new(), Vec::new())
+                    .await
+                {
                     tracing::error!("Prompt: {}", e);
                 }
                 return;
@@ -2159,7 +2163,10 @@ impl App {
             }
             return;
         }
-        if let Err(e) = self.handle_prompt(thread_key, msg, kind, Vec::new()).await {
+        if let Err(e) = self
+            .handle_prompt(thread_key, msg, kind, Vec::new(), Vec::new())
+            .await
+        {
             tracing::error!("Prompt: {}", e);
         }
     }
@@ -2174,14 +2181,13 @@ impl App {
     /// id, first-occurrence order preserved. The read is generation-neutral, so
     /// the invocation behaves identically on V1 and V2.
     ///
-    /// A resolved dispatch also replies the dedicated loaded-skill card under
-    /// the user's message ([`crate::feishu::card::command::send_loaded_skill_card`]),
-    /// one `🧩 已加载技能：<name>` fold per distinct skill — the ONLY place a
-    /// skill fold renders (the live Turn card, the Session Card tail and the
-    /// External Message preview are text-only; ADR-0077's acceptance
-    /// reversal). A dispatch that resolves SOME ids but not others still
-    /// submits the resolved ones and leads the card with a `⚠️ 未找到技能：…`
-    /// line naming the rest, so nothing is dropped silently (Q19).
+    /// A resolved dispatch folds its feedback into this turn's reply card as
+    /// receipt lines: `🧩 已加载技能：<name>、…` naming the distinct loaded
+    /// skills, preceded by `⚠️ 未找到技能：…` when SOME ids did not resolve
+    /// (Q19: partial submit, unknowns named, nothing dropped silently). No
+    /// separate loaded-skill card is sent and no skill body renders on the card
+    /// — the V2 `skills` attachment (or V1's `skill`-tool instruction) already
+    /// carries the content (ADR-0077's 2026-12-27 amendment).
     ///
     /// A dispatch that resolves NO id branches on the source
     /// ([`command::SkillInvocation::picker_on_empty`]): `/skill` — the list-entry
@@ -2228,16 +2234,14 @@ impl App {
             .list_skills((!directory.is_empty()).then_some(directory.as_str()))
             .await;
         // The distinct resolved skills, in first-occurrence order: ONE
-        // collection holds both the prompt attachment and the dedicated
-        // loaded-skill card's folds (spec #652, ticket #655), so the two views
-        // cannot get out of sync. The card folds need the neutral `SkillInfo`
-        // (for the list read's own `content`); the prompt skills are derived
-        // from it at submit time.
+        // collection holds both the prompt attachment and the receipt line's
+        // names (spec #652, ticket #655; #1272), so the two views cannot get
+        // out of sync. The prompt skills are derived from it at submit time.
         let mut selected: Vec<SkillInfo> = Vec::new();
         let mut unknown: Vec<String> = Vec::new();
         // Dedupe by id, preserving first-occurrence order: the server also
         // dedupes injection within one prompt, but cola must not attach (or
-        // fold) the same skill twice for `/skill a /skill a`.
+        // name in the receipt) the same skill twice for `/skill a /skill a`.
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for id in &ids {
             // Exact id first, then an unambiguous case-insensitive fallback —
@@ -2254,11 +2258,10 @@ impl App {
             }
         }
         // The unknown-id error line, shared by the two card paths: a bare
-        // `/skill` supplies none, a dispatch with unresolvable ids leads with
-        // one — on the picker when NOTHING resolved, and on the dedicated
-        // loaded-skill card when SOME did (Q19: partial submit, the unknowns
-        // surfaced, nothing dropped silently). Bounded; see
-        // [`unknown_skill_error`].
+        // `/skill` supplies none, a dispatch with unresolvable ids names them
+        // — on the picker when NOTHING resolved, and as a receipt line on the
+        // Turn card when SOME did (Q19: partial submit, the unknowns surfaced,
+        // nothing dropped silently). Bounded; see [`unknown_skill_error`].
         let unknown_error = unknown_skill_error(&unknown);
         // No id resolved.
         if selected.is_empty() {
@@ -2281,25 +2284,24 @@ impl App {
             // ordinary prose (`#644`, a heading), so the message is just a plain
             // prompt — no card, no attachment. The whole text is submitted
             // verbatim, which is where those tokens already live.
-            if let Err(e) = self.handle_prompt(thread_key, msg, kind, Vec::new()).await {
+            if let Err(e) = self
+                .handle_prompt(thread_key, msg, kind, Vec::new(), Vec::new())
+                .await
+            {
                 tracing::error!("Prompt: {}", e);
             }
             return;
         }
-        // A mixed dispatch submits the ids that resolved AND names the unknown
-        // ones on the dedicated loaded-skill card (Q19). The card replies under
-        // the user's message — the same feedback for a typed command and a
-        // picker-row tap. A failed card is logged (and degrades to text inside
-        // the helper); it never blocks the submit, which is the command's point.
-        if let Err(e) = crate::feishu::card::command::send_loaded_skill_card(
-            &handles,
-            &msg.message_id,
-            &selected,
-            unknown_error.as_deref(),
-        )
-        .await
-        {
-            tracing::warn!("loaded-skill card: {e}");
+        // The receipt lines that open this turn's reply card: the unknown-id
+        // warning first (matching the picker's lead), then the loaded-skill
+        // confirmation. A mixed dispatch submits the ids that resolved and
+        // names the rest, so nothing is dropped silently (Q19).
+        let mut notices = Vec::new();
+        if let Some(error) = unknown_error.as_deref() {
+            notices.push(error.to_string());
+        }
+        if let Some(line) = crate::feishu::card::skill::loaded_skills_line(&selected) {
+            notices.push(line);
         }
         // The prompt attachment derived from the one selected collection.
         let resolved: Vec<PromptSkill> = selected
@@ -2309,7 +2311,7 @@ impl App {
                 name: skill.name.clone(),
             })
             .collect();
-        if let Err(e) = self.handle_prompt(thread_key, msg, kind, resolved).await {
+        if let Err(e) = self.handle_prompt(thread_key, msg, kind, resolved, notices).await {
             tracing::error!("Prompt: {}", e);
         }
     }
@@ -2533,8 +2535,9 @@ impl App {
         msg: crate::bridge::IncomingMessage,
         kind: ConversationKind,
         skills: Vec<PromptSkill>,
+        notices: Vec<String>,
     ) -> crate::error::Result<()> {
-        self.submit_prompt(thread_key, msg, kind, skills)
+        self.submit_prompt(thread_key, msg, kind, skills, notices)
             .await
             .map(|_| ())
     }
@@ -2551,6 +2554,7 @@ impl App {
         msg: crate::bridge::IncomingMessage,
         kind: ConversationKind,
         skills: Vec<PromptSkill>,
+        notices: Vec<String>,
     ) -> crate::error::Result<Option<PromptSubmission>> {
         let crate::bridge::IncomingMessage {
             message_id,
@@ -2728,6 +2732,7 @@ impl App {
                 is_group,
                 attachments,
                 skills,
+                notices,
             ),
         };
         match self.route_prompt(&message.context.session_id).await {
@@ -2819,6 +2824,7 @@ impl App {
         let PromptContext {
             session_id,
             message_id,
+            skill_notices,
             ..
         } = &message.context;
         // Hold the submission gate across the merge (ADR-0128). The restart's
@@ -2886,7 +2892,8 @@ impl App {
         // only the content that arrives after it) and becomes the tracked live
         // card. There is NO separate acknowledgement message.
         Ok(Some(
-            self.finish_supplement(session_id, message_id, submitted).await,
+            self.finish_supplement(session_id, message_id, submitted, skill_notices.clone())
+                .await,
         ))
     }
 
@@ -2948,6 +2955,7 @@ impl App {
     ) -> crate::error::Result<Option<PromptSubmission>> {
         let session_id = message.context.session_id.clone();
         let message_id = message.context.message_id.clone();
+        let skill_notices = message.context.skill_notices.clone();
         let waits = self.waits_handle();
         let mut pending = Some(message);
         let mut last_merge: Option<std::time::Instant> = None;
@@ -3005,7 +3013,10 @@ impl App {
                         // The retry is this message's first submission: record
                         // its id on the Turn Record before the split (ADR-0127).
                         self.note_absorbed_supplement(&session_id, cola_msg_id).await;
-                        return Ok(Some(self.finish_supplement(&session_id, &message_id, true).await));
+                        return Ok(Some(
+                            self.finish_supplement(&session_id, &message_id, true, skill_notices.clone())
+                                .await,
+                        ));
                     }
                     SteerAnswer::Refused => {}
                     SteerAnswer::Unconfirmed => {
@@ -3013,7 +3024,8 @@ impl App {
                         // joins the Turn Record exactly as on the primary path.
                         self.note_absorbed_supplement(&session_id, cola_msg_id).await;
                         return Ok(Some(
-                            self.finish_supplement(&session_id, &message_id, false).await,
+                            self.finish_supplement(&session_id, &message_id, false, skill_notices.clone())
+                                .await,
                         ));
                     }
                 }
@@ -3048,6 +3060,7 @@ impl App {
         session_id: &str,
         message_id: &str,
         submitted: bool,
+        skill_notices: Vec<String>,
     ) -> PromptSubmission {
         let owned_by_writer = !submitted && {
             let ownership = crate::bridge::turn::CardOwnership::read(
@@ -3072,6 +3085,7 @@ impl App {
                 session_id,
                 message_id,
                 crate::bridge::turn::SplitKind::Supplement,
+                &skill_notices,
             )
             .await
         } else {
@@ -3085,6 +3099,7 @@ impl App {
                     session_id,
                     message_id,
                     crate::bridge::turn::SplitKind::SupplementFailed,
+                    &skill_notices,
                 )
                 .await
         };
@@ -3092,16 +3107,22 @@ impl App {
             // A merged message with no card to continue on (the card ended in
             // the window) and a failed steer without a writer both end here;
             // the copy must not claim a delivery that did not happen
-            // (ADR-0092).
+            // (ADR-0092). A skill dispatch's receipt lines ride the notice so
+            // the resolved skills / unknown ids are not lost with the card.
             let copy = if submitted {
                 SUPPLEMENT_UNCONTINUABLE_NOTICE
             } else {
                 SUPPLEMENT_UNCONFIRMED_NOTICE
             };
+            let text = if skill_notices.is_empty() {
+                copy.to_string()
+            } else {
+                format!("{copy}\n{}", skill_notices.join("\n"))
+            };
             tracing::info!(
                 "supplement: no continuation for session {session_id} (submitted={submitted}); reporting it"
             );
-            let _ = self.feishu.reply_text(message_id, copy).await;
+            let _ = self.feishu.reply_text(message_id, &text).await;
         }
         // The message merged into the live Execution: the claim's job is done —
         // once the prompt is visible in the transcript, the Sync's own staleness
@@ -5002,7 +5023,10 @@ impl App {
             omitted: Vec::new(),
             requester_open_id: request.requester_open_id.clone(),
         };
-        let notice = match self.submit_prompt(thread_key, msg, kind, Vec::new()).await {
+        let notice = match self
+            .submit_prompt(thread_key, msg, kind, Vec::new(), Vec::new())
+            .await
+        {
             Ok(Some(PromptSubmission::NewTurn)) => {
                 guard.submitted();
                 "🤖 已作为新的对话提交给 AI（回答会出现在新的卡片上）。"

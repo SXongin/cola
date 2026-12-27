@@ -778,7 +778,7 @@ impl GenerationStrategy for V1Strategy {
 /// One registered skill (`Skill.Info`) — V1's shape (spec #652, tickets
 /// #656/#655). There is no id: the name is the identity, so it becomes the
 /// neutral `id` too. `location` is ignored; `content` is the skill's own
-/// markdown, the dedicated loaded-skill card's fold body.
+/// markdown as the list route reports it.
 #[derive(Debug, serde::Deserialize)]
 struct WireSkill {
     name: String,

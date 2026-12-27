@@ -1674,8 +1674,11 @@ async fn push_queued_receipts(cards: &CardsHandle, session_id: &str) {
         }
         let kind = card.pending_split[i].kind;
         let line = card.pending_split[i].line.clone();
-        card.acc
-            .push_receipt_at(line.as_ref().map(|line| line.at), kind.receipt());
+        let key = line.as_ref().map(|line| line.at);
+        card.acc.push_receipt_at(key, kind.receipt());
+        for notice in card.pending_split[i].notices.clone() {
+            card.acc.push_receipt_at(key, &notice);
+        }
         if kind == SplitKind::Residual {
             // The neutral residual floor fires at most once per request (spec
             // #602, ticket #606): mark the chain the moment its receipt is

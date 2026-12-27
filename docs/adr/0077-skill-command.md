@@ -11,6 +11,11 @@
 > a keyword search over the skill's id/name/description plus a pager, the shape
 > ADR-0052 gave `/switch`, `/dir` and `/sub`. It no longer splits a long
 > catalog across several card messages.
+>
+> **Amended 2026-12-27 (#1272)**: a resolved dispatch no longer replies a
+> dedicated loaded-skill card; the loaded skills appear as a receipt line at the
+> head of this Turn's reply card (or the Supplement continuation card), without
+> rendering the skill body. See the Amendment at the end.
 
 Feishu gets its own way to load an OpenCode **skill**: the slash command
 `/skill <id>`, repeated once per skill, with the whole message text kept as the
@@ -276,3 +281,30 @@ resolves nothing, the `⚠️ 未找到技能：…` line when SOME ids resolve,
 the loaded-skill card, and the accepted permission gap.
 
 Related: #662, #652.
+
+## Amendment (2026-12-27, #1272): the loaded-skill feedback is a receipt line on the Turn card
+
+The dedicated loaded-skill card (acceptance reversal, 2026-10-10) is
+superseded. A resolved dispatch — typed or picker-row tap — no longer replies a
+separate card: it opens this **Turn**'s reply card with a receipt line
+`🧩 已加载技能：<name>、…` naming the **distinct** loaded skills in
+first-occurrence order, in the same position and shape as `📨 已收到补充` on a
+supplement continuation. When the message merges as a **Supplement**, the
+continuation card carries the receipt line after `📨 已收到补充`; a mixed
+dispatch prepends `⚠️ 未找到技能：…`, naming the unknown ids so nothing is
+dropped silently. Each name is clipped to the picker's row-label budget and the
+whole line is bounded, but **no skill body is rendered on the card**: V2's
+structured `skills` attachment (or V1's `skill`-tool instruction) already
+carries the content, and repeating 3,000-character bodies in every live PATCH
+would bloat the card and duplicate the prompt. The old `🧩 已加载技能：<name>`
+collapsible fold, its 24 KB aggregate budget, its per-fold/overflow summaries
+and its degraded text fallback are removed. The `#<id>` all-unresolved
+plain-prompt path and `/skill` picker behavior (including picker-row reply
+targeting) are unchanged.
+
+Considered and rejected: a single or per-skill fold on the Turn card (repeated
+body bytes in every PATCH, near Feishu's size/rate limits, and content
+duplicating prompt injection). Revisit only if a real client needs the body
+visible on the Feishu card.
+
+Related: #1272, #1263, #660.

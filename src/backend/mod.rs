@@ -58,7 +58,7 @@ use types::{
 /// own space — V2's `Skill.ID`, the only field its structured prompt `skills`
 /// request carries — while `name` is the human-facing name. V1 has neither the
 /// field nor a skill prompt part, so its strategy folds `name` into the prompt
-/// text; the loaded-skill fold renders `name` too.
+/// text; the loaded-skill receipt names it on the Turn card too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptSkill {
     pub id: String,
@@ -73,9 +73,8 @@ pub struct PromptSkill {
 /// `name` (V1 keys skills by name and its `skill` tool loads by name). `name`
 /// is the human-facing name; `description` is the frontmatter description when
 /// the skill declares one. `content` is the skill's own markdown as the list
-/// route reports it — the body the dedicated loaded-skill card's fold shows
-/// (raw, with no `<skill_content>` envelope to unwrap) — and `None` when the
-/// route carried none. The read is deliberately unfiltered: a hidden
+/// route reports it (raw, with no `<skill_content>` envelope to unwrap), and
+/// `None` when the route carried none. The read is deliberately unfiltered: a hidden
 /// (`disable-model-invocation`) or description-less skill is listed too, since
 /// the whole point of the picker is to reach exactly the skills the model never
 /// advertises.

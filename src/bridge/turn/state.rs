@@ -702,6 +702,9 @@ pub(super) struct PendingSplit {
     pub(super) reply_to: String,
     pub(super) kind: super::SplitKind,
     pub(super) receipt_pushed: bool,
+    /// Extra receipt lines the continuation opens with after the cause's own
+    /// receipt (a skill dispatch's loaded-skill / unknown-id lines, #1272).
+    pub(super) notices: Vec<String>,
     /// The timeline key the receipt takes when it must sort at a SERVER time: a
     /// Wake continuation's 承接 line precedes work whose server times are already
     /// past (ADR-0059). `None` keeps the resolution-moment key.
@@ -1236,6 +1239,9 @@ pub(super) struct StreamAccumulator {
     /// The skills this turn loaded into the prompt (spec #652), so a retry
     /// re-submits the prompt with them.
     skills: Vec<PromptSkill>,
+    /// The skill receipt lines the original card carried (#1272), repeated on
+    /// the Unreceived resubmit's card.
+    skill_notices: Vec<String>,
     /// Whether this card's terminal recovery action or its waiting-card cleanup
     /// has been claimed. The claim is checked and set under the cards lock, so
     /// exactly one click runs the action; the cleanup's pipeline releases it
@@ -1379,6 +1385,26 @@ pub(super) fn file_content_hash(content: &FileContent, bytes: &[u8]) -> u64 {
     // so the File Viewer's whole-bytes lane (ADR-0083 §5) hashes a content the
     // same way and cannot collide with the transcript path's key space.
     crate::bridge::handles::content_identity_hash(&content.mime, &content.name, bytes)
+}
+
+/// The Loading card a fresh attempt replies: its subtitle plus any opening
+/// receipt lines (the merge opening and a skill dispatch's receipts) before the
+/// first render flush re-renders the same lines from the accumulator.
+pub(super) fn loading_card(
+    subtitle: &str,
+    advisory_live: bool,
+    skill_notices: &[String],
+) -> serde_json::Value {
+    let mut loading = CardBuilder::new()
+        .with_state(CardState::Loading)
+        .with_subtitle(subtitle);
+    if advisory_live {
+        loading = loading.with_text(super::MERGE_OPENING);
+    }
+    for line in skill_notices {
+        loading = loading.with_text(line);
+    }
+    loading.build()
 }
 
 impl StreamAccumulator {
@@ -1911,6 +1937,17 @@ impl StreamAccumulator {
     /// [`Self::set_prompt`]).
     pub(super) fn set_skills(&mut self, skills: &[PromptSkill]) {
         self.skills = skills.to_vec();
+    }
+
+    pub(super) fn skill_notices(&self) -> &[String] {
+        &self.skill_notices
+    }
+
+    pub(super) fn set_skill_notices(&mut self, notices: &[String]) {
+        self.skill_notices = notices.to_vec();
+        for line in notices {
+            self.push_receipt_at(Some(0), line);
+        }
     }
 
     /// The `msg_cola_…` id this turn's user message carries (ADR-0026), if
@@ -2485,6 +2522,7 @@ impl StreamAccumulator {
         self.prompt = None;
         // No question to re-ask, so no attachment to re-attach either.
         self.skills = Vec::new();
+        self.skill_notices = Vec::new();
         self.release_recovery_claim();
         self.mark_wake_continuation();
         self.card_fallback = CardFallback::None;

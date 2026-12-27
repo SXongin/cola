@@ -7029,18 +7029,18 @@ Index: /x/src/main.rs
         );
     }
 
-    /// The live Turn card does NOT render a skill fold (spec #652, ticket #655,
-    /// acceptance reversal): a `/skill` turn's card carries its text/reasoning/
-    /// tool panels only — the loaded-skill fold lives on the dedicated small
-    /// card, never here.
+    /// A skill attachment renders no fold on the live Turn card (#1272): the
+    /// skill content rides the prompt's structured attachment, and the card
+    /// carries only the receipt line the Turn pushed at its head.
     #[test]
-    fn a_skill_turn_renders_no_fold_on_the_live_card() {
+    fn a_skill_turn_renders_only_its_receipt_not_a_fold() {
         let mut acc = StreamAccumulator::new("test");
         acc.set_cola_message_id("msg_cola_1");
         acc.set_skills(&[crate::backend::PromptSkill {
             id: "implement-spec".into(),
             name: "Implement Spec".into(),
         }]);
+        acc.push_receipt_at(Some(0), "🧩 已加载技能：Implement Spec");
         let transcript = SessionTranscript::new(vec![
             typed_message(
                 "msg_cola_1",
@@ -7052,9 +7052,12 @@ Index: /x/src/main.rs
         ]);
 
         assert!(render_new_turn_parts(&mut acc, &transcript));
+        let card = acc.build_card();
+        let text = card.to_string();
+        assert!(text.contains("🧩 已加载技能：Implement Spec"), "{text}");
         assert!(
-            !acc.build_card().to_string().contains("已加载技能"),
-            "the live Turn card must not carry the skill fold"
+            !text.contains("collapsible_panel"),
+            "the live Turn card must not carry a skill fold: {card}"
         );
     }
 

@@ -33,7 +33,7 @@ pub(crate) mod vocab;
 /// carry the Chat/Topic's `chat_type` and the original user message
 /// `reply_message_id`, so a tap reconstructs the
 /// [`ConversationKind`](crate::config::ConversationKind) and replies the
-/// loaded-skill card under that message — and the list cards' search/pager
+/// Turn card under that message — and the list cards' search/pager
 /// controls, which carry the same pair through a rebuild. Every other caller
 /// passes an empty slice.
 pub(crate) fn with_callback_field(

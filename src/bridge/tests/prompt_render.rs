@@ -458,6 +458,7 @@ async fn transcript_recorded_failure_renders_error_card() {
         cola_message_id: Some("msg_cola_failed".into()),
         files: Vec::new(),
         skills: Vec::new(),
+        skill_notices: Vec::new(),
         advisory_live: false,
     };
     crate::bridge::turn::Turn::run(&app.turn_handles(), context)
@@ -535,6 +536,7 @@ async fn transcript_recovered_step_finishes_done() {
         cola_message_id: Some("msg_cola_recovered".into()),
         files: Vec::new(),
         skills: Vec::new(),
+        skill_notices: Vec::new(),
         advisory_live: false,
     };
     crate::bridge::turn::Turn::run(&app.turn_handles(), context)

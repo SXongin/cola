@@ -86,6 +86,7 @@ pub(crate) fn ctx(session_id: &str, text: &str) -> PromptContext {
         cola_message_id: Some("msg_cola_anchor".into()),
         files: Vec::new(),
         skills: Vec::new(),
+        skill_notices: Vec::new(),
         advisory_live: false,
     }
 }
