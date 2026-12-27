@@ -89,6 +89,18 @@ pub(crate) async fn open_topic(
     fallback_root: &str,
     opening: TopicOpening,
 ) -> Result<OpenedTopic, OpenTopicError> {
+    // A fresh topic declares a Pending Session; a restart/switch claim freezes
+    // those declarations. Refuse before the cover/seed side effects so no
+    // topic is opened around a pending that cannot be persisted.
+    if matches!(&opening, TopicOpening::Fresh { .. })
+        && handles
+            .flow
+            .waits
+            .restart_in_progress
+            .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(BridgeError::PendingFrozen.into());
+    }
     let span_session = match &opening {
         TopicOpening::Fresh { .. } => None,
         TopicOpening::Adopt { info } => Some(info.id.as_str()),

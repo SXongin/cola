@@ -90,6 +90,39 @@ impl RestartAction for ScriptedRestart {
     }
 }
 
+/// A restart hook that parks inside `restart` until the test releases it, so a
+/// regression test can interleave commands after the switch cleared Pending
+/// Sessions but while the claim still holds the restart.
+struct GatedRestart {
+    calls: Arc<AtomicUsize>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl GatedRestart {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Arc::new(AtomicUsize::new(0)),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl RestartAction for GatedRestart {
+    async fn restart(&self, _flow: &crate::bridge::handles::FlowHandles) -> std::io::Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+}
+
 fn services(
     restart: Arc<dyn RestartAction>,
     probe: impl Fn(&str) -> Option<Arc<dyn Backend>> + Send + Sync + 'static,
@@ -2364,6 +2397,124 @@ async fn switch_and_restart_runtime_share_the_claim_both_directions() {
     assert_eq!(blocking.calls.load(Ordering::SeqCst), 1);
 }
 
+/// Pending-declaring commands arriving after the switch cleared Pending
+/// Sessions but before its restart is requested are refused; the persisted
+/// session-mapping file never regains a Pending Session.
+#[tokio::test]
+async fn pending_declarations_between_clear_and_restart_are_refused() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let expected = content.replace("default_client = \"ada\"", "default_client = \"bob\"");
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (entered, release) = env.platform.pause("reply_text", "msg_client_window");
+    let app = Arc::clone(&env.app);
+    let switch_task = tokio::spawn(async move {
+        send_command(&app, "/client bob", "msg_client_window").await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("the switch reached its progress reply after clearing pendings");
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+    assert_eq!(restart.calls(), 0, "the restart is still after the paused reply");
+
+    for (index, text) in [
+        "/new".to_string(),
+        format!("/dir {}", dir.path().display()),
+        format!("/topic {}", dir.path().display()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        send_command(&env.app, text, &format!("msg_frozen_{index}")).await;
+    }
+
+    let texts = replied_texts(&env.platform).await;
+    let refusals = texts
+        .iter()
+        .filter(|text| text.contains("暂不能声明新的待建会话"))
+        .count();
+    assert_eq!(refusals, 3, "every pending declaration is refused: {texts:?}");
+    assert!(
+        saved_store(&env.sessions_path)["pending"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "the persisted session-mapping file contains no Pending Session"
+    );
+    assert_eq!(restart.calls(), 0);
+
+    release.notify_one();
+    switch_task.await.unwrap();
+    assert_eq!(restart.calls(), 1);
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+}
+
+/// A pending declaration already in flight when the switch clears Pending
+/// Sessions is refused at its declaration commit while the restart claim is
+/// held, so it cannot persist a Pending Session after the clear.
+#[tokio::test]
+async fn in_flight_topic_declaration_is_refused_after_switch_clear() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let expected = content.replace("default_client = \"ada\"", "default_client = \"bob\"");
+    let restart = GatedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (entered, release) = env.platform.pause("send", "chat_1");
+    let topic_app = Arc::clone(&env.app);
+    let topic_text = format!("/topic {}", dir.path().display());
+    let topic_task = tokio::spawn(async move {
+        send_command(&topic_app, &topic_text, "msg_topic_in_flight").await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("the topic command reached its cover send before declaring the pending");
+
+    let switch_app = Arc::clone(&env.app);
+    let switch_task = tokio::spawn(async move {
+        send_command(&switch_app, "/client bob", "msg_client_restart_hook").await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), restart.entered.notified())
+        .await
+        .expect("the switch reached its restart hook after clearing pendings");
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), expected);
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+
+    release.notify_one();
+    topic_task.await.unwrap();
+
+    let texts = replied_texts(&env.platform).await;
+    assert!(
+        texts.iter().any(|text| text.contains("暂不能声明新的待建会话")),
+        "the in-flight declaration is refused after the clear: {texts:?}"
+    );
+    assert!(
+        saved_store(&env.sessions_path)["pending"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "the persisted session-mapping file contains no Pending Session"
+    );
+
+    restart.release.notify_one();
+    switch_task.await.unwrap();
+    assert_eq!(restart.calls(), 1);
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+}
+
 /// An unsettled submission forces confirmation instead of reading as idle.
 #[tokio::test(start_paused = true)]
 async fn unsettled_submission_forces_confirmation() {
@@ -3024,9 +3175,10 @@ async fn selector_busy_done_replay_resurfaces_confirmation_when_patch_fails() {
 }
 
 /// A config with ~100 clients paginates the selector card within the card
-/// byte/component budgets; the command posts page 1 and its pager rebuilds page
-/// 2, so every client remains reachable.
-#[tokio::test]
+/// byte/component budgets; the command posts page 1 and its pager acks
+/// immediately before rebuilding and patching page 2, so every client remains
+/// reachable.
+#[tokio::test(start_paused = true)]
 async fn bare_client_with_many_clients_paginates_within_card_budget() {
     let _wd = test_work_dir();
     let mut clients = String::new();
@@ -3067,13 +3219,25 @@ async fn bare_client_with_many_clients_paginates_within_card_budget() {
     );
 
     let next = selector_page_value(&first, 2);
-    let page_two = env
+    let ack = env
         .app
         .host_action_on_message(next, "om_selector_many")
         .await
         .expect("next-page click is answered")
         .card
-        .expect("pager ack replaces the selector card");
+        .expect("pager click acks immediately");
+    let ack_text = card_text(&ack);
+    assert!(
+        ack_text.contains("正在加载第 2 页"),
+        "the pager ack does not build the page before answering: {ack_text}"
+    );
+    assert!(card_buttons(&ack).is_empty(), "the loading ack is buttonless");
+    wait_for_patch_text(&env.platform, "om_selector_many", "第 2/").await;
+    let page_two = patches_to(&env.platform, "om_selector_many")
+        .await
+        .last()
+        .cloned()
+        .expect("the rebuilt second page is patched");
     assert!(
         page_two.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
         "second page exceeds the JSON budget: {}",
@@ -3119,6 +3283,79 @@ async fn bare_client_with_many_clients_paginates_within_card_budget() {
         "every configured non-current client is represented"
     );
     assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(restart.calls(), 0);
+}
+
+/// A pager callback on a config with thousands of clients acks within the
+/// callback budget without reading or rendering the config; the page rebuild
+/// runs off the callback and its bounded page lands.
+#[tokio::test(start_paused = true)]
+async fn pager_callback_with_thousands_of_clients_acks_within_budget_and_page_lands() {
+    let _wd = test_work_dir();
+    let mut clients = String::new();
+    for index in 0..2000 {
+        clients.push_str(&format!("[clients.client_{index:04}]\nkind = \"opencode\"\n\n"));
+    }
+    let content = config_text(None, &clients);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+
+    send_command(&env.app, "/client", "msg_selector_thousands").await;
+    let first = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    assert!(
+        card_text(&first).contains("共 2001 个 Agent Client"),
+        "{}",
+        card_text(&first)
+    );
+    let next = selector_page_value(&first, 2);
+
+    let started = std::time::Instant::now();
+    let ack = env
+        .app
+        .host_action_on_message(next, "om_selector_thousands")
+        .await
+        .expect("pager click is answered")
+        .card
+        .expect("pager click acks immediately");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < crate::feishu::ws::CARD_ACK_BUDGET,
+        "pager callback exceeded the ack budget: {elapsed:?}"
+    );
+    let ack_text = card_text(&ack);
+    assert!(
+        ack_text.contains("正在加载第 2 页"),
+        "the ack is the cheap loading surface: {ack_text}"
+    );
+    assert!(
+        !ack_text.contains("第 2/"),
+        "the page is not rebuilt inside the callback: {ack_text}"
+    );
+
+    wait_for_patch_text(&env.platform, "om_selector_thousands", "第 2/").await;
+    let page_two = patches_to(&env.platform, "om_selector_thousands")
+        .await
+        .last()
+        .cloned()
+        .expect("the rebuilt second page is patched");
+    assert!(
+        page_two.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "second page exceeds the JSON budget: {}",
+        page_two.to_string().len()
+    );
+    assert!(
+        crate::feishu::card::session::card_components(&page_two) <= crate::feishu::card::MAX_CARD_COMPONENTS,
+        "second page exceeds the component budget"
+    );
+    let page_text = card_text(&page_two);
+    assert!(page_text.contains("第 2/"), "{page_text}");
     assert_eq!(restart.calls(), 0);
 }
 

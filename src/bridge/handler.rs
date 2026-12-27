@@ -1482,6 +1482,9 @@ pub(crate) async fn declare_pending_dir(
     {
         Ok(Some(_)) => Some(format!("下一条消息将在目录 `{directory}` 创建会话")),
         Ok(None) => None,
+        Err(error) if error.is_pending_frozen() => {
+            Some(crate::bridge::handles::PENDING_DECLARATION_FROZEN_TEXT.to_string())
+        }
         Err(e) => {
             // The pending IS declared in memory; only the save failed. Say
             // both halves instead of claiming a clean success.

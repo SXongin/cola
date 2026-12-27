@@ -1781,6 +1781,9 @@ pub(crate) async fn handle_command(
             .await?;
         return Ok(());
     }
+    if crate::bridge::pending_gate::refuse_frozen_command(handles, message_id, &cmd).await? {
+        return Ok(());
+    }
     match cmd {
         Command::Dir(path) => {
             let Some(dir_str) = resolve_directory_or_reply(
@@ -1799,11 +1802,12 @@ pub(crate) async fn handle_command(
             // Repeating the command (or `/new`, `/switch`, `/topic`) before
             // that replaces the pending, so a corrected directory leaves no
             // trace in the shared store.
-            let pending = handles
-                .flow
-                .sessions
-                .declare_pending(&thread_key, dir_str, None)
-                .await?;
+            let Some(pending) = handles
+                .declare_pending_or_refuse(message_id, &thread_key, dir_str, None)
+                .await?
+            else {
+                return Ok(());
+            };
             handles
                 .flow
                 .platform
@@ -1878,9 +1882,12 @@ pub(crate) async fn handle_command(
             // session; the first non-command message materialises it. A
             // mistaken `/new` therefore leaves nothing in the shared store.
             // The creation-title policy (ADR-0007) applies at materialisation.
-            let pending = handles
-                .declare_pending_in_current_project(&thread_key, name.clone())
-                .await?;
+            let Some(pending) = handles
+                .declare_pending_in_current_project_or_refuse(message_id, &thread_key, name.clone())
+                .await?
+            else {
+                return Ok(());
+            };
             let reply = match &pending.title {
                 Some(n) => format!("下一条消息将创建会话「{}」（目录 `{}`）。", n, pending.directory),
                 None => format!("下一条消息将创建会话（目录 `{}`）。", pending.directory),
@@ -1921,10 +1928,9 @@ pub(crate) async fn handle_command(
             // Declare against the source the intent was resolved from — never
             // re-read the current project here — and only if no newer pending
             // replaced it while Git ran.
-            let pending = match handles
-                .flow
-                .sessions
-                .declare_pending_worktree_if_unchanged(
+            let Some(pending) = handles
+                .declare_pending_worktree_or_refuse(
+                    message_id,
                     &thread_key,
                     expected_epoch,
                     source.clone(),
@@ -1932,19 +1938,19 @@ pub(crate) async fn handle_command(
                     intent.clone(),
                 )
                 .await?
-            {
-                Some(pending) => pending,
-                None => {
-                    handles
-                        .flow
-                        .platform
-                        .reply_text(
-                            message_id,
-                            "⚠️ 这个对话的待建会话在这条命令执行期间已经变了（可能刚发了 `/dir`、`/new` 或另一个 `/topic`），这次 worktree 意图没有覆盖它；请重试。",
-                        )
-                        .await?;
-                    return Ok(());
-                }
+            else {
+                return Ok(());
+            };
+            let Some(pending) = pending else {
+                handles
+                    .flow
+                    .platform
+                    .reply_text(
+                        message_id,
+                        "⚠️ 这个对话的待建会话在这条命令执行期间已经变了（可能刚发了 `/dir`、`/new` 或另一个 `/topic`），这次 worktree 意图没有覆盖它；请重试。",
+                    )
+                    .await?;
+                return Ok(());
             };
             let reply = crate::bridge::worktree::declared_reply(
                 pending.title.as_deref(),
@@ -2002,6 +2008,9 @@ pub(crate) async fn handle_command(
                         )
                         .await?;
                 }
+                Err(error) if crate::bridge::pending_gate::frozen_open_topic(&error) => {
+                    crate::bridge::pending_gate::reply_frozen(handles, message_id).await?;
+                }
                 Err(crate::bridge::topic::OpenTopicError::Failed(e)) => return Err(e),
             }
         }
@@ -2057,6 +2066,9 @@ pub(crate) async fn handle_command(
                             "⚠️ 当前会话不支持创建话题（未返回 thread_id）。请改用 `/new --worktree` 或在飞书里手动创建话题。",
                         )
                         .await?;
+                }
+                Err(error) if crate::bridge::pending_gate::frozen_open_topic(&error) => {
+                    crate::bridge::pending_gate::reply_frozen(handles, message_id).await?;
                 }
                 Err(crate::bridge::topic::OpenTopicError::Failed(e)) => return Err(e),
             }
