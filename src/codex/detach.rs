@@ -152,6 +152,31 @@ pub(crate) async fn wait_for_initial(projections: &Projections, thread_id: &str,
     projections.mark_incomplete_if_adopting(thread_id);
 }
 
+/// How long pending-request recovery waits for the background `thread/resume`
+/// adoption to settle before deferring to the next poll sweep.
+pub(crate) const RECOVERY_SETTLE_BOUND: Duration = Duration::from_secs(5);
+
+/// Wait until the thread's adoption settles (`Live`, incomplete, or cleared
+/// after a failure). `false` means still adopting at the bound, so the caller
+/// must not declare the replay missing yet.
+pub(crate) async fn wait_for_settled(projections: &Projections, thread_id: &str) -> bool {
+    if !projections.is_adopting(thread_id) {
+        return true;
+    }
+    let ready = projections.ready_signal(thread_id);
+    tokio::time::timeout(RECOVERY_SETTLE_BOUND, async {
+        loop {
+            if !projections.is_adopting(thread_id) {
+                break;
+            }
+            ready.notified().await;
+        }
+    })
+    .await
+    .is_ok()
+        && !projections.is_adopting(thread_id)
+}
+
 pub(crate) async fn resync(
     threads: &Threads,
     projections: &Weak<Projections>,

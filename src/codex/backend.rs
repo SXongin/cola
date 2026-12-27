@@ -3733,8 +3733,9 @@ impl Backend for CodexClient {
     fn pending_request_recovery(&self) -> crate::backend::PendingRequestRecovery {
         crate::backend::PendingRequestRecovery::Reattach
     }
-    async fn recover_pending_requests(&self, session_id: &str, _directory: Option<&str>) -> Result<()> {
-        self.ensure_subscription(session_id).await.map_err(client_error)
+    async fn recover_pending_requests(&self, session_id: &str, _directory: Option<&str>) -> Result<bool> {
+        self.ensure_subscription(session_id).await.map_err(client_error)?;
+        Ok(super::detach::wait_for_settled(&self.projections, session_id).await)
     }
     async fn rekey_pending_request(&self, from: &str, to: &str) -> bool {
         self.approvals.rekey(from, to)
@@ -4306,7 +4307,7 @@ impl Backend for CodexLifecycle {
     fn pending_request_recovery(&self) -> crate::backend::PendingRequestRecovery {
         crate::backend::PendingRequestRecovery::Reattach
     }
-    async fn recover_pending_requests(&self, session_id: &str, directory: Option<&str>) -> Result<()> {
+    async fn recover_pending_requests(&self, session_id: &str, directory: Option<&str>) -> Result<bool> {
         Backend::recover_pending_requests(&self.current().await?, session_id, directory).await
     }
     async fn rekey_pending_request(&self, from: &str, to: &str) -> bool {

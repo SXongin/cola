@@ -43,14 +43,7 @@ pub(crate) struct QuestionSnapshot {
     pub answers: Vec<Option<Vec<String>>>,
 }
 
-/// A persisted surface whose process is gone (ADR-0038 restart re-adoption):
-/// the request's owning directory and Session, so a connection-scoped client
-/// can be asked to replay it after reattach (#1298).
-#[derive(Clone)]
-struct RecoveredRequest {
-    directory: String,
-    session_id: String,
-}
+use super::recovery::{RecoveredRequest, match_recovered_wire_id, plan_recovery};
 
 /// A request card cola sent: the live Message id, the summary shown when the
 /// card is marked stale, and the owning session + directory. The directory
@@ -1390,30 +1383,16 @@ impl RequestFlow {
             return false;
         }
         let new_id = req.id().to_string();
-        let Some((new_wire, _)) = new_id.rsplit_once('@') else {
-            return false;
-        };
         let session_id = req.session_id();
         if session_id.is_empty() {
             return false;
         }
         let old_id = {
             let recovered = self.recovered.lock().await;
-            let mut matches: Vec<String> = recovered
-                .iter()
-                .filter_map(|(old_id, entry)| {
-                    if old_id == &new_id || entry.directory != dir || entry.session_id != session_id {
-                        return None;
-                    }
-                    let (old_wire, _) = old_id.rsplit_once('@')?;
-                    (old_wire == new_wire).then(|| old_id.clone())
-                })
-                .collect();
-            matches.sort();
-            if matches.len() != 1 {
-                return false;
-            }
-            matches.remove(0)
+            match_recovered_wire_id(&recovered, &new_id, session_id, dir)
+        };
+        let Some(old_id) = old_id else {
+            return false;
         };
         if !handles.backend.rekey_pending_request(&new_id, &old_id).await {
             return false;
@@ -1446,7 +1425,7 @@ impl RequestFlow {
             .await;
         if let Some(orphaned) = orphaned {
             tracing::warn!(
-                "{} request(s) from a previous cola process were not recovered after reattach: {:?} — the reattach failed or did not replay them; if still pending on the server, answer them in a native client or re-trigger",
+                "{} request(s) from a previous cola process were not recovered after reattach: {:?} — the Session could not be reattached or did not replay them; if still pending on the server, answer them in a native client or re-trigger",
                 self.kind.label(),
                 orphaned
             );
@@ -1467,40 +1446,15 @@ impl RequestFlow {
         failed_dirs: &std::collections::HashSet<String>,
     ) -> (Option<Vec<String>>, std::collections::HashSet<String>) {
         let mode = handles.backend.pending_request_recovery();
-        let (silent, waiting_orphans, attempts) = {
+        let plan = {
             let recovered = self.recovered.lock().await;
             let mut waiting = self.recovery_waiting.lock().await;
-            waiting.retain(|id| recovered.contains_key(id) && !pending.contains(id));
-            let mut silent = Vec::new();
-            let mut waiting_orphans = Vec::new();
-            let mut attempts: std::collections::BTreeMap<(String, String), Vec<String>> =
-                std::collections::BTreeMap::new();
-            for (id, entry) in recovered.iter() {
-                if pending.contains(id) || failed_dirs.contains(&entry.directory) {
-                    continue;
-                }
-                if !directories.contains(&entry.directory) {
-                    silent.push(id.clone());
-                    continue;
-                }
-                if waiting.remove(id) {
-                    waiting_orphans.push(id.clone());
-                    continue;
-                }
-                match mode {
-                    crate::backend::PendingRequestRecovery::Reattach if !entry.session_id.is_empty() => {
-                        attempts
-                            .entry((entry.session_id.clone(), entry.directory.clone()))
-                            .or_default()
-                            .push(id.clone());
-                    }
-                    _ => silent.push(id.clone()),
-                }
-            }
-            (silent, waiting_orphans, attempts)
+            plan_recovery(&recovered, &mut waiting, pending, failed_dirs, directories, mode)
         };
 
-        for (session_id, directory) in attempts.keys() {
+        let mut settled = std::collections::HashSet::new();
+        let mut retrying = std::collections::HashSet::new();
+        for ((session_id, directory), ids) in &plan.attempts {
             let timeout_ms = self.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
             let label = format!("recover {} pending ({directory})", self.kind.label());
             match crate::bridge::bounded_call(
@@ -1512,39 +1466,53 @@ impl RequestFlow {
             )
             .await
             {
-                Some(Ok(())) | None => {}
-                Some(Err(error)) => tracing::debug!(
-                    "recover {} pending ({directory}) failed: {error}",
-                    self.kind.label()
-                ),
+                Some(Ok(true)) => settled.extend(ids.iter().cloned()),
+                Some(Ok(false)) | None => {
+                    tracing::debug!(
+                        "recover {} pending ({directory}) did not settle; retrying next sweep",
+                        self.kind.label()
+                    );
+                    retrying.extend(ids.iter().cloned());
+                }
+                Some(Err(error)) => {
+                    tracing::debug!(
+                        "recover {} pending ({directory}) failed: {error}",
+                        self.kind.label()
+                    );
+                    settled.extend(ids.iter().cloned());
+                }
             }
         }
 
-        let attempted: std::collections::HashSet<String> = attempts.values().flatten().cloned().collect();
         {
             let mut recovered = self.recovered.lock().await;
             let mut waiting = self.recovery_waiting.lock().await;
-            for id in &silent {
+            for id in &plan.silent {
                 recovered.remove(id);
             }
-            for id in &waiting_orphans {
+            for id in &plan.lost {
                 recovered.remove(id);
                 waiting.remove(id);
             }
-            for id in &attempted {
+            for id in &settled {
                 waiting.insert(id.clone());
             }
             waiting.retain(|id| recovered.contains_key(id) && !pending.contains(id));
             recovered.retain(|id, entry| {
-                !pending.contains(id) && (failed_dirs.contains(&entry.directory) || waiting.contains(id))
+                !pending.contains(id)
+                    && (failed_dirs.contains(&entry.directory)
+                        || waiting.contains(id)
+                        || retrying.contains(id))
             });
         }
-        let warning = (!waiting_orphans.is_empty()).then(|| {
-            let mut orphaned = waiting_orphans;
+        let warning = (!plan.lost.is_empty()).then(|| {
+            let mut orphaned = plan.lost;
             orphaned.sort();
             orphaned
         });
-        (warning, attempted)
+        let mut protected = settled;
+        protected.extend(retrying);
+        (warning, protected)
     }
 
     /// One poll iteration: list pending requests per known session directory,
