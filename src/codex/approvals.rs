@@ -74,6 +74,7 @@ use crate::backend::types::{
 };
 use crate::error::{BridgeError, Result};
 
+use super::approval_warning::{abandoned_summary, clip, warn_abandoned};
 use super::backend::Projections;
 use super::error::CodexError;
 use super::transport::{RESPONSE_WRITE_TIMEOUT, RpcConnection, ServerEvent};
@@ -96,16 +97,8 @@ const TOO_MANY_PENDING: i64 = -32000;
 /// on it.
 const TRACE_ENV: &str = "COLA_CODEX_TRACE_REQUESTS";
 
-/// How long one traced scalar may be before it is clipped, in chars. The
-/// trace exists to identify a shape, not to echo a payload: a `reason` can be
-/// a paragraph, and an origin or challenge id can itself be sensitive.
-const TRACE_VALUE_MAX: usize = 120;
-
 /// How many params keys the summary lists before it counts the rest.
 const TRACE_KEYS_MAX: usize = 12;
-
-/// How many abandoned requests the close warning names before counting the rest.
-const ABANDONED_NAMED_MAX: usize = 12;
 
 /// How many unresolved server decisions one connection may retain.
 ///
@@ -126,8 +119,7 @@ struct Pending {
     /// The exact JSON-RPC id the server chose; the response frame must echo it
     /// verbatim (a string id stays a string, a number stays a number).
     id: Value,
-    /// The connection-tagged key this request arrived under, kept for
-    /// `serverRequest/resolved` after a replay adopted a persisted neutral id.
+    /// Connection-tagged key kept for `serverRequest/resolved` after a replay rekey.
     wire_key: String,
     method: String,
     /// The thread whose turn is blocked on this request (issue #1442): an idle
@@ -235,11 +227,19 @@ impl Approvals {
         }
     }
 
-    /// Wait until this watcher ingested every queued server-request frame (#1298).
-    pub(crate) async fn sync_server_events(&self, connection: &RpcConnection) {
+    /// Wait for queued server-request frames; `false` means closed before settling (#1298).
+    pub(crate) async fn sync_server_events(&self, connection: &RpcConnection) -> bool {
         let target = connection.server_events_sent();
         let mut processed = self.server_events_processed.subscribe();
-        while *processed.borrow_and_update() < target && processed.changed().await.is_ok() {}
+        loop {
+            let value = *processed.borrow_and_update();
+            if value >= target {
+                return value != u64::MAX;
+            }
+            if processed.changed().await.is_err() {
+                return false;
+            }
+        }
     }
 
     fn reply_timeout(&self) -> Duration {
@@ -390,6 +390,7 @@ impl Approvals {
         abandoned.extend(queued.into_values());
         abandoned.extend(approvals.take_pending_summaries());
         warn_abandoned(&mut abandoned);
+        approvals.server_events_processed.send_replace(u64::MAX);
     }
 
     /// Forget every pending request: the connection they arrived on is gone,
@@ -1147,56 +1148,6 @@ fn field_count<T: AsRef<str>>(ids: &[T]) -> String {
         shown.push(format!("... +{}", ids.len() - shown.len()));
     }
     format!("{}[{}]", ids.len(), shown.join(", "))
-}
-
-/// One abandoned server request, named without its payload.
-fn abandoned_summary(key: Option<&str>, method: &str, thread_id: Option<&str>) -> String {
-    let mut summary = format!(
-        "{} `{}`",
-        key.map(clip).unwrap_or_else(|| "<no id>".to_string()),
-        clip(method)
-    );
-    if let Some(thread_id) = thread_id {
-        summary.push_str(&format!(" (thread {})", clip(thread_id)));
-    }
-    summary
-}
-
-/// Say that the connection took unanswered requests with it: the cards must
-/// not stay clickable, and whether a reattach replays them is unknown here.
-fn warn_abandoned(abandoned: &mut Vec<String>) {
-    if abandoned.is_empty() {
-        return;
-    }
-    abandoned.sort();
-    let total = abandoned.len();
-    if abandoned.len() > ABANDONED_NAMED_MAX {
-        abandoned.truncate(ABANDONED_NAMED_MAX);
-        abandoned.push(format!("... +{} more", total - ABANDONED_NAMED_MAX));
-    }
-    tracing::warn!(
-        "codex connection closed with {total} unanswered server request(s); cola cannot answer them on this connection — if a reattach does not replay them, answer them in a native Codex client or re-trigger: {}",
-        abandoned.join("; ")
-    );
-}
-
-/// Clip a traced scalar by **chars**, never bytes, so a UTF-8 value cannot be
-/// split; control characters (and Unicode line separators) become `�` so no
-/// server-supplied value can forge a second physical log line.
-fn clip(value: &str) -> String {
-    let mut clipped = String::new();
-    for (count, ch) in value.chars().enumerate() {
-        if count == TRACE_VALUE_MAX {
-            clipped.push('…');
-            break;
-        }
-        clipped.push(if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-            '�'
-        } else {
-            ch
-        });
-    }
-    clipped
 }
 
 /// The one-line outcome of [`decode_request`], for the debug log. It names
@@ -3829,6 +3780,39 @@ mod tests {
             "a resolved queued request is not abandoned: {logs}"
         );
         assert!(approvals.questions(None).is_empty());
+    }
+
+    /// A close drain that consumes a queued replay releases the recovery
+    /// barrier instead of leaving it waiting forever.
+    #[tokio::test]
+    async fn a_queued_replay_followed_by_close_releases_the_barrier() {
+        let approvals = Arc::new(Approvals::default());
+        let projections = Arc::new(Projections::default());
+        let (sender, mut server_events) = tokio::sync::mpsc::channel(8);
+        sender
+            .send(ServerEvent::Request {
+                id: json!(0),
+                method: "item/tool/requestUserInput".into(),
+                params: json!({
+                    "threadId": "thread-1",
+                    "itemId": "item-1",
+                    "questions": [{ "id": "q", "header": "Q", "question": "Pick", "options": [] }],
+                }),
+            })
+            .await
+            .expect("queue a replay");
+        let mut processed = approvals.server_events_processed.subscribe();
+        let waiter = tokio::spawn(async move {
+            while *processed.borrow_and_update() < u64::MAX && processed.changed().await.is_ok() {}
+            *processed.borrow()
+        });
+        let weak = Arc::downgrade(&approvals);
+        Approvals::drain_and_clear(&weak, &projections, &mut server_events, TraceMode::Off).await;
+        let value = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("the barrier wakes when close drains")
+            .expect("waiter task");
+        assert_eq!(value, u64::MAX);
     }
 
     /// The abandoned-request warning stays one bounded line and counts the
