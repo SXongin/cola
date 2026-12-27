@@ -25,9 +25,9 @@ pub(crate) fn declares_pending(cmd: &Command) -> bool {
     )
 }
 
-/// Whether a restart or Client switch claim currently freezes declarations.
+/// Whether a Client switch claim currently freezes declarations.
 pub(crate) fn frozen(handles: &CommandHandles) -> bool {
-    handles.flow.waits.restart_in_progress.load(Ordering::SeqCst)
+    handles.flow.waits.declarations_frozen.load(Ordering::SeqCst)
 }
 
 /// Reply with the shared refusal for a frozen Pending declaration.
@@ -86,11 +86,11 @@ pub(crate) async fn begin_topic_declaration(
     handles: &TopicHandles,
 ) -> std::result::Result<tokio::sync::RwLockReadGuard<'_, ()>, OpenTopicError> {
     let waits = &handles.flow.waits;
-    if waits.restart_in_progress.load(Ordering::SeqCst) {
+    if waits.declarations_frozen.load(Ordering::SeqCst) {
         return Err(crate::error::BridgeError::PendingFrozen.into());
     }
     let guard = waits.declaration_gate.read().await;
-    if waits.restart_in_progress.load(Ordering::SeqCst) {
+    if waits.declarations_frozen.load(Ordering::SeqCst) {
         return Err(crate::error::BridgeError::PendingFrozen.into());
     }
     Ok(guard)

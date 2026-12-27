@@ -133,12 +133,17 @@ pub struct SharedCore {
     /// per-session point ([`SessionGates`]), so a durable session switch never
     /// holds this set across an app-server call (issue #910).
     pub inflight: Arc<Mutex<HashSet<String>>>,
-    /// Whether a `/restart-runtime` is in flight (ADR-0128). Set under the
-    /// `inflight` lock, so no Turn can be admitted between the interruption
-    /// recount that promised an idle runtime and the restart that follows;
-    /// cleared when the restart finishes. An admitted Turn is what a restart
-    /// kills, so admission and the restart share one lock.
+    /// Whether a `/restart-runtime` or client-switch restart is in flight
+    /// (ADR-0128). Set under the `inflight` lock, so no Turn can be admitted
+    /// between the interruption recount that promised an idle runtime and the
+    /// restart that follows; cleared when the restart finishes. An admitted
+    /// Turn is what a restart kills, so admission and the restart share one
+    /// lock.
     pub restart_in_progress: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether a client switch froze Pending declarations (ADR-0145). Only a
+    /// client switch sets it; `/restart-runtime` leaves it clear so pending
+    /// declarations keep their existing behavior.
+    pub declarations_frozen: Arc<std::sync::atomic::AtomicBool>,
     /// The submission gate (ADR-0128): a prompt that is **submitting** holds a
     /// read guard across its backend call, and the restart's claim takes the
     /// write guard while it sets `restart_in_progress`. Ordering is then by
@@ -146,14 +151,14 @@ pub struct SharedCore {
     /// is refused after the flag is set — there is no check-then-await window.
     pub submission_gate: Arc<tokio::sync::RwLock<()>>,
     /// The declaration gate (ADR-0128, ADR-0145): a fresh-topic opening holds
-    /// a read guard across cover/seed/set_pending; a restart or switch claim
-    /// drains those readers before setting `restart_in_progress`, so an
+    /// a read guard across cover/seed/set_pending; a client-switch claim waits
+    /// (bounded) for those readers before freezing declarations, so an
     /// in-flight declaration finishes (then `clear_pendings` removes it) and a
     /// later one refuses before side effects.
     pub declaration_gate: Arc<tokio::sync::RwLock<()>>,
     /// Whether a restart/switch claim is being taken or held. Set before the
-    /// declaration drain so concurrent claims fail immediately while
-    /// `restart_in_progress` stays false until in-flight declarations finish.
+    /// bounded declaration drain so concurrent claims fail immediately while
+    /// `restart_in_progress` stays false until the drain completes.
     pub restart_claim_reserved: Arc<std::sync::atomic::AtomicBool>,
     /// Prompt submissions currently holding the gate's read guard (ADR-0128).
     /// The interruption count reads it so a submission the claim could not wait
@@ -473,6 +478,7 @@ impl SharedCore {
             settling_requests: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),
             restart_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            declarations_frozen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             submission_gate: Arc::new(tokio::sync::RwLock::new(())),
             declaration_gate: Arc::new(tokio::sync::RwLock::new(())),
             restart_claim_reserved: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -638,7 +644,7 @@ impl SharedCore {
             Arc::clone(&self.session_list_cache),
             self.default_auto_accept,
             self.session_gates.clone(),
-            Arc::clone(&self.restart_in_progress),
+            Arc::clone(&self.declarations_frozen),
         )
     }
 
@@ -677,6 +683,7 @@ impl SharedCore {
         crate::bridge::handles::WaitsHandle {
             inflight: Arc::clone(&self.inflight),
             restart_in_progress: Arc::clone(&self.restart_in_progress),
+            declarations_frozen: Arc::clone(&self.declarations_frozen),
             submission_gate: Arc::clone(&self.submission_gate),
             declaration_gate: Arc::clone(&self.declaration_gate),
             restart_claim_reserved: Arc::clone(&self.restart_claim_reserved),

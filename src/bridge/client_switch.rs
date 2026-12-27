@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use crate::bridge::handles::CommandHandles;
-use crate::bridge::restart::RestartClaim;
+use crate::bridge::restart::{RestartClaim, SwitchClaim};
 use crate::config::{ClientKind, Config, DEFAULT_CLIENT_ID, ThreadKey};
 use crate::feishu::card::client_switch::display_target;
 use crate::status::CheckStatus;
@@ -19,6 +19,11 @@ pub(crate) const CLAIM_HELD_TEXT: &str = "♻️ 已经在重启或切换 Agent 
 
 /// The same notice as a buttonless card body (the text copy carries the icon).
 pub(crate) const CLAIM_HELD_CARD_LEAD: &str = "已经在重启或切换 Agent Client 了，稍候…";
+
+/// Refusal when a fresh-topic declaration did not finish within the switch
+/// claim's bounded drain: nothing was written, frozen, cleared or restarted.
+pub(crate) const DECLARATION_BUSY_TEXT: &str =
+    "⚠️ 有正在创建话题的待建会话尚未完成，这次切换没有执行；请稍后重试。";
 
 /// The outcome of validating a requested Agent Client target without mutating
 /// anything.
@@ -258,8 +263,10 @@ pub(crate) async fn plan_switch(handles: &CommandHandles, target_id: &str) -> Sw
         }
         TargetCheck::Ready { target_id, kind } => (target_id, kind),
     };
-    let Some(claim) = RestartClaim::take(&handles.flow).await else {
-        return SwitchPlan::ClaimHeld;
+    let claim = match RestartClaim::take_for_switch(&handles.flow).await {
+        SwitchClaim::Claimed(claim) => claim,
+        SwitchClaim::Held => return SwitchPlan::ClaimHeld,
+        SwitchClaim::DeclarationsBusy => return SwitchPlan::Refused(DECLARATION_BUSY_TEXT.to_string()),
     };
     let mut interruption = crate::bridge::restart::count(&handles.flow).await;
     // The claim only reached the flag past a submission it could not wait for:
