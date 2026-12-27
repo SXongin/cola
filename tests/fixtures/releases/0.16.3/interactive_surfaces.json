@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "inline": {
+    "default": {
+      "per_fixture": {
+        "client_id": "default",
+        "message_id": "om_card_fixture",
+        "kind": "Permission",
+        "session_id": "ses_release_fixture",
+        "directory": "/work/cola-fixture",
+        "target": "shell echo fixture",
+        "asked_at": 1700000000000
+      }
+    }
+  },
+  "cards": {
+    "default": {
+      "om_card_fixture": {
+        "card": {
+          "schema": "2.0",
+          "body": {
+            "elements": []
+          },
+          "header": {
+            "title": {
+              "tag": "plain_text",
+              "content": "Fixture card"
+            }
+          }
+        },
+        "spans": [
+          {
+            "request_id": "per_fixture",
+            "start": 0,
+            "end": 1
+          }
+        ]
+      }
+    }
+  },
+  "standalone": {
+    "default": {
+      "per_fixture_standalone": {
+        "client_id": "default",
+        "kind": "Question",
+        "message_id": "om_standalone_fixture",
+        "summary": "Fixture question",
+        "directory": "/work/cola-fixture",
+        "session_id": "ses_release_fixture"
+      }
+    }
+  },
+  "companion": {
+    "default": {
+      "per_fixture": {
+        "message_id": "om_companion_fixture",
+        "lane": "RichText",
+        "target_digest": 555555
+      }
+    }
+  },
+  "location_forms": {
+    "default": {
+      "per_fixture_form": {
+        "client_id": "default",
+        "directory": "/work/cola-fixture",
+        "state": "Dismissed",
+        "dismissal_generation": 2,
+        "missing_sweeps": 1,
+        "partial": {
+          "display": [["opt_fixture"]],
+          "done": [true],
+          "open": 0
+        }
+      }
+    }
+  }
+}

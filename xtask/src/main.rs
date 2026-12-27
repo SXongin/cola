@@ -14,6 +14,9 @@ mod structure_guard;
 #[path = "../../src/feishu/manifest.rs"]
 #[allow(dead_code)]
 pub(crate) mod feishu_manifest;
+#[path = "../../src/state_format.rs"]
+#[allow(dead_code)]
+pub(crate) mod state_format;
 
 fn main() {
     let task = std::env::args().nth(1).unwrap_or_else(|| {

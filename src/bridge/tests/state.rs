@@ -14,6 +14,7 @@ use crate::bridge::surfaces::Surfaces;
 use crate::bridge::terminal_record::{TerminalRunRecords, TerminalRunState};
 use crate::config::{DEFAULT_CLIENT_ID, ThreadKey, ThreadOrigin};
 use crate::state::STATE_FORMAT_VERSION;
+use crate::state_format::CHAIN_RECORD_FORMAT_VERSION;
 
 /// The version-0 session mapping the previous release wrote: no `version`, no
 /// `client_id`, one mapped session and one pending.
@@ -270,7 +271,7 @@ fn a_release_written_fixture_loads_every_section_and_upgrades_once() {
             "sessions.json" => SESSIONS_FORMAT_VERSION,
             // The Chain Record's own format version (ADR-0127); its module
             // pins the constant.
-            "chain_records.json" => 3,
+            "chain_records.json" => CHAIN_RECORD_FORMAT_VERSION,
             _ => STATE_FORMAT_VERSION,
         };
         assert_eq!(raw["version"], expected, "{name} is versioned");
@@ -724,8 +725,7 @@ fn a_future_version_refuses_to_load_instead_of_reading_version_zero() {
 
     let chain = format!(
         "{{\"version\": {}, \"records\": {{}}}}",
-        // The Chain Record's own format version (ADR-0127) plus one.
-        3 + 1
+        CHAIN_RECORD_FORMAT_VERSION + 1
     );
     std::fs::write(dir.path().join("chain_records.json"), &chain).unwrap();
     assert!(

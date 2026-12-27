@@ -251,3 +251,22 @@ version 1 sees 2 and refuses the file (decision 5) rather than dropping the
 section, while continuing to read its other state. Decision 1's rule is
 therefore read per file: the header is *the file's* format version, and a
 section addition bumps only the file whose shape changed.
+
+## Amendment (2026-12-27, issue #1439): shipped formats are listed and release-gated
+
+`0.17.0` refused the version-1 Chain Record that `0.16.3` had shipped, because
+the one-step rule assumed a version-2 build that never existed. `src/state_format.rs`
+is now the shared contract: each durable format family names its current writer
+version and every non-zero version a shipped release has written, and a reader
+accepts version 0, current, and every version from the oldest shipped floor
+through current (gaps included). `0.16.3` wrote `chain_records.json` 1 and
+`sessions.json` 1; `0.17.1` wrote `chain_records.json` 3 and `sessions.json` 1;
+`0.17.x` shipped no Chain Record version 2, and `sessions.json` 2 is current but
+unshipped on main until the next cut.
+
+`tests/fixtures/releases/<tag>/` holds sanitized durable-state snapshots from
+shipped releases, loaded by the test suite with every section preserved and an
+older file rewritten once. Before any release action, `cargo xtask release`
+checks the previous shipped tag's fixture against the same contract, refusing
+a missing fixture or a format outside it; when a release starts writing a new
+format, it appends that version to the shipped list and adds its fixture.

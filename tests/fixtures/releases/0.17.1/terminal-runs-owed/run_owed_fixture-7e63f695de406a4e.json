@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "client_id": "default",
+  "run_id": "run_owed_fixture",
+  "chat_id": "oc_fixture_chat",
+  "thread_id": "omt_fixture_chat",
+  "card_id": "om_owed_fixture",
+  "log_path": "/tmp/cola-fixture/owed.log",
+  "command": "make fixture",
+  "cwd": "/work/cola-fixture",
+  "timeout_ms": 2000,
+  "pids": [5151],
+  "is_group": false,
+  "state": "settled",
+  "ask_ai_submitted": false,
+  "outcome": {
+    "exit_code": 2,
+    "elapsed_ms": 99,
+    "stopped": false,
+    "survivors": true,
+    "output_over_limit": false
+  },
+  "updated_at": 1700000003000
+}

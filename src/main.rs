@@ -21,6 +21,7 @@ mod process;
 mod review;
 mod setup;
 mod state;
+mod state_format;
 mod state_paths;
 mod status;
 #[cfg(test)]

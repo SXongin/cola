@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "records": {
+    "default": {
+      "ses_release_fixture": {
+        "card_message_id": "om_card_fixture",
+        "message_id": "msg_fixture",
+        "created_ms": 1700000000000,
+        "directory": "/work/cola-fixture",
+        "reply_to": "om_reply_fixture",
+        "projection_intent": false,
+        "pending_gap": null,
+        "cursor": {
+          "frontier": {
+            "message_id": "msg_fixture",
+            "part_index": 1,
+            "kind": "text",
+            "started_at": 1700000000500,
+            "delivered_chars": 42,
+            "prefix_digest": 123456789
+          },
+          "live_calls": ["call_fixture"]
+        }
+      }
+    }
+  },
+  "announcements": {
+    "default": {
+      "ses_release_fixture": {
+        "wake_id": "wake_fixture",
+        "created_ms": 1700000001000
+      }
+    }
+  },
+  "endings": {
+    "default": {
+      "ses_release_fixture": [
+        {
+          "run": {
+            "key": "call_fixture",
+            "call_id": "call_fixture",
+            "shell_id": "sh_fixture"
+          },
+          "endings": [
+            {
+              "class": "evidence",
+              "state": "shown",
+              "finished_at": 1700000002000,
+              "evidence": {
+                "ended": "completed"
+              },
+              "identity": {
+                "tool": "shell",
+                "call_id": "call_fixture",
+                "shell_id": "sh_fixture",
+                "started_at": 1700000000300
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "delivered": {
+    "default": {
+      "ses_release_fixture": "msg_delivered_fixture"
+    }
+  }
+}

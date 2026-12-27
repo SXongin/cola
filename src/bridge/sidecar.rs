@@ -39,16 +39,12 @@ pub(crate) enum DeclaredVersion {
     Unsupported(String),
 }
 
-/// Classify a parsed header's `version` against one file's own current version,
-/// accepting every version in `oldest..current` as
-/// [`DeclaredVersion::Previous`] (ADR-0091). The one-step rule stays the
-/// default (`oldest = current - 1`), and a loader whose first shipped bump
-/// skipped an intermediate release widens the floor to the first version its
-/// migration can read.
-pub(crate) fn classify_version_since(
+/// Classify a parsed header's `version` against one format contract
+/// (ADR-0091): 0 is legacy, current is this build, and every version from the
+/// oldest shipped floor through current is readable and migratable.
+pub(crate) fn classify_version_for(
     value: Option<&serde_json::Value>,
-    oldest: u32,
-    current: u32,
+    format: &crate::state_format::FormatSpec,
 ) -> DeclaredVersion {
     let Some(value) = value else {
         return DeclaredVersion::Legacy;
@@ -59,10 +55,10 @@ pub(crate) fn classify_version_since(
         if integer == 0 {
             return DeclaredVersion::Legacy;
         }
-        if integer == u64::from(current) {
+        if integer == u64::from(format.current) {
             return DeclaredVersion::Current;
         }
-        if current > 1 && integer >= u64::from(oldest) && integer < u64::from(current) {
+        if u32::try_from(integer).is_ok_and(|version| format.accepts(version)) {
             return DeclaredVersion::Previous;
         }
     }
@@ -75,25 +71,19 @@ pub(crate) fn classify_version_since(
 /// depth-aware and skips strings, so a nested record body's `version` field and
 /// a `"version"` string value never trip it.
 pub(crate) fn classify_raw_version(raw: &str, value: &serde_json::Value) -> DeclaredVersion {
-    classify_raw_version_at(raw, value, crate::state::STATE_FORMAT_VERSION)
+    classify_raw_version_for(raw, value, &crate::state_format::STATE_FORMAT)
 }
 
-/// [`classify_raw_version`] against one file's own current version (ADR-0091).
-pub(crate) fn classify_raw_version_at(raw: &str, value: &serde_json::Value, current: u32) -> DeclaredVersion {
-    classify_raw_version_since(raw, value, current.saturating_sub(1), current)
-}
-
-/// [`classify_raw_version_at`] with the readable older-version floor.
-pub(crate) fn classify_raw_version_since(
+/// [`classify_raw_version`] against one durable format's contract.
+pub(crate) fn classify_raw_version_for(
     raw: &str,
     value: &serde_json::Value,
-    oldest: u32,
-    current: u32,
+    format: &crate::state_format::FormatSpec,
 ) -> DeclaredVersion {
     if duplicate_top_level_version_keys(raw) {
         return DeclaredVersion::Unsupported("duplicate \"version\" keys".to_string());
     }
-    classify_version_since(value.get("version"), oldest, current)
+    classify_version_for(value.get("version"), format)
 }
 
 /// Whether the top-level object spells a `version` key more than once.
@@ -183,20 +173,15 @@ pub(crate) enum VersionedRead {
 /// caller must refuse rather than rewrite as its own older shape. `what` names
 /// the record in the warning lines ("Wake watermark", "Chain Record", ...).
 pub(crate) fn read_versioned(path: &Path, what: &str) -> VersionedRead {
-    read_versioned_at(path, what, crate::state::STATE_FORMAT_VERSION)
+    read_versioned_for(path, what, &crate::state_format::STATE_FORMAT)
 }
 
-/// [`read_versioned`] against one file's own current version (ADR-0091): its
-/// one-step preceding version is reported as [`VersionedRead::Previous`] rather
-/// than refused.
-pub(crate) fn read_versioned_at(path: &Path, what: &str, current: u32) -> VersionedRead {
-    read_versioned_since(path, what, current.saturating_sub(1), current)
-}
-
-/// [`read_versioned_at`] accepting every version in `oldest..current` as
-/// [`VersionedRead::Previous`], for a loader that migrates an older shape
-/// across a skipped intermediate release.
-pub(crate) fn read_versioned_since(path: &Path, what: &str, oldest: u32, current: u32) -> VersionedRead {
+/// [`read_versioned`] against one durable format's contract (ADR-0091).
+pub(crate) fn read_versioned_for(
+    path: &Path,
+    what: &str,
+    format: &crate::state_format::FormatSpec,
+) -> VersionedRead {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return VersionedRead::Missing,
@@ -218,7 +203,7 @@ pub(crate) fn read_versioned_since(path: &Path, what: &str, oldest: u32, current
             return VersionedRead::Corrupt;
         }
     };
-    match classify_raw_version_since(&raw, &value, oldest, current) {
+    match classify_raw_version_for(&raw, &value, format) {
         DeclaredVersion::Legacy => VersionedRead::Legacy(raw),
         DeclaredVersion::Current => VersionedRead::Current(raw),
         DeclaredVersion::Previous => VersionedRead::Previous(raw),
@@ -558,5 +543,34 @@ mod tests {
             read_versioned(&path, "test record"),
             VersionedRead::Current(_)
         ));
+    }
+
+    /// Every version a release shipped stays readable by its file's format
+    /// contract, while the next unshipped version is refused.
+    #[test]
+    fn every_shipped_format_version_is_classified_readable() {
+        for format in [
+            &crate::state_format::STATE_FORMAT,
+            &crate::state_format::SESSIONS_FORMAT,
+            &crate::state_format::CHAIN_RECORD_FORMAT,
+        ] {
+            for &version in format.shipped {
+                let raw = format!(r#"{{"version":{version}}}"#);
+                let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                match classify_raw_version_for(&raw, &value, format) {
+                    DeclaredVersion::Current | DeclaredVersion::Previous => {}
+                    DeclaredVersion::Unsupported(declared) => {
+                        panic!("shipped version {version} was refused as {declared}")
+                    }
+                    DeclaredVersion::Legacy => panic!("version {version} was read as legacy"),
+                }
+            }
+            let future = format!(r#"{{"version":{}}}"#, format.current + 1);
+            let value: serde_json::Value = serde_json::from_str(&future).unwrap();
+            assert!(matches!(
+                classify_raw_version_for(&future, &value, format),
+                DeclaredVersion::Unsupported(_)
+            ));
+        }
     }
 }

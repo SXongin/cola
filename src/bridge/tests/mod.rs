@@ -41,6 +41,7 @@ pub(crate) mod permission;
 pub(crate) mod prompt_render;
 pub(crate) mod question;
 pub(crate) mod reap;
+pub(crate) mod release_state;
 pub(crate) mod reminder;
 pub(crate) mod restart_copy;
 pub(crate) mod restart_runtime;
