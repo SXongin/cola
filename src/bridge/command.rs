@@ -1212,7 +1212,7 @@ async fn split_card_for_pull(
         session_id,
         message_id,
         crate::bridge::turn::SplitKind::Pull,
-        &[],
+        &Default::default(),
     )
     .await;
 }

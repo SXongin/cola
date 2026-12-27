@@ -13,9 +13,9 @@
 > catalog across several card messages.
 >
 > **Amended 2026-12-27 (#1272)**: a resolved dispatch no longer replies a
-> dedicated loaded-skill card; the loaded skills appear as a receipt line at the
-> head of this Turn's reply card (or the Supplement continuation card), without
-> rendering the skill body. See the Amendment at the end.
+> dedicated loaded-skill card; each loaded skill is a clipped collapsible fold
+> at the head of this Turn's reply card (or the Supplement continuation card),
+> reusing the fold body/budget rules. See the Amendment at the end.
 
 Feishu gets its own way to load an OpenCode **skill**: the slash command
 `/skill <id>`, repeated once per skill, with the whole message text kept as the
@@ -282,29 +282,31 @@ the loaded-skill card, and the accepted permission gap.
 
 Related: #662, #652.
 
-## Amendment (2026-12-27, #1272): the loaded-skill feedback is a receipt line on the Turn card
+## Amendment (2026-12-27, #1272): the loaded-skill folds move onto the Turn card
 
 The dedicated loaded-skill card (acceptance reversal, 2026-10-10) is
 superseded. A resolved dispatch — typed or picker-row tap — no longer replies a
-separate card: it opens this **Turn**'s reply card with a receipt line
-`🧩 已加载技能：<name>、…` naming the **distinct** loaded skills in
-first-occurrence order, in the same position and shape as `📨 已收到补充` on a
-supplement continuation. When the message merges as a **Supplement**, the
-continuation card carries the receipt line after `📨 已收到补充`; a mixed
-dispatch prepends `⚠️ 未找到技能：…`, naming the unknown ids so nothing is
-dropped silently. Each name is clipped to the picker's row-label budget and the
-whole line is bounded, but **no skill body is rendered on the card**: V2's
-structured `skills` attachment (or V1's `skill`-tool instruction) already
-carries the content, and repeating 3,000-character bodies in every live PATCH
-would bloat the card and duplicate the prompt. The old `🧩 已加载技能：<name>`
-collapsible fold, its 24 KB aggregate budget, its per-fold/overflow summaries
-and its degraded text fallback are removed. The `#<id>` all-unresolved
-plain-prompt path and `/skill` picker behavior (including picker-row reply
-targeting) are unchanged.
+separate card: each **distinct** loaded skill is a folded
+`🧩 已加载技能：<name>` collapsible panel at the head of this **Turn**'s reply
+card (or, when the message merges as a **Supplement**, after `📨 已收到补充` on
+the continuation card), in first-occurrence order. The fold body is the skill's
+own markdown from the list read's `content`, with the server `<skill_content>`
+envelope unwrapped harmlessly; it keeps the existing fold budgets — each fold
+capped at the `skill` tool panel's 3,000 characters, the dispatch's folds under
+one shared 24 KB sanitized-byte budget and the `SKILL_FOLD_MAX` component guard
+with an overflow summary fold — while the card splitter charges each fold's
+serialized size so a large dispatch can continue onto another card instead of
+exceeding Feishu's limit. A mixed dispatch prepends the bounded
+`⚠️ 未找到技能：…` line naming the unknown ids, so nothing is dropped silently.
+The card-layer fold implementation follows the same markdown state (shared
+table budget and fenced fallback) as every other card element. The `#<id>`
+all-unresolved plain-prompt path and `/skill` picker behavior (including
+picker-row reply targeting) are unchanged.
 
-Considered and rejected: a single or per-skill fold on the Turn card (repeated
-body bytes in every PATCH, near Feishu's size/rate limits, and content
-duplicating prompt injection). Revisit only if a real client needs the body
-visible on the Feishu card.
+Considered and rejected: a receipt line naming the skills without the body
+(the reader loses access to the instruction text while live PATCH bytes only
+shrink by the clipped bodies the `skill` tool panel already carries in its own
+timeline); a dedicated small card (an extra Feishu write and a second message
+under one user message).
 
 Related: #1272, #1263, #660.

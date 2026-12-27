@@ -92,6 +92,7 @@ use crate::bridge::span;
 use crate::bridge::turn::probe::WorkContextProbe;
 use crate::bridge::turn::state::{EndingWrite, StreamAccumulator};
 use crate::config::ThreadKey;
+use crate::feishu::card::skill::SkillDisplay;
 
 /// Capture the Turn's anchor from `transcript` and, on the read that first
 /// establishes it, write the Session's **Turn Record** (ADR-0127 §3). The
@@ -367,9 +368,9 @@ pub(crate) struct PromptContext {
     /// small tokens re-attached to the prompt, while #391 excludes attachment
     /// bytes for their re-upload cost. Continue carries none (ADR-0120).
     pub(crate) skills: Vec<PromptSkill>,
-    /// Skill receipt lines opening this turn's reply card (#1272): the unknown
-    /// ids warning, when present, then `🧩 已加载技能：…`; empty otherwise.
-    pub(crate) skill_notices: Vec<String>,
+    /// Skill warning lines and folded body panels opening this turn's reply
+    /// card (#1272); empty for an ordinary prompt.
+    pub(crate) skill_display: SkillDisplay,
     /// The Backend's ADVISORY status read reported a live Execution while cola
     /// owned no live card chain (ADR-0062): the new Turn's card opens with
     /// [`MERGE_OPENING`], and its prompt still carries the merge delivery (the
@@ -734,7 +735,7 @@ impl Turn {
             cola_message_id,
             files,
             skills,
-            skill_notices,
+            skill_display,
             advisory_live,
         } = ctx;
         // This logical user message keeps ONE id across every attempt of this
@@ -848,7 +849,7 @@ impl Turn {
         // The skills ride with it: the resubmit re-sends the prompt WITH its
         // skills (spec #652, ticket #654).
         acc.set_skills(&skills);
-        acc.set_skill_notices(&skill_notices);
+        acc.set_skill_display(&skill_display);
         acc.set_requester(requester_open_id.clone());
         acc.set_is_group(is_group);
         // An explicit recovery carries the earlier attempt's render baseline
@@ -880,7 +881,7 @@ impl Turn {
         // two may never be separated.
         Self::install_fresh_session(&handles.cards, &session_id, acc).await;
 
-        let loading = state::loading_card(&subtitle, advisory_live, &skill_notices);
+        let loading = state::loading_card(&subtitle, advisory_live, &skill_display);
         // Every attempt gets its own card, a recovery included: the ended card
         // stays below the new one, marked `FollowedUp` by `Turn::start` before
         // this submit (ADR-0120). The reply target is the ended turn's own user
@@ -3297,7 +3298,7 @@ impl Turn {
         session_id: &str,
         reply_to: &str,
         kind: SplitKind,
-        notices: &[String],
+        skill_display: &SkillDisplay,
     ) -> bool {
         let write_lock = cards.write_lock(session_id).await;
         let _guard = write_lock.lock().await;
@@ -3318,7 +3319,7 @@ impl Turn {
                 reply_to: reply_to.to_string(),
                 kind,
                 receipt_pushed: false,
-                notices: notices.to_vec(),
+                skill_display: skill_display.clone(),
                 // A Supplement's or a pull's content always arrives after the
                 // split: the receipt keeps cola's "now" key.
                 line: None,
@@ -3464,7 +3465,7 @@ impl Turn {
                 reply_to: reply_to.to_string(),
                 kind,
                 receipt_pushed: false,
-                notices: Vec::new(),
+                skill_display: SkillDisplay::default(),
                 line: Some(line),
                 handover,
             });
@@ -4094,9 +4095,9 @@ pub(crate) struct TurnRecovery {
     /// The skills the turn loaded (spec #652, ticket #654), re-attached by the
     /// resubmit. Empty for an ordinary prompt.
     pub(crate) skills: Vec<PromptSkill>,
-    /// The skill receipt lines the original card carried, repeated on the
+    /// The skill display the original card carried, repeated on the
     /// resubmitted card (#1272). Empty for an ordinary prompt.
-    pub(crate) skill_notices: Vec<String>,
+    pub(crate) skill_display: SkillDisplay,
     pub(crate) reply_to: String,
     pub(crate) subtitle: String,
     pub(crate) requester_open_id: Option<String>,
@@ -4128,7 +4129,7 @@ impl TurnRecovery {
             cola_message_id,
             files: Vec::new(),
             skills: self.skills,
-            skill_notices: self.skill_notices,
+            skill_display: self.skill_display,
             // A recovery never routes through the advisory read (its own
             // decision already judged the run): an ordinary card.
             advisory_live: false,
@@ -4693,7 +4694,7 @@ impl Turn {
             session_id: session_id.to_string(),
             prompt,
             skills: card.acc.skills().to_vec(),
-            skill_notices: card.acc.skill_notices().to_vec(),
+            skill_display: card.acc.skill_display().clone(),
             reply_to: card.acc.reply_to_message_id().unwrap_or_default().to_string(),
             subtitle: card.acc.title().to_string(),
             requester_open_id: card.acc.requester_open_id().map(str::to_string),
@@ -5730,15 +5731,15 @@ mod tests {
             cola_message_id: None,
             files: Vec::new(),
             skills: Vec::new(),
-            skill_notices: Vec::new(),
+            skill_display: SkillDisplay::default(),
             advisory_live: false,
         }
     }
 
-    /// #1272: the Unreceived resubmit repeats the original card's skill receipt
-    /// lines on its new card.
+    /// #1272: the Unreceived resubmit repeats the original card's skill display
+    /// (warning line and folded body) on its new card.
     #[tokio::test]
-    async fn a_recovery_context_carries_the_skill_notices() {
+    async fn a_recovery_context_carries_the_skill_display() {
         let _wd = test_work_dir();
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(&dir.path().join("sessions.json"));
@@ -5747,17 +5748,23 @@ mod tests {
         Turn::seed_card(&cards, "ses_test", Some("om_live")).await;
         Turn::set_card_state(&cards, "ses_test", crate::feishu::card::CardState::Unreceived).await;
         Turn::set_reply_target(&cards, "ses_test", "msg_1").await;
+        let display = SkillDisplay {
+            notices: vec!["⚠️ 未找到技能：`nope`".into()],
+            folds: vec![crate::feishu::card::skill::LoadedSkillFold {
+                title: "🧩 已加载技能：Implement Spec".into(),
+                body: "Drive it.".into(),
+            }],
+        };
         {
             let mut card = cards.card("ses_test").await.expect("the seeded card");
             card.acc.set_prompt("/skill implement-spec 644");
-            card.acc
-                .set_skill_notices(&["🧩 已加载技能：Implement Spec".to_string()]);
+            card.acc.set_skill_display(&display);
         }
         let recovery = Turn::claim_recovery(&cards, "ses_test", crate::feishu::card::CardState::Unreceived)
             .await
             .expect("the Unreceived card offers recovery");
         let context = recovery.into_context(ThreadKey::new("chat_1".into(), "chat_1".into()), None);
-        assert_eq!(context.skill_notices, ["🧩 已加载技能：Implement Spec"]);
+        assert_eq!(context.skill_display, display);
     }
 
     /// ADR-0080 (CI gate): a continuation create whose staged cursor can no

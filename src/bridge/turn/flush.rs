@@ -1660,10 +1660,11 @@ pub(super) async fn flush_card_locked(
     flush_outcome(wrote, refused)
 }
 
-/// Write one receipt line per queued supplement that does not have one yet, in
-/// arrival order. Exactly once per supplement: the per-entry flag travels with
-/// the queue, so a flush retried after a failed continuation send re-applies
-/// nothing — and a supplement queued after that attempt still gets its line.
+/// Write one receipt line (and any skill warning lines / folds) per queued
+/// supplement that does not have one yet, in arrival order. Exactly once per
+/// supplement: the per-entry flag travels with the queue, so a flush retried
+/// after a failed continuation send re-applies nothing — and a supplement
+/// queued after that attempt still gets its content.
 async fn push_queued_receipts(cards: &CardsHandle, session_id: &str) {
     let Some(mut card) = cards.card(session_id).await else {
         return;
@@ -1676,9 +1677,8 @@ async fn push_queued_receipts(cards: &CardsHandle, session_id: &str) {
         let line = card.pending_split[i].line.clone();
         let key = line.as_ref().map(|line| line.at);
         card.acc.push_receipt_at(key, kind.receipt());
-        for notice in card.pending_split[i].notices.clone() {
-            card.acc.push_receipt_at(key, &notice);
-        }
+        let skill_display = card.pending_split[i].skill_display.clone();
+        card.acc.push_skill_display_at(key, &skill_display);
         if kind == SplitKind::Residual {
             // The neutral residual floor fires at most once per request (spec
             // #602, ticket #606): mark the chain the moment its receipt is

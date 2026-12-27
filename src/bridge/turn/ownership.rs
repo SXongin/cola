@@ -839,7 +839,7 @@ mod tests {
                 reply_to: "om_user".into(),
                 kind: SplitKind::Supplement,
                 receipt_pushed: false,
-                notices: Vec::new(),
+                skill_display: Default::default(),
                 line: None,
                 handover: false,
             });
@@ -952,7 +952,7 @@ mod tests {
                 reply_to: "om_user".into(),
                 kind: SplitKind::Supplement,
                 receipt_pushed: false,
-                notices: Vec::new(),
+                skill_display: Default::default(),
                 line: None,
                 handover: false,
             });

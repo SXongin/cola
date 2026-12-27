@@ -28,6 +28,7 @@
 use crate::backend::{Compaction, MessageId, Part, TranscriptMessage};
 use crate::bridge::chain::EndingKey;
 use crate::feishu::card::ledger::TaskCompletionEntry;
+use crate::feishu::card::skill::LoadedSkillFold;
 use crate::feishu::card::tool_render::ToolPanel;
 #[cfg(test)]
 use std::cell::Cell;
@@ -487,6 +488,10 @@ pub(super) enum TimelineKind {
     /// everything that was on the card when the Host clicked and above
     /// everything resolved afterwards.
     Receipt(String),
+    /// One loaded skill's folded panel (#1272), seated at the turn's head so
+    /// each skill body is readable while the card splitter can place it on its
+    /// own slice like any Tool Panel.
+    SkillFold(LoadedSkillFold),
     /// A completed Background Task's ledger entry (ADR-0060): the mechanical
     /// completion line as a folded collapsible panel's title, the task's
     /// identity and timing in the fold. Keyed at the Wake's own server time,
@@ -528,6 +533,11 @@ pub(super) enum SyntheticEntry<'a> {
     /// One receipt line: a click's receipt, a merge opening, a receive hint,
     /// the residual marker, a skipped-content note or a split line.
     Receipt { text: &'a str, at: Option<i64> },
+    /// One loaded skill's fold panel.
+    SkillFold {
+        fold: &'a LoadedSkillFold,
+        at: Option<i64>,
+    },
     /// One compaction row. `at` is the pre-floor seed, `message_time` its
     /// message's server time (the Interaction Receipt cut, `None` when
     /// timeless), and `row` its merge identity: a repeated fact at that
@@ -1393,6 +1403,10 @@ impl Timeline {
             SyntheticEntry::Receipt { text, at } => {
                 let key = at.unwrap_or_else(|| self.next_order());
                 return Some(self.seat_synthetic(key, None, None, TimelineKind::Receipt(text.to_string())));
+            }
+            SyntheticEntry::SkillFold { fold, at } => {
+                let key = at.unwrap_or_else(|| self.next_order());
+                return Some(self.seat_synthetic(key, None, None, TimelineKind::SkillFold(fold.clone())));
             }
             SyntheticEntry::Compaction {
                 fact,

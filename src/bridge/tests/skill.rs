@@ -177,12 +177,43 @@ async fn turn_card(fx: &SkillFixture) -> serde_json::Value {
         .expect("the turn replies a card")
 }
 
-/// The one visible line carrying `prefix`, e.g. a skill receipt.
+/// The one visible line carrying `prefix`, e.g. the unknown-id warning.
 fn receipt_line(card: &serde_json::Value, prefix: &str) -> String {
     card_texts(card)
         .into_iter()
         .find(|line| line.starts_with(prefix))
         .unwrap_or_else(|| panic!("no line starts with {prefix:?}: {}", card_text(card)))
+}
+
+/// Every loaded-skill fold panel on `card`, in body order.
+fn skill_folds(card: &serde_json::Value) -> Vec<&serde_json::Value> {
+    card["body"]["elements"]
+        .as_array()
+        .expect("card body elements")
+        .iter()
+        .filter(|element| {
+            element::is(element, ElementTag::Panel)
+                && element["header"]["title"]["content"]
+                    .as_str()
+                    .is_some_and(|title| title.starts_with("🧩 已加载技能"))
+        })
+        .collect()
+}
+
+/// The visible title of each loaded-skill fold.
+fn skill_fold_titles(card: &serde_json::Value) -> Vec<String> {
+    skill_folds(card)
+        .iter()
+        .map(|panel| panel["header"]["title"]["content"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The body markdown of one loaded-skill fold.
+fn skill_fold_body(panel: &serde_json::Value) -> String {
+    panel["elements"][0]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Wait until `recorder` holds at least `n` entries (a submission off the ack
@@ -237,10 +268,10 @@ async fn repeated_skill_tokens_load_every_skill_in_order() {
 }
 
 /// A resolved `/skill <id>` no longer replies a separate loaded-skill card:
-/// the loaded skills ride the Turn's own card as a receipt line, with no skill
-/// body rendered there (#1272).
+/// the Turn's own card carries one folded panel per loaded skill, with its
+/// body readable under the fold title (#1272).
 #[tokio::test]
-async fn a_resolved_skill_rides_the_turn_card_as_a_receipt_without_a_separate_card() {
+async fn a_resolved_skill_folds_into_the_turn_card_without_a_separate_card() {
     let fx = SkillFixture::build().await;
 
     fx.send("/skill implement-spec 644").await;
@@ -251,27 +282,33 @@ async fn a_resolved_skill_rides_the_turn_card_as_a_receipt_without_a_separate_ca
         "only the Turn's reply card is posted — no dedicated loaded-skill card"
     );
     let card = turn_card(&fx).await;
-    assert_eq!(
-        receipt_line(&card, "🧩 已加载技能："),
-        "🧩 已加载技能：Implement Spec",
-        "the receipt names the canonical skill: {card}"
-    );
-    let text = card_text(&card);
+    assert_eq!(skill_fold_titles(&card), ["🧩 已加载技能：Implement Spec"]);
+    let body = skill_fold_body(skill_folds(&card)[0]);
     assert!(
-        !text.contains("Drive it."),
-        "the skill body is not rendered on the card: {text}"
+        body.contains("Drive it."),
+        "the fold carries the skill body: {body}"
     );
     assert!(
         card.to_string().len() <= crate::feishu::card::FEISHU_CARD_LIMIT_BYTES,
         "the card stays under Feishu's byte ceiling: {} bytes",
         card.to_string().len()
     );
+    // The initial Loading reply already carries the same fold, before the
+    // first streaming PATCH.
+    let loading = fx
+        .platform
+        .replied_cards()
+        .await
+        .pop()
+        .expect("the Turn loading reply");
+    assert_eq!(skill_fold_titles(&loading), ["🧩 已加载技能：Implement Spec"]);
+    assert!(skill_fold_body(skill_folds(&loading)[0]).contains("Drive it."));
 }
 
 /// Repeated ids dedupe by id, first-occurrence order preserved: `/skill a
-/// /skill a` attaches the skill once and its receipt names it once.
+/// /skill a` attaches the skill once and shows ONE fold.
 #[tokio::test]
-async fn repeated_tokens_dedupe_to_one_receipt_name_and_one_attachment() {
+async fn repeated_tokens_dedupe_to_one_fold_and_one_attachment() {
     let fx = SkillFixture::build().await;
 
     fx.send("/skill implement-spec /skill implement-spec").await;
@@ -283,16 +320,16 @@ async fn repeated_tokens_dedupe_to_one_receipt_name_and_one_attachment() {
     );
     let card = turn_card(&fx).await;
     assert_eq!(
-        receipt_line(&card, "🧩 已加载技能："),
-        "🧩 已加载技能：Implement Spec",
-        "the receipt names the distinct skill once: {card}"
+        skill_fold_titles(&card),
+        ["🧩 已加载技能：Implement Spec"],
+        "one fold per distinct skill: {card}"
     );
 }
 
-/// A multi-skill dispatch names every DISTINCT loaded skill, in
-/// first-occurrence order, on one receipt line.
+/// A multi-skill dispatch folds every DISTINCT loaded skill, one panel each,
+/// in first-occurrence order.
 #[tokio::test]
-async fn a_multi_skill_dispatch_names_each_distinct_skill_in_order() {
+async fn a_multi_skill_dispatch_folds_one_panel_per_distinct_skill() {
     let fx = SkillFixture::build().await;
 
     fx.send("/skill foreman /skill implement-spec /skill foreman")
@@ -300,17 +337,19 @@ async fn a_multi_skill_dispatch_names_each_distinct_skill_in_order() {
 
     let card = turn_card(&fx).await;
     assert_eq!(
-        receipt_line(&card, "🧩 已加载技能："),
-        "🧩 已加载技能：Foreman、Implement Spec",
+        skill_fold_titles(&card),
+        ["🧩 已加载技能：Foreman", "🧩 已加载技能：Implement Spec"],
         "distinct skills, first-occurrence order: {card}"
     );
+    assert!(skill_fold_body(skill_folds(&card)[0]).contains("Run the batch."));
+    assert!(skill_fold_body(skill_folds(&card)[1]).contains("Drive it."));
 }
 
-/// Five skills with 3,000-character bodies each must not bloat the Turn card:
-/// the receipt names them without the bodies, and every PATCH stays under
-/// Feishu's byte ceiling (#1272).
+/// Five skills with 3,000-character bodies each stay under Feishu's byte
+/// ceiling: the Turn card carries all five clipped folds and every PATCH fits
+/// (#1272).
 #[tokio::test]
-async fn a_multi_skill_dispatch_with_large_bodies_keeps_the_turn_card_small() {
+async fn a_multi_skill_dispatch_with_large_bodies_keeps_the_turn_card_valid() {
     let ids = ["alpha", "beta", "gamma", "delta", "epsilon"];
     let mut backend = MockBackend::new(realistic_parts());
     backend.with_skills(
@@ -329,14 +368,19 @@ async fn a_multi_skill_dispatch_with_large_bodies_keeps_the_turn_card_small() {
 
     let card = turn_card(&fx).await;
     assert_eq!(
-        receipt_line(&card, "🧩 已加载技能："),
-        "🧩 已加载技能：Skill alpha、Skill beta、Skill gamma、Skill delta、Skill epsilon"
+        skill_fold_titles(&card),
+        [
+            "🧩 已加载技能：Skill alpha",
+            "🧩 已加载技能：Skill beta",
+            "🧩 已加载技能：Skill gamma",
+            "🧩 已加载技能：Skill delta",
+            "🧩 已加载技能：Skill epsilon",
+        ]
     );
-    let text = card_text(&card);
-    assert!(
-        !text.contains(&"x".repeat(100)),
-        "no skill body rides the card: {text}"
-    );
+    for panel in skill_folds(&card) {
+        let body = skill_fold_body(panel);
+        assert_eq!(body.chars().count(), 3_000, "each body keeps its 3,000-char cap");
+    }
     for patch in fx.platform.updated_cards().await {
         assert!(
             patch.to_string().len() <= crate::feishu::card::FEISHU_CARD_LIMIT_BYTES,
@@ -351,20 +395,58 @@ async fn a_multi_skill_dispatch_with_large_bodies_keeps_the_turn_card_small() {
     );
 }
 
-/// A skill the list read carried no `content` for still appears in the receipt
-/// line: the confirmation depends on resolution, not on a body being present.
+/// Five 3,000-character CJK bodies also stay under Feishu's limit: the shared
+/// 24 KB budget keeps the first two bodies in full and renders the rest with
+/// the bounded omission marker.
 #[tokio::test]
-async fn an_empty_content_skill_still_appears_in_the_receipt() {
+async fn a_multi_skill_cjk_dispatch_stays_within_budget_and_card_limit() {
+    let ids = ["a1", "a2", "a3", "a4", "a5"];
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_skills(
+        ids.iter()
+            .map(|id| SkillInfo {
+                id: (*id).into(),
+                name: format!("Skill {id}"),
+                description: None,
+                content: Some("字".repeat(3_000)),
+            })
+            .collect(),
+    );
+    let fx = SkillFixture::with(backend).await;
+
+    fx.send("#a1 #a2 #a3 #a4 #a5 644").await;
+
+    let card = turn_card(&fx).await;
+    let folds = skill_folds(&card);
+    assert_eq!(folds.len(), 5);
+    assert_eq!(skill_fold_body(folds[0]).chars().count(), 3_000);
+    assert_eq!(skill_fold_body(folds[1]).chars().count(), 3_000);
+    assert_eq!(skill_fold_body(folds[2]), "（内容过长，已省略）");
+    for patch in fx.platform.updated_cards().await {
+        assert!(
+            patch.to_string().len() <= crate::feishu::card::FEISHU_CARD_LIMIT_BYTES,
+            "a CJK Turn PATCH exceeded Feishu's ceiling: {} bytes",
+            patch.to_string().len()
+        );
+    }
+    assert!(
+        card.to_string().len() <= crate::feishu::card::FEISHU_CARD_LIMIT_BYTES,
+        "the CJK Turn card stays under Feishu's byte ceiling: {} bytes",
+        card.to_string().len()
+    );
+}
+
+/// A skill the list read carried no `content` for still renders its titled
+/// fold; the empty body degrades to a marker, never an empty panel.
+#[tokio::test]
+async fn an_empty_content_skill_still_renders_a_titled_fold() {
     let fx = SkillFixture::build().await;
 
     fx.send("/skill hidden-tool").await;
 
     let card = turn_card(&fx).await;
-    assert_eq!(
-        receipt_line(&card, "🧩 已加载技能："),
-        "🧩 已加载技能：Hidden Tool"
-    );
-    assert!(!card_text(&card).contains("（无说明）"), "{card}");
+    assert_eq!(skill_fold_titles(&card), ["🧩 已加载技能：Hidden Tool"]);
+    assert_eq!(skill_fold_body(skill_folds(&card)[0]), "（无说明）");
 }
 
 /// A bare `/skill <id>` — no text after the token — is accepted and still loads
@@ -398,12 +480,10 @@ async fn hash_skill_token_loads_the_skill_and_keeps_the_message_text() {
         vec![vec![resolved("implement-spec")]],
         "the #<id> token attaches the canonical list entry"
     );
-    // The same receipt line on the Turn card a typed dispatch carries.
+    // The same folded panel on the Turn card a typed dispatch carries.
     let card = turn_card(&fx).await;
-    assert_eq!(
-        receipt_line(&card, "🧩 已加载技能："),
-        "🧩 已加载技能：Implement Spec"
-    );
+    assert_eq!(skill_fold_titles(&card), ["🧩 已加载技能：Implement Spec"]);
+    assert!(skill_fold_body(skill_folds(&card)[0]).contains("Drive it."));
 }
 
 /// Two `#<id>` tokens load both skills, in order, from one list read.
@@ -533,10 +613,8 @@ async fn a_partly_unknown_hash_dispatch_names_the_unknown_id() {
         warning.contains("no-such-skill"),
         "the unknown id is named: {warning}"
     );
-    assert_eq!(
-        receipt_line(&card, "🧩 已加载技能："),
-        "🧩 已加载技能：Implement Spec"
-    );
+    assert_eq!(skill_fold_titles(&card), ["🧩 已加载技能：Implement Spec"]);
+    assert!(skill_fold_body(skill_folds(&card)[0]).contains("Drive it."));
 }
 
 /// A `#` wedged inside a word is prose, not a skill token (spec #662):
@@ -818,27 +896,26 @@ async fn a_picker_row_tap_submits_the_skill_command() {
         *fx.prompt_skills.lock().await,
         vec![vec![resolved("implement-spec")]]
     );
-    // The tap path's Turn card carries the same receipt line as a typed
+    // The tap path's Turn card carries the same folded panel as a typed
     // command, and replies under the ORIGINAL user message (spec #652).
     let replied = fx.platform.replied_cards_with_targets().await;
     let (target, card) = replied
         .iter()
-        .find(|(_, card)| card_text(card).contains("🧩 已加载技能：Implement Spec"))
-        .expect("the Turn card carries the loaded-skill receipt");
+        .find(|(_, card)| {
+            !skill_folds(card).is_empty() && skill_fold_titles(card) == ["🧩 已加载技能：Implement Spec"]
+        })
+        .expect("the Turn card carries the loaded-skill fold");
     assert_eq!(
         target, "msg_skill",
         "the Turn card replies under the user's message, not the picker card"
     );
-    assert_eq!(
-        receipt_line(card, "🧩 已加载技能："),
-        "🧩 已加载技能：Implement Spec"
-    );
+    assert!(skill_fold_body(skill_folds(card)[0]).contains("Drive it."));
 }
 
 /// A dispatch that resolves at least one id keeps the ids that resolve and
 /// submits — the spec's "keeps the ids that resolve" — so a typo alongside a
 /// valid id does not block the load. The Turn card opens with a
-/// `⚠️ 未找到技能：…` receipt naming the unknown ids (Q19): nothing is dropped
+/// `⚠️ 未找到技能：…` line naming the unknown ids (Q19): nothing is dropped
 /// silently. Only a dispatch that resolves NOTHING (a lone unknown id included)
 /// shows the error-plus-picker card.
 #[tokio::test]
@@ -865,15 +942,13 @@ async fn a_partly_unknown_dispatch_submits_the_resolved_skills() {
         warning.contains("nope"),
         "the Turn card names the unknown id: {warning}"
     );
-    assert_eq!(
-        receipt_line(&card, "🧩 已加载技能："),
-        "🧩 已加载技能：Implement Spec"
-    );
+    assert_eq!(skill_fold_titles(&card), ["🧩 已加载技能：Implement Spec"]);
+    assert!(skill_fold_body(skill_folds(&card)[0]).contains("Drive it."));
 }
 
 /// A mixed dispatch with a very long unknown id must not bloat the card: the
-/// `⚠️ 未找到技能：…` receipt line is bounded by itself, so the card stays
-/// under Feishu's byte ceiling.
+/// `⚠️ 未找到技能：…` line is bounded by itself, so the card stays under
+/// Feishu's byte ceiling.
 #[tokio::test]
 async fn a_mixed_dispatch_bounds_the_unknown_id_error_line() {
     let fx = SkillFixture::build().await;
@@ -955,11 +1030,11 @@ async fn a_long_unknown_id_picker_fallback_is_bounded() {
     );
 }
 
-/// A skill with an over-long name is clipped in its receipt line: an unbounded
+/// A skill with an over-long name is clipped in its fold title: an unbounded
 /// name could alone push the card past Feishu's 30 KB limit. The clip matches
 /// the picker's row-label budget.
 #[tokio::test]
-async fn an_overlong_skill_name_is_clipped_in_the_receipt_line() {
+async fn an_overlong_skill_name_is_clipped_in_the_fold_title() {
     let mut backend = MockBackend::new(realistic_parts());
     backend.with_skills(vec![SkillInfo {
         id: "long".into(),
@@ -972,13 +1047,13 @@ async fn an_overlong_skill_name_is_clipped_in_the_receipt_line() {
     fx.send("/skill long").await;
 
     let card = turn_card(&fx).await;
-    let line = receipt_line(&card, "🧩 已加载技能：");
+    let title = skill_fold_titles(&card).remove(0);
     assert!(
-        line.chars().count() <= crate::feishu::card::skill::LOADED_SKILLS_LINE_CHARS,
-        "the receipt line is bounded, not 500 chars: {} chars",
-        line.chars().count()
+        title.chars().count() <= crate::feishu::card::picker::SKILL_ROW_LABEL_CHARS + 20,
+        "the fold title is bounded: {} chars",
+        title.chars().count()
     );
-    assert!(line.ends_with('…'), "a clipped name carries the marker: {line}");
+    assert!(title.ends_with('…'), "a clipped name carries the marker: {title}");
     assert!(
         card.to_string().len() <= crate::feishu::card::FEISHU_CARD_LIMIT_BYTES,
         "the card stays under Feishu's byte ceiling"
@@ -1068,10 +1143,11 @@ async fn a_skill_command_during_a_live_turn_carries_its_skills_to_the_supplement
     );
     let card = supplement_continuation(&fx.platform, "msg_skill").await;
     assert_eq!(
-        receipt_line(&card, "🧩 已加载技能："),
-        "🧩 已加载技能：Implement Spec",
-        "the supplement continuation carries the loaded-skill receipt: {card}"
+        skill_fold_titles(&card),
+        ["🧩 已加载技能：Implement Spec"],
+        "the supplement continuation carries the loaded-skill fold: {card}"
     );
+    assert!(skill_fold_body(skill_folds(&card)[0]).contains("Drive it."));
 }
 
 /// `/skill <id>` on a serverless cola runs Lazy Start BEFORE the skill-list read

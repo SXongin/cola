@@ -7029,18 +7029,23 @@ Index: /x/src/main.rs
         );
     }
 
-    /// A skill attachment renders no fold on the live Turn card (#1272): the
-    /// skill content rides the prompt's structured attachment, and the card
-    /// carries only the receipt line the Turn pushed at its head.
+    /// A skill dispatch renders its loaded-skill fold at the head of the live
+    /// Turn card (#1272), with the clipped body under the fold title.
     #[test]
-    fn a_skill_turn_renders_only_its_receipt_not_a_fold() {
+    fn a_skill_turn_renders_its_loaded_skill_fold() {
         let mut acc = StreamAccumulator::new("test");
         acc.set_cola_message_id("msg_cola_1");
         acc.set_skills(&[crate::backend::PromptSkill {
             id: "implement-spec".into(),
             name: "Implement Spec".into(),
         }]);
-        acc.push_receipt_at(Some(0), "🧩 已加载技能：Implement Spec");
+        acc.set_skill_display(&crate::feishu::card::skill::SkillDisplay {
+            notices: Vec::new(),
+            folds: vec![crate::feishu::card::skill::LoadedSkillFold {
+                title: "🧩 已加载技能：Implement Spec".into(),
+                body: "Drive it.".into(),
+            }],
+        });
         let transcript = SessionTranscript::new(vec![
             typed_message(
                 "msg_cola_1",
@@ -7056,9 +7061,10 @@ Index: /x/src/main.rs
         let text = card.to_string();
         assert!(text.contains("🧩 已加载技能：Implement Spec"), "{text}");
         assert!(
-            !text.contains("collapsible_panel"),
-            "the live Turn card must not carry a skill fold: {card}"
+            text.contains("Drive it."),
+            "the fold carries the skill body: {text}"
         );
+        assert!(text.contains("collapsible_panel"), "the fold is a panel: {card}");
     }
 
     /// A user message's File Content never reaches the live card (ADR-0076):
