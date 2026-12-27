@@ -92,8 +92,8 @@ and, after it succeeds, continues into normal startup — scan once and the bot
 is running. To bind or update an app without starting the bot, or in a
 non-interactive shell, run `cola setup` instead. Both use Feishu's Device Flow:
 
-1. Open the verification link (or scan the QR code on a TTY) and confirm in
-   Feishu. The launcher page prefills cola's required scopes, the
+1. Open the verification link (or scan the QR code on a TTY that can display
+   it) and confirm in Feishu. The launcher page prefills cola's required scopes, the
    `im.message.receive_v1` event and the `card.action.trigger` callback. An
    interactive first run with no valid config lets you create a new app or
    select an existing one on the landing page; a non-interactive/scripted first
@@ -128,6 +128,9 @@ non-interactive shell, run `cola setup` instead. Both use Feishu's Device Flow:
    answer while keeping the committed binding. Pass `--json` for structured
    output.
 
+On an interactive terminal the QR code is drawn only when the complete
+link-plus-QR block fits the detected terminal size; a smaller terminal gets the
+link plus a size hint instead, so the code never wraps or scrolls out of view.
 Non-TTY: explicit `cola setup` prints the link without a QR and polls within
 the device-code expiry (Ctrl-C cancels); bare `cola` with no valid config fails
 fast and tells you to run `cola setup`, never waiting for a scan.

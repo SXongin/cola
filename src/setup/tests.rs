@@ -11,6 +11,7 @@ mod cli;
 mod default_client;
 mod optional;
 mod preflight;
+mod terminal;
 
 use super::config::{self, ConfigState};
 use super::{
@@ -732,47 +733,6 @@ async fn setup_refuses_ready_when_version_readback_fails_with_nothing_else_missi
 }
 
 // ---- TTY / non-TTY entry and setup behavior ----
-
-#[test]
-fn terminal_qr_renders_a_block_image_for_a_verification_url() {
-    let url = "https://open.feishu.cn/page/launcher?user_code=abc&addons=xyz";
-    let qr = super::render_terminal_qr(url).unwrap();
-    assert!(qr.lines().count() > 4, "a QR block spans many rows: {qr}");
-    assert!(
-        qr.contains(['█', '▀', '▄']),
-        "the terminal renderer draws block pixels: {qr}"
-    );
-}
-
-#[test]
-fn verification_display_shows_the_qr_only_on_an_interactive_terminal() {
-    let url = "https://open.feishu.cn/page/launcher?user_code=abc";
-
-    let interactive = super::verification_display(url, true);
-    assert!(interactive.contains(url), "{interactive}");
-    assert!(
-        interactive.contains(['█', '▀', '▄']),
-        "a TTY display draws the QR block: {interactive}"
-    );
-
-    let piped = super::verification_display(url, false);
-    assert!(piped.contains(url), "{piped}");
-    assert!(
-        !piped.contains(['█', '▀', '▄']),
-        "a non-TTY display must not draw a QR block: {piped}"
-    );
-}
-
-#[test]
-fn an_unrenderable_verification_url_still_prints_the_link() {
-    let url = format!("https://open.feishu.cn/page/launcher?addons={}", "a".repeat(4000));
-    let display = super::verification_display(&url, true);
-    assert!(display.contains(&url), "the link remains: {display}");
-    assert!(
-        display.contains("无法生成二维码"),
-        "the QR failure is a warning, not a setup failure: {display}"
-    );
-}
 
 #[test]
 fn bare_entry_fails_fast_without_a_tty_and_enters_setup_on_a_tty() {

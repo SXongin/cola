@@ -1138,13 +1138,39 @@ pub(crate) fn render_readiness(readiness: &Readiness, app_id: &str) -> String {
     }
 }
 
+const INTERACTIVE_VERIFICATION_PROMPT: &str = "请在浏览器打开以下链接，并在飞书中确认应用配置：";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalSize {
+    columns: usize,
+    rows: usize,
+}
+
+fn detect_terminal_size() -> Option<TerminalSize> {
+    terminal_size::terminal_size().map(|(width, height)| TerminalSize {
+        columns: usize::from(width.0),
+        rows: usize::from(height.0),
+    })
+}
+
+fn wrapped_rows(text: &str, columns: usize) -> usize {
+    text.split('\n')
+        .map(|line| {
+            let width: usize = line.chars().map(|ch| if ch.is_ascii() { 1 } else { 2 }).sum();
+            width.max(1).div_ceil(columns)
+        })
+        .sum()
+}
+
 /// Render `url` as a terminal QR symbol. A construction failure stays the
 /// caller's to report: the link remains the authoritative instruction.
 fn render_terminal_qr(url: &str) -> Result<String, qrcode::types::QrError> {
-    use qrcode::QrCode;
     use qrcode::render::unicode;
+    use qrcode::{EcLevel, QrCode};
 
-    let code = QrCode::new(url.as_bytes())?;
+    // A terminal is a clean display; low error correction keeps the symbol
+    // compact enough to fit common window sizes.
+    let code = QrCode::with_error_correction_level(url.as_bytes(), EcLevel::L)?;
     Ok(code
         .render::<unicode::Dense1x2>()
         .dark_color(unicode::Dense1x2::Light)
@@ -1152,19 +1178,36 @@ fn render_terminal_qr(url: &str) -> Result<String, qrcode::types::QrError> {
         .build())
 }
 
-/// The verification prompt: an interactive terminal gets a scannable QR block,
-/// a non-interactive one only the link, so redirected output never carries a
-/// drawn code.
-fn verification_display(url: &str, interactive: bool) -> String {
+/// The verification prompt: an interactive terminal gets a scannable QR block
+/// only when the whole link-plus-QR block fits its reported size, while a
+/// non-interactive or undersized terminal gets the link alone.
+fn verification_display(url: &str, interactive: bool, terminal: Option<TerminalSize>) -> String {
     if !interactive {
         return format!("请在浏览器打开以下验证链接，并在飞书中确认：\n{url}");
     }
-    let mut display = format!("请在浏览器打开以下链接，并在飞书中确认应用配置：\n{url}");
-    match render_terminal_qr(url) {
-        Ok(qr) => display.push_str(&format!("\n\n{qr}")),
-        Err(error) => display.push_str(&format!("\n⚠️ 无法生成二维码（{error}），请直接使用上方链接。")),
+    let link = format!("{INTERACTIVE_VERIFICATION_PROMPT}\n{url}");
+    let qr = match render_terminal_qr(url) {
+        Ok(qr) => qr,
+        Err(error) => return format!("{link}\n⚠️ 无法生成二维码（{error}），请直接使用上方链接。"),
+    };
+    let Some(terminal) = terminal else {
+        return format!("⚠️ 无法获取终端尺寸，已省略二维码；请直接使用下方链接。\n{link}");
+    };
+    let qr_columns = qr.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+    let qr_rows = qr.lines().count();
+    let block_rows = wrapped_rows(INTERACTIVE_VERIFICATION_PROMPT, terminal.columns)
+        + wrapped_rows(url, terminal.columns)
+        + 1
+        + qr_rows;
+    // `CliIo::write_line` adds a trailing newline; keep one spare row so it
+    // cannot scroll the QR's top row off screen.
+    if qr_columns > terminal.columns || block_rows >= terminal.rows {
+        return format!(
+            "⚠️ 当前终端 {}×{} 放不下完整二维码，已省略；请直接使用下方链接，或放大终端后重试。\n{link}",
+            terminal.columns, terminal.rows
+        );
     }
-    display
+    format!("{link}\n\n{qr}")
 }
 
 enum BindFlow {
@@ -1244,7 +1287,12 @@ async fn bind_and_persist(
     flow.announce(&paths);
     let access_path = config::access_file_path(&paths.config_path, &paths.home);
     let mut flow_state = DeviceFlow::begin(transport, options).await?;
-    paths.out(verification_display(flow_state.verification_url(), interactive));
+    let terminal = if interactive { detect_terminal_size() } else { None };
+    paths.out(verification_display(
+        flow_state.verification_url(),
+        interactive,
+        terminal,
+    ));
     let creds = flow_state.wait(transport).await?;
     if flow.rejects(&creds) {
         anyhow::bail!(

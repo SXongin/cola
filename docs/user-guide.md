@@ -131,8 +131,8 @@ cola setup
 
 On an interactive terminal with no valid config, bare `cola` also enters setup
 and continues into normal startup after success. `cola setup` runs Feishu's
-Device Flow: open the verification link (or scan the QR code on a TTY) and
-confirm the app in Feishu. With no valid `[feishu]` config, an interactive
+Device Flow: open the verification link (or scan the QR code on a TTY that can
+display it) and confirm the app in Feishu. With no valid `[feishu]` config, an interactive
 terminal opens a landing page that offers both creating a new app and selecting
 an existing app you own or administer; a non-interactive/scripted run creates a
 new app (`createOnly=true`) so scripts stay deterministic. An existing
@@ -167,9 +167,12 @@ Credentials are written only after the scan succeeds, to `~/.cola/cola.toml`
 (or the `--config <path>` you passed) with mode 0600. The write updates only the
 `[feishu]` `app_id` / `app_secret` keys, preserving other tables, comments and
 formatting; a malformed config is refused untouched with a pointer to
-`cola config validate`. Non-TTY runs print the link without a QR and poll within
-the device-code expiry (Ctrl-C cancels); non-TTY bare `cola` fails fast with a
-`cola setup` hint and never waits.
+`cola config validate`. An interactive terminal draws the QR only when the
+complete link-plus-QR block fits its detected size; otherwise it prints the link
+and a size hint so the code is never wrapped or scrolled out of view. Non-TTY
+runs print the link without a QR and poll within the device-code expiry (Ctrl-C
+cancels); non-TTY bare `cola` fails fast with a `cola setup` hint and never
+waits.
 
 After binding, or when the app is already ready, `cola setup` also runs a
 read-only local Agent Client preflight alongside the Feishu result. It lists
