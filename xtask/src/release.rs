@@ -128,6 +128,7 @@ fn plan(facts: &Facts, target: &Version, release_branch: &str) -> CutPlan {
 
 fn run(target: &Version, yes: bool) -> Result<()> {
     let release_branch = format!("release/{target}");
+    git(&["fetch", "--tags", "--quiet"])?;
     let mut plan = classify(target, &release_branch)?;
     if !matches!(plan, CutPlan::Refuse(_)) && !git(&["status", "--porcelain"])?.is_empty() {
         return Err(
@@ -214,10 +215,8 @@ fn previous_release(tags: &[String], target: &Version) -> Result<Version> {
 
 /// The release preflight compares both the previous shipped tag's state
 /// fixture and the target release's fixture with the current reader contract.
-/// The caller syncs `main` first on main-branch states; this fetches tags so a
-/// stale local tag cannot pick the wrong previous release.
+/// The caller syncs `main` and fetches tags first on main-branch states.
 fn preflight_release_state(target: &Version) -> Result<()> {
-    git(&["fetch", "--tags", "--quiet"])?;
     let tags: Vec<String> = git(&["tag", "--list"])?
         .lines()
         .map(str::trim)
