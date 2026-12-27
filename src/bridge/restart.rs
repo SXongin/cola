@@ -540,6 +540,11 @@ pub(crate) fn mark_done_with_card(
     {
         entry.decided = Decided::Done;
         entry.outcome = Some(text.to_string());
-        entry.replay_card = replay_card;
+        // A confirmation card click may have synced a newer settled surface
+        // (cancelled/result) while this task was writing its own card; keep
+        // that surface instead of replacing it with the older planned card.
+        if replay_card.is_none() || entry.replay_card.is_none() {
+            entry.replay_card = replay_card;
+        }
     }
 }

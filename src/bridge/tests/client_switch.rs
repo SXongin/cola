@@ -646,6 +646,48 @@ async fn selector_click_on_current_client_is_a_no_op() {
     assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
 }
 
+/// A forged selector click targeting the running process's active client is
+/// a no-op even when a hand edit moved `bridge.default_client` to another
+/// client: no probe, no rewrite of the hand-edited bytes, no Pending clear,
+/// and no restart.
+#[tokio::test(start_paused = true)]
+async fn selector_click_on_running_client_with_hand_edited_file_is_a_no_op() {
+    let _wd = test_work_dir();
+    let app_content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let disk_content = config_text(Some("bob"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&probe_calls);
+    let service = services(restart.clone(), move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Some(opencode_attached_probe())
+    });
+    let env = build_env(&disk_content, Some(&app_content), service).await;
+    seed_two_pendings(&env.app).await;
+
+    let result = env
+        .app
+        .host_action_on_message(selector_payload("ada"), "om_selector_hand_edited")
+        .await
+        .expect("forged running selector click is answered");
+    assert!(result.card.is_some(), "the click is acknowledged");
+
+    wait_for_patch_text(&env.platform, "om_selector_hand_edited", "已是当前活动项").await;
+    assert_eq!(
+        std::fs::read_to_string(&env.config_path).unwrap(),
+        disk_content,
+        "the hand-edited file bytes are not rewritten"
+    );
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        0,
+        "no target validation or preflight ran"
+    );
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+}
+
 /// An unknown selector target refuses cleanly, naming the available ids, with
 /// no mutation.
 #[tokio::test(start_paused = true)]
@@ -2988,6 +3030,100 @@ async fn selector_click_busy_posts_shared_confirmation_without_mutating() {
         assert_eq!(value["chat_id"], "chat_1");
         assert_eq!(value["thread_id"], "chat_1");
     }
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+}
+
+/// A replayed selector click arriving while the busy-confirmation PATCH is
+/// in flight acknowledges with that same confirmation card, not the earlier
+/// buttonless progress card, so its ack cannot overwrite the controls; it
+/// also performs no second validation, write or restart.
+#[tokio::test(start_paused = true)]
+async fn selector_replay_during_confirmation_patch_keeps_confirmation_controls() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&probe_calls);
+    let service = services(restart.clone(), move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Some(opencode_attached_probe())
+    });
+    let env = build_env(&content, None, service).await;
+    seed_two_pendings(&env.app).await;
+    env.app.inflight.lock().await.insert("ses_busy".into());
+    send_command(&env.app, "/client", "msg_selector_patch_replay").await;
+    let selector = posted_card(&env.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let selector_click = selector_button_value(&selector, "bob");
+    let (entered, release) = env.platform.pause("update", "om_selector_patch_replay");
+
+    let clicked = env
+        .app
+        .host_action_on_message(selector_click.clone(), "om_selector_patch_replay")
+        .await
+        .expect("selector click is answered");
+    assert!(card_text(&clicked.card.expect("click acks progress")).contains("正在切换到 Agent Client"));
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the confirmation PATCH reached the platform and parked");
+
+    let replay = env
+        .app
+        .host_action_on_message(selector_click.clone(), "om_selector_patch_replay")
+        .await
+        .expect("replay during the confirmation PATCH is answered");
+    let replay_card = replay.card.expect("replay acks the planned surface");
+    let replay_text = card_text(&replay_card);
+    assert!(
+        replay_text.contains("将中断 1 个正在进行的回合")
+            && replay_text.contains("`bob`")
+            && !replay_text.contains("正在切换到 Agent Client"),
+        "the replay acknowledges the confirmation card being patched, not stale progress: {replay_text}"
+    );
+    assert_eq!(
+        card_buttons(&replay_card).len(),
+        2,
+        "confirm and cancel controls survive in the replay ack"
+    );
+    let confirm = click(&replay_card, "confirm");
+    let cancel = click(&replay_card, "cancel");
+    assert_eq!(confirm["target_client"], "bob");
+    assert_eq!(cancel["target_client"], "bob");
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        1,
+        "the replay validates nothing"
+    );
+
+    release.notify_one();
+    let patches = wait_for_patch_text(
+        &env.platform,
+        "om_selector_patch_replay",
+        "将中断 1 个正在进行的回合",
+    )
+    .await;
+    assert_eq!(
+        patches.len(),
+        1,
+        "only the planned confirmation card is patched: {patches:?}"
+    );
+    let patched_card = patches_to(&env.platform, "om_selector_patch_replay")
+        .await
+        .last()
+        .cloned()
+        .expect("confirmation card was patched");
+    assert_eq!(
+        card_buttons(&patched_card).len(),
+        2,
+        "the patched card keeps its confirmation controls"
+    );
+    wait_for_selector_done(&env.app, "om_selector_patch_replay").await;
+
     assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
     assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
     assert_eq!(restart.calls(), 0);

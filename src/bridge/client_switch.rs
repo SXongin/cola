@@ -25,6 +25,16 @@ pub(crate) const CLAIM_HELD_CARD_LEAD: &str = "已经在重启或切换 Agent Cl
 pub(crate) const DECLARATION_BUSY_TEXT: &str =
     "⚠️ 有正在创建话题的待建会话尚未完成，这次切换没有执行；请稍后重试。";
 
+/// Which entry point asked to switch: the text command / confirmation click
+/// keeps the switch-back-to-running recovery when the file and process
+/// disagree, while a selector-card click always treats the running process's
+/// active client as the current no-op regardless of a hand-edited file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwitchOrigin {
+    Text,
+    Selector,
+}
+
 /// The outcome of validating a requested Agent Client target without mutating
 /// anything.
 pub(crate) enum TargetCheck {
@@ -199,7 +209,12 @@ enum CurrentTarget {
     Refused(String),
 }
 
-fn inspect_current_target(handles: &CommandHandles, target_id: &str, current: &Config) -> CurrentTarget {
+fn inspect_current_target(
+    handles: &CommandHandles,
+    target_id: &str,
+    current: &Config,
+    origin: SwitchOrigin,
+) -> CurrentTarget {
     let available = configured_client_ids(current);
     if !available.iter().any(|id| id == target_id) {
         return CurrentTarget::Refused(unknown_target_text(target_id, &available));
@@ -209,15 +224,23 @@ fn inspect_current_target(handles: &CommandHandles, target_id: &str, current: &C
         .default_client
         .as_deref()
         .unwrap_or(DEFAULT_CLIENT_ID);
-    // No-op only when both the running process and the file already select
-    // the target: after a failed restart the process still runs the old client
+    // A selector-card click means "switch the running process to this client":
+    // if the process already runs it, the click is a no-op no matter what a
+    // hand edit wrote to `bridge.default_client`. The text command keeps its
+    // recovery: after a failed restart the process still runs the old client
     // while the file names the new one, so `/client <old>` must rewrite the
     // file back rather than treat it as already active.
-    if target_id == handles.active_client_id && selected == target_id {
-        let kind = current
-            .active_client()
-            .map(|active| active.kind)
-            .unwrap_or(handles.active_client_kind);
+    let already_active =
+        target_id == handles.active_client_id && (origin == SwitchOrigin::Selector || selected == target_id);
+    if already_active {
+        let kind = if origin == SwitchOrigin::Selector {
+            handles.active_client_kind
+        } else {
+            current
+                .active_client()
+                .map(|active| active.kind)
+                .unwrap_or(handles.active_client_kind)
+        };
         return CurrentTarget::AlreadyActive { kind };
     }
     CurrentTarget::Proceed
@@ -227,12 +250,16 @@ fn inspect_current_target(handles: &CommandHandles, target_id: &str, current: &C
 /// anything: unknown ids list the configured ids, already-active is a no-op,
 /// and a structurally invalid candidate or failed target Preflight refuses
 /// with the offending key/check.
-pub(crate) async fn check_target(handles: &CommandHandles, target_id: &str) -> TargetCheck {
+pub(crate) async fn check_target(
+    handles: &CommandHandles,
+    target_id: &str,
+    origin: SwitchOrigin,
+) -> TargetCheck {
     let (content, current) = match read_current_config(&handles.config_path) {
         Ok(value) => value,
         Err(text) => return TargetCheck::Refused(text),
     };
-    match inspect_current_target(handles, target_id, &current) {
+    match inspect_current_target(handles, target_id, &current, origin) {
         CurrentTarget::Refused(text) => TargetCheck::Refused(text),
         CurrentTarget::AlreadyActive { .. } => TargetCheck::AlreadyActive {
             target_id: target_id.to_string(),
@@ -252,8 +279,12 @@ pub(crate) async fn check_target(handles: &CommandHandles, target_id: &str) -> T
 /// [`RestartClaim`] and count cola-wide interruption exactly as
 /// `/restart-runtime` does. An unsettled submission forces confirmation rather
 /// than reading as idle.
-pub(crate) async fn plan_switch(handles: &CommandHandles, target_id: &str) -> SwitchPlan {
-    let (target_id, kind) = match check_target(handles, target_id).await {
+pub(crate) async fn plan_switch(
+    handles: &CommandHandles,
+    target_id: &str,
+    origin: SwitchOrigin,
+) -> SwitchPlan {
+    let (target_id, kind) = match check_target(handles, target_id, origin).await {
         TargetCheck::Refused(text) => return SwitchPlan::Refused(text),
         TargetCheck::AlreadyActive { target_id } => {
             return SwitchPlan::AlreadyActive {
@@ -300,13 +331,14 @@ pub(crate) async fn execute_switch_under_claim(
     thread_key: &ThreadKey,
     message_id: &str,
     target_id: &str,
+    origin: SwitchOrigin,
 ) -> SwitchExecution {
     for _ in 0..4 {
         let (content, current) = match read_current_config(&handles.config_path) {
             Ok(value) => value,
             Err(text) => return SwitchExecution::Failed(SwitchFailure::Refused(text)),
         };
-        match inspect_current_target(handles, target_id, &current) {
+        match inspect_current_target(handles, target_id, &current, origin) {
             CurrentTarget::Refused(text) => {
                 return SwitchExecution::Failed(SwitchFailure::Refused(text));
             }
@@ -411,7 +443,7 @@ pub(crate) async fn run_text(
     message_id: &str,
     target_id: &str,
 ) -> crate::error::Result<()> {
-    match plan_switch(handles, target_id).await {
+    match plan_switch(handles, target_id, SwitchOrigin::Text).await {
         SwitchPlan::Refused(text) => {
             handles.flow.platform.reply_text(message_id, &text).await?;
         }
@@ -449,7 +481,9 @@ pub(crate) async fn run_text(
             }
         }
         SwitchPlan::Ready { target_id, claim } => {
-            let execution = execute_switch_under_claim(handles, thread_key, message_id, &target_id).await;
+            let execution =
+                execute_switch_under_claim(handles, thread_key, message_id, &target_id, SwitchOrigin::Text)
+                    .await;
             match execution {
                 SwitchExecution::Switched {
                     target_id,

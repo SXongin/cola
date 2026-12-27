@@ -12,8 +12,8 @@ use tokio::time::Instant;
 use crate::bridge::card_action::VerbFuture;
 use crate::bridge::card_action::client_switch::clicked_target;
 use crate::bridge::client_switch::{
-    CLAIM_HELD_CARD_LEAD, SwitchExecution, SwitchPlan, already_active_text, execute_switch_under_claim,
-    plan_switch, request_restart, selector_cards_for, switched_result_text,
+    CLAIM_HELD_CARD_LEAD, SwitchExecution, SwitchOrigin, SwitchPlan, already_active_text,
+    execute_switch_under_claim, plan_switch, request_restart, selector_cards_for, switched_result_text,
 };
 use crate::bridge::handler::{App, CardActionResult, thread_key_from_value};
 use crate::bridge::handles::CommandHandles;
@@ -79,7 +79,7 @@ async fn plan_and_execute(
     clicked: &str,
     target_id: &str,
 ) -> (serde_json::Value, String) {
-    match plan_switch(handles, target_id).await {
+    match plan_switch(handles, target_id, SwitchOrigin::Selector).await {
         SwitchPlan::Refused(text) => (build_result_card(target_id, &text), text),
         SwitchPlan::AlreadyActive { target_id, kind } => {
             let text = already_active_text(&target_id, kind);
@@ -98,7 +98,9 @@ async fn plan_and_execute(
             SELECTOR_CONFIRM_DONE.to_string(),
         ),
         SwitchPlan::Ready { target_id, claim } => {
-            let execution = execute_switch_under_claim(handles, thread_key, clicked, &target_id).await;
+            let execution =
+                execute_switch_under_claim(handles, thread_key, clicked, &target_id, SwitchOrigin::Selector)
+                    .await;
             let text = match execution {
                 SwitchExecution::Switched {
                     target_id,
@@ -203,6 +205,12 @@ pub(crate) fn run<'a>(
         let target_for_task = target_id.clone();
         tokio::spawn(async move {
             let (card, outcome) = plan_and_execute(&handles, &thread_key, &clicked, &target_for_task).await;
+            // Store the planned surface (confirmation controls or result)
+            // before the post-ack PATCH: a replay arriving while that PATCH is
+            // in flight must acknowledge the same card being written, never
+            // the earlier buttonless progress card that would overwrite the
+            // controls once its ack lands.
+            sync_selector_replay_card(&decisions, &clicked, card.clone());
             patch_after_ack(&flow, &clicked, &card, patch_after).await;
             mark_done_with_card(&decisions, &key, &outcome, Some(card));
         });
