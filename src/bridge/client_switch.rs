@@ -48,20 +48,27 @@ pub(crate) enum TargetCheck {
 }
 
 /// A mutation-boundary failure after validation. The message is the reply
-/// text; after [`SwitchFailure::PendingClear`] the config already carries the
-/// new `default_client` and there is no automatic rollback.
+/// text; after [`SwitchFailure::PendingClear`] and [`SwitchFailure::NotifyWrite`]
+/// the config already carries the new `default_client` and there is no
+/// automatic rollback.
 pub(crate) enum SwitchFailure {
     /// The target became unknown, structurally invalid, or failed Preflight
     /// when revalidated against the fresh source bytes; nothing was written.
     Refused(String),
     ConfigWrite(String),
     PendingClear(String),
+    /// The config was written but the successor's client-switch notice could
+    /// not be persisted; the process was not restarted.
+    NotifyWrite(String),
 }
 
 impl SwitchFailure {
     pub(crate) fn message(&self) -> String {
         match self {
-            Self::Refused(text) | Self::ConfigWrite(text) | Self::PendingClear(text) => text.clone(),
+            Self::Refused(text)
+            | Self::ConfigWrite(text)
+            | Self::PendingClear(text)
+            | Self::NotifyWrite(text) => text.clone(),
         }
     }
 }
@@ -325,7 +332,8 @@ pub(crate) async fn plan_switch(
 /// client-switch notice. A source change retries the whole read/validate/
 /// Preflight/commit cycle, so the committed bytes are exactly the bytes whose
 /// Preflight passed. A config write failure leaves the file and Pending
-/// Sessions untouched; after a successful write there is no rollback.
+/// Sessions untouched; after a successful write there is no rollback. A
+/// failed notice write is reported instead of restarting without a target.
 pub(crate) async fn execute_switch_under_claim(
     handles: &CommandHandles,
     thread_key: &ThreadKey,
@@ -368,7 +376,14 @@ pub(crate) async fn execute_switch_under_claim(
                 }
                 let notify =
                     crate::bridge::command::RestartNotify::client_switch(thread_key, message_id, target_id);
-                crate::bridge::command::write_restart_notify(&handles.flow.layout, &notify);
+                if let Err(error) =
+                    crate::bridge::command::try_write_restart_notify(&handles.flow.layout, &notify)
+                {
+                    return SwitchExecution::Failed(SwitchFailure::NotifyWrite(format!(
+                        "⚠️ 配置已写入 `bridge.default_client = \"{}\"`，但写入重启通知失败：{error}；当前进程继续运行旧的 Agent Client，未重启。",
+                        display_target(target_id)
+                    )));
+                }
                 return SwitchExecution::Switched {
                     target_id: target_id.to_string(),
                     kind,

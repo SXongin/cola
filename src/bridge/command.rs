@@ -1163,12 +1163,18 @@ pub(crate) enum RestartKind {
     ClientSwitch,
 }
 
-/// Persist the announcement for the successor process. Best effort: a failed
-/// write only means the restart isn't announced.
+/// Persist the announcement for the successor process, returning the write error.
+pub(crate) fn try_write_restart_notify(
+    layout: &crate::state::StateLayout,
+    notify: &RestartNotify,
+) -> std::io::Result<()> {
+    let raw = serde_json::to_string(notify).map_err(std::io::Error::other)?;
+    std::fs::write(restart_notify_path(layout), raw)
+}
+
+/// Best-effort wrapper: a failed write only means the restart isn't announced.
 pub(crate) fn write_restart_notify(layout: &crate::state::StateLayout, notify: &RestartNotify) {
-    if let Ok(raw) = serde_json::to_string(notify) {
-        let _ = std::fs::write(restart_notify_path(layout), raw);
-    }
+    let _ = try_write_restart_notify(layout, notify);
 }
 
 /// Report self-update progress as Feishu text replies (ADR-0015).

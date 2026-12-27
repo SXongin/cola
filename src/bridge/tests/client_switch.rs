@@ -614,6 +614,52 @@ async fn selector_click_idle_switches_like_the_text_command() {
     assert_eq!(env.app.active_client_id, "ada", "the test process never exits");
 }
 
+/// An idle selector click whose restart notice cannot be written patches an
+/// error result naming the notice failure, does not restart, and a replay
+/// surfaces the same failure instead of a success or stuck progress card.
+#[tokio::test(start_paused = true)]
+async fn selector_click_notice_write_failure_patches_error_and_replay_surfaces_it() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+    let notify_path = crate::bridge::command::restart_notify_path(&env.app.layout);
+    std::fs::create_dir_all(&notify_path).unwrap();
+    let selector_click = selector_payload("bob");
+
+    env.app
+        .host_action_on_message(selector_click.clone(), "om_selector_notice_fail")
+        .await
+        .expect("selector click is answered");
+    wait_for_done(&env.app, "client_select:om_selector_notice_fail").await;
+    let patches = wait_for_patch_text(&env.platform, "om_selector_notice_fail", "写入重启通知失败").await;
+    assert!(patches.iter().any(|text| text.contains("未重启")), "{patches:?}");
+    let parsed: Config = toml::from_str(&std::fs::read_to_string(&env.config_path).unwrap()).unwrap();
+    assert_eq!(parsed.bridge.default_client.as_deref(), Some("bob"));
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+    assert_eq!(restart.calls(), 0);
+    assert!(std::fs::read_to_string(&notify_path).is_err());
+
+    let replay = env
+        .app
+        .host_action_on_message(selector_click, "om_selector_notice_fail")
+        .await
+        .expect("replay is answered");
+    let card = replay.card.expect("Done replay acks the stored failure card");
+    let text = card_text(&card);
+    assert!(
+        text.contains("写入重启通知失败") && text.contains("未重启"),
+        "the replay surfaces the notice failure: {text}"
+    );
+    assert_eq!(restart.calls(), 0);
+}
+
 /// A selector click on a current client (forged or replayed card) is a no-op
 /// with no write, no Pending clear, and no restart.
 #[tokio::test(start_paused = true)]
@@ -1296,6 +1342,70 @@ async fn pending_clear_failure_after_write_reports_and_does_not_restart() {
     assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
     assert_eq!(restart.calls(), 0);
     assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+}
+
+/// A restart-notice write failure is reported instead of restarting without a
+/// target: the new config value stays (no rollback), the already-cleared
+/// Pending Sessions stay cleared, no successor notice exists, and the restart
+/// hook is not invoked. After the path is fixed, `/client <old>` switches back.
+#[tokio::test]
+async fn notice_write_failure_reports_and_does_not_restart_then_old_client_switches_back() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_mapped_session(&env.app, "ses_keep").await;
+    seed_two_pendings(&env.app).await;
+    let notify_path = crate::bridge::command::restart_notify_path(&env.app.layout);
+    std::fs::create_dir_all(&notify_path).unwrap();
+
+    send_command(&env.app, "/client bob", "msg_switch_notice_fail").await;
+
+    let texts = replied_texts(&env.platform).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains("配置已写入")
+            && texts[0].contains("bridge.default_client = \"bob\"")
+            && texts[0].contains("写入重启通知失败")
+            && texts[0].contains("未重启"),
+        "the reply states the exact outcome: {}",
+        texts[0]
+    );
+    let parsed: Config = toml::from_str(&std::fs::read_to_string(&env.config_path).unwrap()).unwrap();
+    assert_eq!(parsed.bridge.default_client.as_deref(), Some("bob"));
+    assert!(
+        saved_pending_dirs(&env.sessions_path).is_empty(),
+        "the config commit ran the documented clear with no rollback"
+    );
+    assert_eq!(saved_entry_ids(&env.sessions_path), vec!["ses_keep"]);
+    assert_eq!(
+        restart.calls(),
+        0,
+        "a switch without its successor notice must not restart"
+    );
+    assert!(
+        std::fs::read_to_string(&notify_path).is_err(),
+        "no successor notice was written"
+    );
+    assert_eq!(
+        env.app.active_client_id, "ada",
+        "the process keeps the old client"
+    );
+
+    std::fs::remove_dir(&notify_path).unwrap();
+    send_command(&env.app, "/client ada", "msg_switch_back_after_notice_fail").await;
+
+    let parsed: Config = toml::from_str(&std::fs::read_to_string(&env.config_path).unwrap()).unwrap();
+    assert_eq!(parsed.bridge.default_client.as_deref(), Some("ada"));
+    assert_eq!(restart.calls(), 1);
+    let notify = read_notify(&env.app);
+    assert_eq!(notify.kind, RestartKind::ClientSwitch);
+    assert_eq!(notify.target_client.as_deref(), Some("ada"));
 }
 
 /// Direct seam: `SessionStore::clear_pendings` removes every Pending Session
@@ -2085,6 +2195,56 @@ async fn busy_confirmation_confirm_writes_clears_notifies_and_restarts_once() {
     assert_eq!(notify.chat_id, "chat_1");
     assert_eq!(notify.thread_id.as_deref(), Some("chat_1"));
     assert_eq!(notify.message_id.as_deref(), Some("om_confirm_card"));
+}
+
+/// A busy confirmation click whose restart notice cannot be written patches an
+/// error result naming the notice failure, does not restart, and a replay
+/// surfaces that outcome instead of a success or stuck progress card.
+#[tokio::test(start_paused = true)]
+async fn confirm_click_notice_write_failure_patches_error_and_replay_surfaces_it() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(&content, None, busy_services(restart.clone())).await;
+    seed_two_pendings(&env.app).await;
+    env.app.inflight.lock().await.insert("ses_busy".into());
+    send_command(&env.app, "/client bob", "msg_busy_notice_fail").await;
+    let card = posted_card(&env.platform).await.expect("busy asks first");
+    let notify_path = crate::bridge::command::restart_notify_path(&env.app.layout);
+    std::fs::create_dir_all(&notify_path).unwrap();
+
+    let result = env
+        .app
+        .host_action_on_message(click(&card, "confirm"), "om_confirm_notice_fail")
+        .await
+        .expect("confirm is answered");
+    assert!(result.card.is_some(), "confirm acks progress");
+    wait_for_done(&env.app, "om_confirm_notice_fail").await;
+    let patches = wait_for_patch_text(&env.platform, "om_confirm_notice_fail", "写入重启通知失败").await;
+    assert!(
+        patches
+            .iter()
+            .any(|text| text.contains("配置已写入") && text.contains("未重启")),
+        "{patches:?}"
+    );
+    let parsed: Config = toml::from_str(&std::fs::read_to_string(&env.config_path).unwrap()).unwrap();
+    assert_eq!(parsed.bridge.default_client.as_deref(), Some("bob"));
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+    assert_eq!(restart.calls(), 0);
+    assert!(std::fs::read_to_string(&notify_path).is_err());
+
+    let replay = env
+        .app
+        .host_action_on_message(click(&card, "confirm"), "om_confirm_notice_fail")
+        .await
+        .expect("replay is answered");
+    let replay_card = replay.card.expect("Done replay acks the result");
+    let replay_text = card_text(&replay_card);
+    assert!(
+        replay_text.contains("写入重启通知失败") && replay_text.contains("未重启"),
+        "the replay surfaces the notice failure: {replay_text}"
+    );
+    assert_eq!(restart.calls(), 0);
 }
 
 /// Confirm revalidates against the fresh file under the claim; a now-invalid
