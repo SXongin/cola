@@ -3737,9 +3737,9 @@ impl Backend for CodexClient {
         self.ensure_subscription(session_id).await.map_err(client_error)?;
         let settled = super::detach::wait_for_settled(&self.projections, session_id).await;
         if settled {
-            self.approvals.sync_server_events(self.connection()).await;
+            return Ok(self.approvals.sync_server_events(self.connection()).await);
         }
-        Ok(settled)
+        Ok(false)
     }
     async fn rekey_pending_request(&self, from: &str, to: &str) -> bool {
         self.approvals.rekey(from, to)
