@@ -7042,6 +7042,7 @@ Index: /x/src/main.rs
         acc.set_skill_display(&crate::feishu::card::skill::SkillDisplay {
             notices: Vec::new(),
             folds: vec![crate::feishu::card::skill::LoadedSkillFold {
+                element_id: "loaded_skill_0".into(),
                 title: "🧩 已加载技能：Implement Spec".into(),
                 body: "Drive it.".into(),
             }],

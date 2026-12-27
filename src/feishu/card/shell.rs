@@ -352,9 +352,10 @@ impl CardBuilder {
     /// One loaded-skill fold (#1272): a folded `🧩 已加载技能：<name>` panel
     /// whose body is the skill's own markdown, clipped under the skill fold
     /// budget. `element_id` keeps the reader's fold state across re-renders.
-    pub(crate) fn with_skill_fold(mut self, fold: &LoadedSkillFold, element_id: Option<&str>) -> Self {
+    pub(crate) fn with_skill_fold(mut self, fold: &LoadedSkillFold) -> Self {
         let body = self.markdown.element(&fold.body);
-        self.body.push(collapsible_panel(&fold.title, &body, element_id));
+        self.body
+            .push(collapsible_panel(&fold.title, &body, Some(&fold.element_id)));
         self
     }
 

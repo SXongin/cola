@@ -58,6 +58,7 @@ const SUMMARY_BODY: &str = "（技能过多，其余已省略）";
 /// markdown state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoadedSkillFold {
+    pub(crate) element_id: String,
     pub(crate) title: String,
     pub(crate) body: String,
 }
@@ -84,13 +85,17 @@ pub(crate) fn loaded_skill_folds(skills: &[SkillInfo]) -> Vec<LoadedSkillFold> {
     let mut folds: Vec<LoadedSkillFold> = skills
         .iter()
         .zip(&allowed)
-        .map(|(skill, allowed)| LoadedSkillFold {
+        .enumerate()
+        .map(|(index, (skill, allowed))| LoadedSkillFold {
+            element_id: format!("loaded_skill_{index}"),
             title: fold_title(&skill.name),
             body: fold_body(skill, *allowed),
         })
         .collect();
     if hidden > 0 {
+        let element_id = format!("loaded_skill_{}", folds.len());
         folds.push(LoadedSkillFold {
+            element_id,
             title: summary_title(hidden),
             body: SUMMARY_BODY.to_string(),
         });

@@ -1409,8 +1409,8 @@ pub(super) fn loading_card(
     for line in &skill_display.notices {
         loading = loading.with_text(line);
     }
-    for (index, fold) in skill_display.folds.iter().enumerate() {
-        loading = loading.with_skill_fold(fold, Some(&format!("loaded_skill_{index}")));
+    for fold in &skill_display.folds {
+        loading = loading.with_skill_fold(fold);
     }
     loading.build()
 }
@@ -5092,7 +5092,7 @@ impl StreamAccumulator {
                         builder = builder.with_text(&pending);
                         pending.clear();
                     }
-                    builder = builder.with_skill_fold(fold, Some(&format!("loaded_skill_{}", item.seq())));
+                    builder = builder.with_skill_fold(fold);
                 }
                 // The External Message's own block (ADR-0028): its own element,
                 // never merged into the reply's text run, and quoted so the
