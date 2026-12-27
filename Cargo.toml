@@ -71,6 +71,7 @@ libc = "0.2"
 jiff = "1"
 flate2 = "1"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
+terminal_size = "0.4"
 
 [dev-dependencies]
 # `start_paused` for timeout tests without wall-clock waits (`full` does not
