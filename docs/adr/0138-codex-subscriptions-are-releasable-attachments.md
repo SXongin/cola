@@ -12,8 +12,9 @@ thread only when it is idle, has no active turn and has **zero subscribers**;
 otherwise it logs the override ignored and keeps the old config. A permanently
 held cola subscription therefore pins Desktop's stale per-thread config (dead
 browser/computer-use pipes) until a thread unloads. Pending server requests are
-not replayed to a new subscriber (#1298), so dropping subscriptions naively can
-lose cards.
+not replayed to a new subscriber (#1298) — amended by ADR-0142's 2026-12-27
+update: pinned 0.166 replays on `thread/resume` while loaded, not promised on
+every server — so dropping subscriptions naively can lose cards.
 
 ## Decision
 
@@ -41,10 +42,11 @@ lose cards.
 
 - Zero-subscriber loaded idle threads apply fresh resume config immediately;
   waiting for the daemon's 60 s unload is not required.
-- Active turns and pending requests never detach; requests raised before a
-  re-attach are still not replayed (#1298), and a cold-unloaded thread still
-  loses Desktop's per-thread config (diagnosed by #1440, tracked upstream in
-  #1295).
+- Active turns and pending requests never detach; a request raised while cola
+  is detached is only recoverable where the server replays it on reattach
+  (pinned 0.166 does, not promised everywhere; #1298), and a cold-unloaded
+  thread still loses Desktop's per-thread config (diagnosed by #1440, tracked
+  upstream in #1295).
 - The bridge stays ignorant of the wire: `Backend::release_idle_session`
   defaults to a no-op, and only the Codex adapter implements detach and
   read-only observation.

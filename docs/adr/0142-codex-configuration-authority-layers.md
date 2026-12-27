@@ -5,6 +5,10 @@
 > are symmetric. The attachment and ownership rules stand; the settings,
 > capability, and lifecycle model is stated here.
 
+> **Amended (2026-12-27, #1298)**: the pending-request lifecycle §4 names is
+> recorded below: a reattach may replay an unanswered request, and any loss is
+> made diagnosable instead of silent.
+
 Issues #1253, #1295, #1466.
 
 ## Context
@@ -22,7 +26,9 @@ store too, but its configuration model is not symmetric across clients:
 - a `thread/resume` override replaces that layer instead of merging and is
   ignored for a loaded thread that already has a subscriber;
 - a cold resume loses the loaded override layer, and pending server requests
-  are not replayed to a new subscriber (#1295, #1298);
+  are not replayed to a new subscriber (#1295, #1298) **(amended by the
+  2026-12-27 update below: pinned 0.166 replays them on `thread/resume` while
+  the thread is loaded; not promised on every server or after an unload)**;
 - `thread/start` and `thread/resume` responses carry the thread's current
   approval/sandbox facts, and newer servers expose an explicit settings
   mutation, while `thread/read` alone may not carry them (#1253).
@@ -148,3 +154,34 @@ the server supports it, not a requirement of the architecture.
   subscription-release mechanism stay.
 - Simultaneous multi-client mirroring is not promised: missing server
   guarantees are named and surfaced, never worked around with silent overrides.
+
+## Amendment (2026-12-27, #1298): pending-request replay and loss are named
+
+Codex's app-server delivers server-initiated requests (approvals,
+`item/tool/requestUserInput`, `mcpServer/elicitation/request`) only to the
+connections subscribed to the thread; the generated 0.166 schema has no query
+for pending requests. The tier-1 live probe pins the boundary: a fresh
+connection sees none just by attaching, but `thread/resume` replays an
+unanswered `item/tool/requestUserInput` to the new subscriber while the thread
+stays loaded. A server/runtime that does not replay, or a thread that unloaded,
+cannot be recovered by cola: the request must be answered in a native client or
+re-triggered.
+
+The Backend declares which contract applies through
+`Backend::pending_request_recovery`: OpenCode answers `ServerListed` (its
+pending lists are server-owned, so absence after a sweep means resolved) and
+Codex answers `Reattach` (reattaching the Session may replay the request). For a
+`Reattach` client the request flow calls `Backend::recover_pending_requests`
+once per actionable persisted pending surface's Session (mapped directory,
+known Session), keeps the card alive until the next complete sweep, and warns
+only if the request is still absent then:
+
+- when the Codex connection closes, `Approvals` warns at `WARN`, naming up to
+  its bounded first 12 abandoned requests by neutral id, method and thread
+  (never its payload), and points to a native client or re-trigger if a reattach
+  does not replay them;
+- when a new process's reattach attempt still leaves a persisted pending surface
+  unlisted, the request flow warns at `WARN` naming the request and pointing to
+  the native client or re-trigger;
+- replayed or server-listed requests stay silent, so the diagnostic does not
+  fire on OpenCode or on Codex requests the server replayed or settled.

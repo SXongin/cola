@@ -29,6 +29,21 @@ use super::error::{CodexError, Result as CodexResult};
 /// The app-server method this module reads.
 const METHOD: &str = "mcpServerStatus/list";
 
+pub(crate) fn codex_capabilities() -> crate::backend::AgentCapabilities {
+    crate::backend::AgentCapabilities {
+        background_runs: false,
+        child_agents: crate::backend::ChildAgentMode::ActivityReports,
+        child_evidence: true,
+        plan: crate::backend::PlanMode::TurnPlan,
+        compaction: true,
+        usage: crate::backend::UsageMode::PerTurn,
+        questions: crate::backend::QuestionMode::Session,
+        modes: false,
+        diffs: true,
+        mcp: false,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListResponse {

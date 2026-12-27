@@ -104,6 +104,9 @@ const TRACE_VALUE_MAX: usize = 120;
 /// How many params keys the summary lists before it counts the rest.
 const TRACE_KEYS_MAX: usize = 12;
 
+/// How many abandoned requests the close warning names before counting the rest.
+const ABANDONED_NAMED_MAX: usize = 12;
+
 /// How many unresolved server decisions one connection may retain.
 ///
 /// The stream that feeds this record is bounded (transport
@@ -336,22 +339,54 @@ impl Approvals {
         let Some(approvals) = approvals.upgrade() else {
             return;
         };
+        let mut unnamed = Vec::new();
+        let mut queued: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
         while let Ok(event) = server_events.try_recv() {
-            if let ServerEvent::Request { id, method, params } = event {
-                // Trace only: the socket is gone, so inserting the request
-                // would expose a card whose reply cannot be sent.
-                let key = approvals.request_key(&id);
-                let _ = approvals.trace_and_decode(trace, &method, key.as_deref(), &id, &params, projections);
+            match event {
+                ServerEvent::Request { id, method, params } => {
+                    let key = approvals.request_key(&id);
+                    let summary = abandoned_summary(key.as_deref(), &method, request_session(&params));
+                    if let Some(key) = &key {
+                        queued.insert(key.clone(), summary);
+                    } else {
+                        unnamed.push(summary);
+                    }
+                    // Trace only: the socket is gone, so inserting the request
+                    // would expose a card whose reply cannot be sent.
+                    let _ =
+                        approvals.trace_and_decode(trace, &method, key.as_deref(), &id, &params, projections);
+                }
+                ServerEvent::Resolved { params } => {
+                    if let Some(id) = params.get("requestId")
+                        && let Some(key) = approvals.request_key(id)
+                    {
+                        queued.remove(&key);
+                    }
+                    approvals.resolve(&params);
+                }
+                ServerEvent::Closed => {}
             }
         }
-        approvals.clear();
+        let mut abandoned = unnamed;
+        abandoned.extend(queued.into_values());
+        abandoned.extend(approvals.take_pending_summaries());
+        warn_abandoned(&mut abandoned);
     }
 
     /// Forget every pending request: the connection they arrived on is gone,
     /// so no answer can reach the server and the cards must not stay
-    /// clickable.
-    fn clear(&self) {
-        self.pending.lock().expect("pending approvals").clear();
+    /// clickable. Returns a bounded, sorted summary naming each dropped request.
+    fn take_pending_summaries(&self) -> Vec<String> {
+        let mut pending = self.pending.lock().expect("pending approvals");
+        let mut entries: Vec<(String, Pending)> = pending.drain().collect();
+        drop(pending);
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries
+            .into_iter()
+            .map(|(key, pending)| {
+                abandoned_summary(Some(&key), &pending.method, pending.thread_id.as_deref())
+            })
+            .collect()
     }
 
     /// Whether `thread_id` has any unresolved server request on this
@@ -1057,6 +1092,37 @@ fn field_count<T: AsRef<str>>(ids: &[T]) -> String {
         shown.push(format!("... +{}", ids.len() - shown.len()));
     }
     format!("{}[{}]", ids.len(), shown.join(", "))
+}
+
+/// One abandoned server request, named without its payload.
+fn abandoned_summary(key: Option<&str>, method: &str, thread_id: Option<&str>) -> String {
+    let mut summary = format!(
+        "{} `{}`",
+        key.map(clip).unwrap_or_else(|| "<no id>".to_string()),
+        clip(method)
+    );
+    if let Some(thread_id) = thread_id {
+        summary.push_str(&format!(" (thread {})", clip(thread_id)));
+    }
+    summary
+}
+
+/// Say that the connection took unanswered requests with it: the cards must
+/// not stay clickable, and whether a reattach replays them is unknown here.
+fn warn_abandoned(abandoned: &mut Vec<String>) {
+    if abandoned.is_empty() {
+        return;
+    }
+    abandoned.sort();
+    let total = abandoned.len();
+    if abandoned.len() > ABANDONED_NAMED_MAX {
+        abandoned.truncate(ABANDONED_NAMED_MAX);
+        abandoned.push(format!("... +{} more", total - ABANDONED_NAMED_MAX));
+    }
+    tracing::warn!(
+        "codex connection closed with {total} unanswered server request(s); cola cannot answer them on this connection — if a reattach does not replay them, answer them in a native Codex client or re-trigger: {}",
+        abandoned.join("; ")
+    );
 }
 
 /// Clip a traced scalar by **chars**, never bytes, so a UTF-8 value cannot be
@@ -3577,6 +3643,115 @@ mod tests {
         assert!(
             approvals.questions(None).is_empty(),
             "the close still forgets every pending request"
+        );
+    }
+
+    /// A connection close takes unanswered requests with it; the warning names
+    /// them without their payload and points to the fallback if a reattach does
+    /// not replay them (#1298).
+    #[tokio::test]
+    async fn a_closed_connection_warns_about_unanswered_requests() {
+        use crate::bridge::test_support::{assert_line_level, capture_logs};
+
+        let (connection, _frames, _closing) = RpcConnection::test_connection(8);
+        let approvals = Arc::new(Approvals::default());
+        let projections = Arc::new(Projections::default());
+        approvals
+            .ingest(
+                &connection,
+                &projections,
+                json!(0),
+                "mcpServer/elicitation/request".into(),
+                json!({
+                    "serverName": "browser",
+                    "threadId": "thread-1",
+                    "message": "SECRET PROMPT PAYLOAD",
+                    "mode": "form",
+                    "requestedSchema": { "type": "object", "properties": {} }
+                }),
+                TraceMode::Off,
+            )
+            .await;
+        let (_, mut server_events) = tokio::sync::mpsc::channel(8);
+        let weak = Arc::downgrade(&approvals);
+        let ((), logs) = capture_logs(async {
+            Approvals::drain_and_clear(&weak, &projections, &mut server_events, TraceMode::Off).await;
+        })
+        .await;
+        let line = assert_line_level(&logs, "unanswered server request", "WARN");
+        assert!(
+            line.contains("n:0@")
+                && line.contains("mcpServer/elicitation/request")
+                && line.contains("thread-1"),
+            "the warning names the request, method and thread: {line}"
+        );
+        assert!(
+            line.contains("reattach") && line.contains("native Codex client"),
+            "the warning names the limitation and the way out: {line}"
+        );
+        assert!(
+            !line.contains("SECRET PROMPT PAYLOAD"),
+            "the warning never echoes the payload: {line}"
+        );
+        assert!(approvals.questions(None).is_empty());
+    }
+
+    /// A resolution queued before the close removes the request from the
+    /// abandoned warning: another client already handled it.
+    #[tokio::test]
+    async fn a_queued_resolution_is_not_reported_as_abandoned_on_close() {
+        use crate::bridge::test_support::capture_logs;
+
+        let approvals = Arc::new(Approvals::default());
+        let projections = Arc::new(Projections::default());
+        let (sender, mut server_events) = tokio::sync::mpsc::channel(8);
+        sender
+            .send(ServerEvent::Request {
+                id: json!(0),
+                method: "mcpServer/elicitation/request".into(),
+                params: json!({
+                    "serverName": "browser",
+                    "threadId": "thread-1",
+                    "message": "Sign in",
+                    "mode": "form",
+                    "requestedSchema": { "type": "object", "properties": {} }
+                }),
+            })
+            .await
+            .expect("queue one request");
+        sender
+            .send(ServerEvent::Resolved {
+                params: json!({ "requestId": 0 }),
+            })
+            .await
+            .expect("queue its resolution");
+        let weak = Arc::downgrade(&approvals);
+        let ((), logs) = capture_logs(async {
+            Approvals::drain_and_clear(&weak, &projections, &mut server_events, TraceMode::Off).await;
+        })
+        .await;
+        assert!(
+            !logs.contains("unanswered server request"),
+            "a resolved queued request is not abandoned: {logs}"
+        );
+        assert!(approvals.questions(None).is_empty());
+    }
+
+    /// The abandoned-request warning stays one bounded line and counts the
+    /// requests it did not name.
+    #[tokio::test]
+    async fn the_abandoned_warning_bounds_the_named_list_and_counts_the_rest() {
+        use crate::bridge::test_support::{assert_line_level, capture_logs};
+
+        let mut abandoned: Vec<String> = (0..14).map(|index| format!("req-{index:02}")).collect();
+        let ((), logs) = capture_logs(async {
+            warn_abandoned(&mut abandoned);
+        })
+        .await;
+        let line = assert_line_level(&logs, "14 unanswered server request", "WARN");
+        assert!(
+            line.contains("req-11") && !line.contains("req-12") && line.contains("+2 more"),
+            "the list is bounded and counts the omission: {line}"
         );
     }
 

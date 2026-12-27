@@ -48,10 +48,10 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio::time::sleep;
 
-use crate::backend::Backend;
 #[cfg(unix)]
 use crate::backend::lifecycle::RestartOutcome;
 use crate::backend::lifecycle::{AttachOutcome, EnsureAttached, ServerLifecycle};
+use crate::backend::{Backend, PendingRequestRecovery};
 use crate::codex::client::{CodexClient, CodexOptions};
 use crate::codex::discovery::Daemon;
 #[cfg(unix)]
@@ -63,7 +63,8 @@ use crate::codex::transport::Inbound;
 use crate::config::{ApprovalPolicy, SandboxMode, ServerStartPolicy};
 
 use provider::{
-    APPROVAL_COMMAND, APPROVAL_PROMPT, APPROVAL_TEXT, INTERRUPT_PROMPT, ScriptedProvider, TEXT, TEXT_PROMPT,
+    APPROVAL_COMMAND, APPROVAL_PROMPT, APPROVAL_TEXT, INTERRUPT_PROMPT, QUESTION_PROMPT, ScriptedProvider,
+    TEXT, TEXT_PROMPT,
 };
 use server::LiveAppServer;
 
@@ -280,6 +281,22 @@ async fn await_permission(client: &CodexClient) -> crate::backend::types::Permis
         assert!(
             Instant::now() < deadline,
             "no approval request reached this client within 30s"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait for one pending user-input question on this connection.
+async fn await_question(client: &CodexClient) -> crate::backend::types::QuestionRequest {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let questions = client.list_questions(None).await.expect("list pending questions");
+        if let Some(question) = questions.into_iter().next() {
+            return question;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no user-input question reached this client within 30s"
         );
         sleep(Duration::from_millis(20)).await;
     }
@@ -548,6 +565,105 @@ async fn live_codex_tier1_scripted_transport() {
             work.display()
         );
     }
+    assert_path_gone(&socket_path).await;
+}
+
+/// Issue #1298 live: a fresh attachment sees no pending request just by
+/// connecting, but `thread/resume` replays an unanswered
+/// `item/tool/requestUserInput` to the new connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live codex: set COLA_LIVE_CODEX_BIN (or put codex on PATH)"]
+async fn live_codex_tier1_pending_request_is_replayed_on_reattach() {
+    let _serial = LIVE_SUITE_LOCK.lock().await;
+    let binary = codex_binary();
+    let provider = ScriptedProvider::start().await;
+    let mut server = LiveAppServer::start(&binary, &provider.base_url()).await;
+    record_cleanup_marker(
+        &server.pid().into_iter().collect::<Vec<_>>(),
+        &server.runtime_paths(),
+    );
+    let work_text = server.work().to_string_lossy().to_string();
+    let home = server.home().to_path_buf();
+    let work = server.work().to_path_buf();
+    let socket_path = server.socket().to_path_buf();
+    let endpoint = server.endpoint();
+    let cleanup_paths = server.runtime_paths();
+
+    let client_a = connect(endpoint.clone(), &binary).await;
+    let proxy_a = client_a
+        .connection()
+        .proxy_pid()
+        .expect("the first client dialled through a proxy child");
+    let thread = client_a
+        .threads()
+        .start(Some(&work_text), ThreadModel::default())
+        .await
+        .expect("thread/start");
+    let mut events = client_a.connection().inbound();
+    let first_turn = start_turn(&client_a, &thread.id, TEXT_PROMPT).await;
+    let (completed, _) = wait_for_turn(&mut events, &first_turn).await;
+    assert_eq!(completed["turn"]["status"], "completed");
+
+    let _pending_turn = start_turn(&client_a, &thread.id, QUESTION_PROMPT).await;
+    let pending = await_question(&client_a).await;
+    assert_eq!(
+        pending
+            .questions
+            .first()
+            .map(|question| question.question.as_str()),
+        Some("Pick one"),
+        "the user-input question the pending turn waits on: {pending:?}"
+    );
+
+    drop(client_a);
+    wait_until_dead(proxy_a).await;
+    sleep(Duration::from_millis(200)).await;
+
+    let client_b = connect(endpoint, &binary).await;
+    let proxy_b = client_b
+        .connection()
+        .proxy_pid()
+        .expect("the second client dialled through a proxy child");
+    let cleanup_pids: Vec<u32> = server.pid().into_iter().chain([proxy_b]).collect();
+    record_cleanup_marker(&cleanup_pids, &cleanup_paths);
+
+    sleep(Duration::from_millis(200)).await;
+    let before_resume = client_b
+        .list_questions(None)
+        .await
+        .expect("list pending questions before resume");
+    assert!(
+        before_resume.is_empty(),
+        "a new connection alone received the pending question: {before_resume:?}"
+    );
+    assert_eq!(
+        Backend::pending_request_recovery(&client_b),
+        PendingRequestRecovery::Reattach
+    );
+    Backend::recover_pending_requests(&client_b, &thread.id, None)
+        .await
+        .expect("recover pending requests through the Backend seam");
+    let replayed = await_question(&client_b).await;
+    assert_eq!(
+        replayed
+            .questions
+            .first()
+            .map(|question| question.question.as_str()),
+        Some("Pick one"),
+        "thread/resume replayed the pending question to the new attachment: {replayed:?}"
+    );
+
+    drop(client_b);
+    server.shutdown().await;
+    for pid in cleanup_pids {
+        wait_until_dead(pid).await;
+    }
+    drop(server);
+    for path in &cleanup_paths {
+        assert_path_gone(path).await;
+    }
+    assert_path_gone(&home).await;
+    assert_path_gone(&work).await;
     assert_path_gone(&socket_path).await;
 }
 

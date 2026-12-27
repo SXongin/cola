@@ -37,6 +37,11 @@ pub const APPROVAL_TEXT: &str = "SCRIPTED APPROVAL DONE";
 /// read-only sandbox turns it into a real approval request.
 pub const APPROVAL_COMMAND: &str = "echo cola-live-approved > cola-live-approved.txt";
 
+/// The prompt that asks for the scripted `request_user_input` tool call.
+pub const QUESTION_PROMPT: &str = "live: ask the scripted user question";
+/// The text returned after the scripted user-input question is answered.
+pub const QUESTION_TEXT: &str = "SCRIPTED QUESTION DONE";
+
 /// The prompt whose model call is held open for the interrupt.
 pub const INTERRUPT_PROMPT: &str = "live: wait until interrupted";
 
@@ -116,6 +121,12 @@ async fn answer_async(script: &Script, request: RecordedRequest) -> DynamicRespo
         }
         return DynamicResponse::new(200, "text/event-stream", function_call_stream(call));
     }
+    if prompt == QUESTION_PROMPT {
+        if has_tool_result(&body) {
+            return DynamicResponse::new(200, "text/event-stream", text_stream(QUESTION_TEXT, call));
+        }
+        return DynamicResponse::new(200, "text/event-stream", question_call_stream(call));
+    }
     DynamicResponse::new(200, "text/event-stream", text_stream(TEXT, call))
 }
 
@@ -176,6 +187,29 @@ fn function_call_stream(call: usize) -> Vec<u8> {
         })
         .to_string(),
         "call_id": format!("call_{call}"),
+        "status": "completed",
+    });
+    completed_stream(call, item)
+}
+
+fn question_call_stream(call: usize) -> Vec<u8> {
+    let item = json!({
+        "id": format!("fc_q_{call}"),
+        "type": "function_call",
+        "name": "request_user_input",
+        "arguments": json!({
+            "questions": [{
+                "id": "choice",
+                "header": "Choice",
+                "question": "Pick one",
+                "options": [
+                    { "label": "A", "description": "first option" },
+                    { "label": "B", "description": "second option" },
+                ],
+            }],
+        })
+        .to_string(),
+        "call_id": format!("call_q_{call}"),
         "status": "completed",
     });
     completed_stream(call, item)
