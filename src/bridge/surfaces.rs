@@ -369,10 +369,11 @@ impl Surfaces {
         // the next load does not repeat it.
         let mut repaired = false;
         let read = sidecar::read_versioned(&path, "surface record");
+        let previous = matches!(read, sidecar::VersionedRead::Previous(_));
         // A file one version behind this build's (ADR-0091) parses as the
         // current shape — `serde` defaults the added fields — and is rewritten
         // once, exactly like a version-0 file.
-        if matches!(read, sidecar::VersionedRead::Previous(_)) {
+        if previous {
             rewrite = true;
         }
         let state = match read {
@@ -422,7 +423,7 @@ impl Surfaces {
                 }
             },
             sidecar::VersionedRead::Current(raw) | sidecar::VersionedRead::Previous(raw) => {
-                match serde_json::from_str::<SurfaceFile>(&raw) {
+                match Self::parse_surface_file(&raw, previous) {
                     Ok(mut file) => {
                         repaired |= Self::repair_client_ids(&mut file);
                         file
@@ -452,6 +453,14 @@ impl Surfaces {
             sidecar::store(&surfaces.path, "surface record", &*state, false);
         }
         Ok(surfaces)
+    }
+
+    fn parse_surface_file(raw: &str, previous: bool) -> Result<SurfaceFile, serde_json::Error> {
+        let mut file: SurfaceFile = serde_json::from_str(raw)?;
+        if previous {
+            file.version = crate::state::STATE_FORMAT_VERSION;
+        }
+        Ok(file)
     }
 
     /// Repair an intermediate build's embedded client ids from their scope: a
@@ -1185,5 +1194,17 @@ mod tests {
         let surfaces = Surfaces::open(path, crate::config::DEFAULT_CLIENT_ID).unwrap();
         assert!(surfaces.snapshot().location_forms.is_empty());
         assert!(surfaces.location_form("frm_1").is_none());
+    }
+
+    /// A previous-format file is rewritten with the current version stamp, not
+    /// its old declared number, so the next load does not migrate it again.
+    #[test]
+    fn a_previous_format_file_is_stamped_with_the_current_version() {
+        let raw = format!(
+            r#"{{"version":{},"inline":{{}},"cards":{{}},"standalone":{{}}}}"#,
+            crate::state::STATE_FORMAT_VERSION.saturating_sub(1)
+        );
+        let file = Surfaces::parse_surface_file(&raw, true).unwrap();
+        assert_eq!(file.version, crate::state::STATE_FORMAT_VERSION);
     }
 }
