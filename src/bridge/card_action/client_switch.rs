@@ -24,8 +24,8 @@ use crate::bridge::restart::{
     mark_done, patch_after_ack,
 };
 use crate::feishu::card::client_switch::{
-    CLIENT_SWITCH_CANCEL_OP, CLIENT_SWITCH_CONFIRM_OP, build_cancelled_card, build_progress_card,
-    build_result_card, display_target,
+    CLIENT_SWITCH_CANCEL_OP, CLIENT_SWITCH_CONFIRM_OP, CLIENT_SWITCH_REPAIR_FILE_FIELD, build_cancelled_card,
+    build_progress_card, build_result_card, display_target,
 };
 
 /// The action tag's target id, accepting the payload spellings a persisted or
@@ -90,6 +90,20 @@ pub(crate) fn run<'a>(
             .unwrap_or("")
             .to_string();
         let target_id = clicked_target(value);
+        // Only a confirmation created for the busy text-command switch-back
+        // recovery may repair the config file back to the running active
+        // client; normal, selector, stale and older cards (missing the flag)
+        // keep the running-active no-op check so a stale click never rewrites
+        // a hand-edited file.
+        let repair_file = value
+            .get(CLIENT_SWITCH_REPAIR_FILE_FIELD)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let origin = if repair_file {
+            SwitchOrigin::Text
+        } else {
+            SwitchOrigin::Selector
+        };
         let decisions = &app.restart_cards;
 
         match value.get("op").and_then(|v| v.as_str()).unwrap_or("") {
@@ -157,14 +171,8 @@ pub(crate) fn run<'a>(
                     return;
                 }
             };
-            let execution = execute_switch_under_claim(
-                &handles,
-                &thread_key,
-                &clicked,
-                &target_for_task,
-                SwitchOrigin::Text,
-            )
-            .await;
+            let execution =
+                execute_switch_under_claim(&handles, &thread_key, &clicked, &target_for_task, origin).await;
             let text = match execution {
                 SwitchExecution::Switched {
                     target_id,

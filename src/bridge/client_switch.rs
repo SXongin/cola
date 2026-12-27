@@ -25,10 +25,12 @@ pub(crate) const CLAIM_HELD_CARD_LEAD: &str = "已经在重启或切换 Agent Cl
 pub(crate) const DECLARATION_BUSY_TEXT: &str =
     "⚠️ 有正在创建话题的待建会话尚未完成，这次切换没有执行；请稍后重试。";
 
-/// Which entry point asked to switch: the text command / confirmation click
-/// keeps the switch-back-to-running recovery when the file and process
-/// disagree, while a selector-card click always treats the running process's
-/// active client as the current no-op regardless of a hand-edited file.
+/// Which entry point asked to switch: the text command keeps the
+/// switch-back-to-running recovery when the file and process disagree, while
+/// a selector-card click always treats the running process's active client as
+/// the current no-op regardless of a hand-edited file. A confirmation click
+/// uses this same selector-safe policy unless its card payload marks it as a
+/// switch-back recovery card.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SwitchOrigin {
     Text,
@@ -91,6 +93,10 @@ pub(crate) enum SwitchPlan {
         target_id: String,
         kind: ClientKind,
         interruption: String,
+        /// True only when the text command is recovering from a failed restart
+        /// by switching the file back to the running active client; the
+        /// confirmation payload lets its click repair the file.
+        repair_file: bool,
     },
     Ready {
         target_id: String,
@@ -105,8 +111,8 @@ pub(crate) enum SwitchExecution {
         kind: ClientKind,
         hints: Vec<String>,
     },
-    /// The target is already what this process runs and the file selects;
-    /// nothing was written or restarted.
+    /// The target is already what this process runs (and, for Text origin,
+    /// what the file selects); nothing was written or restarted.
     AlreadyActive { target_id: String, kind: ClientKind },
     /// The execution boundary refused or failed; the message is the reply.
     Failed(SwitchFailure),
@@ -319,10 +325,12 @@ pub(crate) async fn plan_switch(
     // Busy: release the claim while the card waits; the confirm click takes its
     // own claim and revalidates then.
     drop(claim);
+    let repair_file = origin == SwitchOrigin::Text && target_id == handles.active_client_id;
     SwitchPlan::NeedsConfirm {
         target_id,
         kind,
         interruption: interruption.sentence(),
+        repair_file,
     }
 }
 
@@ -480,12 +488,14 @@ pub(crate) async fn run_text(
             target_id,
             kind,
             interruption,
+            repair_file,
         } => {
             match crate::feishu::card::client_switch::try_build_confirm_card(
                 &target_id,
                 kind,
                 &interruption,
                 thread_key,
+                repair_file,
             ) {
                 Ok(card) => {
                     handles.flow.platform.reply_card(message_id, &card).await?;

@@ -1144,6 +1144,82 @@ async fn restart_failure_keeps_config_and_a_later_old_client_switches_back() {
     assert_eq!(notify.target_client.as_deref(), Some("ada"));
 }
 
+/// A busy text `/client <old>` after a failed restart keeps its switch-back
+/// recovery through the confirmation card: the card payload marks file repair,
+/// and its confirm click rewrites `bridge.default_client` back to the running
+/// client, clears Pending Sessions, writes the notice and restarts.
+#[tokio::test(start_paused = true)]
+async fn busy_text_switch_back_after_failed_restart_confirms_and_repairs_file() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::failing(1, "spawn denied");
+    let env = build_env(
+        &content,
+        None,
+        services(restart.clone(), |_| Some(opencode_attached_probe())),
+    )
+    .await;
+    seed_two_pendings(&env.app).await;
+    send_command(&env.app, "/client bob", "msg_fail_before_busy").await;
+    let parsed: Config = toml::from_str(&std::fs::read_to_string(&env.config_path).unwrap()).unwrap();
+    assert_eq!(parsed.bridge.default_client.as_deref(), Some("bob"));
+    assert_eq!(env.app.active_client_id, "ada");
+    assert_eq!(restart.calls(), 1);
+    seed_two_pendings(&env.app).await;
+    env.app.inflight.lock().await.insert("ses_busy".into());
+
+    send_command(&env.app, "/client ada", "msg_switch_back_busy").await;
+    let card = posted_card(&env.platform)
+        .await
+        .expect("busy switch-back asks for confirmation");
+    let confirm = click(&card, "confirm");
+    assert_eq!(confirm["target_client"], "ada");
+    assert_eq!(
+        confirm[crate::feishu::card::client_switch::CLIENT_SWITCH_REPAIR_FILE_FIELD],
+        true,
+        "the busy switch-back confirmation marks file repair: {confirm}"
+    );
+    let cancel = click(&card, "cancel");
+    assert!(
+        cancel
+            .get(crate::feishu::card::client_switch::CLIENT_SWITCH_REPAIR_FILE_FIELD)
+            .is_none(),
+        "cancel carries no repair flag: {cancel}"
+    );
+    let text = card_text(&card);
+    assert!(
+        text.contains("将中断 1 个正在进行的回合") && text.contains("`ada`"),
+        "{text}"
+    );
+
+    let result = env
+        .app
+        .host_action_on_message(confirm, "om_switch_back_busy")
+        .await
+        .expect("switch-back confirm is answered");
+    assert!(result.card.is_some());
+    wait_for_done(&env.app, "om_switch_back_busy").await;
+    let patches = wait_for_patch_text(
+        &env.platform,
+        "om_switch_back_busy",
+        "已切换到 Agent Client `ada`",
+    )
+    .await;
+    assert!(
+        patches
+            .iter()
+            .any(|text| text.contains("已切换到 Agent Client `ada`")),
+        "{patches:?}"
+    );
+    let parsed: Config = toml::from_str(&std::fs::read_to_string(&env.config_path).unwrap()).unwrap();
+    assert_eq!(parsed.bridge.default_client.as_deref(), Some("ada"));
+    assert!(saved_pending_dirs(&env.sessions_path).is_empty());
+    assert_eq!(restart.calls(), 2);
+    let notify = read_notify(&env.app);
+    assert_eq!(notify.kind, RestartKind::ClientSwitch);
+    assert_eq!(notify.target_client.as_deref(), Some("ada"));
+}
+
 /// A hand edit that changes the target's viability while Preflight is
 /// awaiting its probe is caught by the commit loop: the source-unchanged
 /// write refuses the stale candidate, and the retry re-runs structural
@@ -2076,6 +2152,12 @@ async fn busy_client_switch_posts_confirmation_without_mutating() {
         assert_eq!(value["target_client"], "bob");
         assert_eq!(value["chat_id"], "chat_1");
         assert_eq!(value["thread_id"], "chat_1");
+        assert!(
+            value
+                .get(crate::feishu::card::client_switch::CLIENT_SWITCH_REPAIR_FILE_FIELD)
+                .is_none(),
+            "a normal confirmation carries no file-repair flag: {value}"
+        );
     }
     assert!(replied_texts(&env.platform).await.is_empty());
     assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
@@ -2324,6 +2406,136 @@ async fn confirm_click_on_already_current_target_is_a_no_op() {
         "{patches:?}"
     );
     assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+}
+
+/// A stale confirmation for the client the process already runs is a no-op
+/// even when a hand edit moved the file to another client: the old card's
+/// normal (no-flag) payload keeps the running-active check, so it never
+/// rewrites the hand-edited file, clears Pending Sessions, writes a notice or
+/// restarts.
+#[tokio::test(start_paused = true)]
+async fn stale_confirmation_click_on_running_client_with_hand_edited_file_is_a_no_op() {
+    let _wd = test_work_dir();
+    let app_content = config_text(Some("bob"), OPENCODE_CLIENTS);
+    let disk_content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&probe_calls);
+    let service = services(restart.clone(), move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Some(opencode_attached_probe())
+    });
+    let env = build_env(&disk_content, Some(&app_content), service).await;
+    seed_two_pendings(&env.app).await;
+    let key = ThreadKey::new("chat_1".into(), "chat_1".into());
+    let card = crate::feishu::card::client_switch::build_confirm_card(
+        "bob",
+        crate::config::ClientKind::Opencode,
+        "将中断 1 个正在进行的回合。",
+        &key,
+        false,
+    );
+    let payload = click(&card, "confirm");
+    assert!(
+        payload
+            .get(crate::feishu::card::client_switch::CLIENT_SWITCH_REPAIR_FILE_FIELD)
+            .is_none(),
+        "a normal stale confirmation carries no repair flag: {payload}"
+    );
+
+    let ack = env
+        .app
+        .host_action_on_message(payload, "om_stale_running_confirm")
+        .await
+        .expect("stale confirm is answered");
+    assert!(ack.card.is_some());
+    wait_for_done(&env.app, "om_stale_running_confirm").await;
+    let patches = wait_for_patch_text(&env.platform, "om_stale_running_confirm", "已是当前活动项").await;
+    assert!(
+        patches
+            .iter()
+            .any(|text| text.contains("无需切换") && text.contains("`bob`")),
+        "{patches:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&env.config_path).unwrap(),
+        disk_content,
+        "the hand-edited file bytes are not rewritten"
+    );
+    assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
+    assert_eq!(restart.calls(), 0);
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        0,
+        "no target validation or preflight ran"
+    );
+    assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
+}
+
+/// A stale confirmation card originally created by a selector-origin busy
+/// click is a no-op when a later process already runs its target and a hand
+/// edit moved the file to another client: its payload carries no repair flag,
+/// so it neither rewrites the file, clears Pending Sessions nor restarts.
+#[tokio::test(start_paused = true)]
+async fn stale_selector_origin_confirmation_replay_is_a_no_op_on_running_client() {
+    let _wd = test_work_dir();
+    let content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let first = build_env(&content, None, busy_services(ScriptedRestart::new())).await;
+    first.app.inflight.lock().await.insert("ses_busy".into());
+    send_command(&first.app, "/client", "msg_selector_origin_card").await;
+    let selector = posted_card(&first.platform)
+        .await
+        .expect("bare /client posts a selector card");
+    let selector_click = selector_button_value(&selector, "bob");
+    first
+        .app
+        .host_action_on_message(selector_click, "om_selector_origin_card")
+        .await
+        .expect("selector click is answered");
+    wait_for_patch_text(
+        &first.platform,
+        "om_selector_origin_card",
+        "将中断 1 个正在进行的回合",
+    )
+    .await;
+    let confirm_card = patches_to(&first.platform, "om_selector_origin_card")
+        .await
+        .last()
+        .cloned()
+        .expect("confirmation card was patched");
+    wait_for_selector_done(&first.app, "om_selector_origin_card").await;
+    let payload = click(&confirm_card, "confirm");
+    assert!(
+        payload
+            .get(crate::feishu::card::client_switch::CLIENT_SWITCH_REPAIR_FILE_FIELD)
+            .is_none(),
+        "a selector-origin confirmation carries no file-repair flag: {payload}"
+    );
+
+    let app_content = config_text(Some("bob"), OPENCODE_CLIENTS);
+    let disk_content = config_text(Some("ada"), OPENCODE_CLIENTS);
+    let restart = ScriptedRestart::new();
+    let env = build_env(&disk_content, Some(&app_content), busy_services(restart.clone())).await;
+    seed_two_pendings(&env.app).await;
+
+    let ack = env
+        .app
+        .host_action_on_message(payload, "om_stale_selector_confirm")
+        .await
+        .expect("stale selector confirmation is answered");
+    assert!(ack.card.is_some());
+    wait_for_done(&env.app, "om_stale_selector_confirm").await;
+    let patches = wait_for_patch_text(&env.platform, "om_stale_selector_confirm", "已是当前活动项").await;
+    assert!(
+        patches
+            .iter()
+            .any(|text| text.contains("无需切换") && text.contains("`bob`")),
+        "{patches:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), disk_content);
     assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
     assert_eq!(restart.calls(), 0);
     assert!(!crate::bridge::command::restart_notify_path(&env.app.layout).exists());
@@ -3189,6 +3401,12 @@ async fn selector_click_busy_posts_shared_confirmation_without_mutating() {
         assert_eq!(value["target_client"], "bob");
         assert_eq!(value["chat_id"], "chat_1");
         assert_eq!(value["thread_id"], "chat_1");
+        assert!(
+            value
+                .get(crate::feishu::card::client_switch::CLIENT_SWITCH_REPAIR_FILE_FIELD)
+                .is_none(),
+            "a selector-origin confirmation carries no file-repair flag: {value}"
+        );
     }
     assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
     assert_eq!(saved_pending_dirs(&env.sessions_path).len(), 2);
@@ -4278,6 +4496,7 @@ fn client_switch_card_builders_bound_long_ids_and_error_text() {
         ClientKind::Opencode,
         "将中断 1 个正在进行的回合。",
         &key,
+        false,
     );
     let progress = build_progress_card(
         &long_id,
@@ -4367,7 +4586,13 @@ fn confirm_card_refuses_an_impossible_id_explicitly_with_a_fitting_card() {
     use crate::feishu::card::{MAX_CARD_COMPONENTS, MAX_CARD_JSON_CHARS};
     let key = ThreadKey::new("chat_1".into(), "chat_1".into());
     let huge = "z".repeat(30_000);
-    let card = build_confirm_card(&huge, ClientKind::Opencode, "将中断 1 个正在进行的回合。", &key);
+    let card = build_confirm_card(
+        &huge,
+        ClientKind::Opencode,
+        "将中断 1 个正在进行的回合。",
+        &key,
+        false,
+    );
     assert!(
         card.to_string().len() <= MAX_CARD_JSON_CHARS,
         "refusal card stays inside the JSON budget: {}",

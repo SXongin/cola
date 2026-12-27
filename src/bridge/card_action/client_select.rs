@@ -93,8 +93,9 @@ async fn plan_and_execute(
             target_id,
             kind,
             interruption,
+            ..
         } => (
-            build_confirm_card(&target_id, kind, &interruption, thread_key),
+            build_confirm_card(&target_id, kind, &interruption, thread_key, false),
             SELECTOR_CONFIRM_DONE.to_string(),
         ),
         SwitchPlan::Ready { target_id, claim } => {
