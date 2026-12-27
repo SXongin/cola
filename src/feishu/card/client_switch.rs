@@ -22,6 +22,11 @@ use crate::feishu::card::shell::card_shell;
 pub(crate) const CLIENT_SWITCH_ACTION: &str = "client_switch";
 pub(crate) const CLIENT_SWITCH_CONFIRM_OP: &str = "confirm";
 pub(crate) const CLIENT_SWITCH_CANCEL_OP: &str = "cancel";
+/// The confirm payload flag marking a confirmation created for the busy
+/// text-command switch-back recovery (the running process already runs the
+/// target while the config file names another client). Older or normal cards
+/// omit it, so a confirm click keeps the running-active no-op check.
+pub(crate) const CLIENT_SWITCH_REPAIR_FILE_FIELD: &str = "repair_file";
 /// The selector row's own action tag and ops; the callback carries the target
 /// id whole even when the visible label is clipped.
 pub(crate) const CLIENT_SELECT_ACTION: &str = "client_select";
@@ -332,6 +337,7 @@ fn render_confirm_card(
     interruption: &str,
     thread_key: &ThreadKey,
     cancel_target: &str,
+    repair_file: bool,
 ) -> serde_json::Value {
     let target = display_target(target_id);
     let mut elements = vec![
@@ -343,13 +349,17 @@ fn render_confirm_card(
         CardElement::markdown("以上是发起时的状态；点击确认时 cola 会重新核对配置与目标 Agent Client。")
             .into_value(),
     );
-    elements.push(button(
+    let mut confirm = button(
         "确认切换",
         "danger",
         thread_key,
         target_id,
         CLIENT_SWITCH_CONFIRM_OP,
-    ));
+    );
+    if repair_file {
+        confirm["value"][CLIENT_SWITCH_REPAIR_FILE_FIELD] = json!(true);
+    }
+    elements.push(confirm);
     elements.push(button(
         "取消",
         "default",
@@ -372,9 +382,17 @@ pub(crate) fn try_build_confirm_card(
     kind: ClientKind,
     interruption: &str,
     thread_key: &ThreadKey,
+    repair_file: bool,
 ) -> Result<serde_json::Value, String> {
     let cancel_target = display_target(target_id);
-    let card = render_confirm_card(target_id, kind, interruption, thread_key, &cancel_target);
+    let card = render_confirm_card(
+        target_id,
+        kind,
+        interruption,
+        thread_key,
+        &cancel_target,
+        repair_file,
+    );
     if fits_card(&card) {
         Ok(card)
     } else {
@@ -390,8 +408,9 @@ pub(crate) fn build_confirm_card(
     kind: ClientKind,
     interruption: &str,
     thread_key: &ThreadKey,
+    repair_file: bool,
 ) -> serde_json::Value {
-    try_build_confirm_card(target_id, kind, interruption, thread_key).unwrap_or_else(|text| {
+    try_build_confirm_card(target_id, kind, interruption, thread_key, repair_file).unwrap_or_else(|text| {
         fit_text_card(
             |body| card_shell("♻️ 切换 Agent Client", "grey", markdown_chunks(body)),
             &text,
