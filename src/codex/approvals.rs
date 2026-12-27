@@ -126,6 +126,9 @@ struct Pending {
     /// The exact JSON-RPC id the server chose; the response frame must echo it
     /// verbatim (a string id stays a string, a number stays a number).
     id: Value,
+    /// The connection-tagged key this request arrived under, kept for
+    /// `serverRequest/resolved` after a replay adopted a persisted neutral id.
+    wire_key: String,
     method: String,
     /// The thread whose turn is blocked on this request (issue #1442): an idle
     /// detach must not release a subscription with a decision still pending.
@@ -432,6 +435,30 @@ impl Approvals {
         Some(format!("{prefix}:{text}@{}", self.tag))
     }
 
+    /// Re-key a replayed request from the fresh connection's neutral id to the
+    /// persisted id its card already carries (#1298). The wire response still
+    /// answers the stored JSON-RPC id; `resolve` finds the entry by `wire_key`.
+    pub(crate) fn rekey(&self, from: &str, to: &str) -> bool {
+        if from == to {
+            return true;
+        }
+        let mut pending = self.pending.lock().expect("pending approvals");
+        if pending.contains_key(to) {
+            return false;
+        }
+        let Some(mut entry) = pending.remove(from) else {
+            return false;
+        };
+        if let Some(permission) = &mut entry.permission {
+            permission.request_id = to.to_string();
+        }
+        if let Some(question) = &mut entry.question {
+            question.id = to.to_string();
+        }
+        pending.insert(to.to_string(), entry);
+        true
+    }
+
     /// Drop a request the server resolved (another client answered it, or the
     /// turn ended). The bridge's next sweep sees it absent and withdraws the
     /// card through the existing stale-card path.
@@ -442,7 +469,18 @@ impl Approvals {
         let Some(key) = self.request_key(id) else {
             return;
         };
-        let removed = self.pending.lock().expect("pending approvals").remove(&key);
+        let removed = {
+            let mut pending = self.pending.lock().expect("pending approvals");
+            let canonical = if pending.contains_key(&key) {
+                Some(key.clone())
+            } else {
+                pending
+                    .iter()
+                    .find(|(_, entry)| entry.wire_key == key)
+                    .map(|(canonical, _)| canonical.clone())
+            };
+            canonical.and_then(|canonical| pending.remove(&canonical))
+        };
         match removed {
             Some(pending) if pending.replying.is_some() => {
                 // Removing the entry is what stops a failed/cancelled send from
@@ -544,6 +582,7 @@ impl Approvals {
 
         let pending = Pending {
             id,
+            wire_key: key.clone(),
             method,
             thread_id: decoded.thread_id,
             directory: decoded.directory,
@@ -1954,6 +1993,7 @@ mod tests {
     fn pending(method: &str, permissions: PermissionRequest, params: Value) -> Pending {
         Pending {
             id: json!(1),
+            wire_key: String::new(),
             method: method.to_string(),
             thread_id: None,
             directory: None,
@@ -1978,6 +2018,7 @@ mod tests {
     fn question_pending() -> Pending {
         Pending {
             id: json!(2),
+            wire_key: String::new(),
             method: "item/tool/requestUserInput".into(),
             thread_id: None,
             directory: None,
@@ -2713,6 +2754,7 @@ mod tests {
         };
         let pending = Pending {
             id: json!(1),
+            wire_key: String::new(),
             method: "item/tool/requestUserInput".into(),
             thread_id: None,
             directory: None,
@@ -3694,6 +3736,42 @@ mod tests {
             "the warning never echoes the payload: {line}"
         );
         assert!(approvals.questions(None).is_empty());
+    }
+
+    /// Re-keying a replayed request preserves its answer id and lets the
+    /// server's resolution (still under the wire id) withdraw it (#1298).
+    #[tokio::test]
+    async fn rekeying_a_replayed_request_keeps_its_answer_and_resolution() {
+        let (connection, _frames, _closing) = RpcConnection::test_connection(8);
+        let approvals = Arc::new(Approvals::default());
+        let projections = Arc::new(Projections::default());
+        approvals
+            .ingest(
+                &connection,
+                &projections,
+                json!(0),
+                "mcpServer/elicitation/request".into(),
+                json!({
+                    "serverName": "browser",
+                    "threadId": "thread-1",
+                    "message": "Sign in",
+                    "mode": "form",
+                    "requestedSchema": { "type": "object", "properties": {} }
+                }),
+                TraceMode::Off,
+            )
+            .await;
+        let from = approvals.request_key(&json!(0)).expect("neutral key");
+        assert!(approvals.rekey(&from, "n:0@oldtag"));
+        let questions = approvals.questions(None);
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].id, "n:0@oldtag");
+
+        approvals.resolve(&json!({ "requestId": 0 }));
+        assert!(
+            approvals.questions(None).is_empty(),
+            "serverRequest/resolved still matches the re-keyed entry by wire key"
+        );
     }
 
     /// A resolution queued before the close removes the request from the

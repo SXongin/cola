@@ -242,8 +242,8 @@ pub enum SteerOutcome {
 /// [`Self::task_runtime`], [`Self::shell_output`], [`Self::child_evidence`],
 /// [`Self::mcp_server_statuses`], [`Self::session_capabilities`],
 /// [`Self::thread_settings`], [`Self::update_thread_settings`],
-/// [`Self::recover_pending_requests`], [`Self::take_session_moves`] and
-/// [`Self::event_stream_epoch`].
+/// [`Self::recover_pending_requests`], [`Self::rekey_pending_request`],
+/// [`Self::take_session_moves`] and [`Self::event_stream_epoch`].
 ///
 /// One more default is structural rather than a missing surface:
 /// [`Self::is_addressable_session_id`] answers the `ses…` id shape both
@@ -907,6 +907,13 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     /// client reattaches the Session so the server can replay them.
     async fn recover_pending_requests(&self, _session_id: &str, _directory: Option<&str>) -> Result<()> {
         Ok(())
+    }
+
+    /// Re-key a replayed pending request from the fresh connection's neutral id
+    /// to the persisted id its card already carries (#1298). The default answers
+    /// `false`: a server-listed client has no connection-tagged id to rewrite.
+    async fn rekey_pending_request(&self, _from: &str, _to: &str) -> bool {
+        false
     }
 
     /// The MCP server statuses for one directory — the read half of the

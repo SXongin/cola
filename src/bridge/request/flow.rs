@@ -1352,6 +1352,85 @@ impl RequestFlow {
         dead
     }
 
+    /// A replayed Codex request arrives under a fresh connection-scoped neutral
+    /// id. Match it to its persisted card (same wire id, Session and directory)
+    /// and re-key the backend request to the persisted id so the card's buttons
+    /// and stored surface stay canonical (#1298).
+    /// Warn once and skip a session-less request that can never name a card
+    /// target (#489); a Location Form keeps its own path.
+    async fn skip_unaddressable(&self, handles: &FlowHandles, req: &PendingRequest, dir: &str) -> bool {
+        if req.is_location() || handles.backend.is_addressable_session_id(req.session_id()) {
+            return false;
+        }
+        let first = self
+            .session_less
+            .lock()
+            .await
+            .insert(req.id().to_string(), dir.to_string())
+            .is_none();
+        if first {
+            tracing::warn!(
+                "{} ({}): {} on session {:?} — not a session id; the request cannot be delivered, skipping it",
+                self.kind.label(),
+                dir,
+                req.id(),
+                req.session_id()
+            );
+        }
+        true
+    }
+
+    async fn adopt_replayed_request_id(
+        &self,
+        handles: &FlowHandles,
+        req: &mut PendingRequest,
+        dir: &str,
+    ) -> bool {
+        if handles.backend.pending_request_recovery() != crate::backend::PendingRequestRecovery::Reattach {
+            return false;
+        }
+        let new_id = req.id().to_string();
+        let Some((new_wire, _)) = new_id.rsplit_once('@') else {
+            return false;
+        };
+        let session_id = req.session_id();
+        if session_id.is_empty() {
+            return false;
+        }
+        let old_id = {
+            let recovered = self.recovered.lock().await;
+            let mut matches: Vec<String> = recovered
+                .iter()
+                .filter_map(|(old_id, entry)| {
+                    if old_id == &new_id || entry.directory != dir || entry.session_id != session_id {
+                        return None;
+                    }
+                    let (old_wire, _) = old_id.rsplit_once('@')?;
+                    (old_wire == new_wire).then(|| old_id.clone())
+                })
+                .collect();
+            matches.sort();
+            if matches.len() != 1 {
+                return false;
+            }
+            matches.remove(0)
+        };
+        if !handles.backend.rekey_pending_request(&new_id, &old_id).await {
+            return false;
+        }
+        match req {
+            PendingRequest::Permission(request) => request.request_id = old_id.clone(),
+            PendingRequest::Question(request) => request.id = old_id.clone(),
+        }
+        tracing::debug!(
+            "{} replayed request {} adopted persisted card id {}",
+            self.kind.label(),
+            new_id,
+            old_id
+        );
+        true
+    }
+
     /// Attempt recovery of persisted pending surfaces the sweep did not list,
     /// warn when a reattach attempt still did not replay them, and keep the
     /// newly attempted requests protected as pending for this pass's cleanup.
@@ -1545,10 +1624,11 @@ impl RequestFlow {
                 }
             };
             match listed {
-                Ok(requests) => {
+                Ok(mut requests) => {
                     self.list_failures.lock().await.succeeded(dir, &what);
                     listed_now.insert(dir.clone());
-                    for req in &requests {
+                    for req in &mut requests {
+                        self.adopt_replayed_request_id(handles, req, dir).await;
                         pending.insert(req.id().to_string());
                         // A Location Form (ADR-0103) has no Session by
                         // construction: its owner is the directory, and the
@@ -1564,26 +1644,8 @@ impl RequestFlow {
                         // pay a doomed session read. Warn once, naming the id,
                         // and skip the request: it is never surfaced, never
                         // pinned, never walked. `pending` still records it, so
-                        // unknown is never read as resolved (#130). Only an
-                        // UNMARKED session-less request reaches this: a marked
-                        // MCP elicitation is a Location Form and takes its own
-                        // path below.
-                        if !location_form && !handles.backend.is_addressable_session_id(req.session_id()) {
-                            let first = self
-                                .session_less
-                                .lock()
-                                .await
-                                .insert(req.id().to_string(), dir.clone())
-                                .is_none();
-                            if first {
-                                tracing::warn!(
-                                    "{} ({}): {} on session {:?} — not a session id; the request cannot be delivered, skipping it",
-                                    self.kind.label(),
-                                    dir,
-                                    req.id(),
-                                    req.session_id()
-                                );
-                            }
+                        // unknown is never read as resolved (#130).
+                        if self.skip_unaddressable(handles, req, dir).await {
                             continue;
                         }
                         if !location_form {

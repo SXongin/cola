@@ -1179,6 +1179,34 @@ impl crate::backend::Backend for MockBackend {
         Ok(())
     }
 
+    async fn rekey_pending_request(&self, from: &str, to: &str) -> bool {
+        if from == to {
+            return true;
+        }
+        let mut permissions = self.permissions.lock().await;
+        if permissions.iter().any(|request| request.request_id == from) {
+            if permissions.iter().any(|request| request.request_id == to) {
+                return false;
+            }
+            if let Some(request) = permissions.iter_mut().find(|request| request.request_id == from) {
+                request.request_id = to.to_string();
+            }
+            return true;
+        }
+        drop(permissions);
+        let mut questions = self.recovered_questions.lock().await;
+        if questions.iter().any(|request| request.id == from) {
+            if questions.iter().any(|request| request.id == to) {
+                return false;
+            }
+            if let Some(request) = questions.iter_mut().find(|request| request.id == from) {
+                request.id = to.to_string();
+            }
+            return true;
+        }
+        false
+    }
+
     fn resume_supported(&self) -> bool {
         self.resume_supported
     }
