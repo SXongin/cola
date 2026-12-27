@@ -1595,8 +1595,15 @@ mod windows {
         )
     }
 
+    fn reg_command() -> std::process::Command {
+        use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("reg");
+        command.creation_flags(crate::windows_flags::CREATE_NO_WINDOW);
+        command
+    }
+
     fn register_run_value(plan: &WindowsEnablePlan) -> anyhow::Result<()> {
-        let status = std::process::Command::new("reg")
+        let status = reg_command()
             .arg("add")
             .arg(RUN_KEY)
             .arg("/v")
@@ -1629,7 +1636,7 @@ mod windows {
     }
 
     pub(super) fn disable() -> anyhow::Result<()> {
-        let _ = std::process::Command::new("reg")
+        let _ = reg_command()
             .args(["delete", RUN_KEY, "/v", VALUE, "/f"])
             .status();
         println!("cola autostart disabled: {VALUE} at {RUN_KEY}");

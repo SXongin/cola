@@ -1093,9 +1093,7 @@ fn restart_spawn_command(exe: &std::path::Path, args: &[String]) -> std::process
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(
-            crate::windows_flags::CREATE_NEW_PROCESS_GROUP | crate::windows_flags::CREATE_NO_WINDOW,
-        );
+        command.creation_flags(crate::windows_flags::restart_spawn_flags());
     }
     command
 }
@@ -4592,6 +4590,26 @@ mod tests {
         assert!(
             wait_until(|| std::fs::read_to_string(&log).is_ok_and(|text| text.contains("successor-alive"))),
             "the successor must keep the inherited stdout (the documented log redirect)"
+        );
+    }
+
+    #[test]
+    fn restart_spawn_flags_keep_the_successor_windowless_in_its_own_group() {
+        let flags = crate::windows_flags::restart_spawn_flags();
+        assert_eq!(
+            flags & crate::windows_flags::CREATE_NEW_PROCESS_GROUP,
+            crate::windows_flags::CREATE_NEW_PROCESS_GROUP,
+            "Ctrl-C in a shared console must not reach the successor"
+        );
+        assert_eq!(
+            flags & crate::windows_flags::CREATE_NO_WINDOW,
+            crate::windows_flags::CREATE_NO_WINDOW,
+            "a windowless parent must not give the successor a console window"
+        );
+        assert_eq!(
+            flags & crate::windows_flags::DETACHED_PROCESS,
+            0,
+            "DETACHED_PROCESS would discard the inherited log redirect this path promises"
         );
     }
 

@@ -9,3 +9,14 @@ pub(crate) const DETACHED_PROCESS: u32 = 0x0000_0008;
 pub(crate) const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub(crate) const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+/// Windowless restart successor (`/restart`/`/update`) in its own group,
+/// keeping inherited stdio for the log redirect (#1348).
+pub(crate) fn restart_spawn_flags() -> u32 {
+    CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+}
+
+/// Detached `cola restart` successor: no console, own process group (#1348).
+pub(crate) fn detached_spawn_flags() -> u32 {
+    DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+}
