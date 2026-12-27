@@ -693,6 +693,14 @@ Re-running the command after a failure resumes from the state it finds (fresh
 cut, release branch before the merge, or merged cut with the tag missing); it
 never force-pushes and never moves a tag.
 
+Before any cut action, `cargo xtask release` runs a state-format preflight
+(issue #1439): the previous shipped tag's sanitized durable-state fixture under
+`tests/fixtures/releases/<tag>/` must be present and every file's declared
+version must fall inside the current reader contract in `src/state_format.rs`.
+When a release writes state formats that had not shipped before, land that
+release's fixture and append those versions to the matching shipped lists;
+keep older fixtures until a deliberate migration-policy change removes them.
+
 `.github/workflows/release.yml` then builds all three platforms and runs the
 workspace tests on all three (`publish` needs both the build matrix and the
 test matrix — ADR-0134), attaches the binaries + `SHA256SUMS` to a GitHub

@@ -27,9 +27,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 
 /// The format version this build writes into every durable state file
-/// (ADR-0091). A file without a `version` field reads as version 0: the shape
-/// the release before ADR-0091 wrote.
-pub(crate) const STATE_FORMAT_VERSION: u32 = 1;
+/// (ADR-0091); the shipped versions the reader also accepts live in
+/// [`crate::state_format`]. A file without a `version` field reads as version
+/// 0: the shape the release before ADR-0091 wrote.
+pub(crate) use crate::state_format::STATE_FORMAT_VERSION;
 
 /// A durable section keyed by Agent Client *and* Session (ADR-0091): the
 /// on-disk shape is `{ "<client id>": { "<session id>": value } }`, so one bare

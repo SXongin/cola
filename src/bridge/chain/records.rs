@@ -74,6 +74,7 @@ use crate::bridge::handles::CardsHandle;
 use crate::bridge::sidecar;
 use crate::bridge::turn::next_cursor_stage;
 use crate::state::ClientScoped;
+use crate::state_format::CHAIN_RECORD_FORMAT;
 
 use super::delivered::{DeliveredCompaction, push_delivered_compactions};
 use super::owed::OwedRendered;
@@ -524,12 +525,9 @@ struct ChainRecordFile {
 /// (version 3), so only this sidecar bumps. Both versions 1 and 2 migrate
 /// directly to 3: no version-2 build ever shipped, because 0.16.3 wrote 1 and
 /// 0.17.0 is the first release with a Chain-Record-specific version (ADR-0127
-/// amendment).
-pub(crate) const CHAIN_RECORD_FORMAT_VERSION: u32 = 3;
-
-/// The first client-scoped Chain Record version (ADR-0091) — written by every
-/// release before 0.17.0, which therefore cannot be skipped as "too old".
-const CHAIN_RECORD_MIGRATABLE_FROM: u32 = 1;
+/// amendment). The shipped versions the reader keeps accepting live in
+/// [`crate::state_format`].
+pub(crate) use crate::state_format::CHAIN_RECORD_FORMAT_VERSION;
 
 /// The pre-ADR-0091 shape (version 0): one flat map per section, keyed by bare
 /// Session id and read as the default client's. The `rendered` section is
@@ -1018,12 +1016,7 @@ impl ChainRecords {
     /// version is refused rather than read as 0.
     pub(crate) fn load_for(path: PathBuf, client_id: &str) -> anyhow::Result<Self> {
         let mut rewrite = false;
-        let state = match sidecar::read_versioned_since(
-            &path,
-            "Chain Record",
-            CHAIN_RECORD_MIGRATABLE_FROM,
-            CHAIN_RECORD_FORMAT_VERSION,
-        ) {
+        let state = match sidecar::read_versioned_for(&path, "Chain Record", &CHAIN_RECORD_FORMAT) {
             sidecar::VersionedRead::Missing => {
                 // ADR-0069: presence of the file is the fold's marker, so only
                 // an absent file folds, and the fold materializes the file.

@@ -13,9 +13,11 @@
 
 use semver::Version;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+
+use crate::state_format::format_for_state_path;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -126,7 +128,11 @@ fn plan(facts: &Facts, target: &Version, release_branch: &str) -> CutPlan {
 
 fn run(target: &Version, yes: bool) -> Result<()> {
     let release_branch = format!("release/{target}");
-    match classify(target, &release_branch)? {
+    let plan = classify(target, &release_branch)?;
+    if !matches!(plan, CutPlan::Refuse(_)) {
+        preflight_release_state(target)?;
+    }
+    match plan {
         CutPlan::Refuse(why) => Err(why),
         CutPlan::ResumeAfterMerge => finish_tag(target),
         CutPlan::ResumeBeforeMerge => merge_flow(&release_branch, target),
@@ -148,6 +154,129 @@ fn classify(target: &Version, release_branch: &str) -> Result<CutPlan> {
         tag_exists: !git(&["tag", "--list", &target.to_string()])?.is_empty(),
     };
     Ok(plan(&facts, target, release_branch))
+}
+
+/// The highest shipped release tag below `target` (issue #1439).
+fn previous_release(tags: &[String], target: &Version) -> Result<Version> {
+    tags.iter()
+        .filter_map(|tag| Version::parse(tag).ok())
+        .filter(|version| version < target)
+        .max()
+        .ok_or_else(|| format!("no previous release tag below {target} to verify"))
+}
+
+/// The release preflight compares the previous shipped tag's state fixture
+/// with the current reader contract. It runs before any cut/merge/tag action.
+fn preflight_release_state(target: &Version) -> Result<()> {
+    let tags: Vec<String> = git(&["tag", "--list"])?
+        .lines()
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_string)
+        .collect();
+    let previous = previous_release(&tags, target)?;
+    let fixture = crate::repo_root()
+        .join("tests/fixtures/releases")
+        .join(previous.to_string());
+    let files = check_state_fixture(&fixture)
+        .map_err(|error| format!("previous release {previous} state fixture: {error}"))?;
+    println!(
+        "Release state preflight: {previous} fixture ({files} files) is readable by current state formats."
+    );
+    Ok(())
+}
+
+/// Verify every durable state file in a release fixture is accepted by the
+/// current format contract and was written by a shipped format version.
+fn check_state_fixture(fixture_dir: &Path) -> Result<usize> {
+    if !fixture_dir.is_dir() {
+        return Err(format!(
+            "{} is missing; add the sanitized durable-state snapshot for that release (issue #1439)",
+            fixture_dir.display()
+        ));
+    }
+    let mut files = Vec::new();
+    collect_fixture_files(fixture_dir, fixture_dir, &mut files)?;
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("{} contains no state files", fixture_dir.display()));
+    }
+    for relative in &files {
+        let raw = std::fs::read_to_string(fixture_dir.join(relative))
+            .map_err(|error| format!("read {relative}: {error}"))?;
+        check_fixture_file(relative, &raw)?;
+    }
+    for required in crate::state_format::RELEASE_FIXTURE_FILES {
+        if !files.iter().any(|file| file == required) {
+            return Err(format!(
+                "{} is missing required state file {required}",
+                fixture_dir.display()
+            ));
+        }
+    }
+    if !files.iter().any(|file| file.starts_with("terminal-runs/")) {
+        return Err(format!(
+            "{} is missing a terminal-runs/ record",
+            fixture_dir.display()
+        ));
+    }
+    if !files.iter().any(|file| file.starts_with("terminal-runs-owed/")) {
+        return Err(format!(
+            "{} is missing a terminal-runs-owed/ record",
+            fixture_dir.display()
+        ));
+    }
+    Ok(files.len())
+}
+
+fn collect_fixture_files(root: &Path, dir: &Path, files: &mut Vec<String>) -> Result<()> {
+    for entry in std::fs::read_dir(dir).map_err(|error| format!("read {}: {error}", dir.display()))? {
+        let entry = entry.map_err(|error| format!("read an entry of {}: {error}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_fixture_files(root, &path, files)?;
+        } else if path.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|error| format!("{}: {error}", path.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push(relative);
+        }
+    }
+    Ok(())
+}
+
+/// Validate one fixture JSON file against the shared durable format contract.
+fn check_fixture_file(relative: &str, raw: &str) -> Result<u32> {
+    let format = format_for_state_path(relative)
+        .ok_or_else(|| format!("{relative} is not a known durable state file"))?;
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| format!("{relative} is not valid JSON: {error}"))?;
+    let version = match value.get("version") {
+        None => 0,
+        Some(version) => version
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| format!("{relative} has a non-integer version {version}"))?,
+    };
+    if !format.accepts(version) {
+        return Err(format!(
+            "{relative} declares format version {version}, outside current reader support \
+             (writes {}, shipped {:?}, oldest shipped {})",
+            format.current,
+            format.shipped,
+            format.oldest_shipped()
+        ));
+    }
+    if version != 0 && !format.shipped.contains(&version) {
+        return Err(format!(
+            "{relative} version {version} is not in the shipped-version list {:?}; \
+             append it in src/state_format.rs",
+            format.shipped
+        ));
+    }
+    Ok(version)
 }
 
 /// Bump the manifest and push `release/<version>` with a single commit.
@@ -625,5 +754,61 @@ tokio = { version = \"1\", features = [\"full\"] }
                 other => panic!("expected Refuse for {state:?}, got {other:?}"),
             }
         }
+    }
+
+    fn tags(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn previous_release_is_the_highest_tag_below_target() {
+        let list = tags(&["0.16.3", "0.17.1", "0.17.0", "not-a-version", "0.18.0"]);
+        assert_eq!(previous_release(&list, &v("0.17.2")).unwrap(), v("0.17.1"));
+        assert_eq!(previous_release(&list, &v("0.18.0")).unwrap(), v("0.17.1"));
+    }
+
+    #[test]
+    fn previous_release_refuses_when_no_tag_is_below_target() {
+        assert!(previous_release(&tags(&[]), &v("0.17.2")).is_err());
+        assert!(previous_release(&tags(&["0.17.2", "0.18.0"]), &v("0.17.2")).is_err());
+    }
+
+    #[test]
+    fn checked_in_release_fixtures_pass_the_format_contract() {
+        for release in ["0.16.3", "0.17.1"] {
+            let dir = crate::repo_root().join("tests/fixtures/releases").join(release);
+            assert!(
+                check_state_fixture(&dir).is_ok(),
+                "the checked-in {release} release fixture must stay readable"
+            );
+        }
+    }
+
+    #[test]
+    fn fixture_check_refuses_a_future_state_version() {
+        let dir = std::env::temp_dir().join(format!("cola-release-fixture-future-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let future = crate::state_format::SESSIONS_FORMAT.current + 1;
+        std::fs::write(dir.join("sessions.json"), format!(r#"{{"version":{future}}}"#)).unwrap();
+        let error = check_state_fixture(&dir).expect_err("a future format is refused");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(error.contains("outside current reader support"), "{error}");
+    }
+
+    #[test]
+    fn fixture_check_refuses_an_unlisted_shipped_gap_version() {
+        let error = check_fixture_file("chain_records.json", r#"{"version":2,"records":{}}"#)
+            .expect_err("an unlisted format version is refused");
+        assert!(error.contains("not in the shipped-version list"), "{error}");
+    }
+
+    #[test]
+    fn fixture_check_refuses_a_missing_fixture_directory() {
+        let dir = crate::repo_root()
+            .join("tests/fixtures/releases")
+            .join("does-not-exist");
+        let error = check_state_fixture(&dir).expect_err("a missing fixture is refused");
+        assert!(error.contains("is missing"), "{error}");
     }
 }

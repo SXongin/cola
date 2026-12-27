@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "turns": {
+    "default": {
+      "thread_fixture": ["turn_fixture"]
+    }
+  },
+  "pending": {
+    "default": {
+      "thread_fixture": [
+        {
+          "id": "msg_cola_pending_fixture",
+          "at_ms": 1700000000000,
+          "kind": "prompt",
+          "resolved": false
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "pins": [
+    {
+      "chat_id": "oc_fixture_chat",
+      "is_group": false,
+      "user_ids": ["ou_fixture_requester"]
+    }
+  ]
+}

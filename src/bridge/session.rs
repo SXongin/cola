@@ -5,11 +5,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::bridge::sidecar;
+use crate::state_format::SESSIONS_FORMAT;
 
 /// The Session Mapping's own format version (ADR-0091 amendment): version 1
 /// added client scoping, and version 2 added the durable Thread Origin
 /// (#1474), so only `sessions.json` bumps without changing the other sidecars.
-pub(crate) const SESSIONS_FORMAT_VERSION: u32 = 2;
+/// The shipped versions the reader keeps accepting live in
+/// [`crate::state_format`].
+pub(crate) use crate::state_format::SESSIONS_FORMAT_VERSION;
 
 /// The verdict of a pending-only worktree adjustment (ADR-0095). The check
 /// and the write share one store lock, so an adjustment cannot clear the path
@@ -428,7 +431,7 @@ impl SessionStore {
     /// version is refused rather than silently read as version 0.
     pub fn for_client(path: PathBuf, client_id: &str) -> crate::error::Result<Self> {
         let (entries, pending, legacy) =
-            match sidecar::read_versioned_at(&path, "session mapping", SESSIONS_FORMAT_VERSION) {
+            match sidecar::read_versioned_for(&path, "session mapping", &SESSIONS_FORMAT) {
                 sidecar::VersionedRead::Missing => {
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent)?;
