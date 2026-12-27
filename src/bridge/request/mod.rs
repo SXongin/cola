@@ -27,3 +27,4 @@ pub(crate) mod flow;
 pub(crate) mod kind;
 pub(crate) mod permission_click;
 pub(crate) mod question_click;
+mod recovery;

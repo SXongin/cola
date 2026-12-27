@@ -555,6 +555,9 @@ pub struct MockBackend {
     pub recovered_questions: Arc<tokio::sync::Mutex<Vec<crate::backend::types::QuestionRequest>>>,
     /// Every `recover_pending_requests` call, as `(session_id, directory)`.
     pub recover_pending_calls: Arc<tokio::sync::Mutex<Vec<RecoverPendingCall>>>,
+    /// Next N `recover_pending_requests` calls return `Ok(false)` (adoption
+    /// still in progress) before settling.
+    pub pending_recovery_unsettled: Arc<std::sync::atomic::AtomicUsize>,
     /// Whether the mock speaks a generation with the background endpoint (V2)
     /// — what [`crate::backend::Backend::background_supported`] answers.
     /// Default false (V1 and Codex have no background write).
@@ -904,6 +907,7 @@ impl MockBackend {
             pending_recovery_questions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             recovered_questions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             recover_pending_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            pending_recovery_unsettled: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             resume_supported: false,
             background_supported: false,
             background_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),

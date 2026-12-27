@@ -905,8 +905,12 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     /// connection for this Session. A client whose pending lists are
     /// server-owned has nothing to do (the default no-op); a connection-scoped
     /// client reattaches the Session so the server can replay them.
-    async fn recover_pending_requests(&self, _session_id: &str, _directory: Option<&str>) -> Result<()> {
-        Ok(())
+    ///
+    /// Returns whether the attempt has settled (`true`) or is still in progress
+    /// (`false`); a caller keeps the recovered surface alive and retries on the
+    /// next sweep while unsettled instead of declaring the request lost.
+    async fn recover_pending_requests(&self, _session_id: &str, _directory: Option<&str>) -> Result<bool> {
+        Ok(true)
     }
 
     /// Re-key a replayed pending request from the fresh connection's neutral id

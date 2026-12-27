@@ -881,6 +881,95 @@ async fn restart_recovers_a_persisted_pending_request_replayed_on_reattach() {
     );
 }
 
+/// A reattach still in progress (`Ok(false)`) is not a failed recovery: the
+/// persisted request stays protected and is retried on the next sweep.
+#[tokio::test]
+async fn an_unsettled_reattach_waits_for_the_next_sweep() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    seed_stale_surface(&session_file, "n:0@oldtag", false, "om_perm");
+
+    let (app, platform, backend) = restart_app(&session_file, |backend| {
+        backend.pending_request_recovery = crate::backend::PendingRequestRecovery::Reattach;
+    })
+    .await;
+    backend
+        .pending_recovery_unsettled
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    backend
+        .pending_recovery_permissions
+        .lock()
+        .await
+        .push(perm_request("n:0@newtag", "ses_1", "ls -la"));
+    seed_session(&app, "ses_1", "/work").await;
+
+    let (_, first_logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+    assert!(
+        !first_logs.contains("not recovered after reattach"),
+        "an unsettled reattach must not warn yet: {first_logs}"
+    );
+    assert!(
+        backend.permissions.lock().await.is_empty(),
+        "the unsettled attempt has not replayed the request yet"
+    );
+    let (_, second_logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+    let (_, third_logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+    assert!(
+        !second_logs.contains("not recovered after reattach")
+            && !third_logs.contains("not recovered after reattach"),
+        "the retried reattach recovers the request without a warning: {second_logs}\n{third_logs}"
+    );
+    assert_eq!(
+        backend.recover_pending_calls.lock().await.len(),
+        2,
+        "the unsettled attempt was retried exactly once"
+    );
+    assert_eq!(
+        backend.permissions.lock().await[0].request_id,
+        "n:0@oldtag",
+        "the replayed request is re-keyed to the persisted card id"
+    );
+    assert!(
+        posted_cards(&platform).await.is_empty(),
+        "the replayed request re-adopts its persisted card, never a duplicate"
+    );
+}
+
+/// An unmapped persisted request directory is named, not dropped silently: the
+/// sweep cannot list that directory, so it reports what it could not recover.
+#[tokio::test]
+async fn an_unmapped_persisted_request_directory_is_reported() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    seed_stale_surface(&session_file, "per_1", false, "om_perm");
+
+    let (app, _platform, _backend) = restart_app(&session_file, |backend| {
+        backend.pending_request_recovery = crate::backend::PendingRequestRecovery::Reattach;
+    })
+    .await;
+    let (_, logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+
+    let line = assert_line_level(&logs, "not recovered after reattach", "WARN");
+    assert!(
+        line.contains("per_1"),
+        "the unmapped directory's request is named: {line}"
+    );
+}
+
 /// The question flow shares the same recovery path: a replayed pending
 /// question is listed and re-adopted on the next sweep without a warning.
 #[tokio::test]

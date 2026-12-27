@@ -1156,11 +1156,19 @@ impl crate::backend::Backend for MockBackend {
         &self,
         session_id: &str,
         directory: Option<&str>,
-    ) -> crate::error::Result<()> {
+    ) -> crate::error::Result<bool> {
         self.recover_pending_calls
             .lock()
             .await
             .push((session_id.to_string(), directory.map(str::to_string)));
+        let remaining = self
+            .pending_recovery_unsettled
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if remaining > 0 {
+            self.pending_recovery_unsettled
+                .store(remaining - 1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(false);
+        }
         let mut permissions = self.permissions.lock().await;
         let mut replay = self.pending_recovery_permissions.lock().await;
         let (mine, rest): (Vec<_>, Vec<_>) = replay
@@ -1176,7 +1184,7 @@ impl crate::backend::Backend for MockBackend {
             .partition(|request| request.session_id == session_id);
         *replay = rest;
         questions.extend(mine);
-        Ok(())
+        Ok(true)
     }
 
     async fn rekey_pending_request(&self, from: &str, to: &str) -> bool {

@@ -173,12 +173,14 @@ pending lists are server-owned, so absence after a sweep means resolved) and
 Codex answers `Reattach` (reattaching the Session may replay the request). For a
 `Reattach` client the request flow calls `Backend::recover_pending_requests`
 once per actionable persisted pending surface's Session (mapped directory,
-known Session), keeps the card alive until the next complete sweep, and warns
-only if the request is still absent then. A replay arrives under a fresh
-connection-scoped neutral id; the flow matches it to the persisted surface by
-wire id, Session and directory, and `Backend::rekey_pending_request` rewrites
-the pending entry to the persisted id so the old card and its buttons stay
-canonical instead of posting a duplicate.
+known Session), keeps the card alive while a reattach is still unsettled
+(`Ok(false)`) and until the next complete sweep after it settles, and warns
+only if the request is still absent then; an unmapped directory cannot be
+listed and is reported as unrecovered rather than dropped silently. A replay
+arrives under a fresh connection-scoped neutral id; the flow matches it to the
+persisted surface by wire id, Session and directory, and
+`Backend::rekey_pending_request` rewrites the pending entry to the persisted id
+so the old card and its buttons stay canonical instead of posting a duplicate.
 
 - when the Codex connection closes, `Approvals` warns at `WARN`, naming up to
   its bounded first 12 abandoned requests by neutral id, method and thread
