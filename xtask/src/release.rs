@@ -137,6 +137,13 @@ fn run(target: &Version, yes: bool) -> Result<()> {
                 .into(),
         );
     }
+    if matches!(plan, CutPlan::ResumeBeforeMerge)
+        && matches!(pr_state(&release_branch)?, Some(PrState::Merged))
+    {
+        println!("Release PR for {release_branch} is already merged; switching to main...");
+        git_ok(&["switch", "main"])?;
+        plan = classify(target, &release_branch)?;
+    }
     let mut expected_parent: Option<String> = None;
     let mut expected_head: Option<String> = None;
     match plan {
