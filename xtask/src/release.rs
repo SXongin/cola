@@ -129,6 +129,13 @@ fn plan(facts: &Facts, target: &Version, release_branch: &str) -> CutPlan {
 fn run(target: &Version, yes: bool) -> Result<()> {
     let release_branch = format!("release/{target}");
     let mut plan = classify(target, &release_branch)?;
+    if !matches!(plan, CutPlan::Refuse(_)) && !git(&["status", "--porcelain"])?.is_empty() {
+        return Err(
+            "working tree is not clean; commit or stash before the state preflight \
+             so it validates the tree that will be tagged"
+                .into(),
+        );
+    }
     let mut expected_parent: Option<String> = None;
     let mut expected_head: Option<String> = None;
     match plan {
