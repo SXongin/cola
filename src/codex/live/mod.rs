@@ -643,14 +643,17 @@ async fn live_codex_tier1_pending_request_is_replayed_on_reattach() {
     Backend::recover_pending_requests(&client_b, &thread.id, None)
         .await
         .expect("recover pending requests through the Backend seam");
-    let replayed = await_question(&client_b).await;
+    let replayed = client_b
+        .list_questions(None)
+        .await
+        .expect("list pending questions right after recovery returns");
     assert_eq!(
         replayed
-            .questions
             .first()
+            .and_then(|request| request.questions.first())
             .map(|question| question.question.as_str()),
         Some("Pick one"),
-        "thread/resume replayed the pending question to the new attachment: {replayed:?}"
+        "thread/resume replayed the pending question before recovery returned: {replayed:?}"
     );
 
     drop(client_b);

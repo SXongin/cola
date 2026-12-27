@@ -194,6 +194,9 @@ pub(crate) struct Approvals {
     /// replaced entry with the same id, so a late guard can only touch its own
     /// in-flight state.
     next_reply: AtomicU64,
+    /// Count of server-request frames this watcher finished ingesting, for the
+    /// replay recovery barrier (#1298).
+    server_events_processed: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for Approvals {
@@ -228,7 +231,15 @@ impl Approvals {
             reply_timeout_ms: AtomicU64::new(0),
             tasks: Mutex::new(Vec::new()),
             next_reply: AtomicU64::new(0),
+            server_events_processed: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    /// Wait until this watcher ingested every queued server-request frame (#1298).
+    pub(crate) async fn sync_server_events(&self, connection: &RpcConnection) {
+        let target = connection.server_events_sent();
+        let mut processed = self.server_events_processed.subscribe();
+        while *processed.borrow_and_update() < target && processed.changed().await.is_ok() {}
     }
 
     fn reply_timeout(&self) -> Duration {
@@ -276,6 +287,7 @@ impl Approvals {
         // pick up mid-stream.
         let trace = TraceMode::from_env();
         let task = tokio::spawn(async move {
+            let mut processed_count = 0u64;
             loop {
                 // Checked before the select as well: a connection closed
                 // before this task first ran has no pending `changed()` to
@@ -306,12 +318,16 @@ impl Approvals {
                         approvals
                             .ingest(&connection, &projections, id, method, params, trace)
                             .await;
+                        processed_count += 1;
+                        approvals.server_events_processed.send_replace(processed_count);
                     }
                     Some(ServerEvent::Resolved { params }) => {
                         let Some(approvals) = approvals.upgrade() else {
                             return;
                         };
                         approvals.resolve(&params);
+                        processed_count += 1;
+                        approvals.server_events_processed.send_replace(processed_count);
                     }
                     // The socket is gone: no answer can reach the server, so
                     // every pending request must stop being listed and no card

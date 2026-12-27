@@ -306,6 +306,9 @@ struct ConnectionInner {
     /// buffers at most that many and drops them with the connection.
     server_events: mpsc::Sender<ServerEvent>,
     server_events_rx: Mutex<Option<mpsc::Receiver<ServerEvent>>>,
+    /// Count of `Request`/`Resolved` frames accepted into `server_events`, for
+    /// the approval consumer's ingestion barrier.
+    server_events_sent: AtomicU64,
     /// The receipt order of inbound notifications. Assigned in the reader loop
     /// (before fan-out), so every consumer sees one order even when two tasks
     /// process the same broadcast at different speeds.
@@ -462,6 +465,7 @@ impl RpcConnection {
             inbound,
             server_events,
             server_events_rx: Mutex::new(Some(server_events_rx)),
+            server_events_sent: AtomicU64::new(0),
             inbound_seq: AtomicU64::new(0),
             closed: std::sync::atomic::AtomicBool::new(false),
             closing,
@@ -629,6 +633,11 @@ impl RpcConnection {
         self.inner.server_events_rx.lock().expect("server events").take()
     }
 
+    /// How many server-request decision frames the reader loop has queued.
+    pub(crate) fn server_events_sent(&self) -> u64 {
+        self.inner.server_events_sent.load(Ordering::SeqCst)
+    }
+
     /// The connection's close signal.
     ///
     /// A consumer of [`Self::take_server_events`] must watch this beside its
@@ -667,6 +676,7 @@ impl RpcConnection {
             inbound,
             server_events,
             server_events_rx: Mutex::new(Some(server_events_rx)),
+            server_events_sent: AtomicU64::new(0),
             inbound_seq: AtomicU64::new(0),
             closed: std::sync::atomic::AtomicBool::new(false),
             closing,
@@ -1203,8 +1213,13 @@ fn close(inner: &ConnectionInner) {
 /// failure the peer and every waiter see; dropping the event would leave a
 /// server waiting forever (the exact failure this stream exists to prevent).
 fn send_server_event(inner: &Arc<ConnectionInner>, event: ServerEvent) {
+    let counted = !matches!(event, ServerEvent::Closed);
     match inner.server_events.try_send(event) {
-        Ok(()) => {}
+        Ok(()) => {
+            if counted {
+                inner.server_events_sent.fetch_add(1, Ordering::SeqCst);
+            }
+        }
         Err(mpsc::error::TrySendError::Full(event)) => {
             // The dropped frame still gets its diagnostic line: the overflow
             // is exactly when a trace is wanted, and the line must not be a
