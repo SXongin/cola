@@ -3,6 +3,9 @@
 > **Amended by ADR-0122**: the Chain Record's format version is its own (2); a
 > version-1 file is read with the added section defaulted and rewritten once.
 > See the amendment at the end.
+>
+> **Amended (2026-12-27, issue #1439)**: shipped format versions are listed in
+> `src/state_format.rs`, and release snapshots gate every cut.
 
 cola's durable state was written for exactly one agent client and had no format
 version. Spec #860's second client turns that from a detail into a data-loss
@@ -267,6 +270,7 @@ unshipped on main until the next cut.
 `tests/fixtures/releases/<tag>/` holds sanitized durable-state snapshots from
 shipped releases, loaded by the test suite with every section preserved and an
 older file rewritten once. Before any release action, `cargo xtask release`
-checks the previous shipped tag's fixture against the same contract, refusing
-a missing fixture or a format outside it; when a release starts writing a new
-format, it appends that version to the shipped list and adds its fixture.
+fetches tags and checks both the previous shipped tag's fixture (readable by
+the current contract) and the target release's fixture (present, written at
+the current writer formats, with those versions listed as shipped). A cut
+therefore cannot ship a new format without its fixture and shipped-list entry.

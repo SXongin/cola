@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::state::{STATE_FORMAT_VERSION, StateLayout};
+use crate::state::StateLayout;
+use crate::state_format::{DeclaredVersion, STATE_FORMAT, STATE_FORMAT_VERSION};
 
 /// How ChatGPT Desktop attaches to Codex. `shared` points Desktop at the
 /// app-server daemon (the Windows loopback bridge or macOS direct local-daemon
@@ -49,17 +50,11 @@ pub(crate) fn load_mode(layout: &StateLayout) -> anyhow::Result<Mode> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return Ok(Mode::default());
     };
-    let version = match value.get("version") {
-        None => 0,
-        Some(version) => version.as_u64().ok_or_else(|| {
-            anyhow::anyhow!("{} 的 version 字段不是非负整数，拒绝读取或覆盖", path.display())
-        })?,
-    };
-    if version > u64::from(STATE_FORMAT_VERSION) {
+    if let DeclaredVersion::Unsupported(declared) = STATE_FORMAT.classify(&raw, &value) {
         anyhow::bail!(
-            "{} 的格式版本 {} 高于当前支持的版本 {}，拒绝读取或覆盖",
+            "{} 的格式版本 {} 不受当前支持的版本 {} 接受，拒绝读取或覆盖",
             path.display(),
-            version,
+            declared,
             STATE_FORMAT_VERSION
         );
     }

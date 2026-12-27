@@ -20,128 +20,11 @@ use std::path::Path;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// The format a JSON header declares (ADR-0091). Only the exact integer `0`
-/// (or an absent header) is version 0, only the exact integer this build writes
-/// is current, and **every** other value is unsupported — `2.0`, `"2"`,
-/// `"2-beta"`, `-1`, `null`. Those are never downgraded to "corrupt and read as
-/// empty": that would let a later write replace state this build cannot
-/// understand.
-pub(crate) enum DeclaredVersion {
-    /// Version 0, or no `version` field at all.
-    Legacy,
-    /// The version this build writes.
-    Current,
-    /// A readable older version of a file that bumped its own format ahead of
-    /// the rest of the sidecars: readable, with the additions defaulted, and
-    /// rewritten once at load.
-    Previous,
-    /// Any other declared value, carrying its raw JSON spelling for the message.
-    Unsupported(String),
-}
+pub(crate) use crate::state_format::DeclaredVersion;
 
-/// Classify a parsed header's `version` against one format contract
-/// (ADR-0091): 0 is legacy, current is this build, and every version from the
-/// oldest shipped floor through current is readable and migratable.
-pub(crate) fn classify_version_for(
-    value: Option<&serde_json::Value>,
-    format: &crate::state_format::FormatSpec,
-) -> DeclaredVersion {
-    let Some(value) = value else {
-        return DeclaredVersion::Legacy;
-    };
-    if let serde_json::Value::Number(number) = value
-        && let Some(integer) = number.as_u64()
-    {
-        if integer == 0 {
-            return DeclaredVersion::Legacy;
-        }
-        if integer == u64::from(format.current) {
-            return DeclaredVersion::Current;
-        }
-        if u32::try_from(integer).is_ok_and(|version| format.accepts(version)) {
-            return DeclaredVersion::Previous;
-        }
-    }
-    DeclaredVersion::Unsupported(value.to_string())
-}
-
-/// Classify a parsed header's `version`, **and** reject a duplicate top-level
-/// `version` key. `serde_json::Value` keeps only the last duplicate, so without
-/// this the text `{"version":2,"version":1}` would look current. The scan is
-/// depth-aware and skips strings, so a nested record body's `version` field and
-/// a `"version"` string value never trip it.
+/// Classify a parsed header against the shared state format's contract.
 pub(crate) fn classify_raw_version(raw: &str, value: &serde_json::Value) -> DeclaredVersion {
-    classify_raw_version_for(raw, value, &crate::state_format::STATE_FORMAT)
-}
-
-/// [`classify_raw_version`] against one durable format's contract.
-pub(crate) fn classify_raw_version_for(
-    raw: &str,
-    value: &serde_json::Value,
-    format: &crate::state_format::FormatSpec,
-) -> DeclaredVersion {
-    if duplicate_top_level_version_keys(raw) {
-        return DeclaredVersion::Unsupported("duplicate \"version\" keys".to_string());
-    }
-    classify_version_for(value.get("version"), format)
-}
-
-/// Whether the top-level object spells a `version` key more than once.
-fn duplicate_top_level_version_keys(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-        index += 1;
-    }
-    if bytes.get(index) != Some(&b'{') {
-        return false;
-    }
-    let mut depth = 0usize;
-    let mut keys = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' => {
-                let start = index;
-                index = skip_string(bytes, index);
-                if depth == 1
-                    && let Ok(key) = serde_json::from_str::<String>(&raw[start..index])
-                    && key == "version"
-                {
-                    let mut next = index;
-                    while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-                        next += 1;
-                    }
-                    if bytes.get(next) == Some(&b':') {
-                        keys += 1;
-                    }
-                }
-            }
-            b'{' | b'[' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
-                index += 1;
-            }
-            _ => index += 1,
-        }
-    }
-    keys > 1
-}
-
-/// The index just past the string that starts at `start` (a quote), honouring
-/// JSON's backslash escapes.
-fn skip_string(bytes: &[u8], start: usize) -> usize {
-    let mut index = start + 1;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' => index += 2,
-            b'"' => return index + 1,
-            _ => index += 1,
-        }
-    }
-    bytes.len()
+    crate::state_format::STATE_FORMAT.classify(raw, value)
 }
 
 /// What a durable file's format header says (ADR-0091). A file with no
@@ -203,7 +86,7 @@ pub(crate) fn read_versioned_for(
             return VersionedRead::Corrupt;
         }
     };
-    match classify_raw_version_for(&raw, &value, format) {
+    match format.classify(&raw, &value) {
         DeclaredVersion::Legacy => VersionedRead::Legacy(raw),
         DeclaredVersion::Current => VersionedRead::Current(raw),
         DeclaredVersion::Previous => VersionedRead::Previous(raw),
@@ -546,7 +429,7 @@ mod tests {
     }
 
     /// Every version a release shipped stays readable by its file's format
-    /// contract, while the next unshipped version is refused.
+    /// contract.
     #[test]
     fn every_shipped_format_version_is_classified_readable() {
         for format in [
@@ -557,7 +440,7 @@ mod tests {
             for &version in format.shipped {
                 let raw = format!(r#"{{"version":{version}}}"#);
                 let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-                match classify_raw_version_for(&raw, &value, format) {
+                match format.classify(&raw, &value) {
                     DeclaredVersion::Current | DeclaredVersion::Previous => {}
                     DeclaredVersion::Unsupported(declared) => {
                         panic!("shipped version {version} was refused as {declared}")
@@ -565,10 +448,21 @@ mod tests {
                     DeclaredVersion::Legacy => panic!("version {version} was read as legacy"),
                 }
             }
+        }
+    }
+
+    /// The next unshipped version is refused, never read as version 0.
+    #[test]
+    fn a_future_format_version_is_classified_unsupported() {
+        for format in [
+            &crate::state_format::STATE_FORMAT,
+            &crate::state_format::SESSIONS_FORMAT,
+            &crate::state_format::CHAIN_RECORD_FORMAT,
+        ] {
             let future = format!(r#"{{"version":{}}}"#, format.current + 1);
             let value: serde_json::Value = serde_json::from_str(&future).unwrap();
             assert!(matches!(
-                classify_raw_version_for(&future, &value, format),
+                format.classify(&future, &value),
                 DeclaredVersion::Unsupported(_)
             ));
         }

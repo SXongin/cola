@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::bridge::access::AccessList;
 use crate::bridge::chain::ChainRecords;
@@ -12,11 +13,13 @@ use crate::bridge::reminder::ReminderState;
 use crate::bridge::session::SessionStore;
 use crate::bridge::surfaces::Surfaces;
 use crate::bridge::terminal_record::{TerminalRunRecords, TerminalRunState};
+use crate::bridge::test_support::RecordingPlatform;
 use crate::codex::Authorship;
 use crate::config::{DEFAULT_CLIENT_ID, ThreadKey, ThreadOrigin};
+use crate::feishu::Platform;
 use crate::state_format::{
-    CHAIN_RECORD_FORMAT, FormatSpec, RELEASE_FIXTURE_FILES, SESSIONS_FORMAT, STATE_FORMAT,
-    format_for_state_path,
+    CHAIN_RECORD_FORMAT, FormatSpec, ReleaseFixtureFile, SESSIONS_FORMAT, STATE_FORMAT,
+    validate_release_fixture,
 };
 
 fn releases_root() -> PathBuf {
@@ -64,8 +67,8 @@ fn fixture_dirs() -> Vec<(String, PathBuf)> {
     dirs
 }
 
-fn relative_files(dir: &Path) -> BTreeSet<String> {
-    fn walk(root: &Path, dir: &Path, files: &mut BTreeSet<String>) {
+fn bytes_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) {
         for entry in std::fs::read_dir(dir).expect("read fixture directory") {
             let path = entry.expect("fixture entry").path();
             if path.is_dir() {
@@ -76,35 +79,13 @@ fn relative_files(dir: &Path) -> BTreeSet<String> {
                     .unwrap()
                     .to_string_lossy()
                     .replace('\\', "/");
-                files.insert(relative);
+                files.insert(relative, std::fs::read(&path).expect("read fixture bytes"));
             }
         }
     }
-    let mut files = BTreeSet::new();
+    let mut files = BTreeMap::new();
     walk(dir, dir, &mut files);
     files
-}
-
-fn declared_version(dir: &Path, relative: &str) -> u32 {
-    let raw = std::fs::read_to_string(dir.join(relative)).expect("read fixture JSON");
-    let value: serde_json::Value = serde_json::from_str(&raw).expect("fixture is valid JSON");
-    value
-        .get("version")
-        .map(|version| {
-            u32::try_from(version.as_u64().expect("version is a non-negative integer"))
-                .expect("fixture version fits u32")
-        })
-        .unwrap_or(0)
-}
-
-fn bytes_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    relative_files(dir)
-        .into_iter()
-        .map(|relative| {
-            let bytes = std::fs::read(dir.join(&relative)).expect("read fixture bytes");
-            (relative, bytes)
-        })
-        .collect()
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -123,6 +104,14 @@ fn copy_tree(from: &Path, to: &Path) {
 
 fn key(chat: &str, thread: &str) -> ThreadKey {
     ThreadKey::new(chat.into(), thread.into())
+}
+
+fn file_version(files: &[ReleaseFixtureFile], relative: &str) -> u32 {
+    files
+        .iter()
+        .find(|file| file.relative == relative)
+        .unwrap_or_else(|| panic!("fixture file {relative} is missing"))
+        .version
 }
 
 fn load_all(dir: &Path) {
@@ -220,51 +209,28 @@ fn load_all(dir: &Path) {
 }
 
 #[test]
-fn every_release_fixture_uses_a_shipped_readable_format() {
+fn every_release_fixture_passes_the_format_contract() {
+    for (release, dir) in fixture_dirs() {
+        validate_release_fixture(&dir)
+            .unwrap_or_else(|error| panic!("release {release} fixture failed validation: {error}"));
+    }
+}
+
+#[test]
+fn every_listed_shipped_format_version_has_a_release_fixture() {
     let mut seen_sessions = BTreeSet::new();
     let mut seen_chain = BTreeSet::new();
     let mut seen_state = BTreeSet::new();
 
-    for (release, dir) in fixture_dirs() {
-        let files = relative_files(&dir);
-        for required in RELEASE_FIXTURE_FILES {
-            assert!(
-                files.contains(*required),
-                "release {release} fixture is missing {required}"
-            );
-        }
-        assert!(
-            files.iter().any(|file| file.starts_with("terminal-runs/")),
-            "release {release} fixture needs a terminal-run record"
-        );
-        assert!(
-            files.iter().any(|file| file.starts_with("terminal-runs-owed/")),
-            "release {release} fixture needs an owed terminal record"
-        );
-
-        for relative in &files {
-            let format = format_for_state_path(relative)
-                .unwrap_or_else(|| panic!("release {release} fixture has unknown state file {relative}"));
-            let version = declared_version(&dir, relative);
-            assert!(
-                format.accepts(version),
-                "release {release} {relative} version {version} is outside reader support \
-                 (writes {}, shipped {:?})",
-                format.current,
-                format.shipped
-            );
-            if version != 0 {
-                assert!(
-                    format.shipped.contains(&version),
-                    "release {release} {relative} version {version} is not listed as shipped"
-                );
-            }
-            let seen = match relative.as_str() {
+    for (_release, dir) in fixture_dirs() {
+        let files = validate_release_fixture(&dir).unwrap();
+        for file in files {
+            let seen = match file.relative.as_str() {
                 "sessions.json" => &mut seen_sessions,
                 "chain_records.json" => &mut seen_chain,
                 _ => &mut seen_state,
             };
-            seen.insert(version);
+            seen.insert(file.version);
         }
     }
 
@@ -290,10 +256,11 @@ fn every_release_fixture_uses_a_shipped_readable_format() {
 
 #[test]
 fn every_release_fixture_loads_with_every_populated_section_intact() {
-    for (_release, source) in fixture_dirs() {
+    for (release, source) in fixture_dirs() {
         let dir = tempfile::tempdir().unwrap();
         copy_tree(&source, dir.path());
-        let chains_version = declared_version(dir.path(), "chain_records.json");
+        let files = validate_release_fixture(dir.path()).unwrap();
+        let chains_version = file_version(&files, "chain_records.json");
         load_all(dir.path());
 
         // The 0.17.1 Chain Record also carries the later sections; the 0.16.3
@@ -315,16 +282,34 @@ fn every_release_fixture_loads_with_every_populated_section_intact() {
             assert!(chains.delivered_compactions("ses_release_fixture").is_empty());
             assert!(chains.turn_record("ses_release_fixture").is_none());
         }
-        let pins: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join("pinned_chats.json")).unwrap())
-                .unwrap();
-        assert_eq!(pins["pins"][0]["chat_id"], "oc_fixture_chat");
         let authored: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join("authored_turns.json")).unwrap())
                 .unwrap();
         assert_eq!(
-            authored["pending"]["default"]["thread_fixture"][0]["id"],
-            "msg_cola_pending_fixture"
+            authored["pending"]["default"]["thread_fixture"][0]["id"], "msg_cola_pending_fixture",
+            "release {release}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn release_fixture_pins_are_read_by_the_startup_orphan_sweep() {
+    for (release, source) in fixture_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        copy_tree(&source, dir.path());
+        let platform = Arc::new(RecordingPlatform::new());
+        let reminder = ReminderState::new(true, Some(dir.path().join("pinned_chats.json")));
+        let feishu: Arc<dyn Platform> = platform.clone();
+        reminder.clear_orphans(&feishu).await;
+        assert_eq!(
+            platform.reminders().await,
+            vec![(
+                "oc_fixture_chat".to_string(),
+                false,
+                vec!["ou_fixture_requester".to_string()],
+                false,
+            )],
+            "release {release} fixture pin was cleared"
         );
     }
 }
@@ -335,26 +320,22 @@ fn every_release_fixture_upgrades_to_current_format_once() {
         let dir = tempfile::tempdir().unwrap();
         copy_tree(&source, dir.path());
         let before = bytes_tree(dir.path());
-        let mut versions = BTreeMap::new();
-        for relative in before.keys() {
-            versions.insert(relative.clone(), declared_version(dir.path(), relative));
-        }
+        let files = validate_release_fixture(dir.path()).unwrap();
+        let versions: BTreeMap<String, (u32, u32)> = files
+            .into_iter()
+            .map(|file| (file.relative, (file.version, file.current)))
+            .collect();
 
         load_all(dir.path());
         let after_first = bytes_tree(dir.path());
-        for (relative, format) in before.keys().map(|relative| {
-            (
-                relative,
-                format_for_state_path(relative).expect("fixture path has a format"),
-            )
-        }) {
+        for (relative, (original, current)) in &versions {
             let after: serde_json::Value =
                 serde_json::from_slice(&after_first[relative]).expect("rewritten JSON");
             assert_eq!(
-                after["version"], format.current,
+                after["version"], *current,
                 "{relative} is rewritten to the current format"
             );
-            if versions[relative] == format.current {
+            if original == current {
                 assert_eq!(
                     before[relative], after_first[relative],
                     "{relative} was already current and must not be rewritten"
@@ -377,7 +358,7 @@ fn every_release_fixture_upgrades_to_current_format_once() {
 }
 
 #[test]
-fn every_shipped_format_version_stays_readable_and_future_versions_are_refused() {
+fn every_shipped_format_version_stays_readable() {
     for spec in [STATE_FORMAT, SESSIONS_FORMAT, CHAIN_RECORD_FORMAT] {
         assert!(spec.accepts(0), "legacy version 0 stays readable");
         for &version in spec.shipped {
@@ -394,6 +375,12 @@ fn every_shipped_format_version_stays_readable_and_future_versions_are_refused()
             );
         }
         assert!(spec.accepts(spec.current));
+    }
+}
+
+#[test]
+fn a_future_format_version_is_refused() {
+    for spec in [STATE_FORMAT, SESSIONS_FORMAT, CHAIN_RECORD_FORMAT] {
         assert!(
             !spec.accepts(spec.current + 1),
             "a future version is refused, never read as version 0"
