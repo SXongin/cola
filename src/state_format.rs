@@ -241,6 +241,15 @@ pub(crate) fn validate_release_fixture(dir: &Path) -> Result<Vec<ReleaseFixtureF
     if !relatives.iter().any(|file| file.starts_with("terminal-runs/")) {
         return Err(format!("{} is missing a terminal-runs/ record", dir.display()));
     }
+    if !relatives
+        .iter()
+        .any(|file| file.starts_with("terminal-runs-owed/"))
+    {
+        return Err(format!(
+            "{} is missing a terminal-runs-owed/ record",
+            dir.display()
+        ));
+    }
     Ok(files)
 }
 

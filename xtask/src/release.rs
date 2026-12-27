@@ -128,7 +128,12 @@ fn plan(facts: &Facts, target: &Version, release_branch: &str) -> CutPlan {
 
 fn run(target: &Version, yes: bool) -> Result<()> {
     let release_branch = format!("release/{target}");
-    let plan = classify(target, &release_branch)?;
+    let mut plan = classify(target, &release_branch)?;
+    if matches!(plan, CutPlan::FreshCut | CutPlan::ResumeAfterMerge) {
+        println!("Syncing main...");
+        git_ok(&["pull", "--ff-only"])?;
+        plan = classify(target, &release_branch)?;
+    }
     if !matches!(plan, CutPlan::Refuse(_)) {
         preflight_release_state(target)?;
     }
@@ -167,8 +172,8 @@ fn previous_release(tags: &[String], target: &Version) -> Result<Version> {
 
 /// The release preflight compares both the previous shipped tag's state
 /// fixture and the target release's fixture with the current reader contract.
-/// Tags are fetched first so a stale local tag cannot pick the wrong previous
-/// release, and the preflight runs before any cut/merge/tag action.
+/// The caller syncs `main` first on main-branch states; this fetches tags so a
+/// stale local tag cannot pick the wrong previous release.
 fn preflight_release_state(target: &Version) -> Result<()> {
     git(&["fetch", "--tags", "--quiet"])?;
     let tags: Vec<String> = git(&["tag", "--list"])?
@@ -199,8 +204,6 @@ fn preflight_release_state(target: &Version) -> Result<()> {
 
 /// Bump the manifest and push `release/<version>` with a single commit.
 fn fresh_cut(target: &Version, release_branch: &str) -> Result<()> {
-    println!("Syncing main...");
-    git_ok(&["pull", "--ff-only"])?;
     let current = package_version(&read_manifest()?)?;
     if current >= *target {
         return Err(format!(
@@ -713,10 +716,11 @@ tokio = { version = \"1\", features = [\"full\"] }
     fn target_fixture_must_match_the_current_writer_formats() {
         let dir = crate::repo_root().join("tests/fixtures/releases/0.17.1");
         let error = validate_target_fixture(&dir).expect_err("an older fixture is not a target");
-        assert!(
-            error.contains("sessions.json declares version 1, but this release writes 2"),
-            "{error}"
+        let expected = format!(
+            "sessions.json declares version 1, but this release writes {}",
+            crate::state_format::SESSIONS_FORMAT.current
         );
+        assert!(error.contains(&expected), "{error}");
     }
 
     #[test]
