@@ -303,6 +303,11 @@ async fn a_resolved_skill_folds_into_the_turn_card_without_a_separate_card() {
         .expect("the Turn loading reply");
     assert_eq!(skill_fold_titles(&loading), ["🧩 已加载技能：Implement Spec"]);
     assert!(skill_fold_body(skill_folds(&loading)[0]).contains("Drive it."));
+    assert_eq!(
+        skill_folds(&loading)[0]["element_id"],
+        skill_folds(&card)[0]["element_id"],
+        "the fold keeps the same element_id from the Loading reply through the first PATCH"
+    );
 }
 
 /// Repeated ids dedupe by id, first-occurrence order preserved: `/skill a

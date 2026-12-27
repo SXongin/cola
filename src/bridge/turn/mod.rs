@@ -5751,6 +5751,7 @@ mod tests {
         let display = SkillDisplay {
             notices: vec!["⚠️ 未找到技能：`nope`".into()],
             folds: vec![crate::feishu::card::skill::LoadedSkillFold {
+                element_id: "loaded_skill_0".into(),
                 title: "🧩 已加载技能：Implement Spec".into(),
                 body: "Drive it.".into(),
             }],
