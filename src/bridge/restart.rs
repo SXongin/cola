@@ -69,6 +69,9 @@ const SUBMISSION_SETTLE: std::time::Duration = std::time::Duration::from_secs(5)
 /// count that promised an idle runtime and the restart that would kill it.
 pub(crate) struct RestartClaim {
     flag: Arc<AtomicBool>,
+    /// The reservation that rejects a concurrent claim while the declaration
+    /// drain runs before `flag` is frozen true.
+    reserved: Arc<AtomicBool>,
     /// The write-guard wait timed out: some submission was still in flight when
     /// the claim proceeded, so the recount must treat it as work it cannot
     /// prove gone.
@@ -90,21 +93,42 @@ impl RestartClaim {
     /// [`Self::take`] with the gate wait spelled out, so a test can exercise the
     /// timeout path without spending the production bound.
     pub(crate) async fn take_within(flow: &FlowHandles, settle: std::time::Duration) -> Option<Self> {
-        // The flag is set FIRST, under the `inflight` lock `Turn::try_admit`
-        // reads it under, and only then does the claim wait for the gate. That
-        // order closes the timeout window: a submission increments its counter
-        // before it reads the flag, so either it sees the flag set and refuses,
-        // or its counter is already visible to the recount even when the gate
-        // wait gave up on it. A Turn admitted before the flag is in the recount;
-        // one that arrives after refuses.
-        let flag = Arc::clone(&flow.waits.restart_in_progress);
+        // Reserve the claim first: a concurrent claim fails immediately, while
+        // `restart_in_progress` stays false until in-flight fresh-topic
+        // declarations below have finished.
+        let reserved = Arc::clone(&flow.waits.restart_claim_reserved);
+        reserved
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()?;
+        let mut claim = Self {
+            flag: Arc::clone(&flow.waits.restart_in_progress),
+            reserved: Arc::clone(&reserved),
+            unsettled: false,
+        };
+        // Drain fresh-topic declarations before freezing: one that already
+        // holds the read guard finishes cover/seed/set_pending while the flag
+        // is still false, then lets this write guard in; an opening that
+        // queued behind the writer sees the flag on its recheck and refuses
+        // before side effects.
+        let declaration_gate = Arc::clone(&flow.waits.declaration_gate);
+        let declaration_guard = declaration_gate.write().await;
+        // The flag is set under the `inflight` lock `Turn::try_admit` reads it
+        // under, and only then does the claim wait for the submission gate.
+        // That order closes the timeout window: a submission increments its
+        // counter before it reads the flag, so either it sees the flag set and
+        // refuses, or its counter is already visible to the recount even when
+        // the gate wait gave up on it. A Turn admitted before the flag is in
+        // the recount; one that arrives after refuses.
         {
             let _inflight = flow.waits.inflight.lock().await;
-            flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            claim
+                .flag
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .ok()?;
         }
+        drop(declaration_guard);
         let gate = Arc::clone(&flow.waits.submission_gate);
-        let unsettled = match tokio::time::timeout(settle, gate.write()).await {
+        claim.unsettled = match tokio::time::timeout(settle, gate.write()).await {
             Ok(guard) => {
                 drop(guard);
                 false
@@ -116,7 +140,7 @@ impl RestartClaim {
                 true
             }
         };
-        Some(Self { flag, unsettled })
+        Some(claim)
     }
 
     /// Whether the claim proceeded past a submission it could not wait for.
@@ -128,6 +152,7 @@ impl RestartClaim {
 impl Drop for RestartClaim {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::SeqCst);
+        self.reserved.store(false, Ordering::SeqCst);
     }
 }
 
