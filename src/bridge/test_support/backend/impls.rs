@@ -1188,6 +1188,20 @@ impl crate::backend::Backend for MockBackend {
     }
 
     async fn rekey_pending_request(&self, from: &str, to: &str) -> bool {
+        if self
+            .rekey_pending_misses
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.permissions
+                .lock()
+                .await
+                .retain(|request| request.request_id != from);
+            self.recovered_questions
+                .lock()
+                .await
+                .retain(|request| request.id != from);
+            return false;
+        }
         if from == to {
             return true;
         }

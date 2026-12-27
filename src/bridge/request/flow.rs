@@ -45,6 +45,15 @@ pub(crate) struct QuestionSnapshot {
 
 use super::recovery::{RecoveredRequest, match_recovered_wire_id, plan_recovery};
 
+/// What a listed request's replay-id check decided.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayIdOutcome {
+    /// Not a replay (or adopted into its persisted id): surface it normally.
+    Keep,
+    /// Its matched request was already resolved before the rekey: drop it.
+    Resolved,
+}
+
 /// A request card cola sent: the live Message id, the summary shown when the
 /// card is marked stale, and the owning session + directory. The directory
 /// lets the sweep skip cleanups for a directory whose list call failed —
@@ -1378,24 +1387,32 @@ impl RequestFlow {
         handles: &FlowHandles,
         req: &mut PendingRequest,
         dir: &str,
-    ) -> bool {
+    ) -> ReplayIdOutcome {
         if handles.backend.pending_request_recovery() != crate::backend::PendingRequestRecovery::Reattach {
-            return false;
+            return ReplayIdOutcome::Keep;
         }
         let new_id = req.id().to_string();
         let session_id = req.session_id();
         if session_id.is_empty() {
-            return false;
+            return ReplayIdOutcome::Keep;
         }
         let old_id = {
             let recovered = self.recovered.lock().await;
             match_recovered_wire_id(&recovered, &new_id, session_id, dir)
         };
         let Some(old_id) = old_id else {
-            return false;
+            return ReplayIdOutcome::Keep;
         };
         if !handles.backend.rekey_pending_request(&new_id, &old_id).await {
-            return false;
+            let mut recovered = self.recovered.lock().await;
+            recovered.remove(&old_id);
+            self.recovery_waiting.lock().await.remove(&old_id);
+            tracing::info!(
+                "{} replayed request {} was already resolved before adoption",
+                self.kind.label(),
+                new_id
+            );
+            return ReplayIdOutcome::Resolved;
         }
         match req {
             PendingRequest::Permission(request) => request.request_id = old_id.clone(),
@@ -1407,7 +1424,7 @@ impl RequestFlow {
             new_id,
             old_id
         );
-        true
+        ReplayIdOutcome::Keep
     }
 
     /// Attempt recovery of persisted pending surfaces the sweep did not list,
@@ -1596,7 +1613,11 @@ impl RequestFlow {
                     self.list_failures.lock().await.succeeded(dir, &what);
                     listed_now.insert(dir.clone());
                     for req in &mut requests {
-                        self.adopt_replayed_request_id(handles, req, dir).await;
+                        if self.adopt_replayed_request_id(handles, req, dir).await
+                            == ReplayIdOutcome::Resolved
+                        {
+                            continue;
+                        }
                         pending.insert(req.id().to_string());
                         // A Location Form (ADR-0103) has no Session by
                         // construction: its owner is the directory, and the
