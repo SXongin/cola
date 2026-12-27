@@ -1546,7 +1546,7 @@ fn spawn_detached(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_flags::DETACHED_PROCESS | windows_flags::CREATE_NEW_PROCESS_GROUP);
+        command.creation_flags(windows_flags::detached_spawn_flags());
     }
     command
         .spawn()
@@ -3768,6 +3768,26 @@ start_server = "never"
         // Already carrying it: not duplicated.
         let with = vec!["--replace".to_string()];
         assert_eq!(restart_args(&with), vec!["--replace"]);
+    }
+
+    #[test]
+    fn detached_spawn_flags_detach_the_successor_into_its_own_process_group() {
+        let flags = windows_flags::detached_spawn_flags();
+        assert_eq!(
+            flags & windows_flags::DETACHED_PROCESS,
+            windows_flags::DETACHED_PROCESS,
+            "a detached restart must not stay attached to the caller's console"
+        );
+        assert_eq!(
+            flags & windows_flags::CREATE_NEW_PROCESS_GROUP,
+            windows_flags::CREATE_NEW_PROCESS_GROUP,
+            "Ctrl-C in the caller's console must not reach the replacement"
+        );
+        assert_eq!(
+            flags & windows_flags::CREATE_NO_WINDOW,
+            0,
+            "CREATE_NO_WINDOW is redundant when DETACHED_PROCESS already removes the console"
+        );
     }
 
     /// A target with the same argv shape every direct-path test needs.

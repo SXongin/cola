@@ -110,12 +110,24 @@ fn resolve_git_path(dir: &str, path: &str) -> std::path::PathBuf {
     std::fs::canonicalize(&joined).unwrap_or(joined)
 }
 
+/// A `git` child whose console is hidden on Windows: cola runs under the
+/// windowless companion there, so an unflagged console child would open a
+/// visible console window (#1348).
+fn git_command() -> tokio::process::Command {
+    let command = tokio::process::Command::new("git");
+    #[cfg(windows)]
+    let mut command = command;
+    #[cfg(windows)]
+    command.creation_flags(crate::windows_flags::CREATE_NO_WINDOW);
+    command
+}
+
 /// `git status --porcelain`: `Some(true)` when the working tree has changes,
 /// `Some(false)` when the command succeeded with no output (clean), `None`
 /// when git is unavailable or the command failed. `git()` cannot be reused
 /// here — it maps a clean tree and a failed command to the same `None`.
 async fn status_dirty(dir: &str) -> Option<bool> {
-    let out = tokio::process::Command::new("git")
+    let out = git_command()
         .args(["-C", dir, "status", "--porcelain"])
         // A dropped read (the dirty fan-out's deadline) must not leave a git
         // child behind: `output()` only waits, it does not kill.
@@ -566,7 +578,7 @@ pub(crate) async fn root_is_ignored(dir: &str, root: &std::path::Path) -> bool {
     if relative.as_os_str().is_empty() {
         return true;
     }
-    let output = tokio::process::Command::new("git")
+    let output = git_command()
         .args(["-C"])
         .arg(primary)
         .args(["check-ignore", "-q", "--"])
@@ -582,7 +594,7 @@ pub(crate) async fn root_is_ignored(dir: &str, root: &std::path::Path) -> bool {
 /// the error text — the command layer needs git's own words for a refusal
 /// (`branch is already checked out`), which [`git`] discards by design.
 async fn git_capture(dir: &str, args: &[&str]) -> Result<String, String> {
-    let out = tokio::process::Command::new("git")
+    let out = git_command()
         .args(["-C", dir])
         .args(args)
         // Same reason as `status_dirty`: a dropped future must not orphan git.

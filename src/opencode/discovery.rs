@@ -681,6 +681,13 @@ pub fn spawn_self_server(layout: &StateLayout, port: u16, password: &str) -> any
     for key in &cmd.remove_env {
         child.env_remove(key);
     }
+    // A windowless cola parent must not make the owned server allocate a
+    // visible console window (#1348).
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        child.creation_flags(crate::windows_flags::CREATE_NO_WINDOW);
+    }
     // The question tool stays enabled on purpose: cola answers it via Feishu
     // cards (poll GET /question, reply POST /question/{id}/reply), so disabling
     // it would make those cards unreachable.
@@ -1792,6 +1799,10 @@ async fn run_service_restart_cli(
     }
     for (key, value) in &cmd.env {
         command.env(key, value);
+    }
+    #[cfg(windows)]
+    {
+        command.creation_flags(crate::windows_flags::CREATE_NO_WINDOW);
     }
     let mut child = command.spawn()?;
     match tokio::time::timeout(timeout, child.wait()).await {

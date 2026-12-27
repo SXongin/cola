@@ -1507,6 +1507,10 @@ async fn run_git(dir: &str, args: &[&str], stdout_cap: usize) -> Result<GitOutpu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        command.creation_flags(crate::windows_flags::CREATE_NO_WINDOW);
+    }
     let child = command.spawn().map_err(map_spawn_error)?;
     match tokio::time::timeout(GIT_TIMEOUT, finish_child(child, stdout_cap)).await {
         Ok(Ok(output)) => Ok(output),
