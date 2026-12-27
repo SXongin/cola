@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use crate::bridge::card_action::VerbFuture;
 use crate::bridge::card_action::client_select::sync_selector_replay_card;
 use crate::bridge::client_switch::{
-    CLAIM_HELD_CARD_LEAD, DECLARATION_BUSY_TEXT, SwitchExecution, already_active_text,
+    CLAIM_HELD_CARD_LEAD, DECLARATION_BUSY_TEXT, SwitchExecution, SwitchOrigin, already_active_text,
     execute_switch_under_claim, request_restart, switched_result_text,
 };
 use crate::bridge::handler::{App, CardActionResult, thread_key_from_value};
@@ -157,8 +157,14 @@ pub(crate) fn run<'a>(
                     return;
                 }
             };
-            let execution =
-                execute_switch_under_claim(&handles, &thread_key, &clicked, &target_for_task).await;
+            let execution = execute_switch_under_claim(
+                &handles,
+                &thread_key,
+                &clicked,
+                &target_for_task,
+                SwitchOrigin::Text,
+            )
+            .await;
             let text = match execution {
                 SwitchExecution::Switched {
                     target_id,
