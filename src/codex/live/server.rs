@@ -174,6 +174,9 @@ pub fn isolated_home(root: &Path, provider_base_url: &str) -> PathBuf {
          approval_policy = \"on-request\"\n\
          sandbox_mode = \"read-only\"\n\
          \n\
+         [features]\n\
+         default_mode_request_user_input = true\n\
+         \n\
          [model_providers.cola-live]\n\
          name = \"cola live scripted provider\"\n\
          base_url = \"{provider_base_url}/v1\"\n\

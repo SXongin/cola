@@ -657,10 +657,11 @@ impl crate::backend::Backend for MockBackend {
         // script sees only those forms, so a shared-connection test can prove
         // each holder is listed separately. A directory without one keeps the
         // legacy global `questions` (existing tests script that).
-        let source = match d.and_then(|dir| self.questions_by_directory.get(dir)) {
+        let mut source = match d.and_then(|dir| self.questions_by_directory.get(dir)) {
             Some(forms) => forms.clone(),
             None => self.questions.clone(),
         };
+        source.extend(self.recovered_questions.lock().await.iter().cloned());
         Ok(source
             .into_iter()
             .filter(|q| !replied.contains(&q.id) && !omitted.contains(&q.id))
@@ -1145,6 +1146,37 @@ impl crate::backend::Backend for MockBackend {
 
     fn reuse_continues_an_admitted_turn(&self) -> bool {
         self.reuse_continues_an_admitted_turn
+    }
+
+    fn pending_request_recovery(&self) -> crate::backend::PendingRequestRecovery {
+        self.pending_request_recovery
+    }
+
+    async fn recover_pending_requests(
+        &self,
+        session_id: &str,
+        directory: Option<&str>,
+    ) -> crate::error::Result<()> {
+        self.recover_pending_calls
+            .lock()
+            .await
+            .push((session_id.to_string(), directory.map(str::to_string)));
+        let mut permissions = self.permissions.lock().await;
+        let mut replay = self.pending_recovery_permissions.lock().await;
+        let (mine, rest): (Vec<_>, Vec<_>) = replay
+            .drain(..)
+            .partition(|request| request.session_id.as_deref() == Some(session_id));
+        *replay = rest;
+        permissions.extend(mine);
+        drop(permissions);
+        let mut questions = self.recovered_questions.lock().await;
+        let mut replay = self.pending_recovery_questions.lock().await;
+        let (mine, rest): (Vec<_>, Vec<_>) = replay
+            .drain(..)
+            .partition(|request| request.session_id == session_id);
+        *replay = rest;
+        questions.extend(mine);
+        Ok(())
     }
 
     fn resume_supported(&self) -> bool {

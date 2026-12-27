@@ -181,6 +181,19 @@ impl DirectoryBackend for BackendDirectory {
     }
 }
 
+/// How a new attachment obtains pending approvals/questions raised on an
+/// earlier connection (ADR-0142 §4, #1298).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingRequestRecovery {
+    /// The server owns the pending list; a plain list after attach sees every
+    /// still-pending request, and absence after a complete sweep means resolved.
+    ServerListed,
+    /// Pending requests belong to the connection that received them. Reattaching
+    /// the Session may replay them; one still absent after reattach may be
+    /// unrecoverable from cola.
+    Reattach,
+}
+
 /// What a [`Backend::steer`] did with a Supplement (ADR-0109).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SteerOutcome {
@@ -229,7 +242,8 @@ pub enum SteerOutcome {
 /// [`Self::task_runtime`], [`Self::shell_output`], [`Self::child_evidence`],
 /// [`Self::mcp_server_statuses`], [`Self::session_capabilities`],
 /// [`Self::thread_settings`], [`Self::update_thread_settings`],
-/// [`Self::take_session_moves`] and [`Self::event_stream_epoch`].
+/// [`Self::recover_pending_requests`], [`Self::take_session_moves`] and
+/// [`Self::event_stream_epoch`].
 ///
 /// One more default is structural rather than a missing surface:
 /// [`Self::is_addressable_session_id`] answers the `ses…` id shape both
@@ -880,6 +894,21 @@ pub trait Backend: ServerLifecycle + Send + Sync {
     /// per-directory read as [`Self::list_permissions`]).
     async fn list_questions(&self, directory: Option<&str>) -> Result<Vec<QuestionRequest>>;
 
+    /// How a new attachment obtains pending approvals/questions that were
+    /// raised on an earlier connection to the same server (ADR-0142 §4).
+    ///
+    /// Required, not defaulted: a default would guess whether absence after a
+    /// complete sweep means resolved or unrecoverable.
+    fn pending_request_recovery(&self) -> PendingRequestRecovery;
+
+    /// Attempt to recover pending approvals/questions raised on an earlier
+    /// connection for this Session. A client whose pending lists are
+    /// server-owned has nothing to do (the default no-op); a connection-scoped
+    /// client reattaches the Session so the server can replay them.
+    async fn recover_pending_requests(&self, _session_id: &str, _directory: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+
     /// The MCP server statuses for one directory — the read half of the
     /// `/mcp` pull surface (ADR-0103). `None` is **not applicable to this
     /// client**: OpenCode V1 publishes a status read but no
@@ -1251,6 +1280,10 @@ mod core_only_client {
             // The neutral core owns no optional surface; a real client wraps it
             // and states its own axes.
             AgentCapabilities::none()
+        }
+
+        fn pending_request_recovery(&self) -> PendingRequestRecovery {
+            PendingRequestRecovery::ServerListed
         }
 
         fn client_kind(&self) -> crate::config::ClientKind {

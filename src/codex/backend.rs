@@ -44,6 +44,7 @@ use crate::bridge::tasks::TasksHandle;
 use crate::error::{BridgeError, Result};
 
 use super::authorship::SubmissionKind;
+pub(crate) use super::capabilities::codex_capabilities;
 use super::client::CodexClient;
 use super::error::{CodexError, Result as CodexResult};
 use super::lifecycle::CodexLifecycle;
@@ -3056,21 +3057,6 @@ impl CodexClient {
 /// app-server schema is the source, not the connection: every Codex attachment
 /// this adapter can make answers the same struct. `CodexClient` and
 /// `CodexLifecycle` both read it here, so the two cannot disagree.
-pub(crate) fn codex_capabilities() -> crate::backend::AgentCapabilities {
-    crate::backend::AgentCapabilities {
-        background_runs: false,
-        child_agents: crate::backend::ChildAgentMode::ActivityReports,
-        child_evidence: true,
-        plan: crate::backend::PlanMode::TurnPlan,
-        compaction: true,
-        usage: crate::backend::UsageMode::PerTurn,
-        questions: crate::backend::QuestionMode::Session,
-        modes: false,
-        diffs: true,
-        mcp: false,
-    }
-}
-
 #[async_trait]
 impl Backend for CodexClient {
     fn client_kind(&self) -> crate::config::ClientKind {
@@ -3767,6 +3753,13 @@ impl Backend for CodexClient {
         codex_capabilities()
     }
 
+    fn pending_request_recovery(&self) -> crate::backend::PendingRequestRecovery {
+        crate::backend::PendingRequestRecovery::Reattach
+    }
+    async fn recover_pending_requests(&self, session_id: &str, _directory: Option<&str>) -> Result<()> {
+        self.ensure_subscription(session_id).await.map_err(client_error)
+    }
+
     /// A child thread's own terminal item (spec #1057's P4, ADR-0080): a child
     /// agent that ends with no Wake still has to retire its run and settle the
     /// yielded Turn, and the child thread's last persisted turn is the
@@ -4328,6 +4321,13 @@ impl Backend for CodexLifecycle {
     /// one shared constant.
     fn capabilities(&self) -> crate::backend::AgentCapabilities {
         codex_capabilities()
+    }
+
+    fn pending_request_recovery(&self) -> crate::backend::PendingRequestRecovery {
+        crate::backend::PendingRequestRecovery::Reattach
+    }
+    async fn recover_pending_requests(&self, session_id: &str, directory: Option<&str>) -> Result<()> {
+        Backend::recover_pending_requests(&self.current().await?, session_id, directory).await
     }
 
     async fn child_evidence(&self, child_id: &str) -> Result<ChildEvidence> {

@@ -736,6 +736,208 @@ async fn restart_reconciles_an_inline_block_resolved_while_down() {
     );
 }
 
+/// A connection-scoped client gets one `recover_pending_requests` attempt for
+/// a persisted request the sweep did not list (#1298); a request still absent
+/// on the next complete sweep warns and is named instead of dropping silently.
+#[tokio::test]
+async fn restart_warns_when_a_persisted_pending_request_is_not_replayed_after_reattach() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    seed_stale_surface(&session_file, "per_1", false, "om_perm");
+
+    let (app, _platform, backend) = restart_app(&session_file, |backend| {
+        backend.pending_request_recovery = crate::backend::PendingRequestRecovery::Reattach;
+    })
+    .await;
+    seed_session(&app, "ses_1", "/work").await;
+    let (_, first_logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+    assert!(
+        !first_logs.contains("not recovered after reattach"),
+        "the reattach attempt defers the verdict to the next sweep: {first_logs}"
+    );
+    assert_eq!(
+        backend.recover_pending_calls.lock().await.as_slice(),
+        &[("ses_1".to_string(), Some("/work".to_string()))],
+        "the missing request's Session is reattached once"
+    );
+
+    let (_, second_logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+    let line = assert_line_level(&second_logs, "not recovered after reattach", "WARN");
+    assert!(
+        line.contains("per_1"),
+        "the warning names the unrecovered request: {line}"
+    );
+    assert!(
+        line.contains("native client") && line.contains("re-trigger"),
+        "the warning gives the user a way out: {line}"
+    );
+}
+
+/// The recovery warning is gated on the client's contract: a client whose
+/// pending list is server-owned (OpenCode) does not warn when a persisted
+/// surface is gone because the request resolved while cola was down.
+#[tokio::test]
+async fn restart_does_not_warn_about_a_pending_request_the_client_lists_again() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    seed_stale_surface(&session_file, "per_1", false, "om_perm");
+
+    let (app, _platform, backend) = restart_app(&session_file, |_| {}).await;
+    seed_session(&app, "ses_1", "/work").await;
+    let (_, logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+
+    assert!(
+        !logs.contains("not recovered after reattach"),
+        "a server-listed client must not emit the replay warning: {logs}"
+    );
+    assert!(
+        backend.recover_pending_calls.lock().await.is_empty(),
+        "a server-listed client has nothing to reattach"
+    );
+}
+
+/// A connection-scoped client that replays the pending request on reattach
+/// (#1298) recovers it: the reattach attempt brings the request back on the
+/// next sweep, the persisted surface is re-adopted, and no warning is emitted.
+#[tokio::test]
+async fn restart_recovers_a_persisted_pending_request_replayed_on_reattach() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    seed_stale_surface(&session_file, "per_1", false, "om_perm");
+
+    let (app, platform, backend) = restart_app(&session_file, |backend| {
+        backend.pending_request_recovery = crate::backend::PendingRequestRecovery::Reattach;
+    })
+    .await;
+    backend
+        .pending_recovery_permissions
+        .lock()
+        .await
+        .push(perm_request("per_1", "ses_1", "ls -la"));
+    seed_session(&app, "ses_1", "/work").await;
+
+    let (_, first_logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+    assert!(
+        !first_logs.contains("not recovered after reattach"),
+        "the first sweep only requests the reattach: {first_logs}"
+    );
+    let (_, second_logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+    assert!(
+        !second_logs.contains("not recovered after reattach"),
+        "the replayed request is not reported lost: {second_logs}"
+    );
+    assert!(
+        posted_cards(&platform).await.is_empty(),
+        "the replayed request re-adopts its persisted standalone card, never a duplicate"
+    );
+
+    // Once the replayed request is listed and later resolved elsewhere, the
+    // startup memory is gone: no second reattach and no false loss warning.
+    backend.permission_resolved_by_another("per_1").await;
+    let (_, third_logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+    let (_, fourth_logs) = capture_logs(async {
+        sweep(&app.permission, &app).await;
+    })
+    .await;
+    assert!(
+        !third_logs.contains("not recovered after reattach")
+            && !fourth_logs.contains("not recovered after reattach"),
+        "a resolved replayed request must not warn again: {third_logs}\n{fourth_logs}"
+    );
+    assert_eq!(
+        backend.recover_pending_calls.lock().await.len(),
+        1,
+        "a resolved replayed request must not trigger another reattach"
+    );
+    assert!(
+        last_update_of(&platform, "om_perm").await.is_some(),
+        "after resolution the stale standalone card is reconciled again"
+    );
+}
+
+/// The question flow shares the same recovery path: a replayed pending
+/// question is listed and re-adopted on the next sweep without a warning.
+#[tokio::test]
+async fn restart_recovers_a_persisted_pending_question_replayed_on_reattach() {
+    use crate::bridge::request::kind::InteractionKind;
+    use crate::bridge::surfaces::{StandaloneSurface, Surfaces};
+
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    Surfaces::load(crate::state::StateLayout::beside(
+        &session_file,
+        "interactive_surfaces.json",
+    ))
+    .set_standalone(
+        "que_1",
+        StandaloneSurface {
+            client_id: String::new(),
+            kind: InteractionKind::Question,
+            message_id: "om_question".into(),
+            summary: "问题".into(),
+            directory: "/work".into(),
+            session_id: "ses_1".into(),
+            session_title: String::new(),
+        },
+    );
+
+    let (app, platform, backend) = restart_app(&session_file, |backend| {
+        backend.pending_request_recovery = crate::backend::PendingRequestRecovery::Reattach;
+    })
+    .await;
+    backend
+        .pending_recovery_questions
+        .lock()
+        .await
+        .push(question_request("que_1", "ses_1"));
+    seed_session(&app, "ses_1", "/work").await;
+
+    let (_, first_logs) = capture_logs(async {
+        sweep(&app.question, &app).await;
+    })
+    .await;
+    let (_, second_logs) = capture_logs(async {
+        sweep(&app.question, &app).await;
+    })
+    .await;
+    assert!(
+        !first_logs.contains("not recovered after reattach")
+            && !second_logs.contains("not recovered after reattach"),
+        "the replayed question is recovered without a loss warning: {first_logs}\n{second_logs}"
+    );
+    assert_eq!(
+        backend.recover_pending_calls.lock().await.as_slice(),
+        &[("ses_1".to_string(), Some("/work".to_string()))],
+        "the question flow reattached its Session once"
+    );
+    assert!(
+        posted_cards(&platform).await.is_empty(),
+        "the replayed question re-adopts its persisted standalone card"
+    );
+}
+
 /// A standalone card whose request was resolved while cola was down is marked
 /// stale by the first sweep, exactly as if the process had been running.
 #[tokio::test]

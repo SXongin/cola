@@ -43,6 +43,15 @@ pub(crate) struct QuestionSnapshot {
     pub answers: Vec<Option<Vec<String>>>,
 }
 
+/// A persisted surface whose process is gone (ADR-0038 restart re-adoption):
+/// the request's owning directory and Session, so a connection-scoped client
+/// can be asked to replay it after reattach (#1298).
+#[derive(Clone)]
+struct RecoveredRequest {
+    directory: String,
+    session_id: String,
+}
+
 /// A request card cola sent: the live Message id, the summary shown when the
 /// card is marked stale, and the owning session + directory. The directory
 /// lets the sweep skip cleanups for a directory whose list call failed —
@@ -172,12 +181,14 @@ pub struct RequestFlow {
     /// entry, so a cancelled/failed task releases it on drop instead of
     /// wedging the form forever.
     location_reopens: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    /// request_id → owning directory of the surfaces a PREVIOUS process
-    /// persisted (ADR-0038 restart re-adoption). The first sweep that lists
-    /// such a request re-adopts its card instead of posting a second one; an
-    /// entry whose request left the pending list is reconciled away by the
-    /// stale/inline cleanups, like every other in-memory surface.
-    recovered: Arc<Mutex<HashMap<String, String>>>,
+    /// request_id → owning directory and Session of a persisted surface from a
+    /// PREVIOUS process (ADR-0038 restart re-adoption). The first sweep that
+    /// lists such a request re-adopts its card instead of posting a second one;
+    /// a connection-scoped client is asked to replay a missing one (#1298).
+    recovered: Arc<Mutex<HashMap<String, RecoveredRequest>>>,
+    /// Request ids whose Session was reattached on a complete sweep; the next
+    /// complete sweep decides whether the replay arrived or the request is lost.
+    recovery_waiting: Arc<Mutex<std::collections::HashSet<String>>>,
     /// request_id → owning directory of pending requests whose session id
     /// cannot name a session at all (#489): the `global` sentinel a
     /// session-less MCP elicitation carries, or a permission with none. No
@@ -612,17 +623,33 @@ impl RequestFlow {
                 )
             })
             .collect();
-        let recovered: HashMap<String, String> = state
+        let recovered: HashMap<String, RecoveredRequest> = state
             .inline
             .iter()
             .filter(|(_, s)| s.kind == interaction_kind)
-            .map(|(id, s)| (id.clone(), s.directory.clone()))
+            .map(|(id, s)| {
+                (
+                    id.clone(),
+                    RecoveredRequest {
+                        directory: s.directory.clone(),
+                        session_id: s.session_id.clone(),
+                    },
+                )
+            })
             .chain(
                 state
                     .standalone
                     .iter()
                     .filter(|(id, s)| s.kind == interaction_kind && !dismissed.contains(id.as_str()))
-                    .map(|(id, s)| (id.clone(), s.directory.clone())),
+                    .map(|(id, s)| {
+                        (
+                            id.clone(),
+                            RecoveredRequest {
+                                directory: s.directory.clone(),
+                                session_id: s.session_id.clone(),
+                            },
+                        )
+                    }),
             )
             .collect();
         Self {
@@ -652,6 +679,7 @@ impl RequestFlow {
             location_locks: Arc::new(Mutex::new(HashMap::new())),
             location_reopens: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             recovered: Arc::new(Mutex::new(recovered)),
+            recovery_waiting: Arc::new(Mutex::new(std::collections::HashSet::new())),
             session_less: Arc::new(Mutex::new(HashMap::new())),
             pending_withdrawals: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
@@ -1324,6 +1352,122 @@ impl RequestFlow {
         dead
     }
 
+    /// Attempt recovery of persisted pending surfaces the sweep did not list,
+    /// warn when a reattach attempt still did not replay them, and keep the
+    /// newly attempted requests protected as pending for this pass's cleanup.
+    async fn recover_persisted_requests(
+        &self,
+        handles: &FlowHandles,
+        directories: &[String],
+        pending: &mut std::collections::HashSet<String>,
+        failed_dirs: &std::collections::HashSet<String>,
+    ) {
+        let (orphaned, awaiting_replay) = self
+            .reconcile_recovered(handles, directories, pending, failed_dirs)
+            .await;
+        if let Some(orphaned) = orphaned {
+            tracing::warn!(
+                "{} request(s) from a previous cola process were not recovered after reattach: {:?} — the reattach failed or did not replay them; if still pending on the server, answer them in a native client or re-trigger",
+                self.kind.label(),
+                orphaned
+            );
+        }
+        pending.extend(awaiting_replay);
+    }
+
+    /// Reconcile persisted pending surfaces a complete sweep did not list.
+    /// A server-listed client's absence means resolved, so it is dropped
+    /// silently; a connection-scoped client gets one Session reattach attempt
+    /// and is warned only if the request is still absent on the next complete
+    /// sweep (#1298).
+    async fn reconcile_recovered(
+        &self,
+        handles: &FlowHandles,
+        directories: &[String],
+        pending: &std::collections::HashSet<String>,
+        failed_dirs: &std::collections::HashSet<String>,
+    ) -> (Option<Vec<String>>, std::collections::HashSet<String>) {
+        let mode = handles.backend.pending_request_recovery();
+        let (silent, waiting_orphans, attempts) = {
+            let recovered = self.recovered.lock().await;
+            let mut waiting = self.recovery_waiting.lock().await;
+            waiting.retain(|id| recovered.contains_key(id) && !pending.contains(id));
+            let mut silent = Vec::new();
+            let mut waiting_orphans = Vec::new();
+            let mut attempts: std::collections::BTreeMap<(String, String), Vec<String>> =
+                std::collections::BTreeMap::new();
+            for (id, entry) in recovered.iter() {
+                if pending.contains(id) || failed_dirs.contains(&entry.directory) {
+                    continue;
+                }
+                if !directories.contains(&entry.directory) {
+                    silent.push(id.clone());
+                    continue;
+                }
+                if waiting.remove(id) {
+                    waiting_orphans.push(id.clone());
+                    continue;
+                }
+                match mode {
+                    crate::backend::PendingRequestRecovery::Reattach if !entry.session_id.is_empty() => {
+                        attempts
+                            .entry((entry.session_id.clone(), entry.directory.clone()))
+                            .or_default()
+                            .push(id.clone());
+                    }
+                    _ => silent.push(id.clone()),
+                }
+            }
+            (silent, waiting_orphans, attempts)
+        };
+
+        for (session_id, directory) in attempts.keys() {
+            let timeout_ms = self.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
+            let label = format!("recover {} pending ({directory})", self.kind.label());
+            match crate::bridge::bounded_call(
+                &label,
+                timeout_ms,
+                handles
+                    .backend
+                    .recover_pending_requests(session_id, Some(directory)),
+            )
+            .await
+            {
+                Some(Ok(())) | None => {}
+                Some(Err(error)) => tracing::debug!(
+                    "recover {} pending ({directory}) failed: {error}",
+                    self.kind.label()
+                ),
+            }
+        }
+
+        let attempted: std::collections::HashSet<String> = attempts.values().flatten().cloned().collect();
+        {
+            let mut recovered = self.recovered.lock().await;
+            let mut waiting = self.recovery_waiting.lock().await;
+            for id in &silent {
+                recovered.remove(id);
+            }
+            for id in &waiting_orphans {
+                recovered.remove(id);
+                waiting.remove(id);
+            }
+            for id in &attempted {
+                waiting.insert(id.clone());
+            }
+            waiting.retain(|id| recovered.contains_key(id) && !pending.contains(id));
+            recovered.retain(|id, entry| {
+                !pending.contains(id) && (failed_dirs.contains(&entry.directory) || waiting.contains(id))
+            });
+        }
+        let warning = (!waiting_orphans.is_empty()).then(|| {
+            let mut orphaned = waiting_orphans;
+            orphaned.sort();
+            orphaned
+        });
+        (warning, attempted)
+    }
+
     /// One poll iteration: list pending requests per known session directory,
     /// surface the unseen ones, then reconcile everything that left the list
     /// (stale standalone cards, inline sections, and the remembered question
@@ -1496,6 +1640,9 @@ impl RequestFlow {
                 }
             }
         }
+        self.recover_persisted_requests(handles, &directories, &mut pending, &failed_dirs)
+            .await;
+
         // A companion record lives only as long as its request. When every
         // directory listed successfully, `pending` speaks for all of them, so a
         // request absent from it has resolved and its record goes. A failed
@@ -1757,15 +1904,6 @@ impl RequestFlow {
             .lock()
             .await
             .retain(|id, state| pending.contains(id) || failed_dirs.contains(state.dir()));
-        // The recovered-surface memory is one-shot: an entry the sweep did not
-        // list (the request was resolved while cola was down) has no card left
-        // to re-adopt — its surfaces were reconciled by the stale/inline
-        // cleanups above. A failed directory's entries stay: it said nothing
-        // (#130).
-        self.recovered
-            .lock()
-            .await
-            .retain(|id, dir| pending.contains(id) || failed_dirs.contains(dir));
         // ADR-0103: a Location Form's push/dismissal record is pruned only when
         // every mapped directory listed, so a failed list never reads the form
         // as gone. Only the Question flow owns Location Forms: the Permission

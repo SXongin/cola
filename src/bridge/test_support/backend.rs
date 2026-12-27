@@ -41,6 +41,9 @@ pub(crate) struct ThreadSettingsUpdateCall {
 }
 
 /// Serves scripted parts/permissions instead of a live OpenCode server.
+/// One `(session_id, directory)` pair recorded from `recover_pending_requests`.
+pub type RecoverPendingCall = (String, Option<String>);
+
 pub struct MockBackend {
     /// The parts the default assistant turn carries: reasoning → tool → text.
     pub parts: Vec<Part>,
@@ -540,6 +543,18 @@ pub struct MockBackend {
     /// false (V1: no resume endpoint, so the 重新发起 action degrades to a new
     /// Turn); a V2 scenario sets it true.
     pub resume_supported: bool,
+    /// How a new attachment obtains pending requests from an earlier one
+    /// (`Backend::pending_request_recovery`). Default `ServerListed`, the
+    /// OpenCode shape; Codex-shaped tests set `Reattach`.
+    pub pending_request_recovery: crate::backend::PendingRequestRecovery,
+    /// Pending requests `recover_pending_requests` moves into the listed set,
+    /// simulating a connection-scoped client that replays on reattach.
+    pub pending_recovery_permissions: Arc<tokio::sync::Mutex<Vec<crate::backend::types::PermissionRequest>>>,
+    pub pending_recovery_questions: Arc<tokio::sync::Mutex<Vec<crate::backend::types::QuestionRequest>>>,
+    /// Questions moved into the listed set by `recover_pending_requests`.
+    pub recovered_questions: Arc<tokio::sync::Mutex<Vec<crate::backend::types::QuestionRequest>>>,
+    /// Every `recover_pending_requests` call, as `(session_id, directory)`.
+    pub recover_pending_calls: Arc<tokio::sync::Mutex<Vec<RecoverPendingCall>>>,
     /// Whether the mock speaks a generation with the background endpoint (V2)
     /// — what [`crate::backend::Backend::background_supported`] answers.
     /// Default false (V1 and Codex have no background write).
@@ -884,6 +899,11 @@ impl MockBackend {
             durable_selection: false,
             session_selection_error: None,
             reuse_continues_an_admitted_turn: true,
+            pending_request_recovery: crate::backend::PendingRequestRecovery::ServerListed,
+            pending_recovery_permissions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            pending_recovery_questions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            recovered_questions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            recover_pending_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             resume_supported: false,
             background_supported: false,
             background_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),

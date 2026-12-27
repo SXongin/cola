@@ -253,6 +253,10 @@ impl Backend for OpenCodeBackend {
         OpenCodeBackend::capabilities(self)
     }
 
+    fn pending_request_recovery(&self) -> crate::backend::PendingRequestRecovery {
+        crate::backend::PendingRequestRecovery::ServerListed
+    }
+
     async fn shell_output(
         &self,
         shell_id: &str,
