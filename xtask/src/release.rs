@@ -129,24 +129,59 @@ fn plan(facts: &Facts, target: &Version, release_branch: &str) -> CutPlan {
 fn run(target: &Version, yes: bool) -> Result<()> {
     let release_branch = format!("release/{target}");
     let mut plan = classify(target, &release_branch)?;
-    if matches!(plan, CutPlan::FreshCut | CutPlan::ResumeAfterMerge) {
-        println!("Syncing main...");
-        git_ok(&["pull", "--ff-only"])?;
-        plan = classify(target, &release_branch)?;
+    let mut expected_parent: Option<String> = None;
+    let mut expected_head: Option<String> = None;
+    match plan {
+        CutPlan::Refuse(_) => {}
+        CutPlan::FreshCut | CutPlan::ResumeAfterMerge => {
+            let before = git(&["rev-parse", "HEAD"])?;
+            println!("Syncing main...");
+            git_ok(&["pull", "--ff-only"])?;
+            let after = git(&["rev-parse", "HEAD"])?;
+            if after != before {
+                return Err(format!(
+                    "main was fast-forwarded to {after}; re-run `cargo xtask release {target}` \
+                     from the synced tree so the state preflight uses its format contract"
+                ));
+            }
+            let origin_main = git(&["rev-parse", "origin/main"])?;
+            if after != origin_main {
+                return Err(format!(
+                    "local main ({after}) differs from origin/main ({origin_main}); \
+                     sync main before cutting"
+                ));
+            }
+            plan = classify(target, &release_branch)?;
+            match plan {
+                CutPlan::FreshCut => expected_parent = Some(after),
+                CutPlan::ResumeAfterMerge => expected_head = Some(after),
+                _ => {}
+            }
+        }
+        CutPlan::ResumeBeforeMerge => {
+            git(&["fetch", "origin", "main", "--quiet"])?;
+            if git(&["merge-base", "--is-ancestor", "origin/main", "HEAD"]).is_err() {
+                return Err(format!(
+                    "main moved beyond {release_branch}; rebase the release branch onto \
+                     origin/main and re-run so the state preflight checks the tree that will be tagged"
+                ));
+            }
+            expected_parent = Some(git(&["rev-parse", "origin/main"])?);
+        }
     }
     if !matches!(plan, CutPlan::Refuse(_)) {
         preflight_release_state(target)?;
     }
     match plan {
         CutPlan::Refuse(why) => Err(why),
-        CutPlan::ResumeAfterMerge => finish_tag(target),
-        CutPlan::ResumeBeforeMerge => merge_flow(&release_branch, target),
+        CutPlan::ResumeAfterMerge => finish_tag(target, None, expected_head.as_deref()),
+        CutPlan::ResumeBeforeMerge => merge_flow(&release_branch, target, expected_parent.as_deref()),
         CutPlan::FreshCut => {
             if !yes && !confirm_smoke()? {
                 return Err("smoke test not confirmed — run it, then retry (or pass --yes)".into());
             }
             fresh_cut(target, &release_branch)?;
-            merge_flow(&release_branch, target)
+            merge_flow(&release_branch, target, expected_parent.as_deref())
         }
     }
 }
@@ -230,7 +265,7 @@ fn fresh_cut(target: &Version, release_branch: &str) -> Result<()> {
 }
 
 /// Open (or reuse) the release PR, wait for CI, and merge it.
-fn merge_flow(release_branch: &str, target: &Version) -> Result<()> {
+fn merge_flow(release_branch: &str, target: &Version, expected_parent: Option<&str>) -> Result<()> {
     match pr_state(release_branch)? {
         None => {
             println!("Opening the release PR...");
@@ -267,11 +302,11 @@ fn merge_flow(release_branch: &str, target: &Version) -> Result<()> {
             return Err(format!("PR for {release_branch} vanished; re-run"));
         }
     }
-    finish_tag(target)
+    finish_tag(target, expected_parent, None)
 }
 
 /// Pull the merged `main` and tag its HEAD.
-fn finish_tag(target: &Version) -> Result<()> {
+fn finish_tag(target: &Version, expected_parent: Option<&str>, expected_head: Option<&str>) -> Result<()> {
     println!("Syncing main and tagging the merged commit...");
     git_ok(&["switch", "main"])?;
     git_ok(&["pull", "--ff-only"])?;
@@ -280,6 +315,24 @@ fn finish_tag(target: &Version) -> Result<()> {
         return Err(format!(
             "after merge, main's version is {manifest}, expected {target}"
         ));
+    }
+    if let Some(expected) = expected_head {
+        let head = git(&["rev-parse", "HEAD"])?;
+        if head != expected {
+            return Err(format!(
+                "main moved after the state preflight (expected HEAD {expected}, got {head}); \
+                 tag {target} withheld — re-run from the updated main so its state formats are validated"
+            ));
+        }
+    }
+    if let Some(expected) = expected_parent {
+        let parent = git(&["rev-parse", "HEAD^"])?;
+        if parent != expected {
+            return Err(format!(
+                "main moved after the state preflight (expected parent {expected}, got {parent}); \
+                 tag {target} withheld — re-run from the updated main so its state formats are validated"
+            ));
+        }
     }
     if !git(&["tag", "--list", &target.to_string()])?.is_empty() {
         return Err(format!("tag {target} already exists"));
