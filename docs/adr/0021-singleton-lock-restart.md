@@ -51,3 +51,18 @@ successor too. Nothing supervised it, so nothing brought it back.
   as a group-leading predecessor, has it spawn a successor through the real
   shape, then signals the old group and asserts the successor is still alive
   and still writing to the predecessor's redirected stdout.
+
+## Amendment (2026-12-28, #1348): windowless Windows child spawns
+
+The #1081 Windows flag set was incomplete once cola could run under the
+windowless companion supervisor: a windowless parent spawning a
+console-subsystem child without `CREATE_NO_WINDOW` allocates a visible console
+window. The non-supervised restart successor therefore keeps inherited stdio
+and sets `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`; `DETACHED_PROCESS`
+remains excluded because it would discard the inherited log redirect. The
+detached `cola restart` successor keeps `DETACHED_PROCESS |
+CREATE_NEW_PROCESS_GROUP`. The same no-window rule covers the remaining
+console children a windowless cola can start: `taskkill`, git probes, the owned
+OpenCode server and service restart CLI, registry writes, and the Codex/OpenCode
+probes use `CREATE_NO_WINDOW`. The no-console companion launcher remains the
+login-startup entry from ADR-0136.
