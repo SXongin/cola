@@ -18,7 +18,7 @@ const RECONNECT_GAP_CLOCK_TOLERANCE_MS: i64 = 60_000;
 const RECONNECT_GAP_RETENTION_MS: i64 = STALE_EVENT_AGE_MS * 3;
 /// Two ping intervals without a pong tear the connection down even when
 /// inbound heartbeats still reset the read timeout.
-const PING_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const PING_TIMEOUT: Duration = Duration::from_secs(120);
 /// A longer event-idle watchdog still replaces a ponging socket whose
 /// subscription stopped delivering, without re-dialing normal idle chatter.
 pub(super) const EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -36,14 +36,18 @@ pub(super) struct FrameOutcome {
 pub(super) struct ConnectionLiveness {
     last_pong_at: Instant,
     last_event_at: Instant,
+    ping_timeout: Duration,
+    event_idle_timeout: Duration,
     stream_live: bool,
 }
 
 impl ConnectionLiveness {
-    pub(super) fn new(now: Instant) -> Self {
+    pub(super) fn new(now: Instant, ping_timeout: Duration, event_idle_timeout: Duration) -> Self {
         Self {
             last_pong_at: now,
             last_event_at: now,
+            ping_timeout,
+            event_idle_timeout,
             stream_live: false,
         }
     }
@@ -54,7 +58,7 @@ impl ConnectionLiveness {
     /// ping/pong still answers.
     pub(super) fn check(&self, now: Instant) -> crate::error::Result<()> {
         let since_pong = now.duration_since(self.last_pong_at);
-        if since_pong >= PING_TIMEOUT {
+        if since_pong >= self.ping_timeout {
             tracing::warn!(
                 "WS keepalive ping unanswered for {}s, reconnecting",
                 since_pong.as_secs()
@@ -65,7 +69,7 @@ impl ConnectionLiveness {
             )));
         }
         let since_event = now.duration_since(self.last_event_at);
-        if since_event >= EVENT_IDLE_TIMEOUT {
+        if since_event >= self.event_idle_timeout {
             tracing::warn!(
                 "WS event stream idle for {}s, reconnecting",
                 since_event.as_secs()

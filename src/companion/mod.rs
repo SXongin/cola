@@ -526,15 +526,25 @@ mod tests {
         let codex_home = home.path().join("codex");
         std::fs::create_dir_all(&codex_home).unwrap();
         let environment = desktop_environment(home.path());
-        let error = set_mode_at(
-            state::Mode::Shared,
-            &layout,
-            port,
-            Some(&environment),
-            platform::HostPlatform::Windows,
-        )
-        .await
-        .expect_err("absent daemon must refuse shared mode");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let error = loop {
+            match set_mode_at(
+                state::Mode::Shared,
+                &layout,
+                port,
+                Some(&environment),
+                platform::HostPlatform::Windows,
+            )
+            .await
+            {
+                Err(error) if error.to_string().contains("daemon 未运行") => break error,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("absent daemon must refuse shared mode: {error}"),
+                Ok(()) => panic!("absent daemon must refuse shared mode"),
+            }
+        };
         assert!(error.to_string().contains("daemon 未运行"), "{error}");
         assert!(
             !layout.companion_state().exists(),
