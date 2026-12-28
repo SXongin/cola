@@ -1,6 +1,6 @@
 //! The loopback TCP to AF_UNIX byte bridge described in #986/#1048.
 //!
-//! ChatGPT Desktop only accepts a `ws://` override on Windows, while the
+//! ChatGPT Desktop on Windows and macOS accepts a `ws://` override, while the
 //! managed Codex daemon serves an AF_UNIX socket. The bridge binds IPv4
 //! loopback only and copies bytes verbatim; it carries no authentication, so a
 //! non-loopback bind is never offered.

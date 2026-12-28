@@ -42,11 +42,12 @@ impl HostPlatform {
         matches!(self, Self::Windows | Self::Macos)
     }
 
-    /// Whether Desktop attaches through the loopback WebSocket bridge. Only
-    /// Windows needs the bridge; macOS attaches to the daemon control socket
-    /// directly with `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1`.
+    /// Whether Desktop attaches through the loopback WebSocket bridge. Both
+    /// Windows and macOS Chat Desktop builds use the bridge; macOS's direct
+    /// local-daemon branch is unreachable when local sessions carry config
+    /// overrides (#1580).
     pub(crate) fn uses_bridge(self) -> bool {
-        matches!(self, Self::Windows)
+        matches!(self, Self::Windows | Self::Macos)
     }
 }
 
@@ -84,24 +85,16 @@ pub(crate) enum EnvAction {
     Unsupported,
 }
 
-/// The Desktop transport variable for a platform and mode. Windows points
-/// Desktop at the loopback bridge; macOS enables the bundle's direct
-/// local-daemon branch; other platforms are not managed.
+/// The Desktop transport variable for a platform and mode. Windows and macOS
+/// both point Desktop at the loopback bridge; other platforms are not managed.
 pub(crate) fn env_action_for(platform: HostPlatform, mode: Mode, port: u16) -> EnvAction {
     match (platform, mode) {
-        (HostPlatform::Windows, Mode::Shared) => EnvAction::Set {
+        (HostPlatform::Windows | HostPlatform::Macos, Mode::Shared) => EnvAction::Set {
             name: "CODEX_APP_SERVER_WS_URL",
             value: super::bridge::shared_url(port),
         },
-        (HostPlatform::Windows, Mode::Standalone) => EnvAction::Unset {
+        (HostPlatform::Windows | HostPlatform::Macos, Mode::Standalone) => EnvAction::Unset {
             name: "CODEX_APP_SERVER_WS_URL",
-        },
-        (HostPlatform::Macos, Mode::Shared) => EnvAction::Set {
-            name: "CODEX_APP_SERVER_USE_LOCAL_DAEMON",
-            value: "1".to_string(),
-        },
-        (HostPlatform::Macos, Mode::Standalone) => EnvAction::Unset {
-            name: "CODEX_APP_SERVER_USE_LOCAL_DAEMON",
         },
         (HostPlatform::Linux | HostPlatform::Other, _) => EnvAction::Unsupported,
     }
@@ -168,7 +161,11 @@ pub(crate) fn apply_env(action: &EnvAction) -> anyhow::Result<()> {
             }
             #[cfg(target_os = "macos")]
             {
-                macos_set_env(name, value)
+                let result = macos_set_env(name, value);
+                if result.is_ok() {
+                    macos_clear_legacy_local_daemon_env(name);
+                }
+                result
             }
             #[cfg(not(any(windows, target_os = "macos")))]
             {
@@ -183,7 +180,11 @@ pub(crate) fn apply_env(action: &EnvAction) -> anyhow::Result<()> {
             }
             #[cfg(target_os = "macos")]
             {
-                macos_unset_env(name)
+                let result = macos_unset_env(name);
+                if result.is_ok() {
+                    macos_clear_legacy_local_daemon_env(name);
+                }
+                result
             }
             #[cfg(not(any(windows, target_os = "macos")))]
             {
@@ -314,6 +315,20 @@ fn macos_unset_env(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Older cola releases configured the Desktop's direct local-daemon branch.
+/// That branch is unreachable with local config overrides; remove the stale
+/// variable whenever the loopback transport setting changes on macOS.
+#[cfg(target_os = "macos")]
+fn macos_clear_legacy_local_daemon_env(managed: &str) {
+    const LEGACY: &str = "CODEX_APP_SERVER_USE_LOCAL_DAEMON";
+    if managed == LEGACY {
+        return;
+    }
+    if let Err(error) = macos_unset_env(LEGACY) {
+        tracing::warn!("could not clear legacy {LEGACY}: {error}");
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProcessView {
     pub pid: i32,
@@ -357,24 +372,10 @@ fn desktop_connection_pids(
     processes: &[ProcessView],
     daemon_socket: Option<&Path>,
 ) -> Option<Vec<i32>> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let _ = (processes, daemon_socket);
         bridge_connection_pids(port)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = port;
-        let socket = daemon_socket?;
-        let desktop_pids: Vec<i32> = processes
-            .iter()
-            .filter(|process| is_chatgpt_process(process))
-            .map(|process| process.pid)
-            .collect();
-        if desktop_pids.is_empty() {
-            return Some(Vec::new());
-        }
-        macos_socket_connection_pids(socket, &desktop_pids)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -694,40 +695,38 @@ pub(crate) fn peer_is_current_user(listen_port: u16, peer_port: u16) -> bool {
     }
 }
 
-/// macOS has no bridge: Desktop attaches straight to the daemon control
-/// socket. Use `lsof` (the same kernel-address pairing as the CLI prover) to
-/// list which Desktop PIDs hold a live connection to that socket.
+/// Parse macOS `lsof -nP -F pcn -iTCP:<port>` field output: processes holding
+/// an established connection touching `port` on either endpoint. The bridge
+/// listener PID also appears once a client connects; callers intersect this
+/// with Desktop PIDs.
 #[cfg(any(target_os = "macos", test))]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn macos_socket_connection_pids(socket: &Path, pids: &[i32]) -> Option<Vec<i32>> {
-    let spellings = crate::codex::discovery::daemon_socket_spellings(socket);
-    let daemon_output = lsof_output(&["-U"])?;
-    let mut clients = Vec::new();
-    for pid in pids {
-        let pid_arg = pid.to_string();
-        let output = lsof_output(&["-U", "-a", "-p", &pid_arg])?;
-        clients.push((*pid, output));
+fn parse_lsof_tcp_established_pids(output: &str, port: u16) -> Vec<i32> {
+    let suffix = format!(":{port}");
+    let mut current_pid = None;
+    let mut pids = Vec::new();
+    for line in output.lines() {
+        let Some((tag, value)) = line.split_at_checked(1) else {
+            continue;
+        };
+        match tag {
+            "p" => current_pid = value.parse::<i32>().ok().filter(|pid| *pid > 0),
+            "n" => {
+                let Some(pid) = current_pid else {
+                    continue;
+                };
+                let Some((local, remote)) = value.split_once("->") else {
+                    continue;
+                };
+                if local.ends_with(&suffix) || remote.ends_with(&suffix) {
+                    pids.push(pid);
+                }
+            }
+            _ => {}
+        }
     }
-    Some(lsof_connection_pids(&daemon_output, &clients, &spellings))
-}
-
-/// Pure lsof pairing: which candidate PIDs' peer addresses include a socket
-/// bound to one of the daemon path's spellings.
-#[cfg(any(target_os = "macos", test))]
-fn lsof_connection_pids(daemon_output: &str, clients: &[(i32, String)], spellings: &[String]) -> Vec<i32> {
-    let daemon_addresses = crate::codex::discovery::lsof_daemon_addresses(daemon_output, spellings);
-    if daemon_addresses.is_empty() {
-        return Vec::new();
-    }
-    clients
-        .iter()
-        .filter(|(_, output)| {
-            crate::codex::discovery::lsof_peer_addresses(output)
-                .iter()
-                .any(|peer| daemon_addresses.contains(peer))
-        })
-        .map(|(pid, _)| *pid)
-        .collect()
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -761,9 +760,18 @@ fn interpret_lsof_output(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Opt
     silent_no_match.then(String::new)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn bridge_connection_pids(port: u16) -> Option<Vec<i32>> {
-    Some(parse_netstat_established(&netstat_tcp()?, port))
+    #[cfg(windows)]
+    {
+        return Some(parse_netstat_established(&netstat_tcp()?, port));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let filter = format!("-iTCP:{port}");
+        let output = lsof_output(&["-nP", "-F", "pcn", &filter, "-sTCP:ESTABLISHED"])?;
+        return Some(parse_lsof_tcp_established_pids(&output, port));
+    }
 }
 
 /// Whether a listener is bound beyond loopback on `port`, when the platform
@@ -1591,8 +1599,14 @@ mod tests {
         assert_eq!(
             env_action_for(HostPlatform::Macos, Mode::Shared, 4500),
             EnvAction::Set {
-                name: "CODEX_APP_SERVER_USE_LOCAL_DAEMON",
-                value: "1".to_string()
+                name: "CODEX_APP_SERVER_WS_URL",
+                value: "ws://127.0.0.1:4500".to_string()
+            }
+        );
+        assert_eq!(
+            env_action_for(HostPlatform::Macos, Mode::Standalone, 4500),
+            EnvAction::Unset {
+                name: "CODEX_APP_SERVER_WS_URL"
             }
         );
         assert_eq!(
@@ -1632,7 +1646,7 @@ mod tests {
         assert_eq!(
             effective_env_action_for(HostPlatform::Macos, Mode::Shared, 4500, false),
             EnvAction::Unset {
-                name: "CODEX_APP_SERVER_USE_LOCAL_DAEMON"
+                name: "CODEX_APP_SERVER_WS_URL"
             }
         );
     }
@@ -1883,9 +1897,9 @@ mod tests {
     }
 
     #[test]
-    fn only_windows_uses_the_loopback_desktop_bridge() {
+    fn desktop_platforms_use_the_loopback_desktop_bridge() {
         assert!(HostPlatform::Windows.uses_bridge());
-        assert!(!HostPlatform::Macos.uses_bridge());
+        assert!(HostPlatform::Macos.uses_bridge());
         assert!(!HostPlatform::Linux.uses_bridge());
         assert!(!HostPlatform::Other.uses_bridge());
     }
@@ -1906,22 +1920,43 @@ mod tests {
     }
 
     #[test]
-    fn lsof_pairs_a_desktop_client_with_the_daemon_control_socket() {
-        let socket = "/Users/u/.codex/app-server-control/app-server-control.sock";
-        let daemon = format!(
-            "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
-             codex 50 u 5u unix 0x1a2b 0t0 {socket}\n\
-             codex 50 u 6u unix 0x3c4d 0t0 {socket}\n\
-             codex 50 u 7u unix 0x9fff 0t0 /tmp/other.sock\n"
+    fn lsof_tcp_established_finds_clients_on_the_bridge_port() {
+        let output = "\
+p10
+cChatGPT
+n127.0.0.1:51234->127.0.0.1:4500
+p11
+cChatGPT
+n127.0.0.1:51235->127.0.0.1:4501
+p50
+ccola
+n127.0.0.1:4500->127.0.0.1:51234
+p51
+cChatGPT
+n127.0.0.1:4500
+";
+        assert_eq!(parse_lsof_tcp_established_pids(output, 4500), vec![10, 50]);
+        assert_eq!(parse_lsof_tcp_established_pids(output, 4501), vec![11]);
+        let topology = desktop_topology_from(
+            &[
+                process(
+                    10,
+                    None,
+                    "ChatGPT",
+                    "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+                    &["ChatGPT"],
+                ),
+                process(
+                    11,
+                    None,
+                    "ChatGPT Helper",
+                    "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT Helper",
+                    &["Helper"],
+                ),
+            ],
+            Some(parse_lsof_tcp_established_pids(output, 4500)),
         );
-        let attached = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
-                        ChatGPT 10 u 20u unix 0x55 0t0 ->0x3c4d\n";
-        let other = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
-                     ChatGPT 11 u 21u unix 0x66 0t0 ->0x9fff\n";
-        let spellings = vec![socket.to_string()];
-        let connected =
-            lsof_connection_pids(&daemon, &[(10, attached.into()), (11, other.into())], &spellings);
-        assert_eq!(connected, vec![10]);
+        assert_eq!(topology.attached, Some(true));
     }
 
     #[test]
