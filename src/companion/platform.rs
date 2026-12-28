@@ -537,7 +537,7 @@ fn is_embedded_server_command(cmd: &[String]) -> bool {
     })
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn endpoint_port(address: &str) -> Option<u16> {
     address.rsplit_once(':')?.1.parse().ok()
 }
@@ -672,11 +672,18 @@ fn connection_peer_pid(listen_port: u16, peer_port: u16) -> Option<i32> {
     parse_netstat_peer_pid(&netstat_tcp()?, listen_port, peer_port)
 }
 
+#[cfg(target_os = "macos")]
+fn connection_peer_pid(listen_port: u16, peer_port: u16) -> Option<i32> {
+    let filter = format!("-iTCP:{listen_port}");
+    let output = lsof_output(&["-nP", "-F", "pcn", &filter, "-sTCP:ESTABLISHED"])?;
+    parse_lsof_connection_peer_pid(&output, listen_port, peer_port)
+}
+
 /// Whether the loopback client on `peer_port` belongs to the current user.
-/// Windows exposes the owning PID through netstat; the retry covers the tiny
-/// window between `accept` and the TCP table reporting the established row.
-/// Other platforms accept (the loopback implementation has no shared-host
-/// user boundary target in this phase).
+/// Windows and macOS expose the owning PID through netstat/lsof; the retry
+/// covers the tiny window between `accept` and the connection table reporting
+/// the established row. Other platforms accept (no shared-host user boundary
+/// target in this phase).
 pub(crate) fn peer_is_current_user(listen_port: u16, peer_port: u16) -> bool {
     #[cfg(windows)]
     {
@@ -688,11 +695,51 @@ pub(crate) fn peer_is_current_user(listen_port: u16, peer_port: u16) -> bool {
         }
         false
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        for _ in 0..10 {
+            if let Some(pid) = connection_peer_pid(listen_port, peer_port) {
+                return crate::process::same_user(pid);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (listen_port, peer_port);
         true
     }
+}
+
+/// Pick the client-side PID for one established loopback connection from
+/// `lsof -nP -F pcn` output: its local port is the accepted peer port and its
+/// remote port is the bridge listener port. The bridge's own accepted-socket
+/// row has those ports reversed and must not be accepted as the client.
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof_connection_peer_pid(output: &str, listen_port: u16, peer_port: u16) -> Option<i32> {
+    let mut current_pid = None;
+    for line in output.lines() {
+        let Some((tag, value)) = line.split_at_checked(1) else {
+            continue;
+        };
+        match tag {
+            "p" => current_pid = value.parse::<i32>().ok().filter(|pid| *pid > 0),
+            "n" => {
+                let Some(pid) = current_pid else {
+                    continue;
+                };
+                let Some((local, remote)) = value.split_once("->") else {
+                    continue;
+                };
+                if endpoint_port(local) == Some(peer_port) && endpoint_port(remote) == Some(listen_port) {
+                    return Some(pid);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Parse macOS `lsof -nP -F pcn -iTCP:<port>` field output: processes holding
@@ -1937,6 +1984,12 @@ n127.0.0.1:4500
 ";
         assert_eq!(parse_lsof_tcp_established_pids(output, 4500), vec![10, 50]);
         assert_eq!(parse_lsof_tcp_established_pids(output, 4501), vec![11]);
+        assert_eq!(
+            parse_lsof_connection_peer_pid(output, 4500, 51234),
+            Some(10),
+            "the client-side row identifies the accepted peer, not the bridge row"
+        );
+        assert_eq!(parse_lsof_connection_peer_pid(output, 4500, 51235), None);
         let topology = desktop_topology_from(
             &[
                 process(
