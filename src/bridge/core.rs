@@ -188,11 +188,8 @@ pub struct SharedCore {
     /// waiting out its bound on a Supplement the abort left unanswered; a new
     /// Turn clears the marker when it starts.
     pub stopped_sessions: Arc<Mutex<HashSet<String>>>,
-    /// Session ids whose first successful prompt already carried the Platform
-    /// Context (issue #1306). Process-local on purpose: a cola restart re-sends
-    /// the short block once per Session, which is harmless and avoids a
-    /// persisted schema field.
-    pub context_sent: Arc<Mutex<HashSet<String>>>,
+    /// Sessions and user messages that carried the Platform Context (issue #1306).
+    pub platform_context: crate::bridge::platform_context::DeliveredHandle,
     /// A Turn's render poll cadence (ms): the incremental renderer while the
     /// prompt is in flight, and the post-prompt drain that keeps rendering a
     /// Supplement's new Turn (ADR-0043). Defaults to 1.5 s; tests store a small
@@ -493,7 +490,7 @@ impl SharedCore {
             session_gates: crate::bridge::session_gates::SessionGates::default(),
             inbound: Arc::new(Mutex::new(HashMap::new())),
             stopped_sessions: Arc::new(Mutex::new(HashSet::new())),
-            context_sent: Arc::new(Mutex::new(HashSet::new())),
+            platform_context: crate::bridge::platform_context::delivered_handle(),
             turn_render_poll_ms: Arc::new(std::sync::atomic::AtomicU64::new(1_500)),
             turn_work_context_probe_ms: Arc::new(std::sync::atomic::AtomicU64::new(10_000)),
             turn_follow_grace_ms: Arc::new(std::sync::atomic::AtomicU64::new(600_000)),
@@ -589,7 +586,7 @@ impl SharedCore {
             runtime_reconcile: Arc::clone(&self.runtime_reconcile),
             layout: self.layout.clone(),
             session_gates: self.session_gates.clone(),
-            context_sent: Arc::clone(&self.context_sent),
+            platform_context: Arc::clone(&self.platform_context),
         }
     }
 
@@ -605,6 +602,7 @@ impl SharedCore {
             platform: Arc::clone(&self.feishu),
             runtime_reconcile: Arc::clone(&self.runtime_reconcile),
             layout: self.layout.clone(),
+            platform_context: Arc::clone(&self.platform_context),
         }
     }
 

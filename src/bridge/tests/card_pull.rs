@@ -3314,6 +3314,7 @@ async fn card_command_splits_the_chain_and_the_continuation_takes_over() {
 
 fn body_tail_message(role: MessageRole, created_ms: i64, text: &str) -> crate::backend::TailEntry {
     crate::backend::TailEntry::Message(crate::backend::TailMessage {
+        id: format!("msg_{created_ms}").into(),
         role,
         created_ms,
         text: text.into(),

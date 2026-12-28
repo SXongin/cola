@@ -3003,9 +3003,8 @@ pub(crate) struct TurnHandles {
     /// the pre-flight takes its session's gate before deciding the selection
     /// the prompt will run with.
     pub(crate) session_gates: crate::bridge::session_gates::SessionGates,
-    /// Session ids already sent the Platform Context (issue #1306): process-local
-    /// so a restart re-sends the short block once and no schema changes.
-    pub(crate) context_sent: Arc<Mutex<HashSet<String>>>,
+    /// Sessions and user messages that carried the Platform Context (issue #1306).
+    pub(crate) platform_context: crate::bridge::platform_context::DeliveredHandle,
 }
 
 impl TurnHandles {
@@ -3022,6 +3021,7 @@ impl TurnHandles {
             platform: Arc::clone(&self.platform),
             runtime_reconcile: Arc::clone(&self.runtime_reconcile),
             layout: self.layout.clone(),
+            platform_context: Arc::clone(&self.platform_context),
         }
     }
 }
@@ -3046,6 +3046,8 @@ pub(crate) struct FlowHandles {
     pub(crate) runtime_reconcile: Arc<crate::bridge::runtime::RuntimeReconcile>,
     /// The one owner of the on-disk layout (ADR-0090 §6).
     pub(crate) layout: crate::state::StateLayout,
+    /// Sessions and user messages that carried the Platform Context (issue #1306).
+    pub(crate) platform_context: crate::bridge::platform_context::DeliveredHandle,
 }
 
 impl FlowHandles {
@@ -3266,6 +3268,8 @@ pub(crate) struct SnapshotHandles {
     /// title-only line. Defaults to the same 30 s bound the gate and the
     /// request flows use; tests may shorten it.
     pub(crate) read_timeout_ms: u64,
+    /// Sessions and user messages that carried the Platform Context (issue #1306).
+    pub(crate) platform_context: crate::bridge::platform_context::DeliveredHandle,
 }
 
 impl SnapshotHandles {
@@ -3275,6 +3279,7 @@ impl SnapshotHandles {
             sessions: flow.sessions.clone(),
             backend: Arc::clone(&flow.backend),
             read_timeout_ms: 30_000,
+            platform_context: Arc::clone(&flow.platform_context),
         }
     }
 }
