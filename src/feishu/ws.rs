@@ -80,6 +80,9 @@ pub struct WsState {
     card_ack_budget: Duration,
     bot_open_id_timeout: Duration,
     stale_reply_timeout: Duration,
+    ping_interval: Duration,
+    ping_timeout: Duration,
+    event_idle_timeout: Duration,
     message_queue_cap: usize,
     message_queues: Mutex<HashMap<String, ChatQueue>>,
     next_queue_id: std::sync::atomic::AtomicU64,
@@ -100,6 +103,9 @@ impl WsState {
             card_ack_budget,
             bot_open_id_timeout: BOT_OPEN_ID_TIMEOUT,
             stale_reply_timeout: STALE_REPLY_TIMEOUT,
+            ping_interval: PING_INTERVAL,
+            ping_timeout: liveness::PING_TIMEOUT,
+            event_idle_timeout: liveness::EVENT_IDLE_TIMEOUT,
             message_queue_cap: MESSAGE_QUEUE_CAP,
             message_queues: Mutex::new(HashMap::new()),
             next_queue_id: std::sync::atomic::AtomicU64::new(0),
@@ -603,9 +609,13 @@ async fn handle_connection(
     // periodically (mirroring the Lark SDK's pingLoop), carrying the endpoint's
     // service id so Feishu answers it with a pong. A peer pong proves the
     // outbound half.
-    let mut ping_ticker = tokio::time::interval(PING_INTERVAL);
+    let mut ping_ticker = tokio::time::interval(state.ping_interval);
     ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut liveness = ConnectionLiveness::new(tokio::time::Instant::now());
+    let mut liveness = ConnectionLiveness::new(
+        tokio::time::Instant::now(),
+        state.ping_timeout,
+        state.event_idle_timeout,
+    );
 
     let (mut sink_half, mut stream) = ws.split();
     let (tx, mut rx) = mpsc::channel::<tokio_tungstenite::tungstenite::Message>(WS_WRITE_QUEUE_CAP);
@@ -3260,6 +3270,23 @@ mod transport_tests {
         }
     }
 
+    /// A rig whose keepalive/event-idle clocks are scaled down so a real-time
+    /// test can exercise a reconnect without waiting an hour or racing paused
+    /// virtual time against a real socket.
+    async fn rig_with_liveness(
+        ping_interval: Duration,
+        ping_timeout: Duration,
+        event_idle_timeout: Duration,
+    ) -> TestRig {
+        let mut rig = rig().await;
+        let mut state = WsState::with_card_ack_budget(CARD_ACK_BUDGET);
+        state.ping_interval = ping_interval;
+        state.ping_timeout = ping_timeout;
+        state.event_idle_timeout = event_idle_timeout;
+        rig.state = Arc::new(state);
+        rig
+    }
+
     /// Encode a "type: event" frame holding `payload`, the way Feishu sends one.
     fn event_bytes(payload: &[u8]) -> Vec<u8> {
         pbbp2::encode(
@@ -4553,9 +4580,14 @@ mod transport_tests {
     /// resetting the read timeout, but no pong ever answers cola's own ping and
     /// no event arrives. A live connection must be replaced within two ping
     /// intervals; the read timeout alone never fires here.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_connected_socket_whose_pings_go_unanswered_is_replaced() {
-        let rig = rig().await;
+        let rig = rig_with_liveness(
+            Duration::from_millis(10),
+            Duration::from_millis(40),
+            Duration::from_secs(5),
+        )
+        .await;
         let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
         let loop_task = tokio::spawn({
             let sink = Arc::clone(&sink);
@@ -4565,14 +4597,15 @@ mod transport_tests {
         });
 
         let mut first = rig.ws.accept().await;
-        let mut heartbeats = tokio::time::interval(Duration::from_secs(20));
-        let replaced = tokio::time::timeout(Duration::from_secs(300), async {
+        let mut heartbeats = tokio::time::interval(Duration::from_millis(10));
+        let replaced = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 tokio::select! {
                     _ = heartbeats.tick() => {
                         // Server heartbeats arrive, but the server never answers
-                        // the client's ping (outbound is blackholed).
-                        first.send_binary(pbbp2::ping(1)).await;
+                        // the client's ping (outbound is blackholed). The client
+                        // may close the old socket when it replaces it.
+                        let _ = first.try_send_binary(pbbp2::ping(1)).await;
                     }
                     _ = rig.ws.accept() => return,
                 }
@@ -4588,9 +4621,14 @@ mod transport_tests {
 
     /// A healthy idle connection stays connected through the old five-minute
     /// threshold: pongs keep it live and a later event still works.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_ponging_socket_with_five_minutes_of_silence_stays_connected() {
-        let rig = rig().await;
+        let rig = rig_with_liveness(
+            Duration::from_millis(10),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .await;
         let recorder = Arc::new(RecordingSink::default());
         let sink: Arc<dyn EventSink> = recorder.clone();
         let loop_task = tokio::spawn({
@@ -4601,10 +4639,10 @@ mod transport_tests {
         });
 
         let mut socket = rig.ws.accept().await;
-        let silence = tokio::time::timeout(Duration::from_secs(330), async {
+        let silence = tokio::time::timeout(Duration::from_millis(200), async {
             loop {
                 tokio::select! {
-                    ping = socket.next_client_ping(Duration::from_secs(1000)) => {
+                    ping = socket.next_client_ping(Duration::from_secs(1)) => {
                         let bytes = ping.expect("the client keeps sending keepalive pings");
                         let request = Frame::decode(&bytes).expect("client ping decodes");
                         socket.send_binary(pbbp2::pong(&request)).await;
@@ -4624,7 +4662,7 @@ mod transport_tests {
         socket
             .send_binary(event_bytes(&receive_payload("e_after_idle", now_ms())))
             .await;
-        let ack = Frame::decode(&socket.next_binary(Duration::from_secs(120)).await)
+        let ack = Frame::decode(&socket.next_binary(Duration::from_secs(2)).await)
             .expect("event after idle silence ack decodes");
         let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
         assert_eq!(ack_json["code"], 200);
@@ -4636,9 +4674,14 @@ mod transport_tests {
 
     /// The longer event-idle watchdog still replaces a ponging socket whose
     /// event subscription silently stopped delivering.
-    #[tokio::test(start_paused = true)]
-    async fn a_ponging_socket_with_an_hour_of_no_events_is_replaced() {
-        let rig = rig().await;
+    #[tokio::test]
+    async fn a_ponging_socket_with_no_events_is_replaced_after_event_idle_timeout() {
+        let rig = rig_with_liveness(
+            Duration::from_millis(10),
+            Duration::from_millis(200),
+            Duration::from_millis(80),
+        )
+        .await;
         let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::default());
         let loop_task = tokio::spawn({
             let sink = Arc::clone(&sink);
@@ -4648,17 +4691,24 @@ mod transport_tests {
         });
 
         let mut first = rig.ws.accept().await;
+        let (ponged_tx, ponged_rx) = tokio::sync::oneshot::channel();
         let responder = tokio::spawn(async move {
-            while let Some(bytes) = first.next_client_ping(Duration::from_secs(1000)).await {
+            let mut ponged_tx = Some(ponged_tx);
+            while let Some(bytes) = first.next_client_ping(Duration::from_secs(1)).await {
                 let request = Frame::decode(&bytes).expect("client ping decodes");
-                first.send_binary(pbbp2::pong(&request)).await;
+                if first.try_send_binary(pbbp2::pong(&request)).await.is_err() {
+                    break;
+                }
+                if let Some(tx) = ponged_tx.take() {
+                    let _ = tx.send(());
+                }
             }
         });
-        let replaced = tokio::time::timeout(
-            liveness::EVENT_IDLE_TIMEOUT + Duration::from_secs(10),
-            rig.ws.accept(),
-        )
-        .await;
+        tokio::time::timeout(Duration::from_secs(2), ponged_rx)
+            .await
+            .expect("the responder answered a ping")
+            .expect("the responder sent a pong");
+        let replaced = tokio::time::timeout(Duration::from_secs(5), rig.ws.accept()).await;
         assert!(
             replaced.is_ok(),
             "a ponging socket with no events was never replaced"
@@ -5389,7 +5439,11 @@ mod transport_tests {
         });
         let (tx, _rx) = mpsc::channel(1);
         let writer = WsWriter { tx };
-        let mut liveness = ConnectionLiveness::new(tokio::time::Instant::now());
+        let mut liveness = ConnectionLiveness::new(
+            tokio::time::Instant::now(),
+            state.ping_timeout,
+            state.event_idle_timeout,
+        );
         let msg = Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(
             event_bytes(&card_action_payload()).into(),
         ))));

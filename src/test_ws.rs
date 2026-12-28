@@ -62,10 +62,16 @@ pub struct TestWsSocket {
 impl TestWsSocket {
     /// Send one binary frame (a pbbp2 frame, as Feishu would).
     pub async fn send_binary(&mut self, bytes: Vec<u8>) {
-        self.ws
-            .send(Message::Binary(bytes.into()))
-            .await
-            .expect("send ws binary frame");
+        self.try_send_binary(bytes).await.expect("send ws binary frame");
+    }
+
+    /// Send one binary frame, returning the transport error instead of
+    /// panicking when the peer has already reset the connection.
+    pub async fn try_send_binary(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+        self.ws.send(Message::Binary(bytes.into())).await
     }
 
     /// The next binary frame within `timeout`; fails the test on timeout or
