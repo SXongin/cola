@@ -18,6 +18,7 @@ pub(crate) mod mcp;
 pub mod message_pins;
 pub(crate) mod mode;
 pub(crate) mod pending_gate;
+pub(crate) mod platform_context;
 pub mod poll;
 pub mod pollers;
 pub mod question;

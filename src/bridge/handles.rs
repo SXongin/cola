@@ -3003,6 +3003,9 @@ pub(crate) struct TurnHandles {
     /// the pre-flight takes its session's gate before deciding the selection
     /// the prompt will run with.
     pub(crate) session_gates: crate::bridge::session_gates::SessionGates,
+    /// Session ids already sent the Platform Context (issue #1306): process-local
+    /// so a restart re-sends the short block once and no schema changes.
+    pub(crate) context_sent: Arc<Mutex<HashSet<String>>>,
 }
 
 impl TurnHandles {

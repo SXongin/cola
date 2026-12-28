@@ -1130,7 +1130,10 @@ async fn a_feishu_prompt_becomes_a_user_message_and_completes() {
         .filter(|message| message.role == crate::backend::MessageRole::User)
         .collect();
     assert_eq!(user.len(), 1, "one user message for one prompt");
-    assert_eq!(user[0].text(), "please help");
+    assert_eq!(
+        user[0].text(),
+        crate::bridge::platform_context::with_cola_context("please help")
+    );
 }
 
 /// Issue #1442 acceptance: an idle mapped session auto-detaches its

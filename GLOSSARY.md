@@ -12,6 +12,10 @@ _Avoid_: Proxy, middleware, gateway
 A messaging platform integration (e.g. Feishu). Handles message receive, card rendering, and platform-specific UX.
 _Avoid_: Client, frontend, channel
 
+**Platform Context** (`COLA_CONTEXT`):
+The short, fixed block of facts a Session's model needs about the platform its replies render in: it runs inside cola, the user reads a live Feishu card (often on mobile), and how host paths, tool panels, tool-returned files and Markdown images behave there. It is platform-level, identical across **Backends**, and distinct from **Prompt Skills**, user text, and server-side instructions.
+_Avoid_: channel context, system prompt
+
 **Backend**:
 An AI code agent provider (e.g. OpenCode, Codex). Handles session management, prompt execution, and event streaming.
 _Avoid_: Engine, model, provider

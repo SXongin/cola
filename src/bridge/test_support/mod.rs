@@ -10,6 +10,7 @@ pub(crate) use std::sync::Arc;
 
 pub(crate) use crate::bridge::handler::App;
 
+pub(crate) use crate::bridge::platform_context::with_cola_context;
 pub(crate) use crate::bridge::turn::Turn;
 
 pub(crate) use crate::feishu;

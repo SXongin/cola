@@ -166,7 +166,7 @@ async fn continue_on_an_idle_session_submits_the_fixed_prompt_on_a_new_id() {
     let ids = prompt_ids_at(&prompt_ids, 2).await;
     assert_eq!(
         prompt_calls.lock().await.clone(),
-        vec!["hi".to_string(), CONTINUE_PROMPT.to_string()],
+        vec![with_cola_context("hi"), with_cola_context(CONTINUE_PROMPT)],
         "exactly one synthetic Continue prompt after the failed original"
     );
     let first = ids[0].clone().expect("the first prompt carries an id");
@@ -282,7 +282,7 @@ async fn a_supplement_submitted_through_the_route_keeps_continue_current() {
     .await;
     assert_eq!(
         prompt_calls.lock().await.last().cloned(),
-        Some(CONTINUE_PROMPT.to_string()),
+        Some(with_cola_context(CONTINUE_PROMPT)),
         "the continuation was submitted: {:?}",
         prompt_calls.lock().await
     );
@@ -334,7 +334,7 @@ async fn a_lost_contact_card_accepts_continue_after_an_absorbed_supplement() {
     .await;
     assert_eq!(
         prompt_calls.lock().await.get(1).cloned(),
-        Some(CONTINUE_PROMPT.to_string()),
+        Some(with_cola_context(CONTINUE_PROMPT)),
         "LostContact needs no ending fact: {:?}",
         prompt_calls.lock().await
     );
@@ -398,7 +398,7 @@ async fn an_out_of_turn_ending_keeps_continue_current_after_an_absorbed_suppleme
     .await;
     assert_eq!(
         prompt_calls.lock().await.get(1).cloned(),
-        Some(CONTINUE_PROMPT.to_string()),
+        Some(with_cola_context(CONTINUE_PROMPT)),
         "an out-of-turn ending needs no Turn write: {:?}",
         prompt_calls.lock().await
     );
@@ -569,7 +569,7 @@ async fn an_absorbed_supplement_stays_current_across_a_restart() {
     .await;
     assert_eq!(
         prompt_calls.lock().await.last().cloned(),
-        Some(CONTINUE_PROMPT.to_string()),
+        Some(with_cola_context(CONTINUE_PROMPT)),
         "the continuation was submitted after the restart: {:?}",
         prompt_calls.lock().await
     );
@@ -1437,7 +1437,7 @@ async fn continue_without_an_accumulator_still_submits_the_prompt() {
     let ids = prompt_ids_at(&prompt_ids, 2).await;
     assert_eq!(
         prompt_calls.lock().await.clone(),
-        vec!["hi".to_string(), CONTINUE_PROMPT.to_string()],
+        vec![with_cola_context("hi"), with_cola_context(CONTINUE_PROMPT)],
         "the click needs only the button value + the durable mapping"
     );
     let first = ids[0].clone().unwrap();

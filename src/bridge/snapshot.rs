@@ -182,6 +182,13 @@ pub(crate) async fn gather_snapshot(
         if !backend.capabilities().compaction {
             tail.retain(|entry| !matches!(entry, TailEntry::Compaction(_)));
         }
+        for entry in &mut tail {
+            if let TailEntry::Message(message) = entry
+                && message.role == crate::backend::MessageRole::User
+            {
+                message.text = crate::bridge::platform_context::strip_cola_context(&message.text).to_string();
+            }
+        }
         tail
     };
     // The ADR-0059 Waiting fact (#586): the newest user message's Turn is
@@ -439,6 +446,21 @@ mod tests {
     async fn gather_from_typed_backend(mock: MockBackend) -> SnapshotData {
         let backend: Arc<dyn crate::backend::Backend> = Arc::new(mock);
         gather_snapshot(&backend, "ses_adopted", "/work/proj").await
+    }
+
+    /// Issue #1306: the injected Platform Context prefix is stripped from the
+    /// Session Card tail read, leaving the user's exact original text.
+    #[tokio::test]
+    async fn platform_context_prefix_is_stripped_from_the_tail_read() {
+        let injected = crate::bridge::platform_context::with_cola_context("帮我改一下登录");
+        let backend = typed_backend(vec![user("msg_u1", 1_000, &[injected.as_str()])]);
+        let data = gather_from_typed_backend(backend).await;
+        let message = data
+            .tail
+            .first()
+            .and_then(TailEntry::message)
+            .expect("one tail message");
+        assert_eq!(message.text, "帮我改一下登录");
     }
 
     /// Whole-branch re-review #883: a permission whose target a card cannot
