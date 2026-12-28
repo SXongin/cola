@@ -3119,6 +3119,9 @@ async fn client_switch_claim_declaration_timeout_refuses_and_releases_reservatio
     .await;
     seed_two_pendings(&env.app).await;
     let dir = tempfile::tempdir().unwrap();
+    let expected_dir = crate::paths::canonical_or_plain(dir.path())
+        .to_string_lossy()
+        .into_owned();
     let (entered, release) = env.platform.pause("send", "chat_1");
     let topic_app = Arc::clone(&env.app);
     let topic_text = format!("/topic {}", dir.path().display());
@@ -3153,7 +3156,7 @@ async fn client_switch_claim_declaration_timeout_refuses_and_releases_reservatio
     assert!(
         pending
             .iter()
-            .any(|entry| entry["directory"].as_str() == dir.path().to_str()),
+            .any(|entry| entry["directory"].as_str() == Some(expected_dir.as_str())),
         "the in-flight topic later persisted its pending: {pending:?}"
     );
     assert_eq!(std::fs::read_to_string(&env.config_path).unwrap(), content);
@@ -3176,6 +3179,9 @@ async fn confirm_click_declaration_timeout_patches_explicit_refusal() {
     .await;
     seed_two_pendings(&env.app).await;
     let dir = tempfile::tempdir().unwrap();
+    let expected_dir = crate::paths::canonical_or_plain(dir.path())
+        .to_string_lossy()
+        .into_owned();
     let (entered, release) = env.platform.pause("send", "chat_1");
     let topic_app = Arc::clone(&env.app);
     let topic_text = format!("/topic {}", dir.path().display());
@@ -3227,7 +3233,7 @@ async fn confirm_click_declaration_timeout_patches_explicit_refusal() {
     assert!(
         pending
             .iter()
-            .any(|entry| entry["directory"].as_str() == dir.path().to_str()),
+            .any(|entry| entry["directory"].as_str() == Some(expected_dir.as_str())),
         "the in-flight topic later persisted its pending: {pending:?}"
     );
     assert_eq!(restart.calls(), 0);

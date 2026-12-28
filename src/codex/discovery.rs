@@ -2568,8 +2568,7 @@ mod tests {
             ..environment
         };
         let stale_package = environment.package_binary();
-        std::fs::create_dir_all(stale_package.parent().expect("package dir")).expect("package dir");
-        std::fs::write(&stale_package, b"not executable").expect("stale package file");
+        std::fs::create_dir_all(&stale_package).expect("non-file stale package path");
         assert_eq!(managed_binary(&environment, None), bundled);
     }
 
@@ -5240,7 +5239,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             command: Option<&Path>,
             node_env: CacheNodeEnv<'_>,
         ) -> (PathBuf, PathBuf) {
-            let runtime = home.join("desktop-runtime/cua_node");
+            let runtime = home.join("desktop-runtime").join("cua_node");
             write(&runtime.join("bin/node_repl.exe"), "fixture");
             write(&runtime.join("bin/node.exe"), "fixture");
             write(
@@ -5383,8 +5382,9 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             write(&foreign, "fixture");
             set_cache_cli_path(&cache_entry, &foreign);
             let (location, _package_runtime, bundle) = package(root.path());
-            let plugin_template =
-                location.join("app/resources/plugins/openai-bundled/plugins/unified-computer-use");
+            let plugin_template = location
+                .join("app/resources")
+                .join("plugins/openai-bundled/plugins/unified-computer-use");
             std::fs::remove_file(plugin_template.join("plugin.json")).expect("remove metadata");
             let desktop = DesktopInstallation {
                 installed: true,
@@ -5617,7 +5617,14 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             );
             assert_eq!(
                 plan.env.get("NODE_REPL_NODE_PATH").map(String::as_str),
-                Some(runtime.join("bin/node.exe").display().to_string().as_str())
+                Some(
+                    runtime
+                        .join("bin")
+                        .join("node.exe")
+                        .display()
+                        .to_string()
+                        .as_str()
+                )
             );
         }
 
@@ -5625,7 +5632,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
         fn computer_use_discovery_accepts_root_cache_node_layout() {
             let root = tempfile::tempdir().expect("tempdir");
             let home = root.path().join("home");
-            let runtime = home.join("desktop-runtime/cua_node");
+            let runtime = home.join("desktop-runtime").join("cua_node");
             let root_node = runtime.join("node.exe");
             let (_runtime, _cache_entry) = cache_entry(&home, None, CacheNodeEnv::Set(&root_node));
             std::fs::remove_file(runtime.join("bin/node.exe")).expect("remove bin node");
@@ -5646,7 +5653,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let root = tempfile::tempdir().expect("tempdir");
             let home = root.path().join("home");
             let (runtime, _cache_entry) = cache(&home);
-            let expected = runtime.join("bin/node.exe");
+            let expected = runtime.join("bin").join("node.exe");
             std::fs::remove_file(&expected).expect("remove runtime node");
             let desktop = DesktopInstallation::default();
 
@@ -5754,8 +5761,9 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let root = tempfile::tempdir().expect("tempdir");
             let home = root.path().join("home");
             let (location, _runtime, bundle) = package(root.path());
-            let plugin_template =
-                location.join("app/resources/plugins/openai-bundled/plugins/unified-computer-use");
+            let plugin_template = location
+                .join("app/resources")
+                .join("plugins/openai-bundled/plugins/unified-computer-use");
             std::fs::remove_dir_all(&plugin_template).expect("remove plugin template");
             let desktop = desktop(location, &bundle);
 
@@ -5779,8 +5787,9 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let root = tempfile::tempdir().expect("tempdir");
             let home = root.path().join("home");
             let (location, _runtime, bundle) = package(root.path());
-            let plugin_template =
-                location.join("app/resources/plugins/openai-bundled/plugins/unified-computer-use");
+            let plugin_template = location
+                .join("app/resources")
+                .join("plugins/openai-bundled/plugins/unified-computer-use");
             std::fs::remove_file(plugin_template.join("plugin.json")).expect("remove metadata");
             let desktop = desktop(location, &bundle);
 
@@ -5805,8 +5814,9 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let home = root.path().join("home");
             let (runtime, cache_entry) = cache(&home);
             let (location, _package_runtime, bundle) = package(root.path());
-            let plugin_template =
-                location.join("app/resources/plugins/openai-bundled/plugins/unified-computer-use");
+            let plugin_template = location
+                .join("app/resources")
+                .join("plugins/openai-bundled/plugins/unified-computer-use");
             std::fs::remove_file(plugin_template.join("plugin.json")).expect("remove metadata");
             let desktop = desktop(location, &bundle);
 
@@ -5825,10 +5835,10 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let root = tempfile::tempdir().expect("tempdir");
             let home = root.path().join("home");
             let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
-            let bundle = location.join("app/resources/codex.exe");
+            let bundle = location.join("app/resources").join("codex.exe");
             write(&bundle, "fixture");
             let desktop = desktop(location.clone(), &bundle);
-            let expected = location.join("app/resources/cua_node");
+            let expected = location.join("app/resources").join("cua_node");
 
             let ProviderDiscovery::Unavailable(error) =
                 discover(ComputerUsePlatform::Windows, &home, &desktop)
@@ -5847,10 +5857,10 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let root = tempfile::tempdir().expect("tempdir");
             let home = root.path().join("home");
             let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
-            let runtime = location.join("app/resources/cua_node");
+            let runtime = location.join("app/resources").join("cua_node");
             write(&runtime.join("bin/node_repl.exe"), "fixture");
             write(&runtime.join("bin/node.exe"), "fixture");
-            let bundle = location.join("app/resources/codex.exe");
+            let bundle = location.join("app/resources").join("codex.exe");
             let desktop = desktop(location, &bundle);
 
             let ProviderDiscovery::Unavailable(error) =
@@ -5870,9 +5880,9 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let root = tempfile::tempdir().expect("tempdir");
             let home = root.path().join("home");
             let location = root.path().join("WindowsApps/OpenAI.Codex_26.1215.5372.0");
-            let runtime = location.join("app/resources/cua_node");
+            let runtime = location.join("app/resources").join("cua_node");
             std::fs::create_dir_all(runtime.join("bin")).expect("runtime dir");
-            let bundle = location.join("app/resources/codex.exe");
+            let bundle = location.join("app/resources").join("codex.exe");
             write(&bundle, "fixture");
             let desktop = desktop(location, &bundle);
             let expected = runtime.join("bin/node_repl.exe");
@@ -5912,7 +5922,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let node_repl = runtime.join("bin/node_repl.exe");
             let node = runtime.join("bin/node.exe");
             let node_text = node.display().to_string();
-            let module_dir_text = runtime.join("bin/node_modules").display().to_string();
+            let module_dir_text = runtime.join("bin").join("node_modules").display().to_string();
             let home_text = home.display().to_string();
             let bundle_text = bundle.display().to_string();
             assert_eq!(plan.command, node_repl.display().to_string());
@@ -6089,7 +6099,7 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
             let provider = available(discover(ComputerUsePlatform::Windows, &home, &desktop));
 
             let plan = build_plan(&provider, &home);
-            let module_dir_text = runtime.join("bin/node_modules").display().to_string();
+            let module_dir_text = runtime.join("bin").join("node_modules").display().to_string();
             let bundle_text = bundle.display().to_string();
             assert_eq!(plan.instructions, InstructionSource::DesktopCache);
             assert_eq!(

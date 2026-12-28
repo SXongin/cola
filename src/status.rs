@@ -4515,7 +4515,11 @@ default_client = "ada"
         let home = tempfile::tempdir().unwrap();
         let plugin = home
             .path()
-            .join("plugins/cache/openai-bundled/unified-computer-use/1.0.0");
+            .join("plugins")
+            .join("cache")
+            .join("openai-bundled")
+            .join("unified-computer-use")
+            .join("1.0.0");
         std::fs::create_dir_all(&plugin).unwrap();
         let path = plugin.join(".mcp.json");
         std::fs::write(&path, "{").unwrap();
