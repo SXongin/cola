@@ -38,6 +38,7 @@ pub(crate) mod model_provider;
 pub(crate) mod paths;
 pub(crate) mod pending;
 pub(crate) mod permission;
+pub(crate) mod platform_context;
 pub(crate) mod prompt_render;
 pub(crate) mod question;
 pub(crate) mod reap;

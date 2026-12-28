@@ -466,7 +466,7 @@ async fn pending_topic_plain_reply_skips_own_root_and_seed_injection() {
 
     send_command(&app, &format!("/topic {}", proj_dir), "msg_topic").await;
 
-    for pid in ["msg_sent", "msg_topic_reply"] {
+    for (i, pid) in ["msg_sent", "msg_topic_reply"].into_iter().enumerate() {
         prompt_calls.lock().await.clear();
         app.handle_message(crate::bridge::IncomingMessage {
             message_id: format!("msg_{pid}"),
@@ -484,7 +484,11 @@ async fn pending_topic_plain_reply_skips_own_root_and_seed_injection() {
         .await;
         assert_eq!(
             *prompt_calls.lock().await,
-            vec!["普通回复".to_string()],
+            vec![if i == 0 {
+                with_cola_context("普通回复")
+            } else {
+                "普通回复".to_string()
+            }],
             "parent {pid} is the pending topic's own creation message — must not be injected"
         );
     }
@@ -706,7 +710,7 @@ async fn topic_command_created_topic_routes_messages_to_its_session() {
 
     // It must reuse the topic session (ses_topic), not create a new one.
     let calls = prompt_calls.lock().await.clone();
-    assert_eq!(calls, vec!["帮我看看这个目录".to_string()]);
+    assert_eq!(calls, vec![with_cola_context("帮我看看这个目录")]);
     let store = app.sessions.lock().await;
     let topic_key = crate::config::ThreadKey::new("chat_1".into(), "omt_created_topic".into());
     assert_eq!(
@@ -2346,7 +2350,7 @@ async fn topic_plain_reply_skips_own_root_and_seed_injection() {
     )
     .await;
 
-    for pid in ["om_root_cmd", "om_seed"] {
+    for (i, pid) in ["om_root_cmd", "om_seed"].into_iter().enumerate() {
         prompt_calls.lock().await.clear();
         app.handle_message(crate::bridge::IncomingMessage {
             message_id: format!("msg_{pid}"),
@@ -2364,7 +2368,11 @@ async fn topic_plain_reply_skips_own_root_and_seed_injection() {
         .await;
         assert_eq!(
             *prompt_calls.lock().await,
-            vec!["普通回复".to_string()],
+            vec![if i == 0 {
+                with_cola_context("普通回复")
+            } else {
+                "普通回复".to_string()
+            }],
             "parent {pid} is the topic's own creation message — must not be injected"
         );
     }
@@ -2444,7 +2452,9 @@ async fn forget_drops_the_topic_anchors_so_the_root_injects_again() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec!["[引用消息]:\n📌 已创建会话 `api-refactor`\n\n普通回复".to_string()],
+        vec![with_cola_context(
+            "[引用消息]:\n📌 已创建会话 `api-refactor`\n\n普通回复"
+        )],
         "after an unbind the anchors are gone, so the root injects (ADR-0023 amendment)"
     );
     let active = app
@@ -2518,7 +2528,7 @@ async fn topic_explicit_quote_of_real_message_still_injects() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec!["[引用消息]:\n真正的上下文\n\n继续".to_string()]
+        vec![with_cola_context("[引用消息]:\n真正的上下文\n\n继续")]
     );
 }
 
@@ -2582,7 +2592,7 @@ async fn manual_topic_plain_reply_injects_user_root() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec!["[引用消息]:\n用户的主题消息\n\n继续".to_string()]
+        vec![with_cola_context("[引用消息]:\n用户的主题消息\n\n继续")]
     );
 }
 

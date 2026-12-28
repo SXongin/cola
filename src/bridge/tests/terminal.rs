@@ -860,7 +860,7 @@ async fn bang_alone_bang_space_and_a_mid_message_bang_stay_prose() {
     assert_eq!(
         *prompts.lock().await,
         vec![
-            "!".to_string(),
+            with_cola_context("!"),
             "!   ".to_string(),
             "hello !ls".to_string(),
             "ls ! la".to_string(),
@@ -993,7 +993,7 @@ async fn an_unrelated_slash_command_still_forwards_to_the_model() {
 
     assert_eq!(
         *prompts.lock().await,
-        vec!["/please-read".to_string()],
+        vec![with_cola_context("/please-read")],
         "an unknown `/` command is forwarded verbatim"
     );
     assert!(

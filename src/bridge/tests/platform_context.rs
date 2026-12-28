@@ -1,0 +1,170 @@
+//! The Platform Context (issue #1306): one fixed prefix on a Session's first
+//! successful `Backend::prompt`, never on a steer, retry-safe, and stripped
+//! from the Session Card's user tail.
+
+use crate::bridge::platform_context::{COLA_CONTEXT, strip_cola_context, with_cola_context};
+use crate::bridge::test_support::*;
+use crate::bridge::turn::Turn;
+use crate::config::ThreadKey;
+use crate::feishu::card::CardState;
+
+#[test]
+fn constant_is_bounded_and_leaks_no_internal_ids() {
+    assert!(
+        COLA_CONTEXT.chars().count() <= 500,
+        "COLA_CONTEXT is {} chars, over the 500-char cap",
+        COLA_CONTEXT.chars().count()
+    );
+    for token in ["ou_", "oc_", "ses_", "msg_"] {
+        assert!(
+            !COLA_CONTEXT.contains(token),
+            "COLA_CONTEXT must not contain internal id token `{token}`"
+        );
+    }
+    assert!(COLA_CONTEXT.is_ascii(), "the context is written in English");
+    assert!(COLA_CONTEXT.contains("Markdown images"));
+    assert!(COLA_CONTEXT.contains("Feishu"));
+}
+
+#[test]
+fn prefix_round_trips_to_the_users_text() {
+    let user = "帮我看下这个报错";
+    let sent = with_cola_context(user);
+    assert!(sent.starts_with(COLA_CONTEXT));
+    assert_eq!(strip_cola_context(&sent), user);
+    assert_eq!(strip_cola_context(user), user);
+    assert_eq!(strip_cola_context(COLA_CONTEXT), COLA_CONTEXT);
+}
+
+/// The scripted Turn context under test, with its own `msg_cola_` id.
+fn prompt_ctx(session_id: &str, text: &str, cola_message_id: &str) -> crate::bridge::turn::PromptContext {
+    crate::bridge::turn::PromptContext {
+        session_id: session_id.into(),
+        thread_key: ThreadKey::new("chat_1".into(), "chat_1".into()),
+        text: text.into(),
+        message_id: "msg_1".into(),
+        subtitle: "p2p".into(),
+        is_recovery: false,
+        expected_anchor: None,
+        requester_open_id: None,
+        is_group: false,
+        cola_message_id: Some(cola_message_id.into()),
+        files: Vec::new(),
+        skills: Vec::new(),
+        skill_display: crate::feishu::card::skill::SkillDisplay::default(),
+        advisory_live: false,
+    }
+}
+
+/// First successful prompt of a Session carries the exact prefix; the next
+/// prompt of that Session does not.
+#[tokio::test]
+async fn first_prompt_carries_platform_context_and_later_prompts_do_not() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    let prompt_calls = backend.prompt_calls.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+
+    Turn::run(
+        &app.turn_handles(),
+        prompt_ctx("ses_test", "第一条", "msg_cola_1"),
+    )
+    .await
+    .unwrap();
+    Turn::run(
+        &app.turn_handles(),
+        prompt_ctx("ses_test", "第二条", "msg_cola_2"),
+    )
+    .await
+    .unwrap();
+
+    let calls = prompt_calls.lock().await.clone();
+    assert_eq!(calls.len(), 2, "both prompts reached the Backend: {calls:?}");
+    assert_eq!(calls[0], with_cola_context("第一条"));
+    assert_eq!(
+        calls[1], "第二条",
+        "the second prompt carries no Platform Context"
+    );
+    assert!(!calls[1].contains(COLA_CONTEXT));
+}
+
+/// A failed first submit does not consume the context: the retry carries
+/// exactly one copy, not zero and not two.
+#[tokio::test]
+async fn failed_first_prompt_retries_the_context_once() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.fail_prompts(1, "provider 503");
+    let prompt_calls = backend.prompt_calls.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+
+    let _ = Turn::run(
+        &app.turn_handles(),
+        prompt_ctx("ses_test", "重试我", "msg_cola_1"),
+    )
+    .await;
+    Turn::run(
+        &app.turn_handles(),
+        prompt_ctx("ses_test", "重试我", "msg_cola_2"),
+    )
+    .await
+    .unwrap();
+
+    let calls = prompt_calls.lock().await.clone();
+    assert_eq!(
+        calls.len(),
+        2,
+        "the failed submit and its retry both reached the Backend: {calls:?}"
+    );
+    assert_eq!(calls[0], with_cola_context("重试我"));
+    assert_eq!(calls[1], with_cola_context("重试我"));
+    assert_eq!(
+        calls[1].matches(COLA_CONTEXT).count(),
+        1,
+        "the retry must carry exactly one copy of the context"
+    );
+}
+
+/// A Supplement (steer) is not a Turn submit: its text reaches the Backend
+/// without the Platform Context.
+#[tokio::test]
+async fn steer_text_carries_no_platform_context() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = MockBackend::new(realistic_parts());
+    let prompt_calls = backend.prompt_calls.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+
+    let cards = app.cards_handle();
+    Turn::seed_card(&cards, "ses_test", Some("om_live")).await;
+    Turn::set_card_state(&cards, "ses_test", CardState::Streaming).await;
+    Turn::push_text(&cards, "ses_test", "第一段进度。").await;
+    Turn::set_reply_target(&cards, "ses_test", "msg_1").await;
+    app.inflight.lock().await.insert("ses_test".to_string());
+
+    app.handle_message(incoming(
+        "msg_sup".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "补充一下".into(),
+        None,
+    ))
+    .await;
+
+    let calls = wait_for("the supplement steer reaches the Backend", || async {
+        let calls = prompt_calls.lock().await.clone();
+        (!calls.is_empty()).then_some(calls)
+    })
+    .await;
+    assert_eq!(calls, vec!["补充一下".to_string()]);
+    assert!(!calls[0].contains(COLA_CONTEXT));
+}

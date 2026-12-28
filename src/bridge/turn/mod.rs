@@ -88,9 +88,9 @@ use crate::backend::{
 };
 use crate::bridge::chain::{ChainRecord, DeliveredCompaction, EndingKey, RenderedCursor};
 use crate::bridge::handles::{CardsHandle, NoticeRules, RequestsHandle, SessionsHandle, TurnHandles};
-use crate::bridge::span;
 use crate::bridge::turn::probe::WorkContextProbe;
 use crate::bridge::turn::state::{EndingWrite, StreamAccumulator};
+use crate::bridge::{platform_context as context, span};
 use crate::config::ThreadKey;
 use crate::feishu::card::skill::SkillDisplay;
 
@@ -1109,7 +1109,7 @@ impl Turn {
             .backend
             .prompt(
                 &self.session_id,
-                &self.text,
+                &context::prompt_text_for(handles, &self.session_id, &self.text).await,
                 &self.files,
                 &self.skills,
                 if next_turn_pending { None } else { model.as_ref() },
@@ -1132,7 +1132,7 @@ impl Turn {
         // drain observes the submitted run from here on (ADR-0056, ADR-0043).
         // A rejected submit is recorded so the drain does not wait out its
         // bound for a run that was never scheduled.
-        self.submit_failed = prompt_resp.is_err();
+        self.submit_failed = context::finish_prompt(handles, &self.session_id, &prompt_resp).await;
         prompt_resp
     }
 

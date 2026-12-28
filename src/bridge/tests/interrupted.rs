@@ -167,7 +167,7 @@ async fn continue_on_an_interrupted_card_submits_the_fixed_prompt() {
     .await;
     assert_eq!(
         calls,
-        vec!["跑一下 CI".to_string(), CONTINUE_PROMPT.to_string()],
+        vec![with_cola_context("跑一下 CI"), CONTINUE_PROMPT.to_string()],
         "one synthetic Continue prompt follows the original, never a re-ask"
     );
     let ids = prompt_ids.lock().await.clone();

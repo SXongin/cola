@@ -236,7 +236,7 @@ async fn skill_command_resolves_the_canonical_entry_and_keeps_the_message_text()
 
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["/skill implement-spec 644".to_string()],
+        vec![with_cola_context("/skill implement-spec 644")],
         "the whole original message text is the prompt"
     );
     assert_eq!(
@@ -260,7 +260,7 @@ async fn repeated_skill_tokens_load_every_skill_in_order() {
     let text = "/skill implement-spec /skill foreman 644";
     fx.send(text).await;
 
-    assert_eq!(*fx.prompt_calls.lock().await, vec![text.to_string()]);
+    assert_eq!(*fx.prompt_calls.lock().await, vec![with_cola_context(text)]);
     assert_eq!(
         *fx.prompt_skills.lock().await,
         vec![vec![resolved("implement-spec"), resolved("foreman")]]
@@ -462,7 +462,10 @@ async fn bare_skill_id_with_no_text_is_accepted() {
 
     fx.send("/skill foreman").await;
 
-    assert_eq!(*fx.prompt_calls.lock().await, vec!["/skill foreman".to_string()]);
+    assert_eq!(
+        *fx.prompt_calls.lock().await,
+        vec![with_cola_context("/skill foreman")]
+    );
     assert_eq!(*fx.prompt_skills.lock().await, vec![vec![resolved("foreman")]]);
 }
 
@@ -477,7 +480,7 @@ async fn hash_skill_token_loads_the_skill_and_keeps_the_message_text() {
 
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["#implement-spec 644".to_string()],
+        vec![with_cola_context("#implement-spec 644")],
         "the whole original message text is the prompt"
     );
     assert_eq!(
@@ -499,7 +502,7 @@ async fn two_hash_tokens_load_both_skills() {
     let text = "#implement-spec #foreman 644";
     fx.send(text).await;
 
-    assert_eq!(*fx.prompt_calls.lock().await, vec![text.to_string()]);
+    assert_eq!(*fx.prompt_calls.lock().await, vec![with_cola_context(text)]);
     assert_eq!(
         *fx.prompt_skills.lock().await,
         vec![vec![resolved("implement-spec"), resolved("foreman")]]
@@ -522,7 +525,7 @@ async fn a_hash_token_with_trailing_punctuation_still_loads() {
 
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["see #implement-spec, then 644".to_string()]
+        vec![with_cola_context("see #implement-spec, then 644")]
     );
     assert_eq!(
         *fx.prompt_skills.lock().await,
@@ -542,7 +545,7 @@ async fn an_unresolved_hash_token_is_a_plain_prompt() {
 
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["#no-such-skill 644".to_string()],
+        vec![with_cola_context("#no-such-skill 644")],
         "the message still reaches the model verbatim"
     );
     assert_eq!(
@@ -578,7 +581,7 @@ async fn a_hash_token_resolves_case_insensitively() {
 
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["#Implement-Spec 644".to_string()],
+        vec![with_cola_context("#Implement-Spec 644")],
         "the message keeps the typed casing"
     );
     assert_eq!(
@@ -600,7 +603,7 @@ async fn a_partly_unknown_hash_dispatch_names_the_unknown_id() {
 
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["#implement-spec #no-such-skill 644".to_string()]
+        vec![with_cola_context("#implement-spec #no-such-skill 644")]
     );
     assert_eq!(
         *fx.prompt_skills.lock().await,
@@ -633,7 +636,7 @@ async fn a_hash_inside_a_word_is_not_a_skill_token() {
 
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["C#caveman and ##foreman".to_string()]
+        vec![with_cola_context("C#caveman and ##foreman")]
     );
     assert_eq!(
         fx.list_skills_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -689,7 +692,7 @@ async fn a_case_insensitive_match_must_be_unambiguous() {
     fx.send("#FOO 644").await;
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["#Foo #foo 644".to_string(), "#FOO 644".to_string()]
+        vec![with_cola_context("#Foo #foo 644"), "#FOO 644".to_string()]
     );
     assert_eq!(
         *fx.prompt_skills.lock().await,
@@ -721,7 +724,7 @@ async fn prose_hash_tokens_never_read_the_skill_list() {
 
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["fix #644 and # 标题".to_string()]
+        vec![with_cola_context("fix #644 and # 标题")]
     );
     assert_eq!(
         fx.list_skills_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -894,7 +897,7 @@ async fn a_picker_row_tap_submits_the_skill_command() {
     wait_for(&fx.prompt_calls, 1).await;
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["#implement-spec".to_string()],
+        vec![with_cola_context("#implement-spec")],
         "a row sends `#<id>` with no text"
     );
     assert_eq!(
@@ -930,7 +933,7 @@ async fn a_partly_unknown_dispatch_submits_the_resolved_skills() {
     let text = "/skill implement-spec /skill nope 644";
     fx.send(text).await;
 
-    assert_eq!(*fx.prompt_calls.lock().await, vec![text.to_string()]);
+    assert_eq!(*fx.prompt_calls.lock().await, vec![with_cola_context(text)]);
     assert_eq!(
         *fx.prompt_skills.lock().await,
         vec![vec![resolved("implement-spec")]],
@@ -1075,7 +1078,7 @@ async fn an_ordinary_message_carries_no_skills() {
 
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["解释一下 /skill 这个命令".to_string()]
+        vec![with_cola_context("解释一下 /skill 这个命令")]
     );
     assert_eq!(*fx.prompt_skills.lock().await, vec![Vec::<PromptSkill>::new()]);
 }
@@ -1111,7 +1114,7 @@ async fn a_picker_row_with_a_whitespace_id_still_loads() {
     wait_for(&fx.prompt_calls, 1).await;
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["#Implement Spec".to_string()],
+        vec![with_cola_context("#Implement Spec")],
         "the whitespace id reaches the prompt intact"
     );
     assert_eq!(
@@ -1298,7 +1301,7 @@ async fn a_skill_search_from_the_name_only_fallback_still_loads_a_skill() {
     wait_for(&fx.prompt_calls, 1).await;
     assert_eq!(
         *fx.prompt_calls.lock().await,
-        vec!["#skill-3".to_string()],
+        vec![with_cola_context("#skill-3")],
         "a row tapped after a fallback search still loads its skill"
     );
 }
@@ -1385,7 +1388,10 @@ async fn the_skill_row_click_pins_its_payload_keys_and_exact_result() {
 
     // The spawned submission is the row's payload, re-entering the typed path.
     wait_for(&fx.prompt_calls, 1).await;
-    assert_eq!(*fx.prompt_calls.lock().await, vec!["#implement-spec".to_string()]);
+    assert_eq!(
+        *fx.prompt_calls.lock().await,
+        vec![with_cola_context("#implement-spec")]
+    );
 }
 
 /// The picker's page and search buttons carry exactly their routing keys; both

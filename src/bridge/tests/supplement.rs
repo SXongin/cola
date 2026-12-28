@@ -293,7 +293,7 @@ async fn a_stale_live_read_with_no_owned_chain_starts_a_turn_with_the_merge_line
                 .lock()
                 .await
                 .iter()
-                .any(|text| text == "补充一下，改用方案 B"),
+                .any(|text| text == &with_cola_context("补充一下，改用方案 B")),
             "seed_terminal_card={seed_terminal_card}: the message must ride a new Turn's prompt: {:?}",
             backend.prompt_calls.lock().await
         );
@@ -398,7 +398,7 @@ async fn a_non_live_advisory_read_starts_a_turn_with_an_ordinary_card() {
                 .lock()
                 .await
                 .iter()
-                .any(|text| text == "普通提问"),
+                .any(|text| text == &with_cola_context("普通提问")),
             "unreadable={unreadable}: the message must still run: {:?}",
             backend.prompt_calls.lock().await
         );
@@ -2349,7 +2349,7 @@ async fn a_typed_steer_refusal_starts_the_turn_that_renders_the_message() {
     // nothing and the Turn submitted it once.
     assert_eq!(
         backend.prompt_calls.lock().await.clone(),
-        vec!["编译到本地的 release 目标了吗？".to_string()],
+        vec![with_cola_context("编译到本地的 release 目标了吗？")],
         "the message is submitted exactly once"
     );
     // The Turn's card carried the answer, and nothing claimed an unconfirmed
@@ -2422,7 +2422,7 @@ async fn a_retiring_renderer_with_a_terminal_card_still_starts_the_turn() {
     );
     assert_eq!(
         backend.prompt_calls.lock().await.clone(),
-        vec!["新问题".to_string()],
+        vec![with_cola_context("新问题")],
         "submitted exactly once"
     );
     assert!(
@@ -2484,7 +2484,7 @@ async fn a_refusal_asks_a_lease_to_yield_and_then_submits() {
 
     assert_eq!(
         backend.prompt_calls.lock().await.clone(),
-        vec!["补充一下".to_string()],
+        vec![with_cola_context("补充一下")],
         "the message is submitted exactly once when the lease yields"
     );
     assert!(
