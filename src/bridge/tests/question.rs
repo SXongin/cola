@@ -1437,6 +1437,98 @@ async fn a_surfaced_question_drains_the_explanation_before_it() {
     );
 }
 
+/// Issue #1569: the surfacing drain renders a question's explanation into a
+/// yielded card without taking ownership of it — the card keeps `Waiting` so
+/// Session Sync's Wake step can resume it after the answer. The ordinary
+/// render path's `mark_streaming` must not turn it into a render-owned card
+/// with no render loop behind it.
+#[tokio::test]
+async fn a_surfaced_question_on_a_yielded_card_keeps_it_waiting() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.ask_questions(vec![crate::backend::types::QuestionRequest {
+        id: "que_yielded".into(),
+        session_id: "ses_test".into(),
+        questions: vec![crate::backend::types::QuestionInfo {
+            question: "选目录".into(),
+            header: "目录".into(),
+            options: vec![crate::backend::types::QuestionOption {
+                label: "/a".into(),
+                description: String::new(),
+                ..Default::default()
+            }],
+            kind: crate::backend::types::FormFieldKind::String,
+            custom: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }]);
+    mock.given_transcript(
+        "ses_test",
+        vec![crate::backend::SessionTranscript::new(vec![
+            typed_message(
+                "msg_anchor_1000",
+                crate::backend::MessageRole::User,
+                Some(1_000),
+                vec![text_part("帮我看看")],
+            ),
+            typed_message(
+                "msg_a",
+                crate::backend::MessageRole::Assistant,
+                Some(1_100),
+                vec![
+                    text_part("先解释一下再问。"),
+                    crate::backend::Part::Tool(crate::backend::ToolCall {
+                        identity: crate::backend::ToolIdentity {
+                            name: "question".into(),
+                            call_id: "call_q".into(),
+                        },
+                        status: crate::backend::ToolStatus::Running,
+                        started_at: Some(1_200),
+                        input: Some(serde_json::json!({ "questions": [] })),
+                        metadata: None,
+                        output: Default::default(),
+                        ..crate::backend::ToolCall::default()
+                    }),
+                ],
+            ),
+        ])],
+    );
+    let backend = Arc::new(mock);
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
+    seed_live_card(&app, "ses_test", "om_live").await;
+    let cards = app.cards_handle();
+    Turn::set_turn_anchor(&cards, "ses_test", &turn_anchor(1_000)).await;
+    Turn::set_card_state(&cards, "ses_test", crate::feishu::card::CardState::Waiting).await;
+
+    tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.question
+                .poll_interval_ms
+                .store(50, std::sync::atomic::Ordering::Relaxed);
+            let _ = app.question.poll_loop(&app.flow_handles()).await;
+        }
+    });
+    wait_for_first_poll_pass(&app.question.poll_passes, "the request sweep").await;
+
+    let card = final_card(&platform).await;
+    let text = card_text(&card);
+    assert!(
+        text.contains("先解释一下再问。"),
+        "the explanation must be on the card: {text}"
+    );
+    assert!(text.contains("选目录"), "the question must be surfaced: {text}");
+    assert_eq!(
+        Turn::card_state(&cards, "ses_test").await,
+        Some(crate::feishu::card::CardState::Waiting),
+        "the drain must leave the yielded card waiting, not render-owned"
+    );
+}
+
 /// Issue #1023's bounded read: a failed transcript read changes nothing — the
 /// request still surfaces, exactly as before the drain existed.
 #[tokio::test]
