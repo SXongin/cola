@@ -3610,6 +3610,7 @@ mod tests {
 
     fn body_message(role: MessageRole, created_ms: i64, text: &str) -> TailEntry {
         TailEntry::Message(TailMessage {
+            id: format!("msg_{created_ms}").into(),
             role,
             created_ms,
             text: text.into(),
@@ -3643,6 +3644,7 @@ mod tests {
         files: Vec<crate::backend::FileContent>,
     ) -> TailEntry {
         TailEntry::Message(TailMessage {
+            id: format!("msg_{created_ms}").into(),
             role,
             created_ms,
             text: text.into(),
@@ -3717,6 +3719,7 @@ mod tests {
     #[test]
     fn tail_preview_keeps_a_text_bearing_entry_text() {
         let text_bearing = TailMessage {
+            id: "msg_text".into(),
             role: MessageRole::User,
             created_ms: 1_000,
             text: "看看这个".into(),
@@ -3725,6 +3728,7 @@ mod tests {
         assert_eq!(tail_preview(&text_bearing), ("👤", "看看这个".to_string()));
 
         let files_only = TailMessage {
+            id: "msg_files".into(),
             role: MessageRole::User,
             created_ms: 2_000,
             text: String::new(),

@@ -94,8 +94,17 @@ impl SnapshotData {
 /// `(session_id, directory)` — status, adopt-time pendings for THIS session,
 /// and the Session Transcript's newest user + tail — from server reads alone.
 /// Best-effort per source.
+pub(crate) async fn gather_snapshot_for(
+    handles: &SnapshotHandles,
+    session_id: &str,
+    directory: &str,
+) -> SnapshotData {
+    gather_snapshot(&handles.backend, &handles.platform_context, session_id, directory).await
+}
+
 pub(crate) async fn gather_snapshot(
     backend: &Arc<dyn crate::backend::Backend>,
+    platform_context: &crate::bridge::platform_context::DeliveredHandle,
     session_id: &str,
     directory: &str,
 ) -> SnapshotData {
@@ -185,6 +194,10 @@ pub(crate) async fn gather_snapshot(
         for entry in &mut tail {
             if let TailEntry::Message(message) = entry
                 && message.role == crate::backend::MessageRole::User
+                && crate::bridge::platform_context::message_was_injected(
+                    platform_context,
+                    message.id.as_str(),
+                )
             {
                 message.text = crate::bridge::platform_context::strip_cola_context(&message.text).to_string();
             }
@@ -338,7 +351,13 @@ pub(crate) async fn adoption_line(
         // guessed).
         let read = crate::bridge::bounded_call("adoption read", handles.read_timeout_ms, async {
             Ok::<_, crate::error::BridgeError>(
-                gather_snapshot(&handles.backend, &info.id, &info.directory).await,
+                gather_snapshot(
+                    &handles.backend,
+                    &handles.platform_context,
+                    &info.id,
+                    &info.directory,
+                )
+                .await,
             )
         })
         .await;
@@ -445,22 +464,32 @@ mod tests {
 
     async fn gather_from_typed_backend(mock: MockBackend) -> SnapshotData {
         let backend: Arc<dyn crate::backend::Backend> = Arc::new(mock);
-        gather_snapshot(&backend, "ses_adopted", "/work/proj").await
+        let platform_context = crate::bridge::platform_context::delivered_handle();
+        gather_snapshot(&backend, &platform_context, "ses_adopted", "/work/proj").await
     }
 
     /// Issue #1306: the injected Platform Context prefix is stripped from the
-    /// Session Card tail read, leaving the user's exact original text.
+    /// Session Card tail read only for a message that was actually injected; a
+    /// user-authored message with the same leading text stays verbatim.
     #[tokio::test]
-    async fn platform_context_prefix_is_stripped_from_the_tail_read() {
+    async fn platform_context_prefix_is_stripped_only_for_injected_messages() {
         let injected = crate::bridge::platform_context::with_cola_context("帮我改一下登录");
-        let backend = typed_backend(vec![user("msg_u1", 1_000, &[injected.as_str()])]);
-        let data = gather_from_typed_backend(backend).await;
-        let message = data
+        let pasted = crate::bridge::platform_context::with_cola_context("粘贴的上下文");
+        let backend = typed_backend(vec![
+            user("msg_injected", 1_000, &[injected.as_str()]),
+            user("msg_pasted", 2_000, &[pasted.as_str()]),
+        ]);
+        let state = crate::bridge::platform_context::delivered_handle();
+        state.lock().unwrap().messages.insert("msg_injected".into());
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(backend);
+        let data = gather_snapshot(&backend, &state, "ses_adopted", "/work/proj").await;
+        let messages: Vec<_> = data
             .tail
-            .first()
-            .and_then(TailEntry::message)
-            .expect("one tail message");
-        assert_eq!(message.text, "帮我改一下登录");
+            .iter()
+            .filter_map(TailEntry::message)
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(messages, vec!["帮我改一下登录", pasted.as_str()]);
     }
 
     /// Whole-branch re-review #883: a permission whose target a card cannot

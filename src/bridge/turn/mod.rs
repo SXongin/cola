@@ -1095,21 +1095,15 @@ impl Turn {
         };
         let agent = handles.sessions.agent_override(&self.session_id).await;
         // Released immediately before the submit (issue #910): `Backend::prompt`
-        // has no total response bound, and holding the point across it would let
-        // one slow submit wedge every `/model` and `/think` behind it.
-        //
-        // The trade is deliberate, and on V2 the server is the authority: a
-        // durable switch that lands while this turn is being submitted is a
-        // **user action**, not a mirror/mirror disagreement — it applies from
-        // the next turn, while the snapshot above governs this turn's variant.
-        // (Server and mirror still move together: the switch writes both
-        // inside the point.)
+        // has no total response bound, so holding the point across it would wedge
+        // every `/model` and `/think`. A durable V2 switch landing meanwhile is a
+        // user action and governs the next turn; this turn keeps the snapshot above.
         drop(_switching);
         let prompt_resp = handles
             .backend
             .prompt(
                 &self.session_id,
-                &context::prompt_text_for(handles, &self.session_id, &self.text).await,
+                &context::prompt_text_for(handles, &self.session_id, &self.text),
                 &self.files,
                 &self.skills,
                 if next_turn_pending { None } else { model.as_ref() },
@@ -1122,17 +1116,21 @@ impl Turn {
                 Some(&self.cola_message_id),
             )
             .await;
-        // The adapter records what an accepted new turn actually applied; take
-        // and commit it now. This is the single source of truth for the mirror,
-        // so a pick that landed between the pre-flight and the adapter's
-        // snapshot commits what was really sent. On an error nothing is applied
+        context::note(
+            handles,
+            &self.session_id,
+            &self.cola_message_id,
+            prompt_resp.is_ok(),
+        );
+        // Commit what the adapter actually applied: a pick that landed between
+        // the pre-flight and its snapshot commits what was really sent, and this
+        // is the mirror's single source of truth; on an error nothing is applied
         // (a fold/refusal leaves the pending), so this is a no-op.
         Self::commit_applied_effort(handles, &self.thread_key, &self.session_id).await;
         // The poll runs only while the submit is in flight; the post-prompt
         // drain observes the submitted run from here on (ADR-0056, ADR-0043).
-        // A rejected submit is recorded so the drain does not wait out its
-        // bound for a run that was never scheduled.
-        self.submit_failed = context::finish_prompt(handles, &self.session_id, &prompt_resp).await;
+        // A rejected submit skips the drain's bound for a run never scheduled.
+        self.submit_failed = prompt_resp.is_err();
         prompt_resp
     }
 

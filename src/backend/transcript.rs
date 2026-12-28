@@ -798,6 +798,7 @@ impl SessionTranscript {
                 Some((
                     position,
                     TailEntry::Message(TailMessage {
+                        id: message.id.clone(),
                         role: message.role.clone(),
                         created_ms: message.time?.created,
                         text,
@@ -1763,6 +1764,7 @@ impl TailEntry {
 /// and at least one file; ADR-0076).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TailMessage {
+    pub id: MessageId,
     pub role: MessageRole,
     pub created_ms: i64,
     pub text: String,

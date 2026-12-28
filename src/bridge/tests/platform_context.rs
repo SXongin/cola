@@ -24,6 +24,7 @@ fn constant_is_bounded_and_leaks_no_internal_ids() {
     assert!(COLA_CONTEXT.is_ascii(), "the context is written in English");
     assert!(COLA_CONTEXT.contains("Markdown images"));
     assert!(COLA_CONTEXT.contains("Feishu"));
+    assert!(COLA_CONTEXT.contains("oversized files are not sent"));
 }
 
 #[test]
@@ -89,6 +90,62 @@ async fn first_prompt_carries_platform_context_and_later_prompts_do_not() {
         "the second prompt carries no Platform Context"
     );
     assert!(!calls[1].contains(COLA_CONTEXT));
+    let delivered = app.platform_context.lock().unwrap();
+    assert!(delivered.sessions.contains("ses_test"));
+    assert!(delivered.messages.contains("msg_cola_1"));
+    assert!(!delivered.messages.contains("msg_cola_2"));
+}
+
+/// An accepted prompt is marked before the later commit step can be cancelled:
+/// cancelling there must not re-inject the context on the next prompt.
+#[tokio::test]
+async fn accepted_prompt_stays_marked_when_cancelled_before_commit() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.with_codex_capabilities();
+    let prompt_gate = backend.hold_prompts();
+    let prompt_calls = backend.prompt_calls.clone();
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+
+    let task = {
+        let handles = app.turn_handles();
+        tokio::spawn(async move { Turn::run(&handles, prompt_ctx("ses_test", "第一条", "msg_cola_1")).await })
+    };
+    wait_for("the first prompt reaches the Backend", || async {
+        (!prompt_calls.lock().await.is_empty()).then_some(())
+    })
+    .await;
+    let session_gate = app.session_gates.gate("ses_test");
+    let held = session_gate.enter().await;
+    prompt_gate.add_permits(1);
+    wait_for("the accepted prompt is marked", || async {
+        app.platform_context
+            .lock()
+            .unwrap()
+            .sessions
+            .contains("ses_test")
+            .then_some(())
+    })
+    .await;
+    task.abort();
+    let _ = task.await;
+    drop(held);
+    app.inflight.lock().await.remove("ses_test");
+    app.cards_handle().remove("ses_test").await;
+
+    Turn::run(
+        &app.turn_handles(),
+        prompt_ctx("ses_test", "第二条", "msg_cola_2"),
+    )
+    .await
+    .unwrap();
+    let calls = prompt_calls.lock().await.clone();
+    assert_eq!(calls.len(), 2, "both prompts reached the Backend: {calls:?}");
+    assert_eq!(calls[0], with_cola_context("第一条"));
+    assert_eq!(calls[1], "第二条");
 }
 
 /// A failed first submit does not consume the context: the retry carries

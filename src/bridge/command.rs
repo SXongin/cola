@@ -1447,7 +1447,8 @@ async fn post_idle_card(
         .load(std::sync::atomic::Ordering::Relaxed);
     let gathered = crate::bridge::bounded_call("card read", timeout_ms, async {
         Ok::<_, crate::error::BridgeError>(
-            crate::bridge::snapshot::gather_snapshot(&handles.flow.backend, session_id, &directory).await,
+            crate::bridge::snapshot::gather_snapshot_for(&handles.snapshot_handles(), session_id, &directory)
+                .await,
         )
     })
     .await;
