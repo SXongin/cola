@@ -84,10 +84,11 @@ restarted crashed components.
   cola; non-Codex clients are supervised without starting a Codex daemon.
 - Users with a pre-existing `com.cola.bot.plist` launch plist must re-run
   `cola autostart enable` to migrate to the companion supervisor.
-- The local-daemon environment variable is undocumented and may change; an
-  app update must be revalidated like the Windows bridge (#986). The Windows
-  loopback bridge and the macOS direct env remain compatibility shims to be
-  deleted when upstream exposes a supported attach path.
+- The local-daemon environment variable is undocumented and its direct
+  branch is unreachable on current Desktop builds (#1580). The macOS direct
+  env shim is retired by the #1580 amendment, while the loopback bridge remains
+  the compatibility shim to be deleted when upstream exposes a supported
+  shared attach path.
 - A thread kept loaded by a subscriber still ignores a fresh Desktop
   `thread/resume` override; subscription release stays #1442 and capability
   diagnosis #1440.
