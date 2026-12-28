@@ -542,7 +542,7 @@ fn endpoint_port(address: &str) -> Option<u16> {
     address.rsplit_once(':')?.1.parse().ok()
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn endpoint_host(address: &str) -> &str {
     address.rsplit_once(':').map(|(host, _)| host).unwrap_or(address)
 }
@@ -576,7 +576,7 @@ fn parse_netstat_established(output: &str, port: u16) -> Vec<i32> {
     pids
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim_start_matches('[').trim_end_matches(']');
     trimmed == "::1" || trimmed.starts_with("127.")
@@ -732,7 +732,11 @@ fn parse_lsof_connection_peer_pid(output: &str, listen_port: u16, peer_port: u16
                 let Some((local, remote)) = value.split_once("->") else {
                     continue;
                 };
-                if endpoint_port(local) == Some(peer_port) && endpoint_port(remote) == Some(listen_port) {
+                if is_loopback_host(endpoint_host(local))
+                    && is_loopback_host(endpoint_host(remote))
+                    && endpoint_port(local) == Some(peer_port)
+                    && endpoint_port(remote) == Some(listen_port)
+                {
                     return Some(pid);
                 }
             }
@@ -748,7 +752,6 @@ fn parse_lsof_connection_peer_pid(output: &str, listen_port: u16, peer_port: u16
 /// with Desktop PIDs.
 #[cfg(any(target_os = "macos", test))]
 fn parse_lsof_tcp_established_pids(output: &str, port: u16) -> Vec<i32> {
-    let suffix = format!(":{port}");
     let mut current_pid = None;
     let mut pids = Vec::new();
     for line in output.lines() {
@@ -764,7 +767,10 @@ fn parse_lsof_tcp_established_pids(output: &str, port: u16) -> Vec<i32> {
                 let Some((local, remote)) = value.split_once("->") else {
                     continue;
                 };
-                if local.ends_with(&suffix) || remote.ends_with(&suffix) {
+                if !is_loopback_host(endpoint_host(local)) || !is_loopback_host(endpoint_host(remote)) {
+                    continue;
+                }
+                if endpoint_port(local) == Some(port) || endpoint_port(remote) == Some(port) {
                     pids.push(pid);
                 }
             }
@@ -1981,6 +1987,9 @@ n127.0.0.1:4500->127.0.0.1:51234
 p51
 cChatGPT
 n127.0.0.1:4500
+p60
+cChatGPT
+n127.0.0.1:51236->8.8.8.8:4500
 ";
         assert_eq!(parse_lsof_tcp_established_pids(output, 4500), vec![10, 50]);
         assert_eq!(parse_lsof_tcp_established_pids(output, 4501), vec![11]);
@@ -1990,6 +1999,11 @@ n127.0.0.1:4500
             "the client-side row identifies the accepted peer, not the bridge row"
         );
         assert_eq!(parse_lsof_connection_peer_pid(output, 4500, 51235), None);
+        assert_eq!(
+            parse_lsof_connection_peer_pid(output, 4500, 51236),
+            None,
+            "a remote endpoint on the same port is not the loopback bridge"
+        );
         let topology = desktop_topology_from(
             &[
                 process(
