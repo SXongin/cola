@@ -1,0 +1,38 @@
+name: macOS test build
+
+on:
+  push:
+    branches: [test/macos-artifact]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: Build macOS test binary
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build test binaries
+        run: cargo build --release --locked --target aarch64-apple-darwin --bin cola --bin cola-companion
+      - name: Package test binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          target/aarch64-apple-darwin/release/cola --version
+          tar -C target/aarch64-apple-darwin/release -czf "dist/cola-main-macos-aarch64.tar.gz" cola cola-companion
+          shasum -a 256 dist/cola-main-macos-aarch64.tar.gz > dist/SHA256SUMS
+          cat dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cola-main-macos-aarch64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
