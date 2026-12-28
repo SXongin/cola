@@ -382,7 +382,9 @@ default_client = "ada"
    先 app-server daemon 报告的 `managedCodexPath`，再
    `$CODEX_HOME/packages/app-server-daemon/current/bin/codex` 托管包，再配置的
    CLI / `PATH` 上的 `codex`，最后是 ChatGPT Desktop 内置 runtime（Windows
-   Appx 包里的 `app/resources/codex.exe`，macOS 的
+   Appx 包里的 `app/resources/codex.exe`；macOS 依次尝试当前的
+   `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`、
+   `Contents/Resources/codex-cli/bin/codex`，以及旧版
    `Contents/Resources/codex`）。管理命令（`daemon start`/`version`）先用
    配置的/`PATH` CLI，再用 Desktop 内置 runtime，最后回退到托管包。双装时
    保留已选中的托管/独立 CLI，

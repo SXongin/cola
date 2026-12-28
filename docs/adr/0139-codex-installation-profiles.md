@@ -51,3 +51,14 @@ between the daemon and the Desktop bundle.
   Desktop environment claim.
 - Detection is cached per process; installing/removing Desktop takes effect on
   the next cola/companion invocation.
+
+## Amendment (2026-12-28): macOS bundled runtime layout compatibility
+
+ChatGPT Desktop on macOS moved its bundled Codex CLI from
+`Contents/Resources/codex` to `Contents/Resources/codex-cli/`, with the native
+runtime at `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`
+and the bundled launcher at `Contents/Resources/codex-cli/bin/codex`. Detection
+tries the native runtime, the launcher, then the legacy `Contents/Resources/codex`
+path; the first candidate that exists and answers `--version` is selected.
+An unusable candidate is skipped, and a missing runtime names every supported
+path. The old layout remains supported as a fallback.
