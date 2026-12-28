@@ -654,6 +654,115 @@ async fn handle_connection(
     result
 }
 
+fn decode_card_action_name(name: &str) -> Option<serde_json::Value> {
+    let parts: Vec<&str> = name.split('|').collect();
+    decode_nav_name(&parts).or_else(|| decode_question_name(&parts))
+}
+
+/// Name-only routing for the search/browse cards: the button `name` carries
+/// the destination when the callback did not deliver `action.value`.
+fn decode_nav_name(parts: &[&str]) -> Option<serde_json::Value> {
+    match parts {
+        ["switchsearch", chat, thread, rest @ ..] => Some(serde_json::json!({
+            "action": "switch",
+            "op": "search",
+            "chat_id": chat,
+            "thread_id": thread,
+            "scope": rest.first().copied().unwrap_or(""),
+        })),
+        ["dirsearch" | "subsearch" | "skillsearch", chat, thread] => {
+            let action = match parts[0] {
+                "dirsearch" => "dir",
+                "subsearch" => "sub",
+                _ => "skill",
+            };
+            Some(serde_json::json!({
+                "action": action,
+                "op": "search",
+                "chat_id": chat,
+                "thread_id": thread,
+            }))
+        }
+        ["browsego" | "browsepick" | "browsefilter", chat, thread] => {
+            let op = match parts[0] {
+                "browsego" => "go",
+                "browsepick" => "pick",
+                _ => "filter",
+            };
+            Some(serde_json::json!({
+                "action": "dir",
+                "view": "browse",
+                "op": op,
+                "chat_id": chat,
+                "thread_id": thread,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Name-only routing for the question form submits: each name encodes its
+/// routing so a value-less callback can rebuild it (the directory stays out
+/// of the name under Feishu's 100-char cap and is re-resolved by the handler).
+fn decode_question_name(parts: &[&str]) -> Option<serde_json::Value> {
+    match parts {
+        ["submitm", req, ses, qi, rest @ ..] if rest.len() <= 1 => {
+            let mut val = serde_json::json!({
+                "action": "question",
+                "reply": "custom",
+                "request_id": req,
+                "session_id": ses,
+                "question_index": qi.parse::<u64>().ok()?,
+            });
+            if let Some(dir) = rest.first() {
+                val["directory"] = serde_json::Value::String((*dir).to_string());
+            }
+            Some(val)
+        }
+        ["open", req, ses, qi, rest @ ..] if rest.len() <= 1 => {
+            let mut val = serde_json::json!({
+                "action": "question",
+                "reply": "open",
+                "request_id": req,
+                "session_id": ses,
+                "question_index": qi.parse::<u64>().ok()?,
+            });
+            if let Some(from) = rest.first().and_then(|f| f.parse::<u64>().ok()) {
+                val["from_index"] = serde_json::Value::from(from);
+            }
+            Some(val)
+        }
+        ["opage", req, ses, qi, page, rest @ ..] if rest.len() <= 1 => {
+            let mut val = serde_json::json!({
+                "action": "question",
+                "reply": "option_page",
+                "request_id": req,
+                "session_id": ses,
+                "question_index": qi.parse::<u64>().ok()?,
+                "option_page": page.parse::<u64>().ok()?,
+            });
+            if let Some(from) = rest.first().and_then(|f| f.parse::<u64>().ok()) {
+                val["from_index"] = serde_json::Value::from(from);
+            }
+            Some(val)
+        }
+        ["submit", req, ses, qi, rest @ ..] if rest.len() <= 1 => {
+            let mut val = serde_json::json!({
+                "action": "question",
+                "reply": "answer",
+                "request_id": req,
+                "session_id": ses,
+                "question_index": qi.parse::<u64>().ok()?,
+            });
+            if let Some(dir) = rest.first() {
+                val["directory"] = serde_json::Value::String((*dir).to_string());
+            }
+            Some(val)
+        }
+        _ => None,
+    }
+}
+
 /// Extract the `event.action.value` from a `card.action.trigger` payload, and
 /// normalize the two non-button component shapes into the standard value cola's
 /// handler expects:
@@ -672,125 +781,7 @@ pub(crate) fn extract_card_action_value(payload: &[u8]) -> Option<serde_json::Va
     let a = v.get("event")?.get("action")?;
     let mut val = match a.get("value").cloned() {
         Some(value) => value,
-        None => {
-            let name = a.get("name").and_then(|n| n.as_str())?;
-            let parts: Vec<&str> = name.split('|').collect();
-            if parts.len() >= 3 && parts[0] == "switchsearch" {
-                // `/switch` card search form: the button carries the routing
-                // ("switchsearch|<chat>|<thread>|<scope>"), the typed keyword
-                // arrives as `form_value.search` below.
-                serde_json::json!({
-                    "action": "switch",
-                    "op": "search",
-                    "chat_id": parts[1],
-                    "thread_id": parts[2],
-                    "scope": parts.get(3).copied().unwrap_or(""),
-                })
-            } else if parts.len() == 3 && parts[0] == "dirsearch" {
-                // `/dir` card search form (ADR-0051): same shape as
-                // `switchsearch`, no scope segment.
-                serde_json::json!({
-                    "action": "dir",
-                    "op": "search",
-                    "chat_id": parts[1],
-                    "thread_id": parts[2],
-                })
-            } else if parts.len() == 3 && parts[0] == "subsearch" {
-                // `/sub` child-session card search form (spec #344): same
-                // shape as `dirsearch`, no scope segment.
-                serde_json::json!({
-                    "action": "sub",
-                    "op": "search",
-                    "chat_id": parts[1],
-                    "thread_id": parts[2],
-                })
-            } else if parts.len() == 3 && parts[0] == "skillsearch" {
-                // `/skill` picker search form (#664): same shape as
-                // `dirsearch`, no scope segment. The picker's extra routing
-                // (`chat_type` / `reply_message_id`) rides the button `value`
-                // only; a name-only fallback degrades to the picker card's own
-                // message for the tap's reply target.
-                serde_json::json!({
-                    "action": "skill",
-                    "op": "search",
-                    "chat_id": parts[1],
-                    "thread_id": parts[2],
-                })
-            } else if parts.len() == 3 && matches!(parts[0], "browsego" | "browsepick" | "browsefilter") {
-                // `/dir` browse card form (ADR-0078): the 前往/选择/过滤 submit
-                // buttons carry the routing in the name; the typed path/filter
-                // arrives in `form_value` below. The browsed dir, hidden toggle
-                // and page ride the button `value` only — a name-only submit
-                // degrades to the handler's current-project fallback.
-                let op = match parts[0] {
-                    "browsego" => "go",
-                    "browsepick" => "pick",
-                    _ => "filter",
-                };
-                serde_json::json!({
-                    "action": "dir",
-                    "view": "browse",
-                    "op": op,
-                    "chat_id": parts[1],
-                    "thread_id": parts[2],
-                })
-            } else if parts[0] == "submitm" && (parts.len() == 4 || parts.len() == 5) {
-                // A multi-select custom-answer form submit: the routing payload
-                // is encoded in the name ("submitm|<req>|<ses>|<qi>[|<dir>]")
-                // and `reply` is "custom" — the handler ADDS the typed label to
-                // the toggled set instead of treating it as an option toggle.
-                let mut val = serde_json::json!({
-                    "action": "question",
-                    "reply": "custom",
-                    "request_id": parts[1],
-                    "session_id": parts[2],
-                    "question_index": parts[3].parse::<u64>().ok()?,
-                });
-                if let Some(dir) = parts.get(4) {
-                    val["directory"] = serde_json::Value::String(dir.to_string());
-                }
-                val
-            } else if parts[0] == "open" && matches!(parts.len(), 4 | 5) {
-                // A switch between questions (issue #917 part 3): the folded
-                // question's 作答这道题 button submits the card's one form, so
-                // the routing is in the name ("open|<req>|<ses>|<qi>[|<from>]").
-                // `from` — the question whose box the switch rode — is part of
-                // the name because a submit may deliver no `form_value` at all
-                // (an empty box), and the guard that drops a superseded switch
-                // cannot infer it from the payload. The typed draft, when there
-                // is one, arrives as `form_value` below.
-                let mut val = serde_json::json!({
-                    "action": "question",
-                    "reply": "open",
-                    "request_id": parts[1],
-                    "session_id": parts[2],
-                    "question_index": parts[3].parse::<u64>().ok()?,
-                });
-                if let Some(from) = parts.get(4).and_then(|f| f.parse::<u64>().ok()) {
-                    val["from_index"] = serde_json::Value::from(from);
-                }
-                val
-            } else if parts[0] != "submit" || !(parts.len() == 4 || parts.len() == 5) {
-                // Form submit callbacks don't always deliver the button `value`;
-                // the routing payload is encoded in the button `name`
-                // ("submit|<req>|<ses>|<qi>[|<dir>]") — rebuild the value from it.
-                // The trailing directory is legacy (dropped so the name stays
-                // under Feishu's 100-char limit); the handler re-resolves it.
-                return None;
-            } else {
-                let mut val = serde_json::json!({
-                    "action": "question",
-                    "reply": "answer",
-                    "request_id": parts[1],
-                    "session_id": parts[2],
-                    "question_index": parts[3].parse::<u64>().ok()?,
-                });
-                if let Some(dir) = parts.get(4) {
-                    val["directory"] = serde_json::Value::String(dir.to_string());
-                }
-                val
-            }
-        }
+        None => decode_card_action_name(a.get("name").and_then(|n| n.as_str())?)?,
     };
     if let Some(opt) = a.get("option").and_then(|o| o.as_str()) {
         // "qi|label" from an overflow/select option. Question cards no longer
@@ -803,7 +794,10 @@ pub(crate) fn extract_card_action_value(payload: &[u8]) -> Option<serde_json::Va
         }
     }
     if let Some(fv) = a.get("form_value").and_then(|f| f.as_object()) {
-        let is_switch = val.get("reply").and_then(|v| v.as_str()) == Some("open");
+        let is_switch = matches!(
+            val.get("reply").and_then(|v| v.as_str()),
+            Some("open" | "option_page")
+        );
         // A switch carries the open question's typed draft, keyed by the input's
         // name (`custom_<index>`) so the handler files it under the right
         // question. It is forwarded verbatim — including an EMPTY box, which is
@@ -1704,6 +1698,38 @@ mod tests {
         assert_eq!(
             value["answer"], "/a",
             "an option click keeps its own answer: {value}"
+        );
+    }
+
+    /// #1283: an option-page submit carries its routing in the name
+    /// (`opage|req|ses|qi|page|from`) and forwards the open question's draft
+    /// verbatim, never folding it into `answer`.
+    #[test]
+    fn an_option_page_submit_decodes_and_forwards_the_drafts() {
+        let payload = r#"{
+            "schema": "2.0",
+            "event": {
+                "action": {
+                    "tag": "button",
+                    "name": "opage|que_1|ses_1|0|1|0",
+                    "form_value": {
+                        "custom_0": "选项草稿"
+                    }
+                }
+            }
+        }"#;
+        let value = extract_card_action_value(payload.as_bytes()).expect("value extracted");
+        assert_eq!(value["action"], "question");
+        assert_eq!(value["reply"], "option_page");
+        assert_eq!(value["request_id"], "que_1");
+        assert_eq!(value["session_id"], "ses_1");
+        assert_eq!(value["question_index"], 0);
+        assert_eq!(value["option_page"], 1, "the target page is the fifth segment");
+        assert_eq!(value["from_index"], 0, "the origin box is the sixth segment");
+        assert_eq!(value["form_value"]["custom_0"], "选项草稿");
+        assert!(
+            value.get("answer").is_none(),
+            "an option page turn carries drafts, not an answer: {value}"
         );
     }
 

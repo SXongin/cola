@@ -601,6 +601,8 @@ pub(super) struct PendingQuestion {
     /// The question the reader last switched to (issue #917 part 3), mirrored
     /// from the flow's [`crate::bridge::question::QuestionState::open`].
     pub(super) open: usize,
+    /// Each question's option-list page (#1283), mirrored from the flow.
+    pub(super) option_pages: Vec<usize>,
     /// The unsubmitted text per question, seeded into the open box as
     /// `default_value`.
     pub(super) drafts: Vec<String>,
@@ -3269,6 +3271,7 @@ impl StreamAccumulator {
                 q.answers = paint.display.clone();
                 q.done = paint.done.clone();
                 q.open = paint.open;
+                q.option_pages = paint.option_pages.clone();
                 q.drafts = paint.drafts.clone();
                 true
             }
@@ -4949,6 +4952,7 @@ impl StreamAccumulator {
                         &q.done,
                         q.open,
                         &q.drafts,
+                        &q.option_pages,
                     ) {
                         builder = builder.with_element(el);
                     }
@@ -8707,6 +8711,7 @@ mod tests {
                 answers: vec![None],
                 done: vec![done],
                 open: 0,
+                option_pages: vec![],
                 drafts: vec![String::new()],
                 asked_at: None,
             })
@@ -8846,6 +8851,7 @@ mod tests {
             answers: vec![None],
             done: vec![false],
             open: 0,
+            option_pages: vec![],
             drafts: vec![String::new()],
             asked_at: None,
         })
@@ -8875,6 +8881,7 @@ mod tests {
             answers: vec![None],
             done: vec![false],
             open: 0,
+            option_pages: vec![],
             drafts: vec![String::new()],
             asked_at: None,
         }));
@@ -8888,6 +8895,7 @@ mod tests {
             answers: vec![None],
             done: vec![false],
             open: 0,
+            option_pages: vec![],
             drafts: vec![String::new()],
             asked_at: None,
         }));
@@ -9085,6 +9093,7 @@ mod tests {
             answers: vec![None],
             done: vec![false],
             open: 0,
+            option_pages: vec![],
             drafts: vec![String::new()],
             asked_at: None,
         }));
@@ -9139,6 +9148,7 @@ mod tests {
             answers: vec![None],
             done: vec![false],
             open: 0,
+            option_pages: vec![],
             drafts: vec![String::new()],
             asked_at: None,
         }));
@@ -9180,6 +9190,7 @@ mod tests {
                 answers: vec![None],
                 done: vec![false],
                 open: 0,
+                option_pages: vec![],
                 drafts: vec![String::new()],
                 asked_at: None,
             })
@@ -9244,6 +9255,7 @@ mod tests {
                 answers: vec![None, None],
                 done: done.to_vec(),
                 open: 0,
+                option_pages: vec![],
                 drafts: vec![String::new(); 2],
                 asked_at: None,
             })
@@ -9290,6 +9302,7 @@ mod tests {
                 answers: vec![None, None],
                 done: vec![false, false],
                 open,
+                option_pages: vec![],
                 drafts: vec![String::new(); 2],
                 asked_at: None,
             })
@@ -9344,6 +9357,7 @@ mod tests {
             answers: vec![None],
             done: vec![false],
             open: 0,
+            option_pages: vec![],
             drafts: vec![String::new()],
             asked_at: None,
         });
@@ -9505,6 +9519,7 @@ mod tests {
             answers: vec![None],
             done: vec![false],
             open: 0,
+            option_pages: vec![],
             drafts: vec![String::new()],
             asked_at: Some(asked_at),
         })
@@ -10126,6 +10141,7 @@ mod tests {
                 answers: vec![None],
                 done: vec![false],
                 open: 0,
+                option_pages: vec![],
                 drafts: vec![String::new()],
                 asked_at: None,
             })

@@ -6827,6 +6827,7 @@ Index: /x/src/main.rs
             answers: vec![None],
             done: vec![false],
             open: 0,
+            option_pages: vec![],
             drafts: vec![String::new()],
             asked_at: Some(2_100),
         })));
@@ -9908,6 +9909,7 @@ Index: /x/src/main.rs
             answers: vec![None],
             done: vec![false],
             open: 0,
+            option_pages: vec![],
             drafts: vec![String::new()],
             asked_at: None,
         })));
@@ -13310,6 +13312,7 @@ Index: /x/src/main.rs
                 answers: vec![None],
                 done: vec![false],
                 open: 0,
+                option_pages: vec![],
                 drafts: vec![String::new()],
                 asked_at: None,
             })));

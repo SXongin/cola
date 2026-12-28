@@ -28,6 +28,10 @@ pub struct QuestionState {
     /// Only honoured while that question is still unanswered, so answering it
     /// opens the next one instead of leaving a finalized question "open".
     open: usize,
+    /// Each question's option-list page (zero-based), independent of the
+    /// question page and the open question. Clamped by the renderer and
+    /// `refresh`; cleared when a question is answered.
+    option_pages: Vec<usize>,
     /// Bumped on every change this state makes. The snapshot wrapper asks "did
     /// THIS click change the state?" by comparing it before and after, which is
     /// precise where diffing the whole card's state is not: a concurrent click
@@ -71,6 +75,7 @@ pub(crate) struct QuestionPaint {
     pub done: Vec<bool>,
     pub open: usize,
     pub drafts: Vec<String>,
+    pub option_pages: Vec<usize>,
 }
 
 impl QuestionPaint {
@@ -83,20 +88,34 @@ impl QuestionPaint {
             done: vec![false; n],
             open: 0,
             drafts: vec![String::new(); n],
+            option_pages: vec![0; n],
         }
     }
+}
+
+/// What a click on one question's option-page control did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OptionPageMove {
+    /// The question now paints the requested option page.
+    Opened,
+    /// The question already paints that page (a double tap or same-page click).
+    Unchanged,
+    /// A finalized question, or an index/target no current card can name.
+    Unavailable,
 }
 
 impl QuestionState {
     pub(crate) fn new(request: crate::backend::types::QuestionRequest, dir: String) -> Self {
         let slots = vec![None; request.questions.len()];
         let drafts = vec![String::new(); request.questions.len()];
+        let option_pages = vec![0; request.questions.len()];
         Self {
             request,
             dir,
             answers: slots.clone(),
             toggles: slots,
             open: 0,
+            option_pages,
             drafts,
             revision: 0,
         }
@@ -111,6 +130,13 @@ impl QuestionState {
         self.answers.resize(request.questions.len(), None);
         self.toggles.resize(request.questions.len(), None);
         self.drafts.resize(request.questions.len(), String::new());
+        self.option_pages.resize(request.questions.len(), 0);
+        for (index, page) in self.option_pages.iter_mut().enumerate() {
+            let pages = request.questions.get(index).map_or(1, |q| {
+                crate::feishu::card::question::option_page_count(q.options.len())
+            });
+            *page = (*page).min(pages - 1);
+        }
         if self.open >= request.questions.len() {
             self.open = 0;
         }
@@ -157,6 +183,31 @@ impl QuestionState {
         true
     }
 
+    /// Turn one question's option list to `target`. An unchanged, out-of-range
+    /// or finalized target is refused with no state change, like a stale
+    /// question switch.
+    pub(crate) fn switch_option_page(&mut self, index: usize, target: usize) -> OptionPageMove {
+        let Some(question) = self.request.questions.get(index) else {
+            return OptionPageMove::Unavailable;
+        };
+        if self.answers.get(index).is_some_and(|answer| answer.is_some()) {
+            return OptionPageMove::Unavailable;
+        }
+        let pages = crate::feishu::card::question::option_page_count(question.options.len());
+        if target >= pages {
+            return OptionPageMove::Unavailable;
+        }
+        let Some(page) = self.option_pages.get_mut(index) else {
+            return OptionPageMove::Unavailable;
+        };
+        if *page == target {
+            return OptionPageMove::Unchanged;
+        }
+        *page = target;
+        self.revision += 1;
+        OptionPageMove::Opened
+    }
+
     /// The full request, for rebuilding its card with partial answers.
     pub(crate) fn request(&self) -> &crate::backend::types::QuestionRequest {
         &self.request
@@ -175,6 +226,7 @@ impl QuestionState {
             done,
             open: self.open,
             drafts: self.drafts.clone(),
+            option_pages: self.option_pages.clone(),
         }
     }
 
@@ -203,6 +255,14 @@ impl QuestionState {
         self.open = paint.open.min(n.saturating_sub(1));
         self.drafts = (0..n)
             .map(|index| paint.drafts.get(index).cloned().unwrap_or_default())
+            .collect();
+        self.option_pages = (0..n)
+            .map(|index| {
+                let pages = self.request.questions.get(index).map_or(1, |q| {
+                    crate::feishu::card::question::option_page_count(q.options.len())
+                });
+                paint.option_pages.get(index).copied().unwrap_or(0).min(pages - 1)
+            })
             .collect();
         self.revision += 1;
     }
@@ -241,6 +301,9 @@ impl QuestionState {
             // input for a finalized question, so a kept draft could only
             // resurface as a stale box.
             self.drafts[index].clear();
+            if let Some(page) = self.option_pages.get_mut(index) {
+                *page = 0;
+            }
             self.revision += 1;
         }
     }
@@ -304,6 +367,9 @@ impl QuestionState {
         self.answers[index] = Some(self.toggles[index].take().unwrap_or_default());
         if let Some(draft) = self.drafts.get_mut(index) {
             draft.clear();
+        }
+        if let Some(page) = self.option_pages.get_mut(index) {
+            *page = 0;
         }
         self.revision += 1;
     }
@@ -535,6 +601,7 @@ mod tests {
             done: vec![true],
             open: 0,
             drafts: vec!["draft".into()],
+            option_pages: vec![0, 0],
         });
         assert_eq!(
             state.answers,
@@ -723,6 +790,117 @@ mod tests {
 
     /// A stale card can name a finalized question, an index past the end, or
     /// the open one: every one of those is a no-op with no repaint.
+    fn state_with_option_counts(counts: &[usize]) -> QuestionState {
+        let questions = counts
+            .iter()
+            .enumerate()
+            .map(|(q, &options)| crate::backend::types::QuestionInfo {
+                question: format!("q{q}"),
+                header: String::new(),
+                options: (0..options)
+                    .map(|i| crate::backend::types::QuestionOption {
+                        label: format!("/a{i}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+                kind: crate::backend::types::FormFieldKind::String,
+                custom: None,
+                ..Default::default()
+            })
+            .collect();
+        QuestionState::new(
+            crate::backend::types::QuestionRequest {
+                id: "q1".into(),
+                session_id: "ses_1".into(),
+                questions,
+                ..Default::default()
+            },
+            "/work".into(),
+        )
+    }
+
+    #[test]
+    fn switch_option_page_moves_and_refuses_bad_targets() {
+        let mut state = state_with_option_counts(&[25]);
+        let before = state.revision();
+        assert_eq!(state.switch_option_page(0, 2), OptionPageMove::Opened);
+        assert_eq!(state.paint().option_pages, vec![2]);
+        assert_eq!(state.revision(), before + 1);
+        assert_eq!(state.switch_option_page(0, 2), OptionPageMove::Unchanged);
+        assert_eq!(state.revision(), before + 1);
+        assert_eq!(state.switch_option_page(0, 3), OptionPageMove::Unavailable);
+        assert_eq!(state.switch_option_page(9, 0), OptionPageMove::Unavailable);
+        assert_eq!(state.paint().option_pages, vec![2]);
+    }
+
+    #[test]
+    fn switch_option_page_refuses_a_finalized_question_and_resets_its_page() {
+        let mut state = state_with_option_counts(&[25]);
+        assert_eq!(state.switch_option_page(0, 2), OptionPageMove::Opened);
+        state.record_answer(0, "/a0");
+        assert_eq!(state.paint().option_pages, vec![0], "the finalized page resets");
+        assert_eq!(state.switch_option_page(0, 1), OptionPageMove::Unavailable);
+    }
+
+    #[test]
+    fn refresh_clamps_option_page_to_the_shorter_list() {
+        let mut state = state_with_option_counts(&[25]);
+        assert_eq!(state.switch_option_page(0, 2), OptionPageMove::Opened);
+        let shorter = crate::backend::types::QuestionRequest {
+            id: "q1".into(),
+            session_id: "ses_1".into(),
+            questions: vec![crate::backend::types::QuestionInfo {
+                question: "q0".into(),
+                header: String::new(),
+                options: (0..5)
+                    .map(|i| crate::backend::types::QuestionOption {
+                        label: format!("/a{i}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+                kind: crate::backend::types::FormFieldKind::String,
+                custom: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.refresh(&shorter, "/work");
+        assert_eq!(state.paint().option_pages, vec![0]);
+    }
+
+    #[test]
+    fn switching_questions_preserves_each_questions_option_page() {
+        let mut state = state_with_option_counts(&[25, 25]);
+        assert_eq!(state.switch_option_page(0, 2), OptionPageMove::Opened);
+        assert!(state.switch_open(1));
+        assert!(state.switch_open(0));
+        assert_eq!(
+            state.paint().option_pages,
+            vec![2, 0],
+            "each question keeps its own option page across switches"
+        );
+    }
+
+    #[test]
+    fn restore_paint_round_trips_option_pages_and_clamps_them() {
+        let mut state = state_with_option_counts(&[25]);
+        assert_eq!(state.switch_option_page(0, 2), OptionPageMove::Opened);
+        let paint = state.paint();
+        let request = state.request().clone();
+        let mut restored = QuestionState::new(request, "/work".into());
+        restored.restore_paint(paint);
+        assert_eq!(restored.paint().option_pages, vec![2]);
+        let mut clamped = QuestionState::new(state.request().clone(), "/work".into());
+        clamped.restore_paint(QuestionPaint {
+            display: vec![None],
+            done: vec![false],
+            open: 0,
+            drafts: vec![String::new()],
+            option_pages: vec![99],
+        });
+        assert_eq!(clamped.paint().option_pages, vec![2]);
+    }
+
     #[test]
     fn switch_open_refuses_a_done_out_of_range_or_current_target() {
         let mut state = state_with(&[false, false]);

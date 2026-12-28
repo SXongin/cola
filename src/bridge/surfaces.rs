@@ -209,17 +209,24 @@ pub struct LocationFormPartial {
     /// The question the card renders open.
     #[serde(default)]
     pub open: usize,
+    /// Each question's option-list page (zero-based, #1283). An older record
+    /// without this field reads as every question on page 1.
+    #[serde(default)]
+    pub option_pages: Vec<usize>,
 }
 
 impl LocationFormPartial {
     /// Whether the card shows nothing worth persisting: no selected or final
-    /// slot and the first question open. A fresh Location Form never writes a
-    /// partial entry, and clearing every selection clears it again.
-    /// Unsubmitted typed text is deliberately absent: it stays client-side
-    /// (ADR-0038's card-repaints rule) and the form submit carries it when it
-    /// lands.
+    /// slot, no moved option page, and the first question open. A fresh
+    /// Location Form never writes a partial entry, and clearing every
+    /// selection clears it again. Unsubmitted typed text is deliberately
+    /// absent: it stays client-side (ADR-0038's card-repaints rule) and the
+    /// form submit carries it when it lands.
     pub(crate) fn is_empty(&self) -> bool {
-        self.open == 0 && self.display.iter().all(Option::is_none) && self.done.iter().all(|done| !done)
+        self.open == 0
+            && self.option_pages.iter().all(|page| *page == 0)
+            && self.display.iter().all(Option::is_none)
+            && self.done.iter().all(|done| !done)
     }
 }
 
@@ -1088,6 +1095,7 @@ mod tests {
             display: vec![Some(vec!["staging".into()]), None],
             done: vec![false, false],
             open: 0,
+            option_pages: vec![1, 0],
         };
         {
             let surfaces = Surfaces::load(path.clone());

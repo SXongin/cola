@@ -3062,6 +3062,166 @@ async fn a_nine_question_request_is_answerable_across_pages() {
     assert_eq!(calls[0].1, expected, "all nine answers landed");
 }
 
+fn options_question(n: usize, custom: Option<bool>) -> crate::backend::types::QuestionInfo {
+    crate::backend::types::QuestionInfo {
+        question: "选一个目录".into(),
+        header: "目录".into(),
+        options: (0..n)
+            .map(|i| crate::backend::types::QuestionOption {
+                label: format!("/a{i}"),
+                description: String::new(),
+                ..Default::default()
+            })
+            .collect(),
+        kind: crate::backend::types::FormFieldKind::String,
+        custom,
+        ..Default::default()
+    }
+}
+
+/// #1283: a 200-option question is answerable from Feishu across option
+/// pages; a later page's option submits like any other answer.
+#[tokio::test]
+async fn a_200_option_question_answers_from_a_later_option_page() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = Arc::new(MockBackend::new(realistic_parts()));
+    let app = Arc::new(App::new(cfg, backend.clone(), Arc::new(RecordingPlatform::new())).unwrap());
+    app.question
+        .remember_question(
+            &crate::backend::types::QuestionRequest {
+                id: "que_opts".into(),
+                session_id: "ses_1".into(),
+                questions: vec![options_question(200, Some(false))],
+                ..Default::default()
+            },
+            "/work",
+        )
+        .await;
+
+    let turn = app
+        .host_action(serde_json::json!({
+            "action": "question",
+            "reply": "option_page",
+            "request_id": "que_opts",
+            "session_id": "ses_1",
+            "question_index": 0,
+            "option_page": 1,
+            "from_index": 0,
+        }))
+        .await
+        .expect("an option page turn");
+    assert_eq!(turn.toast.as_deref(), Some("已切到第 2 页选项"));
+    let card = turn.card.expect("page 2 repaints");
+    let text = card_text(&card);
+    assert!(text.contains("选项 13–24 / 200"), "page 2 indicator: {text}");
+    assert!(text.contains("- /a12"), "page 2 starts at /a12: {text}");
+    assert!(text.contains("- /a23"), "page 2 reaches /a23: {text}");
+    assert!(!text.contains("- /a0\n"), "page 1 is off the card: {text}");
+    assert!(
+        backend.reply_question_calls.lock().await.is_empty(),
+        "turning an option page must not answer"
+    );
+
+    let answered = app
+        .host_action(serde_json::json!({
+            "action": "question",
+            "reply": "answer",
+            "request_id": "que_opts",
+            "session_id": "ses_1",
+            "directory": "/work",
+            "question_index": 0,
+            "answer": "/a23",
+        }))
+        .await
+        .expect("the page-2 option answers");
+    assert!(card_text(answered.card.as_ref().expect("completion card")).contains("已回答"));
+    let calls = backend.reply_question_calls.lock().await.clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, vec![vec!["/a23".to_string()]]);
+}
+
+/// #1283: an option-page turn on the open question rides the form submit so
+/// the typed draft returns; a stale turn or an unavailable page is refused
+/// without repainting an open typed box or answering.
+#[tokio::test]
+async fn an_option_page_turn_carries_the_typed_draft_and_refuses_stale_turns() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = Arc::new(MockBackend::new(realistic_parts()));
+    let app = Arc::new(App::new(cfg, backend.clone(), Arc::new(RecordingPlatform::new())).unwrap());
+    app.question
+        .remember_question(
+            &crate::backend::types::QuestionRequest {
+                id: "que_opt_draft".into(),
+                session_id: "ses_1".into(),
+                questions: vec![options_question(200, None), options_question(1, None)],
+                ..Default::default()
+            },
+            "/work",
+        )
+        .await;
+
+    let turn = |question: u64, page: u64, from: u64, draft: &str| {
+        let payload = serde_json::json!({
+            "schema": "2.0",
+            "event": {
+                "action": {
+                    "tag": "button",
+                    "name": format!("opage|que_opt_draft|ses_1|{question}|{page}|{from}"),
+                    "form_value": { format!("custom_{from}"): draft },
+                }
+            }
+        });
+        crate::feishu::ws::extract_card_action_value(payload.to_string().as_bytes())
+            .expect("the option page submit decodes")
+    };
+
+    let turned = app
+        .host_action(turn(0, 1, 0, "选项草稿"))
+        .await
+        .expect("a repainted card");
+    let card = turned.card.expect("page 2 repaints");
+    let text = card_text(&card);
+    assert!(text.contains("选项 13–24 / 200"), "page 2 indicator: {text}");
+    let inputs = card_inputs(&card);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0]["name"], "custom_0");
+    assert_eq!(
+        inputs[0]["default_value"], "选项草稿",
+        "the option page turn preserved the draft: {card}"
+    );
+    assert!(backend.reply_question_calls.lock().await.is_empty());
+
+    // Open question 2; an option turn still claiming to ride question 1's box
+    // is stale and must not repaint question 2's open input.
+    let switched = app
+        .host_action(serde_json::json!({
+            "action": "question",
+            "reply": "open",
+            "request_id": "que_opt_draft",
+            "session_id": "ses_1",
+            "question_index": 1,
+            "from_index": 0,
+            "form_value": { "custom_0": "" },
+        }))
+        .await
+        .expect("question 2 opens");
+    assert!(card_text(switched.card.as_ref().expect("a card")).contains("**2. 目录**"));
+    let stale = app.host_action(turn(0, 0, 0, "过期")).await.expect("an ack");
+    assert_eq!(stale.toast.as_deref(), Some("已按最新的选择更新"));
+    assert!(stale.card.is_none(), "a stale turn must not repaint the open box");
+    let unavailable = app.host_action(turn(0, 99, 1, "保留")).await.expect("an ack");
+    assert_eq!(unavailable.toast.as_deref(), Some("该选项页已失效"));
+    assert!(
+        unavailable.card.is_none(),
+        "an unavailable page must not repaint the open box"
+    );
+    assert!(backend.reply_question_calls.lock().await.is_empty());
+}
+
 /// The same switch, but on the STREAMING card: the clicked card's ack is the
 /// repaint, and the block in the accumulator must carry the new open question
 /// and the drafts — otherwise the next render tick reverts the card.
@@ -3168,6 +3328,7 @@ async fn an_inline_switch_repaints_the_clicked_card_and_moves_the_block() {
             done: vec![false, false],
             open: 0,
             drafts: vec!["打到一半".to_string(), String::new()],
+            option_pages: vec![0, 0],
         },
         None,
     )
@@ -3226,6 +3387,74 @@ async fn an_inline_switch_repaints_the_clicked_card_and_moves_the_block() {
     assert_eq!(
         inputs[0]["default_value"], "打到一半",
         "the draft came back on the inline card: {card}"
+    );
+}
+
+/// #1283: the option page the Host turns to is carried into the live inline
+/// card's block, so the next render tick keeps the chosen page.
+#[tokio::test]
+async fn an_inline_option_page_turn_repaints_the_clicked_card_and_moves_the_block() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = Arc::new(MockBackend::new(realistic_parts()));
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform).unwrap());
+    seed_session(&app, "ses_q", "/work").await;
+
+    let request = crate::backend::types::QuestionRequest {
+        id: "que_inline_opt".into(),
+        session_id: "ses_q".into(),
+        questions: vec![options_question(200, None)],
+        ..Default::default()
+    };
+    let cards = app.cards_handle();
+    Turn::seed_card(&cards, "ses_q", Some("om_q")).await;
+    Turn::set_title(&cards, "ses_q", "选项回合").await;
+    Turn::set_card_state(&cards, "ses_q", crate::feishu::card::CardState::Done).await;
+    Turn::push_text(&cards, "ses_q", "回合的内容。").await;
+    Turn::set_reply_target(&cards, "ses_q", "msg_1").await;
+    Turn::add_question(
+        &cards,
+        "ses_q",
+        &request,
+        "/work",
+        &crate::bridge::question::QuestionPaint::blank(1),
+        None,
+    )
+    .await;
+    Turn::flush_card(&app.cards_handle(), "ses_q").await;
+    app.question.remember_question(&request, "/work").await;
+
+    let result = app
+        .host_action(serde_json::json!({
+            "action": "question",
+            "reply": "option_page",
+            "request_id": "que_inline_opt",
+            "session_id": "ses_q",
+            "directory": "/work",
+            "question_index": 0,
+            "option_page": 1,
+            "from_index": 0,
+            "open_message_id": "om_q",
+        }))
+        .await
+        .expect("a card");
+    let card = result.card.as_ref().expect("the ack carries the repaint");
+    assert!(
+        card_text(card).contains("选项 13–24 / 200"),
+        "the clicked card shows page 2: {}",
+        card_text(card)
+    );
+    assert!(backend.reply_question_calls.lock().await.is_empty());
+
+    let card = Turn::ack_card(&app.cards_handle(), "ses_q")
+        .await
+        .expect("the accumulator still carries the block");
+    assert!(
+        card_text(&card).contains("选项 13–24 / 200"),
+        "the block kept the option page: {}",
+        card_text(&card)
     );
 }
 

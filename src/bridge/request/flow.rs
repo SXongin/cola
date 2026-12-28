@@ -805,6 +805,7 @@ impl RequestFlow {
                         // client (the card-repaints rule), and a submit
                         // carries it as the form value it arrives with.
                         drafts: Vec::new(),
+                        option_pages: partial.option_pages,
                     });
                 }
                 entry.insert(state);
@@ -859,6 +860,7 @@ impl RequestFlow {
                     display,
                     done,
                     open: paint.open,
+                    option_pages: paint.option_pages,
                 })
             })
             .await
@@ -3087,6 +3089,7 @@ impl RequestFlow {
             &paint.done,
             paint.open,
             &paint.drafts,
+            &paint.option_pages,
         )
     }
 
