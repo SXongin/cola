@@ -4293,7 +4293,13 @@ default_client = "ada"
             "{}",
             active.detail
         );
-        assert!(active.detail.contains("本地引导技能"), "{}", active.detail);
+        assert!(
+            active
+                .detail
+                .contains("https://github.com/SXongin/cola/blob/main/docs/ai-setup.md"),
+            "{}",
+            active.detail
+        );
     }
 
     #[tokio::test]

@@ -118,7 +118,7 @@ enum Subcommand {
         #[arg(long)]
         include_optional: bool,
         /// Emit the readiness and local Agent Client preflight as JSON on
-        /// stdout for scripts and the onboarding skill; progress goes to stderr.
+        /// stdout for scripts and AI agents; progress goes to stderr.
         #[arg(long)]
         json: bool,
     },

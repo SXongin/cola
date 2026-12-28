@@ -222,7 +222,7 @@ fn broken_client_check(detail: String) -> Check {
     Check::fail(
         "Agent 客户端",
         format!(
-            "{detail}；请运行 `cola config validate` 检查并修复配置，或使用本地引导技能（onboarding skill）"
+            "{detail}；请运行 `cola config validate` 检查并修复配置，或参考 AI 配置指南 https://github.com/SXongin/cola/blob/main/docs/ai-setup.md"
         ),
     )
 }

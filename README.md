@@ -34,6 +34,12 @@ whole surface.
 
 **中文文档**: [用户使用手册（简体中文）](docs/user-guide.zh-CN.md)。
 
+**Already have a coding agent?** Hand it [docs/ai-setup.md](docs/ai-setup.md)
+(or paste that GitHub URL) and ask it to configure cola on this machine. The
+agent inspects the environment, writes the Agent Client config, runs
+`cola setup` for the Feishu binding, and verifies readiness; you still complete
+the Feishu scan and Host Claim yourself.
+
 ## Try it
 
 About **5 minutes**, and the Feishu side is free: you create a **self-built app**
@@ -277,6 +283,8 @@ involved, and OpenChamber never sees those sessions.
 - **User guide** — [docs/user-guide.md](docs/user-guide.md): where things live,
   full configuration reference, autostart, logs, self-update, singleton &
   restart, every Feishu command, troubleshooting.
+- **AI-assisted setup** — [docs/ai-setup.md](docs/ai-setup.md): a task guide to
+  hand to a local coding agent for configuration and Feishu binding.
 - **用户使用手册（简体中文）** — [docs/user-guide.zh-CN.md](docs/user-guide.zh-CN.md):
   用户手册的简体中文译本（英文版为事实来源；结构漂移由
   `cargo xtask check-doc-drift` 守护）。
