@@ -771,6 +771,30 @@ pub(crate) fn next_cursor_stage() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The yielded state a render walk restores when it started from a `Waiting`
+/// card (#1569): the surfacing drain owns no renderer, so rendering parts must
+/// not leave the card render-owned (only a real renderer marks a card live).
+pub(super) struct DrainYielded {
+    state: CardState,
+    error: Option<String>,
+}
+
+impl DrainYielded {
+    pub(super) fn capture(acc: &StreamAccumulator) -> Option<Self> {
+        (acc.card_state == CardState::Waiting).then(|| Self {
+            state: acc.card_state.clone(),
+            error: acc.error.clone(),
+        })
+    }
+
+    pub(super) fn restore(saved: Option<Self>, acc: &mut StreamAccumulator) {
+        if let Some(saved) = saved {
+            acc.restore_ending(saved.state, saved.error);
+            acc.refresh_phase();
+        }
+    }
+}
+
 impl CardSession {
     pub(super) fn new(acc: StreamAccumulator, card_message_id: Option<String>) -> Self {
         let last_context_sig = acc.context_sig();

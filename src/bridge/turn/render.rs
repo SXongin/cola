@@ -1935,6 +1935,8 @@ pub(super) fn render_turn_parts(
     transcript: &SessionTranscript,
     delivery: &CompactionDelivery,
 ) -> bool {
+    // Issue #1569: the surfacing drain has no renderer; keep a yielded card Waiting.
+    let cast = state::DrainYielded::capture(acc);
     acc.capture_turn_anchor(transcript);
     // The orphan gap this accumulator owes (spec #561, review #569) renders
     // first, on the first read that can place its cursor: the content was never
@@ -1983,6 +1985,7 @@ pub(super) fn render_turn_parts(
         rendered_any |= render_seed_scope(acc, transcript, &scope, &message_positions, &mut seeded_messages);
     }
     let Some(anchor) = acc.turn_anchor().cloned() else {
+        state::DrainYielded::restore(cast, acc);
         return rendered_any;
     };
     // The Turn's change index (#477) is NOT read here: it is resolved once at
@@ -2109,6 +2112,7 @@ pub(super) fn render_turn_parts(
         scope.finish(acc.timeline_mut(), &following);
     }
     hand_over_absorbed_wakes(acc, transcript, &read_positions, delivery, &anchor);
+    state::DrainYielded::restore(cast, acc);
     rendered_any
 }
 
