@@ -493,8 +493,10 @@ default_client = "ada"
    managed package at
    `$CODEX_HOME/packages/app-server-daemon/current/bin/codex`, then the
    configured CLI / `codex` on `PATH`, then ChatGPT Desktop's bundled runtime
-   (`app/resources/codex.exe` in the Windows Appx package,
-   `Contents/Resources/codex` on macOS). Management commands (`daemon
+   (`app/resources/codex.exe` in the Windows Appx package; on macOS the current
+   `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`,
+   `Contents/Resources/codex-cli/bin/codex`, or the legacy
+   `Contents/Resources/codex`, in that order). Management commands (`daemon
    start`/`version`) use the configured/`PATH` CLI first, then the Desktop
    bundle, then the managed package. On a dual install the managed or
    standalone CLI stays selected, and status/doctor name the Desktop bundle

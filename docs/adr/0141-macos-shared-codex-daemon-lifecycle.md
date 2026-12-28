@@ -7,8 +7,10 @@ Issue #1448 (source-derived macOS evidence recorded in #986 and #1295).
 ## Context
 
 On macOS, ChatGPT Desktop falls back to its bundled embedded app-server
-(`ChatGPT.app/Contents/Resources/codex`) unless the bundle's local-daemon
-branch is active. Two app-server processes over one `$CODEX_HOME` fight
+(`ChatGPT.app/Contents/Resources/codex`, or the current
+`Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex` layout; see
+ADR-0139's amendment) unless the bundle's local-daemon branch is active. Two
+app-server processes over one `$CODEX_HOME` fight
 `thread-writer-locks/<thread-id>.lock`; the second `thread/resume` fails with
 `-32600 thread-store conflict: ... already has an active writer`, leaving
 history visible but input blocked.

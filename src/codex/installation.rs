@@ -428,37 +428,87 @@ pub(crate) fn assess_installed_desktop(
     package_version: Option<String>,
     install_location: PathBuf,
     bundled: PathBuf,
-    is_file: impl FnOnce(&Path) -> bool,
-    probe: impl FnOnce(&Path) -> Option<String>,
+    is_file: impl Fn(&Path) -> bool,
+    probe: impl Fn(&Path) -> Option<String>,
+) -> DesktopInstallation {
+    assess_installed_desktop_candidates(package_version, install_location, vec![bundled], is_file, probe)
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn assess_installed_desktop_candidates(
+    package_version: Option<String>,
+    install_location: PathBuf,
+    candidates: Vec<PathBuf>,
+    is_file: impl Fn(&Path) -> bool,
+    probe: impl Fn(&Path) -> Option<String>,
 ) -> DesktopInstallation {
     let mut installation = DesktopInstallation {
         installed: true,
         package_version,
         install_location: Some(install_location),
-        bundled_path: Some(bundled.clone()),
+        bundled_path: candidates.first().cloned(),
         ..DesktopInstallation::default()
     };
-    if !is_file(&bundled) {
-        installation.runtime_error = Some(format!(
-            "Desktop bundled Codex runtime is missing at `{}`",
-            bundled.display()
-        ));
-        return installation;
-    }
-    match probe(&bundled) {
-        Some(version) => {
-            installation.bundled_binary = Some(bundled);
+    let mut unusable = Vec::new();
+    for candidate in &candidates {
+        if !is_file(candidate) {
+            continue;
+        }
+        if let Some(version) = probe(candidate) {
+            installation.bundled_path = Some(candidate.clone());
+            installation.bundled_binary = Some(candidate.clone());
             installation.bundled_version = Some(version);
+            return installation;
         }
-        None => {
-            installation.runtime_error = Some(format!(
-                "Desktop bundled Codex runtime at `{}` could not run `--version` \
-                 (the packaged binary may be encrypted, access-denied, or incompatible)",
-                bundled.display()
-            ));
-        }
+        unusable.push(candidate.clone());
+    }
+    if unusable.is_empty() {
+        let candidates = candidates
+            .iter()
+            .map(|path| format!("`{}`", path.display()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        installation.runtime_error = Some(format!(
+            "Desktop bundled Codex runtime is missing at {candidates}"
+        ));
+    } else {
+        installation.bundled_path = unusable.first().cloned();
+        let unusable = unusable
+            .iter()
+            .map(|path| format!("`{}`", path.display()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        installation.runtime_error = Some(format!(
+            "Desktop bundled Codex runtime at {unusable} could not run `--version` \
+             (the packaged binary may be encrypted, access-denied, or incompatible)"
+        ));
     }
     installation
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_bundled_candidates(location: &Path) -> Vec<PathBuf> {
+    let resources = location.join("Contents").join("Resources");
+    vec![
+        resources
+            .join("codex-cli")
+            .join("CodexCLI.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("codex"),
+        resources.join("codex-cli").join("bin").join("codex"),
+        resources.join("codex"),
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn assess_macos_installed_desktop(
+    location: PathBuf,
+    is_file: impl Fn(&Path) -> bool,
+    probe: impl Fn(&Path) -> Option<String>,
+) -> DesktopInstallation {
+    let candidates = macos_bundled_candidates(&location);
+    assess_installed_desktop_candidates(None, location, candidates, is_file, probe)
 }
 
 #[cfg(target_os = "macos")]
@@ -470,14 +520,7 @@ fn probe_macos_desktop() -> DesktopInstallation {
     let Some(location) = candidates.into_iter().find(|path| path.is_dir()) else {
         return DesktopInstallation::default();
     };
-    let bundled = location.join("Contents").join("Resources").join("codex");
-    assess_installed_desktop(
-        None,
-        location,
-        bundled,
-        crate::update::is_executable_file,
-        cli_version,
-    )
+    assess_macos_installed_desktop(location, crate::update::is_executable_file, cli_version)
 }
 
 /// The CLI version reported by `path --version`, normalised to its version token.

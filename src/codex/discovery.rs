@@ -4976,6 +4976,76 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
     }
 
     #[test]
+    fn macos_bundled_candidates_cover_new_and_legacy_layouts() {
+        let location = PathBuf::from("/apps/ChatGPT.app");
+        let resources = location.join("Contents").join("Resources");
+        assert_eq!(
+            installation::macos_bundled_candidates(&location),
+            vec![
+                resources
+                    .join("codex-cli")
+                    .join("CodexCLI.app")
+                    .join("Contents")
+                    .join("MacOS")
+                    .join("codex"),
+                resources.join("codex-cli").join("bin").join("codex"),
+                resources.join("codex"),
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_bundled_runtime_uses_any_current_or_legacy_layout() {
+        let location = PathBuf::from("/apps/ChatGPT.app");
+        let candidates = installation::macos_bundled_candidates(&location);
+        for (index, version) in [(0, "0.180.0-alpha.5.1"), (1, "0.180.0"), (2, "0.166.0")] {
+            let expected = candidates[index].clone();
+            let installation = installation::assess_macos_installed_desktop(
+                location.clone(),
+                |path| path == expected.as_path(),
+                |path| (path == expected.as_path()).then(|| version.to_string()),
+            );
+            assert_eq!(installation.bundled_path.as_deref(), Some(expected.as_path()));
+            assert_eq!(installation.bundled_binary.as_deref(), Some(expected.as_path()));
+            assert_eq!(installation.bundled_version.as_deref(), Some(version));
+            assert!(installation.runtime_error.is_none());
+        }
+    }
+
+    #[test]
+    fn macos_bundled_runtime_skips_an_unrunnable_candidate_for_the_next_one() {
+        let location = PathBuf::from("/apps/ChatGPT.app");
+        let candidates = installation::macos_bundled_candidates(&location);
+        let broken = candidates[0].clone();
+        let fallback = candidates[2].clone();
+        let installation = installation::assess_macos_installed_desktop(
+            location,
+            |path| path == broken.as_path() || path == fallback.as_path(),
+            |path| (path == fallback.as_path()).then(|| "0.166.0".to_string()),
+        );
+        assert_eq!(installation.bundled_binary.as_deref(), Some(fallback.as_path()));
+        assert_eq!(installation.bundled_version.as_deref(), Some("0.166.0"));
+        assert!(installation.runtime_error.is_none());
+    }
+
+    #[test]
+    fn macos_bundled_runtime_missing_names_every_supported_layout() {
+        let location = PathBuf::from("/apps/ChatGPT.app");
+        let candidates = installation::macos_bundled_candidates(&location);
+        let installation = installation::assess_macos_installed_desktop(location, |_| false, |_| None);
+        assert_eq!(
+            installation.bundled_path.as_deref(),
+            Some(candidates[0].as_path())
+        );
+        assert!(installation.bundled_binary.is_none());
+        let error = installation.runtime_error.expect("runtime error");
+        assert!(error.contains("missing"), "{error}");
+        for candidate in &candidates {
+            assert!(error.contains(&candidate.display().to_string()), "{error}");
+        }
+    }
+
+    #[test]
     fn cli_version_output_is_normalised_to_the_version_token() {
         assert_eq!(
             installation::parse_version_output(b"codex-cli 0.179.0\n").as_deref(),
