@@ -146,10 +146,10 @@ pub(crate) const STATE_FORMAT: FormatSpec = FormatSpec {
 };
 
 /// `sessions.json`: version 1 shipped in 0.16.3–0.17.1; version 2 (Thread
-/// Origin) is the current unshipped format on main.
+/// Origin) shipped in 0.17.2.
 pub(crate) const SESSIONS_FORMAT: FormatSpec = FormatSpec {
     current: 2,
-    shipped: &[1],
+    shipped: &[1, 2],
 };
 
 /// `chain_records.json`: version 1 shipped in 0.16.3, version 3 in 0.17.x;

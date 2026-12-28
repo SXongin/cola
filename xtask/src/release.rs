@@ -769,7 +769,7 @@ tokio = { version = \"1\", features = [\"full\"] }
 
     #[test]
     fn checked_in_release_fixtures_pass_the_format_contract() {
-        for release in ["0.16.3", "0.17.1"] {
+        for release in ["0.16.3", "0.17.1", "0.17.2"] {
             let dir = crate::repo_root().join("tests/fixtures/releases").join(release);
             assert!(
                 validate_release_fixture(&dir).is_ok(),

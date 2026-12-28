@@ -1,0 +1,39 @@
+{
+  "version": 2,
+  "entries": [
+    {
+      "client_id": "default",
+      "thread_key": {
+        "chat_id": "oc_fixture_chat",
+        "thread_id": "omt_fixture_chat"
+      },
+      "session_id": "ses_release_fixture",
+      "directory": "/work/cola-fixture",
+      "origin": "unknown",
+      "agent": "build",
+      "model": "provider/model-fixture",
+      "variant": "high",
+      "auto_accept": true,
+      "topic_anchor": "om_topic_anchor_fixture",
+      "topic_root": "om_topic_root_fixture",
+      "requester_open_id": "ou_fixture_requester",
+      "is_group": false
+    }
+  ],
+  "pending": [
+    {
+      "thread_key": {
+        "chat_id": "oc_fixture_pending",
+        "thread_id": "omt_fixture_pending"
+      },
+      "directory": "/work/cola-pending",
+      "title": "Fixture pending",
+      "agent": "build",
+      "model": "provider/model-fixture",
+      "variant": "high",
+      "auto_accept": false,
+      "topic_anchor": "om_pending_anchor_fixture",
+      "topic_root": "om_pending_root_fixture"
+    }
+  ]
+}

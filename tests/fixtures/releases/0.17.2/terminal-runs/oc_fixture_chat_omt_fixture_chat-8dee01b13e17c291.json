@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "client_id": "default",
+  "run_id": "run_fixture",
+  "chat_id": "oc_fixture_chat",
+  "thread_id": "omt_fixture_chat",
+  "card_id": "om_card_fixture",
+  "log_path": "/tmp/cola-fixture/terminal.log",
+  "command": "echo fixture",
+  "cwd": "/work/cola-fixture",
+  "timeout_ms": 1000,
+  "pids": [4242],
+  "is_group": false,
+  "state": "settled",
+  "ask_ai_submitted": false,
+  "outcome": {
+    "exit_code": 0,
+    "elapsed_ms": 12,
+    "stopped": false,
+    "survivors": false,
+    "output_over_limit": false
+  },
+  "updated_at": 1700000002000
+}
