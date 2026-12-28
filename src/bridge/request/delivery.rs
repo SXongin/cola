@@ -500,6 +500,7 @@ pub(super) async fn refresh_question_block(
         &paint.done,
         paint.open,
         &paint.drafts,
+        &paint.option_pages,
     );
     cards
         .card_handles

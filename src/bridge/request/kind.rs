@@ -30,8 +30,8 @@ use super::permission_click::{
     enable_auto_accept_click, finish_permission_click, permission_click_proof, settle_permission_reply,
 };
 use super::question_click::{
-    QuestionClick, answer_question_click, defer_question_click, open_question_click, reject_question_click,
-    submit_question_click,
+    QuestionClick, answer_question_click, defer_question_click, open_question_click, option_page_click,
+    reject_question_click, submit_question_click,
 };
 
 /// How long the 「稍后」 handler waits for its best-effort Message Pin release.
@@ -1178,6 +1178,7 @@ impl RequestKind for QuestionKind {
             &paint.done,
             paint.open,
             &paint.drafts,
+            &paint.option_pages,
         );
         cards
             .card_handles
@@ -1312,6 +1313,7 @@ impl RequestKind for QuestionKind {
         match click.reply {
             "answer" | "custom" | "confirm" => answer_question_click(flow, handles, &click).await,
             "open" => open_question_click(flow, handles, &click).await,
+            "option_page" => option_page_click(flow, handles, &click).await,
             "submit" => submit_question_click(flow, handles, &click).await,
             "defer" => defer_question_click(flow, handles, &click).await,
             "reject" => reject_question_click(flow, handles, &click).await,
@@ -1338,6 +1340,7 @@ pub(super) fn question_surface(
             &paint.done,
             paint.open,
             &paint.drafts,
+            &paint.option_pages,
         )
     } else {
         crate::feishu::card::question::build_question_card(
@@ -1350,6 +1353,7 @@ pub(super) fn question_surface(
             &paint.done,
             paint.open,
             &paint.drafts,
+            &paint.option_pages,
         )
     };
     // A standalone question card names its Session (issue #815): a first

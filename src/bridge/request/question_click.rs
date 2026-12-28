@@ -441,55 +441,8 @@ pub(super) async fn switch_question_state(
     target: usize,
 ) -> Option<SwitchApplied> {
     flow.with_question_state(click.req_id, |state| {
-        let drafts = draft_inputs(click.value);
-        // A switch rides the box it was submitted with, so it is
-        // honoured only while that box is still the open one: two
-        // taps racing on the pre-switch card (both carrying Q0's
-        // text) must not let the older one overwrite the newer
-        // choice once it lands last.
-        // Which box the switch rode: the button name carries it
-        // (a submit may deliver no `form_value` at all), and the
-        // payload's input name is the fallback for a card
-        // rendered before that segment existed.
-        let from = click
-            .value
-            .get("from_index")
-            .and_then(|v| v.as_u64())
-            .map(|i| i as usize)
-            .or_else(|| drafts.first().map(|(index, _)| *index));
-        let stale = match from {
-            // The box it rides is no longer the open question.
-            Some(from) => state.open() != Some(from),
-            // No box at all: a boolean question's switch carries
-            // none. Fine unless the question open NOW renders a
-            // typed box — repainting would recreate it and erase
-            // what the Host is typing.
-            None => state.open().is_some_and(|open| {
-                state
-                    .request()
-                    .questions
-                    .get(open)
-                    .is_some_and(crate::feishu::card::question::renders_typed_input)
-            }),
-        };
-        if stale {
+        if record_ride_drafts(state, click) {
             return SwitchApplied::Stale;
-        }
-        // A submit that carries a form payload WITHOUT the box
-        // it rode had that box emptied: record the clear, or the
-        // old draft would be seeded back. A callback with no
-        // `form_value` at all is a value-only client (ADR-0094),
-        // which never carried the text — clearing would erase a
-        // draft that client did not touch.
-        let carries_form = click.value.get("form_value").is_some();
-        if let Some(from) = from
-            && carries_form
-            && !drafts.iter().any(|(index, _)| *index == from)
-        {
-            state.record_draft(from, "");
-        }
-        for (index, text) in drafts {
-            state.record_draft(index, text);
         }
         if state.switch_open(target) {
             SwitchApplied::Opened
@@ -498,6 +451,175 @@ pub(super) async fn switch_question_state(
         }
     })
     .await
+}
+
+/// Record the drafts carried by a question-switch or option-page submit, and
+/// say whether the box it rode is stale. Shared by both navigation actions so
+/// the race guard and the empty-box clear cannot drift.
+fn record_ride_drafts(state: &mut crate::bridge::question::QuestionState, click: &QuestionClick<'_>) -> bool {
+    let drafts = draft_inputs(click.value);
+    // A switch rides the box it was submitted with, so it is honoured only
+    // while that box is still the open one: two taps racing on the pre-switch
+    // card (both carrying Q0's text) must not let the older one overwrite the
+    // newer choice once it lands last. Which box it rode comes from the name,
+    // or the payload's input name for a card rendered before that segment.
+    let from = click
+        .value
+        .get("from_index")
+        .and_then(|v| v.as_u64())
+        .map(|i| i as usize)
+        .or_else(|| drafts.first().map(|(index, _)| *index));
+    let stale = match from {
+        Some(from) => state.open() != Some(from),
+        None => state.open().is_some_and(|open| {
+            state
+                .request()
+                .questions
+                .get(open)
+                .is_some_and(crate::feishu::card::question::renders_typed_input)
+        }),
+    };
+    if stale {
+        return true;
+    }
+    // A submit that carries a form payload WITHOUT the box it rode had that
+    // box emptied: record the clear, or the old draft would be seeded back. A
+    // callback with no `form_value` at all is a value-only client (ADR-0094),
+    // which never carried the text — clearing would erase a draft it did not
+    // touch.
+    let carries_form = click.value.get("form_value").is_some();
+    if let Some(from) = from
+        && carries_form
+        && !drafts.iter().any(|(index, _)| *index == from)
+    {
+        state.record_draft(from, "");
+    }
+    for (index, text) in drafts {
+        state.record_draft(index, text);
+    }
+    false
+}
+
+/// One option-list page turn (#1283): a question keeps its own option page,
+/// independent of the open question and #1428's question page. A typed draft
+/// rides a form submit; a stale ride or an unavailable page is refused without
+/// repainting (or answering).
+pub(super) async fn option_page_click(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &QuestionClick<'_>,
+) -> Option<CardActionResult> {
+    let question_index = click
+        .value
+        .get("question_index")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let target = click
+        .value
+        .get("option_page")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    if flow.is_answered(&handles.requests, click.req_id).await {
+        return Some(
+            flow.answered_result(click.req_id)
+                .await
+                .unwrap_or_else(|| question_replay_card(click.inline)),
+        );
+    }
+    if let Some(result) = flow
+        .question_gate(click.req_id, click.directory, click.inline)
+        .await
+    {
+        return Some(result);
+    }
+    let moved = switch_option_page_state(flow, click, question_index, target).await;
+    let Some(moved) = moved else {
+        return Some(flow.missing_question_result(click.directory, click.inline).await);
+    };
+    if click.location_form {
+        flow.persist_location_form_partial(click.req_id).await;
+    }
+    let Some(req) = flow.question_request(click.req_id).await else {
+        return Some(flow.missing_question_result(click.directory, click.inline).await);
+    };
+    let paint = flow
+        .with_question_state(click.req_id, |state| state.paint())
+        .await
+        .unwrap_or_else(|| crate::bridge::question::QuestionPaint::blank(req.questions.len()));
+    let toast = option_page_toast(target, moved);
+    let typed_box_open =
+        crate::feishu::card::question::open_index(req.questions.len(), &paint.done, paint.open)
+            .and_then(|open| req.questions.get(open))
+            .is_some_and(crate::feishu::card::question::renders_typed_input);
+    if moved != OptionPageApplied::Opened && typed_box_open {
+        return Some(CardActionResult {
+            card: None,
+            toast: Some(toast),
+        });
+    }
+    if click.inline {
+        let card = refresh_question_block(
+            &handles.cards,
+            click.host,
+            click.session_id,
+            click.clicked,
+            click.req_id,
+            &req,
+            click.directory.unwrap_or(""),
+            flow,
+        )
+        .await;
+        return Some(CardActionResult {
+            card: match card {
+                Some(card) => Some(card),
+                None => ack_inline_card(&handles.cards, click.host, click.session_id).await,
+            },
+            toast: Some(toast),
+        });
+    }
+    let card = question_surface(flow, &req, click.directory.unwrap_or(""), &paint);
+    Some(CardActionResult {
+        card: Some(card),
+        toast: Some(toast),
+    })
+}
+
+/// Move `question_index` to option page `target`, carrying any typed draft.
+/// `None` when the question state is gone.
+async fn switch_option_page_state(
+    flow: &RequestFlow,
+    click: &QuestionClick<'_>,
+    question_index: usize,
+    target: usize,
+) -> Option<OptionPageApplied> {
+    flow.with_question_state(click.req_id, |state| {
+        if record_ride_drafts(state, click) {
+            return OptionPageApplied::Stale;
+        }
+        match state.switch_option_page(question_index, target) {
+            crate::bridge::question::OptionPageMove::Opened => OptionPageApplied::Opened,
+            crate::bridge::question::OptionPageMove::Unchanged => OptionPageApplied::SamePage,
+            crate::bridge::question::OptionPageMove::Unavailable => OptionPageApplied::Unavailable,
+        }
+    })
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OptionPageApplied {
+    Opened,
+    SamePage,
+    Unavailable,
+    Stale,
+}
+
+fn option_page_toast(target: usize, applied: OptionPageApplied) -> String {
+    match applied {
+        OptionPageApplied::Opened => format!("已切到第 {} 页选项", target + 1),
+        OptionPageApplied::SamePage => "已经是这一页选项".to_string(),
+        OptionPageApplied::Unavailable => "该选项页已失效".to_string(),
+        OptionPageApplied::Stale => "已按最新的选择更新".to_string(),
+    }
 }
 
 pub(super) async fn submit_question_click(

@@ -188,6 +188,7 @@ impl Turn {
             answers: paint.display.clone(),
             done: paint.done.clone(),
             open: paint.open,
+            option_pages: paint.option_pages.clone(),
             drafts: paint.drafts.clone(),
             asked_at,
         });

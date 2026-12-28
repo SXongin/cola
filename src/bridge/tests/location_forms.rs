@@ -47,6 +47,33 @@ fn location_form(request_id: &str) -> QuestionRequest {
     )
 }
 
+/// A Location Form with more options than one option page renders (#1283),
+/// option-only so the page turn is an ordinary action.
+fn option_paged_location_form(request_id: &str) -> QuestionRequest {
+    QuestionRequest::location(
+        request_id,
+        "选择目标".into(),
+        vec![QuestionInfo {
+            key: "target".into(),
+            question: "要部署到哪个目标？".into(),
+            header: "目标".into(),
+            kind: FormFieldKind::String,
+            options: (0..20)
+                .map(|i| QuestionOption {
+                    value: format!("opt{i}"),
+                    label: format!("/opt{i}"),
+                    description: String::new(),
+                })
+                .collect(),
+            custom: Some(false),
+            ..Default::default()
+        }],
+        Some("deploy".into()),
+        Some("请选择部署目标".into()),
+        None,
+    )
+}
+
 /// A Location Form whose only field is a free-text input (the primary
 /// elicitation shape: a typed answer submitted through the card's form).
 fn typed_location_form(request_id: &str) -> QuestionRequest {
@@ -1252,6 +1279,62 @@ async fn a_partial_multi_select_round_trips_through_defer_and_reopen() {
             "production".into()
         ])),
         "the submitted answer is the selection the card showed"
+    );
+}
+
+/// #1283: a Location Form's option page persists in the partial record and a
+/// restart restores it when the form is reopened.
+#[tokio::test]
+async fn a_location_form_option_page_survives_restart_and_reopen() {
+    let fixture = fixture(
+        false,
+        &[("/work", option_paged_location_form("frm_options"))],
+        &[entry("chat_1", "ses_1", "/work")],
+        |_| {},
+    )
+    .await;
+    sweep(&fixture).await;
+    let card = posted_card(&fixture.platform).await;
+    assert!(card_text(&card).contains("选项 1–12 / 20"), "page 1: {card}");
+    let turn = card_buttons(&card)
+        .into_iter()
+        .find(|button| button["value"]["reply"] == "option_page")
+        .map(|button| button["value"].clone())
+        .expect("the next option-page control");
+    assert_eq!(turn["option_page"], 1);
+    let turned = fixture.app.host_action(turn).await.expect("a page turn result");
+    let card = turned.card.expect("the next page repaints");
+    assert!(
+        card_text(&card).contains("选项 13–20 / 20"),
+        "page 2: {}",
+        card_text(&card)
+    );
+    let persisted = persisted_location_form(&fixture.session_file(), "frm_options").expect("the push record");
+    assert_eq!(
+        persisted["partial"]["option_pages"][0], 1,
+        "the option page is in the partial record"
+    );
+
+    let defer = button_with_reply(&card, "defer").expect("a 稍后 control");
+    fixture.app.host_action(defer).await.expect("a defer result");
+    let session_file = fixture.session_file();
+    let (app, platform, _backend) = restart_fixture(
+        &session_file,
+        &[("/work", option_paged_location_form("frm_options"))],
+    )
+    .await;
+    let req = PendingRequest::Question(option_paged_location_form("frm_options"));
+    let handles = app.flow_handles();
+    assert_eq!(
+        app.question.reopen_location_form(&handles, &req, "/work").await,
+        ReopenOutcome::Reopened,
+        "the restarted form reopens"
+    );
+    let reopened = posted_card(&platform).await;
+    assert!(
+        card_text(&reopened).contains("选项 13–20 / 20"),
+        "the restored page paints on the reopened card: {}",
+        card_text(&reopened)
     );
 }
 

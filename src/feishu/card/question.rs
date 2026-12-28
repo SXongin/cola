@@ -22,6 +22,34 @@ const MAX_QUESTIONS_PER_PAGE: usize = 8;
 /// points at the host client, which can render the full form (#1280).
 const MAX_RENDERED_OPTION_BUTTONS: usize = 40;
 
+/// One question's option-list page slice (#1283). The page is clamped to the
+/// last valid page, so a stale/restored index never leaves the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OptionPage {
+    page: usize,
+    start: usize,
+    end: usize,
+    total_pages: usize,
+}
+
+/// How many option pages a question with `options_len` options needs.
+pub(crate) fn option_page_count(options_len: usize) -> usize {
+    options_len.div_ceil(MAX_OPTIONS_PER_QUESTION).max(1)
+}
+
+fn option_page(options_len: usize, requested: usize) -> OptionPage {
+    let total_pages = option_page_count(options_len);
+    let page = requested.min(total_pages - 1);
+    let start = page * MAX_OPTIONS_PER_QUESTION;
+    let end = (start + MAX_OPTIONS_PER_QUESTION).min(options_len);
+    OptionPage {
+        page,
+        start,
+        end,
+        total_pages,
+    }
+}
+
 /// The most characters the free-text answer box accepts. The client enforces
 /// it; the bridge caps a stored draft at the same number, because
 /// `max_length` is a client-side rule.
@@ -412,6 +440,7 @@ pub fn question_elements(
     done: &[bool],
     open: usize,
     drafts: &[String],
+    option_pages: &[usize],
 ) -> Vec<serde_json::Value> {
     let mut md = super::sanitize::CardMarkdown::new();
     // The public question card keeps the semantic "cannot answer"; the
@@ -429,6 +458,7 @@ pub fn question_elements(
         done,
         open,
         drafts,
+        option_pages,
     )
 }
 
@@ -450,6 +480,7 @@ fn question_elements_with(
     done: &[bool],
     open: usize,
     drafts: &[String],
+    option_pages: &[usize],
 ) -> Vec<serde_json::Value> {
     use crate::backend::types::FormFieldKind;
 
@@ -535,12 +566,22 @@ fn question_elements_with(
             let multi = q.is_multi();
             let finalized = is_done(i);
             let block_start = form.len();
-            let shown = q.options.len().min(MAX_OPTIONS_PER_QUESTION).min(option_budget);
+            let option_page = option_page(q.options.len(), option_pages.get(i).copied().unwrap_or(0));
+            let page_options = option_page.end - option_page.start;
+            let shown = page_options.min(option_budget);
 
             // Per-question heading: number + text + status, option bullets while
             // the question is still open (so the full option list reads together
             // with the controls right below), and the running selection.
-            form.push(question_heading(&mut *md, i, q, finalized, selected(i), shown));
+            form.push(question_heading(
+                &mut *md,
+                i,
+                q,
+                finalized,
+                selected(i),
+                &option_page,
+                shown,
+            ));
 
             // Only the open question renders a typed box: it is the card's one
             // input (ADR-0093), and a single input keeps `form_value` — and so
@@ -549,6 +590,15 @@ fn question_elements_with(
             if finalized {
                 // Answered / confirmed: no controls, just the 已选 line above.
             } else {
+                OptionPager {
+                    request_id,
+                    session_id,
+                    directory,
+                    question_index: i,
+                    from: current.unwrap_or(0),
+                    submit: open_typed,
+                }
+                .push(&mut form, &option_page);
                 match q.kind {
                     // An external link is not answerable; acknowledging it is the
                     // only valid answer (the form schema requires the `true`).
@@ -602,7 +652,7 @@ fn question_elements_with(
                         // root-level form (#917 part 3), which left a long
                         // single-select with no control at all. Buttons inside
                         // the form are the proven shape (ADR-0038).
-                        for opt in q.options.iter().take(shown) {
+                        for opt in q.options.iter().skip(option_page.start).take(shown) {
                             // Multi-select buttons show their selected state so
                             // the user can see what's already picked while
                             // still toggling. Selection matches the submitted
@@ -627,19 +677,8 @@ fn question_elements_with(
                                 "value": value,
                             }));
                         }
-                        if q.options.len() > shown {
-                            let note = if shown == 0 {
-                                format!("⚠️ 选项过多（{} 项），请在终端客户端作答。", q.options.len())
-                            } else {
-                                format!(
-                                    "⚠️ 选项过多，只显示前 {shown} 项；完整的 {} 项请在终端客户端作答。",
-                                    q.options.len()
-                                )
-                            };
-                            form.push(json!({
-                                "tag": "markdown",
-                                "content": md.clean(&note),
-                            }));
+                        if page_options > shown {
+                            push_option_omission_note(&mut form, &mut *md, q.options.len(), shown);
                         }
                         option_budget -= shown;
 
@@ -817,7 +856,8 @@ fn question_heading(
     q: &crate::backend::types::QuestionInfo,
     finalized: bool,
     selected: Option<&Vec<String>>,
-    max_options: usize,
+    option_page: &OptionPage,
+    shown: usize,
 ) -> serde_json::Value {
     let mut heading = String::new();
     if finalized {
@@ -839,16 +879,24 @@ fn question_heading(
         if !q.header.is_empty() && q.header != q.question {
             heading.push_str(&format!("\n{}", q.question));
         }
-        let shown = q.options.len().min(max_options);
-        for opt in q.options.iter().take(shown) {
+        if option_page.total_pages > 1 {
+            heading.push_str(&format!(
+                "\n选项 {}–{} / {}",
+                option_page.start + 1,
+                option_page.end,
+                q.options.len()
+            ));
+        }
+        let page_options = q.options.get(option_page.start..option_page.end).unwrap_or(&[]);
+        for opt in page_options.iter().take(shown) {
             if opt.description.is_empty() {
                 heading.push_str(&format!("\n- {}", opt.label));
             } else {
                 heading.push_str(&format!("\n- {} ({})", opt.label, opt.description));
             }
         }
-        if q.options.len() > shown {
-            heading.push_str(&format!("\n…（还有 {} 项未显示）", q.options.len() - shown));
+        if page_options.len() > shown {
+            heading.push_str(&format!("\n…（还有 {} 项未显示）", page_options.len() - shown));
         }
         if let Some(url) = &q.url {
             heading.push_str(&format!("\n🔗 {url}"));
@@ -1003,6 +1051,86 @@ fn switch_button(
     submit: bool,
 ) -> serde_json::Value {
     switch_button_with_label("▸ 作答这道题", request_id, session_id, index, from, submit)
+}
+
+/// The note a card-wide option-button budget truncation emits. An option page
+/// boundary is not an omission and never reaches this helper.
+fn push_option_omission_note(
+    form: &mut Vec<serde_json::Value>,
+    md: &mut super::sanitize::CardMarkdown,
+    total_options: usize,
+    shown: usize,
+) {
+    let note = if shown == 0 {
+        format!("⚠️ 选项过多（{total_options} 项），请在终端客户端作答。")
+    } else {
+        format!("⚠️ 选项过多，只显示前 {shown} 项；完整的 {total_options} 项请在终端客户端作答。")
+    };
+    form.push(json!({
+        "tag": "markdown",
+        "content": md.clean(&note),
+    }));
+}
+
+/// The option-list pager for one question (#1283): an ordinary action button
+/// when the open question has no typed box, or a form submit when it does so
+/// the typed draft rides the repaint. The routing lives in the name too
+/// (`opage|req|ses|qi|page|from`), distinct from the question-switch `open`.
+#[derive(Clone, Copy)]
+struct OptionPager<'a> {
+    request_id: &'a str,
+    session_id: &'a str,
+    directory: &'a str,
+    question_index: usize,
+    from: usize,
+    submit: bool,
+}
+
+impl OptionPager<'_> {
+    fn push(self, form: &mut Vec<serde_json::Value>, page: &OptionPage) {
+        if page.total_pages <= 1 {
+            return;
+        }
+        let previous = (page.page > 0).then(|| page.page - 1);
+        let next = (page.page + 1 < page.total_pages).then(|| page.page + 1);
+        for (label, target) in [("◀ 选项上页", previous), ("选项下页 ▶", next)] {
+            form.push(match target {
+                Some(target) => self.button(label, target),
+                None => json!({
+                    "tag": "button",
+                    "text": { "tag": "plain_text", "content": label },
+                    "type": "default",
+                    "disabled": true,
+                }),
+            });
+        }
+    }
+
+    fn button(self, label: &str, target: usize) -> serde_json::Value {
+        let mut value = question_value(
+            self.request_id,
+            self.session_id,
+            self.directory,
+            self.question_index,
+            "option_page",
+        );
+        value["option_page"] = json!(target);
+        value["from_index"] = json!(self.from);
+        let mut button = json!({
+            "tag": "button",
+            "text": { "tag": "plain_text", "content": label },
+            "type": "default",
+            "value": value,
+        });
+        if self.submit {
+            button["form_action_type"] = json!("submit");
+            button["name"] = json!(format!(
+                "opage|{}|{}|{}|{target}|{}",
+                self.request_id, self.session_id, self.question_index, self.from
+            ));
+        }
+        button
+    }
 }
 
 /// One question-opening control (a folded-question switch or a pager turn):
@@ -1258,9 +1386,20 @@ pub fn build_question_card(
     done: &[bool],
     open: usize,
     drafts: &[String],
+    option_pages: &[usize],
 ) -> serde_json::Value {
     let elements = question_elements(
-        "", None, request_id, session_id, questions, directory, answered, done, open, drafts,
+        "",
+        None,
+        request_id,
+        session_id,
+        questions,
+        directory,
+        answered,
+        done,
+        open,
+        drafts,
+        option_pages,
     );
     let header = if title.is_empty() {
         "❓ AI 想问你".to_string()
@@ -1352,6 +1491,7 @@ pub fn build_location_form_card(
     done: &[bool],
     open: usize,
     drafts: &[String],
+    option_pages: &[usize],
 ) -> serde_json::Value {
     // One card build owns one table budget: the context and the question body
     // must share this sanitizer, or five tables across them (six in total)
@@ -1384,6 +1524,7 @@ pub fn build_location_form_card(
         done,
         open,
         drafts,
+        option_pages,
     );
     // A form cola cannot collect at all (a secret field) is decline-only: the
     // ADR-0103 rule is that the only decision is an explicit 「取消」, so it
@@ -1509,6 +1650,7 @@ pub fn build_uncollectable_card(
         &[],
         0,
         &[],
+        &[],
     ));
     let header = match reason {
         Some(UncollectableReason::ActionRequired) => "❓ 需要在客户端处理",
@@ -1598,6 +1740,7 @@ mod tests {
             &[false],
             0,
             &[],
+            &[],
         );
         let text = card.to_string();
         assert!(
@@ -1672,6 +1815,7 @@ mod tests {
             &[false],
             0,
             &[],
+            &[],
         );
         let elements = form_elements(&card);
         assert!(
@@ -1707,6 +1851,7 @@ mod tests {
             &[false],
             0,
             &[],
+            &[],
         );
         let form = &card["body"]["elements"][0];
         assert_eq!(form["tag"], "form", "one root-level form: {card}");
@@ -1718,51 +1863,260 @@ mod tests {
         );
     }
 
-    /// A model-chosen list longer than the card budget is capped: the card
-    /// stays buildable, names the omission, and never renders the tail.
+    fn options_question(n: usize, custom: Option<bool>) -> crate::backend::types::QuestionInfo {
+        crate::backend::types::QuestionInfo {
+            question: "选一个目录".into(),
+            header: "目录".into(),
+            options: (0..n)
+                .map(|i| crate::backend::types::QuestionOption {
+                    label: format!("/a{i}"),
+                    description: String::new(),
+                    ..Default::default()
+                })
+                .collect(),
+            kind: crate::backend::types::FormFieldKind::String,
+            custom,
+            ..Default::default()
+        }
+    }
+
+    fn option_answers(card: &serde_json::Value) -> Vec<String> {
+        all_elements(card)
+            .into_iter()
+            .filter(|e| e["tag"] == "button" && e["value"]["answer"].is_string())
+            .filter_map(|e| e["value"]["answer"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// #1283: a 200-option question pages its option list inside the same
+    /// card rather than truncating it with a terminal-client note. Each page
+    /// shows 12 buttons and names its range; the pager routes separately from
+    /// the question switch and submits the form so a typed draft can ride it.
     #[test]
-    fn question_card_huge_option_list_is_capped() {
-        let options = (0..200)
-            .map(|i| crate::backend::types::QuestionOption {
-                label: format!("/a{i}"),
-                description: String::new(),
-                ..Default::default()
-            })
-            .collect();
-        let card = build_question_card(
+    fn question_card_pages_a_200_option_list_instead_of_truncating() {
+        let question = options_question(200, None);
+        let first = build_question_card(
             "",
             "que_1",
             "ses_1",
-            &[crate::backend::types::QuestionInfo {
-                question: "选一个目录".into(),
-                header: "目录".into(),
-                options,
-                kind: crate::backend::types::FormFieldKind::String,
-                custom: None,
-                ..Default::default()
-            }],
+            std::slice::from_ref(&question),
             "/tmp/proj/lib",
             &[None],
             &[false],
             0,
             &[],
+            &[0],
         );
-        let elements = form_elements(&card);
-        assert_eq!(
-            elements
-                .iter()
-                .filter(|e| e["tag"] == "button" && e["value"]["answer"].is_string())
-                .count(),
-            MAX_OPTIONS_PER_QUESTION,
-            "the option buttons stop at the card budget: {card}"
-        );
-        let text = card.to_string();
-        assert!(text.contains("选项过多"), "the omission is named: {text}");
+        let answers = option_answers(&first);
+        assert_eq!(answers.len(), MAX_OPTIONS_PER_QUESTION, "12 options on page 1");
+        assert_eq!(answers.first().map(String::as_str), Some("/a0"));
+        assert_eq!(answers.last().map(String::as_str), Some("/a11"));
+        let text = card_text(&first);
+        assert!(text.contains("选项 1–12 / 200"), "page 1 indicator: {text}");
+        assert!(!text.contains("选项过多"), "a page is not an omission: {text}");
         assert!(
-            text.contains("终端客户端"),
-            "the host-client pointer is named: {text}"
+            !text.contains("终端客户端"),
+            "no terminal fallback needed: {text}"
         );
-        assert!(!text.contains("/a12"), "the tail is not rendered: {text}");
+        let elements = form_elements(&first);
+        let next = elements
+            .iter()
+            .find(|e| e["text"]["content"] == "选项下页 ▶")
+            .expect("page 1 offers the next page");
+        assert_eq!(next["value"]["reply"], "option_page");
+        assert_eq!(next["value"]["question_index"], 0);
+        assert_eq!(next["value"]["option_page"], 1);
+        assert_eq!(next["form_action_type"], "submit");
+        assert_eq!(next["name"], "opage|que_1|ses_1|0|1|0");
+        let prev = elements
+            .iter()
+            .find(|e| e["text"]["content"] == "◀ 选项上页")
+            .expect("page 1 has a disabled previous control");
+        assert_eq!(prev["disabled"], true);
+        let input_at = elements
+            .iter()
+            .position(|e| e["tag"] == "input")
+            .expect("the open box stays");
+        let next_at = elements
+            .iter()
+            .position(|e| e["text"]["content"] == "选项下页 ▶")
+            .expect("the option pager stays");
+        assert!(next_at < input_at, "option pager sits above the input: {first}");
+
+        let second = build_question_card(
+            "",
+            "que_1",
+            "ses_1",
+            &[question],
+            "/tmp/proj/lib",
+            &[None],
+            &[false],
+            0,
+            &[],
+            &[1],
+        );
+        let answers = option_answers(&second);
+        assert_eq!(answers.len(), MAX_OPTIONS_PER_QUESTION);
+        assert_eq!(answers.first().map(String::as_str), Some("/a12"));
+        assert_eq!(answers.last().map(String::as_str), Some("/a23"));
+        let text = card_text(&second);
+        assert!(text.contains("选项 13–24 / 200"), "page 2 indicator: {text}");
+        let elements = form_elements(&second);
+        let prev = elements
+            .iter()
+            .find(|e| e["text"]["content"] == "◀ 选项上页")
+            .expect("page 2 offers the previous page");
+        assert_eq!(prev["value"]["option_page"], 0);
+        let next = elements
+            .iter()
+            .find(|e| e["text"]["content"] == "选项下页 ▶")
+            .expect("page 2 offers the next page");
+        assert_eq!(next["value"]["option_page"], 2);
+    }
+
+    #[test]
+    fn an_out_of_range_option_page_clamps_to_the_last_page() {
+        let question = options_question(200, None);
+        let card = build_question_card(
+            "",
+            "que_1",
+            "ses_1",
+            &[question],
+            "/tmp/proj/lib",
+            &[None],
+            &[false],
+            0,
+            &[],
+            &[99],
+        );
+        let answers = option_answers(&card);
+        assert_eq!(answers.len(), 8, "200 = 16*12 + 8: {card}");
+        assert_eq!(answers.first().map(String::as_str), Some("/a192"));
+        assert_eq!(answers.last().map(String::as_str), Some("/a199"));
+        let text = card_text(&card);
+        assert!(text.contains("选项 193–200 / 200"), "last page indicator: {text}");
+        let elements = form_elements(&card);
+        let next = elements
+            .iter()
+            .find(|e| e["text"]["content"] == "选项下页 ▶")
+            .expect("the last page keeps its disabled next control");
+        assert_eq!(next["disabled"], true);
+    }
+
+    #[test]
+    fn a_finalized_question_renders_no_option_pager_or_buttons() {
+        let question = options_question(200, None);
+        let card = build_question_card(
+            "",
+            "que_1",
+            "ses_1",
+            &[question],
+            "/tmp/proj/lib",
+            &[Some(vec!["/a0".into()])],
+            &[true],
+            0,
+            &[],
+            &[1],
+        );
+        assert!(option_answers(&card).is_empty(), "no option buttons: {card}");
+        let text = card.to_string();
+        assert!(!text.contains("选项下页 ▶"), "no option pager: {text}");
+        assert!(!text.contains("选项 13–24 / 200"), "no page indicator: {text}");
+    }
+
+    #[test]
+    fn an_option_page_turn_without_a_typed_box_is_a_plain_action() {
+        let question = options_question(200, Some(false));
+        let card = build_question_card(
+            "",
+            "que_1",
+            "ses_1",
+            &[question],
+            "/tmp/proj/lib",
+            &[None],
+            &[false],
+            0,
+            &[],
+            &[0],
+        );
+        assert_eq!(
+            count_tag(&card, "form"),
+            0,
+            "no direct submit means no form wrapper: {card}"
+        );
+        let next = all_elements(&card)
+            .into_iter()
+            .find(|e| e["text"]["content"] == "选项下页 ▶")
+            .expect("page 1 offers the next page");
+        assert_eq!(next["value"]["reply"], "option_page");
+        assert_eq!(next["value"]["option_page"], 1);
+        assert!(
+            next.get("form_action_type").is_none(),
+            "an option turn with no typed box does not submit: {next}"
+        );
+    }
+
+    /// #1283: eight questions each with a 200-option list still fit the card
+    /// budgets: the shared 40-button option budget holds and the per-question
+    /// option pagers stay inside the component ceiling.
+    #[test]
+    fn option_pages_select_each_questions_own_slice() {
+        let questions = vec![
+            options_question(25, Some(false)),
+            options_question(25, Some(false)),
+        ];
+        let card = build_question_card(
+            "",
+            "que_pages",
+            "ses_1",
+            &questions,
+            "/tmp/proj/lib",
+            &[None, None],
+            &[false, false],
+            0,
+            &[],
+            &[1, 2],
+        );
+        let answers = option_answers(&card);
+        assert!(answers.contains(&"/a12".to_string()));
+        assert!(answers.contains(&"/a24".to_string()));
+        assert!(!answers.contains(&"/a0".to_string()));
+        let text = card.to_string();
+        assert!(text.contains("选项 13–24 / 25"), "question 0 page 2: {text}");
+        assert!(text.contains("选项 25–25 / 25"), "question 1 page 3: {text}");
+    }
+
+    #[test]
+    fn eight_long_option_questions_stay_within_the_card_budgets() {
+        let questions: Vec<_> = (0..8).map(|_| options_question(200, None)).collect();
+        let n = questions.len();
+        let card = build_question_card(
+            "",
+            "que_many_opts",
+            "ses_1",
+            &questions,
+            "/tmp/proj/lib",
+            &vec![None; n],
+            &vec![false; n],
+            0,
+            &[],
+            &vec![0; n],
+        );
+        let answers = option_answers(&card);
+        assert_eq!(
+            answers.len(),
+            MAX_RENDERED_OPTION_BUTTONS,
+            "shared 40-button budget"
+        );
+        assert!(
+            card_text(&card).contains("选项过多") && card_text(&card).contains("终端客户端"),
+            "budget truncation still names the omission: {card}"
+        );
+        let components = crate::feishu::card::session::card_components(&card);
+        assert!(
+            components <= crate::feishu::card::MAX_CARD_COMPONENTS,
+            "components {components} exceed the card ceiling"
+        );
     }
 
     /// The option budget is per CARD, not per question: 17 questions with 12
@@ -1795,6 +2149,7 @@ mod tests {
             &vec![false; n],
             0,
             &[],
+            &[],
         );
         let text = card.to_string();
         // Folded questions put their buttons inside panels, so count the
@@ -1821,6 +2176,11 @@ mod tests {
             !text.contains("Q16"),
             "the question tail is on another page: {text}"
         );
+        let components = crate::feishu::card::session::card_components(&card);
+        assert!(
+            components <= crate::feishu::card::MAX_CARD_COMPONENTS,
+            "components {components} exceed the card ceiling"
+        );
     }
 
     /// #1428: a request past the 8-question page size pages inside the same
@@ -1840,6 +2200,7 @@ mod tests {
             &vec![None; n],
             &vec![false; n],
             0,
+            &[],
             &[],
         );
         let text = first.to_string();
@@ -1877,6 +2238,7 @@ mod tests {
             &vec![None; n],
             &vec![false; n],
             8,
+            &[],
             &[],
         );
         let text = second.to_string();
@@ -1919,6 +2281,7 @@ mod tests {
             &done,
             0,
             &[],
+            &[],
         );
         let next = form_elements(&card)
             .iter()
@@ -1950,6 +2313,7 @@ mod tests {
             &done,
             16,
             &[],
+            &[],
         );
         let prev = form_elements(&card)
             .iter()
@@ -1976,6 +2340,7 @@ mod tests {
             &vec![None; n],
             &vec![false; n],
             7,
+            &[],
             &[],
         );
         let elements = form_elements(&card);
@@ -2020,6 +2385,7 @@ mod tests {
             &vec![false; n],
             0,
             &[],
+            &[],
         );
         assert_eq!(
             count_tag(&card, "form"),
@@ -2051,6 +2417,7 @@ mod tests {
             &[None],
             &[false],
             0,
+            &[],
             &[],
         );
         let elements = all_elements(&card);
@@ -2153,6 +2520,7 @@ mod tests {
             &[false],
             0,
             &[],
+            &[],
         );
         let form = &card["body"]["elements"][0];
         assert_eq!(form["tag"], "form", "one root-level form: {card}");
@@ -2200,6 +2568,7 @@ mod tests {
             &[false],
             0,
             &[],
+            &[],
         );
         let elements = all_elements(&card);
         assert!(
@@ -2243,6 +2612,7 @@ mod tests {
             &[None],
             &[false],
             0,
+            &[],
             &[],
         );
         let elements = form_elements(&card);
@@ -2301,6 +2671,7 @@ mod tests {
             &answered,
             &[false],
             0,
+            &[],
             &[],
         );
         let elements = form_elements(&card);
@@ -2366,6 +2737,7 @@ mod tests {
             &[false],
             0,
             &[],
+            &[],
         );
         let elements = form_elements(&card);
         assert!(
@@ -2401,6 +2773,7 @@ mod tests {
             &[Some(vec!["苹果".to_string()])],
             &[true],
             0,
+            &[],
             &[],
         );
         let text = card.to_string();
@@ -2450,6 +2823,7 @@ mod tests {
             &[None, None],
             &[false, false],
             0,
+            &[],
             &[],
         );
         let text = card.to_string();
@@ -2552,6 +2926,10 @@ mod tests {
             .expect("form elements")
     }
 
+    fn card_text(card: &serde_json::Value) -> String {
+        card.to_string()
+    }
+
     /// How many elements with `tag` the card JSON holds anywhere — the simplest
     /// way to say "exactly one input on this card".
     fn count_tag(value: &serde_json::Value, tag: &str) -> usize {
@@ -2577,6 +2955,7 @@ mod tests {
             &[],
             &[],
             0,
+            &[],
             &[],
         );
         let text = serde_json::to_string(&elements).expect("elements serialize");
@@ -2617,7 +2996,7 @@ mod tests {
             Some("Sign in".into()),
             None,
         );
-        let card = build_location_form_card(&request, "/work", &[], &[], 0, &[]);
+        let card = build_location_form_card(&request, "/work", &[], &[], 0, &[], &[]);
         let text = card.to_string();
         assert!(text.contains("私密输入"), "the secret reason is shown: {text}");
         assert!(
@@ -2657,7 +3036,7 @@ mod tests {
             Some("Pick a directory".into()),
             None,
         );
-        let card = build_location_form_card(&request, "/work", &[], &[], 0, &[]);
+        let card = build_location_form_card(&request, "/work", &[], &[], 0, &[], &[]);
         let text = card.to_string();
         assert!(!text.contains("\"tag\":\"overflow\""), "no folding group: {text}");
         for i in 0..4 {
@@ -2717,7 +3096,7 @@ mod tests {
             Some(format!("{}\n\n{}\n\n{}", table(1), table(2), table(3))),
             None,
         );
-        let card = build_location_form_card(&request, "/w", &[], &[], 0, &[]);
+        let card = build_location_form_card(&request, "/w", &[], &[], 0, &[], &[]);
         let mut content = String::new();
         collect(&card, &mut content);
         assert!(
@@ -2742,6 +3121,7 @@ mod tests {
             &[],
             &[],
             0,
+            &[],
             &[],
         );
         let text = serde_json::to_string(&elements).expect("elements serialize");
@@ -3844,7 +4224,7 @@ mod tests {
             secret: true,
             ..Default::default()
         };
-        let card = build_question_card("", "req", "ses", &[secret], "/work", &[], &[], 0, &[]);
+        let card = build_question_card("", "req", "ses", &[secret], "/work", &[], &[], 0, &[], &[]);
         let json = card.to_string();
         assert!(
             !json.contains("\"tag\":\"input\""),
@@ -3914,6 +4294,7 @@ mod tests {
                 &[None],
                 &[false],
                 0,
+                &[],
                 &[],
             )
         };
@@ -4017,6 +4398,7 @@ mod tests {
             &[false],
             0,
             &[],
+            &[],
         );
         assert_eq!(count_tag(&card, "form"), 0, "no submit, no form: {card}");
         let labels = |card: &serde_json::Value| -> Vec<String> {
@@ -4061,6 +4443,7 @@ mod tests {
             &[true, false],
             0,
             &[],
+            &[],
         );
         assert_eq!(
             count_tag(&card, "form"),
@@ -4103,6 +4486,7 @@ mod tests {
             &[false, false],
             0,
             &[],
+            &[],
         );
         assert_eq!(
             count_tag(&card, "form"),
@@ -4143,7 +4527,7 @@ mod tests {
             Some("Approve?".into()),
             None,
         );
-        let card = build_location_form_card(&request, "/work", &[], &[], 0, &[]);
+        let card = build_location_form_card(&request, "/work", &[], &[], 0, &[], &[]);
         assert_eq!(count_tag(&card, "form"), 0, "no submit, no form: {card}");
         let text = card.to_string();
         assert!(text.contains("\"reply\":\"defer\""), "稍后 stays: {text}");
@@ -4179,6 +4563,7 @@ mod tests {
             &answered,
             &[false],
             0,
+            &[],
             &[],
         );
         let text = card.to_string();
@@ -4260,6 +4645,7 @@ mod tests {
             &[false, false, false],
             0,
             &[],
+            &[],
         );
         let elements = form_elements(&card);
         let panels: Vec<_> = elements
@@ -4338,6 +4724,7 @@ mod tests {
             &[false, false],
             0,
             &[],
+            &[],
         );
         let elements = form_elements(&card);
         let panel = elements
@@ -4386,6 +4773,7 @@ mod tests {
             &[None, None],
             &[false, false],
             0,
+            &[],
             &[],
         );
         let elements = form_elements(&card);
@@ -4439,6 +4827,7 @@ mod tests {
             &[true, false],
             0,
             &[],
+            &[],
         );
         let elements = form_elements(&card);
         let submit = elements
@@ -4469,6 +4858,7 @@ mod tests {
             &[Some(vec!["/a1".into()]), None, None],
             &[true, false, false],
             0,
+            &[],
             &[],
         );
         let elements = form_elements(&card);
@@ -4506,6 +4896,7 @@ mod tests {
             &[false, false],
             1,
             &["草稿一".to_string(), "草稿二".to_string()],
+            &[],
         );
         let elements = form_elements(&card);
         let input = elements
@@ -4554,6 +4945,7 @@ mod tests {
             &[false],
             0,
             &[String::new()],
+            &[],
         );
         let input = form_elements(&card)
             .iter()
@@ -4598,6 +4990,7 @@ mod tests {
             &[false, true, false],
             0,
             &[String::new(), String::new(), String::new()],
+            &[],
         );
         let mut submits: Vec<String> = all_elements(&card)
             .iter()
@@ -4657,6 +5050,7 @@ mod tests {
             &[false],
             0,
             &["12".to_string()],
+            &[],
         );
         let input = form_elements(&card)
             .iter()
@@ -4680,6 +5074,7 @@ mod tests {
             &[None],
             &[false],
             0,
+            &[],
             &[],
         );
         let elements = card["body"]["elements"].as_array().unwrap();
