@@ -485,7 +485,7 @@ async fn pending_topic_plain_reply_skips_own_root_and_seed_injection() {
         assert_eq!(
             *prompt_calls.lock().await,
             vec![if i == 0 {
-                with_cola_context("普通回复")
+                with_platform_context("普通回复")
             } else {
                 "普通回复".to_string()
             }],
@@ -710,7 +710,7 @@ async fn topic_command_created_topic_routes_messages_to_its_session() {
 
     // It must reuse the topic session (ses_topic), not create a new one.
     let calls = prompt_calls.lock().await.clone();
-    assert_eq!(calls, vec![with_cola_context("帮我看看这个目录")]);
+    assert_eq!(calls, vec![with_platform_context("帮我看看这个目录")]);
     let store = app.sessions.lock().await;
     let topic_key = crate::config::ThreadKey::new("chat_1".into(), "omt_created_topic".into());
     assert_eq!(
@@ -2369,7 +2369,7 @@ async fn topic_plain_reply_skips_own_root_and_seed_injection() {
         assert_eq!(
             *prompt_calls.lock().await,
             vec![if i == 0 {
-                with_cola_context("普通回复")
+                with_platform_context("普通回复")
             } else {
                 "普通回复".to_string()
             }],
@@ -2452,7 +2452,7 @@ async fn forget_drops_the_topic_anchors_so_the_root_injects_again() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context(
+        vec![with_platform_context(
             "[引用消息]:\n📌 已创建会话 `api-refactor`\n\n普通回复"
         )],
         "after an unbind the anchors are gone, so the root injects (ADR-0023 amendment)"
@@ -2528,7 +2528,7 @@ async fn topic_explicit_quote_of_real_message_still_injects() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[引用消息]:\n真正的上下文\n\n继续")]
+        vec![with_platform_context("[引用消息]:\n真正的上下文\n\n继续")]
     );
 }
 
@@ -2592,7 +2592,7 @@ async fn manual_topic_plain_reply_injects_user_root() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[引用消息]:\n用户的主题消息\n\n继续")]
+        vec![with_platform_context("[引用消息]:\n用户的主题消息\n\n继续")]
     );
 }
 

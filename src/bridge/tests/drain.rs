@@ -2295,7 +2295,7 @@ async fn pressing_resume_interrupts_then_resumes_and_renders_the_promoted_messag
             .lock()
             .await
             .iter()
-            .filter(|text| crate::bridge::platform_context::strip_cola_context(text) == "第一条消息")
+            .filter(|text| crate::bridge::platform_context::strip_platform_context(text) == "第一条消息")
             .count(),
         1,
         "resume must not submit a second prompt: {:?}",
@@ -2372,7 +2372,7 @@ async fn resume_on_v1_resubmits_a_never_landed_message_into_a_new_turn() {
     );
     assert_eq!(
         backend.prompt_calls.lock().await.clone(),
-        vec![with_cola_context("第一条消息"), "第一条消息".to_string()],
+        vec![with_platform_context("第一条消息"), "第一条消息".to_string()],
         "the degradation submits exactly one new prompt"
     );
     assert_eq!(
@@ -2471,7 +2471,7 @@ async fn resume_on_v1_reuses_the_message_id_when_it_landed_in_between() {
     assert!(backend.resume_calls.lock().await.is_empty());
     assert_eq!(
         backend.prompt_calls.lock().await.clone(),
-        vec![with_cola_context("第一条消息"), "第一条消息".to_string()],
+        vec![with_platform_context("第一条消息"), "第一条消息".to_string()],
         "the degradation submits exactly one new prompt"
     );
     assert_eq!(
@@ -2662,7 +2662,7 @@ async fn a_stale_live_submit_that_never_lands_ends_unreceived() {
             .lock()
             .await
             .iter()
-            .any(|text| text == &with_cola_context("补充一下，改用方案 B")),
+            .any(|text| text == &with_platform_context("补充一下，改用方案 B")),
         "the message must ride its own Turn's prompt: {:?}",
         backend.prompt_calls.lock().await
     );

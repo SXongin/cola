@@ -189,7 +189,7 @@ pub struct SharedCore {
     /// Turn clears the marker when it starts.
     pub stopped_sessions: Arc<Mutex<HashSet<String>>>,
     /// Sessions and user messages that carried the Platform Context (issue #1306).
-    pub platform_context: crate::bridge::platform_context::DeliveredHandle,
+    pub platform_context: crate::bridge::platform_context::PlatformContextHandle,
     /// A Turn's render poll cadence (ms): the incremental renderer while the
     /// prompt is in flight, and the post-prompt drain that keeps rendering a
     /// Supplement's new Turn (ADR-0043). Defaults to 1.5 s; tests store a small
@@ -493,7 +493,7 @@ impl SharedCore {
             platform_context: crate::bridge::platform_context::open_delivered(
                 layout.platform_context(),
                 client_id,
-            ),
+            )?,
             turn_render_poll_ms: Arc::new(std::sync::atomic::AtomicU64::new(1_500)),
             turn_work_context_probe_ms: Arc::new(std::sync::atomic::AtomicU64::new(10_000)),
             turn_follow_grace_ms: Arc::new(std::sync::atomic::AtomicU64::new(600_000)),

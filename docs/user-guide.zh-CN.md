@@ -19,6 +19,7 @@
 | `interactive_surfaces.json` | 重启后重新接管的权限/问答卡片与目录级 Location Form 表面（ADR-0038、ADR-0103） | 与 `session_file` 同目录 |
 | `authored_turns.json` | cola 自己发起的轮次；让自行分配 id 的客户端也能区分自己的消息与外部消息（ADR-0092） | 与 `session_file` 同目录 |
 | `pinned_chats.json` | 持久化的即时提醒置顶 | 与 `session_file` 同目录 |
+| `platform_context.json` | 已注入平台上下文的 message id，重启后 Session Card 仍隐藏旧前缀 | 与 `session_file` 同目录 |
 | `terminal-runs/` | 实时/已结束 `/run` 卡片的终端运行记录 | 与 `session_file` 同目录 |
 | `access.json` | 访问名单（机主；ADR-0035） | `[bridge] access_file` |
 | `cola.lock` | 单实例锁（每台机器只能有一个 cola） | — |

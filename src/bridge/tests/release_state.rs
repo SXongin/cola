@@ -185,6 +185,10 @@ fn load_all(dir: &Path) {
     let access = AccessList::load(&dir.join("access.json"));
     assert_eq!(access.host(), Some("ou_fixture_host"));
 
+    let _platform_context =
+        crate::bridge::platform_context::open_delivered(dir.join("platform_context.json"), DEFAULT_CLIENT_ID)
+            .unwrap();
+
     let _reminder = ReminderState::new(true, Some(dir.join("pinned_chats.json")));
 
     let terminals = TerminalRunRecords::open(dir.join("terminal-runs"), DEFAULT_CLIENT_ID).unwrap();

@@ -4542,7 +4542,7 @@ async fn a_waiting_message_retires_the_adopted_follow_and_is_submitted() {
 
     assert_eq!(
         backend.prompt_calls.lock().await.clone(),
-        vec![with_cola_context("补充一下")],
+        vec![with_platform_context("补充一下")],
         "the message is submitted exactly once, by the Turn the yield unblocked"
     );
     assert!(

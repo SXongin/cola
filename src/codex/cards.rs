@@ -1132,7 +1132,7 @@ async fn a_feishu_prompt_becomes_a_user_message_and_completes() {
     assert_eq!(user.len(), 1, "one user message for one prompt");
     assert_eq!(
         user[0].text(),
-        crate::bridge::platform_context::with_cola_context("please help")
+        crate::bridge::platform_context::with_platform_context("please help")
     );
 }
 

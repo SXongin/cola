@@ -3004,7 +3004,7 @@ pub(crate) struct TurnHandles {
     /// the prompt will run with.
     pub(crate) session_gates: crate::bridge::session_gates::SessionGates,
     /// Sessions and user messages that carried the Platform Context (issue #1306).
-    pub(crate) platform_context: crate::bridge::platform_context::DeliveredHandle,
+    pub(crate) platform_context: crate::bridge::platform_context::PlatformContextHandle,
 }
 
 impl TurnHandles {
@@ -3047,7 +3047,7 @@ pub(crate) struct FlowHandles {
     /// The one owner of the on-disk layout (ADR-0090 §6).
     pub(crate) layout: crate::state::StateLayout,
     /// Sessions and user messages that carried the Platform Context (issue #1306).
-    pub(crate) platform_context: crate::bridge::platform_context::DeliveredHandle,
+    pub(crate) platform_context: crate::bridge::platform_context::PlatformContextHandle,
 }
 
 impl FlowHandles {
@@ -3269,7 +3269,7 @@ pub(crate) struct SnapshotHandles {
     /// request flows use; tests may shorten it.
     pub(crate) read_timeout_ms: u64,
     /// Sessions and user messages that carried the Platform Context (issue #1306).
-    pub(crate) platform_context: crate::bridge::platform_context::DeliveredHandle,
+    pub(crate) platform_context: crate::bridge::platform_context::PlatformContextHandle,
 }
 
 impl SnapshotHandles {
