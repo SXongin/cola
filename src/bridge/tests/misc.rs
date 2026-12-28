@@ -233,7 +233,7 @@ async fn reply_injects_quoted_parent_text() {
     let calls = prompt_calls.lock().await.clone();
     assert_eq!(
         calls,
-        vec![with_cola_context(
+        vec![with_platform_context(
             "[引用消息]:\n父消息：看看这个报错 @李明\n\n还是不行"
         )]
     );
@@ -283,7 +283,7 @@ async fn an_empty_quoted_parent_adds_no_quote_header() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("还是不行")],
+        vec![with_platform_context("还是不行")],
         "an empty parent contributes no quote header"
     );
 }
@@ -342,7 +342,7 @@ async fn reply_to_a_card_quotes_the_rendered_body() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context(
+        vec![with_platform_context(
             "[引用消息]:\n[卡片] **改动已合入**\n| 文件 | 变更 |\n\n继续"
         )]
     );
@@ -403,7 +403,7 @@ async fn a_quoted_card_view_replaces_mentions_after_hydration() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[引用消息]:\n[卡片] @李明 看这里\n\n继续")]
+        vec![with_platform_context("[引用消息]:\n[卡片] @李明 看这里\n\n继续")]
     );
 }
 
@@ -457,7 +457,9 @@ async fn reply_to_a_card_attaches_its_image() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[引用消息]:\n[卡片] 截图如下\n[图片]\n\n继续")]
+        vec![with_platform_context(
+            "[引用消息]:\n[卡片] 截图如下\n[图片]\n\n继续"
+        )]
     );
     assert_eq!(*prompt_files.lock().await, vec![1]);
 }
@@ -504,7 +506,7 @@ async fn reply_to_a_card_degrades_when_the_view_read_fails() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[引用消息]:\n[其他消息]\n\n继续")]
+        vec![with_platform_context("[引用消息]:\n[其他消息]\n\n继续")]
     );
 }
 
@@ -547,7 +549,7 @@ async fn reply_to_a_card_keeps_the_placeholder_when_the_view_read_is_slow() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[引用消息]:\n[其他消息]\n\n继续")]
+        vec![with_platform_context("[引用消息]:\n[其他消息]\n\n继续")]
     );
     // The read did start; the slice's timeout, not a fetch error, degraded it.
     entered.notified().await;
@@ -594,7 +596,7 @@ async fn reply_to_a_card_keeps_the_placeholder_when_the_parent_read_is_slow() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[引用消息]:\n[其他消息]\n\n继续")]
+        vec![with_platform_context("[引用消息]:\n[其他消息]\n\n继续")]
     );
 }
 
@@ -656,7 +658,7 @@ async fn reply_to_a_merged_forward_quotes_its_transcript() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context(
+        vec![with_platform_context(
             "[引用消息]:\n[合并转发]\n[01-02 03:04] 成员 1: 第一条\n  第二行\n[01-02 03:04] 成员 2: 第二条\n（共 2 条）\n\n继续"
         )]
     );
@@ -754,7 +756,7 @@ async fn image_message_attaches_image_and_placeholder() {
     .await;
 
     assert_eq!(*prompt_files.lock().await, vec![1]);
-    assert_eq!(*prompt_calls.lock().await, vec![with_cola_context("[图片]")]);
+    assert_eq!(*prompt_calls.lock().await, vec![with_platform_context("[图片]")]);
 }
 
 /// A `file` message (a PDF) attaches its file and its body names it, so the
@@ -793,7 +795,7 @@ async fn file_message_attaches_file_and_names_it() {
     assert_eq!(*prompt_files.lock().await, vec![1]);
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[文件: P3173R0.pdf]")]
+        vec![with_platform_context("[文件: P3173R0.pdf]")]
     );
     // The payload facts, not just the count: the classified mime, the display
     // name and the bytes.
@@ -850,7 +852,7 @@ async fn unsupported_file_is_reported_not_attached() {
     assert_eq!(*prompt_files.lock().await, vec![0], "nothing attached");
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[文件: x.docx · 未附带：类型不支持]")]
+        vec![with_platform_context("[文件: x.docx · 未附带：类型不支持]")]
     );
     let texts = platform.texts().await.join("\n");
     assert!(
@@ -937,7 +939,7 @@ async fn an_oversize_attachment_is_reported_and_the_turn_continues() {
     assert_eq!(*prompt_files.lock().await, vec![0]);
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[文件: big.pdf · 未附带：超过 20MB]")]
+        vec![with_platform_context("[文件: big.pdf · 未附带：超过 20MB]")]
     );
     let texts = platform.texts().await.join("\n");
     assert!(
@@ -979,7 +981,7 @@ async fn a_non_four_image_is_reported() {
     assert_eq!(*prompt_files.lock().await, vec![0]);
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[图片 · 未附带：类型不支持]")]
+        vec![with_platform_context("[图片 · 未附带：类型不支持]")]
     );
     let texts = platform.texts().await.join("\n");
     assert!(
@@ -1020,7 +1022,7 @@ async fn an_omitted_ref_is_appended_after_the_text() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context(
+        vec![with_platform_context(
             "我发这个文件吧\n[文件: docs · 未附带：类型不支持]"
         )]
     );
@@ -1059,7 +1061,7 @@ async fn a_failed_download_is_reported_as_download_failed() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[文件: broken.pdf · 未附带：下载失败]")]
+        vec![with_platform_context("[文件: broken.pdf · 未附带：下载失败]")]
     );
     let texts = platform.texts().await.join("\n");
     assert!(
@@ -1112,7 +1114,7 @@ async fn a_slow_quoted_download_keeps_the_quoted_text() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[引用消息]:\n[文件: slow.pdf]\n\n看看这个")],
+        vec![with_platform_context("[引用消息]:\n[文件: slow.pdf]\n\n看看这个")],
         "the quoted text must survive a slow attachment download"
     );
     assert_eq!(
@@ -1162,7 +1164,7 @@ async fn reply_to_file_downloads_the_quoted_file() {
     assert_eq!(*prompt_files.lock().await, vec![1]);
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("[引用消息]:\n[文件: q.pdf]\n\n看看这个")]
+        vec![with_platform_context("[引用消息]:\n[文件: q.pdf]\n\n看看这个")]
     );
     assert_eq!(
         platform.download_file_calls.lock().unwrap().clone(),
@@ -1227,7 +1229,7 @@ async fn reply_reports_an_unsupported_quoted_file() {
     assert_eq!(*prompt_files.lock().await, vec![0], "nothing attached");
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context(
+        vec![with_platform_context(
             "[引用消息]:\n我发这个文件吧\n[文件: x.docx]\n\n看看这个\n[文件: x.docx · 未附带：类型不支持]"
         )]
     );
@@ -1272,7 +1274,7 @@ async fn a_forwarded_command_keeps_its_attachment() {
 
     assert_eq!(
         *prompt_calls.lock().await,
-        vec![with_cola_context("/please-read")]
+        vec![with_platform_context("/please-read")]
     );
     assert_eq!(*prompt_files.lock().await, vec![1], "the file must ride along");
 }
@@ -1305,7 +1307,7 @@ async fn reply_degrades_when_quote_fetch_fails() {
     .await;
 
     let calls = prompt_calls.lock().await.clone();
-    assert_eq!(calls, vec![with_cola_context("hi")]);
+    assert_eq!(calls, vec![with_platform_context("hi")]);
 }
 
 /// A `/restart` (or `/update`) issued inside a Topic is announced back

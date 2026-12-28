@@ -795,12 +795,14 @@ impl SessionTranscript {
                 if text.trim().is_empty() && files.is_empty() {
                     return None;
                 }
+                // Deterministic reverse lookup; smallest submission id wins a tie.
                 let id = self
                     .submissions
                     .iter()
-                    .find_map(|(client, server)| {
-                        (server == &message.id).then(|| MessageId::new(client.clone()))
-                    })
+                    .filter(|(_, landed)| *landed == &message.id)
+                    .map(|(submitted, _)| submitted)
+                    .min()
+                    .map(|submitted| MessageId::new(submitted.clone()))
                     .unwrap_or_else(|| message.id.clone());
                 Some((
                     position,
@@ -1766,11 +1768,14 @@ impl TailEntry {
     }
 }
 
-/// One conversation message's tail entry: its role, created time, verbatim text,
-/// and the File Contents it carries (a files-only message has an empty `text`
-/// and at least one file; ADR-0076).
+/// One conversation message's tail entry: its role, created time, text, and
+/// the File Contents it carries (a files-only message has an empty `text` and
+/// at least one file; ADR-0076). [`Self::text`] is verbatim from the transcript;
+/// the Session Snapshot strips the exact Platform Context prefix only when its
+/// delivery record names this message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TailMessage {
+    /// The consumer-facing id (a client-assigned item id maps back to cola's submission id).
     pub id: MessageId,
     pub role: MessageRole,
     pub created_ms: i64,

@@ -12,10 +12,12 @@ const CAPABILITY_STATUS_TIMEOUT_MS: u64 = 2_000;
 
 /// The **Session Snapshot** read (ADR-0028, ADR-0100): the state a takeover or
 /// a `/card` read reports — status, the pending requests, the transcript tail.
-/// Built purely from server reads, never from a prompt, a session write, or a
-/// guess. Each source is best-effort: a read failure degrades that field
-/// (status → `None`, lists → empty) and is logged, so a read can never be
-/// blocked by the gather.
+/// Built from server reads plus the local Platform Context delivery record
+/// (`platform_context.json`), which hides the exact injected prefix from the
+/// tail message that carried it; otherwise nothing comes from a prompt, a
+/// session write, or a guess. Each source is best-effort: a read failure
+/// degrades that field (status → `None`, lists → empty) and is logged, so a
+/// read can never be blocked by the gather.
 #[derive(Clone)]
 pub struct SnapshotData {
     pub session_id: String,
@@ -49,7 +51,8 @@ pub struct SnapshotData {
     /// interleaved at their server positions — a marker that never consumes one
     /// of the tail's four message slots (ADR-0082) — from the Session
     /// Transcript's shared `transcript_tail` projection (a files-only user
-    /// message is included, for its record line).
+    /// message is included, for its record line). An injected Platform Context
+    /// prefix is stripped from the recorded message.
     pub tail: Vec<TailEntry>,
     /// The newest user message's anchor — its identity together with its
     /// server time — from the Session Transcript's read order. The busy-adopt
@@ -92,7 +95,8 @@ impl SnapshotData {
 
 /// Gather everything a Session Card read needs for an adopted session
 /// `(session_id, directory)` — status, adopt-time pendings for THIS session,
-/// and the Session Transcript's newest user + tail — from server reads alone.
+/// and the Session Transcript's newest user + tail (with an injected Platform
+/// Context prefix stripped from the message its delivery record names).
 /// Best-effort per source.
 pub(crate) async fn gather_snapshot_for(
     handles: &SnapshotHandles,
@@ -104,7 +108,7 @@ pub(crate) async fn gather_snapshot_for(
 
 pub(crate) async fn gather_snapshot(
     backend: &Arc<dyn crate::backend::Backend>,
-    platform_context: &crate::bridge::platform_context::DeliveredHandle,
+    platform_context: &crate::bridge::platform_context::PlatformContextHandle,
     session_id: &str,
     directory: &str,
 ) -> SnapshotData {
@@ -200,7 +204,8 @@ pub(crate) async fn gather_snapshot(
                     message.id.as_str(),
                 )
             {
-                message.text = crate::bridge::platform_context::strip_cola_context(&message.text).to_string();
+                message.text =
+                    crate::bridge::platform_context::strip_platform_context(&message.text).to_string();
             }
         }
         tail
@@ -351,15 +356,7 @@ pub(crate) async fn adoption_line(
         // degrade to the title-only line on timeout (no status is omitted, not
         // guessed).
         let read = crate::bridge::bounded_call("adoption read", handles.read_timeout_ms, async {
-            Ok::<_, crate::error::BridgeError>(
-                gather_snapshot(
-                    &handles.backend,
-                    &handles.platform_context,
-                    &info.id,
-                    &info.directory,
-                )
-                .await,
-            )
+            Ok::<_, crate::error::BridgeError>(gather_snapshot_for(handles, &info.id, &info.directory).await)
         })
         .await;
         let data = read
@@ -469,7 +466,8 @@ mod tests {
         let platform_context = crate::bridge::platform_context::open_delivered(
             dir.path().join("platform_context.json"),
             crate::config::DEFAULT_CLIENT_ID,
-        );
+        )
+        .unwrap();
         gather_snapshot(&backend, &platform_context, "ses_adopted", "/work/proj").await
     }
 
@@ -477,14 +475,14 @@ mod tests {
         dir: &tempfile::TempDir,
         session_id: &str,
         message_id: &str,
-    ) -> crate::bridge::platform_context::DeliveredHandle {
+    ) -> crate::bridge::platform_context::PlatformContextHandle {
         let file = serde_json::json!({
             "version": crate::state::STATE_FORMAT_VERSION,
             "messages": { crate::config::DEFAULT_CLIENT_ID: { session_id: [message_id] } },
         });
         let path = dir.path().join("platform_context.json");
         std::fs::write(&path, file.to_string()).unwrap();
-        crate::bridge::platform_context::open_delivered(path, crate::config::DEFAULT_CLIENT_ID)
+        crate::bridge::platform_context::open_delivered(path, crate::config::DEFAULT_CLIENT_ID).unwrap()
     }
 
     /// Issue #1306: the injected Platform Context prefix is stripped from the
@@ -492,8 +490,8 @@ mod tests {
     /// user-authored message with the same leading text stays verbatim.
     #[tokio::test]
     async fn platform_context_prefix_is_stripped_only_for_injected_messages() {
-        let injected = crate::bridge::platform_context::with_cola_context("帮我改一下登录");
-        let pasted = crate::bridge::platform_context::with_cola_context("粘贴的上下文");
+        let injected = crate::bridge::platform_context::with_platform_context("帮我改一下登录");
+        let pasted = crate::bridge::platform_context::with_platform_context("粘贴的上下文");
         let backend = typed_backend(vec![
             user("msg_injected", 1_000, &[injected.as_str()]),
             user("msg_pasted", 2_000, &[pasted.as_str()]),
@@ -515,7 +513,7 @@ mod tests {
     /// `submissions`, so the tail still matches and strips.
     #[tokio::test]
     async fn platform_context_strip_resolves_codex_submission_ids() {
-        let injected = crate::bridge::platform_context::with_cola_context("帮我改一下登录");
+        let injected = crate::bridge::platform_context::with_platform_context("帮我改一下登录");
         let transcript = SessionTranscript::new(vec![user("item-1", 1_000, &[injected.as_str()])])
             .with_submissions(std::collections::HashMap::from([(
                 "msg_cola_1".to_string(),

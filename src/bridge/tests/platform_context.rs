@@ -4,39 +4,65 @@
 
 use std::sync::Arc;
 
-use crate::bridge::platform_context::{COLA_CONTEXT, strip_cola_context, with_cola_context};
+use crate::bridge::platform_context::{COLA_CONTEXT, strip_platform_context, with_platform_context};
 use crate::bridge::test_support::*;
 use crate::bridge::turn::Turn;
 use crate::config::ThreadKey;
 use crate::feishu::card::CardState;
 
 #[test]
-fn constant_is_bounded_and_leaks_no_internal_ids() {
+fn constant_is_bounded_in_english() {
     assert!(
         COLA_CONTEXT.chars().count() <= 500,
         "COLA_CONTEXT is {} chars, over the 500-char cap",
         COLA_CONTEXT.chars().count()
     );
+    assert!(COLA_CONTEXT.is_ascii(), "the context is written in English");
+}
+
+#[test]
+fn constant_leaks_no_internal_ids() {
     for token in ["ou_", "oc_", "ses_", "msg_"] {
         assert!(
             !COLA_CONTEXT.contains(token),
             "COLA_CONTEXT must not contain internal id token `{token}`"
         );
     }
-    assert!(COLA_CONTEXT.is_ascii(), "the context is written in English");
-    assert!(COLA_CONTEXT.contains("Markdown images"));
+}
+
+#[test]
+fn constant_states_the_platform_and_file_facts() {
     assert!(COLA_CONTEXT.contains("Feishu"));
+    assert!(COLA_CONTEXT.contains("Markdown images"));
     assert!(COLA_CONTEXT.contains("oversized files are not sent"));
+}
+
+#[test]
+fn unsupported_platform_context_version_is_refused_and_left_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("platform_context.json");
+    let raw = r#"{"version":99,"messages":{}}"#;
+    std::fs::write(&path, raw).unwrap();
+    let Err(error) =
+        crate::bridge::platform_context::open_delivered(path.clone(), crate::config::DEFAULT_CLIENT_ID)
+    else {
+        panic!("an unsupported version must be refused");
+    };
+    assert!(
+        error.to_string().contains("unsupported format version 99"),
+        "the refusal names the version: {error}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
 }
 
 #[test]
 fn prefix_round_trips_to_the_users_text() {
     let user = "帮我看下这个报错";
-    let sent = with_cola_context(user);
+    let sent = with_platform_context(user);
     assert!(sent.starts_with(COLA_CONTEXT));
-    assert_eq!(strip_cola_context(&sent), user);
-    assert_eq!(strip_cola_context(user), user);
-    assert_eq!(strip_cola_context(COLA_CONTEXT), COLA_CONTEXT);
+    assert_eq!(strip_platform_context(&sent), user);
+    assert_eq!(strip_platform_context(user), user);
+    assert_eq!(strip_platform_context(COLA_CONTEXT), COLA_CONTEXT);
 }
 
 /// The scripted Turn context under test, with its own `msg_cola_` id.
@@ -86,24 +112,11 @@ async fn first_prompt_carries_platform_context_and_later_prompts_do_not() {
 
     let calls = prompt_calls.lock().await.clone();
     assert_eq!(calls.len(), 2, "both prompts reached the Backend: {calls:?}");
-    assert_eq!(calls[0], with_cola_context("第一条"));
+    assert_eq!(calls[0], with_platform_context("第一条"));
     assert_eq!(
         calls[1], "第二条",
         "the second prompt carries no Platform Context"
     );
-    assert!(!calls[1].contains(COLA_CONTEXT));
-    use crate::bridge::platform_context::session_sent;
-    assert!(session_sent(&app.platform_context, "ses_test"));
-    assert!(crate::bridge::platform_context::message_was_injected(
-        &app.platform_context,
-        "ses_test",
-        "msg_cola_1"
-    ));
-    assert!(!crate::bridge::platform_context::message_was_injected(
-        &app.platform_context,
-        "ses_test",
-        "msg_cola_2"
-    ));
 }
 
 /// An accepted prompt is marked before the later commit step can be cancelled:
@@ -149,7 +162,7 @@ async fn accepted_prompt_stays_marked_when_cancelled_before_commit() {
     .unwrap();
     let calls = prompt_calls.lock().await.clone();
     assert_eq!(calls.len(), 2, "both prompts reached the Backend: {calls:?}");
-    assert_eq!(calls[0], with_cola_context("第一条"));
+    assert_eq!(calls[0], with_platform_context("第一条"));
     assert_eq!(calls[1], "第二条");
 }
 
@@ -184,8 +197,8 @@ async fn failed_first_prompt_retries_the_context_once() {
         2,
         "the failed submit and its retry both reached the Backend: {calls:?}"
     );
-    assert_eq!(calls[0], with_cola_context("重试我"));
-    assert_eq!(calls[1], with_cola_context("重试我"));
+    assert_eq!(calls[0], with_platform_context("重试我"));
+    assert_eq!(calls[1], with_platform_context("重试我"));
     assert_eq!(
         calls[1].matches(COLA_CONTEXT).count(),
         1,
@@ -214,14 +227,10 @@ async fn persisted_injected_message_is_stripped_from_tail_after_restart() {
     )
     .await
     .unwrap();
-    assert!(
-        dir.path().join("platform_context.json").exists(),
-        "the accepted message id is persisted beside sessions.json"
-    );
     drop(app);
 
-    let injected = with_cola_context("第一条");
-    let pasted = with_cola_context("粘贴的上下文");
+    let injected = with_platform_context("第一条");
+    let pasted = with_platform_context("粘贴的上下文");
     let mut mock = MockBackend::new(Vec::new());
     mock.given_transcript(
         "ses_test",
@@ -259,6 +268,38 @@ async fn persisted_injected_message_is_stripped_from_tail_after_restart() {
     assert_eq!(texts, vec!["第一条", pasted.as_str()]);
 }
 
+/// A restart keeps the process-local send set empty, so the first successful
+/// prompt after the restart receives one context again.
+#[tokio::test]
+async fn restart_reinjects_the_context_once() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let backend = MockBackend::new(realistic_parts());
+    let (app, _platform) = build_app(test_config(&session_file), backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+    Turn::run(
+        &app.turn_handles(),
+        prompt_ctx("ses_test", "第一条", "msg_cola_1"),
+    )
+    .await
+    .unwrap();
+    drop(app);
+
+    let backend = MockBackend::new(realistic_parts());
+    let prompt_calls = backend.prompt_calls.clone();
+    let (restarted, _platform) = build_app(test_config(&session_file), backend).await;
+    seed_session(&restarted, "ses_test", &fixture_dir("work")).await;
+    Turn::run(
+        &restarted.turn_handles(),
+        prompt_ctx("ses_test", "第二条", "msg_cola_2"),
+    )
+    .await
+    .unwrap();
+    let calls = prompt_calls.lock().await.clone();
+    assert_eq!(calls, vec![with_platform_context("第二条")]);
+}
+
 /// A Supplement (steer) is not a Turn submit: its text reaches the Backend
 /// without the Platform Context.
 #[tokio::test]
@@ -294,5 +335,4 @@ async fn steer_text_carries_no_platform_context() {
     })
     .await;
     assert_eq!(calls, vec!["补充一下".to_string()]);
-    assert!(!calls[0].contains(COLA_CONTEXT));
 }

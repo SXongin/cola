@@ -90,7 +90,7 @@ use crate::bridge::chain::{ChainRecord, DeliveredCompaction, EndingKey, Rendered
 use crate::bridge::handles::{CardsHandle, NoticeRules, RequestsHandle, SessionsHandle, TurnHandles};
 use crate::bridge::turn::probe::WorkContextProbe;
 use crate::bridge::turn::state::{EndingWrite, StreamAccumulator};
-use crate::bridge::{platform_context as context, span};
+use crate::bridge::{platform_context, span};
 use crate::config::ThreadKey;
 use crate::feishu::card::skill::SkillDisplay;
 
@@ -1103,7 +1103,7 @@ impl Turn {
             .backend
             .prompt(
                 &self.session_id,
-                &context::prompt_text_for(handles, &self.session_id, &self.text),
+                &platform_context::prompt_text_for(handles, &self.session_id, &self.text),
                 &self.files,
                 &self.skills,
                 if next_turn_pending { None } else { model.as_ref() },
@@ -1116,7 +1116,7 @@ impl Turn {
                 Some(&self.cola_message_id),
             )
             .await;
-        context::note(
+        platform_context::note(
             handles,
             &self.session_id,
             &self.cola_message_id,

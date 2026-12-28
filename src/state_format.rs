@@ -178,6 +178,7 @@ const STATE_FILES: &[&str] = &[
     "authored_turns.json",
     "access.json",
     "pinned_chats.json",
+    "platform_context.json",
     "companion.json",
 ];
 
