@@ -449,9 +449,11 @@ fn assess_installed_desktop_candidates(
         bundled_path: candidates.first().cloned(),
         ..DesktopInstallation::default()
     };
+    let mut missing = Vec::new();
     let mut unusable = Vec::new();
     for candidate in &candidates {
         if !is_file(candidate) {
+            missing.push(candidate.clone());
             continue;
         }
         if let Some(version) = probe(candidate) {
@@ -462,25 +464,33 @@ fn assess_installed_desktop_candidates(
         }
         unusable.push(candidate.clone());
     }
-    if unusable.is_empty() {
-        let candidates = candidates
+    let listed = |paths: &[PathBuf]| {
+        paths
             .iter()
             .map(|path| format!("`{}`", path.display()))
             .collect::<Vec<_>>()
-            .join(", ");
+            .join(", ")
+    };
+    if unusable.is_empty() {
         installation.runtime_error = Some(format!(
-            "Desktop bundled Codex runtime is missing at {candidates}"
+            "Desktop bundled Codex runtime is missing at {}",
+            listed(&missing)
+        ));
+    } else if missing.is_empty() {
+        installation.bundled_path = unusable.first().cloned();
+        installation.runtime_error = Some(format!(
+            "Desktop bundled Codex runtime at {} could not run `--version` \
+             (the packaged binary may be encrypted, access-denied, or incompatible)",
+            listed(&unusable)
         ));
     } else {
         installation.bundled_path = unusable.first().cloned();
-        let unusable = unusable
-            .iter()
-            .map(|path| format!("`{}`", path.display()))
-            .collect::<Vec<_>>()
-            .join(", ");
         installation.runtime_error = Some(format!(
-            "Desktop bundled Codex runtime at {unusable} could not run `--version` \
-             (the packaged binary may be encrypted, access-denied, or incompatible)"
+            "Desktop bundled Codex runtime is unavailable: {} could not run `--version` \
+             (the packaged binary may be encrypted, access-denied, or incompatible); \
+             missing at {}",
+            listed(&unusable),
+            listed(&missing)
         ));
     }
     installation
@@ -511,16 +521,31 @@ pub(crate) fn assess_macos_installed_desktop(
     assess_installed_desktop_candidates(None, location, candidates, is_file, probe)
 }
 
-#[cfg(target_os = "macos")]
-fn probe_macos_desktop() -> DesktopInstallation {
-    let mut candidates = vec![PathBuf::from("/Applications/ChatGPT.app")];
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join("Applications/ChatGPT.app"));
-    }
-    let Some(location) = candidates.into_iter().find(|path| path.is_dir()) else {
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn probe_macos_desktop_at(
+    locations: Vec<PathBuf>,
+    is_dir: impl Fn(&Path) -> bool,
+    is_file: impl Fn(&Path) -> bool,
+    probe: impl Fn(&Path) -> Option<String>,
+) -> DesktopInstallation {
+    let Some(location) = locations.into_iter().find(|path| is_dir(path)) else {
         return DesktopInstallation::default();
     };
-    assess_macos_installed_desktop(location, crate::update::is_executable_file, cli_version)
+    assess_macos_installed_desktop(location, is_file, probe)
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_desktop() -> DesktopInstallation {
+    let mut locations = vec![PathBuf::from("/Applications/ChatGPT.app")];
+    if let Some(home) = dirs::home_dir() {
+        locations.push(home.join("Applications/ChatGPT.app"));
+    }
+    probe_macos_desktop_at(
+        locations,
+        |path| path.is_dir(),
+        crate::update::is_executable_file,
+        cli_version,
+    )
 }
 
 /// The CLI version reported by `path --version`, normalised to its version token.

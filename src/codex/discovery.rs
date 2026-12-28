@@ -5046,6 +5046,44 @@ other 99 me 12u unix 0x00000000000000cc 0t0 0x00000000000000cc
     }
 
     #[test]
+    fn macos_bundled_runtime_mixed_failure_names_every_supported_layout() {
+        let location = PathBuf::from("/apps/ChatGPT.app");
+        let candidates = installation::macos_bundled_candidates(&location);
+        let broken = candidates[0].clone();
+        let installation =
+            installation::assess_macos_installed_desktop(location, |path| path == broken.as_path(), |_| None);
+        assert_eq!(installation.bundled_path.as_deref(), Some(broken.as_path()));
+        assert!(installation.bundled_binary.is_none());
+        let error = installation.runtime_error.expect("runtime error");
+        assert!(error.contains("could not run"), "{error}");
+        assert!(error.contains("missing"), "{error}");
+        for candidate in &candidates {
+            assert!(error.contains(&candidate.display().to_string()), "{error}");
+        }
+    }
+
+    #[test]
+    fn macos_desktop_probe_wires_the_supported_candidate_layouts() {
+        let system_location = PathBuf::from("/Applications/ChatGPT.app");
+        let home_location = PathBuf::from("/Users/demo/Applications/ChatGPT.app");
+        let candidates = installation::macos_bundled_candidates(&home_location);
+        let expected = candidates[1].clone();
+        let installation = installation::probe_macos_desktop_at(
+            vec![system_location, home_location.clone()],
+            |path| path == home_location.as_path(),
+            |path| path == expected.as_path(),
+            |path| (path == expected.as_path()).then(|| "0.180.0".to_string()),
+        );
+        assert_eq!(
+            installation.install_location.as_deref(),
+            Some(home_location.as_path())
+        );
+        assert_eq!(installation.bundled_binary.as_deref(), Some(expected.as_path()));
+        assert_eq!(installation.bundled_version.as_deref(), Some("0.180.0"));
+        assert!(installation.runtime_error.is_none());
+    }
+
+    #[test]
     fn cli_version_output_is_normalised_to_the_version_token() {
         assert_eq!(
             installation::parse_version_output(b"codex-cli 0.179.0\n").as_deref(),
