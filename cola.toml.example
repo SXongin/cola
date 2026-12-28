@@ -94,8 +94,13 @@ app_secret = "your-app-secret"
 
 # A second Agent Client (ADR-0090). `[opencode]` above is the implicit Agent
 # Client `default`; declare any other by id, pick the active one with
-# `[bridge] default_client`, and give it its own options. `opencode` is the
-# only kind this release can attach to; `codex` is reserved for its adapter.
+# `[bridge] default_client`, and give it its own options. Supported kinds are
+# `opencode` and `codex`; a named client does not inherit `[opencode]`.
 # [clients.ada]
 # kind = "codex"                   # required: opencode | codex
-# (an opencode Agent Client also accepts url / start_server / generation / model)
+# start_server = "auto"            # codex: auto (default) | never | eager
+# sandbox = "workspace-write"      # codex new-thread default: read-only | workspace-write | danger-full-access
+# approval_policy = "on-request"   # codex new-thread default: untrusted | on-request | never
+# reasoning_summary = "auto"       # codex: auto (default) | concise | detailed | none
+# computer_use = false             # codex, Windows only: opt-in Computer Use
+# (an opencode Agent Client accepts url / start_server / generation / model)

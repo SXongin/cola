@@ -755,6 +755,80 @@ echo hi
         }
     }
 
+    /// The AI setup guide keeps the client-choice contract (#1409): ask when
+    /// both clients are available, recognize Desktop-only Codex, and write
+    /// the chosen named client before `cola setup` on a fresh config.
+    #[test]
+    fn the_ai_setup_guide_keeps_the_client_choice_contract() {
+        let root = crate::repo_root();
+        let guide = read_doc(&root.join("docs/ai-setup.md")).expect("docs/ai-setup.md must be readable");
+        for needle in [
+            "Both available: ask the user which one they want; do not pick silently.",
+            "desktop-only",
+            "cola companion status --json",
+            "Use this when a Codex runtime is available",
+            "Codex runtime has neither binary on `PATH`",
+            "[clients.codex]",
+            "default_client = \"codex\"",
+        ] {
+            assert!(
+                guide.contains(needle),
+                "docs/ai-setup.md must keep the client-choice rule: {needle}"
+            );
+        }
+    }
+
+    /// The AI setup guide keeps the security contract: no credential display
+    /// (including diff context), `cola setup` owns Feishu, and config edits
+    /// are backed up, confirmed and validated.
+    #[test]
+    fn the_ai_setup_guide_keeps_the_safety_contract() {
+        let root = crate::repo_root();
+        let guide = read_doc(&root.join("docs/ai-setup.md")).expect("docs/ai-setup.md must be readable");
+        for needle in [
+            "Never open or read a raw config",
+            "redacted view",
+            "keeps `[feishu]` opaque and never",
+            "omit or redact them from every diff you show",
+            "Feishu app binding goes through `cola setup` only",
+            "show the user a diff that omits or redacts",
+            "Before editing, keep a backup",
+            "cola config validate",
+            "cola doctor --no-turn-check --json",
+        ] {
+            assert!(
+                guide.contains(needle),
+                "docs/ai-setup.md must keep the safety rule: {needle}"
+            );
+        }
+    }
+
+    /// README and both user guides point readers at the AI setup guide.
+    #[test]
+    fn the_ai_setup_guide_is_linked_from_user_docs() {
+        let root = crate::repo_root();
+        for path in ["README.md", "docs/user-guide.md", "docs/user-guide.zh-CN.md"] {
+            let content = read_doc(&root.join(path)).expect("the linking doc must be readable");
+            assert!(
+                content.contains("ai-setup.md"),
+                "{path} must link docs/ai-setup.md"
+            );
+        }
+    }
+
+    /// The broken-client runtime diagnostic uses the public GitHub URL because
+    /// release archives ship only the binaries.
+    #[test]
+    fn the_preflight_diagnostic_points_at_the_public_guide_url() {
+        let root = crate::repo_root();
+        let preflight =
+            read_doc(&root.join("src/preflight.rs")).expect("the preflight diagnostic must be readable");
+        assert!(
+            preflight.contains("https://github.com/SXongin/cola/blob/main/docs/ai-setup.md"),
+            "the preflight diagnostic must point at the public guide URL"
+        );
+    }
+
     /// The acceptance criterion's "passes on the tree": the repository's own
     /// pair is structurally in sync, so any future drift fails this test too.
     #[test]

@@ -71,6 +71,14 @@ cola 以企业自建应用的身份与飞书通信。首选方式是用 `cola se
 （App Binding）；手动在控制台配置与 `/claim` 仍然保留为**高级 / 无头 / 回退**
 路径。
 
+### 让 coding agent 帮你配置
+
+如果你本机已有 coding agent（OpenCode、Codex、Claude Code 等），可以把
+[AI 配置指南](ai-setup.md) 发给它，让它按文档在这台机器上配置 cola。指南会
+说明如何检查环境、选择 Agent Client、在你的确认下写入或修复 `cola.toml`、通过
+`cola setup` 完成飞书绑定并验证就绪状态。飞书扫码和机主认领仍由你本人完成；
+agent 不会泄露你的 app secret，也不会直接调用飞书 API。
+
 ### 使用 `cola setup` 自动配置
 
 ```bash
@@ -121,8 +129,8 @@ Agent 客户端预检。它会列出所有已配置客户端的 kind 与端点�
 与 `codex` 都在或都不在 `PATH` 上时写入 `[opencode]`，仅找到 `codex` 时写入
 `[clients.codex]`（`kind = "codex"`）及 `[bridge] default_client = "codex"`——
 同时保留文件其余内容且无需额外确认；损坏的客户端配置只报告错误并指向
-`cola config validate` 与本地引导技能，绝不静默修复。传 `--json` 会以结构化
-JSON 输出绑定与本地预检结论（进度写到 stderr）。
+`cola config validate` 与 [AI 配置指南](ai-setup.md)，绝不静默修复。传 `--json`
+会以结构化 JSON 输出绑定与本地预检结论（进度写到 stderr）。
 
 交互式终端下，未认领的实例会展示扫码用户的飞书身份，并询问是否将该用户设为
 机主（Host）。确认才会写入机主；拒绝则保持未认领并打印 `/claim` 指引。非 TTY
@@ -192,7 +200,8 @@ JSON 输出绑定与本地预检结论（进度写到 stderr）。
 ## 配置
 
 查找顺序：`cola --config <path>`（原样使用）→ `./cola.toml` → `~/.cola/cola.toml`。
-只有 `[feishu]` 是必填的。
+只有 `[feishu]` 是必填的。想让本机 coding agent 写入或修复此配置，可以把
+[AI 配置指南](ai-setup.md) 交给它。
 
 ### `[feishu]` —— 必填
 

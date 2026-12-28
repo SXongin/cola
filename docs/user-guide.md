@@ -123,6 +123,16 @@ cola talks to Feishu as a custom app (企业自建应用). The primary path is
 `cola setup` (App Binding); manual console setup and `/claim` remain the
 **advanced / headless fallback**.
 
+### Configure with a coding agent
+
+If you already use a local coding agent (OpenCode, Codex, Claude Code, and
+similar), give it the [AI setup guide](ai-setup.md) and ask it to configure
+cola on this machine. The guide covers inspecting the environment, choosing an
+Agent Client, writing or repairing `cola.toml` with your confirmation, running
+`cola setup` for the Feishu binding, and verifying readiness. You still
+complete the Feishu scan and Host Claim yourself; the agent never discloses
+your app secret or calls Feishu APIs directly.
+
 ### Automatic setup with `cola setup`
 
 ```bash
@@ -190,9 +200,9 @@ scaffold — `[opencode]` when both/neither `opencode` and `codex` are on `PATH`
 or `[clients.codex]` (`kind = "codex"`) plus `[bridge] default_client =
 "codex"` when only `codex` is found — preserving the rest of the file and
 requiring no confirmation; a broken client config is reported with a pointer to
-`cola config validate` and the onboarding skill, never silently repaired. Pass
-`--json` to emit the binding and local preflight verdicts as structured JSON
-(progress goes to stderr).
+`cola config validate` and the [AI setup guide](ai-setup.md), never silently
+repaired. Pass `--json` to emit the binding and local preflight verdicts as
+structured JSON (progress goes to stderr).
 
 On an interactive terminal an unclaimed instance shows the scanning Feishu user
 and asks whether to make that user the Host. Confirming writes the Host; saying
@@ -273,7 +283,8 @@ change the app's scopes or events.
 ## Configuration
 
 Lookup order: `cola --config <path>` (used verbatim) → `./cola.toml` → `~/.cola/cola.toml`.
-Only `[feishu]` is required.
+Only `[feishu]` is required. To have a local coding agent write or repair this
+file, give it the [AI setup guide](ai-setup.md).
 
 ### `[feishu]` — required
 
