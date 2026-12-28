@@ -795,10 +795,17 @@ impl SessionTranscript {
                 if text.trim().is_empty() && files.is_empty() {
                     return None;
                 }
+                let id = self
+                    .submissions
+                    .iter()
+                    .find_map(|(client, server)| {
+                        (server == &message.id).then(|| MessageId::new(client.clone()))
+                    })
+                    .unwrap_or_else(|| message.id.clone());
                 Some((
                     position,
                     TailEntry::Message(TailMessage {
-                        id: message.id.clone(),
+                        id,
                         role: message.role.clone(),
                         created_ms: message.time?.created,
                         text,

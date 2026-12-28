@@ -196,6 +196,7 @@ pub(crate) async fn gather_snapshot(
                 && message.role == crate::backend::MessageRole::User
                 && crate::bridge::platform_context::message_was_injected(
                     platform_context,
+                    session_id,
                     message.id.as_str(),
                 )
             {
@@ -464,8 +465,26 @@ mod tests {
 
     async fn gather_from_typed_backend(mock: MockBackend) -> SnapshotData {
         let backend: Arc<dyn crate::backend::Backend> = Arc::new(mock);
-        let platform_context = crate::bridge::platform_context::delivered_handle();
+        let dir = tempfile::tempdir().unwrap();
+        let platform_context = crate::bridge::platform_context::open_delivered(
+            dir.path().join("platform_context.json"),
+            crate::config::DEFAULT_CLIENT_ID,
+        );
         gather_snapshot(&backend, &platform_context, "ses_adopted", "/work/proj").await
+    }
+
+    fn state_with_injected(
+        dir: &tempfile::TempDir,
+        session_id: &str,
+        message_id: &str,
+    ) -> crate::bridge::platform_context::DeliveredHandle {
+        let file = serde_json::json!({
+            "version": crate::state::STATE_FORMAT_VERSION,
+            "messages": { crate::config::DEFAULT_CLIENT_ID: { session_id: [message_id] } },
+        });
+        let path = dir.path().join("platform_context.json");
+        std::fs::write(&path, file.to_string()).unwrap();
+        crate::bridge::platform_context::open_delivered(path, crate::config::DEFAULT_CLIENT_ID)
     }
 
     /// Issue #1306: the injected Platform Context prefix is stripped from the
@@ -479,8 +498,8 @@ mod tests {
             user("msg_injected", 1_000, &[injected.as_str()]),
             user("msg_pasted", 2_000, &[pasted.as_str()]),
         ]);
-        let state = crate::bridge::platform_context::delivered_handle();
-        state.lock().unwrap().messages.insert("msg_injected".into());
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_injected(&dir, "ses_adopted", "msg_injected");
         let backend: Arc<dyn crate::backend::Backend> = Arc::new(backend);
         let data = gather_snapshot(&backend, &state, "ses_adopted", "/work/proj").await;
         let messages: Vec<_> = data
@@ -490,6 +509,30 @@ mod tests {
             .map(|message| message.text.as_str())
             .collect();
         assert_eq!(messages, vec!["帮我改一下登录", pasted.as_str()]);
+    }
+
+    /// Codex assigns the server item id; the injected id cola chose travels in
+    /// `submissions`, so the tail still matches and strips.
+    #[tokio::test]
+    async fn platform_context_strip_resolves_codex_submission_ids() {
+        let injected = crate::bridge::platform_context::with_cola_context("帮我改一下登录");
+        let transcript = SessionTranscript::new(vec![user("item-1", 1_000, &[injected.as_str()])])
+            .with_submissions(std::collections::HashMap::from([(
+                "msg_cola_1".to_string(),
+                crate::backend::MessageId::new("item-1"),
+            )]));
+        let mut backend = MockBackend::new(Vec::new());
+        backend.given_transcript("ses_adopted", vec![transcript]);
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_injected(&dir, "ses_adopted", "msg_cola_1");
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(backend);
+        let data = gather_snapshot(&backend, &state, "ses_adopted", "/work/proj").await;
+        let message = data
+            .tail
+            .first()
+            .and_then(TailEntry::message)
+            .expect("one tail message");
+        assert_eq!(message.text, "帮我改一下登录");
     }
 
     /// Whole-branch re-review #883: a permission whose target a card cannot

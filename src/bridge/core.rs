@@ -490,7 +490,10 @@ impl SharedCore {
             session_gates: crate::bridge::session_gates::SessionGates::default(),
             inbound: Arc::new(Mutex::new(HashMap::new())),
             stopped_sessions: Arc::new(Mutex::new(HashSet::new())),
-            platform_context: crate::bridge::platform_context::delivered_handle(),
+            platform_context: crate::bridge::platform_context::open_delivered(
+                layout.platform_context(),
+                client_id,
+            ),
             turn_render_poll_ms: Arc::new(std::sync::atomic::AtomicU64::new(1_500)),
             turn_work_context_probe_ms: Arc::new(std::sync::atomic::AtomicU64::new(10_000)),
             turn_follow_grace_ms: Arc::new(std::sync::atomic::AtomicU64::new(600_000)),
