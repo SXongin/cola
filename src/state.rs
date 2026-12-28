@@ -219,6 +219,11 @@ impl StateLayout {
         self.state_dir.join("terminal-runs")
     }
 
+    /// Injected Platform Context message ids per client and Session (issue #1306).
+    pub(crate) fn platform_context(&self) -> PathBuf {
+        self.state_dir.join("platform_context.json")
+    }
+
     /// The turns cola started, per client and thread (ADR-0090's authorship
     /// consequence): a client that assigns its own ids answers the External
     /// Message question from this record, and it must survive a restart.
@@ -387,6 +392,10 @@ mod tests {
             layout.pinned_chats(),
             Path::new("/home/u/.cola/pinned_chats.json")
         );
+        assert_eq!(
+            layout.platform_context(),
+            Path::new("/home/u/.cola/platform_context.json")
+        );
         assert_eq!(layout.terminal_runs(), Path::new("/home/u/.cola/terminal-runs"));
         assert_eq!(
             layout.authored_turns(),
@@ -468,6 +477,10 @@ mod tests {
             Path::new("/srv/cola/interactive_surfaces.json")
         );
         assert_eq!(layout.pinned_chats(), Path::new("/srv/cola/pinned_chats.json"));
+        assert_eq!(
+            layout.platform_context(),
+            Path::new("/srv/cola/platform_context.json")
+        );
         assert_eq!(layout.terminal_runs(), Path::new("/srv/cola/terminal-runs"));
         assert_eq!(
             layout.authored_turns(),

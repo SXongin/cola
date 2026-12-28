@@ -1,8 +1,12 @@
 //! Platform Context injected once per Session (issue #1306).
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use serde::{Deserialize, Serialize};
+
 use crate::bridge::handles::TurnHandles;
+use crate::state::{ClientScoped, STATE_FORMAT_VERSION};
 
 pub(crate) const COLA_CONTEXT: &str = concat!(
     "[cola] You're in cola, replying via a live Feishu interactive card; the user reads it in Feishu, often on mobile.\n",
@@ -12,18 +16,62 @@ pub(crate) const COLA_CONTEXT: &str = concat!(
 );
 
 pub(crate) const CONTEXT_SEPARATOR: &str = "\n\n";
+const MAX_INJECTED_MESSAGES_PER_SESSION: usize = 64;
 
-/// Process-local record of the Sessions and user messages that received it.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+struct PlatformContextFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    messages: ClientScoped<Vec<String>>,
+}
+
+/// Process-local Sessions plus persisted injected message ids (for display).
 pub(crate) struct Delivered {
-    pub(crate) sessions: HashSet<String>,
-    pub(crate) messages: HashSet<String>,
+    path: Option<PathBuf>,
+    client_id: String,
+    sessions: HashSet<String>,
+    messages: ClientScoped<Vec<String>>,
 }
 
 pub(crate) type DeliveredHandle = Arc<Mutex<Delivered>>;
 
-pub(crate) fn delivered_handle() -> DeliveredHandle {
-    Arc::new(Mutex::new(Delivered::default()))
+pub(crate) fn open_delivered(path: PathBuf, client_id: &str) -> DeliveredHandle {
+    let file: PlatformContextFile = crate::bridge::sidecar::load(&path, "Platform Context");
+    Arc::new(Mutex::new(Delivered {
+        path: Some(path),
+        client_id: client_id.to_string(),
+        sessions: HashSet::new(),
+        messages: file.messages,
+    }))
+}
+
+fn lock(state: &DeliveredHandle) -> std::sync::MutexGuard<'_, Delivered> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn persist(delivered: &Delivered) {
+    let Some(path) = &delivered.path else {
+        return;
+    };
+    let file = PlatformContextFile {
+        version: STATE_FORMAT_VERSION,
+        messages: delivered.messages.clone(),
+    };
+    crate::bridge::sidecar::store(path, "Platform Context", &file, file.messages.is_empty());
+}
+
+fn record_message(delivered: &mut Delivered, session_id: &str, message_id: &str) {
+    let client_id = delivered.client_id.clone();
+    let ids = delivered.messages.entry_mut(&client_id, session_id);
+    if !ids.iter().any(|id| id == message_id) {
+        ids.push(message_id.to_string());
+        let over = ids.len().saturating_sub(MAX_INJECTED_MESSAGES_PER_SESSION);
+        if over > 0 {
+            ids.drain(..over);
+        }
+    }
+    persist(delivered);
 }
 
 /// Prefix a Session's first prompt with the fixed facts.
@@ -38,21 +86,21 @@ pub(crate) fn strip_cola_context(text: &str) -> &str {
         .unwrap_or(text)
 }
 
-pub(crate) fn message_was_injected(state: &DeliveredHandle, message_id: &str) -> bool {
-    state
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+pub(crate) fn session_sent(state: &DeliveredHandle, session_id: &str) -> bool {
+    lock(state).sessions.contains(session_id)
+}
+
+pub(crate) fn message_was_injected(state: &DeliveredHandle, session_id: &str, message_id: &str) -> bool {
+    let delivered = lock(state);
+    delivered
         .messages
-        .contains(message_id)
+        .get(&delivered.client_id, session_id)
+        .is_some_and(|ids| ids.iter().any(|id| id == message_id))
 }
 
 /// The prompt text to submit: prefixed until this Session has accepted it once.
 pub(crate) fn prompt_text_for(handles: &TurnHandles, session_id: &str, text: &str) -> String {
-    let delivered = handles
-        .platform_context
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if delivered.sessions.contains(session_id) {
+    if session_sent(&handles.platform_context, session_id) {
         text.to_string()
     } else {
         with_cola_context(text)
@@ -63,12 +111,9 @@ pub(crate) fn prompt_text_for(handles: &TurnHandles, session_id: &str, text: &st
 /// the Turn and lose the mark (the next prompt would inject a second copy).
 pub(crate) fn note(handles: &TurnHandles, session_id: &str, message_id: &str, accepted: bool) {
     if accepted {
-        let mut delivered = handles
-            .platform_context
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut delivered = lock(&handles.platform_context);
         if delivered.sessions.insert(session_id.to_string()) {
-            delivered.messages.insert(message_id.to_string());
+            record_message(&mut delivered, session_id, message_id);
         }
     }
 }

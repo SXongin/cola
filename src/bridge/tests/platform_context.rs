@@ -2,6 +2,8 @@
 //! successful `Backend::prompt`, never on a steer, retry-safe, and stripped
 //! from the Session Card's user tail.
 
+use std::sync::Arc;
+
 use crate::bridge::platform_context::{COLA_CONTEXT, strip_cola_context, with_cola_context};
 use crate::bridge::test_support::*;
 use crate::bridge::turn::Turn;
@@ -90,10 +92,18 @@ async fn first_prompt_carries_platform_context_and_later_prompts_do_not() {
         "the second prompt carries no Platform Context"
     );
     assert!(!calls[1].contains(COLA_CONTEXT));
-    let delivered = app.platform_context.lock().unwrap();
-    assert!(delivered.sessions.contains("ses_test"));
-    assert!(delivered.messages.contains("msg_cola_1"));
-    assert!(!delivered.messages.contains("msg_cola_2"));
+    use crate::bridge::platform_context::session_sent;
+    assert!(session_sent(&app.platform_context, "ses_test"));
+    assert!(crate::bridge::platform_context::message_was_injected(
+        &app.platform_context,
+        "ses_test",
+        "msg_cola_1"
+    ));
+    assert!(!crate::bridge::platform_context::message_was_injected(
+        &app.platform_context,
+        "ses_test",
+        "msg_cola_2"
+    ));
 }
 
 /// An accepted prompt is marked before the later commit step can be cancelled:
@@ -122,12 +132,7 @@ async fn accepted_prompt_stays_marked_when_cancelled_before_commit() {
     let held = session_gate.enter().await;
     prompt_gate.add_permits(1);
     wait_for("the accepted prompt is marked", || async {
-        app.platform_context
-            .lock()
-            .unwrap()
-            .sessions
-            .contains("ses_test")
-            .then_some(())
+        crate::bridge::platform_context::session_sent(&app.platform_context, "ses_test").then_some(())
     })
     .await;
     task.abort();
@@ -186,6 +191,72 @@ async fn failed_first_prompt_retries_the_context_once() {
         1,
         "the retry must carry exactly one copy of the context"
     );
+}
+
+/// The injected message id survives a cola restart so the Session Card tail
+/// still hides the old prefix, while a user-pasted message with the same
+/// leading text stays verbatim.
+#[tokio::test]
+async fn persisted_injected_message_is_stripped_from_tail_after_restart() {
+    use crate::backend::{SessionTranscript, TailEntry};
+
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let cfg = test_config(&session_file);
+    let backend = MockBackend::new(realistic_parts());
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", &fixture_dir("work")).await;
+
+    Turn::run(
+        &app.turn_handles(),
+        prompt_ctx("ses_test", "第一条", "msg_cola_1"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        dir.path().join("platform_context.json").exists(),
+        "the accepted message id is persisted beside sessions.json"
+    );
+    drop(app);
+
+    let injected = with_cola_context("第一条");
+    let pasted = with_cola_context("粘贴的上下文");
+    let mut mock = MockBackend::new(Vec::new());
+    mock.given_transcript(
+        "ses_test",
+        vec![SessionTranscript::new(vec![
+            typed_message(
+                "msg_cola_1",
+                crate::backend::MessageRole::User,
+                Some(1_000),
+                vec![text_part(&injected)],
+            ),
+            typed_message(
+                "msg_pasted",
+                crate::backend::MessageRole::User,
+                Some(2_000),
+                vec![text_part(&pasted)],
+            ),
+        ])],
+    );
+    let backend: Arc<dyn crate::backend::Backend> = Arc::new(mock);
+    let platform = Arc::new(RecordingPlatform::new());
+    let restarted = Arc::new(App::new(test_config(&session_file), backend.clone(), platform).unwrap());
+    let data = crate::bridge::snapshot::gather_snapshot(
+        &backend,
+        &restarted.platform_context,
+        "ses_test",
+        &fixture_dir("work"),
+    )
+    .await;
+    let texts: Vec<_> = data
+        .tail
+        .iter()
+        .filter_map(TailEntry::message)
+        .map(|message| message.text.as_str())
+        .collect();
+    assert_eq!(texts, vec!["第一条", pasted.as_str()]);
 }
 
 /// A Supplement (steer) is not a Turn submit: its text reaches the Backend
