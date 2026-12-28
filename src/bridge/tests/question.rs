@@ -1527,6 +1527,58 @@ async fn a_surfaced_question_on_a_yielded_card_keeps_it_waiting() {
         Some(crate::feishu::card::CardState::Waiting),
         "the drain must leave the yielded card waiting, not render-owned"
     );
+
+    // The preserved yielded state is what Session Sync's Wake step reads after
+    // an answer resumes the run: the continuation must take the in-place resume
+    // arm, never fall through to the residual-card floor.
+    let continuation = crate::backend::SessionTranscript::new(vec![
+        typed_message(
+            "msg_anchor_1000",
+            crate::backend::MessageRole::User,
+            Some(1_000),
+            vec![text_part("帮我看看")],
+        ),
+        typed_message(
+            "msg_a",
+            crate::backend::MessageRole::Assistant,
+            Some(1_100),
+            vec![
+                text_part("先解释一下再问。"),
+                crate::backend::Part::Tool(crate::backend::ToolCall {
+                    identity: crate::backend::ToolIdentity {
+                        name: "question".into(),
+                        call_id: "call_q".into(),
+                    },
+                    status: crate::backend::ToolStatus::Completed,
+                    started_at: Some(1_200),
+                    input: Some(serde_json::json!({ "questions": [] })),
+                    metadata: None,
+                    output: Default::default(),
+                    ..crate::backend::ToolCall::default()
+                }),
+            ],
+        ),
+        typed_message(
+            "msg_b",
+            crate::backend::MessageRole::Assistant,
+            Some(1_300),
+            vec![text_part("作答后的继续")],
+        ),
+    ]);
+    assert!(
+        matches!(
+            Turn::wake_continuation(
+                &cards,
+                "ses_test",
+                &continuation,
+                &turn_anchor(1_000),
+                crate::backend::AgentCapabilities::full(),
+            )
+            .await,
+            Some(crate::bridge::turn::WakeContinuation::ResumeInPlace { wake_id: None })
+        ),
+        "the yielded card stays resumable in place after the question drains"
+    );
 }
 
 /// Issue #1023's bounded read: a failed transcript read changes nothing — the
