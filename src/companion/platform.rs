@@ -1429,7 +1429,7 @@ mod tests {
     fn marked_helper_pids_finds_a_console_marker_without_environment_marker() {
         let dir = tempfile::tempdir().unwrap();
         let link = dir.path().join("cola");
-        std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+        std::fs::copy("/bin/sh", &link).unwrap();
         let mut child = std::process::Command::new(&link)
             .args([
                 "-c",
@@ -1963,7 +1963,7 @@ mod tests {
         drop(foreign);
 
         let link = dir.path().join("cola");
-        std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+        std::fs::copy("/bin/sh", &link).unwrap();
         let owned = super::super::bridge::bind(0).unwrap();
         let owned_port = owned.local_addr().unwrap().port();
         let mut child = std::process::Command::new(&link)

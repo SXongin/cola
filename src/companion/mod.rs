@@ -507,7 +507,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let layout = StateLayout::for_home(home.path());
         let link = home.path().join("cola");
-        std::os::unix::fs::symlink("/bin/sh", &link).expect("symlink sh");
+        std::fs::copy("/bin/sh", &link).expect("copy fake cola binary");
         let mut bridge = std::process::Command::new(&link)
             .args(["-c", "read _line", "companion", "bridge"])
             .stdin(std::process::Stdio::piped())
@@ -516,10 +516,8 @@ mod tests {
             .spawn()
             .expect("spawn fake bridge");
         state::write_pid_file(&layout.companion_bridge_pid(), bridge.id() as i32).unwrap();
-        for _ in 0..200 {
-            if platform::is_bridge_process(bridge.id() as i32) {
-                break;
-            }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !platform::is_bridge_process(bridge.id() as i32) {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(platform::is_bridge_process(bridge.id() as i32));

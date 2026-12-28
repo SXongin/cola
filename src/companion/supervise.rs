@@ -883,7 +883,7 @@ mod tests {
     #[allow(clippy::zombie_processes)] // the caller owns and reaps the returned Child
     fn spawn_fake_named(link: &Path, script: &str, extra: &[&str]) -> std::process::Child {
         let _ = std::fs::remove_file(link);
-        std::os::unix::fs::symlink("/bin/sh", link).expect("symlink sh");
+        std::fs::copy("/bin/sh", link).expect("copy fake cola binary");
         let mut command = std::process::Command::new(link);
         command
             .args(["-c", script])
