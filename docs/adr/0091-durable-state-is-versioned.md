@@ -264,8 +264,8 @@ version and every non-zero version a shipped release has written, and a reader
 accepts version 0, current, and every version from the oldest shipped floor
 through current (gaps included). `0.16.3` wrote `chain_records.json` 1 and
 `sessions.json` 1; `0.17.1` wrote `chain_records.json` 3 and `sessions.json` 1;
-`0.17.x` shipped no Chain Record version 2, and `sessions.json` 2 is current but
-unshipped on main until the next cut.
+`0.17.2` wrote `chain_records.json` 3 and `sessions.json` 2; no release has
+shipped Chain Record version 2.
 
 `tests/fixtures/releases/<tag>/` holds sanitized durable-state snapshots from
 shipped releases, loaded by the test suite with every section preserved and an
