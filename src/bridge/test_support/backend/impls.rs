@@ -110,12 +110,13 @@ impl crate::backend::Backend for MockBackend {
             // is backend-neutral and must not read it as readiness).
             let error = reqwest::Client::builder()
                 .no_proxy()
+                .connect_timeout(std::time::Duration::from_millis(100))
                 .build()
                 .expect("client")
                 .get("http://127.0.0.1:1/")
                 .send()
                 .await
-                .expect_err("port 1 must refuse the connection");
+                .expect_err("port 1 must fail at the transport layer");
             return Err(crate::error::BridgeError::Http(error));
         }
         Ok(())

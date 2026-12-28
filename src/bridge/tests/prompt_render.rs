@@ -864,7 +864,9 @@ async fn readiness_wait_timeout_evidence_names_attempts_and_last_failure() {
         .expect("the evidence names the attempt count and last failure");
     let last_failure = last_failure.to_ascii_lowercase();
     assert!(
-        last_failure.contains("connect") || last_failure.contains("refused"),
+        last_failure.contains("connect")
+            || last_failure.contains("refused")
+            || last_failure.contains("timed out"),
         "the transport cause itself is in the evidence, not just the prefix: {error}"
     );
 }

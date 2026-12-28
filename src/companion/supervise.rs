@@ -990,17 +990,26 @@ mod tests {
         assert!(platform::is_bridge_process(bridge.id() as i32));
 
         let mut memo = Memo::default();
-        supervise_bridge(
-            port,
-            &layout,
-            InstallationProfile::CliOnly,
-            false,
-            &mut memo,
-            true,
-        );
-
-        let detail = memo.last.get(KEY_BRIDGE).expect("bridge detail noted");
-        assert!(detail.contains("已停止不需要的 Desktop bridge"), "{detail}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            supervise_bridge(
+                port,
+                &layout,
+                InstallationProfile::CliOnly,
+                false,
+                &mut memo,
+                true,
+            );
+            let detail = memo.last.get(KEY_BRIDGE).expect("bridge detail noted");
+            if detail.contains("已停止不需要的 Desktop bridge") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the owned bridge was not stopped: {detail}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(!layout.companion_bridge_pid().exists(), "pid file removed");
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && bridge.try_wait().unwrap().is_none() {
