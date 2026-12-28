@@ -91,3 +91,25 @@ restarted crashed components.
 - A thread kept loaded by a subscriber still ignores a fresh Desktop
   `thread/resume` override; subscription release stays #1442 and capability
   diagnosis #1440.
+
+## Amendment (2026-12-28, #1580): shared mode uses the loopback bridge
+
+The bundle's direct local-daemon branch (`CODEX_APP_SERVER_USE_LOCAL_DAEMON=1`)
+is unreachable on current ChatGPT Desktop: local sessions always return at
+least one `getConfigOverrides()` entry (the `codex-app-tools` plugin override,
+plus feature/secret-auth overrides), while that branch requires the array to be
+empty. Desktop therefore remains on its embedded stdio server regardless of
+daemon state or restart.
+
+macOS shared mode now uses the same loopback WebSocket bridge as Windows:
+the companion supervisor starts the shared daemon and broker on
+`127.0.0.1:4500`, applies `CODEX_APP_SERVER_WS_URL=ws://127.0.0.1:4500` with
+`launchctl setenv`, clears the legacy local-daemon variable, and Desktop
+connects through that bridge instead of the direct AF_UNIX branch. Desktop
+attachment is proven from `lsof` established TCP connections to the bridge
+port; the daemon and cola remain alive when Desktop exits. Because the bridge
+does not carry Desktop's per-launch `-c` overrides or ephemeral browser/app-tool
+environment, Desktop-only Computer Use/Browser tooling may be reduced; a
+Desktop-owned `CODEX_CLI_PATH` wrapper remains the future option if full
+Desktop tool parity is required. Decision 2's direct-socket transport and the
+direct-topology verification bullets above are superseded by this amendment.

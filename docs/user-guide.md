@@ -684,20 +684,23 @@ broadcast to subscribers and either may answer it, and a `turn/start` or
   inherit it, so use a controlled launcher. The desktop then has no
   `codex ... app-server` child process and holds one connection to that port.
   #986 carries the reference relay, the launcher and the unsupported status.
-- **macOS (experimental, unverified).** With the app-server daemon running,
-  `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` makes the desktop connect to the
-  daemon's control socket instead of starting its embedded runtime. The
-  companion owns this lifecycle: its LaunchAgent starts the shared daemon
-  before cola, sets the variable through `launchctl setenv` in shared mode,
-  and `cola companion desktop` relaunches ChatGPT.app after quitting every
-  helper completely. Setting the variable by hand requires
-  `launchctl setenv CODEX_APP_SERVER_USE_LOCAL_DAEMON 1` and a full quit and
-  reopen — `launchctl setenv` applies only to apps started afterwards. The
-  switch is decoded from the bundle and remains unverified against a signed or
-  App Store build on a real Mac.
+- **macOS (experimental).** Current ChatGPT Desktop's direct local-daemon
+  branch is unreachable: local sessions always carry config overrides and the
+  bundle requires the override array to be empty before connecting to the
+  control socket (#1580). Shared mode therefore uses the same loopback
+  WebSocket bridge as Windows: `CODEX_APP_SERVER_WS_URL=ws://127.0.0.1:<port>`.
+  The companion owns this lifecycle: its LaunchAgent starts the shared daemon
+  and bridge before cola, sets `CODEX_APP_SERVER_WS_URL` through `launchctl
+  setenv` in shared mode, clears the legacy
+  `CODEX_APP_SERVER_USE_LOCAL_DAEMON` variable, and `cola companion desktop`
+  relaunches ChatGPT.app after quitting every helper completely. This
+  transport does not carry Desktop's per-launch `-c` overrides or
+  browser/app-tool environment, so Desktop-only Computer Use/Browser tooling
+  may degrade; the shared daemon and cola remain alive when Desktop exits. The
+  bridge still needs acceptance on a signed or App Store build on a real Mac.
 - **Verify.** Companion status/doctor report the app-server daemon, whether the
   desktop has an embedded `codex ... app-server` child, whether it holds a live
-  `lsof`-proven connection to the daemon control socket, and whether the
+  `lsof`-proven connection to the shared bridge port, and whether the
   `launchctl` environment matches the saved mode. `cola doctor` reports the
   app-server daemon and cola's own attachment; these checks are the current
   evidence.
@@ -764,27 +767,32 @@ supervisor lock and skips while a supervisor is already running; its bridge
 helper logs separately to `companion-bridge.log`, and launcher failures go to
 `companion-launcher.log`.
 
-**macOS.** There is no loopback bridge: Desktop attaches directly to the
-daemon's AF_UNIX control socket. `cola autostart enable` writes a LaunchAgent
+**macOS.** Shared mode uses the loopback WebSocket bridge on `127.0.0.1:4500`,
+like Windows; the legacy direct local-daemon switch is cleared because current
+Desktop builds gate that branch on empty config overrides (#1580).
+`cola autostart enable` writes a LaunchAgent
 (`~/Library/LaunchAgents/com.cola.bot.plist`) whose `ProgramArguments` run
 `<cola> companion run` and whose `EnvironmentVariables` snapshot `PATH` and a
 set `CODEX_HOME`. The supervisor starts the shared `codex app-server daemon`
-first when the active Codex client and `start_server` allow it, then supervises
-cola; it creates no Desktop bridge and stops any orphaned owned one. Shared
-mode applies `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` with `launchctl setenv`;
-standalone removes it with `launchctl unsetenv`. `cola companion status` and
-`doctor` read the value back with `launchctl getenv`, report drift and legacy
-cola-only plists with `cola autostart enable` migration advice, and
-distinguish an embedded `codex app-server` child, a Desktop connected to the
-shared daemon, a running Desktop that is not connected, and an unobservable
-attachment (never claiming healthy without evidence). `cola companion desktop`
-applies the active mode's environment, quits a running ChatGPT.app completely
-through `osascript`, and relaunches it with `open`; `cola companion mode`
-does the same for a running Desktop after applying the new mode. In standalone
-mode cola's shared daemon is left running. `cola stop` / `autostart disable`
-boot out the LaunchAgent while leaving the shared Codex daemon running, and
-uninstall also removes the plist and clears the variable. A real-Mac check of
-signed/App Store GUI environment inheritance remains manual.
+and bridge when the active Codex client and `start_server` allow it, then
+supervises cola. Shared mode applies `CODEX_APP_SERVER_WS_URL=ws://127.0.0.1:4500`
+with `launchctl setenv`; standalone removes it with `launchctl unsetenv`.
+`cola companion status` and `doctor` read the value back with `launchctl
+getenv`, report drift and legacy cola-only plists with `cola autostart enable`
+migration advice, and distinguish an embedded `codex app-server` child, a
+Desktop connected to the shared bridge, a running Desktop that is not
+connected, and an unobservable attachment (never claiming healthy without
+evidence). `cola companion desktop` applies the active mode's environment,
+quits a running ChatGPT.app completely through `osascript`, and relaunches it
+with `open`; `cola companion mode` does the same for a running Desktop after
+applying the new mode. In standalone mode cola's shared daemon is left running.
+`cola stop` / `autostart disable` boot out the LaunchAgent while leaving the
+shared Codex daemon running, and uninstall also removes the plist and clears
+the variable. This bridge mode does not forward Desktop's per-launch `-c`
+overrides or browser/app-tool environment, so Desktop-only Computer
+Use/Browser tooling may be reduced until Desktop supports shared attachment
+with them; a real-Mac check of signed/App Store GUI environment inheritance
+remains manual.
 
 **Linux.** Linux has no supported ChatGPT Desktop; companion runs headless from
 the systemd user unit. `cola autostart enable` writes

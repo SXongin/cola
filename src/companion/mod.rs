@@ -1,9 +1,10 @@
 //! `cola companion`: the user-scoped supervisor for the shared Codex setup on
 //! Windows and macOS (#1048, ADR-0136, ADR-0141), and the headless shared
 //! daemon supervisor on Linux (ADR-0140). It supervises the official `codex
-//! app-server daemon`, the Windows loopback TCP↔AF_UNIX bridge when needed, and
-//! cola; owns the Desktop transport mode (shared vs standalone); and reports the
-//! topology without copying Desktop's per-thread config/env (#1295).
+//! app-server daemon`, the Windows/macOS loopback TCP↔AF_UNIX bridge when
+//! needed, and cola; owns the Desktop transport mode (shared vs standalone);
+//! and reports the topology without copying Desktop's per-thread config/env
+//! (#1295).
 
 mod bridge;
 mod platform;
@@ -553,8 +554,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn macos_shared_mode_uses_direct_daemon_without_requiring_the_bridge() {
-        let _listener = bridge::bind(0).expect("foreign listener on the Windows bridge port");
+    async fn macos_shared_mode_requires_the_loopback_bridge() {
+        let _listener = bridge::bind(0).expect("foreign listener on the macOS bridge port");
         let port = _listener.local_addr().unwrap().port();
         let home = tempfile::tempdir().unwrap();
         let layout = StateLayout::for_home(home.path());
@@ -567,13 +568,12 @@ mod tests {
             platform::HostPlatform::Macos,
         )
         .await
-        .expect_err("absent daemon must refuse shared mode");
-        let message = error.to_string();
+        .expect_err("foreign bridge must refuse shared mode");
+        assert!(error.to_string().contains("被其他进程占用"), "{error}");
         assert!(
-            message.contains("daemon 未运行"),
-            "macOS must proceed to the daemon check, not fail on the bridge port: {message}"
+            !layout.companion_state().exists(),
+            "no companion.json was written for the refused mode"
         );
-        assert!(!message.contains("被其他进程占用"), "{message}");
     }
 
     #[tokio::test]

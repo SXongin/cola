@@ -545,18 +545,21 @@ runtime：cola 是其中一个连接，桌面端必须是另一个。这是
   就位于它的环境里：从开始菜单正常启动不会继承它，请使用受控的启动方式。
   之后桌面端不应再有 `codex ... app-server` 子进程，而是到该端口的一条连接。
   参考中继、启动方式与「不受支持」的状态见 #986。
-- **macOS（实验性，未验证）。** 在 app-server daemon 已运行时，
-  `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` 会让桌面端连接 daemon 的 control
-  socket，而不是启动 embedded runtime。companion 负责这套生命周期：它的
-  LaunchAgent 先启动共享 daemon 再启动 cola，在 shared 模式下通过
-  `launchctl setenv` 设置该变量，`cola companion desktop` 则完全退出所有
-  helper 后重启 ChatGPT.app。手动设置变量时仍需要
-  `launchctl setenv CODEX_APP_SERVER_USE_LOCAL_DAEMON 1` 并完全退出再打开
-  ——`launchctl setenv` 只对之后启动的应用生效。该开关是从 bundle 中解出的，
-  尚未在真实 Mac 上针对签名或 App Store 构建实测。
+- **macOS（实验性）。** 当前 ChatGPT Desktop 的直接 local-daemon 分支不可达：
+  local session 总是携带 config overrides，而 bundle 在连接控制套接字前要求
+  override 数组为空（#1580）。因此 shared 模式使用与 Windows 相同的回环
+  WebSocket bridge：`CODEX_APP_SERVER_WS_URL=ws://127.0.0.1:<port>`。
+  companion 负责这套生命周期：它的 LaunchAgent 先启动共享 daemon 与 bridge
+  再启动 cola，在 shared 模式下通过 `launchctl setenv` 设置
+  `CODEX_APP_SERVER_WS_URL`，清除旧的
+  `CODEX_APP_SERVER_USE_LOCAL_DAEMON` 变量，`cola companion desktop` 则完全
+  退出所有 helper 后重启 ChatGPT.app。该传输不携带 Desktop 每次启动的 `-c`
+  overrides 或浏览器/app-tool 环境，所以 Desktop 自带的 Computer
+  Use/Browser 工具可能降级；Desktop 退出后共享 daemon 与 cola 仍继续运行。
+  该 bridge 仍需在真实 Mac 上针对签名或 App Store 构建验收。
 - **验证。** companion status/doctor 报告 app-server daemon、桌面端是否有
-  `codex ... app-server` 内嵌子进程、是否通过 `lsof` 证明持有到 daemon 控制
-  套接字的连接，以及 `launchctl` 环境是否与保存的模式一致。`cola doctor`
+  `codex ... app-server` 内嵌子进程、是否通过 `lsof` 证明持有一条到共享 bridge
+  端口的连接，以及 `launchctl` 环境是否与保存的模式一致。`cola doctor`
   报告 app-server daemon 与 cola 自身的连接；这些检查就是当前证据。
 
 **限制。** 中继只绑定回环，且自身没有任何认证——绝不要把端口暴露到网络接口上。
@@ -608,24 +611,28 @@ daemon 启动使用内置 runtime；内置 runtime 缺失或无法运行时，st
 锁，已有 supervisor 运行时直接跳过；bridge 日志单独写入
 `companion-bridge.log`，启动器失败写入 `companion-launcher.log`。
 
-**macOS。** 这里没有回环 bridge：桌面端直接连接 daemon 的 AF_UNIX 控制套接字。
-`cola autostart enable` 写入 LaunchAgent
-（`~/Library/LaunchAgents/com.cola.bot.plist`），其 `ProgramArguments` 运行
-`<cola> companion run`，`EnvironmentVariables` 快照 `PATH` 与已设置的
-`CODEX_HOME`。当活动 Codex 客户端与 `start_server` 允许时，supervisor 先启动
-共享 `codex app-server daemon`，再监督 cola；它不创建 Desktop bridge，并会
-停止遗留的自有 bridge。shared 模式通过 `launchctl setenv` 应用
-`CODEX_APP_SERVER_USE_LOCAL_DAEMON=1`，standalone 通过 `launchctl unsetenv`
-移除它。`cola companion status` 与 `doctor` 用 `launchctl getenv` 读回该值，
-报告漂移与旧的仅启动 cola 的 plist（给出 `cola autostart enable` 迁移建议），
-并区分内嵌 `codex app-server` 子进程、已连接共享 daemon 的 Desktop、仍在运行
-但未连接的 Desktop，以及无法观测连接的情况（没有证据绝不声称健康）。
-`cola companion desktop` 应用当前模式的环境变量，通过 `osascript` 完全退出
-运行中的 ChatGPT.app，再用 `open` 重新启动；`cola companion mode` 在应用新
-模式后也会对运行中的 Desktop 做同样的重启。standalone 模式下 cola 的共享
-daemon 保持运行。`cola stop` / `autostart disable` 会 bootout LaunchAgent，
-同时保留共享 Codex daemon；uninstall 还会移除 plist 并清除该变量。签名或
-App Store 版本的真实 Mac GUI 环境继承仍需人工验证。
+**macOS。** shared 模式与 Windows 一样使用 `127.0.0.1:4500` 的回环 WebSocket
+bridge；旧的直接 local-daemon 开关会被清除，因为当前 Desktop 构建要求 config
+overrides 数组为空才能走该分支（#1580）。`cola autostart enable` 写入
+LaunchAgent（`~/Library/LaunchAgents/com.cola.bot.plist`），其
+`ProgramArguments` 运行 `<cola> companion run`，`EnvironmentVariables` 快照
+`PATH` 与已设置的 `CODEX_HOME`。当活动 Codex 客户端与 `start_server` 允许时，
+supervisor 先启动共享 `codex app-server daemon` 与 bridge，再监督 cola。shared
+模式通过 `launchctl setenv` 应用
+`CODEX_APP_SERVER_WS_URL=ws://127.0.0.1:4500`，standalone 通过
+`launchctl unsetenv` 移除它。`cola companion status` 与 `doctor` 用
+`launchctl getenv` 读回该值，报告漂移与旧的仅启动 cola 的 plist（给出
+`cola autostart enable` 迁移建议），并区分内嵌 `codex app-server` 子进程、已连接
+共享 bridge 的 Desktop、仍在运行但未连接的 Desktop，以及无法观测连接的情况
+（没有证据绝不声称健康）。`cola companion desktop` 应用当前模式的环境变量，
+通过 `osascript` 完全退出运行中的 ChatGPT.app，再用 `open` 重新启动；
+`cola companion mode` 在应用新模式后也会对运行中的 Desktop 做同样的重启。
+standalone 模式下 cola 的共享 daemon 保持运行。`cola stop` / `autostart
+disable` 会 bootout LaunchAgent，同时保留共享 Codex daemon；uninstall 还会移除
+plist 并清除该变量。该 bridge 模式不转发 Desktop 每次启动的 `-c` overrides 或
+浏览器/app-tool 环境，因此 Desktop 自带的 Computer Use/Browser 工具可能降级，
+直到 Desktop 支持携带这些配置共享接入；签名或 App Store 版本的真实 Mac GUI
+环境继承仍需人工验证。
 
 **Linux。** Linux 没有官方支持的 ChatGPT Desktop；companion 在 Linux 上以无桌面
 模式由 systemd 用户单元运行。`cola autostart enable` 写入带 `KillMode=process`

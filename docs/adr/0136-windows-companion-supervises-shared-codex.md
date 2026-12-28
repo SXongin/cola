@@ -10,10 +10,10 @@
 > with no Desktop bridge or Desktop environment.
 >
 > **Amended by ADR-0141**: on macOS the same companion supervisor runs from a
-> LaunchAgent and supervises the shared app-server daemon plus cola without the
-> Windows loopback bridge, managing `CODEX_APP_SERVER_USE_LOCAL_DAEMON` through
-> `launchctl` and observing/relaunching ChatGPT.app over the direct control
-> socket.
+> LaunchAgent and supervises the shared app-server daemon plus cola;
+> **amended further by ADR-0141's #1580 amendment**: macOS shared mode uses
+> the same loopback WebSocket bridge, managing `CODEX_APP_SERVER_WS_URL`
+> through `launchctl` and observing/relaunching ChatGPT.app over the bridge.
 >
 > **Amended by ADR-0143**: #1445 follow-ups refresh `cola-companion` with
 > `cola` as one same-version self-update unit, record that the bridge has no
@@ -48,11 +48,11 @@ which cola must not copy or fabricate (#1295).
    status` reports whether it is running. This also gives Windows cola crash
    recovery instead of a bare Run value (#1257).
 3. **Mode is explicit and persisted.** `~/.cola/companion.json` stores `shared`
-   (default) or `standalone`. On Windows the supervisor maintains
-   `CODEX_APP_SERVER_WS_URL` in the user environment for shared mode and removes
-   it for standalone; macOS uses `CODEX_APP_SERVER_USE_LOCAL_DAEMON` through
-   `launchctl`. Status/doctor report drift between the saved mode and the actual
-   environment instead of claiming shared.
+   (default) or `standalone`. On Windows and (since the #1580 amendment to
+   ADR-0141) macOS the supervisor maintains `CODEX_APP_SERVER_WS_URL` in the
+   user environment for shared mode and removes it for standalone. Status/doctor
+   report drift between the saved mode and the actual environment instead of
+   claiming shared.
 4. **Topology is observable and truthful.** `cola companion status` and
    `doctor` check the daemon, bridge loopback exposure, cola singleton lock,
    managed/app-server version agreement, and Desktop processes (an embedded
