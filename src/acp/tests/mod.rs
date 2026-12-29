@@ -799,8 +799,14 @@ fn background_batch_agent_settings(fake: &FakeAcpAgent, extra_args: &[&str]) -> 
 async fn wait_background_wrapper_gone(script_name: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let mut system = sysinfo::System::new();
-        system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let mut system = sysinfo::System::new().expect("a process table");
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing()
+                .with_cmd(sysinfo::UpdateKind::Always)
+                .with_exe(sysinfo::UpdateKind::Always),
+        );
         let alive = system.processes().values().any(|process| {
             process
                 .cmd()
