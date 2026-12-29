@@ -768,12 +768,12 @@ fn reused_wire_ids_keep_generations_isolated_in_the_store() {
     assert_ne!(new, old, "a reused wire id gets a distinct neutral id");
     assert_eq!(store.wire_id(&old).as_deref(), Some("reused"));
     assert_eq!(store.wire_id(&new).as_deref(), Some("reused"));
-    store
+    let new_turn = store
         .begin_prompt(&new, 2, "msg_new", "new turn")
         .expect("new-generation prompt starts");
 
-    store.complete_prompt(&new, 1, StopReason::EndTurn);
-    store.fail_prompt(&new, 1, MessageError::unclassified("late old waiter"));
+    store.complete_prompt(&new, 1, new_turn, StopReason::EndTurn);
+    store.fail_prompt(&new, 1, new_turn, MessageError::unclassified("late old waiter"));
     assert_eq!(
         store.status(&new),
         Some(SessionStatus::Busy),
@@ -971,11 +971,282 @@ async fn prompt_waiter_times_out_and_fails_the_turn_visibly() {
         settle_for(&transcript, "msg_cola_timeout"),
         TurnSettle::Failed(error) if !error.kind.is_aborted()
     ));
+    let overlap = client
+        .prompt(
+            &session_id,
+            "重叠",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_overlap"),
+        )
+        .await
+        .expect_err("a timed-out turn still awaiting settlement blocks overlap");
+    assert!(overlap.to_string().contains("still cancelling"), "{overlap}");
     let process = super::process_of(&client).await;
     assert_eq!(
         process.pending_count(),
-        0,
-        "the timed-out prompt leaves no pending entry"
+        1,
+        "the timed-out prompt keeps its pending waiter for late settlement"
     );
     assert!(process.is_alive().await, "the agent process stays alive");
+    client.detach(Duration::from_secs(2)).await;
+    wait_until("pending cleanup after process stop", || async {
+        (process.pending_count() == 0).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn prompt_timeout_cancels_quarantines_and_ignores_late_updates() {
+    let fake = FakeAcpAgent::new();
+    let args = vec![
+        "--prompt-wait-for-cancel".to_string(),
+        "--cancel-update".to_string(),
+        update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "迟到的更新" }
+        })),
+        "--cancel-delay-ms".to_string(),
+        "150".to_string(),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
+        request: Duration::from_millis(500),
+        prompt: Duration::from_millis(80),
+    });
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    prompt(&client, &session_id, "旧问题", "msg_cola_timeout").await;
+    wait_until("timed-out turn visible", || async {
+        let status = client.session_status(&session_id, None).await.ok()??;
+        if status != SessionStatus::Idle {
+            return None;
+        }
+        let transcript = client.transcript(&session_id).await.ok()?;
+        transcript
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| message.error.as_ref())
+            .filter(|error| error.message.contains("did not answer"))
+            .map(|_| ())
+    })
+    .await;
+    fake.wait_for_requests("session/cancel", 1).await;
+
+    let overlap = client
+        .prompt(
+            &session_id,
+            "重叠",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_overlap"),
+        )
+        .await
+        .expect_err("a timed-out turn still cancelling blocks overlap");
+    assert!(
+        overlap.to_string().contains("still cancelling"),
+        "clear quarantine error: {overlap}"
+    );
+    assert_eq!(
+        fake.requests()
+            .into_iter()
+            .filter(|(method, _)| method == "session/prompt")
+            .count(),
+        1,
+        "no overlapping prompt reached the agent"
+    );
+
+    wait_until("timeout quarantine release", || async {
+        match client
+            .prompt(
+                &session_id,
+                "新问题",
+                &[],
+                &[],
+                None,
+                None,
+                None,
+                Some("msg_cola_new"),
+            )
+            .await
+        {
+            Ok(()) => Some(()),
+            Err(error) if error.to_string().contains("still cancelling") => None,
+            Err(error) => panic!("unexpected prompt error while awaiting cleanup: {error}"),
+        }
+    })
+    .await;
+    fake.wait_for_requests("session/prompt", 2).await;
+    let transcript = client
+        .transcript(&session_id)
+        .await
+        .expect("transcript after quarantine");
+    assert!(
+        !transcript
+            .messages
+            .iter()
+            .any(|message| message.text().contains("迟到的更新")),
+        "late updates from the timed-out turn never reach the transcript: {transcript:?}"
+    );
+    assert!(
+        transcript
+            .messages
+            .iter()
+            .any(|message| message.text() == "新问题"),
+        "the subsequent turn started cleanly"
+    );
+    assert_eq!(
+        client
+            .session_status(&session_id, None)
+            .await
+            .expect("new turn status"),
+        Some(SessionStatus::Busy)
+    );
+    client.detach(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn delayed_stop_does_not_cancel_a_later_turn() {
+    let fake = FakeAcpAgent::new();
+    let args = vec!["--prompt-delay-ms".to_string(), "120".to_string()];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    prompt(&client, &session_id, "第一轮", "msg_cola_a").await;
+    fake.wait_for_requests("session/prompt", 1).await;
+    let snapshot = client
+        .cancel_snapshot(&session_id)
+        .expect("turn A is active when the stop snapshots it");
+    wait_idle(&client, &session_id).await;
+
+    prompt(&client, &session_id, "第二轮", "msg_cola_b").await;
+    fake.wait_for_requests("session/prompt", 2).await;
+    client
+        .cancel_if_current(&session_id, snapshot)
+        .await
+        .expect("a delayed stop for turn A is a no-op against turn B");
+    assert_eq!(
+        fake.requests()
+            .into_iter()
+            .filter(|(method, _)| method == "session/cancel")
+            .count(),
+        0,
+        "turn B must not receive the delayed turn-A cancel"
+    );
+    assert_eq!(
+        client
+            .session_status(&session_id, None)
+            .await
+            .expect("turn B status"),
+        Some(SessionStatus::Busy),
+        "turn B stays live"
+    );
+    wait_idle(&client, &session_id).await;
+    let transcript = client.transcript(&session_id).await.expect("transcript");
+    let anchor = transcript.anchor_of_user("msg_cola_b").expect("turn B anchor");
+    assert_eq!(transcript.settle(Some(&anchor)), TurnSettle::Complete);
+}
+
+#[tokio::test]
+async fn stalled_agent_queue_admission_and_stop_notify_are_bounded() {
+    let fake = FakeAcpAgent::new();
+    let args = vec!["--stall-after-method".to_string(), "session/new".to_string()];
+    let settings = config_with_args(&fake, &args);
+    let command = settings.command.clone();
+    let client = AcpClient::new(settings).with_timeouts(AcpTimeouts {
+        request: Duration::from_millis(80),
+        prompt: Duration::from_secs(5),
+    });
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    prompt(&client, &session_id, "卡住", "msg_cola_stall").await;
+    let process = super::process_of(&client).await;
+
+    let pad = "x".repeat(16 * 1024);
+    let started = Instant::now();
+    let mut fill_count = 0usize;
+    let fill_error = loop {
+        match process
+            .notify(
+                "notifications/fill",
+                json!({ "pad": pad }),
+                Duration::from_millis(20),
+            )
+            .await
+        {
+            Ok(()) => {
+                fill_count += 1;
+                assert!(fill_count < 500, "the stalled agent queue never filled");
+            }
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "queue admission must be bounded, took {:?} after {fill_count} frames",
+        started.elapsed()
+    );
+    let fill_message = fill_error.to_string();
+    for expected in [command.as_str(), "notifications/fill", "20ms"] {
+        assert!(
+            fill_message.contains(expected),
+            "queue admission timeout names {expected:?}: {fill_message}"
+        );
+    }
+
+    let started = Instant::now();
+    let create_error = client
+        .create_session(&session_input(&directory))
+        .await
+        .expect_err("a full outgoing queue bounds session/new");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "session/new queue admission must be bounded"
+    );
+    let create_message = create_error.to_string();
+    for expected in [command.as_str(), "session/new", "80ms"] {
+        assert!(
+            create_message.contains(expected),
+            "session/new timeout names {expected:?}: {create_message}"
+        );
+    }
+    assert_eq!(
+        process.pending_count(),
+        1,
+        "the timed-out session/new leaves no pending entry"
+    );
+
+    let started = Instant::now();
+    let stop_error = client
+        .interrupt(&session_id)
+        .await
+        .expect_err("a full outgoing queue bounds /stop notify");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "/stop notify queue admission must be bounded"
+    );
+    let stop_message = stop_error.to_string();
+    for expected in [command.as_str(), "session/cancel", "80ms"] {
+        assert!(
+            stop_message.contains(expected),
+            "/stop timeout names {expected:?}: {stop_message}"
+        );
+    }
+    assert_eq!(
+        process.pending_count(),
+        1,
+        "the queue-full /stop leaves only the active prompt waiter"
+    );
+
+    client.detach(Duration::from_secs(2)).await;
+    wait_until("pending cleanup after stalled process stop", || async {
+        (process.pending_count() == 0).then_some(())
+    })
+    .await;
 }
