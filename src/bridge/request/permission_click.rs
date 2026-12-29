@@ -163,16 +163,24 @@ pub(super) async fn confirm_permission_click(
     }
     let confirmation = async {
         let dir = click.directory?;
-        let options = callback_options(click.value, click.always_supported);
-        let selected = options
-            .iter()
-            .find(|option| option.option_id == decision)
-            .cloned()
-            .unwrap_or(PermissionOption {
-                option_id: decision.clone(),
-                name: decision.clone(),
-                kind,
-            });
+        let legacy_options = callback_options(click.value, click.always_supported);
+        let name = click
+            .value
+            .get("option_name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                legacy_options
+                    .iter()
+                    .find(|option| option.option_id == decision)
+                    .map(|option| option.name.clone())
+            })
+            .unwrap_or_else(|| decision.clone());
+        let selected = PermissionOption {
+            option_id: decision,
+            name,
+            kind,
+        };
         fallback_confirmation_card(
             flow,
             click.req_id,
@@ -180,7 +188,7 @@ pub(super) async fn confirm_permission_click(
             dir,
             &selected,
             surface,
-            &options,
+            click.always_supported,
             click.digest,
             click.loss,
         )
@@ -245,13 +253,17 @@ pub(super) async fn cancel_permission_click(
         )
         .await;
     };
+    let options = match pending_permission_options(flow, handles, click.req_id, click.directory).await {
+        Some(options) => options,
+        None => callback_options(click.value, click.always_supported),
+    };
     let mut card = fallback_card_from_callback(
         click.value,
         click.session_id,
         click.req_id,
         click.directory,
         &summary,
-        click.always_supported,
+        &options,
         click.digest.unwrap_or_default(),
         click.loss,
     );
@@ -837,7 +849,7 @@ pub(super) async fn fallback_confirmation_card(
     directory: &str,
     selected: &PermissionOption,
     surface: crate::backend::types::PermissionDecision,
-    options: &[PermissionOption],
+    always_supported: bool,
     target_digest: Option<u64>,
     loss: FallbackLoss,
 ) -> Option<serde_json::Value> {
@@ -853,7 +865,7 @@ pub(super) async fn fallback_confirmation_card(
         target_digest?,
         selected,
         surface,
-        options,
+        always_supported,
         loss,
     );
     name_surface(flow, &mut card, req_id, session_id, directory);
@@ -1064,6 +1076,38 @@ pub(super) async fn recover_from_risk_mismatch(
     }
 }
 
+/// Read the pending request's option list from the backend for a cancel
+/// rebuild. `None` when the request is gone or the bounded read fails, so the
+/// caller can fall back to the legacy callback projection.
+async fn pending_permission_options(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    req_id: &str,
+    directory: Option<&str>,
+) -> Option<Vec<PermissionOption>> {
+    let dir = directory?;
+    let listed = crate::bridge::bounded_call(
+        "permission cancel: list pending",
+        flow.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed),
+        handles.backend.clone().for_directory(dir).list_permissions(),
+    )
+    .await;
+    match listed {
+        Some(Ok(perms)) => perms
+            .into_iter()
+            .find(|p| p.request_id == req_id)
+            .map(|p| p.options),
+        Some(Err(e)) => {
+            tracing::warn!("permission {req_id}: could not rebuild options on cancel: {e}");
+            None
+        }
+        None => {
+            tracing::warn!("permission {req_id}: listing pending options on cancel timed out");
+            None
+        }
+    }
+}
+
 /// The option list a fallback callback carries, or the legacy projection when
 /// an older card carried only `always_supported`.
 fn callback_options(value: &serde_json::Value, always_supported: bool) -> Vec<PermissionOption> {
@@ -1073,30 +1117,30 @@ fn callback_options(value: &serde_json::Value, always_supported: bool) -> Vec<Pe
         .unwrap_or_else(|| crate::backend::types::default_permission_options(always_supported))
 }
 
-/// Rebuild a fallback card from the click's own callback. The callback carries
-/// the decision it was rendered with, so a rebuild cannot re-introduce a
-/// control the surface withheld (issue #1094).
-#[allow(clippy::too_many_arguments)] // the callback's routing triple and its paint — #1094
+/// Rebuild a fallback card from the click's own callback and the option list
+/// reconstructed from the pending request (or the legacy callback projection).
+/// The callback carries the decision it was rendered with, so a rebuild cannot
+/// re-introduce a control the surface withheld (issue #1094).
+#[allow(clippy::too_many_arguments)] // callback routing, summary and options — #1094
 pub(super) fn fallback_card_from_callback(
     value: &serde_json::Value,
     session_id: &str,
     req_id: &str,
     directory: Option<&str>,
     summary: &str,
-    always_supported: bool,
+    options: &[PermissionOption],
     digest: u64,
     loss: FallbackLoss,
 ) -> serde_json::Value {
     let decision = crate::backend::types::PermissionDecision::from_callback_key(
         value.get("permission_decision").and_then(|v| v.as_str()),
     );
-    let options = callback_options(value, always_supported);
     crate::feishu::card::permission::build_fallback_permission_card(
         session_id,
         req_id,
         directory.unwrap_or(""),
         summary,
-        &options,
+        options,
         decision,
         digest,
         loss,

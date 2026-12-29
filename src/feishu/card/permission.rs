@@ -48,7 +48,7 @@ pub(crate) fn permission_buttons(
         .iter()
         .any(|option| !option.kind.is_allow())
         .then(|| select_reject_option_id(options).to_string());
-    permission_control_elements(options, decision, |reply, kind, label, color| {
+    permission_control_elements(options, decision, |reply, option, label, color| {
         let mut value = json!({
             "action": "perm",
             "reply": reply,
@@ -58,8 +58,8 @@ pub(crate) fn permission_buttons(
             "perm_label": label,
             "perm_color": color,
         });
-        if let Some(kind) = kind {
-            value["option_kind"] = json!(kind.callback_key());
+        if let Some(option) = option {
+            value["option_kind"] = json!(option.kind.callback_key());
             value["option_id"] = json!(reply);
         } else {
             value["perm_control"] = json!("autoaccept");
@@ -115,7 +115,7 @@ fn option_result_label(option: &PermissionOption) -> String {
 fn permission_control_elements(
     options: &[PermissionOption],
     decision: PermissionDecision,
-    mut value: impl FnMut(&str, Option<PermissionOptionKind>, &str, &str) -> serde_json::Value,
+    mut value: impl FnMut(&str, Option<&PermissionOption>, &str, &str) -> serde_json::Value,
 ) -> Vec<serde_json::Value> {
     let allow_always = options_offer_always(options);
     let mut elements = Vec::new();
@@ -127,7 +127,7 @@ fn permission_control_elements(
             "type": option_button_type(kind),
             "value": value(
                 &option.option_id,
-                Some(kind),
+                Some(option),
                 &option_result_label(option),
                 option_color(kind),
             ),
@@ -348,8 +348,8 @@ fn fallback_permission_buttons(
 ) -> Vec<serde_json::Value> {
     let digest = target_digest_hex(target_digest);
     let always_supported = options_offer_always(options);
-    let options_json = serde_json::to_value(options).unwrap_or_else(|_| json!([]));
-    permission_control_elements(options, surface, |reply, kind, label, color| {
+    permission_control_elements(options, surface, |reply, option, label, color| {
+        let kind = option.map(|option| option.kind);
         let first_step = kind.is_some_and(|kind| kind.is_allow());
         // The allow options are a first step, not a decision: the click opens
         // the confirmation card and never reaches the backend.
@@ -374,16 +374,16 @@ fn fallback_permission_buttons(
             "target_digest": digest,
             "loss": loss.key(),
             "permission_decision": surface.callback_key(),
-            "permission_options": options_json.clone(),
         });
-        if let Some(kind) = kind {
-            value["option_kind"] = json!(kind.callback_key());
-        }
-        if first_step {
-            value["perm_control"] = json!("confirm");
-            value["decision"] = json!(reply);
-        } else if kind.is_some() {
-            value["option_id"] = json!(reply);
+        if let Some(option) = option {
+            value["option_kind"] = json!(option.kind.callback_key());
+            if first_step {
+                value["perm_control"] = json!("confirm");
+                value["decision"] = json!(option.option_id);
+                value["option_name"] = json!(option.name);
+            } else {
+                value["option_id"] = json!(option.option_id);
+            }
         } else {
             value["perm_control"] = json!("autoaccept");
         }
@@ -446,14 +446,12 @@ pub(crate) fn build_fallback_permission_confirm_card(
     target_digest: u64,
     selected: &PermissionOption,
     surface: PermissionDecision,
-    options: &[PermissionOption],
+    always_supported: bool,
     loss: FallbackLoss,
 ) -> serde_json::Value {
     let (summary_line, detail) =
         permission_card_prompt_parts(summary, "确认批准将执行上面这个未能在卡片上完整显示的目标。");
     let digest = target_digest_hex(target_digest);
-    let always_supported = options_offer_always(options);
-    let options_json = serde_json::to_value(options).unwrap_or_else(|_| json!([]));
     let perm_label = format!("{}（目标未完整展示）", option_result_label(selected));
     let confirm = json!({
         "action": "perm",
@@ -471,7 +469,6 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "permission_decision": surface.callback_key(),
         "option_kind": selected.kind.callback_key(),
         "option_id": selected.option_id,
-        "permission_options": options_json.clone(),
     });
     let cancel = json!({
         "action": "perm",
@@ -487,7 +484,6 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "loss": loss.key(),
         "permission_decision": surface.callback_key(),
         "perm_control": "cancel_confirm",
-        "permission_options": options_json,
     });
     card_shell(FALLBACK_PERMISSION_CONFIRM_HEADER, "red", {
         let mut elements = vec![
