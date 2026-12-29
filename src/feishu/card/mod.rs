@@ -813,6 +813,33 @@ mod tests {
         fn the_runtime_noun_is_per_client() {
             assert_eq!(runtime_noun(ClientKind::Opencode), "OpenCode 服务器");
             assert_eq!(runtime_noun(ClientKind::Codex), "Codex app-server daemon");
+            assert_eq!(runtime_noun(ClientKind::Acp), "ACP Agent 进程");
+        }
+    }
+
+    mod client_selector_acp {
+        use crate::config::{ClientKind, ThreadKey};
+        use crate::feishu::card::client_switch::build_selector_cards;
+
+        #[test]
+        fn the_selector_lists_an_acp_client_kind() {
+            let key = ThreadKey::new("oc_1".into(), "omt_1".into());
+            let cards = build_selector_cards(
+                &[
+                    ("default".to_string(), ClientKind::Opencode),
+                    ("ada".to_string(), ClientKind::Acp),
+                ],
+                "default",
+                ClientKind::Opencode,
+                &key,
+            )
+            .expect("selector cards");
+            let text = cards[0].to_string();
+            assert!(text.contains("ada`（acp）"), "{text}");
+            assert!(
+                text.contains("切换到 `ada`（acp）"),
+                "button labels carry the target: {text}"
+            );
         }
     }
 
