@@ -409,7 +409,7 @@ async fn acp_checks(
             "活动 ACP Agent Client 缺少启动配置；请运行 `cola config validate` 检查",
         )];
     };
-    let resolved = crate::acp::resolve_command(&settings.command, std::env::var_os("PATH").as_deref());
+    let resolved = crate::acp::resolve_command(&settings.command, &settings.env);
     let mut checks = Vec::new();
     match &resolved {
         Some(path) => checks.push(Check::pass(

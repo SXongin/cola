@@ -3,6 +3,7 @@
 
 #![cfg(test)]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
@@ -76,16 +77,21 @@ async fn initialize_sends_protocol_version_client_info_and_capabilities() {
         json!(crate::version::release_version())
     );
     let caps = &params["clientCapabilities"];
-    assert_eq!(caps["fs"]["readTextFile"], json!(true));
-    assert_eq!(caps["fs"]["writeTextFile"], json!(true));
-    assert_eq!(caps["terminal"], json!(true));
-    assert_eq!(caps["plan"], json!({}));
-    assert_eq!(caps["session"]["compaction"], json!({}));
-    assert_eq!(caps["session"]["configOptions"]["boolean"], json!({}));
-    assert_eq!(caps["subagents"], json!({}));
-    assert_eq!(caps["elicitation"]["form"], json!({}));
-    assert_eq!(caps["elicitation"]["url"], json!({}));
-    assert_eq!(caps["auth"]["terminal"], json!(false));
+    assert_eq!(caps, &json!({}));
+    for unhandled in [
+        "fs",
+        "terminal",
+        "plan",
+        "session",
+        "subagents",
+        "elicitation",
+        "auth",
+    ] {
+        assert!(
+            caps.get(unhandled).is_none(),
+            "unimplemented capability `{unhandled}` must not be advertised: {caps}"
+        );
+    }
 
     let starts = fake.starts();
     assert_eq!(starts.len(), 1);
@@ -102,11 +108,10 @@ async fn agent_stderr_is_captured_to_cola_log() {
     let fake = FakeAcpAgent::new();
     let client = AcpClient::new(fake.config(&["--stderr", "agent-stderr-marker"]));
 
-    let (outcome, logs) = crate::bridge::test_support::capture_logs(async {
-        let outcome = ensure(&client, true, false).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        outcome
-    })
+    let (outcome, logs) = crate::bridge::test_support::capture_logs_until(
+        async { ensure(&client, true, false).await },
+        "agent-stderr-marker",
+    )
     .await;
 
     assert_eq!(outcome, AttachOutcome::Attached);
@@ -186,6 +191,12 @@ async fn process_death_fails_in_flight_requests_and_next_demand_respawns() {
         .expect("the in-flight request must fail rather than hang")
         .expect_err("process death is an error");
     assert!(failure.to_string().contains("ACP agent"), "{failure}");
+
+    let closed = tokio::time::timeout(Duration::from_secs(2), process.request("session/list", json!({})))
+        .await
+        .expect("a request after process death must fail rather than hang")
+        .expect_err("the dead process cannot answer");
+    assert!(closed.to_string().contains("ACP agent"), "{closed}");
 
     assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
     let second_pid = fake.starts()[1]["pid"].as_u64();
@@ -453,4 +464,155 @@ async fn an_agent_exiting_during_initialize_fails_promptly_naming_command() {
     let message = error.to_string();
     assert!(message.contains(&settings.command), "{message}");
     assert!(message.contains("ACP version 1"), "{message}");
+}
+
+#[tokio::test]
+async fn command_resolution_uses_configured_env_path() {
+    let fake = FakeAcpAgent::new();
+    let mut settings = fake.config(&[]);
+    let source = std::path::PathBuf::from(&settings.command);
+    let bin_dir = fake.dir().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("bin dir");
+    let name = if cfg!(windows) {
+        "fake-acp-env.exe"
+    } else {
+        "fake-acp-env"
+    };
+    std::fs::copy(&source, bin_dir.join(name)).expect("copy fake agent into configured PATH");
+    settings.command = name.to_string();
+    settings
+        .env
+        .insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+
+    assert_eq!(
+        super::client::resolve_command(name, &settings.env),
+        Some(bin_dir.join(name))
+    );
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let client = AcpClient::new(settings.clone());
+
+    let report = crate::preflight::local_preflight(&state, Some(&client), false, false).await;
+    assert!(report.ready, "{:?}", report.checks);
+    let command = report
+        .checks
+        .iter()
+        .find(|check| check.label == "ACP 命令")
+        .expect("command row");
+    assert_eq!(command.status, crate::status::CheckStatus::Pass);
+    assert!(
+        command.detail.contains(&bin_dir.display().to_string()),
+        "resolved against the configured env PATH: {}",
+        command.detail
+    );
+
+    let report = client.client_report().await.expect("client report");
+    assert!(
+        report
+            .client_binary
+            .as_deref()
+            .is_some_and(|binary| binary.contains(&bin_dir.display().to_string())),
+        "{:?}",
+        report.client_binary
+    );
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    assert_eq!(fake.starts().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn command_resolution_honours_an_env_path_that_hides_the_ambient_path() {
+    let env = std::collections::BTreeMap::from([(
+        "PATH".to_string(),
+        "/definitely-not-a-real-path-for-cola-tests".to_string(),
+    )]);
+    assert_eq!(super::client::resolve_command("sh", &env), None);
+}
+
+#[tokio::test]
+async fn detach_stops_the_owned_process_and_prevents_a_later_spawn() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let pid = fake.starts()[0]["pid"].as_u64().expect("pid") as i32;
+
+    client.detach(Duration::from_secs(2)).await;
+
+    wait_pid_gone(pid).await;
+    assert_eq!(
+        ensure(&client, true, false).await,
+        AttachOutcome::Serverless,
+        "a detached client must not store a fresh spawn"
+    );
+    assert_eq!(fake.starts().len(), 1);
+}
+
+#[tokio::test]
+async fn detach_serializes_with_an_in_flight_attach_and_kills_the_spawn() {
+    let fake = FakeAcpAgent::new();
+    let client = Arc::new(AcpClient::new(fake.config(&["--initialize-delay-ms", "120"])));
+    let attach_client = Arc::clone(&client);
+    let attach = tokio::spawn(async move {
+        let busy = never_busy();
+        attach_client
+            .ensure_attached(EnsureAttached {
+                allow_spawn: true,
+                heal_when_busy: false,
+                busy: &busy,
+                boot: false,
+            })
+            .await
+    });
+    wait_for_starts(&fake, 1).await;
+    let pid = fake.starts()[0]["pid"].as_u64().expect("pid") as i32;
+
+    client.detach(Duration::from_secs(2)).await;
+    let outcome = attach.await.expect("attach task").expect("attach result");
+
+    assert_eq!(outcome, AttachOutcome::Serverless);
+    wait_pid_gone(pid).await;
+    assert_eq!(fake.starts().len(), 1);
+}
+
+#[tokio::test]
+async fn doctor_detaches_a_probed_client_before_returning() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let pid = fake.starts()[0]["pid"].as_u64().expect("pid") as i32;
+    let state = crate::status::ConfigState::from_env(Some(
+        fake.dir().join("missing-doctor-config.toml").to_str().unwrap(),
+    ));
+
+    let ready = crate::status::run_doctor(&state, &fake.dir().join("doctor.log"), Some(&client), false, true)
+        .await
+        .expect("doctor runs");
+
+    assert!(!ready, "the missing config fails doctor");
+    wait_pid_gone(pid).await;
+}
+
+async fn wait_for_starts(fake: &FakeAcpAgent, count: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if fake.starts().len() >= count {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for spawn"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn wait_pid_gone(pid: i32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while crate::process::alive(pid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "process {pid} must be stopped"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

@@ -116,3 +116,40 @@ where
     let text = String::from_utf8(buffer.0.lock().unwrap().clone()).expect("the fmt layer writes valid UTF-8");
     (output, text)
 }
+
+/// Run `body` under log capture and wait until `needle` appears in the captured
+/// log, polling cooperatively (no fixed timing sleep). Returns the body output
+/// and the captured text; panics with the text if the line never arrives.
+pub(crate) async fn capture_logs_until<F, T>(body: F, needle: &str) -> (T, String)
+where
+    F: std::future::Future<Output = T>,
+{
+    let buffer = CaptureBuffer::default();
+    let _interest_keepalive = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish(),
+    );
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(buffer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let output = body.await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let text = loop {
+        let text = String::from_utf8(buffer.0.lock().unwrap().clone()).expect("fmt layer writes UTF-8");
+        if text.contains(needle) {
+            break text;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "captured logs never contained {needle:?}: {text}"
+        );
+        tokio::task::yield_now().await;
+    };
+    drop(guard);
+    (output, text)
+}

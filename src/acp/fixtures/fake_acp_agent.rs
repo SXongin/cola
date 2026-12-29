@@ -14,6 +14,7 @@ fn main() {
     let mut die_on_method = None;
     let mut stderr_text = None;
     let mut exit_before_initialize = false;
+    let mut initialize_delay_ms = 0u64;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -28,6 +29,9 @@ fn main() {
             "--die-on-method" => die_on_method = arguments.next(),
             "--stderr" => stderr_text = arguments.next(),
             "--exit-before-initialize" => exit_before_initialize = true,
+            "--initialize-delay-ms" => {
+                initialize_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            }
             _ => {}
         }
     }
@@ -67,6 +71,9 @@ fn main() {
             continue;
         };
         let response = if method == "initialize" {
+            if initialize_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(initialize_delay_ms));
+            }
             match &fail_initialize {
                 Some(message) => format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"{}\"}}}}",
