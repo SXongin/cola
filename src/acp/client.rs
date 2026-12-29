@@ -5,7 +5,9 @@
 //! diagnostics/restart, `session/new` and text Turn streaming. Session
 //! surfaces and restore after an ACP process or cola restart are staged for
 //! #1591 (ADR-0147 Update 2026-12-29, ticket #1590); this slice fails a lost
-//! session visibly instead of pretending it survived.
+//! session visibly instead of pretending it survived. Session-keyed
+//! operations and pending requests stay bound to their process generation,
+//! and every JSON-RPC wait has a bounded timeout.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -37,10 +39,28 @@ use crate::error::{BridgeError, Result as BridgeResult};
 
 use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
 use super::session::AcpSessionStore;
-use super::transport::{AcpProcess, NotificationHandler};
+use super::transport::{AcpProcess, DEFAULT_REQUEST_TIMEOUT, NotificationHandler};
 
 /// How long `initialize` may take before the spawned agent is called wedged.
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one `session/prompt` Turn may run before cola marks it failed.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Per-client request budgets: short control RPCs and long streaming Turns.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AcpTimeouts {
+    pub(crate) request: Duration,
+    pub(crate) prompt: Duration,
+}
+
+impl Default for AcpTimeouts {
+    fn default() -> Self {
+        Self {
+            request: DEFAULT_REQUEST_TIMEOUT,
+            prompt: PROMPT_TIMEOUT,
+        }
+    }
+}
 
 /// One initialized agent process and the identity it reported.
 pub(crate) struct AttachedAgent {
@@ -90,6 +110,7 @@ pub(crate) struct AcpClient {
     pub(super) attached: tokio::sync::Mutex<Option<AttachedAgent>>,
     sessions: Arc<AcpSessionStore>,
     authored: Arc<crate::codex::Authorship>,
+    timeouts: AcpTimeouts,
     next_generation: AtomicU64,
     pass: tokio::sync::Mutex<()>,
     detaching: tokio::sync::watch::Sender<bool>,
@@ -109,12 +130,18 @@ impl AcpClient {
             attached: tokio::sync::Mutex::new(None),
             sessions: Arc::new(AcpSessionStore::new()),
             authored,
+            timeouts: AcpTimeouts::default(),
             next_generation: AtomicU64::new(0),
             pass: tokio::sync::Mutex::new(()),
             detaching,
             _detaching_keepalive: detaching_keepalive,
             tasks: TasksHandle::new(),
         }
+    }
+
+    pub(crate) fn with_timeouts(mut self, timeouts: AcpTimeouts) -> Self {
+        self.timeouts = timeouts;
+        self
     }
 
     fn is_detaching(&self) -> bool {
@@ -134,8 +161,10 @@ impl AcpClient {
 
     async fn spawn_and_initialize(&self) -> Result<AttachedAgent> {
         let command = self.command_line();
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let sessions = Arc::clone(&self.sessions);
-        let notifications: NotificationHandler = Arc::new(move |params| sessions.apply_update(&params));
+        let notifications: NotificationHandler =
+            Arc::new(move |params| sessions.apply_update(generation, &params));
         let process = AcpProcess::spawn(&self.settings, notifications).await?;
         let mut detach_rx = self.detaching.subscribe();
         if *detach_rx.borrow() {
@@ -180,14 +209,11 @@ impl AcpClient {
             }
         };
         match parse_initialize(&command, response) {
-            Ok(initialize) => {
-                let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
-                Ok(AttachedAgent {
-                    process,
-                    initialize,
-                    generation,
-                })
-            }
+            Ok(initialize) => Ok(AttachedAgent {
+                process,
+                initialize,
+                generation,
+            }),
             Err(error) => {
                 process.shutdown().await;
                 Err(error)
@@ -733,13 +759,18 @@ impl Backend for AcpClient {
         let cwd = absolute_directory(directory)?;
         let (process, generation) = self.attached_for_operation().await?;
         let result = process
-            .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
+            .request_with_timeout(
+                "session/new",
+                json!({ "cwd": cwd, "mcpServers": [] }),
+                self.timeouts.request,
+            )
             .await
             .map_err(Self::client_error)?;
-        let session_id = parse_session_id(&result)?;
+        let wire_session_id = parse_session_id(&result)?;
         let now = jiff::Timestamp::now().as_millisecond();
-        self.sessions
-            .insert(session_id.clone(), cwd.clone(), generation, now);
+        let session_id = self
+            .sessions
+            .insert(wire_session_id, cwd.clone(), generation, now);
         Ok(Session {
             id: session_id,
             project_id: None,
@@ -807,28 +838,42 @@ impl Backend for AcpClient {
             })?;
         self.sessions
             .begin_prompt(session_id, generation, &chosen_id, text)?;
+        let wire_session_id = self
+            .sessions
+            .wire_id(session_id)
+            .ok_or_else(|| BridgeError::SessionNotFound(session_id.to_string()))?;
         let params = json!({
-            "sessionId": session_id,
+            "sessionId": wire_session_id,
             "prompt": [{ "type": "text", "text": text }],
         });
         let pending = match process.start_request("session/prompt", params).await {
             Ok(pending) => pending,
             Err(error) => {
                 let error = Self::client_error(error);
-                self.sessions
-                    .fail_prompt(session_id, MessageError::unclassified(error.to_string()));
+                self.sessions.fail_prompt(
+                    session_id,
+                    generation,
+                    MessageError::unclassified(error.to_string()),
+                );
                 return Err(error);
             }
         };
         let store = Arc::clone(&self.sessions);
         let session = session_id.to_string();
+        let timeout = self.timeouts.prompt;
         tokio::spawn(async move {
-            match pending.wait().await {
+            match pending.wait(timeout).await {
                 Ok(result) => match super::session::parse_stop_reason(&result) {
-                    Ok(stop) => store.complete_prompt(&session, stop),
-                    Err(detail) => store.fail_prompt(&session, MessageError::unclassified(detail)),
+                    Ok(stop) => store.complete_prompt(&session, generation, stop),
+                    Err(detail) => {
+                        store.fail_prompt(&session, generation, MessageError::unclassified(detail))
+                    }
                 },
-                Err(error) => store.fail_prompt(&session, MessageError::unclassified(error.to_string())),
+                Err(error) => store.fail_prompt(
+                    &session,
+                    generation,
+                    MessageError::unclassified(error.to_string()),
+                ),
             }
         });
         Ok(())
@@ -957,30 +1002,34 @@ impl Backend for AcpClient {
     }
 
     async fn session_info(&self, session_id: &str, _directory: Option<&str>) -> BridgeResult<SessionInfo> {
+        self.check_live_session(session_id).await?;
         self.sessions
             .session_info(session_id)
             .ok_or_else(|| BridgeError::SessionNotFound(session_id.to_string()))
     }
 
     async fn interrupt(&self, session_id: &str) -> BridgeResult<()> {
-        let Some((_generation, in_flight)) = self.sessions.cancel_state(session_id) else {
+        let Some(state) = self.sessions.cancel_state(session_id) else {
             return Ok(());
         };
-        if !in_flight {
-            return Ok(());
-        }
         let process = {
             let slot = self.attached.lock().await;
             let Some(attached) = slot.as_ref() else {
-                return Err(unsupported("ACP agent is not running"));
+                return Err(lost_session_error(session_id, "is not running"));
             };
+            if attached.generation != state.generation {
+                return Err(lost_session_error(session_id, "process restarted"));
+            }
             if !attached.process.is_alive().await {
-                return Err(unsupported("ACP agent process is not running"));
+                return Err(lost_session_error(session_id, "process exited"));
+            }
+            if !state.in_flight {
+                return Ok(());
             }
             Arc::clone(&attached.process)
         };
         process
-            .notify("session/cancel", json!({ "sessionId": session_id }))
+            .notify("session/cancel", json!({ "sessionId": state.wire_id }))
             .await
             .map_err(Self::client_error)?;
         Ok(())

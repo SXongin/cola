@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::acp::client::AcpClient;
+use crate::acp::client::{AcpClient, AcpTimeouts};
 use crate::backend::types::{CreateSessionInput, Location};
 use crate::backend::{Backend, RestartOutcome, ServerLifecycle};
 use crate::bridge::handler::App;
@@ -28,11 +28,15 @@ struct AcpBridgeFixture {
 }
 
 async fn acp_bridge_app(args: &[String]) -> AcpBridgeFixture {
+    acp_bridge_app_with_timeouts(args, AcpTimeouts::default()).await
+}
+
+async fn acp_bridge_app_with_timeouts(args: &[String], timeouts: AcpTimeouts) -> AcpBridgeFixture {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
     std::fs::create_dir_all(&project).expect("project dir");
     let project = project.to_string_lossy().into_owned();
-    let client = Arc::new(AcpClient::new(config_with_args(&fake, args)));
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, args)).with_timeouts(timeouts));
     let session = client
         .create_session(&CreateSessionInput {
             id: None,
@@ -282,6 +286,43 @@ async fn restarted_agent_process_lost_generation_renders_failure_card() {
     assert_eq!(card_header(&card), "❌ 出错");
     let body = card_text(&card);
     assert!(body.contains("lost"), "the card names the lost session: {body}");
+    assert_eq!(
+        crate::bridge::turn::Turn::card_state(&fixture.app.cards_handle(), &fixture.session_id).await,
+        Some(CardState::Error)
+    );
+}
+
+#[tokio::test]
+async fn hung_prompt_times_out_to_failure_card() {
+    let args = vec!["--hang-on-method".to_string(), "session/prompt".to_string()];
+    let fixture = acp_bridge_app_with_timeouts(
+        &args,
+        AcpTimeouts {
+            request: Duration::from_millis(500),
+            prompt: Duration::from_millis(80),
+        },
+    )
+    .await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "回答我".into(),
+            None,
+        ))
+        .await;
+
+    wait_for_card_header(&fixture.platform, "出错").await;
+    let card = final_card(&fixture.platform).await;
+    assert_eq!(card_header(&card), "❌ 出错");
+    let body = card_text(&card);
+    assert!(
+        body.contains("session/prompt") && body.contains("80ms"),
+        "the timeout error reaches the card: {body}"
+    );
     assert_eq!(
         crate::bridge::turn::Turn::card_state(&fixture.app.cards_handle(), &fixture.session_id).await,
         Some(CardState::Error)

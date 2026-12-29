@@ -4,8 +4,9 @@
 //! The agent speaks `session/update` notifications while a `session/prompt`
 //! request is outstanding. The reader task folds each update synchronously
 //! before resolving the prompt response, so a completed Turn and its streamed
-//! parts are one consistent read. The store is keyed by ACP session id and is
-//! process-wide: every Session on the one ACP agent shares it.
+//! parts are one consistent read. Sessions carry a neutral id per process
+//! generation: an agent that reuses a wire session id after respawn never
+//! aliases the old generation's transcript, updates or cancellation.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -70,10 +71,26 @@ impl StopReason {
     }
 }
 
+/// One generation-scoped view of a Session's cancellation state.
+pub(crate) struct CancelState {
+    pub(crate) generation: u64,
+    pub(crate) in_flight: bool,
+    pub(crate) wire_id: String,
+}
+
 /// Every ACP Session this client knows, in creation order irrelevant to reads.
 #[derive(Default)]
 pub(crate) struct AcpSessionStore {
-    sessions: Mutex<HashMap<String, AcpSession>>,
+    state: Mutex<StoreState>,
+}
+
+#[derive(Default)]
+struct StoreState {
+    sessions: HashMap<String, AcpSession>,
+    /// `(process generation, agent session id)` → the neutral Session id. A
+    /// replacement process may reuse an agent session id; the old generation's
+    /// Session must stay addressable by its own neutral id.
+    routes: HashMap<(u64, String), String>,
 }
 
 impl AcpSessionStore {
@@ -81,13 +98,29 @@ impl AcpSessionStore {
         Self::default()
     }
 
-    /// Register a Session `session/new` just returned.
-    pub(crate) fn insert(&self, id: String, cwd: String, generation: u64, now_ms: i64) {
-        let mut sessions = self.sessions.lock().expect("acp sessions");
-        sessions.insert(
-            id.clone(),
+    /// Register a Session `session/new` just returned and return the neutral
+    /// id cola uses for it. The first generation keeps the agent's own id; a
+    /// later generation reusing that wire id gets a distinct neutral id so an
+    /// old mapped Session cannot alias the new one.
+    pub(crate) fn insert(&self, wire_id: String, cwd: String, generation: u64, now_ms: i64) -> String {
+        let mut state = self.state.lock().expect("acp sessions");
+        let neutral = if state.sessions.contains_key(&wire_id) {
+            let base = format!("{wire_id}#{generation}");
+            let mut candidate = base.clone();
+            let mut suffix = 1u64;
+            while state.sessions.contains_key(&candidate) {
+                suffix += 1;
+                candidate = format!("{base}-{suffix}");
+            }
+            candidate
+        } else {
+            wire_id.clone()
+        };
+        state.sessions.insert(
+            neutral.clone(),
             AcpSession {
-                id,
+                id: neutral.clone(),
+                wire_id: wire_id.clone(),
                 cwd,
                 title: None,
                 generation,
@@ -102,28 +135,42 @@ impl AcpSessionStore {
                 next_seq: 0,
             },
         );
+        state.routes.insert((generation, wire_id), neutral.clone());
+        neutral
     }
 
     pub(crate) fn contains(&self, session_id: &str) -> bool {
-        self.sessions
+        self.state
             .lock()
             .expect("acp sessions")
+            .sessions
             .contains_key(session_id)
     }
 
     pub(crate) fn generation(&self, session_id: &str) -> Option<u64> {
-        self.sessions
+        self.state
             .lock()
             .expect("acp sessions")
+            .sessions
             .get(session_id)
             .map(|session| session.generation)
+    }
+
+    pub(crate) fn wire_id(&self, session_id: &str) -> Option<String> {
+        self.state
+            .lock()
+            .expect("acp sessions")
+            .sessions
+            .get(session_id)
+            .map(|session| session.wire_id.clone())
     }
 
     /// Check that a Session exists on the live process and has no Turn running
     /// before a prompt records its authorship or mutates the transcript.
     pub(crate) fn check_prompt(&self, session_id: &str, generation: u64) -> BridgeResult<()> {
-        let sessions = self.sessions.lock().expect("acp sessions");
-        let session = sessions
+        let state = self.state.lock().expect("acp sessions");
+        let session = state
+            .sessions
             .get(session_id)
             .ok_or_else(|| BridgeError::SessionNotFound(session_id.to_string()))?;
         if session.generation != generation {
@@ -151,8 +198,9 @@ impl AcpSessionStore {
         message_id: &str,
         text: &str,
     ) -> BridgeResult<()> {
-        let mut sessions = self.sessions.lock().expect("acp sessions");
-        let session = sessions
+        let mut state = self.state.lock().expect("acp sessions");
+        let session = state
+            .sessions
             .get_mut(session_id)
             .ok_or_else(|| BridgeError::SessionNotFound(session_id.to_string()))?;
         if session.generation != generation {
@@ -179,9 +227,11 @@ impl AcpSessionStore {
         Ok(())
     }
 
-    /// Fold one `session/update` params payload into the Session read model.
-    pub(crate) fn apply_update(&self, params: &Value) {
-        let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
+    /// Fold one `session/update` params payload emitted by `generation` into
+    /// the matching Session read model. An update can never reach a newer
+    /// generation's Session that reuses the same wire session id.
+    pub(crate) fn apply_update(&self, generation: u64, params: &Value) {
+        let Some(wire_session_id) = params.get("sessionId").and_then(Value::as_str) else {
             return;
         };
         let Some(update) = params.get("update") else {
@@ -190,11 +240,23 @@ impl AcpSessionStore {
         let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
             return;
         };
-        let mut sessions = self.sessions.lock().expect("acp sessions");
-        let Some(session) = sessions.get_mut(session_id) else {
-            tracing::debug!(session = %session_id, "ACP update for unknown session");
+        let mut state = self.state.lock().expect("acp sessions");
+        let Some(neutral) = state
+            .routes
+            .get(&(generation, wire_session_id.to_string()))
+            .cloned()
+        else {
+            tracing::debug!(session = %wire_session_id, generation, "ACP update for unknown session");
             return;
         };
+        let Some(session) = state.sessions.get_mut(&neutral) else {
+            tracing::debug!(session = %neutral, "ACP update route has no session");
+            return;
+        };
+        if session.generation != generation || session.wire_id != wire_session_id {
+            tracing::debug!(session = %neutral, generation, "ACP update generation mismatch");
+            return;
+        }
         match kind {
             "agent_message_chunk" => {
                 session.active_external_user = None;
@@ -215,7 +277,7 @@ impl AcpSessionStore {
             }
             other => {
                 tracing::debug!(
-                    session = %session_id,
+                    session = %neutral,
                     update = %other,
                     "ignoring ACP session update not modelled in this slice"
                 );
@@ -224,12 +286,18 @@ impl AcpSessionStore {
     }
 
     /// Complete the outstanding Turn from its `session/prompt` stop reason.
-    pub(crate) fn complete_prompt(&self, session_id: &str, stop: StopReason) {
-        let mut sessions = self.sessions.lock().expect("acp sessions");
-        let Some(session) = sessions.get_mut(session_id) else {
+    /// A result from an older generation or a session with no turn in flight is
+    /// ignored rather than mutating a newer reused session id.
+    pub(crate) fn complete_prompt(&self, session_id: &str, generation: u64, stop: StopReason) {
+        let mut state = self.state.lock().expect("acp sessions");
+        let Some(session) = state.sessions.get_mut(session_id) else {
             tracing::debug!(session = %session_id, "ACP prompt completed for unknown session");
             return;
         };
+        if session.generation != generation || !session.in_flight {
+            tracing::debug!(session = %session_id, generation, "ignoring stale ACP prompt completion");
+            return;
+        }
         let index = session.ensure_assistant();
         let ts = session.next_time();
         let message = &mut session.messages[index];
@@ -244,13 +312,18 @@ impl AcpSessionStore {
     }
 
     /// Fail the outstanding Turn: the agent answered with a JSON-RPC error, its
-    /// response was malformed, or the process exited.
-    pub(crate) fn fail_prompt(&self, session_id: &str, error: MessageError) {
-        let mut sessions = self.sessions.lock().expect("acp sessions");
-        let Some(session) = sessions.get_mut(session_id) else {
+    /// response was malformed, a request timed out, or the process exited.
+    /// Older-generation failures are dropped instead of touching a newer turn.
+    pub(crate) fn fail_prompt(&self, session_id: &str, generation: u64, error: MessageError) {
+        let mut state = self.state.lock().expect("acp sessions");
+        let Some(session) = state.sessions.get_mut(session_id) else {
             tracing::debug!(session = %session_id, "ACP prompt failed for unknown session");
             return;
         };
+        if session.generation != generation || !session.in_flight {
+            tracing::debug!(session = %session_id, generation, "ignoring stale ACP prompt failure");
+            return;
+        }
         let index = session.ensure_assistant();
         let ts = session.next_time();
         let message = &mut session.messages[index];
@@ -265,27 +338,30 @@ impl AcpSessionStore {
     }
 
     pub(crate) fn transcript(&self, session_id: &str) -> Option<SessionTranscript> {
-        let sessions = self.sessions.lock().expect("acp sessions");
-        sessions
+        let state = self.state.lock().expect("acp sessions");
+        state
+            .sessions
             .get(session_id)
             .map(|session| SessionTranscript::new(session.messages.clone()))
     }
 
     pub(crate) fn status(&self, session_id: &str) -> Option<SessionStatus> {
-        let sessions = self.sessions.lock().expect("acp sessions");
-        sessions.get(session_id).map(|session| session.status)
+        let state = self.state.lock().expect("acp sessions");
+        state.sessions.get(session_id).map(|session| session.status)
     }
 
-    pub(crate) fn cancel_state(&self, session_id: &str) -> Option<(u64, bool)> {
-        let sessions = self.sessions.lock().expect("acp sessions");
-        sessions
-            .get(session_id)
-            .map(|session| (session.generation, session.in_flight))
+    pub(crate) fn cancel_state(&self, session_id: &str) -> Option<CancelState> {
+        let state = self.state.lock().expect("acp sessions");
+        state.sessions.get(session_id).map(|session| CancelState {
+            generation: session.generation,
+            in_flight: session.in_flight,
+            wire_id: session.wire_id.clone(),
+        })
     }
 
     pub(crate) fn session_info(&self, session_id: &str) -> Option<SessionInfo> {
-        let sessions = self.sessions.lock().expect("acp sessions");
-        sessions.get(session_id).map(|session| SessionInfo {
+        let state = self.state.lock().expect("acp sessions");
+        state.sessions.get(session_id).map(|session| SessionInfo {
             id: session.id.clone(),
             parent_id: None,
             directory: session.cwd.clone(),
@@ -303,6 +379,7 @@ impl AcpSessionStore {
 
 struct AcpSession {
     id: String,
+    wire_id: String,
     cwd: String,
     title: Option<String>,
     generation: u64,

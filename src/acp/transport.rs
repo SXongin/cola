@@ -19,6 +19,8 @@ use crate::config::AcpConfig;
 const OUTGOING_CAPACITY: usize = 64;
 const WATCH_INTERVAL: Duration = Duration::from_millis(20);
 const STOP_GRACE: Duration = Duration::from_millis(200);
+/// Default budget for an ordinary JSON-RPC request.
+pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum newline-delimited JSON-RPC frame accepted from an ACP agent.
 pub(crate) const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum stderr line prefix kept for logging; the rest is drained.
@@ -79,6 +81,10 @@ impl ProcessShared {
         } else {
             detail.clone()
         }
+    }
+
+    fn pending_count(&self) -> usize {
+        self.pending.lock().expect("acp pending requests").len()
     }
 }
 
@@ -273,10 +279,26 @@ impl AcpProcess {
         })
     }
 
-    /// Send one JSON-RPC request and await its response. A dropped process
-    /// fails every pending waiter through [`ProcessShared::fail_all`].
+    /// Send one JSON-RPC request and await its response within the default
+    /// request budget. A dropped process fails every pending waiter through
+    /// [`ProcessShared::fail_all`].
     pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        self.start_request(method, params).await?.wait().await
+        self.request_with_timeout(method, params, DEFAULT_REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Send one JSON-RPC request and await its response within `timeout`.
+    pub(crate) async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.start_request(method, params).await?.wait(timeout).await
+    }
+
+    pub(crate) fn pending_count(&self) -> usize {
+        self.shared.pending_count()
     }
 
     /// Send one JSON-RPC notification (no response expected), failing when the
@@ -342,6 +364,13 @@ impl AcpProcess {
     /// Stop the owned process: fail pending requests, close its stdin, give it
     /// a short grace to exit, then kill and reap it.
     pub(crate) async fn shutdown(&self) {
+        let pending = self.pending_count();
+        if pending > 0 {
+            tracing::debug!(
+                "stopping ACP agent `{}` with {pending} pending request(s)",
+                self.shared.command
+            );
+        }
         self.shared.fail_all("process stopped");
         let taken = self.child.lock().expect("acp child").take();
         for task in self.tasks.lock().expect("acp process tasks").drain(..) {
@@ -405,22 +434,38 @@ pub(crate) struct AcpRequest {
 }
 
 impl AcpRequest {
-    /// Await the agent's answer. A dropped process fails every pending waiter
-    /// through [`ProcessShared::fail_all`].
-    pub(crate) async fn wait(self) -> Result<Value> {
+    /// Await the agent's answer within `timeout`. A timeout drops the pending
+    /// entry (the `_pending` guard removes it) and returns a clear timeout
+    /// error naming the command, method and budget.
+    pub(crate) async fn wait(self, timeout: Duration) -> Result<Value> {
         let AcpRequest {
             shared,
             method,
             response,
             _pending,
         } = self;
-        match response.await {
-            Ok(result) => result,
-            Err(_) => Err(AcpError::ProcessExited {
+        match tokio::time::timeout(timeout, response).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(AcpError::ProcessExited {
                 command: shared.command.clone(),
                 method,
                 detail: shared.current_close_detail(),
             }),
+            Err(_) => {
+                drop(_pending);
+                tracing::debug!(
+                    command = %shared.command,
+                    method = %method,
+                    timeout_ms = timeout.as_millis(),
+                    pending = shared.pending_count(),
+                    "ACP request timed out"
+                );
+                Err(AcpError::Timeout {
+                    command: shared.command.clone(),
+                    method,
+                    millis: timeout.as_millis(),
+                })
+            }
         }
     }
 }
