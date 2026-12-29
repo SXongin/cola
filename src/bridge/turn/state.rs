@@ -575,6 +575,8 @@ pub(super) struct PendingPermission {
     /// renders without the auto-accept control, a host-only one without any
     /// approval control.
     pub(super) decision: crate::backend::types::PermissionDecision,
+    /// The currently shown option page (0-based), clamped at render time.
+    pub(super) option_page: usize,
     /// The patterns digest of a summary surface; `None` for an ordinary
     /// in-budget block.
     pub(super) summary_digest: Option<u64>,
@@ -3303,6 +3305,25 @@ impl StreamAccumulator {
         }
     }
 
+    /// Move a live permission block to option page `option_page`, clamped to
+    /// the last valid page. Returns the page now shown, or `None` when the
+    /// block is not a live permission.
+    pub(super) fn update_permission_page(&mut self, request_id: &str, option_page: usize) -> Option<usize> {
+        match self
+            .interactions
+            .iter_mut()
+            .find(|b| b.request_id() == request_id)
+        {
+            Some(InteractionBlock::Permission(p)) => {
+                let total = crate::feishu::card::permission::permission_option_page_count(p.options.len());
+                let page = option_page.min(total - 1);
+                p.option_page = page;
+                Some(page)
+            }
+            _ => None,
+        }
+    }
+
     /// Resolve every live block `vanished` accepts into its Interaction Receipt
     /// — a kind's sweep passes only its own kind's vanished blocks (see
     /// `RequestKind::resolve_vanished_inline`), so the receipt is written at
@@ -4728,18 +4749,43 @@ impl StreamAccumulator {
                     summary: &p.summary,
                     body: &p.body,
                 };
-                components += crate::feishu::card::permission::permission_block_components(
-                    content, &p.options, p.decision,
-                );
-                size += crate::feishu::card::permission::permission_block_estimate(
-                    content,
-                    &p.options,
-                    p.decision,
-                    p.summary_digest.is_some(),
-                    &p.request_id,
-                    &p.session_id,
-                    &p.directory,
-                );
+                let (block_components, block_size) = if p.option_page == 0 {
+                    (
+                        crate::feishu::card::permission::permission_block_components(
+                            content, &p.options, p.decision,
+                        ),
+                        crate::feishu::card::permission::permission_block_estimate(
+                            content,
+                            &p.options,
+                            p.decision,
+                            p.summary_digest.is_some(),
+                            &p.request_id,
+                            &p.session_id,
+                            &p.directory,
+                        ),
+                    )
+                } else {
+                    (
+                        crate::feishu::card::permission::permission_block_components_at_page(
+                            content,
+                            &p.options,
+                            p.decision,
+                            p.option_page,
+                        ),
+                        crate::feishu::card::permission::permission_block_estimate_at_page(
+                            content,
+                            &p.options,
+                            p.decision,
+                            p.summary_digest.is_some(),
+                            &p.request_id,
+                            &p.session_id,
+                            &p.directory,
+                            p.option_page,
+                        ),
+                    )
+                };
+                components += block_components;
+                size += block_size;
             }
         }
         (components, size)
@@ -4936,13 +4982,14 @@ impl StreamAccumulator {
                     // the complete body stays readable after them.
                     let summary = crate::feishu::card::permission::inline_permission_summary(&p.summary);
                     builder = builder.with_text(&summary);
-                    for btn in crate::feishu::card::permission::permission_buttons(
+                    for btn in crate::feishu::card::permission::permission_buttons_at_page(
                         &p.session_id,
                         &p.request_id,
                         &p.directory,
                         &p.options,
                         p.decision,
                         p.summary_digest,
+                        p.option_page,
                     ) {
                         builder = builder.with_element(btn);
                     }
@@ -8748,6 +8795,7 @@ mod tests {
             directory: "/w".into(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            option_page: 0,
             summary_digest: None,
             asked_at: None,
         }));
@@ -8846,6 +8894,7 @@ mod tests {
             directory: "/w".into(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            option_page: 0,
             summary_digest: None,
             asked_at: None,
         })
@@ -9007,6 +9056,7 @@ mod tests {
             directory: "/w".into(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            option_page: 0,
             summary_digest: None,
             asked_at: None,
         }));
@@ -9400,6 +9450,7 @@ mod tests {
             directory: "/w".into(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            option_page: 0,
             summary_digest: None,
             asked_at: None,
         }));
@@ -9582,6 +9633,7 @@ mod tests {
             directory: "/w".into(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            option_page: 0,
             summary_digest: None,
             asked_at: Some(1_000),
         }));

@@ -5333,13 +5333,105 @@ mod tests {
             !json.contains("permission_options"),
             "the fallback card does not copy the whole option list into callbacks"
         );
+        assert!(
+            crate::feishu::card::session::card_components(&card) <= crate::feishu::card::MAX_CARD_COMPONENTS,
+            "fallback card crosses the component budget"
+        );
         let first = button_with_label(&card, &options[0].name);
         assert_eq!(first["reply"], "confirm");
         assert_eq!(first["decision"], options[0].option_id);
         assert_eq!(first["perm_control"], "confirm");
         assert_eq!(first["option_name"], options[0].name);
-        let last = button_with_label(&card, &options[24].name);
+        let next = button_with_label(&card, "下一页 ▶");
+        assert_eq!(next["perm_control"], "option_page");
+        assert_eq!(next["option_page"], 1);
+        assert!(
+            !card.to_string().contains(&options[24].name),
+            "page 1 does not render a later option"
+        );
+
+        let last_page = build_fallback_permission_card_at_page(
+            "ses",
+            "per_long",
+            "/proj",
+            summary,
+            &options,
+            PermissionDecision::Ordinary,
+            42,
+            FallbackLoss::NotDelivered,
+            2,
+        );
+        let last = button_with_label(&last_page, &options[24].name);
         assert_eq!(last["option_id"], options[24].option_id);
+        assert!(
+            last_page.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+            "last fallback page fits the JSON budget"
+        );
+    }
+
+    /// A 200-option ordinary card pages its option buttons: every page stays
+    /// under both card ceilings and the last option is reachable by page index.
+    #[test]
+    fn a_200_option_ordinary_card_pages_within_budget() {
+        use crate::backend::types::PermissionOptionKind;
+        let options: Vec<PermissionOption> = (0..200)
+            .map(|index| PermissionOption {
+                option_id: format!("opt_{index:03}"),
+                name: format!("Option {index:03} {}", "y".repeat(89)),
+                kind: match index {
+                    0 => PermissionOptionKind::AllowOnce,
+                    1 => PermissionOptionKind::AllowAlways,
+                    _ => PermissionOptionKind::RejectOnce,
+                },
+            })
+            .collect();
+        let body = "AI 想要执行这个操作，是否允许？";
+        let card = build_permission_card(
+            "ses",
+            "per_many",
+            PermissionCardBody {
+                summary: "⚡ **执行 Shell 命令** `ls`",
+                body,
+            },
+            "/proj",
+            &options,
+            PermissionDecision::Ordinary,
+            None,
+        );
+        let json = card.to_string();
+        assert!(
+            json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+            "{json_len}",
+            json_len = json.len()
+        );
+        assert!(
+            crate::feishu::card::session::card_components(&card) <= crate::feishu::card::MAX_CARD_COMPONENTS
+        );
+        assert!(button_with_label(&card, "⚡ 开启自动授权")["perm_control"] == "autoaccept");
+        assert_eq!(button_with_label(&card, "下一页 ▶")["option_page"], 1);
+        assert!(!json.contains(&options[199].name), "page 1 stops at 12 options");
+
+        let last_page_index =
+            crate::feishu::card::permission::permission_option_page_count(options.len()) - 1;
+        let last = build_permission_card_at_page(
+            "ses",
+            "per_many",
+            PermissionCardBody {
+                summary: "⚡ **执行 Shell 命令** `ls`",
+                body,
+            },
+            "/proj",
+            &options,
+            PermissionDecision::Ordinary,
+            None,
+            last_page_index,
+        );
+        let button = button_with_label(&last, &options[199].name);
+        assert_eq!(button["option_id"], "opt_199");
+        assert!(
+            last.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+            "the last ordinary page fits the JSON budget"
+        );
     }
 
     /// The confirmation card carries only the selected option/control data and

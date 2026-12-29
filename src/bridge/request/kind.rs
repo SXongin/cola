@@ -27,7 +27,8 @@ use super::delivery::RECEIPT_MAX_CHARS;
 use super::flow::{RequestFlow, session_belongs_to};
 use super::permission_click::{
     PermissionClick, cancel_permission_click, clicked_permission_body, confirm_permission_click,
-    enable_auto_accept_click, finish_permission_click, permission_click_proof, settle_permission_reply,
+    enable_auto_accept_click, finish_permission_click, permission_click_proof, permission_option_page_click,
+    settle_permission_reply,
 };
 use super::question_click::{
     QuestionClick, answer_question_click, defer_question_click, open_question_click, option_page_click,
@@ -518,6 +519,9 @@ impl RequestKind for PermissionKind {
         match control {
             Some("confirm") => return Some(confirm_permission_click(flow, handles, &click).await),
             Some("cancel_confirm") => return Some(cancel_permission_click(flow, handles, &click).await),
+            Some("option_page") => {
+                return Some(permission_option_page_click(flow, handles, &click).await);
+            }
             Some("autoaccept") => return Some(enable_auto_accept_click(flow, handles, &click).await),
             _ => {}
         }
@@ -1110,22 +1114,47 @@ fn permission_card(
     p: &crate::backend::types::PermissionRequest,
     dir: &str,
 ) -> serde_json::Value {
+    permission_card_at_page(flow, p, dir, 0)
+}
+
+/// [`permission_card`] for one option page (page clicks rebuild the standalone
+/// card without resetting it to page 0).
+pub(super) fn permission_card_at_page(
+    flow: &RequestFlow,
+    p: &crate::backend::types::PermissionRequest,
+    dir: &str,
+    option_page: usize,
+) -> serde_json::Value {
     let companion = flow.companion_for(&PendingRequest::Permission(p.clone()));
     let body = describe_permission_card_body(p, companion.as_ref());
     let summary = permission_target(p);
     let summary_digest = companion.as_ref().map(|_| patterns_target_digest(p));
-    crate::feishu::card::permission::build_permission_card(
-        p.session_id.as_deref().unwrap_or(""),
-        &p.request_id,
-        crate::feishu::card::permission::PermissionCardBody {
-            summary: &summary,
-            body: &body,
-        },
-        dir,
-        &p.options,
-        p.decision,
-        summary_digest,
-    )
+    let content = crate::feishu::card::permission::PermissionCardBody {
+        summary: &summary,
+        body: &body,
+    };
+    if option_page == 0 {
+        crate::feishu::card::permission::build_permission_card(
+            p.session_id.as_deref().unwrap_or(""),
+            &p.request_id,
+            content,
+            dir,
+            &p.options,
+            p.decision,
+            summary_digest,
+        )
+    } else {
+        crate::feishu::card::permission::build_permission_card_at_page(
+            p.session_id.as_deref().unwrap_or(""),
+            &p.request_id,
+            content,
+            dir,
+            &p.options,
+            p.decision,
+            summary_digest,
+            option_page,
+        )
+    }
 }
 
 /// The question kind: remembers the full request (via the flow, to rebuild

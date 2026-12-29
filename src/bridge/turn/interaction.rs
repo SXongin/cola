@@ -138,6 +138,7 @@ impl Turn {
             directory: directory.to_string(),
             options: p.options.clone(),
             decision: p.decision,
+            option_page: 0,
             summary_digest: companion
                 .as_ref()
                 .map(|_| crate::bridge::request::companion::patterns_target_digest(p)),
@@ -228,6 +229,18 @@ impl Turn {
             Some(mut card) => card.acc.update_question_state(request_id, paint),
             None => false,
         }
+    }
+
+    /// Move a live permission block to option page `option_page`. Returns the
+    /// page now shown, or `None` when the card/block is gone.
+    pub(crate) async fn update_permission_page(
+        cards: &CardsHandle,
+        session_id: &str,
+        request_id: &str,
+        option_page: usize,
+    ) -> Option<usize> {
+        let mut card = cards.card(session_id).await?;
+        card.acc.update_permission_page(request_id, option_page)
     }
 
     /// Resolve every live permission block whose request vanished into its
