@@ -343,13 +343,7 @@ impl RequestKind for PermissionKind {
         let PendingRequest::Permission(p) = req else {
             return Ok(());
         };
-        backend
-            .reply_permission(
-                p.session_id.as_deref().unwrap_or(""),
-                &p.request_id,
-                p.reject_option_id(),
-            )
-            .await
+        refuse_permission(backend, p).await
     }
 
     async fn prepare(
@@ -544,9 +538,11 @@ impl RequestKind for PermissionKind {
         // the click sought an approval the user could not have reviewed.
         let blocked = proof.is_blocked();
         let reply = if blocked {
-            click.reject_option_id.unwrap_or("reject")
+            click
+                .reject_option_id
+                .or_else(|| proof.offered_reject_option_id())
         } else {
-            click.reply
+            Some(click.reply)
         };
         let option_kind = if blocked {
             crate::backend::types::PermissionOptionKind::RejectOnce
@@ -749,6 +745,24 @@ pub(crate) async fn set_auto_accept(
     })
 }
 
+/// Refuse a pending permission: send the request's offered reject option id
+/// when the agent supplied one, else use the neutral cancel seam so cola never
+/// fabricates an unoffered option id.
+async fn refuse_permission(
+    backend: &Arc<dyn crate::backend::DirectoryBackend>,
+    p: &crate::backend::types::PermissionRequest,
+) -> crate::error::Result<()> {
+    let session_id = p.session_id.as_deref().unwrap_or("");
+    match p.reject_option_id() {
+        Some(option_id) => {
+            backend
+                .reply_permission(session_id, &p.request_id, option_id)
+                .await
+        }
+        None => backend.cancel_permission(session_id, &p.request_id).await,
+    }
+}
+
 /// Settle a permission on the server with `reject` — the ONE refusal skeleton
 /// for both an over-budget bound and an uncertain companion outcome.
 ///
@@ -765,13 +779,8 @@ pub(crate) async fn decline_permission(
     reason: DeclineReason,
 ) -> Refusal {
     let session_id = p.session_id.clone().unwrap_or_default();
-    match handles
-        .backend
-        .clone()
-        .for_directory(directory)
-        .reply_permission(&session_id, &p.request_id, p.reject_option_id())
-        .await
-    {
+    let backend = handles.backend.clone().for_directory(directory);
+    match refuse_permission(&backend, p).await {
         Ok(()) => {
             match reason {
                 DeclineReason::Overflow(overflow) => tracing::warn!(

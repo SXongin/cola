@@ -101,6 +101,10 @@ pub trait DirectoryBackend: Send + Sync {
 
     async fn reply_permission(&self, session_id: &str, request_id: &str, reply: &str) -> Result<()>;
 
+    /// Refuse/cancel a pending permission without selecting an agent option
+    /// id (for a request whose option list offered no reject option).
+    async fn cancel_permission(&self, session_id: &str, request_id: &str) -> Result<()>;
+
     async fn list_questions(&self) -> Result<Vec<QuestionRequest>>;
 
     async fn reply_question(&self, session_id: &str, request_id: &str, answers: &[FormAnswer]) -> Result<()>;
@@ -145,6 +149,12 @@ impl DirectoryBackend for BackendDirectory {
     async fn reply_permission(&self, session_id: &str, request_id: &str, reply: &str) -> Result<()> {
         self.backend
             .reply_permission(session_id, request_id, reply, Some(&self.directory))
+            .await
+    }
+
+    async fn cancel_permission(&self, session_id: &str, request_id: &str) -> Result<()> {
+        self.backend
+            .cancel_permission(session_id, request_id, Some(&self.directory))
             .await
     }
 
@@ -885,6 +895,19 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         directory: Option<&str>,
     ) -> Result<()>;
 
+    /// Cancel a pending permission without selecting an agent option id.
+    /// Existing clients map this to their fixed `reject` wire decision; a
+    /// client with a protocol-level cancellation maps it to that outcome.
+    async fn cancel_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        directory: Option<&str>,
+    ) -> Result<()> {
+        self.reply_permission(session_id, request_id, "reject", directory)
+            .await
+    }
+
     /// List the pending permissions for one directory/instance. V1 reads the
     /// global `?directory=`-scoped list; V2 the location-scoped one — either
     /// way one call per known directory, never per session.
@@ -1362,6 +1385,15 @@ mod core_only_client {
             _session_id: &str,
             _request_id: &str,
             _reply: &str,
+            _directory: Option<&str>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn cancel_permission(
+            &self,
+            _session_id: &str,
+            _request_id: &str,
             _directory: Option<&str>,
         ) -> Result<()> {
             Ok(())

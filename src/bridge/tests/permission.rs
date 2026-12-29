@@ -7462,3 +7462,137 @@ async fn standalone_page_click_falls_through_when_a_live_card_has_no_block() {
     );
     assert_eq!(result.toast.as_deref(), Some("已切到第 2 页选项"));
 }
+
+/// A request offering only allow options must never receive a synthesized
+/// `"reject"` option id on the overflow/companion-uncertain refusal path: it
+/// settles through the neutral cancel seam instead.
+#[tokio::test]
+async fn an_allow_only_overflow_refuses_through_the_cancel_seam() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let command = format!("echo {}", "x".repeat(5_000));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_allow_overflow".into(),
+        session_id: Some("ses_unmapped".into()),
+        permission: Some("bash".into()),
+        patterns: vec![command],
+        metadata: None,
+        always: Vec::new(),
+        options: vec![
+            PermissionOption {
+                option_id: "opt_allow".into(),
+                name: "Allow once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "opt_always".into(),
+                name: "Allow always".into(),
+                kind: PermissionOptionKind::AllowAlways,
+            },
+        ],
+        decision: Default::default(),
+    }]);
+    let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+    let cancels = std::sync::Arc::clone(&backend.cancel_permission_calls);
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_other", "/work").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+
+    assert!(
+        replies.lock().await.is_empty(),
+        "no unoffered reject option id is ever replied"
+    );
+    assert_eq!(
+        cancels.lock().await.as_slice(),
+        &["per_allow_overflow".to_string()],
+        "the refusal settles through the neutral cancel seam"
+    );
+}
+
+/// A blocked-proof refusal on an allow-only card also uses the cancel seam
+/// instead of inventing `"reject"`, and settles the pending request.
+#[tokio::test]
+async fn an_allow_only_blocked_proof_refuses_through_the_cancel_seam() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let command = format!("echo {}", "x".repeat(5_000));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_allow_blocked".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec![command],
+        metadata: None,
+        always: Vec::new(),
+        options: vec![
+            PermissionOption {
+                option_id: "opt_allow".into(),
+                name: "Allow once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "opt_always".into(),
+                name: "Allow always".into(),
+                kind: PermissionOptionKind::AllowAlways,
+            },
+        ],
+        decision: Default::default(),
+    }]);
+    let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+    let cancels = std::sync::Arc::clone(&backend.cancel_permission_calls);
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_live_card(&app, "ses_test", "om_live").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+
+    let card = Turn::rendered_card(&app.cards_handle(), "ses_test")
+        .await
+        .expect("the summary card renders");
+    let mut allow = button_with_label(&card, "Allow once");
+    assert!(
+        allow.get("reject_option_id").is_none(),
+        "an allow-only card carries no reject option id: {allow}"
+    );
+    if let Some(object) = allow.as_object_mut() {
+        object.remove("summary");
+        object.remove("target_digest");
+    }
+    app.permission.surfaces.set_companion(
+        "per_allow_blocked",
+        crate::bridge::surfaces::CompanionDelivery {
+            message_id: "om_post".into(),
+            lane: crate::bridge::surfaces::CompanionLane::RichText,
+            target_digest: 0,
+        },
+    );
+    Turn::set_card_state(
+        &app.cards_handle(),
+        "ses_test",
+        crate::feishu::card::CardState::Idle,
+    )
+    .await;
+    let result = app
+        .host_action(allow)
+        .await
+        .expect("the blocked click returns a result");
+    assert!(
+        replies.lock().await.is_empty(),
+        "the blocked refusal sends no unoffered option id"
+    );
+    assert_eq!(
+        cancels.lock().await.as_slice(),
+        &["per_allow_blocked".to_string()],
+        "the blocked refusal settles through the cancel seam"
+    );
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("已拒绝：没有匹配的完整内容"),
+        "the result still names the missing companion proof"
+    );
+}

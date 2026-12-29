@@ -1113,6 +1113,24 @@ async fn reply_permission_posts_the_reply_with_the_directory_scope() {
 }
 
 #[tokio::test]
+async fn cancel_permission_posts_the_fixed_reject_reply() {
+    let server = TestHttpServer::start().await;
+    server.route("POST", "/permission/per_cancel/reply", 200, r#"{"code":0}"#);
+    let client = v1_wire_client(&server, None);
+
+    client
+        .cancel_permission("ses_1", "per_cancel", Some("/work/cola"))
+        .await
+        .unwrap();
+
+    let request = last_request(&server);
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/permission/per_cancel/reply");
+    assert_eq!(request.query_param("directory").as_deref(), Some("/work/cola"));
+    assert_eq!(body_json(&request), serde_json::json!({"reply": "reject"}));
+}
+
+#[tokio::test]
 async fn list_questions_sends_the_directory_scope_and_parses_questions() {
     let server = TestHttpServer::start().await;
     server.route(

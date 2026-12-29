@@ -1149,21 +1149,18 @@ pub fn options_offer_allow_once(options: &[PermissionOption]) -> bool {
         .any(|option| option.kind == PermissionOptionKind::AllowOnce)
 }
 
-/// The option id a refusal should carry: the first `reject_once` option, else
-/// the first `reject_always`, else the legacy `reject` id. Every refusal path
-/// (card, estimate, block, command) asks this one selector so an ordering like
-/// `[RejectAlways, RejectOnce]` never sends a persistent reject where an
-/// ordinary one was offered.
-pub fn select_reject_option_id(options: &[PermissionOption]) -> &str {
+/// The offered reject option id a refusal should carry: the first
+/// `reject_once` option, else the first `reject_always`, else `None` when the
+/// agent offered only allow options. A synthetic id the agent never offered is
+/// never returned; callers fall back to the neutral cancel seam instead.
+pub fn select_reject_option_id(options: &[PermissionOption]) -> Option<&str> {
     let find = |kind: PermissionOptionKind| {
         options
             .iter()
             .find(|option| option.kind == kind)
             .map(|option| option.option_id.as_str())
     };
-    find(PermissionOptionKind::RejectOnce)
-        .or_else(|| find(PermissionOptionKind::RejectAlways))
-        .unwrap_or("reject")
+    find(PermissionOptionKind::RejectOnce).or_else(|| find(PermissionOptionKind::RejectAlways))
 }
 
 /// Whether an option list is exactly the fixed legacy once/always/reject
@@ -1310,8 +1307,10 @@ impl PermissionRequest {
             .map(|option| option.option_id.as_str())
     }
 
-    /// The option id a refusal should carry, from the shared reject selector.
-    pub fn reject_option_id(&self) -> &str {
+    /// The offered option id a refusal should carry, if the request offers a
+    /// reject option; a request with only allow options refuses through the
+    /// neutral cancel seam instead.
+    pub fn reject_option_id(&self) -> Option<&str> {
         select_reject_option_id(&self.options)
     }
 
@@ -1700,7 +1699,7 @@ mod tests {
                 kind: PermissionOptionKind::RejectOnce,
             },
         ];
-        assert_eq!(select_reject_option_id(&options), "no");
+        assert_eq!(select_reject_option_id(&options), Some("no"));
         let request = PermissionRequest {
             request_id: "per_1".into(),
             session_id: None,
@@ -1711,7 +1710,24 @@ mod tests {
             options,
             decision: PermissionDecision::Ordinary,
         };
-        assert_eq!(request.reject_option_id(), "no");
+        assert_eq!(request.reject_option_id(), Some("no"));
+        let allow_only = vec![
+            PermissionOption {
+                option_id: "opt_allow".into(),
+                name: "Allow".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "opt_always".into(),
+                name: "Always".into(),
+                kind: PermissionOptionKind::AllowAlways,
+            },
+        ];
+        assert_eq!(
+            select_reject_option_id(&allow_only),
+            None,
+            "an allow-only request never invents a reject id"
+        );
     }
 
     #[test]

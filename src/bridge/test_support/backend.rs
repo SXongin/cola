@@ -126,6 +126,9 @@ pub struct MockBackend {
     pub external_user_created: Arc<std::sync::Mutex<Option<i64>>>,
     /// Records every `reply_permission` call: (request_id, reply).
     pub reply_permission_calls: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
+    /// Records every `cancel_permission` call (request ids), separately from
+    /// option-id replies so a test can assert no unoffered option id was sent.
+    pub cancel_permission_calls: Arc<tokio::sync::Mutex<Vec<String>>>,
     /// Holds the next `reply_permission` calls until released, counting those
     /// that reached the gate (issue #910): lets a test park the `/autoaccept`
     /// approval sweep between the command's settings snapshot and its write.
@@ -782,6 +785,7 @@ impl MockBackend {
             external_reply_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             external_user_created: Arc::new(std::sync::Mutex::new(None)),
             reply_permission_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            cancel_permission_calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             reply_permission_gate: std::sync::Mutex::new(None),
             reply_permission_gate_entered: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             reply_permission_sessions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
