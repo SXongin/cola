@@ -431,7 +431,10 @@ macOS and Windows run on the non-draft `release/*` PR (ADR-0134).
 The `main: CI` ruleset requires seven checks: `Format`, `Check`,
 `Test (macos-latest)`, `Test (windows-latest)`, `Live OpenCode`,
 `Dependency audit` and `Docs drift` — judge merge-readiness with `gh pr checks
-<branch> --required`, not by eyeballing every check.
+<branch> --required`, not by eyeballing every check. The release PR additionally
+runs `Test (ubuntu-latest)`; it is not in the seven-check ruleset, but
+`cargo xtask release` watches every check on the release PR and `release.yml`
+requires it to pass before publishing, so it still gates the cut.
 
 Both live contract suites run in the one `Live OpenCode` job: they need
 different pinned binaries but the same compiled test binary, so two jobs built
@@ -444,11 +447,13 @@ and pushes to `main` stay on Linux through `Coverage`. The `Test` matrix still
 dispatches its contexts everywhere, but outside a `release/*` PR `runs-on`
 selects `ubuntu-latest` and every step skips — the checks report success
 without acquiring a macOS/Windows runner. The release PR runs the real
-`cargo test --workspace --locked` on all three platforms, so a red leg blocks
-the merge (`main: CI` has no bypass) and therefore the tag. That release PR is
-the single cross-platform test gate: `release.yml` verifies the merged PR's
-gate checks passed and that the tagged tree matches the PR head tree, instead
-of repeating the matrix for a hand-pushed tag. A capacity event or flake on the
+`cargo test --workspace --locked` on all three platforms. A red macOS/Windows
+leg blocks the merge (`main: CI` has no bypass), and `cargo xtask release`
+watches every check — including `Test (ubuntu-latest)` — before merging, so a
+red leg on any platform blocks the tag. That release PR is the single
+cross-platform test gate: `release.yml` verifies the merged PR's gate checks
+passed and that the tagged tree matches the PR head tree, instead of repeating
+the matrix for a hand-pushed tag. A capacity event or flake on the
 release gate is met with the automatic single re-run in `cargo xtask release`
 (or `gh run rerun --failed`), never another platform drop.
 
@@ -682,8 +687,9 @@ The command is the whole process — do not hand-edit the version or tag by hand
 4. Rebase-merges with the admin bypass once every check is green (the
    `main: review` ruleset requires a PR and one approval — the admin role
    bypasses both; the `main: CI` ruleset has no bypass, so the checks are
-   always enforced; a failing Linux, macOS or Windows test blocks the merge
-   here).
+   always enforced; `cargo xtask release` watches every check including
+   `Test (ubuntu-latest)`, so a failing Linux, macOS or Windows test stops the
+   cut here).
 5. Pulls `main` and tags the **merged** commit `1.2.3`, then pushes the tag.
 
 Tags are strict semver **without** a `v` prefix and must match `Cargo.toml`'s
@@ -695,7 +701,11 @@ command enforces both invariants.
 
 Re-running the command after a failure resumes from the state it finds (fresh
 cut, release branch before the merge, or merged cut with the tag missing); it
-never force-pushes and never moves a tag.
+never force-pushes and never moves a tag. If `main` advances while the release
+PR is open, the command refuses to merge and asks for the release branch to be
+rebased onto `origin/main` and the cut re-run, so the new tree is tested before
+the tag; before tagging a resumed merged cut it also verifies the merged PR
+head's tree matches the tagged tree.
 
 Durable-state compatibility is enforced by format-version fixtures under
 `tests/fixtures/state/`, not by per-release snapshot PRs (issue #1439,

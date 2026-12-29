@@ -166,14 +166,6 @@ impl StateFormatFamily {
             Self::Sessions => "sessions",
         }
     }
-
-    fn fixture_component(self) -> &'static str {
-        match self {
-            Self::State => "state",
-            Self::ChainRecord => "chain",
-            Self::Sessions => "sessions",
-        }
-    }
 }
 
 /// The shared state format: `sessions.json` has its own; the other state
@@ -245,21 +237,6 @@ fn family_for_state_path(relative: &str) -> Option<StateFormatFamily> {
     }
 }
 
-fn fixture_directory_name(versions: &BTreeMap<StateFormatFamily, u32>) -> Result<String, String> {
-    let component = |family: StateFormatFamily| {
-        versions
-            .get(&family)
-            .map(|version| format!("{}-v{version}", family.fixture_component()))
-            .ok_or_else(|| format!("fixture is missing a {} state file", family.label()))
-    };
-    Ok(format!(
-        "{}-{}-{}",
-        component(StateFormatFamily::State)?,
-        component(StateFormatFamily::ChainRecord)?,
-        component(StateFormatFamily::Sessions)?
-    ))
-}
-
 /// Validate a format-version fixture snapshot against the shared contract:
 /// every JSON file is a known state path whose declared version is readable
 /// and listed as shipped, with the required durable files present.
@@ -312,8 +289,8 @@ pub(crate) fn validate_state_fixture(dir: &Path) -> Result<Vec<StateFixtureFile>
 
 /// Validate the whole fixture catalog under `root`: every snapshot must pass
 /// the per-file contract, its directory name must list the format versions it
-/// contains, and every shipped writer format version of each family must be
-/// represented by at least one snapshot. Returns the number of snapshots.
+/// contains, and every shipped or current writer format version of each family
+/// must be represented by at least one snapshot. Returns the number of snapshots.
 #[allow(dead_code)]
 pub(crate) fn validate_state_fixtures(root: &Path) -> Result<usize, String> {
     if !root.is_dir() {
@@ -347,8 +324,12 @@ pub(crate) fn validate_state_fixtures(root: &Path) -> Result<usize, String> {
             }
             seen.entry(file.family).or_default().insert(file.version);
         }
-        let expected =
-            fixture_directory_name(&versions).map_err(|error| format!("{name} state fixture: {error}"))?;
+        let expected = format!(
+            "state-v{}-chain-v{}-sessions-v{}",
+            versions[&StateFormatFamily::State],
+            versions[&StateFormatFamily::ChainRecord],
+            versions[&StateFormatFamily::Sessions]
+        );
         if name != expected {
             return Err(format!(
                 "{name} state fixture directory name must be `{expected}` to match its format versions"
@@ -359,7 +340,8 @@ pub(crate) fn validate_state_fixtures(root: &Path) -> Result<usize, String> {
     for family in StateFormatFamily::ALL {
         let spec = family.spec();
         let seen_versions = seen.get(&family);
-        for &version in spec.shipped {
+        let required = spec.shipped.iter().copied().chain(std::iter::once(spec.current));
+        for version in required {
             if !seen_versions.is_some_and(|versions| versions.contains(&version)) {
                 return Err(format!(
                     "no state fixture covers shipped {} format version {version}; \
