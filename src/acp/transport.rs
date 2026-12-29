@@ -79,7 +79,16 @@ impl AcpProcess {
     /// handshake.
     pub(crate) async fn spawn(settings: &AcpConfig) -> Result<Arc<Self>> {
         let command_line = settings.command_line();
-        let mut command = Command::new(&settings.command);
+        let program = super::client::resolve_command(&settings.command, &settings.env).ok_or_else(|| {
+            AcpError::Spawn {
+                command: command_line.clone(),
+                detail: format!(
+                    "`{}` was not found as an executable file on the configured/ambient PATH",
+                    settings.command
+                ),
+            }
+        })?;
+        let mut command = Command::new(program);
         command
             .args(&settings.args)
             .envs(&settings.env)

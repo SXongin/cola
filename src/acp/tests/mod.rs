@@ -468,9 +468,7 @@ async fn an_agent_exiting_during_initialize_fails_promptly_naming_command() {
     assert!(message.contains("ACP version 1"), "{message}");
 }
 
-#[tokio::test]
-async fn command_resolution_uses_configured_env_path() {
-    let fake = FakeAcpAgent::new();
+fn env_path_agent(fake: &FakeAcpAgent) -> (crate::config::AcpConfig, std::path::PathBuf) {
     let mut settings = fake.config(&[]);
     let source = std::path::PathBuf::from(&settings.command);
     let bin_dir = fake.dir().join("bin");
@@ -485,10 +483,23 @@ async fn command_resolution_uses_configured_env_path() {
     settings
         .env
         .insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+    (settings, bin_dir)
+}
+
+#[tokio::test]
+async fn command_resolution_uses_configured_env_path_for_spawn() {
+    let fake = FakeAcpAgent::new();
+    let (settings, bin_dir) = env_path_agent(&fake);
+    let name = settings.command.clone();
 
     assert_eq!(
-        super::client::resolve_command(name, &settings.env),
-        Some(bin_dir.join(name))
+        super::client::resolve_command(&name, &std::collections::BTreeMap::new()),
+        None,
+        "the ambient PATH must not contain the fixture copy"
+    );
+    assert_eq!(
+        super::client::resolve_command(&name, &settings.env),
+        Some(bin_dir.join(&name))
     );
     let path = write_acp_config(&fake, &settings);
     let state = crate::status::ConfigState::from_path(&path);
@@ -519,6 +530,95 @@ async fn command_resolution_uses_configured_env_path() {
     );
     assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
     assert_eq!(fake.starts().len(), 1);
+    assert!(
+        fake.requests().iter().any(|(method, _)| method == "initialize"),
+        "the spawned agent must complete the initialize exchange"
+    );
+    let report = client.client_report().await.expect("attached report");
+    assert_eq!(report.state, crate::backend::lifecycle::ClientState::Attached);
+    assert_eq!(report.version.as_deref(), Some("1.2.3"));
+}
+
+#[tokio::test]
+async fn doctor_preflight_spawns_agent_found_only_on_configured_env_path() {
+    let fake = FakeAcpAgent::new();
+    let (settings, bin_dir) = env_path_agent(&fake);
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let client = AcpClient::new(settings.clone());
+
+    let report = crate::preflight::local_preflight(&state, Some(&client), false, true).await;
+
+    assert!(report.ready, "{:?}", report.checks);
+    let evidence = report
+        .checks
+        .iter()
+        .find(|check| check.label == "ACP 初始化")
+        .expect("initialize row");
+    assert_eq!(evidence.status, crate::status::CheckStatus::Pass);
+    for expected in ["Fake Agent", "1.2.3", "protocolVersion 1"] {
+        assert!(
+            evidence.detail.contains(expected),
+            "initialize detail should name {expected}: {}",
+            evidence.detail
+        );
+    }
+    assert_eq!(fake.starts().len(), 1);
+    assert!(
+        fake.requests().iter().any(|(method, _)| method == "initialize"),
+        "doctor's probe must initialize the configured-PATH agent"
+    );
+    assert!(
+        bin_dir
+            .join(if cfg!(windows) {
+                "fake-acp-env.exe"
+            } else {
+                "fake-acp-env"
+            })
+            .is_file(),
+        "fixture copy stays in the configured PATH directory"
+    );
+}
+
+#[tokio::test]
+async fn spawn_fails_cleanly_when_configured_path_hides_ambient_executable() {
+    let fake = FakeAcpAgent::new();
+    let ambient = if cfg!(windows) { "cmd" } else { "sh" };
+    assert!(
+        super::client::resolve_command(ambient, &std::collections::BTreeMap::new()).is_some(),
+        "test host needs an ambient `{ambient}`"
+    );
+    let empty_path = fake.dir().join("empty-path");
+    std::fs::create_dir_all(&empty_path).expect("empty path dir");
+    let settings = crate::config::AcpConfig {
+        command: ambient.to_string(),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::from([(
+            "PATH".to_string(),
+            empty_path.to_string_lossy().into_owned(),
+        )]),
+    };
+    let client = AcpClient::new(settings.clone());
+
+    let error = client
+        .ensure_attached(EnsureAttached {
+            allow_spawn: true,
+            heal_when_busy: false,
+            busy: &never_busy(),
+            boot: false,
+        })
+        .await
+        .expect_err("the configured PATH hides the ambient executable");
+
+    let message = error.to_string();
+    assert!(message.contains("acp error"), "{message}");
+    assert!(message.contains(ambient), "names the command: {message}");
+    assert!(
+        message.contains("PATH"),
+        "names the resolution failure: {message}"
+    );
+    let report = client.client_report().await.expect("report");
+    assert_eq!(report.state, crate::backend::lifecycle::ClientState::Absent);
 }
 
 #[cfg(unix)]
