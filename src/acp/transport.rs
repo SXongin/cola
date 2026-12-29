@@ -71,11 +71,13 @@ impl ProcessShared {
 struct ChildSlot {
     child: Child,
     tree_pid: Option<u32>,
+    wrapper_exited: bool,
 }
 
 impl ChildSlot {
     fn disarm(&mut self) {
         self.tree_pid = None;
+        self.wrapper_exited = false;
     }
 }
 
@@ -85,7 +87,8 @@ impl Drop for ChildSlot {
         #[cfg(windows)]
         {
             if let Some(pid) = pid {
-                kill_process_tree(pid);
+                let root_exited = self.wrapper_exited || matches!(self.child.try_wait(), Ok(Some(_)));
+                kill_process_tree(pid, root_exited);
             }
         }
         #[cfg(not(windows))]
@@ -179,7 +182,11 @@ impl AcpProcess {
             next_id: AtomicU64::new(1),
             outgoing,
         });
-        let child = Arc::new(Mutex::new(Some(ChildSlot { child, tree_pid })));
+        let child = Arc::new(Mutex::new(Some(ChildSlot {
+            child,
+            tree_pid,
+            wrapper_exited: false,
+        })));
         let weak = Arc::downgrade(&shared);
         let writer = tokio::spawn(write_loop(stdin, outgoing_rx, weak.clone()));
         let reader = tokio::spawn(read_loop(stdout, weak.clone()));
@@ -248,8 +255,15 @@ impl AcpProcess {
         let Some(state) = slot.as_mut() else {
             return false;
         };
+        let batch_wrapped = state.tree_pid.is_some();
         match state.child.try_wait() {
             Ok(None) => true,
+            Ok(Some(_status)) if batch_wrapped => {
+                // A batch wrapper may have launched the real agent in the
+                // background and exited while the stdio pipes stay open.
+                state.wrapper_exited = true;
+                true
+            }
             Ok(Some(status)) => {
                 if let Some(mut exited) = slot.take() {
                     exited.disarm();
@@ -280,13 +294,35 @@ impl AcpProcess {
         let Some(mut slot) = taken else {
             return;
         };
+        #[cfg(windows)]
+        let wrapper_already_exited = slot.wrapper_exited || matches!(slot.child.try_wait(), Ok(Some(_)));
+        #[cfg(not(windows))]
+        let wrapper_already_exited = false;
+        if wrapper_already_exited && slot.tree_pid.is_some() {
+            #[cfg(windows)]
+            {
+                if let Some(pid) = slot.tree_pid.take() {
+                    kill_process_tree(pid, true);
+                }
+            }
+            slot.disarm();
+            return;
+        }
         match tokio::time::timeout(STOP_GRACE, slot.child.wait()).await {
-            Ok(_) => slot.disarm(),
+            Ok(_) => {
+                #[cfg(windows)]
+                if let Some(pid) = slot.tree_pid.take() {
+                    if has_live_descendants(pid) {
+                        kill_process_tree(pid, true);
+                    }
+                }
+                slot.disarm();
+            }
             Err(_) => {
                 #[cfg(windows)]
                 {
                     if let Some(pid) = slot.tree_pid.take() {
-                        kill_process_tree(pid);
+                        kill_process_tree(pid, false);
                     }
                 }
                 let _ = slot.child.start_kill();
@@ -321,22 +357,116 @@ pub(crate) fn taskkill_tree_args(pid: u32) -> Vec<String> {
     ]
 }
 
-/// Terminate a Windows process tree rooted at a batch wrapper.
+/// The PowerShell arguments used to terminate descendants of a recorded
+/// ancestor PID after the wrapper process itself has exited.
+#[cfg(any(windows, test))]
+pub(crate) fn powershell_command_args(script: &str) -> Vec<String> {
+    vec![
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-Command".to_string(),
+        script.to_string(),
+    ]
+}
+
+/// Build the PowerShell script that walks `Win32_Process.ParentProcessId` from
+/// `root_pid` and force-stops descendants. When the root is already known gone,
+/// the script refuses to run if that PID is now occupied (PID-reuse guard).
+#[cfg(any(windows, test))]
+pub(crate) fn descendant_kill_powershell_script(root_pid: u32, root_exited: bool) -> String {
+    let mut script = format!(
+        "$root = {root_pid}; $rootExited = ${}; ",
+        if root_exited { "true" } else { "false" }
+    );
+    script.push_str("$procs = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId); ");
+    script.push_str(
+        "if ($rootExited -and $null -ne ($procs | Where-Object { [int]$_.ProcessId -eq $root })) { return }; ",
+    );
+    script.push_str("$seen = New-Object System.Collections.Generic.HashSet[int]; [void]$seen.Add($root); ");
+    script.push_str("$queue = New-Object System.Collections.Generic.Queue[int]; $queue.Enqueue($root); ");
+    script.push_str("$targets = New-Object System.Collections.Generic.List[int]; ");
+    script.push_str("if (-not $rootExited) { $targets.Add($root) }; ");
+    script.push_str("while ($queue.Count -gt 0) { $parent = $queue.Dequeue(); foreach ($proc in $procs) { ");
+    script.push_str(
+        "$child = [int]$proc.ProcessId; if ([int]$proc.ParentProcessId -eq $parent -and -not $seen.Contains($child)) { ",
+    );
+    script.push_str(
+        "[void]$seen.Add($child); $queue.Enqueue($child); if ($child -ne $PID) { $targets.Add($child) } } } }; ",
+    );
+    script.push_str(
+        "foreach ($target in $targets) { Stop-Process -Id $target -Force -ErrorAction SilentlyContinue }",
+    );
+    script
+}
+
+/// Whether any live process remains below `root_pid` (used to avoid spawning a
+/// fallback killer on the normal wrapper-waits-for-child path).
 #[cfg(windows)]
-fn kill_process_tree(pid: u32) {
+fn has_live_descendants(root_pid: u32) -> bool {
+    let Ok(mut system) = sysinfo::System::new() else {
+        return true;
+    };
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let mut seen = std::collections::HashSet::from([root_pid]);
+    let mut added = true;
+    let mut found = false;
+    while added {
+        added = false;
+        for (pid, process) in system.processes() {
+            let child = pid.as_u32();
+            if seen.contains(&child) {
+                continue;
+            }
+            if process
+                .parent()
+                .is_some_and(|parent| seen.contains(&parent.as_u32()))
+            {
+                seen.insert(child);
+                added = true;
+                found = true;
+            }
+        }
+    }
+    found
+}
+
+/// Terminate a Windows process tree rooted at a batch wrapper. When the root
+/// has exited, `taskkill /T /PID` cannot reach its surviving descendants, so
+/// fall back to the ancestor-PID PowerShell walk.
+#[cfg(windows)]
+fn kill_process_tree(pid: u32, root_exited: bool) {
     use std::os::windows::process::CommandExt;
 
-    let args = taskkill_tree_args(pid);
-    let status = std::process::Command::new("taskkill")
-        .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(crate::windows_flags::CREATE_NO_WINDOW)
-        .status();
-    match status {
-        Ok(status) if status.success() => {}
-        Ok(status) => tracing::warn!("taskkill /F /T /PID {pid} failed: {status}"),
-        Err(error) => tracing::warn!("taskkill /F /T /PID {pid} could not run: {error}"),
+    if !root_exited {
+        let args = taskkill_tree_args(pid);
+        let status = std::process::Command::new("taskkill")
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(crate::windows_flags::CREATE_NO_WINDOW)
+            .status();
+        match status {
+            Ok(status) if status.success() => return,
+            Ok(status) => tracing::warn!("taskkill /F /T /PID {pid} failed: {status}"),
+            Err(error) => tracing::warn!("taskkill /F /T /PID {pid} could not run: {error}"),
+        }
+    }
+    let script = descendant_kill_powershell_script(pid, root_exited);
+    let args = powershell_command_args(&script);
+    for program in ["powershell.exe", "pwsh.exe"] {
+        let status = std::process::Command::new(program)
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(crate::windows_flags::CREATE_NO_WINDOW)
+            .status();
+        match status {
+            Ok(status) if status.success() => return,
+            Ok(status) => tracing::warn!("{program} descendant cleanup failed: {status}"),
+            Err(error) => tracing::warn!("{program} descendant cleanup could not run: {error}"),
+        }
     }
 }
 
@@ -504,24 +634,42 @@ async fn stderr_loop(stderr: tokio::process::ChildStderr, command: String) {
 async fn watch_child(child: Arc<Mutex<Option<ChildSlot>>>, shared: Weak<ProcessShared>) {
     loop {
         tokio::time::sleep(WATCH_INTERVAL).await;
+        let pipes_closed = shared
+            .upgrade()
+            .is_none_or(|shared| shared.closed.load(Ordering::SeqCst));
         let status = {
             let mut slot = child.lock().expect("acp child");
             let Some(state) = slot.as_mut() else {
                 return;
             };
-            match state.child.try_wait() {
-                Ok(None) => continue,
-                Ok(Some(status)) => {
-                    if let Some(mut exited) = slot.take() {
-                        exited.disarm();
-                    }
-                    Some(format!("process exited with {status}"))
+            let batch_wrapped = state.tree_pid.is_some();
+            if batch_wrapped && state.wrapper_exited {
+                if !pipes_closed {
+                    continue;
                 }
-                Err(error) => {
-                    if let Some(mut exited) = slot.take() {
-                        exited.disarm();
+                if let Some(mut exited) = slot.take() {
+                    exited.disarm();
+                }
+                Some("batch wrapper and pipes already closed".to_string())
+            } else {
+                match state.child.try_wait() {
+                    Ok(None) => continue,
+                    Ok(Some(_status)) if batch_wrapped && !pipes_closed => {
+                        state.wrapper_exited = true;
+                        continue;
                     }
-                    Some(format!("process status failed: {error}"))
+                    Ok(Some(status)) => {
+                        if let Some(mut exited) = slot.take() {
+                            exited.disarm();
+                        }
+                        Some(format!("process exited with {status}"))
+                    }
+                    Err(error) => {
+                        if let Some(mut exited) = slot.take() {
+                            exited.disarm();
+                        }
+                        Some(format!("process status failed: {error}"))
+                    }
                 }
             }
         };
