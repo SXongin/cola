@@ -37,8 +37,11 @@ fn main() {
     let mut fail_message = "scripted method failure".to_string();
     let mut prompt_wait_for_cancel = false;
     let mut prompt_delay_ms = 0u64;
+    let mut hang_prompt_remaining: Option<u64> = None;
     let mut cancel_updates: Vec<String> = Vec::new();
     let mut cancel_delay_ms = 0u64;
+    let mut cancel_update_delay_ms = 0u64;
+    let mut cancel_update_always = false;
     let mut stall_after_method: Option<String> = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
@@ -110,10 +113,17 @@ fn main() {
             "--prompt-delay-ms" => {
                 prompt_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
+            "--hang-prompt-times" => {
+                hang_prompt_remaining = arguments.next().and_then(|value| value.parse().ok());
+            }
             "--cancel-update" => {
                 if let Some(update) = arguments.next() {
                     cancel_updates.push(update);
                 }
+            }
+            "--cancel-update-always" => cancel_update_always = true,
+            "--cancel-update-delay-ms" => {
+                cancel_update_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
             "--cancel-delay-ms" => {
                 cancel_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
@@ -171,11 +181,13 @@ fn main() {
         }
         if method == "session/cancel" {
             let session_id = string_field(line, "sessionId").unwrap_or_default();
-            if let Some(index) = pending_prompts
+            let pending_index = pending_prompts
                 .iter()
-                .position(|(_, pending)| pending == &session_id)
-            {
-                let (id, _) = pending_prompts.remove(index);
+                .position(|(_, pending)| pending == &session_id);
+            if pending_index.is_some() || (cancel_update_always && !cancel_updates.is_empty()) {
+                if cancel_update_delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(cancel_update_delay_ms));
+                }
                 for update in &cancel_updates {
                     let frame = format!(
                         "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{}\",\"update\":{}}}}}",
@@ -186,15 +198,18 @@ fn main() {
                         return;
                     }
                 }
-                if cancel_delay_ms > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(cancel_delay_ms));
-                }
-                let response = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"stopReason\":\"{}\"}}}}",
-                    escape(&cancel_stop_reason)
-                );
-                if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
-                    break;
+                if let Some(index) = pending_index {
+                    let (id, _) = pending_prompts.remove(index);
+                    if cancel_delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(cancel_delay_ms));
+                    }
+                    let response = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"stopReason\":\"{}\"}}}}",
+                        escape(&cancel_stop_reason)
+                    );
+                    if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+                        break;
+                    }
                 }
             }
             continue;
@@ -338,6 +353,12 @@ fn main() {
             )
         } else if method == "session/prompt" {
             let session_id = string_field(line, "sessionId").unwrap_or_default();
+            if let Some(remaining) = hang_prompt_remaining.as_mut()
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                continue;
+            }
             for update in &prompt_updates {
                 let frame = format!(
                     "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{}\",\"update\":{}}}}}",

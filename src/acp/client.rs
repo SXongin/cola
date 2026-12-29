@@ -8,7 +8,7 @@
 //! session visibly instead of pretending it survived. Session-keyed
 //! operations and pending requests stay bound to their process generation.
 //! Control waits are timeout-bounded; a timed-out Turn gets a bounded cancel
-//! grace, after which its agent process is stopped.
+//! grace, after which its session is abandoned without disturbing shared turns.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -39,7 +39,7 @@ use crate::config::AcpConfig;
 use crate::error::{BridgeError, Result as BridgeResult};
 
 use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
-use super::session::{AcpSessionStore, CancelState};
+use super::session::{AcpSessionStore, CancelState, abandoned_session_error};
 use super::transport::{AcpProcess, AcpRequest, DEFAULT_REQUEST_TIMEOUT, NotificationHandler, WaitStep};
 
 /// How long `initialize` may take before the spawned agent is called wedged.
@@ -48,7 +48,7 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Per-client request budgets: short control RPCs, long streaming Turns and
-/// the bounded cancel grace a timed-out Turn gets before its process stops.
+/// the bounded cancel grace a timed-out Turn gets before its session is abandoned.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AcpTimeouts {
     pub(crate) request: Duration,
@@ -303,6 +303,9 @@ impl AcpClient {
         let Some(generation) = self.sessions.generation(session_id) else {
             return Err(BridgeError::SessionNotFound(session_id.to_string()));
         };
+        if self.sessions.is_abandoned(session_id) {
+            return Err(abandoned_session_error(session_id));
+        }
         let slot = self.attached.lock().await;
         let Some(attached) = slot.as_ref() else {
             return Err(lost_session_error(session_id, "is not running"));
@@ -330,6 +333,9 @@ impl AcpClient {
     ) -> BridgeResult<()> {
         let session_lock = self.session_lock(session_id);
         let _operation = session_lock.lock().await;
+        if self.sessions.is_abandoned(session_id) {
+            return Err(abandoned_session_error(session_id));
+        }
         let current_generation = self.sessions.generation(session_id);
         if current_generation.is_some_and(|current| current != snapshot.generation) {
             return Err(lost_session_error(session_id, "process restarted"));
@@ -858,9 +864,12 @@ impl PromptWaiter {
                 tracing::warn!(
                     session = %session,
                     grace_ms = timeouts.cancel_grace.as_millis(),
-                    "timed-out ACP prompt ignored cancel; stopping the agent process"
+                    "timed-out ACP prompt ignored cancel; abandoning the session"
                 );
-                process.shutdown().await;
+                drop(pending);
+                let _operation = session_lock.lock().await;
+                store.abandon_timed_out_prompt(&session, generation, turn_id);
+                return;
             }
         }
         drop(pending);

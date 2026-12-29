@@ -710,7 +710,6 @@ async fn is_cola_authored_uses_durable_record_across_restart_and_external_user_i
 
 #[tokio::test]
 async fn cola_restart_without_restore_fails_lost_session_visibly() {
-    // Restore is staged for #1591 (ADR-0147 Update 2026-12-29, #1590); fail visibly.
     let fake = FakeAcpAgent::new();
     let client = AcpClient::new(fake.config(&[]));
     let directory = fake.dir().to_string_lossy().into_owned();
@@ -1001,27 +1000,32 @@ async fn prompt_waiter_times_out_and_fails_the_turn_visibly() {
         .expect_err("a timed-out turn still awaiting settlement blocks overlap");
     assert!(overlap.to_string().contains("still cancelling"), "{overlap}");
 
-    wait_until("agent process stopped after cancel grace", || async {
-        (!process.is_alive().await).then_some(())
+    wait_until("session abandoned after cancel grace", || async {
+        match client.session_status(&session_id, None).await {
+            Err(error) if error.to_string().contains("abandoned") => Some(()),
+            _ => None,
+        }
     })
     .await;
-    wait_until("pending cleanup after cancel grace", || async {
-        (process.pending_count() == 0).then_some(())
-    })
-    .await;
+    assert!(process.is_alive().await, "the shared agent process stays alive");
+    assert_eq!(
+        process.pending_count(),
+        0,
+        "the abandoned prompt released its pending waiter"
+    );
     let transcript_error = client
         .transcript(&session_id)
         .await
-        .expect_err("the stopped process loses the session visibly");
+        .expect_err("the abandoned session fails reads visibly");
     assert!(
-        transcript_error.to_string().contains("lost"),
+        transcript_error.to_string().contains("abandoned") && transcript_error.to_string().contains("lost"),
         "{transcript_error}"
     );
     let status_error = client
         .session_status(&session_id, None)
         .await
-        .expect_err("the stopped process loses the session visibly");
-    assert!(status_error.to_string().contains("lost"), "{status_error}");
+        .expect_err("the abandoned session fails status visibly");
+    assert!(status_error.to_string().contains("abandoned"), "{status_error}");
 
     let stale = client
         .prompt(
@@ -1035,15 +1039,23 @@ async fn prompt_waiter_times_out_and_fails_the_turn_visibly() {
             Some("msg_cola_old_again"),
         )
         .await
-        .expect_err("the lost generation fails instead of staying quarantined");
-    assert!(stale.to_string().contains("lost"), "{stale}");
+        .expect_err("the abandoned session fails prompts instead of staying quarantined");
+    assert!(
+        stale.to_string().contains("lost") && stale.to_string().contains("abandoned"),
+        "{stale}"
+    );
     assert_eq!(
         fake.starts().len(),
-        2,
-        "the lost session respawned a fresh process"
+        1,
+        "abandoning A does not respawn or disturb the live process"
     );
     let fresh = create_session(&client, &directory).await;
     assert_ne!(fresh, session_id);
+    assert_eq!(
+        fake.starts().len(),
+        1,
+        "the fresh session reuses the live process"
+    );
     assert_eq!(
         client.session_status(&fresh, None).await.expect("fresh status"),
         Some(SessionStatus::Idle)
@@ -1058,6 +1070,139 @@ async fn prompt_waiter_times_out_and_fails_the_turn_visibly() {
     );
 }
 
+#[tokio::test]
+async fn abandoned_timeout_session_does_not_disturb_shared_process_turns() {
+    let fake = FakeAcpAgent::new();
+    let args = vec![
+        "--hang-prompt-times".to_string(),
+        "1".to_string(),
+        "--prompt-delay-ms".to_string(),
+        "60".to_string(),
+        "--cancel-update-always".to_string(),
+        "--cancel-update".to_string(),
+        update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "A 迟到更新" }
+        })),
+        "--cancel-update-delay-ms".to_string(),
+        "400".to_string(),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
+        request: Duration::from_millis(500),
+        prompt: Duration::from_millis(80),
+        cancel_grace: Duration::from_millis(300),
+    });
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_a = create_session(&client, &directory).await;
+    let session_b = create_session(&client, &directory).await;
+    let process = super::process_of(&client).await;
+    assert_eq!(fake.starts().len(), 1);
+
+    prompt(&client, &session_a, "A问题", "msg_cola_a").await;
+    fake.wait_for_requests("session/prompt", 1).await;
+    prompt(&client, &session_b, "B问题", "msg_cola_b").await;
+    wait_idle(&client, &session_b).await;
+    let b_transcript = client.transcript(&session_b).await.expect("B transcript");
+    let b_anchor = b_transcript.anchor_of_user("msg_cola_b").expect("B turn anchor");
+    assert_eq!(b_transcript.settle(Some(&b_anchor)), TurnSettle::Complete);
+    assert!(
+        b_transcript
+            .messages
+            .iter()
+            .all(|message| message.error.is_none())
+    );
+
+    wait_until("A abandoned after cancel grace", || async {
+        match client.session_status(&session_a, None).await {
+            Err(error) if error.to_string().contains("abandoned") => Some(()),
+            _ => None,
+        }
+    })
+    .await;
+    assert!(process.is_alive().await, "the shared process stays alive for B");
+    assert_eq!(process.pending_count(), 0, "A and B pending entries are gone");
+    assert_eq!(
+        client.session_status(&session_b, None).await.expect("B status"),
+        Some(SessionStatus::Idle),
+        "B remains a healthy idle session"
+    );
+
+    let a_transcript = client
+        .transcript(&session_a)
+        .await
+        .expect_err("A reads fail as an abandoned session");
+    assert!(a_transcript.to_string().contains("abandoned"), "{a_transcript}");
+    let a_status = client
+        .session_status(&session_a, None)
+        .await
+        .expect_err("A status fails as an abandoned session");
+    assert!(a_status.to_string().contains("abandoned"), "{a_status}");
+    let a_prompt = client
+        .prompt(
+            &session_a,
+            "A 重试",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_a_again"),
+        )
+        .await
+        .expect_err("A prompt fails instead of staying quarantined");
+    assert!(a_prompt.to_string().contains("abandoned"), "{a_prompt}");
+
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(
+        process.is_alive().await,
+        "late A traffic does not kill the process"
+    );
+    let b_transcript = client
+        .transcript(&session_b)
+        .await
+        .expect("B transcript after late A update");
+    assert!(
+        b_transcript
+            .messages
+            .iter()
+            .all(|message| message.error.is_none())
+    );
+    assert!(
+        b_transcript
+            .messages
+            .iter()
+            .all(|message| !message.text().contains("A 迟到更新")),
+        "late A updates never reach B: {b_transcript:?}"
+    );
+    assert_eq!(b_transcript.settle(Some(&b_anchor)), TurnSettle::Complete);
+    let a_transcript = client
+        .transcript(&session_a)
+        .await
+        .expect_err("late A updates do not revive A");
+    assert!(a_transcript.to_string().contains("abandoned"), "{a_transcript}");
+
+    let fresh = create_session(&client, &directory).await;
+    assert_eq!(fake.starts().len(), 1, "a fresh session reuses the live process");
+    assert_eq!(
+        client.session_status(&fresh, None).await.expect("fresh status"),
+        Some(SessionStatus::Idle)
+    );
+    prompt(&client, &fresh, "C问题", "msg_cola_c").await;
+    wait_idle(&client, &fresh).await;
+    let c_transcript = client.transcript(&fresh).await.expect("fresh transcript");
+    let c_anchor = c_transcript
+        .anchor_of_user("msg_cola_c")
+        .expect("fresh turn anchor");
+    assert_eq!(c_transcript.settle(Some(&c_anchor)), TurnSettle::Complete);
+    assert!(
+        c_transcript
+            .messages
+            .iter()
+            .all(|message| !message.text().contains("A 迟到更新")),
+        "late A updates never reach the fresh session: {c_transcript:?}"
+    );
+    assert!(process.is_alive().await);
+}
 #[tokio::test]
 async fn prompt_timeout_cancels_quarantines_and_ignores_late_updates() {
     let fake = FakeAcpAgent::new();
