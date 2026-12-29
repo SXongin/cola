@@ -9,6 +9,11 @@
 > list, `TokenUsage` carries optional cost, and ACP's session config options get
 > a generic `/settings` + **Session Card** surface beside `/model` and `/agent`.
 
+> **Amended (2026-12-29, #1602)**: client-capability advertisement is staged
+> per ticket — #1602 advertises an empty `clientCapabilities` object, and later
+> slices add each capability with its handler; decision 4's full list remains
+> the final state.
+
 ## Context
 
 ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:
