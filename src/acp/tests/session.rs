@@ -765,7 +765,7 @@ fn reused_wire_ids_keep_generations_isolated_in_the_store() {
     assert_ne!(new, old, "a reused wire id gets a distinct neutral id");
     assert_eq!(store.wire_id(&old).as_deref(), Some("reused"));
     assert_eq!(store.wire_id(&new).as_deref(), Some("reused"));
-    let new_turn = store
+    let (new_turn, _cancel_rx) = store
         .begin_prompt(&new, 2, "msg_new", "new turn")
         .expect("new-generation prompt starts");
 
@@ -1549,4 +1549,183 @@ async fn create_session_uses_current_directory_for_missing_or_empty_directory() 
             Some(expected.as_str())
         );
     }
+}
+
+#[tokio::test]
+async fn stop_marks_turn_cancelled_promptly_and_abandons_when_agent_ignores_cancel() {
+    let fake = FakeAcpAgent::new();
+    let args = vec!["--hang-prompt-times".to_string(), "1".to_string()];
+    let client = AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
+        request: Duration::from_millis(500),
+        prompt: Duration::from_secs(5),
+        cancel_grace: Duration::from_millis(500),
+    });
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_a = create_session(&client, &directory).await;
+    let session_b = create_session(&client, &directory).await;
+    let process = super::process_of(&client).await;
+    assert_eq!(fake.starts().len(), 1);
+
+    prompt(&client, &session_a, "A 问题", "msg_cola_a").await;
+    fake.wait_for_requests("session/prompt", 1).await;
+    prompt(&client, &session_b, "B 问题", "msg_cola_b").await;
+    wait_idle(&client, &session_b).await;
+    let b_transcript = client.transcript(&session_b).await.expect("B transcript");
+    let b_anchor = b_transcript.anchor_of_user("msg_cola_b").expect("B turn anchor");
+    assert_eq!(b_transcript.settle(Some(&b_anchor)), TurnSettle::Complete);
+
+    client.interrupt(&session_a).await.expect("stop A");
+    let cancelled = client
+        .transcript(&session_a)
+        .await
+        .expect("A transcript after stop");
+    let a_anchor = cancelled.anchor_of_user("msg_cola_a").expect("A turn anchor");
+    let assistant = cancelled.messages.last().expect("cancelled assistant message");
+    assert_eq!(
+        assistant.error.as_ref().map(|error| &error.kind),
+        Some(&MessageErrorKind::Aborted),
+        "stop marks the transcript aborted immediately"
+    );
+    assert!(matches!(
+        cancelled.settle(Some(&a_anchor)),
+        TurnSettle::Failed(error) if error.kind.is_aborted()
+    ));
+    assert_eq!(
+        client.session_status(&session_a, None).await.expect("A status"),
+        Some(SessionStatus::Busy),
+        "A stays busy during cancel grace"
+    );
+    let overlap = client
+        .prompt(
+            &session_a,
+            "重叠",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_overlap"),
+        )
+        .await
+        .expect_err("A cannot start a new turn during cancel grace");
+    assert!(overlap.to_string().contains("still cancelling"), "{overlap}");
+    fake.wait_for_requests("session/cancel", 1).await;
+    assert_eq!(
+        fake.requests()
+            .into_iter()
+            .filter(|(method, _)| method == "session/cancel")
+            .count(),
+        1
+    );
+
+    wait_until("A abandoned after cancel grace", || async {
+        match client.session_status(&session_a, None).await {
+            Err(error) if error.to_string().contains("abandoned") => Some(()),
+            _ => None,
+        }
+    })
+    .await;
+    assert!(process.is_alive().await, "shared process stays alive");
+    assert_eq!(process.pending_count(), 0, "A pending waiter was released");
+    let a_transcript = client
+        .transcript(&session_a)
+        .await
+        .expect_err("A transcript fails as abandoned");
+    assert!(a_transcript.to_string().contains("abandoned"), "{a_transcript}");
+    let b_transcript = client
+        .transcript(&session_b)
+        .await
+        .expect("B transcript stays healthy");
+    assert_eq!(b_transcript.settle(Some(&b_anchor)), TurnSettle::Complete);
+    assert_eq!(
+        client.session_status(&session_b, None).await.expect("B status"),
+        Some(SessionStatus::Idle)
+    );
+    let late_prompt = client
+        .prompt(
+            &session_a,
+            "A 再试",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_a_again"),
+        )
+        .await
+        .expect_err("A stays lost after abandonment");
+    assert!(late_prompt.to_string().contains("abandoned"), "{late_prompt}");
+
+    let fresh = create_session(&client, &directory).await;
+    assert_eq!(fake.starts().len(), 1, "fresh session reuses the live process");
+    prompt(&client, &fresh, "C 问题", "msg_cola_c").await;
+    wait_idle(&client, &fresh).await;
+    let fresh_transcript = client.transcript(&fresh).await.expect("fresh transcript");
+    let fresh_anchor = fresh_transcript
+        .anchor_of_user("msg_cola_c")
+        .expect("fresh anchor");
+    assert_eq!(fresh_transcript.settle(Some(&fresh_anchor)), TurnSettle::Complete);
+}
+
+#[tokio::test]
+async fn stop_settles_cancelled_turn_when_agent_answers_within_grace() {
+    let fake = FakeAcpAgent::new();
+    let args = vec![
+        "--prompt-wait-for-cancel".to_string(),
+        "--cancel-delay-ms".to_string(),
+        "100".to_string(),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
+        request: Duration::from_millis(500),
+        prompt: Duration::from_secs(5),
+        cancel_grace: Duration::from_millis(500),
+    });
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    let process = super::process_of(&client).await;
+    prompt(&client, &session_id, "问题", "msg_cola_stop").await;
+    fake.wait_for_requests("session/prompt", 1).await;
+
+    client.interrupt(&session_id).await.expect("stop turn");
+    let pending = client
+        .transcript(&session_id)
+        .await
+        .expect("transcript during grace");
+    assert_eq!(
+        pending
+            .messages
+            .last()
+            .and_then(|message| message.error.as_ref())
+            .map(|e| &e.kind),
+        Some(&MessageErrorKind::Aborted),
+        "stop records aborted promptly before the agent replies"
+    );
+    assert_eq!(
+        client.session_status(&session_id, None).await.expect("status"),
+        Some(SessionStatus::Busy)
+    );
+
+    wait_idle(&client, &session_id).await;
+    let settled = client.transcript(&session_id).await.expect("settled transcript");
+    let anchor = settled.anchor_of_user("msg_cola_stop").expect("stop turn anchor");
+    assert!(matches!(
+        settled.settle(Some(&anchor)),
+        TurnSettle::Failed(error) if error.kind.is_aborted()
+    ));
+    assert_eq!(process.pending_count(), 0);
+    assert!(process.is_alive().await);
+
+    prompt(&client, &session_id, "之后", "msg_cola_after").await;
+    fake.wait_for_requests("session/prompt", 2).await;
+    assert_eq!(
+        client
+            .session_status(&session_id, None)
+            .await
+            .expect("later status"),
+        Some(SessionStatus::Busy),
+        "a settled stop releases the session for the next prompt"
+    );
+    client.interrupt(&session_id).await.expect("stop later turn");
+    wait_idle(&client, &session_id).await;
+    assert_eq!(process.pending_count(), 0);
 }
