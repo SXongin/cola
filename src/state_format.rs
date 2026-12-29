@@ -1,9 +1,10 @@
 //! The durable-state format contract (ADR-0091, issue #1439): every state
 //! file family's current writer version and the shipped versions this build
 //! must keep reading. The loaders, the test suite and `xtask`'s release
-//! preflight share this table so a shipped format cannot silently drop out.
+//! preflight share this table and the fixture validator so a shipped format
+//! cannot silently drop out.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One durable format family's version support.
 #[derive(Debug, Clone, Copy)]
@@ -163,8 +164,8 @@ pub(crate) const STATE_FORMAT_VERSION: u32 = STATE_FORMAT.current;
 pub(crate) const SESSIONS_FORMAT_VERSION: u32 = SESSIONS_FORMAT.current;
 pub(crate) const CHAIN_RECORD_FORMAT_VERSION: u32 = CHAIN_RECORD_FORMAT.current;
 
-/// Non-terminal files every release fixture snapshot must carry.
-pub(crate) const RELEASE_FIXTURE_FILES: &[&str] = &[
+/// Non-terminal files every state fixture snapshot must carry.
+pub(crate) const STATE_FIXTURE_FILES: &[&str] = &[
     "sessions.json",
     "chain_records.json",
     "interactive_surfaces.json",
@@ -182,13 +183,21 @@ const STATE_FILES: &[&str] = &[
     "companion.json",
 ];
 
-/// One validated file from a release fixture snapshot.
+/// One validated file from a state fixture snapshot.
 #[allow(dead_code)]
 #[derive(Debug)]
-pub(crate) struct ReleaseFixtureFile {
+pub(crate) struct StateFixtureFile {
     pub(crate) relative: String,
     pub(crate) version: u32,
     pub(crate) current: u32,
+}
+
+/// One format-version fixture directory under `tests/fixtures/state/`.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct StateFixtureSnapshot {
+    pub(crate) name: String,
+    pub(crate) files: Vec<StateFixtureFile>,
 }
 
 #[allow(dead_code)]
@@ -207,15 +216,15 @@ fn format_for_state_path(relative: &str) -> Option<&'static FormatSpec> {
     }
 }
 
-/// Validate a shipped-release fixture snapshot against the shared contract:
+/// Validate a format-version fixture snapshot against the shared contract:
 /// every JSON file is a known state path whose declared version is readable
-/// and listed as shipped, with the required durable files present. Shared
-/// with `xtask` and the test suite, not called by the daemon binary.
+/// and listed as shipped, with the required durable files present.
+/// Shared with `xtask` and the test suite, not called by the daemon binary.
 #[allow(dead_code)]
-pub(crate) fn validate_release_fixture(dir: &Path) -> Result<Vec<ReleaseFixtureFile>, String> {
+pub(crate) fn validate_state_fixture(dir: &Path) -> Result<Vec<StateFixtureFile>, String> {
     if !dir.is_dir() {
         return Err(format!(
-            "{} is missing; add the sanitized durable-state snapshot for that release (issue #1439)",
+            "{} is missing; add the durable-state fixture for that format (issue #1439)",
             dir.display()
         ));
     }
@@ -226,25 +235,28 @@ pub(crate) fn validate_release_fixture(dir: &Path) -> Result<Vec<ReleaseFixtureF
         return Err(format!("{} contains no state files", dir.display()));
     }
     let mut files = Vec::with_capacity(relatives.len());
-    for relative in &relatives {
-        let raw = std::fs::read_to_string(dir.join(relative))
+    for relative in relatives {
+        let raw = std::fs::read_to_string(dir.join(&relative))
             .map_err(|error| format!("read {relative}: {error}"))?;
-        files.push(validate_fixture_file(relative, &raw)?);
+        files.push(validate_fixture_file(&relative, &raw)?);
     }
-    for required in RELEASE_FIXTURE_FILES {
-        if !relatives.iter().any(|file| file == required) {
+    for required in STATE_FIXTURE_FILES {
+        if !files.iter().any(|file| file.relative == *required) {
             return Err(format!(
                 "{} is missing required state file {required}",
                 dir.display()
             ));
         }
     }
-    if !relatives.iter().any(|file| file.starts_with("terminal-runs/")) {
+    if !files
+        .iter()
+        .any(|file| file.relative.starts_with("terminal-runs/"))
+    {
         return Err(format!("{} is missing a terminal-runs/ record", dir.display()));
     }
-    if !relatives
+    if !files
         .iter()
-        .any(|file| file.starts_with("terminal-runs-owed/"))
+        .any(|file| file.relative.starts_with("terminal-runs-owed/"))
     {
         return Err(format!(
             "{} is missing a terminal-runs-owed/ record",
@@ -254,23 +266,71 @@ pub(crate) fn validate_release_fixture(dir: &Path) -> Result<Vec<ReleaseFixtureF
     Ok(files)
 }
 
-/// A target release's fixture must snapshot the formats this release writes,
-/// and the shipped list must already name them (appended at release prep).
+/// Validate the whole fixture catalog under `root`: every snapshot must pass
+/// the per-file contract, and every shipped (including current) writer format
+/// version of each family must be represented by at least one snapshot.
 #[allow(dead_code)]
-pub(crate) fn validate_target_fixture(dir: &Path) -> Result<Vec<ReleaseFixtureFile>, String> {
-    let files = validate_release_fixture(dir)?;
-    for file in &files {
-        if file.version != file.current {
+pub(crate) fn validate_state_fixtures(root: &Path) -> Result<Vec<StateFixtureSnapshot>, String> {
+    if !root.is_dir() {
+        return Err(format!("{} is missing", root.display()));
+    }
+    let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(root)
+        .map_err(|error| format!("read {}: {error}", root.display()))?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+        .collect();
+    dirs.sort();
+    if dirs.is_empty() {
+        return Err(format!("{} contains no fixture directories", root.display()));
+    }
+
+    let mut snapshots = Vec::with_capacity(dirs.len());
+    let mut seen_sessions = Vec::new();
+    let mut seen_chain = Vec::new();
+    let mut seen_state = Vec::new();
+    for (name, dir) in dirs {
+        let files = validate_state_fixture(&dir).map_err(|error| format!("{name} state fixture: {error}"))?;
+        for file in &files {
+            let seen = if file.relative == "sessions.json" {
+                &mut seen_sessions
+            } else if file.relative == "chain_records.json" {
+                &mut seen_chain
+            } else {
+                &mut seen_state
+            };
+            if !seen.contains(&file.version) {
+                seen.push(file.version);
+            }
+        }
+        snapshots.push(StateFixtureSnapshot { name, files });
+    }
+
+    for (family, spec, seen) in [
+        ("sessions", &SESSIONS_FORMAT, &seen_sessions),
+        ("chain_records", &CHAIN_RECORD_FORMAT, &seen_chain),
+        ("state", &STATE_FORMAT, &seen_state),
+    ] {
+        if !spec.shipped.contains(&spec.current) {
             return Err(format!(
-                "{} declares version {}, but this release writes {}; add a current-format snapshot",
-                file.relative, file.version, file.current
+                "{family} current format version {} is not in its shipped list {:?}",
+                spec.current, spec.shipped
             ));
         }
+        for &version in spec.shipped {
+            if !seen.contains(&version) {
+                return Err(format!(
+                    "no state fixture covers shipped {family} format version {version}; \
+                     add a snapshot under {} when the format changes",
+                    root.display()
+                ));
+            }
+        }
     }
-    Ok(files)
+    Ok(snapshots)
 }
 
-fn validate_fixture_file(relative: &str, raw: &str) -> Result<ReleaseFixtureFile, String> {
+fn validate_fixture_file(relative: &str, raw: &str) -> Result<StateFixtureFile, String> {
     let format = format_for_state_path(relative)
         .ok_or_else(|| format!("{relative} is not a known durable state file"))?;
     let value: serde_json::Value =
@@ -296,7 +356,7 @@ fn validate_fixture_file(relative: &str, raw: &str) -> Result<ReleaseFixtureFile
             format.shipped
         ));
     }
-    Ok(ReleaseFixtureFile {
+    Ok(StateFixtureFile {
         relative: relative.to_string(),
         version,
         current: format.current,

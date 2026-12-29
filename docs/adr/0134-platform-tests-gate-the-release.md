@@ -1,5 +1,8 @@
 # Platform tests gate the release, not every pull request
 
+> **Amended by ADR-0148**: the release PR remains the sole platform test gate;
+> `release.yml` verifies its passed checks instead of repeating the tests.
+
 > **Supersedes ADR-0099**: the macOS and Windows test legs no longer run on
 > every pull request; they run on the `release/*` PR before the tag and are
 > repeated in `release.yml` before publication.

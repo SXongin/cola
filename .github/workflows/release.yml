@@ -24,8 +24,80 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Verify release gate
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tag commit is on main and matches Cargo.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Tag commit $GITHUB_SHA is not on main" >&2
+            exit 1
+          fi
+          manifest="$(grep -m1 '^version' Cargo.toml | sed -E 's/^version[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/')"
+          if [[ "$manifest" != "$GITHUB_REF_NAME" ]]; then
+            echo "Cargo.toml version ($manifest) does not match tag ($GITHUB_REF_NAME)" >&2
+            exit 1
+          fi
+      # The release PR is the single cross-platform gate (ADR-0134); the tag
+      # workflow verifies that gate passed for the merged PR instead of paying
+      # for the same test matrix a second time (ADR-0033 amendment 2026-12-29).
+      - name: Verify merged release PR gate passed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          pr="$(gh api "repos/$GH_REPO/commits/$SHA/pulls" \
+            --jq "map(select(.merged_at != null and .head.ref == \"release/$TAG\" and .merge_commit_sha == \"$SHA\")) | .[0].number // empty")"
+          if [[ -z "$pr" ]]; then
+            echo "No merged release/$TAG PR has merge commit $SHA" >&2
+            exit 1
+          fi
+          echo "Release gate PR: #$pr"
+          if ! gh pr checks "$pr" --repo "$GH_REPO" --json bucket,name > checks.json; then
+            cat checks.json >&2 || true
+            echo "Release PR #$pr checks did not pass" >&2
+            exit 1
+          fi
+          if jq -e 'any(.[]; .bucket != "pass" and .bucket != "skipping")' checks.json >/dev/null; then
+            echo "Release PR #$pr has a pending or failed check" >&2
+            exit 1
+          fi
+          for required in \
+            "Test (macos-latest)" \
+            "Test (windows-latest)" \
+            "Live Codex (ubuntu-latest)" \
+            "Live Codex (macos-latest)" \
+            "Live Codex (windows-latest)" \
+            "Dependency audit" \
+            "Docs drift"; do
+            if ! jq -e --arg name "$required" 'any(.[]; .name == $name and .bucket == "pass")' checks.json >/dev/null; then
+              echo "Release PR #$pr is missing passing gate check: $required" >&2
+              exit 1
+            fi
+          done
+          echo "Release PR #$pr gate passed."
+
   release:
     name: Build and publish
+    needs: verify
     if: github.event_name == 'push'
     strategy:
       fail-fast: false
@@ -117,32 +189,10 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
-  test:
-    # Publication is gated on the workspace tests on every platform, not just
-    # the release build: a hand-pushed tag still runs this matrix, and a red
-    # macOS or Windows test blocks both the GitHub Release and crates.io
-    # (ADR-0134). The ordinary CI path already ran the same tests on the
-    # `release/*` PR before the tag was created.
-    name: Test
-    if: github.event_name == 'push'
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --locked
-
   publish:
     name: Publish release
     if: github.event_name == 'push'
-    needs: [release, test]
+    needs: [release]
     runs-on: ubuntu-latest
     permissions:
       contents: write

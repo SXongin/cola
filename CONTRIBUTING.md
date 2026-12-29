@@ -444,11 +444,11 @@ still dispatches both required contexts everywhere, but outside a `release/*`
 PR `runs-on` selects `ubuntu-latest` and every step skips — the check reports
 success without acquiring a macOS/Windows runner. The release PR runs the real
 `cargo test --workspace --locked` on both platforms, so a red leg blocks the
-merge (`main: CI` has no bypass) and therefore the tag; `release.yml` repeats
-the tests on all three platforms before publishing as the backstop for a
-hand-pushed tag. A capacity event or flake on the release gate is met with the
-automatic single re-run in `cargo xtask release` (or `gh run rerun --failed`),
-never another platform drop.
+merge (`main: CI` has no bypass) and therefore the tag. That release PR is the
+single cross-platform test gate: `release.yml` verifies the merged PR's gate
+checks passed instead of repeating the matrix for a hand-pushed tag. A capacity
+event or flake on the release gate is met with the automatic single re-run in
+`cargo xtask release` (or `gh run rerun --failed`), never another platform drop.
 
 Docs-only PRs skip the code-dependent work (Format, Check, Coverage, the live
 suites, and the Test steps): a skipped job or step reports success, so the
@@ -693,23 +693,28 @@ Re-running the command after a failure resumes from the state it finds (fresh
 cut, release branch before the merge, or merged cut with the tag missing); it
 never force-pushes and never moves a tag.
 
-Before any cut action, `cargo xtask release` fetches tags and runs a
-state-format preflight (issue #1439): the previous shipped tag's sanitized
-durable-state fixture and the target release's fixture under
-`tests/fixtures/releases/<tag>/` must both be present, and every file's
-declared version must fall inside the current reader contract in
-`src/state_format.rs`. The target fixture must snapshot the current writer
-formats, with every current format version listed in the matching shipped
-list: if durable formats did not change since the previous release, copy that
-fixture directory to `tests/fixtures/releases/<target>/`; if a format changed,
-add a current-format snapshot and append the new version to its shipped list.
-Keep older fixtures until a deliberate migration-policy change removes them.
+Durable-state compatibility is enforced by format-version fixtures under
+`tests/fixtures/state/`, not by per-release snapshot PRs (issue #1439,
+ADR-0148):
+directory names list the state/chain/sessions format versions they cover, and
+the normal workspace test suite loads every snapshot, checks each populated
+section survives, and verifies an older format is rewritten once to current.
+CI requires at least one fixture for every shipped version and each current
+writer version. When a durable format changes — in the same PR that bumps the
+writer version and adds the migration — add a fixture directory covering the
+new format version and append it to the matching shipped list in
+`src/state_format.rs`. A release that does not change a durable format adds no
+fixture. Before any cut action, `cargo xtask release` runs the same fixture
+catalog preflight against the tree it is about to bump and tag; there is no
+target-release fixture to prepare.
 
-`.github/workflows/release.yml` then builds all three platforms and runs the
-workspace tests on all three (`publish` needs both the build matrix and the
-test matrix — ADR-0134), attaches the binaries + `SHA256SUMS` to a GitHub
-release, then publishes the crate to crates.io as `colark`. Any platform build
-or test failure blocks both the GitHub Release and crates.io, including for a
+`.github/workflows/release.yml` verifies that the tag commit is on `main`,
+matches `Cargo.toml`, and belongs to a merged `release/*` PR whose gate checks
+passed; it then builds all three platforms, attaches the binaries +
+`SHA256SUMS` to a GitHub release, and publishes the crate to crates.io as
+`colark`. The release PR is the single cross-platform test gate (ADR-0148), so the tag
+workflow does not repeat the test matrix. Any gate, platform build, or binary
+identity failure blocks both the GitHub Release and crates.io, including for a
 hand-pushed tag. The GitHub release runs first on purpose (ADR-0030): its
 assets are the self-update channel and must appear atomically, and a crates.io
 release cannot be revoked. Two operational rules follow:

@@ -1,5 +1,9 @@
 # Durable state is versioned, and a Session record names its client
 
+> **Amended by ADR-0148**: format-version fixtures replace per-release
+> snapshots; compatibility is enforced by normal CI when a format changes, not
+> by a target fixture before each release.
+
 > **Amended by ADR-0122**: the Chain Record's format version is its own (2); a
 > version-1 file is read with the added section defaulted and rewritten once.
 > See the amendment at the end.
