@@ -37,7 +37,7 @@ fn permission(action: &str, metadata: serde_json::Value) -> PermissionRequest {
         patterns: vec!["/proj/src/main.rs".to_string()],
         metadata: Some(metadata),
         always: vec![],
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }
 }

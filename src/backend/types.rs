@@ -1059,38 +1059,153 @@ pub const PERMISSION_TARGET_MAX_CHARS: usize = 3000;
 /// its scaffolding in one element.
 pub const PERMISSION_BODY_MAX_CHARS: usize = 3060;
 
-#[derive(Debug, Clone, Deserialize)]
+/// One agent-offered way to answer a permission request, in ACP's vocabulary.
+/// The card renders [`name`](Self::name) with kind-based styling and replies
+/// with [`option_id`](Self::option_id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionOptionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+}
+
+impl PermissionOptionKind {
+    /// Whether this option approves the request.
+    pub fn is_allow(self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+
+    /// Whether this option persists the choice beyond the current request.
+    pub fn is_always(self) -> bool {
+        matches!(self, Self::AllowAlways | Self::RejectAlways)
+    }
+
+    /// The stable spelling a card callback carries.
+    pub fn callback_key(self) -> &'static str {
+        match self {
+            Self::AllowOnce => "allow_once",
+            Self::AllowAlways => "allow_always",
+            Self::RejectOnce => "reject_once",
+            Self::RejectAlways => "reject_always",
+        }
+    }
+
+    /// Parse [`Self::callback_key`].
+    pub fn from_callback_key(key: &str) -> Option<Self> {
+        match key {
+            "allow_once" => Some(Self::AllowOnce),
+            "allow_always" => Some(Self::AllowAlways),
+            "reject_once" => Some(Self::RejectOnce),
+            "reject_always" => Some(Self::RejectAlways),
+            _ => None,
+        }
+    }
+}
+
+/// One entry in a permission request's ordered option list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: PermissionOptionKind,
+}
+
+/// The fixed once/always/reject projection an existing adapter (OpenCode V1/V2
+/// and Codex) maps its decisions onto, and a legacy serialized request without
+/// an `options` field deserializes to. The option ids stay the legacy reply
+/// strings so existing adapters keep their wire behavior unchanged.
+pub fn default_permission_options(always_supported: bool) -> Vec<PermissionOption> {
+    let mut options = vec![PermissionOption {
+        option_id: "once".into(),
+        name: "✅ 允许一次".into(),
+        kind: PermissionOptionKind::AllowOnce,
+    }];
+    if always_supported {
+        options.push(PermissionOption {
+            option_id: "always".into(),
+            name: "🔁 始终允许".into(),
+            kind: PermissionOptionKind::AllowAlways,
+        });
+    }
+    options.push(PermissionOption {
+        option_id: "reject".into(),
+        name: "🚫 拒绝".into(),
+        kind: PermissionOptionKind::RejectOnce,
+    });
+    options
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PermissionRequest {
     #[serde(rename = "id")]
     pub request_id: String,
     #[serde(rename = "sessionID")]
     pub session_id: Option<String>,
-    #[serde(default)]
     pub permission: Option<String>,
-    #[serde(default)]
     pub patterns: Vec<String>,
-    #[serde(default)]
     pub metadata: Option<serde_json::Value>,
-    #[serde(default)]
     pub always: Vec<String>,
-    /// Whether the backend advertised a **session-scoped** "always allow" for
-    /// this request. The card offers the 始终允许 button (and says what the
-    /// scope means) only then. Defaults to `true`: every OpenCode generation
-    /// offers its always rule, and a backend whose protocol advertises the
-    /// decision only for some request kinds sets it per request. The neutral
-    /// model names the decision by its scope, never by a client's wire value.
-    #[serde(default = "always_supported_default")]
-    pub always_supported: bool,
+    /// The agent's ordered Permission Options. Existing adapters project their
+    /// fixed once/always/reject decisions onto this list; a legacy serialized
+    /// fixture without the field gets that default projection.
+    pub options: Vec<PermissionOption>,
     /// Which decisions this request may be answered with, and whether
     /// `/autoaccept` may answer it (issue #1094). Defaults to
     /// [`PermissionDecision::Ordinary`]: every existing backend keeps the
     /// ordinary once/always/reject ask.
-    #[serde(default)]
     pub decision: PermissionDecision,
+}
+
+/// The pre-options serialized shape: `always_supported` still deserializes a
+/// legacy fixture's request and seeds its default option projection.
+#[derive(Deserialize)]
+struct LegacyPermissionRequest {
+    #[serde(rename = "id")]
+    request_id: String,
+    #[serde(rename = "sessionID")]
+    session_id: Option<String>,
+    #[serde(default)]
+    permission: Option<String>,
+    #[serde(default)]
+    patterns: Vec<String>,
+    #[serde(default)]
+    metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    always: Vec<String>,
+    #[serde(default = "always_supported_default")]
+    always_supported: bool,
+    #[serde(default)]
+    options: Option<Vec<PermissionOption>>,
+    #[serde(default)]
+    decision: PermissionDecision,
 }
 
 fn always_supported_default() -> bool {
     true
+}
+
+impl<'de> Deserialize<'de> for PermissionRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let legacy = LegacyPermissionRequest::deserialize(deserializer)?;
+        let options = legacy
+            .options
+            .unwrap_or_else(|| default_permission_options(legacy.always_supported));
+        Ok(Self {
+            request_id: legacy.request_id,
+            session_id: legacy.session_id,
+            permission: legacy.permission,
+            patterns: legacy.patterns,
+            metadata: legacy.metadata,
+            always: legacy.always,
+            options,
+            decision: legacy.decision,
+        })
+    }
 }
 
 /// The decision surface a permission ask owns (issue #1094).
@@ -1105,7 +1220,7 @@ fn always_supported_default() -> bool {
 /// The variant travels in the neutral model, never inferred from a client's
 /// action name: an adapter names the decision, the surface owns how to render
 /// it (ADR-0107).
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionDecision {
     /// Allow once / allow always (when advertised) / reject. `/autoaccept`
@@ -1143,6 +1258,43 @@ impl PermissionDecision {
 }
 
 impl PermissionRequest {
+    /// Whether the backend offered a session-scoped always allow: derived from
+    /// an `allow_always` option's presence, never a separate flag that could
+    /// disagree with the options the card renders.
+    pub fn always_supported(&self) -> bool {
+        self.options
+            .iter()
+            .any(|option| option.kind == PermissionOptionKind::AllowAlways)
+    }
+
+    /// The request's allow-once option, if it carries one. `/autoaccept`
+    /// answers an ordinary request through this option id.
+    pub fn allow_once_option(&self) -> Option<&PermissionOption> {
+        self.options
+            .iter()
+            .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+    }
+
+    /// The id `/autoaccept` should reply with: the request's allow-once option
+    /// id, if any.
+    pub fn allow_once_option_id(&self) -> Option<&str> {
+        self.allow_once_option().map(|option| option.option_id.as_str())
+    }
+
+    /// The option id a refusal should carry: the request's reject-once option
+    /// when present, else any reject option, else the legacy `reject` id.
+    pub fn reject_option_id(&self) -> &str {
+        let find = |kind: PermissionOptionKind| {
+            self.options
+                .iter()
+                .find(|option| option.kind == kind)
+                .map(|option| option.option_id.as_str())
+        };
+        find(PermissionOptionKind::RejectOnce)
+            .or_else(|| find(PermissionOptionKind::RejectAlways))
+            .unwrap_or("reject")
+    }
+
     /// Whether the card renders **every** target in full within
     /// [`PERMISSION_TARGET_MAX_CHARS`].
     ///
@@ -1422,6 +1574,90 @@ mod tests {
     /// each separately: two patterns under the budget individually can still
     /// overflow the one element the card renders them in.
     #[test]
+    fn permission_options_derive_always_supported_from_allow_always() {
+        let request = |options: Vec<PermissionOption>| PermissionRequest {
+            request_id: "per_1".into(),
+            session_id: Some("ses_1".into()),
+            permission: Some("bash".into()),
+            patterns: Vec::new(),
+            metadata: None,
+            always: Vec::new(),
+            options,
+            decision: PermissionDecision::Ordinary,
+        };
+        assert!(
+            request(default_permission_options(true)).always_supported(),
+            "an allow_always option advertises the session scope"
+        );
+        assert!(
+            !request(default_permission_options(false)).always_supported(),
+            "the always projection without allow_always does not"
+        );
+        assert!(
+            !request(vec![PermissionOption {
+                option_id: "custom-once".into(),
+                name: "Once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            }])
+            .always_supported(),
+            "an allow_once option alone does not advertise the always scope"
+        );
+    }
+
+    #[test]
+    fn legacy_permission_json_without_options_gets_the_default_projection() {
+        let legacy: PermissionRequest = serde_json::from_str(
+            r#"{"id":"per_1","sessionID":"ses_1","permission":"bash","patterns":["ls"],"always":[]}"#,
+        )
+        .expect("legacy permission deserializes");
+        let ids: Vec<&str> = legacy.options.iter().map(|o| o.option_id.as_str()).collect();
+        assert_eq!(ids, vec!["once", "always", "reject"]);
+        assert_eq!(
+            legacy.options.iter().map(|o| o.kind).collect::<Vec<_>>(),
+            vec![
+                PermissionOptionKind::AllowOnce,
+                PermissionOptionKind::AllowAlways,
+                PermissionOptionKind::RejectOnce
+            ]
+        );
+        assert!(legacy.always_supported());
+
+        let no_always: PermissionRequest =
+            serde_json::from_str(r#"{"id":"per_2","always_supported":false,"patterns":["ls"]}"#)
+                .expect("legacy fixture carrying always_supported false");
+        assert_eq!(
+            no_always
+                .options
+                .iter()
+                .map(|o| o.option_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["once", "reject"]
+        );
+        assert!(!no_always.always_supported());
+    }
+
+    #[test]
+    fn explicit_options_define_always_supported() {
+        let request: PermissionRequest = serde_json::from_str(
+            r#"{"id":"per_1","always_supported":true,"options":[
+                {"option_id":"no","name":"No","kind":"reject_once"}
+            ]}"#,
+        )
+        .expect("explicit options deserialize");
+        assert!(
+            !request.always_supported(),
+            "an explicit option list wins over a legacy always_supported flag"
+        );
+        assert_eq!(request.reject_option_id(), "no");
+    }
+
+    #[test]
+    fn only_ordinary_permission_decisions_are_auto_acceptable() {
+        assert!(PermissionDecision::Ordinary.auto_acceptable());
+        assert!(!PermissionDecision::Explicit.auto_acceptable());
+    }
+
+    #[test]
     fn targets_are_fully_shown_measures_the_sum_at_the_target_budget() {
         let request = |patterns: Vec<&str>| PermissionRequest {
             request_id: "per_1".into(),
@@ -1430,7 +1666,7 @@ mod tests {
             patterns: patterns.into_iter().map(str::to_string).collect(),
             metadata: None,
             always: Vec::new(),
-            always_supported: true,
+            options: default_permission_options(true),
             decision: Default::default(),
         };
         assert_eq!(PERMISSION_TARGET_MAX_CHARS, 3000);

@@ -24,6 +24,7 @@ use super::flow::RequestFlow;
 use super::kind::{
     AUTOACCEPT_RECEIPT, InteractionKind, PendingRequest, name_surface, permission_overflow, set_auto_accept,
 };
+use crate::backend::types::{PermissionOption, PermissionOptionKind};
 
 /// What the click's verification read proved about the request it was
 /// approving. One value drives the forced decision, the residue and the result
@@ -92,14 +93,21 @@ pub(super) struct PermissionClick<'a> {
     /// unseen text, so a changed target must not divert them into a rebuilt
     /// fallback card.
     pub(super) approval: bool,
+    /// The selected Permission Option kind (approval vs refusal, immediate vs
+    /// persistent), so result copy and toasts follow the option the agent
+    /// offered rather than its id spelling.
+    pub(super) option_kind: PermissionOptionKind,
+    /// The request's reject option id carried on the callback, for a forced
+    /// refusal when the surface proof is blocked.
+    pub(super) reject_option_id: Option<&'a str>,
 }
 
 /// The toast for an ordinary permission decision.
-pub(super) fn toast_for(reply: &str) -> String {
-    match reply {
-        "once" => "已允许本次执行".to_string(),
-        "always" => "已允许，后续将自动放行".to_string(),
-        _ => "已拒绝".to_string(),
+pub(super) fn toast_for(option_kind: PermissionOptionKind) -> String {
+    match option_kind {
+        PermissionOptionKind::AllowOnce => "已允许本次执行".to_string(),
+        PermissionOptionKind::AllowAlways => "已允许，后续将自动放行".to_string(),
+        PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways => "已拒绝".to_string(),
     }
 }
 
@@ -136,7 +144,7 @@ pub(super) async fn confirm_permission_click(
     handles: &FlowHandles,
     click: &PermissionClick<'_>,
 ) -> CardActionResult {
-    let (decision, surface) = confirm_decision(click.value);
+    let (decision, kind, surface) = confirm_decision(click.value);
     // A card from an older build carries a numeric digest (or none): re-read
     // the request and rebuild an actionable fallback card instead of ending on
     // a buttonless ack.
@@ -155,14 +163,24 @@ pub(super) async fn confirm_permission_click(
     }
     let confirmation = async {
         let dir = click.directory?;
+        let options = callback_options(click.value, click.always_supported);
+        let selected = options
+            .iter()
+            .find(|option| option.option_id == decision)
+            .cloned()
+            .unwrap_or(PermissionOption {
+                option_id: decision.clone(),
+                name: decision.clone(),
+                kind,
+            });
         fallback_confirmation_card(
             flow,
             click.req_id,
             click.session_id,
             dir,
-            decision,
+            &selected,
             surface,
-            click.always_supported,
+            &options,
             click.digest,
             click.loss,
         )
@@ -545,6 +563,7 @@ pub(super) async fn settle_permission_reply(
     click: &PermissionClick<'_>,
     kind: &str,
     reply: &str,
+    option_kind: PermissionOptionKind,
     proof: &ClickProof,
 ) -> Result<Option<serde_json::Value>, CardActionResult> {
     let reservation = Turn::reserve_interaction_cut(
@@ -594,7 +613,7 @@ pub(super) async fn settle_permission_reply(
                 |_target: &str| crate::feishu::card::question::MISSING_PERMISSION_RECEIPT.to_string();
             let uncertain_receipt =
                 |_target: &str| crate::feishu::card::question::UNCERTAIN_PERMISSION_RECEIPT.to_string();
-            let normal_receipt = |target: &str| permission_receipt(target, reply);
+            let normal_receipt = |target: &str| permission_receipt(target, option_kind);
             let residue = match proof {
                 ClickProof::Uncertain => Residue::PerBlock(&uncertain_receipt),
                 ClickProof::Missing => Residue::PerBlock(&missing_receipt),
@@ -691,7 +710,7 @@ pub(super) async fn finish_permission_click(
     flow: &RequestFlow,
     handles: &FlowHandles,
     click: &PermissionClick<'_>,
-    reply: &str,
+    option_kind: PermissionOptionKind,
     proof: &ClickProof,
     clicked_body: Option<String>,
     cached: Option<serde_json::Value>,
@@ -699,7 +718,7 @@ pub(super) async fn finish_permission_click(
     let (label, toast, body, color) = match proof {
         ClickProof::Confirmed { request, delivery } => (
             click.label,
-            toast_for(reply),
+            toast_for(option_kind),
             // The approval re-read the request from the server; the result card
             // describes exactly that request, never the callback's stale copy.
             describe_permission_for(request, delivery.as_ref()),
@@ -719,7 +738,7 @@ pub(super) async fn finish_permission_click(
         ),
         ClickProof::RiskConfirmed { request } => (
             click.label,
-            toast_for(reply),
+            toast_for(option_kind),
             // The whole fallback summary — target summary, content claim and
             // risk paragraph — so the result names what was not fully shown
             // and why.
@@ -732,7 +751,7 @@ pub(super) async fn finish_permission_click(
         ),
         ClickProof::None => (
             click.label,
-            toast_for(reply),
+            toast_for(option_kind),
             clicked_body.unwrap_or_else(|| click.label.to_string()),
             click.color,
         ),
@@ -759,10 +778,10 @@ pub(super) async fn finish_permission_click(
 /// the same `· HH:MM` costume as the server-stamped panels would mix two
 /// clocks on one card (#183 follow-up). Its timeline position already places
 /// it between what the Host could see and what followed.
-pub(super) fn permission_receipt(target: &str, reply: &str) -> String {
-    let line = match reply {
-        once @ ("once" | "always") => {
-            let prefix = if once == "once" {
+pub(super) fn permission_receipt(target: &str, option_kind: PermissionOptionKind) -> String {
+    let line = match option_kind {
+        PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways => {
+            let prefix = if option_kind == PermissionOptionKind::AllowOnce {
                 "✅ 已允许一次"
             } else {
                 "✅ 已始终允许"
@@ -773,7 +792,9 @@ pub(super) fn permission_receipt(target: &str, reply: &str) -> String {
                 format!("{prefix}：{target}")
             }
         }
-        _ => return receipt_line(DENIED_PREFIX, target),
+        PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways => {
+            return receipt_line(DENIED_PREFIX, target);
+        }
     };
     clip::clip(&line).cut(SurfaceBudget::chars(RECEIPT_MAX_CHARS))
 }
@@ -788,9 +809,9 @@ pub(super) async fn fallback_confirmation_card(
     req_id: &str,
     session_id: &str,
     directory: &str,
-    decision: &str,
+    selected: &PermissionOption,
     surface: crate::backend::types::PermissionDecision,
-    always_supported: bool,
+    options: &[PermissionOption],
     target_digest: Option<u64>,
     loss: FallbackLoss,
 ) -> Option<serde_json::Value> {
@@ -804,9 +825,9 @@ pub(super) async fn fallback_confirmation_card(
         directory,
         &summary,
         target_digest?,
-        decision,
+        selected,
         surface,
-        always_supported,
+        options,
         loss,
     );
     name_surface(flow, &mut card, req_id, session_id, directory);
@@ -818,15 +839,29 @@ pub(super) async fn fallback_confirmation_card(
 /// callback must keep an Explicit request Explicit).
 pub(super) fn confirm_decision(
     value: &serde_json::Value,
-) -> (&'static str, crate::backend::types::PermissionDecision) {
-    let decision = match value.get("decision").and_then(|v| v.as_str()) {
-        Some("always") => "always",
-        _ => "once",
-    };
+) -> (
+    String,
+    PermissionOptionKind,
+    crate::backend::types::PermissionDecision,
+) {
+    let decision = value
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .unwrap_or("once")
+        .to_string();
+    let kind = value
+        .get("option_kind")
+        .and_then(|v| v.as_str())
+        .and_then(PermissionOptionKind::from_callback_key)
+        .unwrap_or(if decision == "always" {
+            PermissionOptionKind::AllowAlways
+        } else {
+            PermissionOptionKind::AllowOnce
+        });
     let surface = crate::backend::types::PermissionDecision::from_callback_key(
         value.get("permission_decision").and_then(|v| v.as_str()),
     );
-    (decision, surface)
+    (decision, kind, surface)
 }
 
 /// Re-read a request whose surface digest did not parse (a card from an older
@@ -991,7 +1026,7 @@ pub(super) async fn recover_from_risk_mismatch(
         req_id,
         dir,
         &card_summary,
-        p.always_supported,
+        &p.options,
         p.decision,
         digest,
         loss,
@@ -1001,6 +1036,15 @@ pub(super) async fn recover_from_risk_mismatch(
         card: Some(card),
         toast: Some(toast),
     }
+}
+
+/// The option list a fallback callback carries, or the legacy projection when
+/// an older card carried only `always_supported`.
+fn callback_options(value: &serde_json::Value, always_supported: bool) -> Vec<PermissionOption> {
+    value
+        .get("permission_options")
+        .and_then(|options| serde_json::from_value::<Vec<PermissionOption>>(options.clone()).ok())
+        .unwrap_or_else(|| crate::backend::types::default_permission_options(always_supported))
 }
 
 /// Rebuild a fallback card from the click's own callback. The callback carries
@@ -1020,12 +1064,13 @@ pub(super) fn fallback_card_from_callback(
     let decision = crate::backend::types::PermissionDecision::from_callback_key(
         value.get("permission_decision").and_then(|v| v.as_str()),
     );
+    let options = callback_options(value, always_supported);
     crate::feishu::card::permission::build_fallback_permission_card(
         session_id,
         req_id,
         directory.unwrap_or(""),
         summary,
-        always_supported,
+        &options,
         decision,
         digest,
         loss,

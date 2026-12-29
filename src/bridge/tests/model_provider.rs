@@ -2100,7 +2100,7 @@ async fn a_delayed_autoaccept_keeps_a_recorded_model() {
         patterns: vec!["ls -la".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let gate = backend.hold_reply_permission();

@@ -873,10 +873,10 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         Ok(())
     }
 
-    /// Reply to a pending permission with a decision (`once` / `always` /
-    /// `reject`). `session_id` is the requesting session (the child session for
-    /// a sub-task ask): V2's reply is session-scoped and needs it; V1 routes by
-    /// `directory` and ignores it.
+    /// Reply to a pending permission with the selected Permission Option id.
+    /// The fixed OpenCode/Codex projection uses `once` / `always` / `reject`.
+    /// `session_id` is the requesting session (the child session for a sub-task
+    /// ask): V2's reply is session-scoped and needs it; V1 routes by `directory`.
     async fn reply_permission(
         &self,
         session_id: &str,

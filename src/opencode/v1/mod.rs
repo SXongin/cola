@@ -826,7 +826,7 @@ impl WirePermission {
             patterns: self.patterns,
             metadata: self.metadata,
             always: self.always,
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         }
     }

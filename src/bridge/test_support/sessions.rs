@@ -389,7 +389,7 @@ pub(crate) fn perm_request(
         patterns: vec![pattern.into()],
         metadata: None,
         always: vec![],
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }
 }

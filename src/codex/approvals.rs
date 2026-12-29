@@ -70,7 +70,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::backend::types::{
-    FormAnswer, FormFieldKind, FormValue, PermissionRequest, QuestionInfo, QuestionOption, QuestionRequest,
+    FormAnswer, FormFieldKind, FormValue, PermissionOptionKind, PermissionRequest, QuestionInfo,
+    QuestionOption, QuestionRequest, default_permission_options,
 };
 use crate::error::{BridgeError, Result};
 
@@ -1267,7 +1268,8 @@ fn decode_request(
     if let Some(permission) = &mut decoded.permission
         && method != "mcpServer/elicitation/request"
     {
-        permission.always_supported = advertises_session_decision(session_decisions, method);
+        permission.options =
+            default_permission_options(advertises_session_decision(session_decisions, method));
     }
     Ok(decoded)
 }
@@ -1452,7 +1454,7 @@ pub(super) fn permission(
         patterns,
         metadata,
         always: Vec::new(),
-        always_supported,
+        options: default_permission_options(always_supported),
         decision: Default::default(),
     }
 }
@@ -1811,10 +1813,18 @@ fn question_from_tool_input(input: &ToolInput) -> std::result::Result<QuestionRe
 // ---------------------------------------------------------------------------
 
 fn permission_result(pending: &Pending, reply: &str) -> Result<Value> {
-    let always_offered = pending
-        .permission
-        .as_ref()
-        .is_some_and(|permission| permission.always_supported);
+    let permission = pending.permission.as_ref();
+    let always_offered = permission.is_some_and(|permission| permission.always_supported());
+    // Carry the selected neutral option through to the fixed wire decision:
+    // the option kind is the fact, its id is whatever the card sent back.
+    let reply = permission
+        .and_then(|permission| permission.options.iter().find(|option| option.option_id == reply))
+        .map(|option| match option.kind {
+            PermissionOptionKind::AllowOnce => "once",
+            PermissionOptionKind::AllowAlways => "always",
+            PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways => "reject",
+        })
+        .unwrap_or(reply);
     match pending.method.as_str() {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
             let decision = match reply {
@@ -2482,7 +2492,7 @@ mod tests {
         assert_eq!(permission.session_id.as_deref(), Some("thread-1"));
         assert_eq!(permission.permission.as_deref(), Some("command"));
         assert_eq!(permission.patterns, vec!["rm -rf build"]);
-        assert!(permission.always_supported);
+        assert!(permission.always_supported());
         assert_eq!(directory.as_deref(), Some("/work/cola"));
         assert_eq!(
             permission
@@ -2605,7 +2615,7 @@ mod tests {
         )
         .expect("decodes");
         let permission = permission.expect("a permission");
-        assert!(!permission.always_supported);
+        assert!(!permission.always_supported());
         assert!(
             permission
                 .patterns
@@ -2647,13 +2657,110 @@ mod tests {
     #[test]
     fn a_session_variant_the_request_did_not_advertise_is_declined() {
         let mut request = command();
-        request.always_supported = false;
+        request.options = default_permission_options(false);
         let result = permission_result(
             &pending("item/commandExecution/requestApproval", request, json!({})),
             "always",
         )
         .expect("a reply");
         assert_eq!(result, json!({ "decision": "decline" }));
+    }
+
+    /// The fixed Codex decisions project onto the neutral Permission Option
+    /// list: a method whose schema advertises a session decision carries the
+    /// allow-always option, and one that does not omits it.
+    #[test]
+    fn fixed_codex_decisions_project_onto_permission_options() {
+        let params = json!({
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "itemId": "item-1",
+            "command": "ls",
+            "cwd": "/work/cola",
+        });
+        let Decoded { permission, .. } = decode_request(
+            "item/commandExecution/requestApproval",
+            &params,
+            &Projections::default(),
+            &pinned_decisions(),
+        )
+        .expect("decodes");
+        let permission = permission.expect("a permission");
+        assert_eq!(
+            permission
+                .options
+                .iter()
+                .map(|option| (option.option_id.as_str(), option.kind))
+                .collect::<Vec<_>>(),
+            vec![
+                ("once", PermissionOptionKind::AllowOnce),
+                ("always", PermissionOptionKind::AllowAlways),
+                ("reject", PermissionOptionKind::RejectOnce),
+            ],
+            "the advertised decision projects allow_once/allow_always/reject_once"
+        );
+        assert!(permission.always_supported());
+
+        let grant = json!({
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "itemId": "item-2",
+            "cwd": "/work/cola",
+            "permissions": { "fileSystem": { "write": ["/work/cola"] } },
+        });
+        let Decoded { permission, .. } = decode_request(
+            "item/permissions/requestApproval",
+            &grant,
+            &Projections::default(),
+            &pinned_decisions(),
+        )
+        .expect("decodes");
+        let permission = permission.expect("a permission");
+        assert_eq!(
+            permission
+                .options
+                .iter()
+                .map(|option| option.option_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["once", "reject"],
+            "the grant offers no allow-always option"
+        );
+        assert!(!permission.always_supported());
+    }
+
+    /// A reply carrying an option id maps back through the option's kind to
+    /// the fixed wire decision.
+    #[test]
+    fn a_selected_option_id_maps_through_its_kind() {
+        let mut request = command();
+        request.options = vec![
+            crate::backend::types::PermissionOption {
+                option_id: "opt_yes".into(),
+                name: "Yes".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            crate::backend::types::PermissionOption {
+                option_id: "opt_no".into(),
+                name: "No".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ];
+        let allow = permission_result(
+            &pending(
+                "item/commandExecution/requestApproval",
+                request.clone(),
+                json!({}),
+            ),
+            "opt_yes",
+        )
+        .expect("allow");
+        assert_eq!(allow, json!({ "decision": "accept" }));
+        let decline = permission_result(
+            &pending("item/commandExecution/requestApproval", request, json!({})),
+            "opt_no",
+        )
+        .expect("decline");
+        assert_eq!(decline, json!({ "decision": "decline" }));
     }
 
     #[test]
@@ -2815,7 +2922,7 @@ mod tests {
         let permission = permission.expect("a permission");
         assert!(question.is_none());
         assert_eq!(permission.permission.as_deref(), Some("mcp_tool_call"));
-        assert!(permission.always_supported, "the wire offered a session scope");
+        assert!(permission.always_supported(), "the wire offered a session scope");
         assert_eq!(permission.decision, PermissionDecision::Ordinary);
         assert!(
             permission.patterns.iter().any(|p| p.contains("write_record")),
@@ -2849,7 +2956,7 @@ mod tests {
     fn an_mcp_tool_call_always_offer_opens_the_persist_control() {
         let params = mcp_tool_call(json!("always"));
         let permission = decode_elicitation(&params).permission.expect("a permission");
-        assert!(permission.always_supported, "the offered mode opens always");
+        assert!(permission.always_supported(), "the offered mode opens always");
         let pending = pending("mcpServer/elicitation/request", permission, params);
         assert_eq!(
             permission_result(&pending, "always").expect("accept"),
@@ -2864,7 +2971,7 @@ mod tests {
         let params = mcp_tool_call(json!([]));
         let permission = decode_elicitation(&params).permission.expect("a permission");
         assert!(
-            !permission.always_supported,
+            !permission.always_supported(),
             "no persist offer means no always control"
         );
         let pending = pending("mcpServer/elicitation/request", permission, params);
@@ -2967,7 +3074,7 @@ mod tests {
         );
         assert_eq!(permission.permission.as_deref(), Some("browser_auth"));
         assert_eq!(permission.decision, PermissionDecision::Explicit);
-        assert!(!permission.always_supported);
+        assert!(!permission.always_supported());
         assert_eq!(permission.patterns, vec!["https://example.com".to_string()]);
 
         let pending = pending("mcpServer/elicitation/request", permission, params);
@@ -3003,7 +3110,7 @@ mod tests {
             }
         });
         let permission = decode_elicitation(&params).permission.expect("a permission");
-        assert!(permission.always_supported, "the wire offered a session scope");
+        assert!(permission.always_supported(), "the wire offered a session scope");
         let pending = pending("mcpServer/elicitation/request", permission, params);
         assert_eq!(
             permission_result(&pending, "always").expect("accept for session"),
@@ -4207,7 +4314,7 @@ mod tests {
         .expect("decodes");
         let permission = permission.expect("a permission");
         assert!(
-            !permission.always_supported,
+            !permission.always_supported(),
             "the dropped variant must hide the session control"
         );
         let declined = permission_result(
@@ -4235,7 +4342,7 @@ mod tests {
         )
         .expect("decodes");
         assert!(
-            permission.expect("a permission").always_supported,
+            permission.expect("a permission").always_supported(),
             "the method whose schema kept the variant still offers it"
         );
     }

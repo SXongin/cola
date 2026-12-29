@@ -14,7 +14,7 @@ async fn permission_poller_sends_card_and_card_action_replies() {
         patterns: vec!["ls -la".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -400,7 +400,7 @@ async fn inline_permission_click_carries_the_receipt_in_the_ack() {
         patterns: vec!["ls -la".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let (app, platform) = build_app(cfg, backend).await;
@@ -658,7 +658,7 @@ async fn permission_poller_recovers_when_a_list_call_hangs() {
         patterns: vec!["ls -la".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     // The first list call hangs forever, like a request in flight when the
@@ -709,7 +709,7 @@ async fn autoaccept_toggle_on_permission_card_flips_flag_and_approves() {
             patterns: vec!["ls -la".into()],
             metadata: None,
             always: Vec::new(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         },
         // A second, already-pending request for the same session — the
@@ -724,7 +724,7 @@ async fn autoaccept_toggle_on_permission_card_flips_flag_and_approves() {
             patterns: vec!["*.rs".into()],
             metadata: Some(serde_json::json!({ "filepath": "src/main.rs" })),
             always: Vec::new(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         },
     ]);
@@ -1145,7 +1145,7 @@ async fn autoaccept_skips_an_explicit_pending_permission() {
         patterns: vec!["https://example.com".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: false,
+        options: crate::backend::types::default_permission_options(false),
         decision: crate::backend::types::PermissionDecision::Explicit,
     }]);
     let backend = Arc::new(backend);
@@ -1239,7 +1239,7 @@ async fn auto_accept_session_answers_permission_without_card() {
         patterns: vec!["ls".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
@@ -1323,7 +1323,7 @@ async fn autoaccept_on_approves_already_pending_permission() {
         patterns: vec!["ls -la".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
@@ -1388,7 +1388,7 @@ async fn autoaccept_on_approves_child_session_permission() {
         patterns: vec!["rm -rf x".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     mock.with_session_parent("ses_child", "ses_test");
@@ -1443,7 +1443,7 @@ async fn a_childs_approval_still_rehomes_to_the_parents_card() {
         patterns: vec!["rm -rf build".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     });
     backend.with_session_parent("ses_child", "ses_test");
@@ -1662,7 +1662,7 @@ async fn separate_permission_card_sent_into_topic_for_topic_session() {
         patterns: vec!["cargo build".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let (app, platform) = build_app(cfg, backend).await;
@@ -1734,7 +1734,7 @@ fn perm_req(id: &str, session: &str, pattern: &str) -> crate::backend::types::Pe
         patterns: vec![pattern.into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }
 }
@@ -2875,7 +2875,7 @@ async fn a_fallback_always_decision_confirms_before_reply() {
 async fn a_fallback_card_hides_always_when_not_advertised() {
     let _wd = test_work_dir();
     let mut request = long_permission("per_long", "ses_test", 5_000);
-    request.always_supported = false;
+    request.options = crate::backend::types::default_permission_options(false);
     let (app, platform, _replies, _dir) = fallback_app_for(request).await;
     let (_message_id, card) = fallback_surface(&app, &platform, "per_long").await;
     let text = card_text(&card);
@@ -3798,7 +3798,7 @@ async fn an_over_budget_permission_surfaces_with_a_post_companion_and_approves()
         patterns: vec![command.clone()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -3924,7 +3924,7 @@ async fn a_body_overflow_summary_allow_is_proven_by_the_delivered_description() 
         patterns: vec!["x".repeat(2_900)],
         metadata: Some(serde_json::json!({ "command": "y".repeat(200) })),
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     };
     assert_eq!(
@@ -4005,7 +4005,7 @@ async fn an_over_budget_diff_permission_takes_the_body_companion() {
             "files": [{ "file": paths[0], "patch": diff }]
         })),
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     };
     assert_eq!(
@@ -4064,7 +4064,7 @@ async fn a_normal_diff_permission_stays_on_the_card_and_needs_no_companion() {
             "diff": diff
         })),
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     };
     assert_eq!(
@@ -4129,7 +4129,7 @@ async fn a_stale_companion_digest_is_refused_at_the_click() {
         patterns: vec![command],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -4203,7 +4203,7 @@ async fn a_sweep_replaces_a_stale_companion_record_before_surfacing() {
         patterns: vec![command.clone()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     };
     let mut backend = MockBackend::new(realistic_parts());
@@ -4345,7 +4345,7 @@ async fn an_over_budget_permission_without_a_reply_target_sends_the_companion_in
         patterns: vec![command.clone()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -4488,7 +4488,7 @@ async fn an_over_budget_permission_without_a_card_target_is_refused() {
         patterns: vec![command],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -4527,7 +4527,7 @@ async fn a_definitely_failed_post_falls_to_a_file_companion() {
         patterns: vec![command.clone()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -4590,7 +4590,7 @@ async fn an_ambiguous_companion_send_surfaces_the_fallback_card_and_is_not_retri
         patterns: vec![command],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -4694,7 +4694,7 @@ async fn an_allow_click_on_an_uncertain_companion_is_refused() {
         patterns: vec![command],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -4772,7 +4772,7 @@ async fn an_ambiguous_file_after_a_definite_post_failure_is_uncertain() {
         patterns: vec![command.clone()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -4853,7 +4853,7 @@ async fn an_empty_companion_message_id_is_not_a_delivery() {
         patterns: vec![command],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     backend
@@ -4900,7 +4900,7 @@ async fn an_over_budget_allow_result_card_names_the_target() {
         patterns: vec![command.clone()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let (app, _platform) = build_app(cfg, backend).await;
@@ -4966,7 +4966,7 @@ async fn an_over_budget_post_body_falls_to_a_file_companion() {
         patterns: vec![command.clone()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -5192,7 +5192,7 @@ async fn an_over_summed_permission_surfaces_with_a_companion() {
         patterns: vec![pattern.clone(), pattern.clone()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -5252,7 +5252,7 @@ async fn a_body_overflow_also_takes_the_companion_lane() {
         patterns: vec![command.clone()],
         metadata: Some(serde_json::json!({ "command": "y".repeat(200) })),
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -5320,7 +5320,7 @@ async fn a_failed_companion_and_failed_fallback_send_keep_the_request_retryable(
         patterns: vec![command.clone()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -5400,7 +5400,7 @@ async fn auto_accept_approves_an_unshowable_permission() {
         patterns: vec![command],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -5495,7 +5495,7 @@ async fn autoaccept_on_approves_an_already_pending_unshowable_permission() {
         patterns: vec![command],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -5538,7 +5538,7 @@ async fn autoaccept_on_with_an_unwritable_store_approves_nothing() {
         patterns: vec![command],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
@@ -5584,7 +5584,7 @@ async fn a_failed_auto_accept_of_an_unshowable_permission_is_retried() {
         patterns: vec![command],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     backend
@@ -5667,7 +5667,7 @@ async fn an_unknown_auto_accept_flag_never_declines_an_unshowable_permission() {
         patterns: vec![command],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     backend.fail_session_infos(1);
@@ -5731,7 +5731,7 @@ async fn an_unknown_auto_accept_flag_retries_a_showable_permission() {
         patterns: vec!["ls".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     backend.fail_session_infos(1);
@@ -5851,7 +5851,7 @@ async fn a_permission_toggle_whose_flag_write_fails_approves_nothing() {
         patterns: vec![command],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let perm_calls = backend.reply_permission_calls.clone();
@@ -5926,7 +5926,7 @@ async fn a_failing_auto_accept_warns_once_then_debugs_and_reports_recovery() {
         patterns: vec![command],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     backend.fail_permission_replies(2);
@@ -6260,4 +6260,195 @@ async fn a_failed_legacy_digest_rebuild_keeps_the_fallback_card() {
         "the rebuild posts an actionable fallback card"
     );
     assert!(replies.lock().await.is_empty(), "rebuilding never decides");
+}
+
+/// The neutral Permission Options travel from the request through the card
+/// callback to `Backend::reply_permission`: a custom label renders verbatim
+/// and a click on it replies with that option's id (not a legacy decision).
+#[tokio::test]
+async fn a_custom_permission_option_renders_and_replies_with_its_option_id() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_custom".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec!["ls -la".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: vec![
+            PermissionOption {
+                option_id: "opt_allow_once".into(),
+                name: "Just this once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "opt_allow_always".into(),
+                name: "Yes, and auto-accept all actions".into(),
+                kind: PermissionOptionKind::AllowAlways,
+            },
+            PermissionOption {
+                option_id: "opt_reject_once".into(),
+                name: "No".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+            PermissionOption {
+                option_id: "opt_reject_always".into(),
+                name: "No, and never ask again".into(),
+                kind: PermissionOptionKind::RejectAlways,
+            },
+        ],
+        decision: Default::default(),
+    }]);
+    let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_live_card(&app, "ses_test", "om_live").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+
+    let card = Turn::rendered_card(&app.cards_handle(), "ses_test")
+        .await
+        .expect("the streaming card renders");
+    let text = card_text(&card);
+    for label in [
+        "Just this once",
+        "Yes, and auto-accept all actions",
+        "No",
+        "No, and never ask again",
+    ] {
+        assert!(text.contains(label), "option `{label}` renders: {text}");
+    }
+    let chosen = button_with_label(&card, "Yes, and auto-accept all actions");
+    assert_eq!(chosen["reply"], "opt_allow_always");
+    assert_eq!(chosen["option_kind"], "allow_always");
+
+    let result = app.host_action(chosen).await.expect("the click returns a result");
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("已允许，后续将自动放行"),
+        "the toast follows the option kind, not the legacy id"
+    );
+    assert_eq!(
+        replies.lock().await.as_slice(),
+        &[("per_custom".to_string(), "opt_allow_always".to_string())],
+        "the selected option id reaches the backend unchanged"
+    );
+}
+
+/// A custom reject option's click carries its option id and kind, and the
+/// result card names the agent-supplied label.
+#[tokio::test]
+async fn a_custom_reject_option_replies_with_its_option_id() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_reject_custom".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec!["ls".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: vec![
+            PermissionOption {
+                option_id: "opt_yes".into(),
+                name: "Yes".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "opt_no_forever".into(),
+                name: "No, and never ask again".into(),
+                kind: PermissionOptionKind::RejectAlways,
+            },
+        ],
+        decision: Default::default(),
+    }]);
+    let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", "/work").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+
+    let message_id = app
+        .permission
+        .sent_cards
+        .lock()
+        .await
+        .get("per_reject_custom")
+        .expect("the standalone card is recorded")
+        .message_id
+        .clone();
+    let platform_card = _platform
+        .sent_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("the standalone card was sent");
+    let reject = button_with_label(&platform_card, "No, and never ask again");
+    let result = app
+        .host_action_on_message(reject, &message_id)
+        .await
+        .expect("the reject click returns a result");
+    assert_eq!(
+        replies.lock().await.as_slice(),
+        &[("per_reject_custom".to_string(), "opt_no_forever".to_string())],
+        "the selected reject option id reaches the backend unchanged"
+    );
+    let result_text = result
+        .card
+        .as_ref()
+        .map(card_text)
+        .expect("the standalone result card");
+    assert!(
+        result_text.contains("No, and never ask again"),
+        "the result names the selected option: {result_text}"
+    );
+}
+
+/// `/autoaccept on` answers an already-pending Ordinary request through its
+/// own allow-once option id, the same route the sweep takes.
+#[tokio::test]
+async fn autoaccept_on_approves_a_pending_request_via_its_allow_once_option() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_pending_custom".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec!["ls".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: vec![
+            PermissionOption {
+                option_id: "opt_allow_once".into(),
+                name: "Just this once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "opt_reject".into(),
+                name: "No".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ],
+        decision: crate::backend::types::PermissionDecision::Ordinary,
+    }]);
+    let perm_calls = mock.reply_permission_calls.clone();
+    let (app, _platform) = build_app(cfg, mock).await;
+    seed_session(&app, "ses_test", "/tmp/aa").await;
+
+    send_command(&app, "/autoaccept on", "msg_cmd").await;
+
+    assert_eq!(
+        perm_calls.lock().await.as_slice(),
+        &[("per_pending_custom".to_string(), "opt_allow_once".to_string())],
+        "the command approves through the request's allow-once option id"
+    );
 }

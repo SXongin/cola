@@ -557,7 +557,7 @@ async fn switch_reeswitch_line_carries_the_pending_status() {
         patterns: vec!["ls".into()],
         metadata: None,
         always: vec![],
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let (app, platform, _dir) = build_reeswitch_app(backend).await;
@@ -598,7 +598,7 @@ async fn switch_reeswitch_line_reports_a_pending_already_on_its_own_card() {
         patterns: vec!["ls".into()],
         metadata: None,
         always: vec![],
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     backend.given_sessions(vec![list_session("ses_own1", "本项目会话", "/work/cola", 500)]);
@@ -1399,7 +1399,7 @@ async fn switch_card_mapped_adopt_with_content_still_patches_compact() {
         patterns: vec!["ls".into()],
         metadata: None,
         always: vec![],
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let (app, platform) = build_app(cfg, backend).await;

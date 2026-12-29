@@ -569,8 +569,8 @@ pub(super) struct PendingPermission {
     /// Compact one-line form for the Interaction Receipt (ADR-0038).
     pub(super) target: String,
     pub(super) directory: String,
-    /// Whether the backend advertised a session-scoped Always reply.
-    pub(super) always_supported: bool,
+    /// The request's ordered Permission Options.
+    pub(super) options: Vec<crate::backend::types::PermissionOption>,
     /// The request's decision surface (issue #1094): a privileged approval
     /// renders without the auto-accept control, a host-only one without any
     /// approval control.
@@ -4729,13 +4729,11 @@ impl StreamAccumulator {
                     body: &p.body,
                 };
                 components += crate::feishu::card::permission::permission_block_components(
-                    content,
-                    p.always_supported,
-                    p.decision,
+                    content, &p.options, p.decision,
                 );
                 size += crate::feishu::card::permission::permission_block_estimate(
                     content,
-                    p.always_supported,
+                    &p.options,
                     p.decision,
                     p.summary_digest.is_some(),
                     &p.request_id,
@@ -4942,7 +4940,7 @@ impl StreamAccumulator {
                         &p.session_id,
                         &p.request_id,
                         &p.directory,
-                        p.always_supported,
+                        &p.options,
                         p.decision,
                         p.summary_digest,
                     ) {
@@ -8748,7 +8746,7 @@ mod tests {
             body: "bash".into(),
             target: "⚡ 执行 Shell 命令 `ls -la`".into(),
             directory: "/w".into(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
             summary_digest: None,
             asked_at: None,
@@ -8846,7 +8844,7 @@ mod tests {
             body: "rm -rf target".into(),
             target: "⚡ 执行 Shell 命令 `rm -rf target`".into(),
             directory: "/w".into(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
             summary_digest: None,
             asked_at: None,
@@ -9007,7 +9005,7 @@ mod tests {
             body: body.into(),
             target: target.into(),
             directory: "/w".into(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
             summary_digest: None,
             asked_at: None,
@@ -9400,7 +9398,7 @@ mod tests {
             body: "bash".into(),
             target: "⚡ 执行 Shell 命令 `ls -la`".into(),
             directory: "/w".into(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
             summary_digest: None,
             asked_at: None,
@@ -9582,7 +9580,7 @@ mod tests {
             body: String::new(),
             target: "⚡ ls".into(),
             directory: "/w".into(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
             summary_digest: None,
             asked_at: Some(1_000),

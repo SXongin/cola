@@ -33,7 +33,7 @@ async fn configured_default_marks_a_fresh_session_and_answers_permissions() {
         patterns: vec!["ls".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
@@ -98,7 +98,7 @@ async fn an_explicit_permission_surfaces_a_card_even_with_auto_accept_on() {
         patterns: vec!["https://example.com".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: false,
+        options: crate::backend::types::default_permission_options(false),
         decision: crate::backend::types::PermissionDecision::Explicit,
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
@@ -157,7 +157,7 @@ async fn auto_accept_answers_an_mcp_tool_call_permission() {
         patterns: vec!["codex-apps · write_record".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: false,
+        options: crate::backend::types::default_permission_options(false),
         decision: Default::default(),
     }]);
     let perm_calls = mock.reply_permission_calls.clone();
@@ -337,5 +337,138 @@ async fn adoption_keeps_the_sessions_own_state() {
     assert!(
         !entry.auto_accept,
         "adoption must not apply the create-time default"
+    );
+}
+
+/// `/autoaccept` answers an Ordinary request through its own allow-once
+/// option id, not the legacy `once` spelling.
+#[tokio::test]
+async fn auto_accept_answers_an_ordinary_request_via_its_allow_once_option() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(&dir.path().join("sessions.json"));
+    cfg.bridge.default_auto_accept = true;
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_custom_once".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec!["ls".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: vec![
+            PermissionOption {
+                option_id: "opt_allow_once".into(),
+                name: "Just this once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "opt_reject".into(),
+                name: "No".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ],
+        decision: crate::backend::types::PermissionDecision::Ordinary,
+    }]);
+    let perm_calls = mock.reply_permission_calls.clone();
+    let (app, _platform) = build_app(cfg, mock).await;
+
+    app.handle_message(incoming(
+        "msg_1".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "hi".into(),
+        None,
+    ))
+    .await;
+    tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.permission
+                .poll_interval_ms
+                .store(50, std::sync::atomic::Ordering::Relaxed);
+            let _ = app.permission.poll_loop(&app.flow_handles()).await;
+        }
+    });
+    wait_for_first_poll_pass(&app.permission.poll_passes, "the request sweep").await;
+
+    assert_eq!(
+        perm_calls.lock().await.clone(),
+        vec![("per_custom_once".to_string(), "opt_allow_once".to_string())],
+        "auto-accept picks the request's allow-once option id"
+    );
+}
+
+/// An Explicit request that carries an allow-once option is still never
+/// answered by `/autoaccept`: the privilege decision gates the flag before
+/// any option id is considered.
+#[tokio::test]
+async fn auto_accept_never_answers_an_explicit_request_even_with_an_allow_once_option() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(&dir.path().join("sessions.json"));
+    cfg.bridge.default_auto_accept = true;
+    let mut mock = MockBackend::new(realistic_parts());
+    mock.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_explicit_once".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("browser_auth".into()),
+        patterns: vec!["https://example.com".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: vec![
+            PermissionOption {
+                option_id: "opt_allow_once".into(),
+                name: "Sign in".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "opt_reject".into(),
+                name: "Cancel".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ],
+        decision: crate::backend::types::PermissionDecision::Explicit,
+    }]);
+    let perm_calls = mock.reply_permission_calls.clone();
+    let (app, platform) = build_app(cfg, mock).await;
+
+    app.handle_message(incoming(
+        "msg_1".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "hi".into(),
+        None,
+    ))
+    .await;
+    tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.permission
+                .poll_interval_ms
+                .store(50, std::sync::atomic::Ordering::Relaxed);
+            let _ = app.permission.poll_loop(&app.flow_handles()).await;
+        }
+    });
+    wait_for_first_poll_pass(&app.permission.poll_passes, "the request sweep").await;
+
+    assert!(
+        perm_calls.lock().await.is_empty(),
+        "an Explicit request is never auto-accepted, allow-once option or not"
+    );
+    let sent = platform.calls.lock().await.clone();
+    assert!(
+        sent.iter().any(|call| {
+            if let PlatformCall::SendCard { card, .. } = call {
+                card_text(card).contains("Sign in")
+            } else {
+                false
+            }
+        }),
+        "the Explicit request surfaces its card instead: {sent:?}"
     );
 }

@@ -556,7 +556,7 @@ mod tests {
                 patterns: vec!["ls".into()],
                 metadata: None,
                 always: Vec::new(),
-                always_supported: true,
+                options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
             },
             crate::backend::types::PermissionRequest {
@@ -566,7 +566,7 @@ mod tests {
                 patterns: vec![too_long],
                 metadata: None,
                 always: Vec::new(),
-                always_supported: true,
+                options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
             },
         ]);
@@ -757,7 +757,7 @@ mod tests {
                 patterns: vec!["ls".into()],
                 metadata: None,
                 always: vec![],
-                always_supported: true,
+                options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
             },
             PermissionRequest {
@@ -767,7 +767,7 @@ mod tests {
                 patterns: vec!["rm".into()],
                 metadata: None,
                 always: vec![],
-                always_supported: true,
+                options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
             },
         ]);

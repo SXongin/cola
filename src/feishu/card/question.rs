@@ -1662,11 +1662,15 @@ pub fn build_uncollectable_card(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::types::PermissionDecision;
+    use crate::backend::types::{PermissionDecision, PermissionOption};
     use crate::feishu::card::element::{self, ElementTag};
     use crate::feishu::card::permission::*;
     use crate::feishu::card::tool_render::json_escaped_len;
     use crate::feishu::card::vocab::PERMISSION_ASK;
+
+    fn permission_options(always: bool) -> Vec<PermissionOption> {
+        crate::backend::types::default_permission_options(always)
+    }
 
     /// #1094's gate finding: the fallback confirmation's Cancel must carry the
     /// surface decision, or its rebuild treats an Explicit request as Ordinary
@@ -1679,9 +1683,9 @@ mod tests {
             "/w",
             "summary",
             1,
-            "once",
+            &permission_options(true)[0],
             PermissionDecision::Explicit,
-            true,
+            &permission_options(true),
             FallbackLoss::NotDelivered,
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
@@ -3210,7 +3214,7 @@ mod tests {
                 body: "body",
             },
             "/w",
-            true,
+            &permission_options(true),
             PermissionDecision::Explicit,
             None,
         );
@@ -3241,7 +3245,7 @@ mod tests {
                 "diff": "--- /proj/src/main.rs\n+++ /proj/src/main.rs\n@@ -1 +1 @@\n-old line\n+new line\n",
             })),
             always: Vec::new(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
         let summary = crate::bridge::request::kind::permission_target(&request);
@@ -3254,7 +3258,7 @@ mod tests {
                 body: &body,
             },
             "/proj",
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             None,
         );
@@ -3320,7 +3324,7 @@ mod tests {
             patterns: vec!["/tmp/opencode/permission-demo.env".into()],
             metadata: None,
             always: Vec::new(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
         let summary = crate::bridge::request::kind::permission_target(&request);
@@ -3333,7 +3337,7 @@ mod tests {
                 body: &details,
             },
             "/proj",
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             None,
         );
@@ -3384,7 +3388,7 @@ mod tests {
             patterns: vec!["echo ".to_owned() + &"x".repeat(4_000)],
             metadata: None,
             always: Vec::new(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
         let delivery = crate::bridge::surfaces::CompanionDelivery {
@@ -3411,7 +3415,7 @@ mod tests {
                 body: &body,
             },
             "/proj",
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             Some(42),
         );
@@ -3463,7 +3467,7 @@ mod tests {
             patterns: vec![command],
             metadata: None,
             always: Vec::new(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
         let target = crate::bridge::request::kind::permission_target(&request);
@@ -3483,7 +3487,7 @@ mod tests {
             "per_long",
             "/proj",
             &summary,
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             42,
             FallbackLoss::NotDelivered,
@@ -3541,9 +3545,9 @@ mod tests {
             "/proj",
             &summary,
             42,
-            "once",
+            &permission_options(true)[0],
             PermissionDecision::Explicit,
-            true,
+            &permission_options(true),
             FallbackLoss::NotDelivered,
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
@@ -3576,9 +3580,9 @@ mod tests {
             "/proj",
             "summary",
             42,
-            "once",
+            &permission_options(true)[0],
             PermissionDecision::Explicit,
-            true,
+            &permission_options(true),
             FallbackLoss::NotDelivered,
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
@@ -3608,7 +3612,7 @@ mod tests {
                 body: "AI 想要执行 bash",
             },
             "/tmp/proj/lib",
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             None,
         );
@@ -3728,7 +3732,7 @@ mod tests {
                 body: "body",
             },
             "/root/workspace/dev/cola",
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             None,
         );
@@ -3756,7 +3760,7 @@ mod tests {
                 body: "body",
             },
             "/w",
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             None,
         );
@@ -3780,7 +3784,7 @@ mod tests {
                 body: "AI 想要申请额外权限",
             },
             "/tmp/proj/lib",
-            false,
+            &permission_options(false),
             PermissionDecision::Ordinary,
             None,
         );
@@ -3819,7 +3823,7 @@ mod tests {
                 body: &body,
             },
             "/tmp/proj",
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             None,
         );
@@ -3847,7 +3851,7 @@ mod tests {
             patterns: vec![command],
             metadata: None,
             always: Vec::new(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
 
@@ -3863,7 +3867,7 @@ mod tests {
                 body: &full_body,
             },
             "/tmp/proj",
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             None,
         );
@@ -3891,7 +3895,7 @@ mod tests {
                 body: &summary,
             },
             "/tmp/proj",
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             Some(summary_digest),
         );
@@ -3926,7 +3930,7 @@ mod tests {
                 body: &body,
             },
             "/tmp/proj",
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             None,
         );
@@ -3995,7 +3999,7 @@ mod tests {
                     body,
                 },
                 directory,
-                always,
+                &permission_options(always),
                 PermissionDecision::Ordinary,
                 digest,
             );
@@ -4006,7 +4010,7 @@ mod tests {
                     summary: "summary",
                     body,
                 },
-                always,
+                &permission_options(always),
                 PermissionDecision::Ordinary,
                 digest.is_some(),
                 "n:1",
@@ -4023,7 +4027,7 @@ mod tests {
                         summary: "summary",
                         body
                     },
-                    always,
+                    &permission_options(always),
                     PermissionDecision::Ordinary,
                 ),
                 elements.len(),
@@ -4042,7 +4046,7 @@ mod tests {
                 summary: "summary",
                 body: "body",
             },
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             false,
             "n:1",
@@ -4054,7 +4058,7 @@ mod tests {
                 summary: "summary",
                 body: "body",
             },
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             true,
             "n:1",
@@ -4064,7 +4068,7 @@ mod tests {
         let per_button = json_escaped_len("\"summary\":true,\"target_digest\":\"0123456789abcdef\",");
         assert_eq!(
             summary - plain,
-            permission_button_count(true, PermissionDecision::Ordinary) * per_button,
+            permission_button_count(&permission_options(true), PermissionDecision::Ordinary) * per_button,
             "every summary button charges the marker and digest"
         );
     }
@@ -4090,7 +4094,7 @@ mod tests {
                 body: &body,
             },
             "/d",
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             None,
         );
@@ -4101,7 +4105,7 @@ mod tests {
                 summary: "summary",
                 body: &body,
             },
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             false,
             "n:1",
@@ -4136,7 +4140,7 @@ mod tests {
                 summary: "summary",
                 body: &body,
             },
-            false,
+            &permission_options(false),
             PermissionDecision::Ordinary,
             false,
             "n:1",
@@ -4164,7 +4168,7 @@ mod tests {
         })
         .to_string()
         .len();
-        let buttons = permission_button_count(false, PermissionDecision::Ordinary);
+        let buttons = permission_button_count(&permission_options(false), PermissionDecision::Ordinary);
         assert!(
             estimate >= element + buttons * echoed,
             "estimate {estimate} under the fallback's {} bytes",
@@ -4182,7 +4186,7 @@ mod tests {
                 summary: "summary",
                 body: "body",
             },
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             false,
             "n:1",
@@ -4195,14 +4199,14 @@ mod tests {
                 summary: "summary",
                 body: "body",
             },
-            true,
+            &permission_options(true),
             PermissionDecision::Ordinary,
             false,
             "n:1",
             "ses",
             &directory,
         );
-        let buttons = permission_button_count(true, PermissionDecision::Ordinary);
+        let buttons = permission_button_count(&permission_options(true), PermissionDecision::Ordinary);
         assert_eq!(
             long - short,
             buttons * json_escaped_len(&directory).saturating_sub(2),
@@ -5085,5 +5089,113 @@ mod tests {
             "a one-question card has nothing to fold: {card}"
         );
         assert!(elements.iter().any(|e| e["tag"] == "form"));
+    }
+
+    /// A request carries the agent's ordered Permission Options: the card
+    /// renders every option's name verbatim, styles it by kind, and emits the
+    /// selected option id and kind in its callback.
+    #[test]
+    fn permission_card_renders_agent_options_with_kind_styling() {
+        use crate::backend::types::PermissionOptionKind;
+        let options = vec![
+            PermissionOption {
+                option_id: "opt_allow_once".into(),
+                name: "Just this once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "opt_allow_always".into(),
+                name: "Yes, and auto-accept all actions".into(),
+                kind: PermissionOptionKind::AllowAlways,
+            },
+            PermissionOption {
+                option_id: "opt_reject_once".into(),
+                name: "No".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+            PermissionOption {
+                option_id: "opt_reject_always".into(),
+                name: "No, and never ask again".into(),
+                kind: PermissionOptionKind::RejectAlways,
+            },
+        ];
+        let card = build_permission_card(
+            "ses_abc",
+            "per_123",
+            PermissionCardBody {
+                summary: "AI 想要执行 bash",
+                body: "AI 想要执行 bash",
+            },
+            "/tmp/proj/lib",
+            &options,
+            PermissionDecision::Ordinary,
+            None,
+        );
+        let buttons: Vec<_> = card["body"]["elements"]
+            .as_array()
+            .expect("body elements")
+            .iter()
+            .filter(|element| element["tag"] == "button")
+            .collect();
+        assert_eq!(buttons.len(), 5, "four options plus Auto-Accept: {card}");
+        let texts: Vec<&str> = buttons
+            .iter()
+            .map(|button| button["text"]["content"].as_str().expect("button text"))
+            .collect();
+        assert_eq!(
+            &texts[..4],
+            [
+                "Just this once",
+                "Yes, and auto-accept all actions",
+                "No",
+                "No, and never ask again",
+            ],
+            "the agent-supplied names render verbatim in request order"
+        );
+        let types: Vec<&str> = buttons
+            .iter()
+            .map(|button| button["type"].as_str().expect("button type"))
+            .collect();
+        assert_eq!(&types[..4], ["primary", "default", "danger", "danger"]);
+        let replies: Vec<&str> = buttons[..4]
+            .iter()
+            .map(|button| button["value"]["reply"].as_str().expect("option id"))
+            .collect();
+        assert_eq!(
+            replies,
+            [
+                "opt_allow_once",
+                "opt_allow_always",
+                "opt_reject_once",
+                "opt_reject_always",
+            ]
+        );
+        let kinds: Vec<&str> = buttons[..4]
+            .iter()
+            .map(|button| button["value"]["option_kind"].as_str().expect("option kind"))
+            .collect();
+        assert_eq!(
+            kinds,
+            ["allow_once", "allow_always", "reject_once", "reject_always"]
+        );
+        let colors: Vec<&str> = buttons[..4]
+            .iter()
+            .map(|button| button["value"]["perm_color"].as_str().expect("perm color"))
+            .collect();
+        assert_eq!(colors, ["green", "green", "red", "red"]);
+        assert!(
+            buttons[1]["value"]["perm_label"]
+                .as_str()
+                .is_some_and(|label| label.contains("Yes, and auto-accept all actions")),
+            "the custom label survives into the result callback: {card}"
+        );
+        assert!(
+            card["body"]["elements"]
+                .as_array()
+                .expect("body elements")
+                .iter()
+                .any(|element| element["content"] == ALWAYS_SCOPE_NOTE),
+            "an allow-always option keeps the scope note: {card}"
+        );
     }
 }

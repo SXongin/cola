@@ -136,7 +136,7 @@ impl Turn {
             body: crate::feishu::card::permission::strip_summary_head(&summary, &body).to_string(),
             target: crate::bridge::request::kind::permission_receipt_target(p, companion.as_ref()),
             directory: directory.to_string(),
-            always_supported: p.always_supported,
+            options: p.options.clone(),
             decision: p.decision,
             summary_digest: companion
                 .as_ref()
