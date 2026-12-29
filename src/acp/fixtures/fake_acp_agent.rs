@@ -16,6 +16,8 @@ fn main() {
     let mut stderr_line_bytes: Option<usize> = None;
     let mut stdout_line_bytes: Option<usize> = None;
     let mut stdout_line_method: Option<String> = None;
+    let mut malformed_lines: Option<usize> = None;
+    let mut malformed_line_bytes: Option<usize> = None;
     let mut initialize_frame_bytes: Option<usize> = None;
     let mut exit_before_initialize = false;
     let mut initialize_delay_ms = 0u64;
@@ -40,6 +42,12 @@ fn main() {
                 stdout_line_bytes = arguments.next().and_then(|value| value.parse().ok());
             }
             "--stdout-line-bytes-method" => stdout_line_method = arguments.next(),
+            "--malformed-lines" => {
+                malformed_lines = arguments.next().and_then(|value| value.parse().ok());
+            }
+            "--malformed-line-bytes" => {
+                malformed_line_bytes = arguments.next().and_then(|value| value.parse().ok());
+            }
             "--initialize-frame-bytes" => {
                 initialize_frame_bytes = arguments.next().and_then(|value| value.parse().ok());
             }
@@ -100,6 +108,25 @@ fn main() {
         let Some(id) = id_token(line) else {
             continue;
         };
+        if let Some(lines) = malformed_lines {
+            let bytes = malformed_line_bytes.unwrap_or(1024);
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..lines {
+                let mut remaining = bytes;
+                while remaining > 0 {
+                    let take = remaining.min(chunk.len());
+                    if stdout.write_all(&chunk[..take]).is_err() {
+                        return;
+                    }
+                    remaining -= take;
+                }
+                if stdout.write_all(b"\n").is_err() {
+                    return;
+                }
+            }
+            let _ = stdout.flush();
+            return;
+        }
         if let Some(bytes) = stdout_line_bytes.filter(|_| {
             stdout_line_method
                 .as_deref()
