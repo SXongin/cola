@@ -422,7 +422,6 @@ impl AcpSessionStore {
             reason: FinishReason::Error,
         }));
         message.error = Some(error);
-        session.status = SessionStatus::Idle;
         session.active_assistant = None;
         session.active_external_user = None;
         session.updated_ms = ts;
@@ -430,7 +429,7 @@ impl AcpSessionStore {
     }
 
     /// Release the timeout quarantine once the timed-out turn's pending request
-    /// settles or its process dies/restarts.
+    /// settles or its process dies/restarts, making the Session idle again.
     pub(crate) fn settle_timed_out_prompt(&self, session_id: &str, generation: u64, turn_id: u64) {
         let mut state = self.state.lock().expect("acp sessions");
         let Some(session) = state.sessions.get_mut(session_id) else {
@@ -444,6 +443,8 @@ impl AcpSessionStore {
             .is_some_and(|active| active.id == turn_id && active.timed_out)
         {
             session.active_turn = None;
+            session.status = SessionStatus::Idle;
+            session.updated_ms = session.next_time();
         }
     }
 

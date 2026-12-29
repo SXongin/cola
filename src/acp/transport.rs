@@ -496,26 +496,6 @@ impl AcpRequest {
             millis: timeout.as_millis(),
         }
     }
-
-    /// Await a response after a timeout with no further bound, used only to
-    /// wait for a timed-out Turn's late settlement or process death so its
-    /// quarantine can be released.
-    pub(crate) async fn finish(self) -> Result<Value> {
-        let AcpRequest {
-            shared,
-            method,
-            response,
-            _pending,
-        } = self;
-        match response.await {
-            Ok(result) => result,
-            Err(_) => Err(AcpError::ProcessExited {
-                command: shared.command.clone(),
-                method,
-                detail: shared.current_close_detail(),
-            }),
-        }
-    }
 }
 
 impl Drop for AcpProcess {
