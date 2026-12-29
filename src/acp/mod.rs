@@ -4,12 +4,14 @@
 
 pub(crate) mod client;
 mod error;
+mod session;
 mod transport;
 
 pub(crate) use client::{AcpClient, resolve_command};
 
 pub(crate) async fn boot_client(
     active: &crate::config::ActiveClient,
+    layout: &crate::state::StateLayout,
 ) -> anyhow::Result<(std::sync::Arc<dyn crate::backend::Backend>, String)> {
     let settings = match &active.settings {
         crate::config::ClientSettings::Acp(settings) => settings.clone(),
@@ -17,7 +19,8 @@ pub(crate) async fn boot_client(
             unreachable!("the arm selects acp settings")
         }
     };
-    let client = AcpClient::new(settings);
+    let authored = crate::codex::Authorship::open(layout.authored_turns(), &active.id)?;
+    let client = AcpClient::with_authorship(settings, authored);
     let never_busy = || false;
     let outcome = crate::backend::ServerLifecycle::ensure_attached(
         &client,

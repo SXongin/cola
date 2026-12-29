@@ -1871,7 +1871,7 @@ async fn main() -> anyhow::Result<()> {
             let url = attach_at_boot(&client, eager).await?;
             (Arc::new(client), url)
         }
-        config::ClientKind::Acp => acp::boot_client(&active).await?,
+        config::ClientKind::Acp => acp::boot_client(&active, &layout).await?,
     };
 
     tracing::info!(
