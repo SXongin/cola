@@ -6464,6 +6464,7 @@ async fn agent_option_ids_colliding_with_control_verbs_are_replied_as_options() 
         ("autoaccept", PermissionOptionKind::AllowOnce),
         ("confirm", PermissionOptionKind::RejectOnce),
         ("cancel_confirm", PermissionOptionKind::RejectOnce),
+        ("option_page", PermissionOptionKind::AllowOnce),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_config(&dir.path().join("sessions.json"));
@@ -7238,4 +7239,226 @@ async fn a_200_option_fallback_card_pages_within_budget_and_replies_last_option(
         &[("per_many_fallback".to_string(), "opt_199".to_string())],
         "the fallback last option replies with its exact id"
     );
+}
+
+/// Paging a fallback card after the pending target changed must keep the
+/// callback's original digest bound to the stored summary, so confirming the
+/// first-step allow triggers changed-target recovery instead of approving the
+/// unseen new target.
+#[tokio::test]
+async fn fallback_page_after_target_change_preserves_the_stale_digest() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let mut request = long_permission("per_long", "ses_test", 5_000);
+    let mut options: Vec<PermissionOption> = (0..12)
+        .map(|index| PermissionOption {
+            option_id: format!("opt_no_{index:02}"),
+            name: format!("Reject {index:02}"),
+            kind: PermissionOptionKind::RejectOnce,
+        })
+        .collect();
+    options.push(PermissionOption {
+        option_id: "opt_allow_last".into(),
+        name: "Allow on last page".into(),
+        kind: PermissionOptionKind::AllowOnce,
+    });
+    request.options = options;
+    let (app, platform, replies, pending, _dir) = fallback_app_with_pending(request).await;
+    let (message_id, card) = fallback_surface(&app, &platform, "per_long").await;
+    let digest = button_with_label(&card, "Reject 00")["target_digest"].clone();
+
+    // The server target changes before the user pages.
+    {
+        let mut pending = pending.lock().await;
+        pending[0].patterns = vec!["echo changed".into()];
+        pending[0].metadata = None;
+    }
+    let next = button_with_label(&card, "下一页 ▶");
+    let paged = app
+        .host_action_on_message(next, &message_id)
+        .await
+        .expect("the fallback page click returns a card")
+        .card
+        .expect("page 2 fallback card");
+    let allow = button_with_label(&paged, "Allow on last page");
+    assert_eq!(
+        allow["target_digest"], digest,
+        "paging preserves the dispatched callback digest with the stored summary"
+    );
+
+    let confirmation = app
+        .host_action_on_message(allow, &message_id)
+        .await
+        .expect("first step returns confirmation")
+        .card
+        .expect("confirmation card");
+    let confirm = button_with_label(&confirmation, "✅ 确认批准");
+    let result = app
+        .host_action_on_message(confirm, &message_id)
+        .await
+        .expect("confirmation returns result");
+    assert!(
+        replies.lock().await.is_empty(),
+        "the changed target is never approved from the stale summary"
+    );
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("目标已变化，请查看新的确认卡片"),
+        "the stale digest triggers changed-target recovery"
+    );
+    let rebuilt = result.card.expect("the rebuilt fallback card");
+    assert!(
+        card_text(&rebuilt).contains("目标已变化"),
+        "the rebuilt fallback names the changed target: {rebuilt}"
+    );
+}
+
+/// A page click whose pending read fails or whose request vanished leaves the
+/// card in place with a retry toast and never replies or claims the request;
+/// once the read recovers, paging works again.
+#[tokio::test]
+async fn page_click_keeps_the_card_when_pending_read_fails_or_request_vanishes() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let request = crate::backend::types::PermissionRequest {
+        request_id: "per_page_read".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec!["ls".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: (0..13)
+            .map(|index| PermissionOption {
+                option_id: format!("opt_{index:02}"),
+                name: format!("Option {index:02}"),
+                kind: PermissionOptionKind::RejectOnce,
+            })
+            .collect(),
+        decision: Default::default(),
+    };
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![request.clone()]);
+    let fail_list = Arc::clone(&backend.fail_list_permissions);
+    let pending = Arc::clone(&backend.permissions);
+    let replies = Arc::clone(&backend.reply_permission_calls);
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", "/work").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+    let message_id = app
+        .permission
+        .sent_cards
+        .lock()
+        .await
+        .get("per_page_read")
+        .expect("standalone card recorded")
+        .message_id
+        .clone();
+    let card = platform
+        .sent_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("standalone permission card");
+    let next = button_with_label(&card, "下一页 ▶");
+
+    fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = app
+        .host_action_on_message(next.clone(), &message_id)
+        .await
+        .expect("failed page read returns a result");
+    assert!(result.card.is_none(), "the card stays in place on a failed read");
+    assert_eq!(result.toast.as_deref(), Some("无法读取选项，请重试"));
+    assert!(replies.lock().await.is_empty(), "a page click never replies");
+
+    fail_list.store(false, std::sync::atomic::Ordering::SeqCst);
+    pending.lock().await.clear();
+    let result = app
+        .host_action_on_message(next.clone(), &message_id)
+        .await
+        .expect("vanished request returns a result");
+    assert!(
+        result.card.is_none(),
+        "a vanished request leaves the card in place"
+    );
+    assert_eq!(result.toast.as_deref(), Some("无法读取选项，请重试"));
+    assert!(
+        replies.lock().await.is_empty(),
+        "nothing replies for a vanished page"
+    );
+
+    pending.lock().await.push(request);
+    let result = app
+        .host_action_on_message(next, &message_id)
+        .await
+        .expect("recovered read returns the next page");
+    let page_two = result.card.expect("page 2 card");
+    assert!(
+        card_text(&page_two).contains("Option 12"),
+        "the pager still reaches the last page after recovery: {page_two}"
+    );
+}
+
+/// An old standalone ordinary card clicked for paging while the session also
+/// has a live streaming card must rebuild the page for the standalone card,
+/// not fail as if the request were an inline block that vanished.
+#[tokio::test]
+async fn standalone_page_click_falls_through_when_a_live_card_has_no_block() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let request = crate::backend::types::PermissionRequest {
+        request_id: "per_standalone_live".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec!["ls".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: (0..13)
+            .map(|index| PermissionOption {
+                option_id: format!("opt_{index:02}"),
+                name: format!("Option {index:02}"),
+                kind: PermissionOptionKind::RejectOnce,
+            })
+            .collect(),
+        decision: Default::default(),
+    };
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![request]);
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", "/work").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+    let message_id = app
+        .permission
+        .sent_cards
+        .lock()
+        .await
+        .get("per_standalone_live")
+        .expect("standalone card recorded")
+        .message_id
+        .clone();
+    let card = platform
+        .sent_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("standalone permission card");
+    // A new streaming card appears while the standalone card stays clickable.
+    seed_live_card(&app, "ses_test", "om_live").await;
+
+    let next = button_with_label(&card, "下一页 ▶");
+    let result = app
+        .host_action_on_message(next, &message_id)
+        .await
+        .expect("the standalone page click returns a result");
+    let page_two = result.card.expect("the standalone card rebuilds page 2");
+    assert!(
+        card_text(&page_two).contains("Option 12"),
+        "the standalone page click rebuilds its page: {page_two}"
+    );
+    assert_eq!(result.toast.as_deref(), Some("已切到第 2 页选项"));
 }
