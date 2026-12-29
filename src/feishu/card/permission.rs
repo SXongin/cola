@@ -13,6 +13,8 @@ use crate::backend::types::{
     options_offer_allow_once, options_offer_always, select_reject_option_id,
 };
 
+use super::budget::PERMISSION_OPTION_NAME;
+use super::clip;
 use super::element::CardElement;
 use super::sanitize::CardMarkdown;
 use super::shell::{card_shell, markdown_text_chunks};
@@ -144,16 +146,22 @@ fn option_color(kind: PermissionOptionKind) -> &'static str {
     if kind.is_allow() { "green" } else { "red" }
 }
 
+/// The clipped display form of an agent-supplied option name. The exact
+/// option id stays untouched for replies; only display text is budgeted.
+fn option_display_name(option: &PermissionOption) -> String {
+    clip::clip(&option.name).cut(PERMISSION_OPTION_NAME)
+}
+
 /// The completed label a clicked option shows on its result card. Legacy
 /// fixed option ids keep the established copy; a new client's option keeps the
-/// agent-supplied name, styled by kind.
+/// clipped agent-supplied name, styled by kind.
 fn option_result_label(option: &PermissionOption) -> String {
     match (option.option_id.as_str(), option.kind) {
         ("once", PermissionOptionKind::AllowOnce) => "✅ 已允许一次".to_string(),
         ("always", PermissionOptionKind::AllowAlways) => "✅ 已始终允许".to_string(),
         ("reject", PermissionOptionKind::RejectOnce) => "🚫 已拒绝".to_string(),
-        _ if option.kind.is_allow() => format!("✅ {}", option.name),
-        _ => format!("🚫 {}", option.name),
+        _ if option.kind.is_allow() => format!("✅ {}", option_display_name(option)),
+        _ => format!("🚫 {}", option_display_name(option)),
     }
 }
 
@@ -177,7 +185,7 @@ fn permission_control_elements(
         let kind = option.kind;
         elements.push(json!({
             "tag": "button",
-            "text": { "tag": "plain_text", "content": option.name },
+            "text": { "tag": "plain_text", "content": option_display_name(option) },
             "type": option_button_type(kind),
             "value": value(
                 &option.option_id,
@@ -503,7 +511,7 @@ fn fallback_permission_buttons(
                 if first_step {
                     value["perm_control"] = json!("confirm");
                     value["decision"] = json!(option.option_id);
-                    value["option_name"] = json!(option.name);
+                    value["option_name"] = json!(option_display_name(option));
                     if custom_options {
                         value["custom_options"] = json!(true);
                     }
@@ -844,7 +852,10 @@ pub(crate) fn permission_block_estimate_at_page(
         .unwrap_or(&[])
         .iter()
         .map(|option| {
-            json_escaped_len(&option.name)
+            // The clipped display name appears in the button text, the result
+            // label, and (on a first-step allow control) option_name; charge
+            // three copies so the estimate stays conservative.
+            3 * json_escaped_len(&option_display_name(option))
                 + json_escaped_len(&option.option_id)
                 + std::mem::size_of::<PermissionOptionKind>()
                 + 96

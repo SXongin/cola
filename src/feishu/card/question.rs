@@ -5337,11 +5337,11 @@ mod tests {
             crate::feishu::card::session::card_components(&card) <= crate::feishu::card::MAX_CARD_COMPONENTS,
             "fallback card crosses the component budget"
         );
-        let first = button_with_label(&card, &options[0].name);
+        let first = button_with_label(&card, &clipped_option_label(&options[0].name));
         assert_eq!(first["reply"], "confirm");
         assert_eq!(first["decision"], options[0].option_id);
         assert_eq!(first["perm_control"], "confirm");
-        assert_eq!(first["option_name"], options[0].name);
+        assert_eq!(first["option_name"], clipped_option_label(&options[0].name));
         let next = button_with_label(&card, "下一页 ▶");
         assert_eq!(next["perm_control"], "option_page");
         assert_eq!(next["option_page"], 1);
@@ -5361,7 +5361,7 @@ mod tests {
             FallbackLoss::NotDelivered,
             2,
         );
-        let last = button_with_label(&last_page, &options[24].name);
+        let last = button_with_label(&last_page, &clipped_option_label(&options[24].name));
         assert_eq!(last["option_id"], options[24].option_id);
         assert!(
             last_page.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
@@ -5426,7 +5426,7 @@ mod tests {
             None,
             last_page_index,
         );
-        let button = button_with_label(&last, &options[199].name);
+        let button = button_with_label(&last, &clipped_option_label(&options[199].name));
         assert_eq!(button["option_id"], "opt_199");
         assert!(
             last.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
@@ -5471,5 +5471,156 @@ mod tests {
         let cancel = button_with_label(&card, "取消");
         assert_eq!(cancel["perm_control"], "cancel_confirm");
         assert_eq!(cancel["custom_options"], true);
+    }
+
+    /// A very long agent-supplied option name is clipped through the shared
+    /// budget on the ordinary, fallback and confirmation cards: each surface
+    /// stays inside the card limits, carries the ellipsis marker, and keeps
+    /// the exact option id for the reply.
+    #[test]
+    fn very_long_permission_option_names_are_clipped_on_all_card_surfaces() {
+        use crate::backend::types::PermissionOptionKind;
+        for name in ["a".repeat(13_000), "长".repeat(13_000)] {
+            let option = PermissionOption {
+                option_id: "opt_very_long".into(),
+                name: name.clone(),
+                kind: PermissionOptionKind::AllowOnce,
+            };
+            let options = vec![option.clone()];
+            let ordinary = build_permission_card(
+                "ses",
+                "per",
+                PermissionCardBody {
+                    summary: "summary",
+                    body: "body",
+                },
+                "/w",
+                &options,
+                PermissionDecision::Ordinary,
+                None,
+            );
+            let ordinary_json = ordinary.to_string();
+            assert!(ordinary_json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS);
+            assert!(
+                crate::feishu::card::session::card_components(&ordinary)
+                    <= crate::feishu::card::MAX_CARD_COMPONENTS
+            );
+            assert!(!ordinary_json.contains(&name), "raw name never reaches the card");
+            let button = button_with_label(&ordinary, &clipped_option_label(&name));
+            assert_eq!(button["option_id"], "opt_very_long");
+            assert!(button["perm_label"].as_str().unwrap().contains('…'));
+
+            let fallback = build_fallback_permission_card(
+                "ses",
+                "per",
+                "/w",
+                "summary",
+                &options,
+                PermissionDecision::Ordinary,
+                42,
+                FallbackLoss::NotDelivered,
+            );
+            let fallback_json = fallback.to_string();
+            assert!(fallback_json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS);
+            assert!(!fallback_json.contains(&name));
+            let first = button_with_label(&fallback, &clipped_option_label(&name));
+            assert_eq!(first["decision"], "opt_very_long");
+            assert_eq!(first["option_name"], clipped_option_label(&name));
+            assert!(first["perm_label"].as_str().unwrap().contains('…'));
+
+            let confirm = build_fallback_permission_confirm_card(
+                "ses",
+                "per",
+                "/w",
+                "summary",
+                42,
+                &option,
+                PermissionDecision::Ordinary,
+                true,
+                true,
+                FallbackLoss::NotDelivered,
+            );
+            let confirm_json = confirm.to_string();
+            assert!(confirm_json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS);
+            assert!(!confirm_json.contains(&name));
+            let confirm_button = button_with_label(&confirm, "✅ 确认批准");
+            assert_eq!(confirm_button["reply"], "opt_very_long");
+            assert!(confirm_button["perm_label"].as_str().unwrap().contains('…'));
+        }
+    }
+
+    fn clipped_option_label(name: &str) -> String {
+        crate::feishu::card::clip::clip(name).cut(crate::feishu::card::budget::PERMISSION_OPTION_NAME)
+    }
+
+    /// A full 12-option page whose every name is 13,000 CJK characters still
+    /// fits the ordinary, fallback and confirmation card ceilings; every label
+    /// is clipped and every option id is preserved.
+    #[test]
+    fn a_full_page_of_very_long_names_stays_within_card_budgets() {
+        use crate::backend::types::PermissionOptionKind;
+        let options: Vec<PermissionOption> = (0..12)
+            .map(|index| PermissionOption {
+                option_id: format!("opt_{index:02}"),
+                name: format!("Option {index:02} {}", "长".repeat(12_990)),
+                kind: if index == 0 {
+                    PermissionOptionKind::AllowOnce
+                } else {
+                    PermissionOptionKind::RejectOnce
+                },
+            })
+            .collect();
+        let ordinary = build_permission_card(
+            "ses",
+            "per_page_long",
+            PermissionCardBody {
+                summary: "summary",
+                body: "body",
+            },
+            "/w",
+            &options,
+            PermissionDecision::Ordinary,
+            None,
+        );
+        assert!(ordinary.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS);
+        assert!(
+            crate::feishu::card::session::card_components(&ordinary)
+                <= crate::feishu::card::MAX_CARD_COMPONENTS
+        );
+        let fallback = build_fallback_permission_card(
+            "ses",
+            "per_page_long",
+            "/w",
+            "summary",
+            &options,
+            PermissionDecision::Ordinary,
+            42,
+            FallbackLoss::NotDelivered,
+        );
+        assert!(fallback.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS);
+        assert!(
+            crate::feishu::card::session::card_components(&fallback)
+                <= crate::feishu::card::MAX_CARD_COMPONENTS
+        );
+        for option in &options {
+            let button = button_with_label(&ordinary, &clipped_option_label(&option.name));
+            assert_eq!(button["option_id"], option.option_id);
+        }
+        let confirm = build_fallback_permission_confirm_card(
+            "ses",
+            "per_page_long",
+            "/w",
+            "summary",
+            42,
+            &options[0],
+            PermissionDecision::Ordinary,
+            true,
+            true,
+            FallbackLoss::NotDelivered,
+        );
+        assert!(confirm.to_string().len() <= crate::feishu::card::MAX_CARD_JSON_CHARS);
+        let confirm_button = button_with_label(&confirm, "✅ 确认批准");
+        assert_eq!(confirm_button["reply"], "opt_00");
+        assert!(confirm_button["perm_label"].as_str().unwrap().contains('…'));
     }
 }
