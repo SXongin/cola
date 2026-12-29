@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use crate::acp::client::AcpClient;
 use crate::backend::types::{CreateSessionInput, Location, SessionStatus};
 use crate::backend::{
-    Backend, FinishReason, MessageErrorKind, MessageRole, Part, SessionTranscript, TurnSettle,
+    Backend, FinishReason, MessageErrorKind, MessageRole, Part, RestartOutcome, ServerLifecycle,
+    SessionTranscript, TurnSettle,
 };
 use crate::codex::Authorship;
 
@@ -461,25 +462,36 @@ async fn agent_error_response_surfaces_as_a_turn_failure() {
 }
 
 #[tokio::test]
-async fn dead_process_mid_prompt_records_failure_and_next_session_respawns() {
+async fn dead_process_mid_prompt_fails_reads_and_next_session_respawns() {
     let fake = FakeAcpAgent::new();
     let args = vec!["--die-on-method".to_string(), "session/prompt".to_string()];
     let client = AcpClient::new(config_with_args(&fake, &args));
     let directory = fake.dir().to_string_lossy().into_owned();
     let session_id = create_session(&client, &directory).await;
+    let process = super::process_of(&client).await;
     prompt(&client, &session_id, "问题", "msg_cola_dead").await;
-    wait_idle(&client, &session_id).await;
+    wait_until("agent process dead", || async {
+        (!process.is_alive().await).then_some(())
+    })
+    .await;
 
     assert_eq!(fake.starts().len(), 1);
     let first_pid = fake.starts()[0]["pid"].as_u64().expect("pid");
-    let transcript = client.transcript(&session_id).await.expect("transcript");
-    let assistant = transcript.messages.last().expect("assistant message");
-    let error = assistant.error.as_ref().expect("process death fails the turn");
-    assert!(!error.kind.is_aborted(), "a dead process is a failure");
+    let transcript_error = client
+        .transcript(&session_id)
+        .await
+        .expect_err("a dead-process session must not return stale transcript");
     assert!(
-        error.message.contains("ACP agent"),
-        "the failure names the ACP agent: {}",
-        error.message
+        transcript_error.to_string().contains("lost") && transcript_error.to_string().contains("session"),
+        "{transcript_error}"
+    );
+    let status_error = client
+        .session_status(&session_id, None)
+        .await
+        .expect_err("a dead-process session must not return stale status");
+    assert!(
+        status_error.to_string().contains("lost") && status_error.to_string().contains("session"),
+        "{status_error}"
     );
 
     let next_session = create_session(&client, &directory).await;
@@ -490,6 +502,20 @@ async fn dead_process_mid_prompt_records_failure_and_next_session_respawns() {
     let starts = fake.starts();
     assert_eq!(starts.len(), 2, "the next operation respawns one process");
     assert_ne!(starts[1]["pid"].as_u64(), Some(first_pid));
+    assert_eq!(
+        client.session_status(&next_session, None).await.expect("status"),
+        Some(SessionStatus::Idle),
+        "the fresh session reads normally"
+    );
+    assert!(
+        client
+            .transcript(&next_session)
+            .await
+            .expect("transcript")
+            .messages
+            .is_empty(),
+        "the fresh session has a clean transcript"
+    );
 
     let stale = client
         .prompt(
@@ -504,13 +530,126 @@ async fn dead_process_mid_prompt_records_failure_and_next_session_respawns() {
         )
         .await
         .expect_err("a session from the dead process fails visibly");
-    assert!(stale.to_string().contains("restarted"), "{stale}");
-    // Reads stay safe after the process replacement.
-    let _ = client.transcript(&session_id).await.expect("transcript read");
-    let _ = client
+    assert!(stale.to_string().contains("lost"), "{stale}");
+    let stale_transcript = client
+        .transcript(&session_id)
+        .await
+        .expect_err("the old generation stays lost after respawn");
+    assert!(
+        stale_transcript.to_string().contains("lost"),
+        "{stale_transcript}"
+    );
+    let stale_status = client
         .session_status(&session_id, None)
         .await
-        .expect("status read");
+        .expect_err("the old generation stays lost after respawn");
+    assert!(stale_status.to_string().contains("lost"), "{stale_status}");
+}
+
+#[tokio::test]
+async fn idle_process_restart_invalidates_session_reads_until_new_session() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    assert_eq!(
+        client.session_status(&session_id, None).await.expect("status"),
+        Some(SessionStatus::Idle)
+    );
+    assert!(
+        client
+            .transcript(&session_id)
+            .await
+            .expect("transcript")
+            .messages
+            .is_empty()
+    );
+
+    assert_eq!(
+        client.restart_server().await.expect("restart"),
+        RestartOutcome::Restarted
+    );
+    assert_eq!(fake.starts().len(), 2, "restart spawns one replacement");
+    let transcript_error = client
+        .transcript(&session_id)
+        .await
+        .expect_err("the restarted process lost the session");
+    assert!(
+        transcript_error.to_string().contains("restarted") && transcript_error.to_string().contains("lost"),
+        "{transcript_error}"
+    );
+    let status_error = client
+        .session_status(&session_id, None)
+        .await
+        .expect_err("the restarted process lost the session");
+    assert!(
+        status_error.to_string().contains("restarted") && status_error.to_string().contains("lost"),
+        "{status_error}"
+    );
+
+    let fresh = create_session(&client, &directory).await;
+    assert_ne!(fresh, session_id);
+    assert_eq!(
+        client.session_status(&fresh, None).await.expect("fresh status"),
+        Some(SessionStatus::Idle)
+    );
+    assert!(
+        client
+            .transcript(&fresh)
+            .await
+            .expect("fresh transcript")
+            .messages
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn idle_process_death_fails_session_reads_before_respawn() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    let process = super::process_of(&client).await;
+    let pid = fake.starts()[0]["pid"].as_u64().expect("pid") as i32;
+    crate::process::terminate(pid).expect("terminate fake agent");
+    wait_until("agent process dead", || async {
+        (!process.is_alive().await).then_some(())
+    })
+    .await;
+    assert_eq!(fake.starts().len(), 1, "reads did not respawn the process");
+
+    let transcript_error = client
+        .transcript(&session_id)
+        .await
+        .expect_err("a dead idle process loses its session");
+    assert!(
+        transcript_error.to_string().contains("lost") && transcript_error.to_string().contains("exited"),
+        "{transcript_error}"
+    );
+    let status_error = client
+        .session_status(&session_id, None)
+        .await
+        .expect_err("a dead idle process loses its session");
+    assert!(
+        status_error.to_string().contains("lost") && status_error.to_string().contains("exited"),
+        "{status_error}"
+    );
+
+    let fresh = create_session(&client, &directory).await;
+    assert_eq!(fake.starts().len(), 2, "the next operation respawns one process");
+    assert_ne!(fresh, session_id);
+    assert_eq!(
+        client.session_status(&fresh, None).await.expect("fresh status"),
+        Some(SessionStatus::Idle)
+    );
+    assert!(
+        client
+            .transcript(&fresh)
+            .await
+            .expect("fresh transcript")
+            .messages
+            .is_empty()
+    );
 }
 
 #[tokio::test]

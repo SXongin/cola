@@ -253,6 +253,27 @@ impl AcpClient {
         }
     }
 
+    /// Verify a known Session still belongs to the attached, alive ACP agent
+    /// process before a read returns cached transcript/status. A lost
+    /// generation or dead process fails visibly; unknown sessions stay
+    /// `SessionNotFound` (see the module header's staged-restore note).
+    async fn check_live_session(&self, session_id: &str) -> BridgeResult<()> {
+        let Some(generation) = self.sessions.generation(session_id) else {
+            return Err(BridgeError::SessionNotFound(session_id.to_string()));
+        };
+        let slot = self.attached.lock().await;
+        let Some(attached) = slot.as_ref() else {
+            return Err(lost_session_error(session_id, "is not running"));
+        };
+        if attached.generation != generation {
+            return Err(lost_session_error(session_id, "process restarted"));
+        }
+        if !attached.process.is_alive().await {
+            return Err(lost_session_error(session_id, "process exited"));
+        }
+        Ok(())
+    }
+
     /// Ensure the shared agent process is attached and alive, spawning a fresh
     /// one on demand (ADR-0147 decision 3), and return it with its generation.
     async fn attached_for_operation(&self) -> BridgeResult<(Arc<AcpProcess>, u64)> {
@@ -656,6 +677,13 @@ fn unsupported(detail: &str) -> BridgeError {
     }
 }
 
+fn lost_session_error(session_id: &str, cause: &str) -> BridgeError {
+    BridgeError::Client {
+        client: "acp",
+        detail: format!("ACP agent {cause}; session `{session_id}` was lost and must be started again"),
+    }
+}
+
 #[async_trait]
 impl Backend for AcpClient {
     fn capabilities(&self) -> AgentCapabilities {
@@ -762,9 +790,8 @@ impl Backend for AcpClient {
             return Err(unsupported("ACP prompt skills are not available yet"));
         }
         if !self.sessions.contains(session_id) {
-            // Staged restore (ADR-0147 Update 2026-12-29, ticket #1590):
-            // #1591 owns resume/load; #1590 must fail visibly, never report an
-            // unknown mapped Session as an empty success.
+            // Staged restore: #1591 owns resume/load; #1590 refuses an unknown
+            // Session before spawning a replacement process.
             return Err(BridgeError::SessionNotFound(session_id.to_string()));
         }
         let (process, generation) = self.attached_for_operation().await?;
@@ -853,6 +880,7 @@ impl Backend for AcpClient {
     }
 
     async fn transcript(&self, session_id: &str) -> BridgeResult<SessionTranscript> {
+        self.check_live_session(session_id).await?;
         self.sessions
             .transcript(session_id)
             .ok_or_else(|| BridgeError::SessionNotFound(session_id.to_string()))
@@ -873,6 +901,7 @@ impl Backend for AcpClient {
         session_id: &str,
         _directory: Option<&str>,
     ) -> BridgeResult<Option<SessionStatus>> {
+        self.check_live_session(session_id).await?;
         Ok(Some(self.sessions.status(session_id).ok_or_else(|| {
             BridgeError::SessionNotFound(session_id.to_string())
         })?))

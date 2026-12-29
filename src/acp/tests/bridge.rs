@@ -7,8 +7,8 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::acp::client::AcpClient;
-use crate::backend::Backend;
 use crate::backend::types::{CreateSessionInput, Location};
+use crate::backend::{Backend, RestartOutcome, ServerLifecycle};
 use crate::bridge::handler::App;
 use crate::bridge::test_support::{
     RecordingPlatform, card_header, card_text, final_card, incoming, seed_session, send_command, test_config,
@@ -21,7 +21,7 @@ use super::agent::{FakeAcpAgent, config_with_args, update};
 
 struct AcpBridgeFixture {
     fake: FakeAcpAgent,
-    _client: Arc<AcpClient>,
+    client: Arc<AcpClient>,
     app: Arc<App>,
     platform: Arc<RecordingPlatform>,
     session_id: String,
@@ -74,7 +74,7 @@ async fn acp_bridge_app(args: &[String]) -> AcpBridgeFixture {
     seed_session(&app, &session_id, &project).await;
     AcpBridgeFixture {
         fake,
-        _client: client,
+        client,
         app,
         platform,
         session_id,
@@ -252,6 +252,36 @@ async fn agent_error_response_surfaces_as_turn_failure_card() {
         body.contains("upstream model unavailable"),
         "the agent error reaches the card: {body}"
     );
+    assert_eq!(
+        crate::bridge::turn::Turn::card_state(&fixture.app.cards_handle(), &fixture.session_id).await,
+        Some(CardState::Error)
+    );
+}
+
+#[tokio::test]
+async fn restarted_agent_process_lost_generation_renders_failure_card() {
+    let fixture = acp_bridge_app(&[]).await;
+    assert_eq!(
+        fixture.client.restart_server().await.expect("restart"),
+        RestartOutcome::Restarted
+    );
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "继续旧会话".into(),
+            None,
+        ))
+        .await;
+
+    wait_for_card_header(&fixture.platform, "出错").await;
+    let card = final_card(&fixture.platform).await;
+    assert_eq!(card_header(&card), "❌ 出错");
+    let body = card_text(&card);
+    assert!(body.contains("lost"), "the card names the lost session: {body}");
     assert_eq!(
         crate::bridge::turn::Turn::card_state(&fixture.app.cards_handle(), &fixture.session_id).await,
         Some(CardState::Error)
