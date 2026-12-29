@@ -902,6 +902,25 @@ impl ClientEntry {
         Ok(AcpConfig { command, args, env })
     }
 
+    /// Mask every string value in an ACP `env` table for `config show`,
+    /// keeping the variable names visible.
+    fn mask_acp_env(&mut self) {
+        let Some(env) = self.raw_acp.get_mut("env") else {
+            return;
+        };
+        let toml::Value::Table(table) = env else {
+            let rendered = env.to_string();
+            *env = toml::Value::String(mask_secret(&rendered));
+            return;
+        };
+        for (_, value) in table.iter_mut() {
+            *value = match &*value {
+                toml::Value::String(secret) => toml::Value::String(mask_secret(secret)),
+                other => toml::Value::String(mask_secret(&other.to_string())),
+            };
+        }
+    }
+
     /// The configured ACP command line for preflight's configured-client row,
     /// without validating the rest of the table.
     pub(crate) fn acp_endpoint_hint(&self) -> String {
@@ -1370,11 +1389,15 @@ pub fn run(action: ConfigAction, explicit: Option<&str>) -> anyhow::Result<()> {
     }
 }
 
-/// The effective config as TOML with the Feishu app secret masked — what
-/// `cola config show` prints. The secret never leaves this function.
+/// The effective config as TOML with the Feishu app secret and every ACP
+/// client `env` value masked — what `cola config show` prints. Secrets never
+/// leave this function.
 pub fn masked_config_toml(cfg: &Config) -> anyhow::Result<String> {
     let mut masked = cfg.clone();
     masked.feishu.app_secret = mask_secret(&masked.feishu.app_secret);
+    for client in masked.clients.values_mut() {
+        client.mask_acp_env();
+    }
     Ok(toml::to_string_pretty(&masked)?)
 }
 
@@ -2861,10 +2884,14 @@ mod tests {
     }
 
     #[test]
-    fn config_show_keeps_acp_launch_options_flat_and_visible() {
-        let cfg: Config = toml::from_str(&acp_minimal(
-            "ada",
-            "command = \"/bin/acp\"\nargs = [\"--stdio\"]\n\n[clients.ada.env]\nKEY = \"value\"\n",
+    fn config_show_masks_acp_env_values_and_keeps_launch_options_visible() {
+        let cfg: Config = toml::from_str(&format!(
+            "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"acp\"\n\
+             command = \"/bin/acp\"\nargs = [\"--stdio\"]\n\n[clients.ada.env]\n\
+             OPENAI_API_KEY = \"sk-active-secret-token\"\n\n[clients.bob]\nkind = \"acp\"\n\
+             command = \"/bin/other-acp\"\n\n[clients.bob.env]\n\
+             ANTHROPIC_API_KEY = \"sk-inactive-secret-token\"\n",
+            minimal()
         ))
         .unwrap();
         let dumped = masked_config_toml(&cfg).unwrap();
@@ -2872,13 +2899,50 @@ mod tests {
             "kind = \"acp\"",
             "command = \"/bin/acp\"",
             "args = [\"--stdio\"]",
-            "KEY = \"value\"",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
         ] {
             assert!(
                 dumped.contains(expected),
                 "config show must print {expected}: {dumped}"
             );
         }
+        for secret in ["sk-active-secret-token", "sk-inactive-secret-token"] {
+            assert!(!dumped.contains(secret), "secret leaked: {dumped}");
+        }
         assert!(!dumped.contains("[clients.ada.acp]"), "{dumped}");
+
+        let parsed: toml::Value = toml::from_str(&dumped).expect("masked config stays valid TOML");
+        assert_eq!(
+            parsed["clients"]["ada"]["env"]["OPENAI_API_KEY"].as_str(),
+            Some(mask_secret("sk-active-secret-token").as_str())
+        );
+        assert_eq!(
+            parsed["clients"]["bob"]["env"]["ANTHROPIC_API_KEY"].as_str(),
+            Some(mask_secret("sk-inactive-secret-token").as_str())
+        );
+        assert_eq!(parsed["clients"]["ada"]["command"].as_str(), Some("/bin/acp"));
+        // Masking is display-only: the live config retains the real values.
+        assert_eq!(
+            cfg.clients["ada"].acp_settings("ada").unwrap().env["OPENAI_API_KEY"],
+            "sk-active-secret-token"
+        );
+        assert_eq!(
+            cfg.clients["bob"].acp_settings("bob").unwrap().env["ANTHROPIC_API_KEY"],
+            "sk-inactive-secret-token"
+        );
+    }
+    #[test]
+    fn config_show_masks_malformed_acp_env_values_without_leaking() {
+        for table in [
+            "command = \"acp\"\nenv = \"raw-env-secret\"\n",
+            "command = \"acp\"\n\n[clients.ada.env]\nKEY = [\"entry-secret\"]\n",
+        ] {
+            let cfg: Config = toml::from_str(&acp_minimal("ada", table)).unwrap();
+            let dumped = masked_config_toml(&cfg).unwrap();
+            assert!(!dumped.contains("raw-env-secret"), "{dumped}");
+            assert!(!dumped.contains("entry-secret"), "{dumped}");
+            toml::from_str::<toml::Value>(&dumped).expect("masked config stays valid TOML");
+        }
     }
 }
