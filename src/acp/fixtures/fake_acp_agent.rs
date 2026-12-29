@@ -15,6 +15,7 @@ fn main() {
     let mut stderr_text = None;
     let mut exit_before_initialize = false;
     let mut initialize_delay_ms = 0u64;
+    let mut ignore_stdin_eof = false;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -32,6 +33,7 @@ fn main() {
             "--initialize-delay-ms" => {
                 initialize_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
+            "--ignore-stdin-eof" => ignore_stdin_eof = true,
             _ => {}
         }
     }
@@ -90,6 +92,11 @@ fn main() {
         };
         if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
             break;
+        }
+    }
+    if ignore_stdin_eof {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
         }
     }
 }
