@@ -378,17 +378,17 @@ jobs:
         run: bash .github/scripts/check-live-codex-cleanup.sh tier-2
 
   test:
-    # Non-Linux platform tests run only on the `release/*` PR that carries the
-    # release bump (ADR-0134, superseding ADR-0099). Ordinary PRs, docs-only
-    # PRs, drafts and `main` pushes still dispatch both matrix legs under their
-    # required names so the `main: CI` ruleset is unchanged, but `runs-on`
-    # selects ubuntu and every step skips: no macOS/Windows runner is acquired.
+    # The three-platform workspace test matrix runs only on the non-draft
+    # `release/*` PR that carries the release bump (ADR-0134, ADR-0148,
+    # superseding ADR-0099). Ordinary PRs, docs-only PRs, drafts and `main`
+    # pushes still dispatch every matrix leg, but `runs-on` selects ubuntu and
+    # every step skips: no runner is acquired for the skipped legs.
     #
-    # The release PR cannot merge while either platform leg is red
-    # (`main: CI` has no bypass), and `cargo xtask release` tags only after the
-    # merge, so a failing platform test blocks the tag. This release PR is the
-    # single cross-platform test gate: `release.yml` verifies these checks
-    # passed for the merged release PR instead of repeating the matrix.
+    # The release PR cannot merge while any leg is red (`main: CI` has no
+    # bypass), and `cargo xtask release` tags only after the merge, so a
+    # failing platform test blocks the tag. This release PR is the single
+    # cross-platform test gate: `release.yml` verifies these checks passed for
+    # the merged release PR instead of repeating the matrix.
     #
     # Bounded on purpose: `cargo test` has no per-test timeout, so one wedged
     # test (a deadlock, a runner that stops making progress) hangs the job
@@ -409,7 +409,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft != true && startsWith(github.head_ref || '', 'release/')) && matrix.os || 'ubuntu-latest' }}
     steps:
       - if: >-

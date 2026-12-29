@@ -33,6 +33,8 @@ jobs:
       contents: read
       pull-requests: read
       checks: read
+      actions: read
+      statuses: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,9 +54,9 @@ jobs:
             echo "Cargo.toml version ($manifest) does not match tag ($GITHUB_REF_NAME)" >&2
             exit 1
           fi
-      # The release PR is the single cross-platform gate (ADR-0134); the tag
+      # The release PR is the single cross-platform gate (ADR-0148); the tag
       # workflow verifies that gate passed for the merged PR instead of paying
-      # for the same test matrix a second time (ADR-0033 amendment 2026-12-29).
+      # for the same test matrix a second time.
       - name: Verify merged release PR gate passed
         shell: bash
         env:
@@ -64,13 +66,23 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          pr="$(gh api "repos/$GH_REPO/commits/$SHA/pulls" \
-            --jq "map(select(.merged_at != null and .head.ref == \"release/$TAG\" and .merge_commit_sha == \"$SHA\")) | .[0].number // empty")"
-          if [[ -z "$pr" ]]; then
+          pr_json="$(gh api "repos/$GH_REPO/commits/$SHA/pulls" \
+            --jq "map(select(.merged_at != null and .head.ref == \"release/$TAG\" and .merge_commit_sha == \"$SHA\")) | .[0] // empty")"
+          pr="$(printf '%s\n' "$pr_json" | jq -r '.number // empty')"
+          head_sha="$(printf '%s\n' "$pr_json" | jq -r '.head.sha // empty')"
+          if [[ -z "$pr" || -z "$head_sha" ]]; then
             echo "No merged release/$TAG PR has merge commit $SHA" >&2
             exit 1
           fi
           echo "Release gate PR: #$pr"
+          # A rebase merge can move the release commit onto newer main commits.
+          # Require the tagged tree to be exactly the tree the PR checks ran on.
+          tested_tree="$(gh api "repos/$GH_REPO/git/commits/$head_sha" --jq .tree.sha)"
+          tagged_tree="$(git rev-parse "$SHA^{tree}")"
+          if [[ "$tested_tree" != "$tagged_tree" ]]; then
+            echo "Tagged tree ($tagged_tree) differs from release PR #$pr head tree ($tested_tree); refusing to publish an untested tree" >&2
+            exit 1
+          fi
           if ! gh pr checks "$pr" --repo "$GH_REPO" --json bucket,name > checks.json; then
             cat checks.json >&2 || true
             echo "Release PR #$pr checks did not pass" >&2
@@ -81,6 +93,7 @@ jobs:
             exit 1
           fi
           for required in \
+            "Test (ubuntu-latest)" \
             "Test (macos-latest)" \
             "Test (windows-latest)" \
             "Live Codex (ubuntu-latest)" \

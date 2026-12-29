@@ -278,3 +278,6 @@ fetches tags and checks both the previous shipped tag's fixture (readable by
 the current contract) and the target release's fixture (present, written at
 the current writer formats, with those versions listed as shipped). A cut
 therefore cannot ship a new format without its fixture and shipped-list entry.
+
+**(Superseded by ADR-0148: fixtures now live under `tests/fixtures/state/` keyed
+by format version, and no per-release target fixture is required.)**

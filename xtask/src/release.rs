@@ -13,7 +13,7 @@
 
 use semver::Version;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -215,18 +215,19 @@ fn classify(target: &Version, release_branch: &str) -> Result<CutPlan> {
 /// reader/writer contract before the cut touches a branch or tag.
 fn preflight_state_fixtures() -> Result<()> {
     let root = crate::repo_root().join("tests/fixtures/state");
-    let snapshots = validate_state_fixtures(&root).map_err(|error| {
+    let snapshots = preflight_state_fixtures_at(&root)?;
+    println!("State fixture preflight: {snapshots} format-version snapshots cover every shipped format.");
+    Ok(())
+}
+
+fn preflight_state_fixtures_at(root: &Path) -> Result<usize> {
+    validate_state_fixtures(root).map_err(|error| {
         format!(
-            "state fixture preflight: {error}; every shipped format and the current writer \
-             formats must have a snapshot under {}",
+            "state fixture preflight: {error}; every shipped format must have a valid snapshot \
+             under {}",
             root.display()
         )
-    })?;
-    println!(
-        "State fixture preflight: {} format-version snapshots cover every shipped and current format.",
-        snapshots.len()
-    );
-    Ok(())
+    })
 }
 
 /// Bump the manifest and push `release/<version>` with a single commit.
@@ -733,10 +734,18 @@ tokio = { version = \"1\", features = [\"full\"] }
     #[test]
     fn checked_in_state_fixtures_pass_the_format_contract() {
         let root = crate::repo_root().join("tests/fixtures/state");
+        let count = preflight_state_fixtures_at(&root).expect("checked-in fixture catalog validates");
         assert!(
-            validate_state_fixtures(&root).is_ok(),
-            "the checked-in format-version fixtures must stay readable and cover every format"
+            count >= 3,
+            "expected at least the three format-version snapshots, got {count}"
         );
+    }
+
+    #[test]
+    fn preflight_refuses_a_missing_state_fixture_root() {
+        let root = scratch_dir("missing-root").join("does-not-exist");
+        let error = preflight_state_fixtures_at(&root).expect_err("a missing root is refused");
+        assert!(error.contains("state fixture preflight:"), "{error}");
     }
 
     #[test]

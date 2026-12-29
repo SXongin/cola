@@ -4,6 +4,7 @@
 //! preflight share this table and the fixture validator so a shipped format
 //! cannot silently drop out.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// One durable format family's version support.
@@ -139,6 +140,42 @@ fn skip_string(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
+/// The durable-state format families covered by fixtures and the contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StateFormatFamily {
+    State,
+    ChainRecord,
+    Sessions,
+}
+
+impl StateFormatFamily {
+    pub(crate) const ALL: [Self; 3] = [Self::State, Self::Sessions, Self::ChainRecord];
+
+    pub(crate) fn spec(self) -> &'static FormatSpec {
+        match self {
+            Self::State => &STATE_FORMAT,
+            Self::ChainRecord => &CHAIN_RECORD_FORMAT,
+            Self::Sessions => &SESSIONS_FORMAT,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::State => "state",
+            Self::ChainRecord => "chain_records",
+            Self::Sessions => "sessions",
+        }
+    }
+
+    fn fixture_component(self) -> &'static str {
+        match self {
+            Self::State => "state",
+            Self::ChainRecord => "chain",
+            Self::Sessions => "sessions",
+        }
+    }
+}
+
 /// The shared state format: `sessions.json` has its own; the other state
 /// files share this one.
 pub(crate) const STATE_FORMAT: FormatSpec = FormatSpec {
@@ -188,32 +225,39 @@ const STATE_FILES: &[&str] = &[
 #[derive(Debug)]
 pub(crate) struct StateFixtureFile {
     pub(crate) relative: String,
+    pub(crate) family: StateFormatFamily,
     pub(crate) version: u32,
     pub(crate) current: u32,
 }
 
-/// One format-version fixture directory under `tests/fixtures/state/`.
-#[allow(dead_code)]
-#[derive(Debug)]
-pub(crate) struct StateFixtureSnapshot {
-    pub(crate) name: String,
-    pub(crate) files: Vec<StateFixtureFile>,
-}
-
-#[allow(dead_code)]
-fn format_for_state_path(relative: &str) -> Option<&'static FormatSpec> {
+fn family_for_state_path(relative: &str) -> Option<StateFormatFamily> {
     let path = relative.replace('\\', "/");
     match path.as_str() {
-        "sessions.json" => Some(&SESSIONS_FORMAT),
-        "chain_records.json" => Some(&CHAIN_RECORD_FORMAT),
-        name if STATE_FILES.contains(&name) => Some(&STATE_FORMAT),
+        "sessions.json" => Some(StateFormatFamily::Sessions),
+        "chain_records.json" => Some(StateFormatFamily::ChainRecord),
+        name if STATE_FILES.contains(&name) => Some(StateFormatFamily::State),
         path if (path.starts_with("terminal-runs/") || path.starts_with("terminal-runs-owed/"))
             && path.ends_with(".json") =>
         {
-            Some(&STATE_FORMAT)
+            Some(StateFormatFamily::State)
         }
         _ => None,
     }
+}
+
+fn fixture_directory_name(versions: &BTreeMap<StateFormatFamily, u32>) -> Result<String, String> {
+    let component = |family: StateFormatFamily| {
+        versions
+            .get(&family)
+            .map(|version| format!("{}-v{version}", family.fixture_component()))
+            .ok_or_else(|| format!("fixture is missing a {} state file", family.label()))
+    };
+    Ok(format!(
+        "{}-{}-{}",
+        component(StateFormatFamily::State)?,
+        component(StateFormatFamily::ChainRecord)?,
+        component(StateFormatFamily::Sessions)?
+    ))
 }
 
 /// Validate a format-version fixture snapshot against the shared contract:
@@ -267,10 +311,11 @@ pub(crate) fn validate_state_fixture(dir: &Path) -> Result<Vec<StateFixtureFile>
 }
 
 /// Validate the whole fixture catalog under `root`: every snapshot must pass
-/// the per-file contract, and every shipped (including current) writer format
-/// version of each family must be represented by at least one snapshot.
+/// the per-file contract, its directory name must list the format versions it
+/// contains, and every shipped writer format version of each family must be
+/// represented by at least one snapshot. Returns the number of snapshots.
 #[allow(dead_code)]
-pub(crate) fn validate_state_fixtures(root: &Path) -> Result<Vec<StateFixtureSnapshot>, String> {
+pub(crate) fn validate_state_fixtures(root: &Path) -> Result<usize, String> {
     if !root.is_dir() {
         return Err(format!("{} is missing", root.display()));
     }
@@ -285,54 +330,53 @@ pub(crate) fn validate_state_fixtures(root: &Path) -> Result<Vec<StateFixtureSna
         return Err(format!("{} contains no fixture directories", root.display()));
     }
 
-    let mut snapshots = Vec::with_capacity(dirs.len());
-    let mut seen_sessions = Vec::new();
-    let mut seen_chain = Vec::new();
-    let mut seen_state = Vec::new();
+    let snapshot_count = dirs.len();
+    let mut seen: BTreeMap<StateFormatFamily, BTreeSet<u32>> = BTreeMap::new();
     for (name, dir) in dirs {
         let files = validate_state_fixture(&dir).map_err(|error| format!("{name} state fixture: {error}"))?;
+        let mut versions = BTreeMap::new();
         for file in &files {
-            let seen = if file.relative == "sessions.json" {
-                &mut seen_sessions
-            } else if file.relative == "chain_records.json" {
-                &mut seen_chain
-            } else {
-                &mut seen_state
-            };
-            if !seen.contains(&file.version) {
-                seen.push(file.version);
+            if let Some(previous) = versions.insert(file.family, file.version)
+                && previous != file.version
+            {
+                return Err(format!(
+                    "{name} state fixture mixes {} format versions {previous} and {}",
+                    file.family.label(),
+                    file.version
+                ));
             }
+            seen.entry(file.family).or_default().insert(file.version);
         }
-        snapshots.push(StateFixtureSnapshot { name, files });
-    }
-
-    for (family, spec, seen) in [
-        ("sessions", &SESSIONS_FORMAT, &seen_sessions),
-        ("chain_records", &CHAIN_RECORD_FORMAT, &seen_chain),
-        ("state", &STATE_FORMAT, &seen_state),
-    ] {
-        if !spec.shipped.contains(&spec.current) {
+        let expected =
+            fixture_directory_name(&versions).map_err(|error| format!("{name} state fixture: {error}"))?;
+        if name != expected {
             return Err(format!(
-                "{family} current format version {} is not in its shipped list {:?}",
-                spec.current, spec.shipped
+                "{name} state fixture directory name must be `{expected}` to match its format versions"
             ));
         }
+    }
+
+    for family in StateFormatFamily::ALL {
+        let spec = family.spec();
+        let seen_versions = seen.get(&family);
         for &version in spec.shipped {
-            if !seen.contains(&version) {
+            if !seen_versions.is_some_and(|versions| versions.contains(&version)) {
                 return Err(format!(
-                    "no state fixture covers shipped {family} format version {version}; \
+                    "no state fixture covers shipped {} format version {version}; \
                      add a snapshot under {} when the format changes",
+                    family.label(),
                     root.display()
                 ));
             }
         }
     }
-    Ok(snapshots)
+    Ok(snapshot_count)
 }
 
 fn validate_fixture_file(relative: &str, raw: &str) -> Result<StateFixtureFile, String> {
-    let format = format_for_state_path(relative)
+    let family = family_for_state_path(relative)
         .ok_or_else(|| format!("{relative} is not a known durable state file"))?;
+    let format = family.spec();
     let value: serde_json::Value =
         serde_json::from_str(raw).map_err(|error| format!("{relative} is not valid JSON: {error}"))?;
     let version = match value.get("version") {
@@ -358,6 +402,7 @@ fn validate_fixture_file(relative: &str, raw: &str) -> Result<StateFixtureFile, 
     }
     Ok(StateFixtureFile {
         relative: relative.to_string(),
+        family,
         version,
         current: format.current,
     })

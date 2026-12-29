@@ -437,27 +437,30 @@ Both live contract suites run in the one `Live OpenCode` job: they need
 different pinned binaries but the same compiled test binary, so two jobs built
 the crate twice to run a handful of `#[ignore]` tests.
 
-macOS and Windows tests run on the non-draft `release/*` PR, not on ordinary
-PRs (ADR-0134, superseding ADR-0099): a platform regression is caught before the
-tag, while ordinary PRs and pushes to `main` stay on Linux. The `Test` matrix
-still dispatches both required contexts everywhere, but outside a `release/*`
-PR `runs-on` selects `ubuntu-latest` and every step skips — the check reports
-success without acquiring a macOS/Windows runner. The release PR runs the real
-`cargo test --workspace --locked` on both platforms, so a red leg blocks the
-merge (`main: CI` has no bypass) and therefore the tag. That release PR is the
-single cross-platform test gate: `release.yml` verifies the merged PR's gate
-checks passed instead of repeating the matrix for a hand-pushed tag. A capacity
-event or flake on the release gate is met with the automatic single re-run in
-`cargo xtask release` (or `gh run rerun --failed`), never another platform drop.
+The three-platform workspace `Test` matrix (Linux, macOS, Windows) runs on the
+non-draft `release/*` PR, not on ordinary PRs (ADR-0134, ADR-0148, superseding
+ADR-0099): a platform regression is caught before the tag, while ordinary PRs
+and pushes to `main` stay on Linux through `Coverage`. The `Test` matrix still
+dispatches its contexts everywhere, but outside a `release/*` PR `runs-on`
+selects `ubuntu-latest` and every step skips — the checks report success
+without acquiring a macOS/Windows runner. The release PR runs the real
+`cargo test --workspace --locked` on all three platforms, so a red leg blocks
+the merge (`main: CI` has no bypass) and therefore the tag. That release PR is
+the single cross-platform test gate: `release.yml` verifies the merged PR's
+gate checks passed and that the tagged tree matches the PR head tree, instead
+of repeating the matrix for a hand-pushed tag. A capacity event or flake on the
+release gate is met with the automatic single re-run in `cargo xtask release`
+(or `gh run rerun --failed`), never another platform drop.
 
 Docs-only PRs skip the code-dependent work (Format, Check, Coverage, the live
 suites, and the Test steps): a skipped job or step reports success, so the
 required checks still satisfy the `main: CI` ruleset and the PR stays
 mergeable without running the code-dependent gates. Release PRs (`release/*`)
 skip Format, Check, Coverage and `Live OpenCode` because their diff is only the
-version bump, but a non-draft one runs the two platform `Test` legs and the three
-advisory `Live Codex` legs, so the release gate is the one place the non-Linux platforms
-run before the tag. The Test job and all the live jobs still dispatch (idling
+version bump, but a non-draft one runs all three `Test` legs
+(`ubuntu-latest`, `macos-latest`, `windows-latest`) and the three advisory
+`Live Codex` legs, so the release gate is the one place the full workspace
+suite runs before the tag. The Test job and all the live jobs still dispatch (idling
 for a few seconds) — a job-level skip leaves the matrix unexpanded or the
 required checks unreported, and the advisory Codex checks missing, so only
 their steps are gated.
@@ -671,15 +674,16 @@ The command is the whole process — do not hand-edit the version or tag by hand
 3. Opens the PR and watches every check — the release cut is the one flow where
    the advisory checks gate too. The PR skips `Format`, `Check`, `Coverage`,
    `Live OpenCode` and the automated review (the cut merges with the admin
-   bypass), so what it waits on is the two platform `Test` legs
-   (`Test (macos-latest)` and `Test (windows-latest)`), the three advisory
+   bypass), so what it waits on is the three `Test` legs (`Test (ubuntu-latest)`,
+   `Test (macos-latest)` and `Test (windows-latest)`), the three advisory
    `Live Codex` legs, `Dependency audit` and `Docs drift`. If the checks fail,
    the command re-runs the failed workflow jobs once before reporting the
    failure.
 4. Rebase-merges with the admin bypass once every check is green (the
    `main: review` ruleset requires a PR and one approval — the admin role
    bypasses both; the `main: CI` ruleset has no bypass, so the checks are
-   always enforced; a failing macOS or Windows test blocks the merge here).
+   always enforced; a failing Linux, macOS or Windows test blocks the merge
+   here).
 5. Pulls `main` and tags the **merged** commit `1.2.3`, then pushes the tag.
 
 Tags are strict semver **without** a `v` prefix and must match `Cargo.toml`'s
@@ -696,9 +700,10 @@ never force-pushes and never moves a tag.
 Durable-state compatibility is enforced by format-version fixtures under
 `tests/fixtures/state/`, not by per-release snapshot PRs (issue #1439,
 ADR-0148):
-directory names list the state/chain/sessions format versions they cover, and
-the normal workspace test suite loads every snapshot, checks each populated
-section survives, and verifies an older format is rewritten once to current.
+directory names must list the `state-v…-chain-v…-sessions-v…` format versions
+they contain (the validator rejects a mismatch), and the normal workspace test
+suite loads every snapshot, checks each populated section survives, and
+verifies an older format is rewritten once to current.
 CI requires at least one fixture for every shipped version and each current
 writer version. When a durable format changes — in the same PR that bumps the
 writer version and adds the migration — add a fixture directory covering the
@@ -709,8 +714,9 @@ catalog preflight against the tree it is about to bump and tag; there is no
 target-release fixture to prepare.
 
 `.github/workflows/release.yml` verifies that the tag commit is on `main`,
-matches `Cargo.toml`, and belongs to a merged `release/*` PR whose gate checks
-passed; it then builds all three platforms, attaches the binaries +
+matches `Cargo.toml`, belongs to a merged `release/*` PR whose gate checks
+passed, and has the same tree as that PR's head (a rebase merge must not smuggle
+in untested commits); it then builds all three platforms, attaches the binaries +
 `SHA256SUMS` to a GitHub release, and publishes the crate to crates.io as
 `colark`. The release PR is the single cross-platform test gate (ADR-0148), so the tag
 workflow does not repeat the test matrix. Any gate, platform build, or binary
