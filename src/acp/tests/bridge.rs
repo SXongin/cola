@@ -294,12 +294,17 @@ async fn restarted_agent_process_lost_generation_renders_failure_card() {
 
 #[tokio::test]
 async fn hung_prompt_times_out_to_failure_card() {
-    let args = vec!["--hang-on-method".to_string(), "session/prompt".to_string()];
+    let args = vec![
+        "--prompt-wait-for-cancel".to_string(),
+        "--cancel-delay-ms".to_string(),
+        "30".to_string(),
+    ];
     let fixture = acp_bridge_app_with_timeouts(
         &args,
         AcpTimeouts {
             request: Duration::from_millis(500),
             prompt: Duration::from_millis(80),
+            cancel_grace: Duration::from_millis(500),
         },
     )
     .await;

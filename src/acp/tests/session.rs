@@ -710,9 +710,7 @@ async fn is_cola_authored_uses_durable_record_across_restart_and_external_user_i
 
 #[tokio::test]
 async fn cola_restart_without_restore_fails_lost_session_visibly() {
-    // ADR-0147 Update (2026-12-29, ticket #1590): restore is staged for #1591,
-    // so a restarted client must fail the lost session visibly, not read it as
-    // an empty idle success and not pretend it survived.
+    // Restore is staged for #1591 (ADR-0147 Update 2026-12-29, #1590); fail visibly.
     let fake = FakeAcpAgent::new();
     let client = AcpClient::new(fake.config(&[]));
     let directory = fake.dir().to_string_lossy().into_owned();
@@ -909,6 +907,7 @@ async fn create_session_times_out_against_live_hung_agent() {
     let client = AcpClient::new(settings).with_timeouts(AcpTimeouts {
         request: Duration::from_millis(80),
         prompt: Duration::from_millis(80),
+        cancel_grace: Duration::from_millis(100),
     });
     let directory = fake.dir().to_string_lossy().into_owned();
     let started = Instant::now();
@@ -947,15 +946,31 @@ async fn prompt_waiter_times_out_and_fails_the_turn_visibly() {
     let client = AcpClient::new(settings).with_timeouts(AcpTimeouts {
         request: Duration::from_millis(500),
         prompt: Duration::from_millis(80),
+        cancel_grace: Duration::from_millis(300),
     });
     let directory = fake.dir().to_string_lossy().into_owned();
     let session_id = create_session(&client, &directory).await;
+    let process = super::process_of(&client).await;
     prompt(&client, &session_id, "问题", "msg_cola_timeout").await;
-    wait_until("timed-out turn idle", || async {
-        (client.session_status(&session_id, None).await.ok().flatten() == Some(SessionStatus::Idle))
-            .then_some(())
+    wait_until("timeout recorded during quarantine", || async {
+        let status = client.session_status(&session_id, None).await.ok()??;
+        if status != SessionStatus::Busy {
+            return None;
+        }
+        let transcript = client.transcript(&session_id).await.ok()?;
+        transcript
+            .messages
+            .last()
+            .and_then(|message| message.error.as_ref())
+            .filter(|error| error.message.contains("did not answer"))
+            .map(|_| ())
     })
     .await;
+    assert_eq!(
+        client.session_status(&session_id, None).await.expect("status"),
+        Some(SessionStatus::Busy),
+        "the timed-out turn stays busy while its cancel is outstanding"
+    );
     let transcript = client.transcript(&session_id).await.expect("transcript");
     let assistant = transcript.messages.last().expect("assistant message");
     let error = assistant.error.as_ref().expect("timeout is a turn failure");
@@ -985,18 +1000,62 @@ async fn prompt_waiter_times_out_and_fails_the_turn_visibly() {
         .await
         .expect_err("a timed-out turn still awaiting settlement blocks overlap");
     assert!(overlap.to_string().contains("still cancelling"), "{overlap}");
-    let process = super::process_of(&client).await;
-    assert_eq!(
-        process.pending_count(),
-        1,
-        "the timed-out prompt keeps its pending waiter for late settlement"
-    );
-    assert!(process.is_alive().await, "the agent process stays alive");
-    client.detach(Duration::from_secs(2)).await;
-    wait_until("pending cleanup after process stop", || async {
+
+    wait_until("agent process stopped after cancel grace", || async {
+        (!process.is_alive().await).then_some(())
+    })
+    .await;
+    wait_until("pending cleanup after cancel grace", || async {
         (process.pending_count() == 0).then_some(())
     })
     .await;
+    let transcript_error = client
+        .transcript(&session_id)
+        .await
+        .expect_err("the stopped process loses the session visibly");
+    assert!(
+        transcript_error.to_string().contains("lost"),
+        "{transcript_error}"
+    );
+    let status_error = client
+        .session_status(&session_id, None)
+        .await
+        .expect_err("the stopped process loses the session visibly");
+    assert!(status_error.to_string().contains("lost"), "{status_error}");
+
+    let stale = client
+        .prompt(
+            &session_id,
+            "旧会话",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_old_again"),
+        )
+        .await
+        .expect_err("the lost generation fails instead of staying quarantined");
+    assert!(stale.to_string().contains("lost"), "{stale}");
+    assert_eq!(
+        fake.starts().len(),
+        2,
+        "the lost session respawned a fresh process"
+    );
+    let fresh = create_session(&client, &directory).await;
+    assert_ne!(fresh, session_id);
+    assert_eq!(
+        client.session_status(&fresh, None).await.expect("fresh status"),
+        Some(SessionStatus::Idle)
+    );
+    assert!(
+        client
+            .transcript(&fresh)
+            .await
+            .expect("fresh transcript")
+            .messages
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1015,13 +1074,14 @@ async fn prompt_timeout_cancels_quarantines_and_ignores_late_updates() {
     let client = AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
         request: Duration::from_millis(500),
         prompt: Duration::from_millis(80),
+        cancel_grace: Duration::from_millis(500),
     });
     let directory = fake.dir().to_string_lossy().into_owned();
     let session_id = create_session(&client, &directory).await;
     prompt(&client, &session_id, "旧问题", "msg_cola_timeout").await;
-    wait_until("timed-out turn visible", || async {
+    wait_until("timed-out turn recorded while busy", || async {
         let status = client.session_status(&session_id, None).await.ok()??;
-        if status != SessionStatus::Idle {
+        if status != SessionStatus::Busy {
             return None;
         }
         let transcript = client.transcript(&session_id).await.ok()?;
@@ -1034,6 +1094,14 @@ async fn prompt_timeout_cancels_quarantines_and_ignores_late_updates() {
             .map(|_| ())
     })
     .await;
+    assert_eq!(
+        client
+            .session_status(&session_id, None)
+            .await
+            .expect("quarantine status"),
+        Some(SessionStatus::Busy),
+        "a timed-out turn still cancelling reports busy, never idle"
+    );
     fake.wait_for_requests("session/cancel", 1).await;
 
     let overlap = client
@@ -1162,6 +1230,7 @@ async fn stalled_agent_queue_admission_and_stop_notify_are_bounded() {
     let client = AcpClient::new(settings).with_timeouts(AcpTimeouts {
         request: Duration::from_millis(80),
         prompt: Duration::from_secs(5),
+        cancel_grace: Duration::from_millis(100),
     });
     let directory = fake.dir().to_string_lossy().into_owned();
     let session_id = create_session(&client, &directory).await;

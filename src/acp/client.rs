@@ -6,8 +6,9 @@
 //! surfaces and restore after an ACP process or cola restart are staged for
 //! #1591 (ADR-0147 Update 2026-12-29, ticket #1590); this slice fails a lost
 //! session visibly instead of pretending it survived. Session-keyed
-//! operations and pending requests stay bound to their process generation,
-//! and every JSON-RPC wait has a bounded timeout.
+//! operations and pending requests stay bound to their process generation.
+//! Control waits are timeout-bounded; a timed-out Turn gets a bounded cancel
+//! grace, after which its agent process is stopped.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -46,11 +47,13 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long one `session/prompt` Turn may run before cola marks it failed.
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Per-client request budgets: short control RPCs and long streaming Turns.
+/// Per-client request budgets: short control RPCs, long streaming Turns and
+/// the bounded cancel grace a timed-out Turn gets before its process stops.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AcpTimeouts {
     pub(crate) request: Duration,
     pub(crate) prompt: Duration,
+    pub(crate) cancel_grace: Duration,
 }
 
 impl Default for AcpTimeouts {
@@ -58,6 +61,7 @@ impl Default for AcpTimeouts {
         Self {
             request: DEFAULT_REQUEST_TIMEOUT,
             prompt: PROMPT_TIMEOUT,
+            cancel_grace: Duration::from_secs(5),
         }
     }
 }
@@ -804,41 +808,64 @@ impl PromptWaiter {
     }
 
     async fn timeout(self) {
-        let timeout_error = self.pending.timeout_error(self.timeouts.prompt);
+        let PromptWaiter {
+            mut pending,
+            store,
+            session_lock,
+            session,
+            generation,
+            turn_id,
+            wire_session_id,
+            process,
+            timeouts,
+        } = self;
+        let timeout_error = pending.timeout_error(timeouts.prompt);
         {
-            let _operation = self.session_lock.lock().await;
-            let marked = self.store.timeout_prompt(
-                &self.session,
-                self.generation,
-                self.turn_id,
+            let _operation = session_lock.lock().await;
+            let marked = store.timeout_prompt(
+                &session,
+                generation,
+                turn_id,
                 MessageError::unclassified(timeout_error.to_string()),
             );
             if marked
-                && let Err(error) = self
-                    .process
+                && let Err(error) = process
                     .notify(
                         "session/cancel",
-                        json!({ "sessionId": &self.wire_session_id }),
-                        self.timeouts.request,
+                        json!({ "sessionId": &wire_session_id }),
+                        timeouts.request,
                     )
                     .await
             {
                 tracing::warn!(
-                    session = %self.session,
+                    session = %session,
                     "ACP timed-out prompt cancel failed: {error}"
                 );
             }
         }
-        let late = self.pending.finish().await;
-        if let Err(error) = &late {
-            tracing::debug!(
-                session = %self.session,
-                "timed-out ACP prompt closed without a late response: {error}"
-            );
+        match pending.wait_step(timeouts.cancel_grace).await {
+            WaitStep::Finished(result) => match result {
+                Ok(_) => tracing::debug!(
+                    session = %session,
+                    "timed-out ACP prompt settled with a late response"
+                ),
+                Err(error) => tracing::debug!(
+                    session = %session,
+                    "timed-out ACP prompt settled after process loss: {error}"
+                ),
+            },
+            WaitStep::TimedOut => {
+                tracing::warn!(
+                    session = %session,
+                    grace_ms = timeouts.cancel_grace.as_millis(),
+                    "timed-out ACP prompt ignored cancel; stopping the agent process"
+                );
+                process.shutdown().await;
+            }
         }
-        let _operation = self.session_lock.lock().await;
-        self.store
-            .settle_timed_out_prompt(&self.session, self.generation, self.turn_id);
+        drop(pending);
+        let _operation = session_lock.lock().await;
+        store.settle_timed_out_prompt(&session, generation, turn_id);
     }
 }
 
@@ -967,8 +994,6 @@ impl Backend for AcpClient {
             return Err(unsupported("ACP prompt skills are not available yet"));
         }
         if !self.sessions.contains(session_id) {
-            // Staged restore: #1591 owns resume/load; #1590 refuses an unknown
-            // Session before spawning a replacement process.
             return Err(BridgeError::SessionNotFound(session_id.to_string()));
         }
         let session_lock = self.session_lock(session_id);
