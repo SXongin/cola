@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::backend::types::{
     PermissionDecision, PermissionOption, PermissionOptionKind, is_legacy_permission_options,
-    options_offer_allow_once, options_offer_always,
+    options_offer_allow_once, options_offer_always, permission_options_digest,
 };
 
 use super::budget::PERMISSION_OPTION_NAME;
@@ -94,6 +94,7 @@ pub(crate) fn permission_buttons_at_page(
     // rebuilds the result body from what it already has (the verified pending
     // request, or the block's recorded target).
     let summary_digest = target_digest.map(target_digest_hex);
+    let options_digest = permission_options_digest(options);
     permission_control_elements(
         options,
         decision,
@@ -107,6 +108,7 @@ pub(crate) fn permission_buttons_at_page(
                 "directory": directory,
                 "perm_label": label,
                 "perm_color": color,
+                "options_digest": options_digest,
             });
             if let Some((option, index)) = option {
                 value["option_kind"] = json!(option.kind.callback_key());
@@ -135,6 +137,7 @@ pub(crate) fn permission_buttons_at_page(
                 "session_id": session_id,
                 "request_id": request_id,
                 "directory": directory,
+                "options_digest": options_digest,
             })
         },
     )
@@ -486,6 +489,7 @@ fn fallback_permission_buttons(
     let digest = target_digest_hex(target_digest);
     let always_supported = options_offer_always(options);
     let custom_options = !is_legacy_permission_options(options, always_supported);
+    let options_digest = permission_options_digest(options);
     permission_control_elements(
         options,
         surface,
@@ -516,6 +520,7 @@ fn fallback_permission_buttons(
                 "target_digest": digest,
                 "loss": loss.key(),
                 "permission_decision": surface.callback_key(),
+                "options_digest": options_digest,
             });
             if let Some((option, index)) = option {
                 value["option_kind"] = json!(option.kind.callback_key());
@@ -549,6 +554,7 @@ fn fallback_permission_buttons(
                 "target_digest": digest,
                 "loss": loss.key(),
                 "permission_decision": surface.callback_key(),
+                "options_digest": options_digest,
             });
             if custom_options {
                 value["custom_options"] = json!(true);
@@ -640,6 +646,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
     target_digest: u64,
     selected: &PermissionOption,
     option_index: Option<usize>,
+    options_digest: Option<&str>,
     surface: PermissionDecision,
     always_supported: bool,
     custom_options: bool,
@@ -672,6 +679,9 @@ pub(crate) fn build_fallback_permission_confirm_card(
     if let Some(index) = option_index {
         confirm["option_index"] = json!(index);
     }
+    if let Some(digest) = options_digest {
+        confirm["options_digest"] = json!(digest);
+    }
     let mut cancel = json!({
         "action": "perm",
         "reply": "cancel_confirm",
@@ -689,6 +699,9 @@ pub(crate) fn build_fallback_permission_confirm_card(
     });
     if custom_options {
         cancel["custom_options"] = json!(true);
+    }
+    if let Some(digest) = options_digest {
+        cancel["options_digest"] = json!(digest);
     }
     card_shell(FALLBACK_PERMISSION_CONFIRM_HEADER, "red", {
         let mut elements = vec![

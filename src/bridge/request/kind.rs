@@ -513,6 +513,7 @@ impl RequestKind for PermissionKind {
                 .get("option_index")
                 .and_then(|v| v.as_u64())
                 .map(|index| index as usize),
+            options_digest: value.get("options_digest").and_then(|v| v.as_str()),
         };
         match control {
             Some("confirm") => return Some(confirm_permission_click(flow, handles, &click).await),

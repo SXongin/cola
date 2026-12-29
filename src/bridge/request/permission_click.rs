@@ -26,6 +26,7 @@ use super::kind::{
 };
 use crate::backend::types::{
     PermissionOption, PermissionOptionKind, default_permission_options, is_legacy_permission_options,
+    permission_options_digest,
 };
 
 /// What the click's verification read proved about the request it was
@@ -119,6 +120,59 @@ pub(super) struct PermissionClick<'a> {
     /// New cards always carry it; long option ids are resolved from the
     /// re-read pending request at click time instead of riding the callback.
     pub(super) option_index: Option<usize>,
+    /// Fingerprint of the ordered option list this card was rendered from.
+    /// New cards always carry it; a click verifies it against the re-read
+    /// pending request before resolving or replying. Legacy callbacks omit it.
+    pub(super) options_digest: Option<&'a str>,
+}
+
+/// A stale-card result: the pending request no longer carries the option list
+/// this card was rendered from, so nothing is replied, claimed, or approved.
+fn stale_permission_card(click: &PermissionClick<'_>) -> CardActionResult {
+    tracing::warn!(
+        "permission {}: card option fingerprint no longer matches the pending request; \
+         treating the click as a stale card",
+        click.req_id
+    );
+    failed_result_card(
+        click.inline,
+        "该权限卡片已过期，未发送任何选择；请等待新的权限卡片或重试。",
+        "权限卡片已过期，请重试",
+    )
+}
+
+/// Read the authoritative pending request and verify a new card's option
+/// fingerprint. Legacy callbacks without a fingerprint return `Ok(None)` and
+/// keep their old behavior; a failed or vanished read returns a retryable
+/// result instead of deciding on a guess.
+async fn verified_pending_permission(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+) -> Result<Option<crate::backend::types::PermissionRequest>, CardActionResult> {
+    let Some(expected) = click.options_digest else {
+        return Ok(None);
+    };
+    let Some(p) = pending_permission_request(flow, handles, click.req_id, click.directory).await else {
+        return Err(failed_result_card(
+            true,
+            "无法读取该权限请求的选项，请重试。",
+            "无法读取选项，请重试",
+        ));
+    };
+    if permission_options_digest(&p.options) != expected {
+        return Err(stale_permission_card(click));
+    }
+    Ok(Some(p))
+}
+
+/// Whether a pending request still carries the exact option list the callback
+/// was rendered from. A legacy callback with no fingerprint always matches.
+fn callback_options_match(
+    request: &crate::backend::types::PermissionRequest,
+    expected: Option<&str>,
+) -> bool {
+    expected.is_none_or(|expected| permission_options_digest(&request.options) == expected)
 }
 
 /// The toast for an ordinary permission decision.
@@ -164,6 +218,9 @@ pub(super) async fn confirm_permission_click(
     click: &PermissionClick<'_>,
 ) -> CardActionResult {
     let (decision, kind, surface) = confirm_decision(click.value);
+    if let Err(result) = verified_pending_permission(flow, handles, click).await {
+        return result;
+    }
     // A card from an older build carries a numeric digest (or none): re-read
     // the request and rebuild an actionable fallback card instead of ending on
     // a buttonless ack.
@@ -217,6 +274,7 @@ pub(super) async fn confirm_permission_click(
             dir,
             &selected,
             click.option_index,
+            click.options_digest,
             surface,
             click.always_supported,
             custom_options,
@@ -252,6 +310,10 @@ pub(super) async fn cancel_permission_click(
     handles: &FlowHandles,
     click: &PermissionClick<'_>,
 ) -> CardActionResult {
+    let verified = match verified_pending_permission(flow, handles, click).await {
+        Ok(verified) => verified,
+        Err(result) => return result,
+    };
     if click.digest.is_none() {
         return rebuild_fallback_from_server(
             flow,
@@ -289,7 +351,9 @@ pub(super) async fn cancel_permission_click(
         .get("custom_options")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let options = if let Some(options) = callback_permission_options(click.value) {
+    let options = if let Some(p) = verified {
+        p.options
+    } else if let Some(options) = callback_permission_options(click.value) {
         options
     } else {
         match pending_permission_request(flow, handles, click.req_id, click.directory).await {
@@ -337,6 +401,9 @@ pub(super) async fn enable_auto_accept_click(
     handles: &FlowHandles,
     click: &PermissionClick<'_>,
 ) -> CardActionResult {
+    if let Err(result) = verified_pending_permission(flow, handles, click).await {
+        return result;
+    }
     let dir = action_directory(click.directory, handles, click.session_id).await;
     let mut cached = None;
     if flow.try_mark_answered(&handles.requests, click.req_id).await {
@@ -491,7 +558,12 @@ pub(super) async fn permission_click_proof(
     .await;
     match listed {
         Some(Ok(perms)) => match perms.iter().find(|p| p.request_id == click.req_id) {
-            Some(p) => proof_for_pending(flow, handles, click, dir, p).await,
+            Some(p) => {
+                if !callback_options_match(p, click.options_digest) {
+                    return Err(stale_permission_card(click));
+                }
+                proof_for_pending(flow, handles, click, dir, p).await
+            }
             None => Ok(ClickProof::None),
         },
         // The target is unknown, so the approval is not verifiable: refuse to
@@ -648,6 +720,42 @@ pub(super) async fn resolve_permission_reply(
     click: &PermissionClick<'_>,
     proof: &ClickProof,
 ) -> Result<Option<String>, CardActionResult> {
+    let proof_request = match proof {
+        ClickProof::Confirmed { request, .. }
+        | ClickProof::RiskConfirmed { request }
+        | ClickProof::Uncertain { request }
+        | ClickProof::Missing { request } => Some(request),
+        ClickProof::None => None,
+    };
+    let needs_request =
+        proof_request.is_none() && (click.options_digest.is_some() || click.option_index.is_some());
+    let fetched = if needs_request {
+        match pending_permission_request(flow, handles, click.req_id, click.directory).await {
+            Some(p) => Some(p),
+            None => {
+                return Err(failed_result_card(
+                    true,
+                    "无法读取该权限请求的选项，请重试。",
+                    "无法读取选项，请重试",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let request = proof_request.or(fetched.as_ref());
+    if let Some(expected) = click.options_digest {
+        let Some(request) = request else {
+            return Err(failed_result_card(
+                true,
+                "无法读取该权限请求的选项，请重试。",
+                "无法读取选项，请重试",
+            ));
+        };
+        if !callback_options_match(request, Some(expected)) {
+            return Err(stale_permission_card(click));
+        }
+    }
     if proof.is_blocked() {
         return Ok(proof
             .offered_reject_option_id()
@@ -657,34 +765,25 @@ pub(super) async fn resolve_permission_reply(
     if !click.reply.is_empty() {
         return Ok(Some(click.reply.to_string()));
     }
-    let request = match proof {
-        ClickProof::Confirmed { request, .. } | ClickProof::RiskConfirmed { request } => Some(request),
-        _ => None,
+    let Some(index) = click.option_index else {
+        return Ok(Some(click.reply.to_string()));
     };
-    if let Some(request) = request
-        && let Some(index) = click.option_index
-        && let Some(option) = request.options.get(index)
-    {
-        return Ok(Some(option.option_id.clone()));
+    let Some(request) = request else {
+        return Err(failed_result_card(
+            true,
+            "无法读取该权限请求的选项，请重试。",
+            "无法读取选项，请重试",
+        ));
+    };
+    match request.options.get(index) {
+        Some(option) => Ok(Some(option.option_id.clone())),
+        None if click.options_digest.is_some() => Err(stale_permission_card(click)),
+        None => Err(failed_result_card(
+            true,
+            "该权限选项已失效，请重试。",
+            "该权限选项已失效",
+        )),
     }
-    if let Some(index) = click.option_index {
-        return match pending_permission_request(flow, handles, click.req_id, click.directory).await {
-            Some(p) => match p.options.get(index) {
-                Some(option) => Ok(Some(option.option_id.clone())),
-                None => Err(failed_result_card(
-                    true,
-                    "该权限选项已失效，请重试。",
-                    "该权限选项已失效",
-                )),
-            },
-            None => Err(failed_result_card(
-                true,
-                "无法读取该权限请求的选项，请重试。",
-                "无法读取选项，请重试",
-            )),
-        };
-    }
-    Ok(Some(click.reply.to_string()))
 }
 
 /// Send the reply to the instance owning the session and settle the blocks.
@@ -958,6 +1057,7 @@ pub(super) async fn fallback_confirmation_card(
     directory: &str,
     selected: &PermissionOption,
     option_index: Option<usize>,
+    options_digest: Option<&str>,
     surface: crate::backend::types::PermissionDecision,
     always_supported: bool,
     custom_options: bool,
@@ -976,6 +1076,7 @@ pub(super) async fn fallback_confirmation_card(
         target_digest?,
         selected,
         option_index,
+        options_digest,
         surface,
         always_supported,
         custom_options,
@@ -1237,6 +1338,10 @@ pub(super) async fn permission_option_page_click(
         .get("fallback")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let verified = match verified_pending_permission(flow, handles, click).await {
+        Ok(verified) => verified,
+        Err(result) => return result,
+    };
     if click.inline && !fallback {
         let host = click.host.as_deref().unwrap_or(click.session_id);
         let write_lock = handles.cards.write_lock(host).await;
@@ -1255,8 +1360,18 @@ pub(super) async fn permission_option_page_click(
         // standalone card while the session also has a live card. Fall through
         // to the standalone rebuild from the pending request.
     }
-    let Some(p) = pending_permission_request(flow, handles, click.req_id, click.directory).await else {
-        return failed_result_card(true, "无法读取该权限请求的选项，请重试。", "无法读取选项，请重试");
+    let p = match verified {
+        Some(p) => p,
+        None => match pending_permission_request(flow, handles, click.req_id, click.directory).await {
+            Some(p) => p,
+            None => {
+                return failed_result_card(
+                    true,
+                    "无法读取该权限请求的选项，请重试。",
+                    "无法读取选项，请重试",
+                );
+            }
+        },
     };
     let actual =
         target.min(crate::feishu::card::permission::permission_option_page_count(p.options.len()) - 1);

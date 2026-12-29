@@ -8143,3 +8143,683 @@ async fn a_long_allow_option_id_stays_within_cards_and_confirms_exact_id() {
         "the exact long allow id replies after confirmation"
     );
 }
+
+/// A backend may reuse a completed request id while an old card is still
+/// clickable. The old card's option fingerprint must not match the new
+/// request's different long-ID options: clicking either the long-index reject
+/// or the short-inline allow must not reply any option id, must not claim the
+/// request, and must show the stale-card result. Restoring the matching
+/// option list lets the same card reply its exact long and short ids.
+#[tokio::test]
+async fn reused_request_id_stale_ordinary_and_inline_long_option_cards_do_not_reply() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let old_reject = format!("old_reject_{}", "o".repeat(11_000));
+    let new_first = format!("new_first_{}", "n".repeat(11_000));
+    let new_second = format!("new_second_{}", "s".repeat(11_000));
+    let old_options = vec![
+        PermissionOption {
+            option_id: "old_short_allow".into(),
+            name: "Old allow".into(),
+            kind: PermissionOptionKind::AllowOnce,
+        },
+        PermissionOption {
+            option_id: old_reject.clone(),
+            name: "Old reject".into(),
+            kind: PermissionOptionKind::RejectOnce,
+        },
+    ];
+    let new_options = vec![
+        PermissionOption {
+            option_id: new_first.clone(),
+            name: "New first".into(),
+            kind: PermissionOptionKind::RejectOnce,
+        },
+        PermissionOption {
+            option_id: new_second.clone(),
+            name: "New second".into(),
+            kind: PermissionOptionKind::AllowAlways,
+        },
+    ];
+    for inline in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let request_id = if inline {
+            "per_reuse_inline"
+        } else {
+            "per_reuse_ordinary"
+        };
+        let mut backend = MockBackend::new(realistic_parts());
+        backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+            request_id: request_id.into(),
+            session_id: Some("ses_test".into()),
+            permission: Some("bash".into()),
+            patterns: vec!["ls".into()],
+            metadata: None,
+            always: Vec::new(),
+            options: old_options.clone(),
+            decision: Default::default(),
+        }]);
+        let pending = std::sync::Arc::clone(&backend.permissions);
+        let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+        let (app, platform) = build_app(cfg, backend).await;
+        if inline {
+            seed_live_card(&app, "ses_test", "om_live").await;
+        } else {
+            seed_session(&app, "ses_test", "/work").await;
+        }
+        let mut seen = std::collections::HashSet::new();
+        app.permission.sweep(&app.flow_handles(), &mut seen).await;
+        let (card, message_id) = if inline {
+            (
+                Turn::rendered_card(&app.cards_handle(), "ses_test")
+                    .await
+                    .expect("inline card renders"),
+                None,
+            )
+        } else {
+            (
+                platform
+                    .sent_cards()
+                    .await
+                    .into_iter()
+                    .next()
+                    .expect("standalone card"),
+                Some(
+                    app.permission
+                        .sent_cards
+                        .lock()
+                        .await
+                        .get(request_id)
+                        .expect("standalone card recorded")
+                        .message_id
+                        .clone(),
+                ),
+            )
+        };
+        let reject = button_with_label(&card, "Old reject");
+        let allow = button_with_label(&card, "Old allow");
+        assert_eq!(reject["option_index"], 1);
+        assert!(
+            reject.get("options_digest").is_some(),
+            "new cards bind their callback to the rendered option list: {reject}"
+        );
+        assert!(allow.get("options_digest").is_some());
+
+        // The old request completed and the backend reused its id for a new
+        // request with different long-ID options at the same indices.
+        pending.lock().await[0].options = new_options.clone();
+
+        let result = if inline {
+            app.host_action(reject.clone())
+                .await
+                .expect("inline stale reject click")
+        } else {
+            app.host_action_on_message(reject.clone(), message_id.as_deref().unwrap())
+                .await
+                .expect("standalone stale reject click")
+        };
+        assert_eq!(
+            result.toast.as_deref(),
+            Some("权限卡片已过期，请重试"),
+            "the stale card says why and asks for a retry"
+        );
+        if inline {
+            assert!(
+                result.card.is_none(),
+                "an inline stale click leaves the card in place"
+            );
+        } else {
+            let text = card_text(result.card.as_ref().expect("stale result card"));
+            assert!(text.contains("过期") && text.contains("未发送"), "{text}");
+        }
+        assert!(
+            replies.lock().await.is_empty(),
+            "no option id is sent for a stale card"
+        );
+        assert!(
+            !app.requests_handle()
+                .answered_requests
+                .lock()
+                .await
+                .contains(request_id),
+            "a stale click does not claim the pending request"
+        );
+
+        // The short inline option id is checked too, not just index resolution.
+        let result = if inline {
+            app.host_action(allow.clone())
+                .await
+                .expect("inline stale allow click")
+        } else {
+            app.host_action_on_message(allow.clone(), message_id.as_deref().unwrap())
+                .await
+                .expect("standalone stale allow click")
+        };
+        assert_eq!(
+            result.toast.as_deref(),
+            Some("权限卡片已过期，请重试"),
+            "the short inline id is refused on a mismatched option list"
+        );
+        assert!(replies.lock().await.is_empty());
+        assert!(
+            !app.requests_handle()
+                .answered_requests
+                .lock()
+                .await
+                .contains(request_id)
+        );
+
+        // Restoring the matching list makes the same old card actionable and
+        // replies its exact long reject id.
+        pending.lock().await[0].options = old_options.clone();
+        if inline {
+            app.host_action(reject)
+                .await
+                .expect("matching inline reject click");
+        } else {
+            app.host_action_on_message(reject, message_id.as_deref().unwrap())
+                .await
+                .expect("matching standalone reject click");
+        }
+        assert_eq!(
+            replies.lock().await.as_slice(),
+            &[(request_id.to_string(), old_reject.clone())],
+            "a matching fingerprint still replies the exact long option id"
+        );
+    }
+}
+
+/// The fallback card, its first-step allow, and its confirmation card all
+/// verify the option fingerprint. Reusing the request id for a new list with
+/// different long-ID options leaves all old controls stale: no reply, no
+/// claim, no confirmation, and no fallback rebuild.
+#[tokio::test]
+async fn reused_request_id_stale_fallback_and_confirmation_cards_do_not_reply() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let old_long_allow = format!("old_allow_{}", "a".repeat(11_000));
+    let old_long_reject = format!("old_reject_{}", "r".repeat(11_000));
+    let new_first = format!("new_first_{}", "n".repeat(11_000));
+    let new_second = format!("new_second_{}", "s".repeat(11_000));
+    let new_third = format!("new_third_{}", "t".repeat(11_000));
+    let new_fourth = format!("new_fourth_{}", "u".repeat(11_000));
+    let old_options = vec![
+        PermissionOption {
+            option_id: "old_short_allow".into(),
+            name: "Old short allow".into(),
+            kind: PermissionOptionKind::AllowOnce,
+        },
+        PermissionOption {
+            option_id: old_long_allow.clone(),
+            name: "Old long allow".into(),
+            kind: PermissionOptionKind::AllowAlways,
+        },
+        PermissionOption {
+            option_id: "old_short_reject".into(),
+            name: "Old short reject".into(),
+            kind: PermissionOptionKind::RejectOnce,
+        },
+        PermissionOption {
+            option_id: old_long_reject.clone(),
+            name: "Old long reject".into(),
+            kind: PermissionOptionKind::RejectAlways,
+        },
+    ];
+    let new_options = vec![
+        PermissionOption {
+            option_id: new_first,
+            name: "New first".into(),
+            kind: PermissionOptionKind::RejectOnce,
+        },
+        PermissionOption {
+            option_id: new_second,
+            name: "New second".into(),
+            kind: PermissionOptionKind::AllowOnce,
+        },
+        PermissionOption {
+            option_id: new_third,
+            name: "New third".into(),
+            kind: PermissionOptionKind::AllowAlways,
+        },
+        PermissionOption {
+            option_id: new_fourth,
+            name: "New fourth".into(),
+            kind: PermissionOptionKind::RejectOnce,
+        },
+    ];
+    let mut request = long_permission("per_reuse_fallback", "ses_test", 5_000);
+    request.options = old_options.clone();
+    let (app, platform, replies, pending, _dir) = fallback_app_with_pending(request).await;
+    let (message_id, card) = fallback_surface(&app, &platform, "per_reuse_fallback").await;
+
+    let short_allow = button_with_label(&card, "Old short allow");
+    let long_allow = button_with_label(&card, "Old long allow");
+    let short_reject = button_with_label(&card, "Old short reject");
+    let long_reject = button_with_label(&card, "Old long reject");
+    assert_eq!(long_reject["option_index"], 3);
+    assert!(long_reject.get("options_digest").is_some());
+
+    // Build both confirmation surfaces while the old request is still pending.
+    let short_confirmation = app
+        .host_action_on_message(short_allow.clone(), &message_id)
+        .await
+        .expect("short first step returns confirmation")
+        .card
+        .expect("short confirmation card");
+    let long_confirmation = app
+        .host_action_on_message(long_allow.clone(), &message_id)
+        .await
+        .expect("long first step returns confirmation")
+        .card
+        .expect("long confirmation card");
+    let short_confirm = button_with_label(&short_confirmation, "✅ 确认批准");
+    let long_confirm = button_with_label(&long_confirmation, "✅ 确认批准");
+    let cancel = button_with_label(&short_confirmation, "取消");
+    assert_eq!(short_confirm["reply"], "old_short_allow");
+    assert_eq!(long_confirm["reply"], "");
+    assert_eq!(long_confirm["option_index"], 1);
+    assert!(short_confirm.get("options_digest").is_some());
+    assert!(long_confirm.get("options_digest").is_some());
+    assert!(cancel.get("options_digest").is_some());
+
+    // Same request id, different long-ID options at every index.
+    pending.lock().await[0].options = new_options.clone();
+
+    for (name, button) in [
+        ("long-index fallback reject", long_reject.clone()),
+        ("short-inline fallback reject", short_reject.clone()),
+        ("first-step long allow", long_allow.clone()),
+        ("short-inline confirmation", short_confirm.clone()),
+        ("long-index confirmation", long_confirm.clone()),
+        ("confirmation cancel", cancel.clone()),
+    ] {
+        let result = app
+            .host_action_on_message(button, &message_id)
+            .await
+            .expect("stale fallback/confirmation click returns a result");
+        assert_eq!(
+            result.toast.as_deref(),
+            Some("权限卡片已过期，请重试"),
+            "{name} must be reported stale"
+        );
+        let text = card_text(result.card.as_ref().expect("stale result card"));
+        assert!(text.contains("过期") && text.contains("未发送"), "{name}: {text}");
+        assert!(
+            !text.contains(crate::feishu::card::permission::FALLBACK_PERMISSION_CONFIRM_HEADER),
+            "{name} must not build a new confirmation card: {text}"
+        );
+        assert!(replies.lock().await.is_empty(), "{name} must not reply");
+        assert!(
+            !app.requests_handle()
+                .answered_requests
+                .lock()
+                .await
+                .contains("per_reuse_fallback"),
+            "{name} must not claim the request"
+        );
+    }
+
+    // Matching fingerprint still replies the exact long reject id.
+    pending.lock().await[0].options = old_options;
+    app.host_action_on_message(long_reject, &message_id)
+        .await
+        .expect("matching fallback reject click returns a result");
+    assert_eq!(
+        replies.lock().await.as_slice(),
+        &[("per_reuse_fallback".to_string(), old_long_reject)],
+        "a matching fingerprint resolves and replies the exact long id"
+    );
+}
+
+/// A stale pager callback must not change pages or rebuild against a reused
+/// request id's option list; restoring the matching list pages normally.
+#[tokio::test]
+async fn reused_request_id_stale_paging_cards_do_not_page_or_reply() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let old_options: Vec<PermissionOption> = (0..13)
+        .map(|index| PermissionOption {
+            option_id: format!("old_{index:02}_{}", "o".repeat(11_000)),
+            name: format!("Old choice {index:02}"),
+            kind: PermissionOptionKind::RejectOnce,
+        })
+        .collect();
+    let new_options: Vec<PermissionOption> = (0..13)
+        .map(|index| PermissionOption {
+            option_id: format!("new_{index:02}_{}", "n".repeat(11_000)),
+            name: format!("New choice {index:02}"),
+            kind: if index == 0 {
+                PermissionOptionKind::AllowOnce
+            } else {
+                PermissionOptionKind::RejectAlways
+            },
+        })
+        .collect();
+    for inline in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let request_id = if inline {
+            "per_reuse_page_inline"
+        } else {
+            "per_reuse_page_ordinary"
+        };
+        let mut backend = MockBackend::new(realistic_parts());
+        backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+            request_id: request_id.into(),
+            session_id: Some("ses_test".into()),
+            permission: Some("bash".into()),
+            patterns: vec!["ls".into()],
+            metadata: None,
+            always: Vec::new(),
+            options: old_options.clone(),
+            decision: Default::default(),
+        }]);
+        let pending = std::sync::Arc::clone(&backend.permissions);
+        let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+        let (app, platform) = build_app(cfg, backend).await;
+        if inline {
+            seed_live_card(&app, "ses_test", "om_live").await;
+        } else {
+            seed_session(&app, "ses_test", "/work").await;
+        }
+        let mut seen = std::collections::HashSet::new();
+        app.permission.sweep(&app.flow_handles(), &mut seen).await;
+        let (card, message_id) = if inline {
+            (
+                Turn::rendered_card(&app.cards_handle(), "ses_test")
+                    .await
+                    .expect("inline card renders"),
+                None,
+            )
+        } else {
+            (
+                platform
+                    .sent_cards()
+                    .await
+                    .into_iter()
+                    .next()
+                    .expect("standalone card"),
+                Some(
+                    app.permission
+                        .sent_cards
+                        .lock()
+                        .await
+                        .get(request_id)
+                        .expect("standalone card recorded")
+                        .message_id
+                        .clone(),
+                ),
+            )
+        };
+        let next = button_with_label(&card, "下一页 ▶");
+        assert!(next.get("options_digest").is_some());
+
+        pending.lock().await[0].options = new_options.clone();
+        let result = if inline {
+            app.host_action(next.clone())
+                .await
+                .expect("stale inline page click")
+        } else {
+            app.host_action_on_message(next.clone(), message_id.as_deref().unwrap())
+                .await
+                .expect("stale standalone page click")
+        };
+        assert_eq!(result.toast.as_deref(), Some("权限卡片已过期，请重试"));
+        if inline {
+            assert!(result.card.is_none());
+            let live = Turn::rendered_card(&app.cards_handle(), "ses_test")
+                .await
+                .expect("live card still renders");
+            assert!(
+                card_text(&live).contains("Old choice 00") && !card_text(&live).contains("New choice"),
+                "the stale click must not repaint the live card: {}",
+                card_text(&live)
+            );
+        } else {
+            let text = card_text(result.card.as_ref().expect("stale result card"));
+            assert!(text.contains("过期") && text.contains("未发送"), "{text}");
+            assert!(!text.contains("New choice"), "{text}");
+        }
+        assert!(replies.lock().await.is_empty());
+        assert!(
+            !app.requests_handle()
+                .answered_requests
+                .lock()
+                .await
+                .contains(request_id)
+        );
+
+        pending.lock().await[0].options = old_options.clone();
+        let result = if inline {
+            app.host_action(next).await.expect("matching inline page click")
+        } else {
+            app.host_action_on_message(next, message_id.as_deref().unwrap())
+                .await
+                .expect("matching standalone page click")
+        };
+        let paged = result.card.expect("matching page click returns page 2");
+        assert!(
+            card_text(&paged).contains("Old choice 12") && !card_text(&paged).contains("New choice"),
+            "the matching fingerprint pages the old list: {}",
+            card_text(&paged)
+        );
+        assert!(replies.lock().await.is_empty(), "a page click never replies");
+    }
+}
+
+/// Auto-Accept and a blocked companion proof must both reject a stale option
+/// fingerprint before approving anything or forcing a refusal.
+#[tokio::test]
+async fn reused_request_id_stale_autoaccept_and_blocked_proof_do_not_act() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let old_allow = format!("old_allow_{}", "a".repeat(11_000));
+    let old_reject = format!("old_reject_{}", "r".repeat(11_000));
+    let new_allow = format!("new_allow_{}", "n".repeat(11_000));
+    let new_reject = format!("new_reject_{}", "x".repeat(11_000));
+    let old_options = vec![
+        PermissionOption {
+            option_id: old_allow,
+            name: "Old allow".into(),
+            kind: PermissionOptionKind::AllowOnce,
+        },
+        PermissionOption {
+            option_id: old_reject,
+            name: "Old reject".into(),
+            kind: PermissionOptionKind::RejectOnce,
+        },
+    ];
+    let new_options = vec![
+        PermissionOption {
+            option_id: new_allow,
+            name: "New allow".into(),
+            kind: PermissionOptionKind::AllowOnce,
+        },
+        PermissionOption {
+            option_id: new_reject,
+            name: "New reject".into(),
+            kind: PermissionOptionKind::RejectOnce,
+        },
+    ];
+
+    // Auto-Accept: without the fingerprint check this would turn the mode on
+    // and approve the reused request through its new allow-once id.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_reuse_autoaccept".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec!["ls".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: old_options.clone(),
+        decision: Default::default(),
+    }]);
+    let pending = std::sync::Arc::clone(&backend.permissions);
+    let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_live_card(&app, "ses_test", "om_live").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+    let card = Turn::rendered_card(&app.cards_handle(), "ses_test")
+        .await
+        .expect("inline card renders");
+    let toggle = button_with_label(&card, "⚡ 开启自动授权");
+    assert!(toggle.get("options_digest").is_some());
+    pending.lock().await[0].options = new_options.clone();
+    let result = app.host_action(toggle).await.expect("stale autoaccept click");
+    assert_eq!(result.toast.as_deref(), Some("权限卡片已过期，请重试"));
+    assert!(
+        replies.lock().await.is_empty(),
+        "no new allow-once id is approved"
+    );
+    assert!(
+        !app.sessions
+            .lock()
+            .await
+            .entry_for_session("ses_test")
+            .is_some_and(|entry| entry.auto_accept),
+        "a stale toggle must not flip Auto-Accept"
+    );
+    assert!(
+        !app.requests_handle()
+            .answered_requests
+            .lock()
+            .await
+            .contains("per_reuse_autoaccept")
+    );
+
+    // Blocked companion proof: without the fingerprint check the click would
+    // take the forced-refusal path and send a reject id.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut request = long_permission("per_reuse_blocked", "ses_test", 5_000);
+    request.options = old_options;
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![request]);
+    let pending = std::sync::Arc::clone(&backend.permissions);
+    let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+    let cancels = std::sync::Arc::clone(&backend.cancel_permission_calls);
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_live_card(&app, "ses_test", "om_live").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+    let card = Turn::rendered_card(&app.cards_handle(), "ses_test")
+        .await
+        .expect("summary card renders");
+    let mut allow = button_with_label(&card, "Old allow");
+    assert!(allow.get("options_digest").is_some());
+    if let Some(object) = allow.as_object_mut() {
+        object.remove("summary");
+        object.remove("target_digest");
+    }
+    app.permission.surfaces.set_companion(
+        "per_reuse_blocked",
+        crate::bridge::surfaces::CompanionDelivery {
+            message_id: "om_post".into(),
+            lane: crate::bridge::surfaces::CompanionLane::RichText,
+            target_digest: 0,
+        },
+    );
+    Turn::set_card_state(
+        &app.cards_handle(),
+        "ses_test",
+        crate::feishu::card::CardState::Idle,
+    )
+    .await;
+    pending.lock().await[0].options = new_options;
+    let result = app.host_action(allow).await.expect("stale blocked-proof click");
+    assert_eq!(result.toast.as_deref(), Some("权限卡片已过期，请重试"));
+    assert!(replies.lock().await.is_empty(), "no stale reply is sent");
+    assert!(cancels.lock().await.is_empty(), "no stale cancel is sent");
+    assert!(
+        !app.requests_handle()
+            .answered_requests
+            .lock()
+            .await
+            .contains("per_reuse_blocked")
+    );
+}
+
+/// Legacy cards without the option fingerprint keep their old callback
+/// behavior: short inline ids reply directly, and long ids resolve by index
+/// after the authoritative pending read.
+#[tokio::test]
+async fn legacy_cards_without_options_fingerprint_keep_working() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let long_reject = format!("legacy_reject_{}", "r".repeat(11_000));
+    for (label, is_long_reject) in [("Old allow", false), ("Old reject", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let request_id = if is_long_reject {
+            "per_legacy_long"
+        } else {
+            "per_legacy_short"
+        };
+        let mut backend = MockBackend::new(realistic_parts());
+        backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+            request_id: request_id.into(),
+            session_id: Some("ses_test".into()),
+            permission: Some("bash".into()),
+            patterns: vec!["ls".into()],
+            metadata: None,
+            always: Vec::new(),
+            options: vec![
+                PermissionOption {
+                    option_id: "legacy_short_allow".into(),
+                    name: "Old allow".into(),
+                    kind: PermissionOptionKind::AllowOnce,
+                },
+                PermissionOption {
+                    option_id: long_reject.clone(),
+                    name: "Old reject".into(),
+                    kind: PermissionOptionKind::RejectOnce,
+                },
+            ],
+            decision: Default::default(),
+        }]);
+        let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+        let (app, platform) = build_app(cfg, backend).await;
+        seed_session(&app, "ses_test", "/work").await;
+        let mut seen = std::collections::HashSet::new();
+        app.permission.sweep(&app.flow_handles(), &mut seen).await;
+        let card = platform
+            .sent_cards()
+            .await
+            .into_iter()
+            .next()
+            .expect("standalone card");
+        let message_id = app
+            .permission
+            .sent_cards
+            .lock()
+            .await
+            .get(request_id)
+            .expect("standalone card recorded")
+            .message_id
+            .clone();
+        let mut button = button_with_label(&card, label);
+        // Simulate a card from before the option fingerprint was introduced.
+        button
+            .as_object_mut()
+            .expect("button callback is an object")
+            .remove("options_digest");
+        app.host_action_on_message(button, &message_id)
+            .await
+            .expect("legacy card click returns a result");
+        let expected = if is_long_reject {
+            long_reject.clone()
+        } else {
+            "legacy_short_allow".to_string()
+        };
+        assert_eq!(
+            replies.lock().await.as_slice(),
+            &[(request_id.to_string(), expected)],
+            "a legacy card without a fingerprint still replies its exact id"
+        );
+    }
+}
