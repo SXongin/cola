@@ -71,6 +71,19 @@ impl StopReason {
     }
 }
 
+/// The authoritative outcome of recording a prompt deadline against a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptTimeoutOutcome {
+    /// The active turn was freshly marked timed out.
+    MarkedTimeout,
+    /// `/stop` already marked the same turn cancelled while the deadline raced
+    /// with its cancellation signal; the waiter must keep the cancelled-grace
+    /// path and settle or abandon this turn.
+    AlreadyCancelled,
+    /// No matching active turn exists any more; the waiter can simply release.
+    NotActive,
+}
+
 /// One generation-scoped view of a Session's cancellation state.
 pub(crate) struct CancelState {
     pub(crate) generation: u64,
@@ -437,30 +450,36 @@ impl AcpSessionStore {
 
     /// Record a visible timeout failure for the turn while quarantining the
     /// Session until its late response or process death settles the agent turn.
+    /// If `/stop` already marked this same turn cancelled, report that instead
+    /// of overwriting the cancellation outcome.
     pub(crate) fn timeout_prompt(
         &self,
         session_id: &str,
         generation: u64,
         turn_id: u64,
         error: MessageError,
-    ) -> bool {
+    ) -> PromptTimeoutOutcome {
         let mut state = self.state.lock().expect("acp sessions");
         let Some(session) = state.sessions.get_mut(session_id) else {
-            return false;
+            return PromptTimeoutOutcome::NotActive;
         };
         if session.generation != generation {
-            return false;
+            return PromptTimeoutOutcome::NotActive;
         }
-        let matched = session.active_turn.as_mut().is_some_and(|active| {
-            if active.id == turn_id && !active.timed_out && !active.cancelled {
-                active.timed_out = true;
-                true
-            } else {
-                false
-            }
-        });
-        if !matched {
-            return false;
+        let Some(active) = session.active_turn else {
+            return PromptTimeoutOutcome::NotActive;
+        };
+        if active.id != turn_id {
+            return PromptTimeoutOutcome::NotActive;
+        }
+        if active.cancelled {
+            return PromptTimeoutOutcome::AlreadyCancelled;
+        }
+        if active.timed_out {
+            return PromptTimeoutOutcome::MarkedTimeout;
+        }
+        if let Some(active) = session.active_turn.as_mut() {
+            active.timed_out = true;
         }
         session.discard_updates = true;
         let index = session.ensure_assistant();
@@ -476,11 +495,12 @@ impl AcpSessionStore {
         session.active_assistant = None;
         session.active_external_user = None;
         session.updated_ms = ts;
-        true
+        PromptTimeoutOutcome::MarkedTimeout
     }
 
-    /// Release the timeout quarantine once the timed-out turn's pending request
-    /// settles or its process dies/restarts, making the Session idle again.
+    /// Release the timeout or cancellation quarantine once the active turn's
+    /// pending request settles, making the Session idle again with its
+    /// recorded outcome intact.
     pub(crate) fn settle_timed_out_prompt(&self, session_id: &str, generation: u64, turn_id: u64) {
         let mut state = self.state.lock().expect("acp sessions");
         let Some(session) = state.sessions.get_mut(session_id) else {
@@ -491,7 +511,7 @@ impl AcpSessionStore {
         }
         if session
             .active_turn
-            .is_some_and(|active| active.id == turn_id && active.timed_out)
+            .is_some_and(|active| active.id == turn_id && (active.timed_out || active.cancelled))
         {
             session.active_turn = None;
             session.cancel_tx = None;

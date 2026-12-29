@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -1728,4 +1729,133 @@ async fn stop_settles_cancelled_turn_when_agent_answers_within_grace() {
     client.interrupt(&session_id).await.expect("stop later turn");
     wait_idle(&client, &session_id).await;
     assert_eq!(process.pending_count(), 0);
+}
+
+#[tokio::test]
+async fn delayed_stop_past_prompt_deadline_settles_cancelled_within_grace() {
+    let fake = FakeAcpAgent::new();
+    let args = vec![
+        "--prompt-wait-for-cancel".to_string(),
+        "--cancel-delay-ms".to_string(),
+        "50".to_string(),
+    ];
+    let client = Arc::new(
+        AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
+            request: Duration::from_millis(500),
+            prompt: Duration::from_millis(80),
+            cancel_grace: Duration::from_millis(600),
+        }),
+    );
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    let process = super::process_of(&client).await;
+    prompt(&client, &session_id, "问题", "msg_cola_race").await;
+    fake.wait_for_requests("session/prompt", 1).await;
+
+    let lock = client.session_lock(&session_id);
+    let guard = lock.lock().await;
+    let stop_client = Arc::clone(&client);
+    let stop_session = session_id.clone();
+    let stop = tokio::spawn(async move { stop_client.interrupt(&stop_session).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(guard);
+    stop.await.expect("stop task").expect("delayed /stop succeeds");
+
+    wait_idle(&client, &session_id).await;
+    let transcript = client.transcript(&session_id).await.expect("transcript");
+    let anchor = transcript
+        .anchor_of_user("msg_cola_race")
+        .expect("race turn anchor");
+    let assistant = transcript.messages.last().expect("assistant message");
+    assert_eq!(
+        assistant.error.as_ref().map(|error| &error.kind),
+        Some(&MessageErrorKind::Aborted),
+        "the cancelled outcome survives the deadline path"
+    );
+    assert!(matches!(
+        transcript.settle(Some(&anchor)),
+        TurnSettle::Failed(error) if error.kind.is_aborted()
+    ));
+    assert_eq!(process.pending_count(), 0);
+    assert_eq!(
+        client.session_status(&session_id, None).await.expect("status"),
+        Some(SessionStatus::Idle),
+        "the session is not left stuck Busy"
+    );
+
+    prompt(&client, &session_id, "之后", "msg_cola_after_race").await;
+    fake.wait_for_requests("session/prompt", 2).await;
+    assert_eq!(
+        client
+            .session_status(&session_id, None)
+            .await
+            .expect("next status"),
+        Some(SessionStatus::Busy),
+        "a subsequent prompt is accepted after the race settles"
+    );
+    client.interrupt(&session_id).await.expect("stop later turn");
+    wait_idle(&client, &session_id).await;
+}
+
+#[tokio::test]
+async fn delayed_stop_past_prompt_deadline_abandons_when_cancel_is_ignored() {
+    let fake = FakeAcpAgent::new();
+    let args = vec!["--hang-prompt-times".to_string(), "1".to_string()];
+    let client = Arc::new(
+        AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
+            request: Duration::from_millis(500),
+            prompt: Duration::from_millis(80),
+            cancel_grace: Duration::from_millis(250),
+        }),
+    );
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    let process = super::process_of(&client).await;
+    prompt(&client, &session_id, "问题", "msg_cola_race_ignored").await;
+    fake.wait_for_requests("session/prompt", 1).await;
+
+    let lock = client.session_lock(&session_id);
+    let guard = lock.lock().await;
+    let stop_client = Arc::clone(&client);
+    let stop_session = session_id.clone();
+    let stop = tokio::spawn(async move { stop_client.interrupt(&stop_session).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(guard);
+    stop.await.expect("stop task").expect("delayed /stop succeeds");
+
+    wait_until("abandoned after ignored cancel grace", || async {
+        match client.session_status(&session_id, None).await {
+            Err(error) if error.to_string().contains("abandoned") => Some(()),
+            _ => None,
+        }
+    })
+    .await;
+    assert!(process.is_alive().await, "shared process stays alive");
+    assert_eq!(process.pending_count(), 0);
+    let stale = client
+        .prompt(
+            &session_id,
+            "旧会话",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_stale_race"),
+        )
+        .await
+        .expect_err("abandoned race session fails visibly");
+    assert!(stale.to_string().contains("abandoned"), "{stale}");
+
+    let fresh = create_session(&client, &directory).await;
+    assert_eq!(fake.starts().len(), 1, "fresh session reuses the live process");
+    prompt(&client, &fresh, "新会话", "msg_cola_fresh_race").await;
+    wait_idle(&client, &fresh).await;
+    let transcript = client.transcript(&fresh).await.expect("fresh transcript");
+    let anchor = transcript
+        .anchor_of_user("msg_cola_fresh_race")
+        .expect("fresh anchor");
+    assert_eq!(transcript.settle(Some(&anchor)), TurnSettle::Complete);
 }
