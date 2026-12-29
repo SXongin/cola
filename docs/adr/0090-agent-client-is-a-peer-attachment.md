@@ -19,6 +19,10 @@
 > **Amended by ADR-0145**: the active Agent Client is switched by the Feishu
 > `/client` command, which rewrites `bridge.default_client` and restarts cola;
 > per-chat multi-client routing and per-card client labels remain deferred.
+> **Amended by ADR-0147**: decision 4's deferred ACP mode lands as the generic
+> `kind = "acp"` Agent Client — one cola-spawned ACP v1 stdio agent process,
+> full client-side file-system/terminal callbacks on the host, and no **Peer
+> Attachment** promise (neither advertised nor forbidden).
 > The body below is the historical record and is not rewritten; this banner is
 > authoritative (convention: #1065).
 
