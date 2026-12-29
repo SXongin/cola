@@ -32,8 +32,16 @@ async fn acp_bridge_app(args: &[String]) -> AcpBridgeFixture {
 }
 
 async fn acp_bridge_app_with_timeouts(args: &[String], timeouts: AcpTimeouts) -> AcpBridgeFixture {
+    acp_bridge_app_in_project(args, timeouts, "project").await
+}
+
+async fn acp_bridge_app_in_project(
+    args: &[String],
+    timeouts: AcpTimeouts,
+    project_name: &str,
+) -> AcpBridgeFixture {
     let fake = FakeAcpAgent::new();
-    let project = fake.dir().join("project");
+    let project = fake.dir().join(project_name);
     std::fs::create_dir_all(&project).expect("project dir");
     let project = project.to_string_lossy().into_owned();
     let client = Arc::new(AcpClient::new(config_with_args(&fake, args)).with_timeouts(timeouts));
@@ -332,4 +340,35 @@ async fn hung_prompt_times_out_to_failure_card() {
         crate::bridge::turn::Turn::card_state(&fixture.app.cards_handle(), &fixture.session_id).await,
         Some(CardState::Error)
     );
+}
+
+#[tokio::test]
+async fn bridge_turn_uses_spaced_session_directory() {
+    let fixture = acp_bridge_app_in_project(&[], AcpTimeouts::default(), " spaced ").await;
+    let expected = std::path::absolute(fixture.fake.dir().join(" spaced "))
+        .expect("absolute spaced directory")
+        .to_string_lossy()
+        .into_owned();
+    let cwds: Vec<String> = fixture
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/new")
+        .filter_map(|(_, request)| request["params"]["cwd"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(cwds, vec![expected.clone()]);
+
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "你好".into(),
+            None,
+        ))
+        .await;
+    let card = final_card(&fixture.platform).await;
+    assert_eq!(card_header(&card), "✅ 完成");
 }

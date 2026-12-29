@@ -1464,3 +1464,89 @@ async fn stalled_agent_queue_admission_and_stop_notify_are_bounded() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn create_session_preserves_leading_and_trailing_spaces_in_directory() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    let directory = fake.dir().join(" spaced ");
+    std::fs::create_dir_all(&directory).expect("spaced project dir");
+    let directory_string = directory.to_string_lossy().into_owned();
+    let expected = std::path::absolute(&directory)
+        .expect("absolute spaced path")
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(
+        expected.trim(),
+        expected,
+        "fixture path must keep its trailing space"
+    );
+
+    let session = client
+        .create_session(&session_input(&directory_string))
+        .await
+        .expect("create session in spaced directory");
+    let wire_cwd = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/new")
+        .filter_map(|(_, request)| request["params"]["cwd"].as_str().map(str::to_string))
+        .next_back()
+        .expect("session/new carried a cwd");
+    assert_eq!(wire_cwd, expected, "wire cwd preserves exact spaces");
+    assert_eq!(
+        session
+            .location
+            .as_ref()
+            .and_then(|location| location["directory"].as_str()),
+        Some(expected.as_str()),
+        "Session location returns the exact cwd"
+    );
+    assert_eq!(
+        client
+            .session_info(&session.id, None)
+            .await
+            .expect("session info")
+            .directory,
+        expected,
+        "session info returns the exact cwd"
+    );
+}
+
+#[tokio::test]
+async fn create_session_uses_current_directory_for_missing_or_empty_directory() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    let expected = std::path::absolute(std::env::current_dir().expect("current directory"))
+        .expect("absolute current directory")
+        .to_string_lossy()
+        .into_owned();
+
+    let mut missing = session_input("");
+    missing.location = None;
+    let missing_session = client
+        .create_session(&missing)
+        .await
+        .expect("missing directory falls back to current directory");
+    let empty_session = client
+        .create_session(&session_input(""))
+        .await
+        .expect("empty directory falls back to current directory");
+
+    let cwds: Vec<String> = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/new")
+        .filter_map(|(_, request)| request["params"]["cwd"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(cwds, vec![expected.clone(), expected.clone()]);
+    for session in [missing_session, empty_session] {
+        assert_eq!(
+            session
+                .location
+                .as_ref()
+                .and_then(|location| location["directory"].as_str()),
+            Some(expected.as_str())
+        );
+    }
+}
