@@ -25,12 +25,10 @@ pub struct AcpConfig {
 }
 
 impl AcpConfig {
-    /// The configured command plus arguments for diagnostics and logs.
+    /// The configured executable for diagnostics and reports; raw arguments
+    /// are never included because they may carry credentials.
     pub fn command_line(&self) -> String {
-        std::iter::once(self.command.as_str())
-            .chain(self.args.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join(" ")
+        self.command.clone()
     }
 
     /// The neutral endpoint spelling used by status/preflight rows.

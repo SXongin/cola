@@ -414,12 +414,7 @@ async fn acp_checks(
     match &resolved {
         Some(path) => checks.push(Check::pass(
             "ACP 命令",
-            format!(
-                "{}（解析为 {}，参数 {}）",
-                settings.command,
-                path.display(),
-                settings.args.len()
-            ),
+            format!("{}（解析为 {}）", settings.command, path.display()),
         )),
         None => checks.push(Check::fail(
             "ACP 命令",

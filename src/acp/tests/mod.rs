@@ -751,6 +751,119 @@ fn windows_descendant_cleanup_builds_a_guarded_powershell_walk() {
     );
 }
 
+#[tokio::test]
+async fn spawn_failure_does_not_echo_acp_args() {
+    let fake = FakeAcpAgent::new();
+    let settings = crate::config::AcpConfig {
+        command: fake
+            .dir()
+            .join("missing-agent-with-secret-args")
+            .display()
+            .to_string(),
+        args: vec!["--token".to_string(), "super-secret-arg-value".to_string()],
+        env: Default::default(),
+    };
+    let client = AcpClient::new(settings.clone());
+
+    let message = client
+        .ensure_attached(EnsureAttached {
+            allow_spawn: true,
+            heal_when_busy: false,
+            busy: &never_busy(),
+            boot: false,
+        })
+        .await
+        .expect_err("missing executable fails")
+        .to_string();
+    assert!(message.contains(&settings.command), "{message}");
+    assert!(!message.contains("super-secret-arg-value"), "{message}");
+    assert!(!message.contains("--token"), "{message}");
+
+    let report = client.client_report().await.expect("report");
+    assert!(report.endpoint.contains(&settings.command), "{}", report.endpoint);
+    assert!(
+        !report.endpoint.contains("super-secret-arg-value"),
+        "{}",
+        report.endpoint
+    );
+    assert!(!report.endpoint.contains("--token"), "{}", report.endpoint);
+
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let preflight = crate::preflight::local_preflight(&state, Some(&client), false, false).await;
+    let rendered = crate::preflight::render_preflight(&preflight);
+    assert!(!rendered.contains("super-secret-arg-value"), "{rendered}");
+    assert!(!rendered.contains("--token"), "{rendered}");
+    assert!(rendered.contains(&settings.command), "{rendered}");
+}
+
+#[tokio::test]
+async fn initialize_version_mismatch_does_not_echo_acp_args() {
+    let fake = FakeAcpAgent::new();
+    let settings = fake.config(&["--protocol-version", "2", "--token", "super-secret-init"]);
+    let client = AcpClient::new(settings.clone());
+
+    let message = client
+        .ensure_attached(EnsureAttached {
+            allow_spawn: true,
+            heal_when_busy: false,
+            busy: &never_busy(),
+            boot: false,
+        })
+        .await
+        .expect_err("version mismatch fails")
+        .to_string();
+    assert!(message.contains(&settings.command), "{message}");
+    assert!(!message.contains("super-secret-init"), "{message}");
+    assert!(!message.contains("--token"), "{message}");
+
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let preflight = crate::preflight::local_preflight(&state, Some(&client), false, true).await;
+    let rendered = crate::preflight::render_preflight(&preflight);
+    assert!(!rendered.contains("super-secret-init"), "{rendered}");
+    assert!(!rendered.contains("--token"), "{rendered}");
+    assert!(rendered.contains(&settings.command), "{rendered}");
+}
+
+#[tokio::test]
+async fn status_and_doctor_diagnostics_omit_acp_args_after_initialize() {
+    let fake = FakeAcpAgent::new();
+    let settings = fake.config(&["--token", "super-secret-status"]);
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let client = AcpClient::new(settings.clone());
+
+    let status_before = crate::status::gather(&state, &fake.dir().join("cola.log"), Some(&client)).await;
+    let rendered_before = crate::status::render(&status_before);
+    assert!(rendered_before.contains(&settings.command), "{rendered_before}");
+    assert!(
+        !rendered_before.contains("super-secret-status"),
+        "{rendered_before}"
+    );
+    assert!(!rendered_before.contains("--token"), "{rendered_before}");
+
+    let preflight = crate::preflight::local_preflight(&state, Some(&client), false, true).await;
+    assert!(preflight.ready, "{:?}", preflight.checks);
+    let rendered_preflight = crate::preflight::render_preflight(&preflight);
+    assert!(
+        !rendered_preflight.contains("super-secret-status"),
+        "{rendered_preflight}"
+    );
+    assert!(!rendered_preflight.contains("--token"), "{rendered_preflight}");
+
+    let status_after = crate::status::gather(&state, &fake.dir().join("cola.log"), Some(&client)).await;
+    let rendered_after = crate::status::render(&status_after);
+    assert!(
+        !rendered_after.contains("super-secret-status"),
+        "{rendered_after}"
+    );
+    assert!(!rendered_after.contains("--token"), "{rendered_after}");
+    let json = crate::status::render_json(&status_after).to_string();
+    assert!(!json.contains("super-secret-status"), "{json}");
+    assert!(!json.contains("--token"), "{json}");
+}
+
 #[test]
 fn windows_taskkill_tree_arguments_force_kill_the_pid_tree() {
     assert_eq!(
