@@ -685,9 +685,51 @@ fn windows_batch_invocation_rejects_unsafe_paths_and_arguments() {
     }
 }
 
+#[test]
+fn windows_batch_invocation_quotes_embedded_quote_trailing_slash_and_specials() {
+    use std::collections::BTreeMap;
+    let env = BTreeMap::from([("COMSPEC".to_string(), "cmd.exe".to_string())]);
+    let args = vec![
+        r#"say "hi""#.to_string(),
+        r"ends\".to_string(),
+        "naïve-arg".to_string(),
+        "bang!".to_string(),
+        "caret^value".to_string(),
+    ];
+    let invocation = super::client::batch_invocation(std::path::Path::new(r"C:\agents\a.cmd"), &args, &env)
+        .expect("batch invocation");
+
+    assert!(
+        invocation.command_line.starts_with(r#"""C:\agents\a.cmd" "#),
+        "{}",
+        invocation.command_line
+    );
+    for expected in [
+        "\"say \"\"hi\"",
+        "\"ends\\\\\"",
+        " naïve-arg",
+        " \"bang!\"",
+        " \"caret^value\"",
+    ] {
+        assert!(
+            invocation.command_line.contains(expected),
+            "expected {expected:?} in {}",
+            invocation.command_line
+        );
+    }
+}
+
+#[test]
+fn windows_taskkill_tree_arguments_force_kill_the_pid_tree() {
+    assert_eq!(
+        super::transport::taskkill_tree_args(4321),
+        vec!["/F", "/T", "/PID", "4321"]
+    );
+}
+
 #[cfg(windows)]
-fn batch_agent_settings(fake: &FakeAcpAgent) -> crate::config::AcpConfig {
-    let mut settings = fake.config(&[]);
+fn batch_agent_settings(fake: &FakeAcpAgent, extra_args: &[&str]) -> crate::config::AcpConfig {
+    let mut settings = fake.config(extra_args);
     let executable = settings.command.clone();
     let bin_dir = fake.dir().join("bin");
     std::fs::create_dir_all(&bin_dir).expect("bin dir");
@@ -707,7 +749,7 @@ fn batch_agent_settings(fake: &FakeAcpAgent) -> crate::config::AcpConfig {
 #[tokio::test]
 async fn windows_batch_agent_first_demand_initializes_through_configured_path() {
     let fake = FakeAcpAgent::new();
-    let settings = batch_agent_settings(&fake);
+    let settings = batch_agent_settings(&fake, &[]);
     let name = settings.command.clone();
     assert!(
         super::client::resolve_command(&name, &settings.env).is_some_and(|path| path
@@ -718,18 +760,20 @@ async fn windows_batch_agent_first_demand_initializes_through_configured_path() 
 
     assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
     assert_eq!(fake.starts().len(), 1);
+    let pid = fake.starts()[0]["pid"].as_u64().expect("agent pid") as i32;
     assert!(fake.requests().iter().any(|(method, _)| method == "initialize"));
     let report = client.client_report().await.expect("report");
     assert_eq!(report.state, crate::backend::lifecycle::ClientState::Attached);
     assert_eq!(report.version.as_deref(), Some("1.2.3"));
     client.detach(Duration::from_secs(2)).await;
+    wait_pid_gone(pid).await;
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_batch_agent_doctor_probe_initializes_through_configured_path() {
     let fake = FakeAcpAgent::new();
-    let settings = batch_agent_settings(&fake);
+    let settings = batch_agent_settings(&fake, &["--ignore-stdin-eof"]);
     let path = write_acp_config(&fake, &settings);
     let state = crate::status::ConfigState::from_path(&path);
     let client = AcpClient::new(settings);
@@ -751,8 +795,48 @@ async fn windows_batch_agent_doctor_probe_initializes_through_configured_path() 
         );
     }
     assert_eq!(fake.starts().len(), 1);
+    let pid = fake.starts()[0]["pid"].as_u64().expect("agent pid") as i32;
     assert!(fake.requests().iter().any(|(method, _)| method == "initialize"));
     client.detach(Duration::from_secs(2)).await;
+    wait_pid_gone(pid).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_batch_agent_restart_kills_the_descendant_process() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(batch_agent_settings(&fake, &["--ignore-stdin-eof"]));
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let old_pid = fake.starts()[0]["pid"].as_u64().expect("old pid") as i32;
+
+    assert_eq!(client.restart_server().await.unwrap(), RestartOutcome::Restarted);
+
+    let starts = fake.starts();
+    assert_eq!(starts.len(), 2, "one replacement process");
+    let new_pid = starts[1]["pid"].as_u64().expect("new pid") as i32;
+    assert_ne!(old_pid, new_pid);
+    wait_pid_gone(old_pid).await;
+    client.detach(Duration::from_secs(2)).await;
+    wait_pid_gone(new_pid).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_batch_agent_doctor_cleanup_kills_the_descendant_process() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(batch_agent_settings(&fake, &["--ignore-stdin-eof"]));
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let pid = fake.starts()[0]["pid"].as_u64().expect("pid") as i32;
+    let state = crate::status::ConfigState::from_env(Some(
+        fake.dir().join("missing-doctor-config.toml").to_str().unwrap(),
+    ));
+
+    let ready = crate::status::run_doctor(&state, &fake.dir().join("doctor.log"), Some(&client), false, true)
+        .await
+        .expect("doctor runs");
+
+    assert!(!ready, "the missing config fails doctor");
+    wait_pid_gone(pid).await;
 }
 
 #[tokio::test]

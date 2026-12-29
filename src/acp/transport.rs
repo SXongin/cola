@@ -66,10 +66,39 @@ impl ProcessShared {
     }
 }
 
+/// The owned child process plus, on Windows, the wrapper PID whose process
+/// tree must be terminated for batch-launched agents.
+struct ChildSlot {
+    child: Child,
+    tree_pid: Option<u32>,
+}
+
+impl ChildSlot {
+    fn disarm(&mut self) {
+        self.tree_pid = None;
+    }
+}
+
+impl Drop for ChildSlot {
+    fn drop(&mut self) {
+        let pid = self.tree_pid.take();
+        #[cfg(windows)]
+        {
+            if let Some(pid) = pid {
+                kill_process_tree(pid);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+        }
+    }
+}
+
 /// One live ACP agent process and its JSON-RPC transport.
 pub(crate) struct AcpProcess {
     shared: Arc<ProcessShared>,
-    child: Arc<tokio::sync::Mutex<Option<Child>>>,
+    child: Arc<Mutex<Option<ChildSlot>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -93,6 +122,8 @@ impl AcpProcess {
                 command: command_line.clone(),
                 detail,
             })?;
+        #[cfg(windows)]
+        let batch_wrapped = matches!(&invocation, super::client::ProcessInvocation::WindowsBatch(_));
         let mut command = match invocation {
             super::client::ProcessInvocation::Direct { program, args } => {
                 let mut command = Command::new(program);
@@ -104,11 +135,12 @@ impl AcpProcess {
                 command.args(&invocation.flags);
                 #[cfg(windows)]
                 {
-                    use std::os::windows::process::CommandExt;
                     command.raw_arg(std::ffi::OsStr::new(&invocation.command_line));
                 }
                 #[cfg(not(windows))]
-                let _ = &invocation.command_line;
+                {
+                    let _ = &invocation.command_line;
+                }
                 command
             }
         };
@@ -134,6 +166,10 @@ impl AcpProcess {
             command: command_line.clone(),
             detail: "process did not expose a stderr pipe".to_string(),
         })?;
+        #[cfg(windows)]
+        let tree_pid = if batch_wrapped { child.id() } else { None };
+        #[cfg(not(windows))]
+        let tree_pid = None;
         let (outgoing, outgoing_rx) = mpsc::channel(OUTGOING_CAPACITY);
         let shared = Arc::new(ProcessShared {
             command: command_line.clone(),
@@ -143,7 +179,7 @@ impl AcpProcess {
             next_id: AtomicU64::new(1),
             outgoing,
         });
-        let child = Arc::new(tokio::sync::Mutex::new(Some(child)));
+        let child = Arc::new(Mutex::new(Some(ChildSlot { child, tree_pid })));
         let weak = Arc::downgrade(&shared);
         let writer = tokio::spawn(write_loop(stdin, outgoing_rx, weak.clone()));
         let reader = tokio::spawn(read_loop(stdout, weak.clone()));
@@ -208,20 +244,24 @@ impl AcpProcess {
         if self.shared.closed.load(Ordering::SeqCst) {
             return false;
         }
-        let mut slot = self.child.lock().await;
-        let Some(child) = slot.as_mut() else {
+        let mut slot = self.child.lock().expect("acp child");
+        let Some(state) = slot.as_mut() else {
             return false;
         };
-        match child.try_wait() {
+        match state.child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) => {
-                *slot = None;
+                if let Some(mut exited) = slot.take() {
+                    exited.disarm();
+                }
                 drop(slot);
                 self.shared.fail_all(&format!("process exited with {status}"));
                 false
             }
             Err(error) => {
-                *slot = None;
+                if let Some(mut exited) = slot.take() {
+                    exited.disarm();
+                }
                 drop(slot);
                 self.shared.fail_all(&format!("process status failed: {error}"));
                 false
@@ -233,18 +273,24 @@ impl AcpProcess {
     /// a short grace to exit, then kill and reap it.
     pub(crate) async fn shutdown(&self) {
         self.shared.fail_all("process stopped");
-        let taken = self.child.lock().await.take();
+        let taken = self.child.lock().expect("acp child").take();
         for task in self.tasks.lock().expect("acp process tasks").drain(..) {
             task.abort();
         }
-        let Some(mut child) = taken else {
+        let Some(mut slot) = taken else {
             return;
         };
-        match tokio::time::timeout(STOP_GRACE, child.wait()).await {
-            Ok(_) => {}
+        match tokio::time::timeout(STOP_GRACE, slot.child.wait()).await {
+            Ok(_) => slot.disarm(),
             Err(_) => {
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                #[cfg(windows)]
+                {
+                    if let Some(pid) = slot.tree_pid.take() {
+                        kill_process_tree(pid);
+                    }
+                }
+                let _ = slot.child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), slot.child.wait()).await;
             }
         }
     }
@@ -257,7 +303,40 @@ impl Drop for AcpProcess {
                 task.abort();
             }
         }
+        if let Ok(mut slot) = self.child.lock() {
+            drop(slot.take());
+        }
         self.shared.fail_all("process dropped");
+    }
+}
+
+/// The `taskkill` arguments that terminate a batch wrapper and its descendants.
+#[cfg(any(windows, test))]
+pub(crate) fn taskkill_tree_args(pid: u32) -> Vec<String> {
+    vec![
+        "/F".to_string(),
+        "/T".to_string(),
+        "/PID".to_string(),
+        pid.to_string(),
+    ]
+}
+
+/// Terminate a Windows process tree rooted at a batch wrapper.
+#[cfg(windows)]
+fn kill_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+
+    let args = taskkill_tree_args(pid);
+    let status = std::process::Command::new("taskkill")
+        .args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(crate::windows_flags::CREATE_NO_WINDOW)
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => tracing::warn!("taskkill /F /T /PID {pid} failed: {status}"),
+        Err(error) => tracing::warn!("taskkill /F /T /PID {pid} could not run: {error}"),
     }
 }
 
@@ -422,22 +501,26 @@ async fn stderr_loop(stderr: tokio::process::ChildStderr, command: String) {
     }
 }
 
-async fn watch_child(child: Arc<tokio::sync::Mutex<Option<Child>>>, shared: Weak<ProcessShared>) {
+async fn watch_child(child: Arc<Mutex<Option<ChildSlot>>>, shared: Weak<ProcessShared>) {
     loop {
         tokio::time::sleep(WATCH_INTERVAL).await;
         let status = {
-            let mut slot = child.lock().await;
-            let Some(child) = slot.as_mut() else {
+            let mut slot = child.lock().expect("acp child");
+            let Some(state) = slot.as_mut() else {
                 return;
             };
-            match child.try_wait() {
+            match state.child.try_wait() {
                 Ok(None) => continue,
                 Ok(Some(status)) => {
-                    *slot = None;
+                    if let Some(mut exited) = slot.take() {
+                        exited.disarm();
+                    }
                     Some(format!("process exited with {status}"))
                 }
                 Err(error) => {
-                    *slot = None;
+                    if let Some(mut exited) = slot.take() {
+                        exited.disarm();
+                    }
                     Some(format!("process status failed: {error}"))
                 }
             }
