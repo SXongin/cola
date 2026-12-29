@@ -365,11 +365,15 @@ impl AcpClient {
         process
             .notify(
                 "session/cancel",
-                json!({ "sessionId": snapshot.wire_id }),
+                json!({ "sessionId": &snapshot.wire_id }),
                 self.timeouts.request,
             )
             .await
             .map_err(Self::client_error)?;
+        if let Some(turn_id) = snapshot.active_turn {
+            self.sessions
+                .mark_turn_cancelled(session_id, snapshot.generation, turn_id);
+        }
         Ok(())
     }
 
@@ -779,13 +783,76 @@ struct PromptWaiter {
     wire_session_id: String,
     process: Arc<AcpProcess>,
     timeouts: AcpTimeouts,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl PromptWaiter {
     async fn run(mut self) {
-        match self.pending.wait_step(self.timeouts.prompt).await {
-            WaitStep::Finished(result) => self.finish(result).await,
-            WaitStep::TimedOut => self.timeout().await,
+        let deadline = tokio::time::Instant::now() + self.timeouts.prompt;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                self.timeout().await;
+                return;
+            }
+            let step = tokio::select! {
+                biased;
+                changed = self.cancel_rx.changed() => match changed {
+                    Ok(()) if *self.cancel_rx.borrow() => {
+                        self.cancelled().await;
+                        return;
+                    }
+                    Ok(()) => continue,
+                    Err(_) => self.pending.wait_step(remaining).await,
+                },
+                step = self.pending.wait_step(remaining) => step,
+            };
+            match step {
+                WaitStep::Finished(result) => {
+                    self.finish(result).await;
+                    return;
+                }
+                WaitStep::TimedOut => {
+                    self.timeout().await;
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn cancelled(self) {
+        let PromptWaiter {
+            mut pending,
+            store,
+            session_lock,
+            session,
+            generation,
+            turn_id,
+            timeouts,
+            ..
+        } = self;
+        match pending.wait_step(timeouts.cancel_grace).await {
+            WaitStep::Finished(result) => {
+                if let Err(error) = &result {
+                    tracing::debug!(
+                        session = %session,
+                        "cancelled ACP prompt settled after process loss: {error}"
+                    );
+                }
+                drop(pending);
+                let _operation = session_lock.lock().await;
+                store.settle_cancelled_prompt(&session, generation, turn_id);
+            }
+            WaitStep::TimedOut => {
+                tracing::warn!(
+                    session = %session,
+                    grace_ms = timeouts.cancel_grace.as_millis(),
+                    "cancelled ACP prompt ignored cancel; abandoning the session"
+                );
+                drop(pending);
+                let _operation = session_lock.lock().await;
+                store.abandon_active_turn(&session, generation, turn_id);
+            }
         }
     }
 
@@ -824,6 +891,7 @@ impl PromptWaiter {
             wire_session_id,
             process,
             timeouts,
+            ..
         } = self;
         let timeout_error = pending.timeout_error(timeouts.prompt);
         {
@@ -868,7 +936,7 @@ impl PromptWaiter {
                 );
                 drop(pending);
                 let _operation = session_lock.lock().await;
-                store.abandon_timed_out_prompt(&session, generation, turn_id);
+                store.abandon_active_turn(&session, generation, turn_id);
                 return;
             }
         }
@@ -1017,7 +1085,7 @@ impl Backend for AcpClient {
                 client: "acp",
                 detail,
             })?;
-        let turn_id = self
+        let (turn_id, cancel_rx) = self
             .sessions
             .begin_prompt(session_id, generation, &chosen_id, text)?;
         let wire_session_id = self
@@ -1056,6 +1124,7 @@ impl Backend for AcpClient {
             wire_session_id: cancel_wire_session_id,
             process,
             timeouts: self.timeouts,
+            cancel_rx,
         };
         tokio::spawn(waiter.run());
         Ok(())

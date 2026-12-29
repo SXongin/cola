@@ -372,3 +372,41 @@ async fn bridge_turn_uses_spaced_session_directory() {
     let card = final_card(&fixture.platform).await;
     assert_eq!(card_header(&card), "✅ 完成");
 }
+
+#[tokio::test]
+async fn slash_stop_renders_stopped_card_promptly_when_agent_ignores_cancel() {
+    let args = vec!["--hang-prompt-times".to_string(), "1".to_string()];
+    let fixture = acp_bridge_app_with_timeouts(
+        &args,
+        AcpTimeouts {
+            request: Duration::from_millis(500),
+            prompt: Duration::from_secs(5),
+            cancel_grace: Duration::from_secs(2),
+        },
+    )
+    .await;
+    let app_for_turn = Arc::clone(&fixture.app);
+    let message = incoming(
+        "msg_1".into(),
+        "chat_1".into(),
+        "p2p".into(),
+        None,
+        "慢慢回答".into(),
+        None,
+    );
+    let turn = tokio::spawn(async move { app_for_turn.handle_message(message).await });
+    fixture.fake.wait_for_requests("session/prompt", 1).await;
+
+    send_command(&fixture.app, "/stop", "msg_stop").await;
+    tokio::time::timeout(Duration::from_secs(1), turn)
+        .await
+        .expect("stop finalizes the card promptly even if the agent ignores cancel")
+        .expect("the prompt task completes");
+    let card = final_card(&fixture.platform).await;
+    assert_eq!(card_header(&card), "⏹ 已停止");
+    assert_eq!(
+        crate::bridge::turn::Turn::card_state(&fixture.app.cards_handle(), &fixture.session_id).await,
+        Some(CardState::Stopped)
+    );
+    fixture.fake.wait_for_requests("session/cancel", 1).await;
+}

@@ -89,6 +89,7 @@ pub(crate) fn abandoned_session_error(session_id: &str) -> BridgeError {
 struct ActiveTurn {
     id: u64,
     timed_out: bool,
+    cancelled: bool,
 }
 
 /// Every ACP Session this client knows, in creation order irrelevant to reads.
@@ -145,6 +146,7 @@ impl AcpSessionStore {
                 active_assistant: None,
                 active_external_user: None,
                 active_turn: None,
+                cancel_tx: None,
                 abandoned: false,
                 discard_updates: false,
                 next_turn: 0,
@@ -214,6 +216,10 @@ impl AcpSessionStore {
                 format!(
                     "ACP session `{session_id}` is still cancelling a timed-out turn; retry after it settles"
                 )
+            } else if active.cancelled {
+                format!(
+                    "ACP session `{session_id}` is still cancelling its previous turn; retry after it settles"
+                )
             } else {
                 format!("ACP session `{session_id}` already has a turn in progress")
             };
@@ -226,15 +232,14 @@ impl AcpSessionStore {
     }
 
     /// Append cola's user message and mark the Session busy for its Turn.
-    /// Returns the turn's unique id for completion, failure and cancellation
-    /// ordering.
+    /// Returns the turn's unique id and its cancellation signal.
     pub(crate) fn begin_prompt(
         &self,
         session_id: &str,
         generation: u64,
         message_id: &str,
         text: &str,
-    ) -> BridgeResult<u64> {
+    ) -> BridgeResult<(u64, tokio::sync::watch::Receiver<bool>)> {
         let mut state = self.state.lock().expect("acp sessions");
         let session = state
             .sessions
@@ -256,6 +261,10 @@ impl AcpSessionStore {
                 format!(
                     "ACP session `{session_id}` is still cancelling a timed-out turn; retry after it settles"
                 )
+            } else if active.cancelled {
+                format!(
+                    "ACP session `{session_id}` is still cancelling its previous turn; retry after it settles"
+                )
             } else {
                 format!("ACP session `{session_id}` already has a turn in progress")
             };
@@ -266,18 +275,21 @@ impl AcpSessionStore {
         }
         session.next_turn += 1;
         let turn_id = session.next_turn;
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let created = session.next_time();
         session.push_user_message(message_id, text, created);
         session.active_turn = Some(ActiveTurn {
             id: turn_id,
             timed_out: false,
+            cancelled: false,
         });
+        session.cancel_tx = Some(cancel_tx);
         session.discard_updates = false;
         session.status = SessionStatus::Busy;
         session.active_assistant = None;
         session.active_external_user = None;
         session.updated_ms = created;
-        Ok(turn_id)
+        Ok((turn_id, cancel_rx))
     }
 
     /// Fold one `session/update` params payload emitted by `generation` into
@@ -360,12 +372,18 @@ impl AcpSessionStore {
             tracing::debug!(session = %session_id, "ACP prompt completed for unknown session");
             return;
         };
-        let matches = session.generation == generation
-            && session
-                .active_turn
-                .is_some_and(|active| active.id == turn_id && !active.timed_out);
-        if !matches {
+        let Some(active) = session.active_turn else {
+            tracing::debug!(session = %session_id, "ignoring ACP prompt completion without a live turn");
+            return;
+        };
+        if session.generation != generation || active.id != turn_id || active.timed_out {
             tracing::debug!(session = %session_id, generation, turn_id, "ignoring stale ACP prompt completion");
+            return;
+        }
+        if active.cancelled {
+            let ts = session.next_time();
+            session.record_cancelled_outcome(ts);
+            session.finish_turn(ts);
             return;
         }
         let index = session.ensure_assistant();
@@ -390,12 +408,18 @@ impl AcpSessionStore {
             tracing::debug!(session = %session_id, "ACP prompt failed for unknown session");
             return;
         };
-        let matches = session.generation == generation
-            && session
-                .active_turn
-                .is_some_and(|active| active.id == turn_id && !active.timed_out);
-        if !matches {
+        let Some(active) = session.active_turn else {
+            tracing::debug!(session = %session_id, "ignoring ACP prompt failure without a live turn");
+            return;
+        };
+        if session.generation != generation || active.id != turn_id || active.timed_out {
             tracing::debug!(session = %session_id, generation, turn_id, "ignoring stale ACP prompt failure");
+            return;
+        }
+        if active.cancelled {
+            let ts = session.next_time();
+            session.record_cancelled_outcome(ts);
+            session.finish_turn(ts);
             return;
         }
         let index = session.ensure_assistant();
@@ -428,7 +452,7 @@ impl AcpSessionStore {
             return false;
         }
         let matched = session.active_turn.as_mut().is_some_and(|active| {
-            if active.id == turn_id && !active.timed_out {
+            if active.id == turn_id && !active.timed_out && !active.cancelled {
                 active.timed_out = true;
                 true
             } else {
@@ -470,15 +494,48 @@ impl AcpSessionStore {
             .is_some_and(|active| active.id == turn_id && active.timed_out)
         {
             session.active_turn = None;
+            session.cancel_tx = None;
             session.status = SessionStatus::Idle;
             session.updated_ms = session.next_time();
         }
     }
 
-    /// Mark a timed-out turn permanently abandoned after its cancel grace
-    /// expired without a late response. The shared process stays up; this
-    /// Session alone becomes a lost timeout tombstone.
-    pub(crate) fn abandon_timed_out_prompt(&self, session_id: &str, generation: u64, turn_id: u64) -> bool {
+    /// Mark a Turn cancelled as soon as `/stop`'s `session/cancel` is sent:
+    /// the aborted transcript state is visible immediately while the Session
+    /// stays Busy until its cancelled grace settles or abandons it.
+    pub(crate) fn mark_turn_cancelled(&self, session_id: &str, generation: u64, turn_id: u64) -> bool {
+        let mut state = self.state.lock().expect("acp sessions");
+        let Some(session) = state.sessions.get_mut(session_id) else {
+            return false;
+        };
+        if session.generation != generation {
+            return false;
+        }
+        let matched = session.active_turn.as_mut().is_some_and(|active| {
+            if active.id == turn_id && !active.cancelled && !active.timed_out {
+                active.cancelled = true;
+                true
+            } else {
+                false
+            }
+        });
+        if !matched {
+            return false;
+        }
+        session.discard_updates = true;
+        let ts = session.next_time();
+        session.record_cancelled_outcome(ts);
+        session.updated_ms = ts;
+        if let Some(cancel_tx) = session.cancel_tx.as_ref() {
+            let _ = cancel_tx.send(true);
+        }
+        true
+    }
+
+    /// Settle a cancelled Turn cleanly when the agent answers within cancel
+    /// grace (or its prompt request settles): status returns to Idle with the
+    /// aborted outcome visible.
+    pub(crate) fn settle_cancelled_prompt(&self, session_id: &str, generation: u64, turn_id: u64) -> bool {
         let mut state = self.state.lock().expect("acp sessions");
         let Some(session) = state.sessions.get_mut(session_id) else {
             return false;
@@ -488,11 +545,35 @@ impl AcpSessionStore {
         }
         let matched = session
             .active_turn
-            .is_some_and(|active| active.id == turn_id && active.timed_out);
+            .is_some_and(|active| active.id == turn_id && active.cancelled);
+        if !matched {
+            return false;
+        }
+        let ts = session.next_time();
+        session.record_cancelled_outcome(ts);
+        session.finish_turn(ts);
+        true
+    }
+
+    /// Permanently abandon a timed-out or cancelled Turn after its cancel
+    /// grace expired without a late response. The shared process stays up;
+    /// this Session alone becomes a lost tombstone.
+    pub(crate) fn abandon_active_turn(&self, session_id: &str, generation: u64, turn_id: u64) -> bool {
+        let mut state = self.state.lock().expect("acp sessions");
+        let Some(session) = state.sessions.get_mut(session_id) else {
+            return false;
+        };
+        if session.generation != generation {
+            return false;
+        }
+        let matched = session
+            .active_turn
+            .is_some_and(|active| active.id == turn_id && (active.timed_out || active.cancelled));
         if !matched {
             return false;
         }
         session.active_turn = None;
+        session.cancel_tx = None;
         session.abandoned = true;
         session.discard_updates = true;
         session.status = SessionStatus::Idle;
@@ -564,6 +645,7 @@ struct AcpSession {
     active_assistant: Option<usize>,
     active_external_user: Option<usize>,
     active_turn: Option<ActiveTurn>,
+    cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
     abandoned: bool,
     discard_updates: bool,
     next_turn: u64,
@@ -697,9 +779,28 @@ impl AcpSession {
         }
     }
 
+    fn record_cancelled_outcome(&mut self, ts: i64) {
+        let index = self.ensure_assistant();
+        let message = &mut self.messages[index];
+        if let Some(time) = message.time.as_mut() {
+            time.completed = Some(ts);
+        }
+        if !message
+            .parts
+            .iter()
+            .any(|part| matches!(part, Part::StepFinish(_)))
+        {
+            message.parts.push(Part::StepFinish(StepFinish {
+                reason: FinishReason::Other("cancelled".to_string()),
+            }));
+        }
+        message.error = Some(MessageError::aborted("ACP turn cancelled"));
+    }
+
     fn finish_turn(&mut self, ts: i64) {
         self.status = SessionStatus::Idle;
         self.active_turn = None;
+        self.cancel_tx = None;
         self.active_assistant = None;
         self.active_external_user = None;
         self.updated_ms = ts;
