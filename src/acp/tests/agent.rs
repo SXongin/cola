@@ -164,3 +164,14 @@ pub(crate) fn fake_agent_identity() -> Value {
         "version": "1.2.3",
     })
 }
+
+/// A serialized JSON `session/update` payload for `--prompt-update`.
+pub(crate) fn update(value: Value) -> String {
+    value.to_string()
+}
+
+/// Launch config for the fixture with extra args, keeping `--trace` first.
+pub(crate) fn config_with_args(fake: &FakeAcpAgent, args: &[String]) -> AcpConfig {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    fake.config(&refs)
+}

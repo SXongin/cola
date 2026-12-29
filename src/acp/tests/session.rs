@@ -14,7 +14,7 @@ use crate::backend::{
 };
 use crate::codex::Authorship;
 
-use super::agent::FakeAcpAgent;
+use super::agent::{FakeAcpAgent, config_with_args, update};
 
 async fn wait_until<T, F, Fut>(label: &str, mut probe: F) -> T
 where
@@ -63,15 +63,6 @@ async fn wait_idle(client: &AcpClient, session_id: &str) {
             .then_some(())
     })
     .await;
-}
-
-fn update(value: Value) -> String {
-    value.to_string()
-}
-
-fn config_with_args(fake: &FakeAcpAgent, args: &[String]) -> crate::config::AcpConfig {
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    fake.config(&refs)
 }
 
 fn assistant_finish(transcript: &SessionTranscript) -> FinishReason {
@@ -572,4 +563,54 @@ async fn is_cola_authored_uses_durable_record_across_restart_and_external_user_i
     );
     assert!(!restarted.is_cola_authored("msg_cola_forged").await);
     assert!(!restarted.is_cola_authored(&external_id).await);
+}
+
+#[tokio::test]
+async fn cola_restart_without_restore_fails_lost_session_visibly() {
+    // ADR-0147 Update (2026-12-29, ticket #1590): restore is staged for #1591,
+    // so a restarted client must fail the lost session visibly, not read it as
+    // an empty idle success and not pretend it survived.
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    drop(client);
+
+    let restarted = AcpClient::new(fake.config(&[]));
+    assert!(
+        matches!(
+            restarted.transcript(&session_id).await,
+            Err(crate::error::BridgeError::SessionNotFound(id)) if id == session_id
+        ),
+        "an unknown restarted session must not read as an empty transcript"
+    );
+    assert!(
+        matches!(
+            restarted.session_status(&session_id, None).await,
+            Err(crate::error::BridgeError::SessionNotFound(id)) if id == session_id
+        ),
+        "an unknown restarted session must not read as idle"
+    );
+    let error = restarted
+        .prompt(
+            &session_id,
+            "继续",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            Some("msg_cola_after_restart"),
+        )
+        .await
+        .expect_err("a lost mapped session fails visibly");
+    assert!(
+        matches!(error, crate::error::BridgeError::SessionNotFound(ref id) if id == &session_id),
+        "{error}"
+    );
+    assert_eq!(
+        fake.starts().len(),
+        1,
+        "the lost-session refusal happens before spawning a useless replacement process"
+    );
 }
