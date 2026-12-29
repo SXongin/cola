@@ -3,7 +3,7 @@
 //! The current loaders must read every populated section, rewrite an older
 //! format once, and leave a second load byte-identical.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,8 +18,8 @@ use crate::codex::Authorship;
 use crate::config::{DEFAULT_CLIENT_ID, ThreadKey, ThreadOrigin};
 use crate::feishu::Platform;
 use crate::state_format::{
-    CHAIN_RECORD_FORMAT, FormatSpec, SESSIONS_FORMAT, STATE_FORMAT, StateFixtureFile, validate_state_fixture,
-    validate_state_fixtures,
+    CHAIN_RECORD_FORMAT, FormatSpec, SESSIONS_FORMAT, STATE_FORMAT, StateFixtureFile, StateFormatFamily,
+    validate_state_fixture, validate_state_fixtures,
 };
 
 fn fixtures_root() -> PathBuf {
@@ -100,6 +100,10 @@ fn copy_tree(from: &Path, to: &Path) {
             std::fs::copy(&source, &target).expect("copy fixture file");
         }
     }
+}
+
+fn copy_fixture(name: &str, to: &Path) {
+    copy_tree(&fixtures_root().join(name), to);
 }
 
 fn key(chat: &str, thread: &str) -> ThreadKey {
@@ -218,41 +222,6 @@ fn every_state_fixture_passes_the_format_contract() {
 }
 
 #[test]
-fn every_shipped_format_version_has_a_state_fixture() {
-    let snapshots = validate_state_fixtures(&fixtures_root()).unwrap();
-    let mut seen_sessions = BTreeSet::new();
-    let mut seen_chain = BTreeSet::new();
-    let mut seen_state = BTreeSet::new();
-    for snapshot in snapshots {
-        for file in snapshot.files {
-            match file.relative.as_str() {
-                "sessions.json" => seen_sessions.insert(file.version),
-                "chain_records.json" => seen_chain.insert(file.version),
-                _ => seen_state.insert(file.version),
-            };
-        }
-    }
-    for version in SESSIONS_FORMAT.shipped {
-        assert!(
-            seen_sessions.contains(version),
-            "no state fixture covers shipped sessions version {version}"
-        );
-    }
-    for version in CHAIN_RECORD_FORMAT.shipped {
-        assert!(
-            seen_chain.contains(version),
-            "no state fixture covers shipped Chain Record version {version}"
-        );
-    }
-    for version in STATE_FORMAT.shipped {
-        assert!(
-            seen_state.contains(version),
-            "no state fixture covers shipped state version {version}"
-        );
-    }
-}
-
-#[test]
 fn every_state_fixture_loads_with_every_populated_section_intact() {
     for (fixture, source) in fixture_dirs() {
         let dir = tempfile::tempdir().unwrap();
@@ -261,8 +230,8 @@ fn every_state_fixture_loads_with_every_populated_section_intact() {
         let chains_version = file_version(&files, "chain_records.json");
         load_all(dir.path());
 
-        // The 0.17.1 Chain Record also carries the later sections; the 0.16.3
-        // one predates them and must still load with its own sections intact.
+        // Chain Record v3 carries the later sections; v1 predates them and
+        // must still load with its own sections intact.
         let chains =
             ChainRecords::load_for(dir.path().join("chain_records.json"), DEFAULT_CLIENT_ID).unwrap();
         if chains_version >= 3 {
@@ -307,7 +276,7 @@ async fn state_fixture_pins_are_read_by_the_startup_orphan_sweep() {
                 vec!["ou_fixture_requester".to_string()],
                 false,
             )],
-            "fixture {fixture} fixture pin was cleared"
+            "state fixture {fixture} pin was cleared"
         );
     }
 }
@@ -356,17 +325,69 @@ fn every_state_fixture_upgrades_to_current_format_once() {
 }
 
 #[test]
-fn missing_shipped_format_coverage_is_refused() {
+fn missing_shipped_current_format_coverage_is_refused() {
     let root = tempfile::tempdir().unwrap();
-    copy_tree(
-        &fixtures_root().join("state-v1-chain-v1-sessions-v1"),
-        &root.path().join("only-v1"),
+    copy_fixture(
+        "state-v1-chain-v1-sessions-v1",
+        &root.path().join("state-v1-chain-v1-sessions-v1"),
     );
     let error = validate_state_fixtures(root.path()).expect_err("older coverage alone is refused");
     assert!(
         error.contains("no state fixture covers shipped sessions format version 2"),
         "{error}"
     );
+}
+
+#[test]
+fn missing_shipped_older_format_coverage_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    copy_fixture(
+        "state-v1-chain-v3-sessions-v2",
+        &root.path().join("state-v1-chain-v3-sessions-v2"),
+    );
+    let error = validate_state_fixtures(root.path()).expect_err("current coverage alone is refused");
+    assert!(
+        error.contains("no state fixture covers shipped sessions format version 1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn mislabeled_state_fixture_directory_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    copy_fixture(
+        "state-v1-chain-v3-sessions-v2",
+        &root.path().join("state-v1-chain-v3-sessions-v1"),
+    );
+    let error = validate_state_fixtures(root.path()).expect_err("a mislabeled directory is refused");
+    assert!(
+        error.contains("directory name must be `state-v1-chain-v3-sessions-v2`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn missing_or_empty_state_fixture_root_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let error = validate_state_fixtures(root.path()).expect_err("an empty root is refused");
+    assert!(error.contains("contains no fixture directories"), "{error}");
+    let missing = root.path().join("does-not-exist");
+    let error = validate_state_fixtures(&missing).expect_err("a missing root is refused");
+    assert!(error.contains("is missing"), "{error}");
+}
+
+#[test]
+fn current_format_versions_are_listed_as_shipped() {
+    for family in StateFormatFamily::ALL {
+        let spec = family.spec();
+        assert!(
+            spec.shipped.contains(&spec.current),
+            "{} writer version {} must be listed in shipped {:?}",
+            family.label(),
+            spec.current,
+            spec.shipped
+        );
+    }
 }
 
 #[test]

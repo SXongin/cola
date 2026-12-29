@@ -38,16 +38,20 @@ tested the release commit on every platform.
    cut action, `cargo xtask release` validates the checked-in format-version
    fixtures against `src/state_format.rs`. It does not require a per-release
    target snapshot. A clean main at the right version can be cut directly.
+   Directory names are validated against the versions inside:
+   `state-v<state>-chain-v<chain>-sessions-v<sessions>`.
 3. **The release PR is the single pre-tag gate.** A non-draft `release/*` PR
-   runs the macOS and Windows test legs, the advisory live Codex matrix, the
-   dependency audit, and docs drift. A red gate blocks the merge and therefore
-   the tag.
+   runs the three-platform `Test` matrix (Linux, macOS, Windows), the advisory
+   live Codex matrix, the dependency audit, and docs drift. A red gate blocks
+   the merge and therefore the tag.
 4. **The tag workflow verifies, then builds and publishes.** `release.yml`
    starts with a `verify` job: the tag commit must be on `main`, match
-   `Cargo.toml`, and be the merge commit of a merged `release/<tag>` PR whose
-   gate checks passed. Only then does the three-platform build matrix run;
-   `publish` needs the build, not a repeated test matrix. A hand-pushed tag on
-   an unrelated or unverified commit still cannot publish.
+   `Cargo.toml`, be the merge commit of a merged `release/<tag>` PR whose gate
+   checks passed, and have the same tree as that PR's head. The tree equality
+   closes the rebase-merge gap where newer `main` commits could enter the
+   tagged tree after the PR checks ran. Only then does the three-platform build
+   matrix run; `publish` needs the build, not a repeated test matrix. A
+   hand-pushed tag on an unrelated or unverified commit still cannot publish.
 5. **The smoke test stays human.** `cargo xtask release` keeps its Feishu smoke
    checklist before creating the release PR, because real-client card behavior
    cannot be fully exercised in CI.

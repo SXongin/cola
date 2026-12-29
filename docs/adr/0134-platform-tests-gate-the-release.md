@@ -44,6 +44,9 @@ test failure could not stop the tag.
    three-platform build) and `test`. A hand-pushed tag therefore still cannot
    publish a GitHub Release or the crate to crates.io when any platform test or
    build fails.
+
+   **(Superseded by ADR-0148: `release.yml` verifies the merged release PR's
+   gate checks and tree instead of repeating the test matrix.)**
 4. **The release watch absorbs one flake.** `cargo xtask release` re-runs
    failed workflow jobs once when the `release/*` PR checks fail; a second
    failure is reported with the manual `gh run rerun --failed <run-id>` path.
