@@ -1,5 +1,8 @@
 # The release cut is one command: manifest-first, PR through CI, tag on the merged commit
 
+> **Amended by ADR-0148**: `release.yml` no longer reruns the workspace test
+> matrix; it verifies the merged release PR's gate checks and publishes.
+
 > **Amended by ADR-0134**: the `release/*` PR runs the macOS and Windows test
 > legs (the ordinary PRs skip them), and `release.yml` runs the workspace tests
 > on all three platforms before publishing.

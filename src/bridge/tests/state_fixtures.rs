@@ -1,5 +1,5 @@
-//! Shipped-release durable-state fixtures (issue #1439): every directory under
-//! `tests/fixtures/releases/` is a sanitized snapshot written by a release.
+//! Durable-state format-version fixtures (ADR-0091): every directory under
+//! `tests/fixtures/state/` is a sanitized snapshot of a format combination.
 //! The current loaders must read every populated section, rewrite an older
 //! format once, and leave a second load byte-identical.
 
@@ -18,20 +18,20 @@ use crate::codex::Authorship;
 use crate::config::{DEFAULT_CLIENT_ID, ThreadKey, ThreadOrigin};
 use crate::feishu::Platform;
 use crate::state_format::{
-    CHAIN_RECORD_FORMAT, FormatSpec, ReleaseFixtureFile, SESSIONS_FORMAT, STATE_FORMAT,
-    validate_release_fixture,
+    CHAIN_RECORD_FORMAT, FormatSpec, SESSIONS_FORMAT, STATE_FORMAT, StateFixtureFile, validate_state_fixture,
+    validate_state_fixtures,
 };
 
-fn releases_root() -> PathBuf {
+fn fixtures_root() -> PathBuf {
     if let Some(root) = std::env::var_os("COLA_REPO_ROOT") {
-        let path = PathBuf::from(root).join("tests/fixtures/releases");
+        let path = PathBuf::from(root).join("tests/fixtures/state");
         if path.is_dir() {
             return path;
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors() {
-            let path = ancestor.join("tests/fixtures/releases");
+            let path = ancestor.join("tests/fixtures/state");
             if path.is_dir() {
                 return path;
             }
@@ -39,31 +39,31 @@ fn releases_root() -> PathBuf {
     }
     if let Ok(cwd) = std::env::current_dir() {
         for ancestor in cwd.ancestors() {
-            let path = ancestor.join("tests/fixtures/releases");
+            let path = ancestor.join("tests/fixtures/state");
             if path.is_dir() {
                 return path;
             }
         }
     }
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/releases");
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state");
     assert!(
         manifest.is_dir(),
-        "tests/fixtures/releases not found; checked the test executable, cwd, and {}",
+        "tests/fixtures/state not found; checked the test executable, cwd, and {}",
         manifest.display()
     );
     manifest
 }
 
 fn fixture_dirs() -> Vec<(String, PathBuf)> {
-    let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(releases_root())
-        .expect("read the release fixture root")
+    let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(fixtures_root())
+        .expect("read the state fixture root")
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
         .map(|path| (path.file_name().unwrap().to_string_lossy().into_owned(), path))
         .collect();
     dirs.sort();
-    assert!(!dirs.is_empty(), "at least one release fixture must exist");
+    assert!(!dirs.is_empty(), "at least one state fixture must exist");
     dirs
 }
 
@@ -106,7 +106,7 @@ fn key(chat: &str, thread: &str) -> ThreadKey {
     ThreadKey::new(chat.into(), thread.into())
 }
 
-fn file_version(files: &[ReleaseFixtureFile], relative: &str) -> u32 {
+fn file_version(files: &[StateFixtureFile], relative: &str) -> u32 {
     files
         .iter()
         .find(|file| file.relative == relative)
@@ -213,57 +213,51 @@ fn load_all(dir: &Path) {
 }
 
 #[test]
-fn every_release_fixture_passes_the_format_contract() {
-    for (release, dir) in fixture_dirs() {
-        validate_release_fixture(&dir)
-            .unwrap_or_else(|error| panic!("release {release} fixture failed validation: {error}"));
-    }
+fn every_state_fixture_passes_the_format_contract() {
+    validate_state_fixtures(&fixtures_root()).unwrap();
 }
 
 #[test]
-fn every_listed_shipped_format_version_has_a_release_fixture() {
+fn every_shipped_format_version_has_a_state_fixture() {
+    let snapshots = validate_state_fixtures(&fixtures_root()).unwrap();
     let mut seen_sessions = BTreeSet::new();
     let mut seen_chain = BTreeSet::new();
     let mut seen_state = BTreeSet::new();
-
-    for (_release, dir) in fixture_dirs() {
-        let files = validate_release_fixture(&dir).unwrap();
-        for file in files {
-            let seen = match file.relative.as_str() {
-                "sessions.json" => &mut seen_sessions,
-                "chain_records.json" => &mut seen_chain,
-                _ => &mut seen_state,
+    for snapshot in snapshots {
+        for file in snapshot.files {
+            match file.relative.as_str() {
+                "sessions.json" => seen_sessions.insert(file.version),
+                "chain_records.json" => seen_chain.insert(file.version),
+                _ => seen_state.insert(file.version),
             };
-            seen.insert(file.version);
         }
     }
-
     for version in SESSIONS_FORMAT.shipped {
         assert!(
             seen_sessions.contains(version),
-            "no release fixture covers shipped sessions version {version}"
+            "no state fixture covers shipped sessions version {version}"
         );
     }
     for version in CHAIN_RECORD_FORMAT.shipped {
         assert!(
             seen_chain.contains(version),
-            "no release fixture covers shipped Chain Record version {version}"
+            "no state fixture covers shipped Chain Record version {version}"
         );
     }
     for version in STATE_FORMAT.shipped {
         assert!(
             seen_state.contains(version),
-            "no release fixture covers shipped state version {version}"
+            "no state fixture covers shipped state version {version}"
         );
     }
 }
 
 #[test]
-fn every_release_fixture_loads_with_every_populated_section_intact() {
-    for (release, source) in fixture_dirs() {
+fn every_state_fixture_loads_with_every_populated_section_intact() {
+    for (fixture, source) in fixture_dirs() {
         let dir = tempfile::tempdir().unwrap();
         copy_tree(&source, dir.path());
-        let files = validate_release_fixture(dir.path()).unwrap();
+        let files = validate_state_fixture(dir.path()).unwrap();
         let chains_version = file_version(&files, "chain_records.json");
         load_all(dir.path());
 
@@ -291,14 +285,14 @@ fn every_release_fixture_loads_with_every_populated_section_intact() {
                 .unwrap();
         assert_eq!(
             authored["pending"]["default"]["thread_fixture"][0]["id"], "msg_cola_pending_fixture",
-            "release {release}"
+            "fixture {fixture}"
         );
     }
 }
 
 #[tokio::test]
-async fn release_fixture_pins_are_read_by_the_startup_orphan_sweep() {
-    for (release, source) in fixture_dirs() {
+async fn state_fixture_pins_are_read_by_the_startup_orphan_sweep() {
+    for (fixture, source) in fixture_dirs() {
         let dir = tempfile::tempdir().unwrap();
         copy_tree(&source, dir.path());
         let platform = Arc::new(RecordingPlatform::new());
@@ -313,18 +307,18 @@ async fn release_fixture_pins_are_read_by_the_startup_orphan_sweep() {
                 vec!["ou_fixture_requester".to_string()],
                 false,
             )],
-            "release {release} fixture pin was cleared"
+            "fixture {fixture} fixture pin was cleared"
         );
     }
 }
 
 #[test]
-fn every_release_fixture_upgrades_to_current_format_once() {
-    for (_release, source) in fixture_dirs() {
+fn every_state_fixture_upgrades_to_current_format_once() {
+    for (_fixture, source) in fixture_dirs() {
         let dir = tempfile::tempdir().unwrap();
         copy_tree(&source, dir.path());
         let before = bytes_tree(dir.path());
-        let files = validate_release_fixture(dir.path()).unwrap();
+        let files = validate_state_fixture(dir.path()).unwrap();
         let versions: BTreeMap<String, (u32, u32)> = files
             .into_iter()
             .map(|file| (file.relative, (file.version, file.current)))
@@ -359,6 +353,20 @@ fn every_release_fixture_upgrades_to_current_format_once() {
             "a second load reads current versions and writes nothing"
         );
     }
+}
+
+#[test]
+fn missing_shipped_format_coverage_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    copy_tree(
+        &fixtures_root().join("state-v1-chain-v1-sessions-v1"),
+        &root.path().join("only-v1"),
+    );
+    let error = validate_state_fixtures(root.path()).expect_err("older coverage alone is refused");
+    assert!(
+        error.contains("no state fixture covers shipped sessions format version 2"),
+        "{error}"
+    );
 }
 
 #[test]
