@@ -270,9 +270,9 @@ pub(super) async fn cancel_permission_click(
 
 /// "开启自动授权": turn on the session's Auto-Accept and approve the current
 /// (plus any other) pending permission in one interaction — no new message,
-/// unlike typing `/autoaccept on`. The backend never sees "autoaccept" as a
-/// reply; `set_auto_accept` approves the pending ones with "once" and flips the
-/// cola-side flag.
+/// unlike typing `/autoaccept on`. The backend never sees a control verb as a
+/// reply; `set_auto_accept` approves each pending request through its own
+/// allow-once option id and flips the cola-side flag.
 pub(super) async fn enable_auto_accept_click(
     flow: &RequestFlow,
     handles: &FlowHandles,
@@ -290,7 +290,7 @@ pub(super) async fn enable_auto_accept_click(
             click.req_id,
         )
         .await;
-        let Some(mut approved) = set_auto_accept(
+        let Some(approved) = set_auto_accept(
             &handles.sessions,
             &handles.requests,
             &handles.backend,
@@ -306,56 +306,27 @@ pub(super) async fn enable_auto_accept_click(
             // result would strand a still-pending request (the sweep's `seen`
             // set will not re-surface it), and the user must be able to retry
             // either decision.
-            flow.unmark_answered(&handles.requests, click.req_id).await;
-            if let Some(token) = reservation {
-                Turn::forget_interaction_reservation(
-                    &handles.cards,
-                    click.host.as_deref().unwrap_or(click.session_id),
-                    click.req_id,
-                    token,
-                )
-                .await;
-            }
+            release_autoaccept_click(flow, handles, click, reservation).await;
             return CardActionResult {
                 card: None,
                 toast: Some("自动授权状态保存失败，请重试。".to_string()),
             };
         };
-        // The clicked request is always resolved by the toggle, even if the
-        // backend list raced past it.
+        // The toggle only approves requests with an allow-once option. If the
+        // clicked request was not approved (no allow-once option, or the list
+        // raced past it), leave its card actionable instead of synthesizing a
+        // receipt for a request still pending on the backend.
         if !approved.iter().any(|id| id == click.req_id) {
-            approved.push(click.req_id.to_string());
+            release_autoaccept_click(flow, handles, click, reservation).await;
+            if !approved.is_empty() {
+                let _ = settle_autoaccept_blocks(flow, handles, click, &approved).await;
+            }
+            return CardActionResult {
+                card: None,
+                toast: Some("已开启自动授权".to_string()),
+            };
         }
-        // Every block the toggle resolves (not just the clicked one) becomes
-        // its Interaction Receipt so the streaming card re-renders without them
-        // synchronously — the poller would otherwise leave them lingering until
-        // the next poll notices the requests vanished (ADR-0038, rule 4). Their
-        // own per-click reservations are dropped first, so the shared receipt
-        // takes the CLICKED block's reserved key (issue #1023).
-        let others: Vec<String> = approved
-            .iter()
-            .filter(|id| *id != click.req_id)
-            .cloned()
-            .collect();
-        Turn::drop_interaction_reservations(
-            &handles.cards,
-            click.host.as_deref().unwrap_or(click.session_id),
-            &others,
-        )
-        .await;
-        cached = resolve_blocks(
-            flow,
-            &handles.cards,
-            &handles.requests,
-            click.host,
-            click.session_id,
-            Origin::Click {
-                clicked: click.clicked,
-            },
-            &approved,
-            Residue::Single(AUTOACCEPT_RECEIPT),
-        )
-        .await;
+        cached = settle_autoaccept_blocks(flow, handles, click, &approved).await;
         tracing::info!(
             "Auto-Accept enabled via permission card on session {} (approved {})",
             click.session_id,
@@ -380,6 +351,61 @@ pub(super) async fn enable_auto_accept_click(
     // Re-served verbatim to a losing double-click.
     flow.remember_answered_result(click.req_id, &r).await;
     r
+}
+
+/// Release an Auto-Accept click's claim and receipt reservation when the
+/// clicked request did not resolve: the card must remain actionable.
+async fn release_autoaccept_click(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+    reservation: Option<u64>,
+) {
+    flow.unmark_answered(&handles.requests, click.req_id).await;
+    if let Some(token) = reservation {
+        Turn::forget_interaction_reservation(
+            &handles.cards,
+            click.host.as_deref().unwrap_or(click.session_id),
+            click.req_id,
+            token,
+        )
+        .await;
+    }
+}
+
+/// Resolve every block the toggle approved into its one shared mode receipt.
+/// The clicked block's own reservation is inherited by the shared receipt; the
+/// others' reservations are dropped first (issue #1023).
+async fn settle_autoaccept_blocks(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+    approved: &[String],
+) -> Option<serde_json::Value> {
+    let others: Vec<String> = approved
+        .iter()
+        .filter(|id| *id != click.req_id)
+        .cloned()
+        .collect();
+    Turn::drop_interaction_reservations(
+        &handles.cards,
+        click.host.as_deref().unwrap_or(click.session_id),
+        &others,
+    )
+    .await;
+    resolve_blocks(
+        flow,
+        &handles.cards,
+        &handles.requests,
+        click.host,
+        click.session_id,
+        Origin::Click {
+            clicked: click.clicked,
+        },
+        approved,
+        Residue::Single(AUTOACCEPT_RECEIPT),
+    )
+    .await
 }
 
 /// Verify an approval against the server's pending list: the list is the
