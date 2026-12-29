@@ -930,39 +930,20 @@ impl ClientEntry {
         format!("stdio://{command}")
     }
 
-    /// Mask credential-looking ACP argument values for `config show` while
-    /// keeping ordinary flags and non-secret arguments visible/editable.
+    /// Redact every ACP argument value for `config show` (including malformed
+    /// shapes) so arbitrary flags/headers/env pairs cannot leak credentials.
     fn mask_acp_args(&mut self) {
+        const REDACTED: &str = "***";
         let Some(args) = self.raw_acp.get_mut("args") else {
             return;
         };
-        let toml::Value::Array(items) = args else {
-            let rendered = args.to_string();
-            *args = toml::Value::String(mask_secret(&rendered));
-            return;
-        };
-        let mut mask_next = false;
-        for item in items.iter_mut() {
-            let toml::Value::String(value) = item else {
-                if mask_next {
-                    let rendered = item.to_string();
-                    *item = toml::Value::String(mask_secret(&rendered));
-                    mask_next = false;
-                }
-                continue;
-            };
-            if mask_next {
-                *value = mask_secret(value);
-                mask_next = false;
-                continue;
-            }
-            if credential_flag(value) {
-                if let Some((flag, separator, secret)) = split_inline_flag_value(value) {
-                    *value = format!("{flag}{separator}{}", mask_secret(secret));
-                } else {
-                    mask_next = true;
+        match args {
+            toml::Value::Array(items) => {
+                for item in items.iter_mut() {
+                    *item = toml::Value::String(REDACTED.to_string());
                 }
             }
+            other => *other = toml::Value::String(REDACTED.to_string()),
         }
     }
 }
@@ -1410,8 +1391,8 @@ pub fn run(action: ConfigAction, explicit: Option<&str>) -> anyhow::Result<()> {
 }
 
 /// The effective config as TOML with the Feishu app secret and every ACP
-/// client `env` value masked — what `cola config show` prints. Secrets never
-/// leave this function.
+/// client `env`/`args` value masked — what `cola config show` prints. Secrets
+/// never leave this function.
 pub fn masked_config_toml(cfg: &Config) -> anyhow::Result<String> {
     let mut masked = cfg.clone();
     masked.feishu.app_secret = mask_secret(&masked.feishu.app_secret);
@@ -1420,58 +1401,6 @@ pub fn masked_config_toml(cfg: &Config) -> anyhow::Result<String> {
         client.mask_acp_args();
     }
     Ok(toml::to_string_pretty(&masked)?)
-}
-
-fn credential_flag(value: &str) -> bool {
-    let trimmed = value.trim();
-    if !trimmed.starts_with('-') {
-        return false;
-    }
-    let name = split_inline_flag_value(trimmed)
-        .map(|(flag, _, _)| flag)
-        .unwrap_or(trimmed)
-        .trim_start_matches('-')
-        .to_ascii_lowercase()
-        .replace('_', "-");
-    matches!(
-        name.as_str(),
-        "token"
-            | "secret"
-            | "password"
-            | "passwd"
-            | "api-key"
-            | "apikey"
-            | "access-key"
-            | "accesskey"
-            | "client-secret"
-            | "private-key"
-            | "auth"
-            | "authorization"
-            | "bearer"
-            | "credential"
-            | "credentials"
-            | "key"
-            | "pat"
-    ) || name.ends_with("-token")
-        || name.ends_with("-secret")
-        || name.ends_with("-password")
-        || name.ends_with("-passwd")
-        || name.ends_with("-apikey")
-        || name.ends_with("-api-key")
-        || name.ends_with("-key")
-}
-
-fn split_inline_flag_value(value: &str) -> Option<(&str, char, &str)> {
-    let equals = value.find('=');
-    let colon = value.find(':');
-    let (index, separator) = match (equals, colon) {
-        (Some(left), Some(right)) if left <= right => (left, '='),
-        (Some(_), Some(right)) => (right, ':'),
-        (Some(index), None) => (index, '='),
-        (None, Some(index)) => (index, ':'),
-        (None, None) => return None,
-    };
-    Some((&value[..index], separator, &value[index + 1..]))
 }
 
 /// Mask a secret for display: never print it, but say whether one is set and
@@ -2956,7 +2885,7 @@ mod tests {
     }
 
     #[test]
-    fn config_show_masks_acp_env_values_and_keeps_launch_options_visible() {
+    fn config_show_masks_acp_env_and_args_and_keeps_command_visible() {
         let cfg: Config = toml::from_str(&format!(
             "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"acp\"\n\
              command = \"/bin/acp\"\nargs = [\"--stdio\"]\n\n[clients.ada.env]\n\
@@ -2970,7 +2899,7 @@ mod tests {
         for expected in [
             "kind = \"acp\"",
             "command = \"/bin/acp\"",
-            "args = [\"--stdio\"]",
+            "args = [\"***\"]",
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",
         ] {
@@ -2994,7 +2923,18 @@ mod tests {
             Some(mask_secret("sk-inactive-secret-token").as_str())
         );
         assert_eq!(parsed["clients"]["ada"]["command"].as_str(), Some("/bin/acp"));
+        assert_eq!(
+            parsed["clients"]["ada"]["args"]
+                .as_array()
+                .map(|items| items.len()),
+            Some(1)
+        );
+        assert_eq!(parsed["clients"]["ada"]["args"][0].as_str(), Some("***"));
         // Masking is display-only: the live config retains the real values.
+        assert_eq!(
+            cfg.clients["ada"].acp_settings("ada").unwrap().args,
+            vec!["--stdio"]
+        );
         assert_eq!(
             cfg.clients["ada"].acp_settings("ada").unwrap().env["OPENAI_API_KEY"],
             "sk-active-secret-token"
@@ -3018,52 +2958,71 @@ mod tests {
         }
     }
     #[test]
-    fn config_show_masks_credential_bearing_acp_args() {
+    fn config_show_redacts_all_acp_args_without_leaking() {
+        let cases: [(&str, &str, &[&str]); 6] = [
+            (
+                "short flags",
+                r#"args = ["-t", "short-t-secret", "-k", "short-k-secret", "-p", "short-p-secret"]"#,
+                &["short-t-secret", "short-k-secret", "short-p-secret"],
+            ),
+            (
+                "unusual names",
+                r#"args = ["--github-pat", "pat-secret", "--clientSecret", "camel-secret", "--authToken", "auth-secret", "--client_id", "client-id-secret"]"#,
+                &["pat-secret", "camel-secret", "auth-secret", "client-id-secret"],
+            ),
+            (
+                "headers and env",
+                r#"args = ["--header", "Authorization: Bearer header-secret", "--env", "OPENAI_API_KEY=env-secret", "-H", "Authorization: Bearer h-secret"]"#,
+                &["header-secret", "env-secret", "h-secret"],
+            ),
+            (
+                "nested arrays and tables",
+                r#"args = [["nested-secret"], [{ token = "table-secret" }], "--stdio"]"#,
+                &["nested-secret", "table-secret", "--stdio"],
+            ),
+            (
+                "malformed string",
+                r#"args = "--stdio orphan-secret""#,
+                &["orphan-secret", "--stdio"],
+            ),
+            (
+                "malformed table",
+                r#"args = { token = "top-table-secret" }"#,
+                &["top-table-secret"],
+            ),
+        ];
+        for (name, args, secrets) in cases {
+            let cfg: Config =
+                toml::from_str(&acp_minimal("ada", &format!("command = \"/bin/acp\"\n{args}\n"))).unwrap();
+            let dumped = masked_config_toml(&cfg).unwrap();
+            for secret in secrets {
+                assert!(
+                    !dumped.contains(secret),
+                    "{name}: secret `{secret}` leaked: {dumped}"
+                );
+            }
+            assert!(dumped.contains("***"), "{name}: marker missing: {dumped}");
+            let parsed: toml::Value = toml::from_str(&dumped).expect("masked config stays valid TOML");
+            assert_eq!(
+                parsed["clients"]["ada"]["command"].as_str(),
+                Some("/bin/acp"),
+                "{name}"
+            );
+            assert!(
+                parsed["clients"]["ada"].get("args").is_some(),
+                "{name}: args key stays visible"
+            );
+        }
+        // Masking is display-only: the live config retains the real arguments.
         let cfg: Config = toml::from_str(&acp_minimal(
             "ada",
-            "command = \"/bin/acp\"\nargs = [\"--token\", \"super-secret-token\", \"--api-key=inline-secret\", \"--api_key\", \"underscore-secret\", \"--password:colon-secret\", \"--stdio\"]\n",
+            "command = \"/bin/acp\"\nargs = [\"-t\", \"live-secret\"]\n",
         ))
         .unwrap();
-        let dumped = masked_config_toml(&cfg).unwrap();
-        for secret in [
-            "super-secret-token",
-            "inline-secret",
-            "underscore-secret",
-            "colon-secret",
-        ] {
-            assert!(!dumped.contains(secret), "secret leaked: {dumped}");
-        }
-        assert!(dumped.contains("--token"), "{dumped}");
-        assert!(dumped.contains("--api-key="), "{dumped}");
-        assert!(dumped.contains("--password:"), "{dumped}");
-        assert!(dumped.contains("--stdio"), "{dumped}");
-        let parsed: toml::Value = toml::from_str(&dumped).expect("masked config stays valid TOML");
-        let args = parsed["clients"]["ada"]["args"].as_array().expect("args array");
-        let values: Vec<&str> = args.iter().filter_map(toml::Value::as_str).collect();
-        assert_eq!(
-            values,
-            vec![
-                "--token",
-                mask_secret("super-secret-token").as_str(),
-                format!("--api-key={}", mask_secret("inline-secret")).as_str(),
-                "--api_key",
-                mask_secret("underscore-secret").as_str(),
-                format!("--password:{}", mask_secret("colon-secret")).as_str(),
-                "--stdio",
-            ]
-        );
-        // Masking is display-only: the live config retains the real arguments.
+        let _ = masked_config_toml(&cfg).unwrap();
         assert_eq!(
             cfg.clients["ada"].acp_settings("ada").unwrap().args,
-            vec![
-                "--token",
-                "super-secret-token",
-                "--api-key=inline-secret",
-                "--api_key",
-                "underscore-secret",
-                "--password:colon-secret",
-                "--stdio",
-            ]
+            vec!["-t", "live-secret"]
         );
     }
 }
