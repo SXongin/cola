@@ -27,6 +27,8 @@ pub(crate) const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_MALFORMED_LOG_SNIPPET_BYTES: usize = 512;
 /// Number of detailed warnings logged for repeated malformed stdout frames.
 pub(crate) const MAX_MALFORMED_FRAME_WARNINGS: usize = 3;
+/// Maximum JSON payload snippet kept in one debug log line.
+pub(crate) const MAX_DEBUG_LOG_SNIPPET_BYTES: usize = 512;
 
 /// One pending JSON-RPC call waiting for its response.
 struct Pending {
@@ -726,9 +728,40 @@ fn bounded_log_snippet(line: &str, max_bytes: usize) -> String {
     format!("{}… ({} bytes total)", &line[..end], line.len())
 }
 
+#[derive(Default)]
+struct MalformedFrameLog {
+    count: usize,
+}
+
+impl MalformedFrameLog {
+    fn record(&mut self, shared: &ProcessShared, reason: &str, frame: &str) {
+        self.count += 1;
+        if self.count <= MAX_MALFORMED_FRAME_WARNINGS {
+            let snippet = bounded_log_snippet(frame, MAX_MALFORMED_LOG_SNIPPET_BYTES);
+            tracing::warn!(
+                "ACP agent `{}` wrote malformed stdout frame #{} ({}): {}",
+                shared.command,
+                self.count,
+                reason,
+                snippet
+            );
+        } else if self.count == MAX_MALFORMED_FRAME_WARNINGS + 1 {
+            tracing::warn!(
+                "ACP agent `{}` suppressed further malformed stdout frame warnings after {} frames",
+                shared.command,
+                MAX_MALFORMED_FRAME_WARNINGS
+            );
+        }
+    }
+}
+
+fn bounded_json_snippet(value: &Value, max_bytes: usize) -> String {
+    bounded_log_snippet(&value.to_string(), max_bytes)
+}
+
 async fn read_loop(stdout: ChildStdout, shared: Weak<ProcessShared>) {
     let mut reader = BufReader::new(stdout);
-    let mut malformed_frames = 0usize;
+    let mut malformed_log = MalformedFrameLog::default();
     loop {
         match read_bounded_line(&mut reader, MAX_FRAME_BYTES).await {
             Ok(BoundedLine::Eof) => {
@@ -752,23 +785,17 @@ async fn read_loop(stdout: ChildStdout, shared: Weak<ProcessShared>) {
                     continue;
                 }
                 match serde_json::from_str::<Value>(line) {
-                    Ok(value) => handle_inbound(&shared, value),
+                    Ok(value) => match value.as_object() {
+                        Some(object) => handle_inbound(&shared, object),
+                        None => {
+                            if let Some(shared) = shared.upgrade() {
+                                malformed_log.record(&shared, "non-object JSON message", line);
+                            }
+                        }
+                    },
                     Err(error) => {
-                        malformed_frames += 1;
-                        let Some(shared) = shared.upgrade() else {
-                            continue;
-                        };
-                        if malformed_frames <= MAX_MALFORMED_FRAME_WARNINGS {
-                            let snippet = bounded_log_snippet(line, MAX_MALFORMED_LOG_SNIPPET_BYTES);
-                            tracing::warn!(
-                                "ACP agent `{}` wrote invalid JSON on stdout ({error}) on frame #{malformed_frames}: {snippet}",
-                                shared.command
-                            );
-                        } else if malformed_frames == MAX_MALFORMED_FRAME_WARNINGS + 1 {
-                            tracing::warn!(
-                                "ACP agent `{}` suppressed further invalid JSON stdout warnings after {MAX_MALFORMED_FRAME_WARNINGS} malformed frames",
-                                shared.command
-                            );
+                        if let Some(shared) = shared.upgrade() {
+                            malformed_log.record(&shared, &format!("invalid JSON: {error}"), line);
                         }
                     }
                 }
@@ -783,20 +810,16 @@ async fn read_loop(stdout: ChildStdout, shared: Weak<ProcessShared>) {
     }
 }
 
-fn handle_inbound(shared: &Weak<ProcessShared>, value: Value) {
+fn handle_inbound(shared: &Weak<ProcessShared>, object: &serde_json::Map<String, Value>) {
     let Some(shared) = shared.upgrade() else {
-        return;
-    };
-    let Some(object) = value.as_object() else {
-        tracing::warn!("ACP agent `{}` wrote a non-object JSON message", shared.command);
         return;
     };
     let id = object.get("id").and_then(Value::as_u64);
     if let Some(method) = object.get("method").and_then(Value::as_str) {
-        let params = object.get("params").cloned().unwrap_or(Value::Null);
+        let method_log = bounded_log_snippet(method, MAX_DEBUG_LOG_SNIPPET_BYTES);
         if let Some(id) = id {
             tracing::debug!(
-                "ACP agent `{}` sent request `{method}` before callbacks are wired",
+                "ACP agent `{}` sent request `{method_log}` before callbacks are wired",
                 shared.command
             );
             let response = json!({
@@ -809,8 +832,12 @@ fn handle_inbound(shared: &Weak<ProcessShared>, value: Value) {
                 let _ = sender.send(response).await;
             });
         } else {
+            let params = object
+                .get("params")
+                .map(|value| bounded_json_snippet(value, MAX_DEBUG_LOG_SNIPPET_BYTES))
+                .unwrap_or_else(|| "null".to_string());
             tracing::debug!(
-                "ACP agent `{}` sent notification `{method}` with params {params}",
+                "ACP agent `{}` sent notification `{method_log}` with params {params}",
                 shared.command
             );
         }

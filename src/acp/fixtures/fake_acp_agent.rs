@@ -18,6 +18,9 @@ fn main() {
     let mut stdout_line_method: Option<String> = None;
     let mut malformed_lines: Option<usize> = None;
     let mut malformed_line_bytes: Option<usize> = None;
+    let mut non_object_lines: Option<usize> = None;
+    let mut non_object_line_bytes: Option<usize> = None;
+    let mut notification_pad_bytes: Option<usize> = None;
     let mut initialize_frame_bytes: Option<usize> = None;
     let mut exit_before_initialize = false;
     let mut initialize_delay_ms = 0u64;
@@ -47,6 +50,15 @@ fn main() {
             }
             "--malformed-line-bytes" => {
                 malformed_line_bytes = arguments.next().and_then(|value| value.parse().ok());
+            }
+            "--non-object-lines" => {
+                non_object_lines = arguments.next().and_then(|value| value.parse().ok());
+            }
+            "--non-object-line-bytes" => {
+                non_object_line_bytes = arguments.next().and_then(|value| value.parse().ok());
+            }
+            "--notification-pad-bytes" => {
+                notification_pad_bytes = arguments.next().and_then(|value| value.parse().ok());
             }
             "--initialize-frame-bytes" => {
                 initialize_frame_bytes = arguments.next().and_then(|value| value.parse().ok());
@@ -108,6 +120,58 @@ fn main() {
         let Some(id) = id_token(line) else {
             continue;
         };
+        if let Some(lines) = non_object_lines {
+            let kinds = ["[]", "null", "true", "123"];
+            for index in 0..lines {
+                if index == 0
+                    && let Some(bytes) = non_object_line_bytes.filter(|bytes| *bytes >= 2)
+                {
+                    if stdout.write_all(b"\"").is_err() {
+                        return;
+                    }
+                    let chunk = vec![b'x'; 64 * 1024];
+                    let mut remaining = bytes - 2;
+                    while remaining > 0 {
+                        let take = remaining.min(chunk.len());
+                        if stdout.write_all(&chunk[..take]).is_err() {
+                            return;
+                        }
+                        remaining -= take;
+                    }
+                    if stdout.write_all(b"\"\n").is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                let frame = kinds[index % kinds.len()];
+                if writeln!(stdout, "{frame}").is_err() {
+                    return;
+                }
+            }
+            let _ = stdout.flush();
+            return;
+        }
+        if let Some(bytes) = notification_pad_bytes.take() {
+            if stdout
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/test\",\"params\":{\"pad\":\"")
+                .is_err()
+            {
+                return;
+            }
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut remaining = bytes;
+            while remaining > 0 {
+                let take = remaining.min(chunk.len());
+                if stdout.write_all(&chunk[..take]).is_err() {
+                    return;
+                }
+                remaining -= take;
+            }
+            if stdout.write_all(b"\"}}\n").is_err() {
+                return;
+            }
+            let _ = stdout.flush();
+        }
         if let Some(lines) = malformed_lines {
             let bytes = malformed_line_bytes.unwrap_or(1024);
             let chunk = vec![b'x'; 64 * 1024];

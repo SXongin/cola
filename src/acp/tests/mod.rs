@@ -226,12 +226,12 @@ async fn repeated_large_malformed_stdout_frames_do_not_flood_logs() {
     let message = error.to_string();
     assert!(message.contains(&settings.command), "{message}");
     assert_eq!(
-        logs.matches("wrote invalid JSON on stdout").count(),
+        logs.matches("wrote malformed stdout frame").count(),
         super::transport::MAX_MALFORMED_FRAME_WARNINGS,
         "{logs}"
     );
     assert_eq!(
-        logs.matches("suppressed further invalid JSON stdout warnings")
+        logs.matches("suppressed further malformed stdout frame warnings")
             .count(),
         1,
         "{logs}"
@@ -246,6 +246,94 @@ async fn repeated_large_malformed_stdout_frames_do_not_flood_logs() {
         !logs.contains(&"x".repeat(super::transport::MAX_MALFORMED_LOG_SNIPPET_BYTES + 1)),
         "raw malformed payload leaked into logs"
     );
+}
+
+#[tokio::test]
+async fn repeated_non_object_stdout_frames_share_the_log_cap() {
+    let fake = FakeAcpAgent::new();
+    let lines = "20";
+    let line_bytes = super::transport::MAX_FRAME_BYTES.to_string();
+    let settings = fake.config(&[
+        "--non-object-lines",
+        lines,
+        "--non-object-line-bytes",
+        &line_bytes,
+    ]);
+    let client = AcpClient::new(settings.clone());
+
+    let (error, logs) = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::bridge::test_support::capture_logs(async {
+            let busy = never_busy();
+            client
+                .ensure_attached(EnsureAttached {
+                    allow_spawn: true,
+                    heal_when_busy: false,
+                    busy: &busy,
+                    boot: false,
+                })
+                .await
+                .expect_err("an agent flooding non-object JSON must fail initializing")
+        }),
+    )
+    .await
+    .expect("a non-object stdout flood must not hang");
+    let message = error.to_string();
+    assert!(message.contains(&settings.command), "{message}");
+    assert_eq!(
+        logs.matches("wrote malformed stdout frame").count(),
+        super::transport::MAX_MALFORMED_FRAME_WARNINGS,
+        "{logs}"
+    );
+    assert_eq!(
+        logs.matches("suppressed further malformed stdout frame warnings")
+            .count(),
+        1,
+        "{logs}"
+    );
+    assert!(logs.contains("non-object JSON message"), "{logs}");
+    let longest = logs.lines().map(str::len).max().unwrap_or(0);
+    assert!(
+        longest <= super::transport::MAX_MALFORMED_LOG_SNIPPET_BYTES + 1024,
+        "non-object frame logging must stay bounded: longest line {longest}"
+    );
+    assert!(logs.len() < 32 * 1024, "logs grew to {} bytes", logs.len());
+    assert!(
+        !logs.contains(&"x".repeat(super::transport::MAX_MALFORMED_LOG_SNIPPET_BYTES + 1)),
+        "raw non-object payload leaked into logs"
+    );
+}
+
+#[tokio::test]
+async fn huge_notification_params_debug_log_is_bounded() {
+    let fake = FakeAcpAgent::new();
+    let pad_bytes = (super::transport::MAX_FRAME_BYTES - 256).to_string();
+    let settings = fake.config(&["--notification-pad-bytes", &pad_bytes]);
+    let client = AcpClient::new(settings);
+
+    let (outcome, logs) = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::bridge::test_support::capture_logs(async { ensure(&client, true, false).await }),
+    )
+    .await
+    .expect("a huge debug notification must not hang");
+    assert_eq!(outcome, AttachOutcome::Attached);
+    let line = logs
+        .lines()
+        .find(|line| line.contains("sent notification `notifications/test`"))
+        .unwrap_or_else(|| panic!("missing bounded notification debug log:\n{logs}"));
+    assert_eq!(crate::bridge::test_support::line_level(line), "DEBUG", "{line}");
+    assert!(
+        line.len() <= super::transport::MAX_DEBUG_LOG_SNIPPET_BYTES + 1024,
+        "notification debug line grew to {} bytes: {line}",
+        line.len()
+    );
+    assert!(line.contains("bytes total"), "{line}");
+    assert!(
+        !logs.contains(&"x".repeat(super::transport::MAX_DEBUG_LOG_SNIPPET_BYTES + 1)),
+        "huge notification params leaked into debug logs"
+    );
+    assert!(logs.len() < 32 * 1024, "logs grew to {} bytes", logs.len());
 }
 
 #[tokio::test]
