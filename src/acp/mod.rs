@@ -7,7 +7,7 @@ mod error;
 mod session;
 mod transport;
 
-pub(crate) use client::{AcpClient, resolve_command};
+pub(crate) use client::{AcpClient, AcpTimeouts, resolve_command};
 
 pub(crate) async fn boot_client(
     active: &crate::config::ActiveClient,
@@ -20,7 +20,7 @@ pub(crate) async fn boot_client(
         }
     };
     let authored = crate::codex::Authorship::open(layout.authored_turns(), &active.id)?;
-    let client = AcpClient::with_authorship(settings, authored);
+    let client = AcpClient::with_authorship(settings, authored).with_timeouts(AcpTimeouts::default());
     let never_busy = || false;
     let outcome = crate::backend::ServerLifecycle::ensure_attached(
         &client,

@@ -26,6 +26,8 @@ fn main() {
     let mut initialize_delay_ms = 0u64;
     let mut ignore_stdin_eof = false;
     let mut session_prefix = "fake-session".to_string();
+    let mut fixed_session_id: Option<String> = None;
+    let mut hang_on_method: Option<String> = None;
     let mut next_session = 0u64;
     let mut prompt_updates: Vec<String> = Vec::new();
     let mut prompt_stop_reason = "end_turn".to_string();
@@ -80,6 +82,8 @@ fn main() {
             "--session-id-prefix" => {
                 session_prefix = arguments.next().unwrap_or_else(|| "fake-session".to_string());
             }
+            "--fixed-session-id" => fixed_session_id = arguments.next(),
+            "--hang-on-method" => hang_on_method = arguments.next(),
             "--prompt-update" => {
                 if let Some(update) = arguments.next() {
                     prompt_updates.push(update);
@@ -259,6 +263,9 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
         }
+        if hang_on_method.as_deref() == Some(method.as_str()) {
+            continue;
+        }
         let response = if method == "initialize" {
             if initialize_delay_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(initialize_delay_ms));
@@ -289,12 +296,16 @@ fn main() {
                 escape(&fail_message)
             )
         } else if method == "session/new" {
-            next_session += 1;
+            let session_id = match &fixed_session_id {
+                Some(id) => id.clone(),
+                None => {
+                    next_session += 1;
+                    format!("{}-{}-{}", session_prefix, std::process::id(), next_session)
+                }
+            };
             format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"{}-{}-{}\"}}}}",
-                escape(&session_prefix),
-                std::process::id(),
-                next_session
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"{}\"}}}}",
+                escape(&session_id)
             )
         } else if method == "session/prompt" {
             let session_id = string_field(line, "sessionId").unwrap_or_default();

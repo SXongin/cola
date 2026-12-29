@@ -3,15 +3,15 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::acp::client::AcpClient;
+use crate::acp::client::{AcpClient, AcpTimeouts};
 use crate::backend::types::{CreateSessionInput, Location, SessionStatus};
 use crate::backend::{
-    Backend, FinishReason, MessageErrorKind, MessageRole, Part, RestartOutcome, ServerLifecycle,
-    SessionTranscript, TurnSettle,
+    Backend, FinishReason, MessageError, MessageErrorKind, MessageRole, Part, RestartOutcome,
+    ServerLifecycle, SessionTranscript, TurnSettle,
 };
 use crate::codex::Authorship;
 
@@ -35,17 +35,21 @@ where
     }
 }
 
+fn session_input(directory: &str) -> CreateSessionInput {
+    CreateSessionInput {
+        id: None,
+        agent: None,
+        model: None,
+        location: Some(Location {
+            directory: directory.to_string(),
+        }),
+        origin: crate::config::ThreadOrigin::Unknown,
+    }
+}
+
 async fn create_session(client: &AcpClient, directory: &str) -> String {
     client
-        .create_session(&CreateSessionInput {
-            id: None,
-            agent: None,
-            model: None,
-            location: Some(Location {
-                directory: directory.to_string(),
-            }),
-            origin: crate::config::ThreadOrigin::Unknown,
-        })
+        .create_session(&session_input(directory))
         .await
         .expect("create_session")
         .id
@@ -752,4 +756,226 @@ async fn cola_restart_without_restore_fails_lost_session_visibly() {
         1,
         "the lost-session refusal happens before spawning a useless replacement process"
     );
+}
+
+#[test]
+fn reused_wire_ids_keep_generations_isolated_in_the_store() {
+    use crate::acp::session::{AcpSessionStore, StopReason};
+    let store = AcpSessionStore::new();
+    let old = store.insert("reused".into(), "/old".into(), 1, 1_000);
+    let new = store.insert("reused".into(), "/new".into(), 2, 2_000);
+    assert_eq!(old, "reused");
+    assert_ne!(new, old, "a reused wire id gets a distinct neutral id");
+    assert_eq!(store.wire_id(&old).as_deref(), Some("reused"));
+    assert_eq!(store.wire_id(&new).as_deref(), Some("reused"));
+    store
+        .begin_prompt(&new, 2, "msg_new", "new turn")
+        .expect("new-generation prompt starts");
+
+    store.complete_prompt(&new, 1, StopReason::EndTurn);
+    store.fail_prompt(&new, 1, MessageError::unclassified("late old waiter"));
+    assert_eq!(
+        store.status(&new),
+        Some(SessionStatus::Busy),
+        "stale old-generation waiter results are ignored"
+    );
+    let tx = store.transcript(&new).expect("new transcript");
+    assert_eq!(tx.messages.len(), 1, "only the new user message exists");
+    assert!(tx.messages[0].error.is_none());
+
+    let old_update = json!({
+        "sessionId": "reused",
+        "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "old update" } }
+    });
+    store.apply_update(1, &old_update);
+    assert_eq!(
+        store.transcript(&new).expect("new transcript").messages.len(),
+        1,
+        "an old-generation update never touches the new generation"
+    );
+    assert!(
+        store
+            .transcript(&old)
+            .expect("old transcript")
+            .messages
+            .iter()
+            .any(|message| message.text() == "old update"),
+        "the old-generation update stays on the old session"
+    );
+    let new_update = json!({
+        "sessionId": "reused",
+        "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "new update" } }
+    });
+    store.apply_update(2, &new_update);
+    assert!(
+        store
+            .transcript(&new)
+            .expect("new transcript")
+            .messages
+            .iter()
+            .any(|message| message.text() == "new update"),
+        "the new-generation update lands on the new session"
+    );
+}
+
+#[tokio::test]
+async fn reused_session_id_after_restart_isolates_old_stop_and_new_turn() {
+    let fake = FakeAcpAgent::new();
+    let args = vec![
+        "--fixed-session-id".to_string(),
+        "reused-session".to_string(),
+        "--prompt-wait-for-cancel".to_string(),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let old_id = create_session(&client, &directory).await;
+    assert_eq!(old_id, "reused-session");
+    prompt(&client, &old_id, "旧问题", "msg_cola_old").await;
+    fake.wait_for_requests("session/prompt", 1).await;
+
+    assert_eq!(
+        client.restart_server().await.expect("restart"),
+        RestartOutcome::Restarted
+    );
+    assert_eq!(fake.starts().len(), 2);
+    let new_id = create_session(&client, &directory).await;
+    assert_ne!(
+        new_id, old_id,
+        "a reused wire id gets a distinct neutral session id"
+    );
+    prompt(&client, &new_id, "新问题", "msg_cola_new").await;
+    fake.wait_for_requests("session/prompt", 2).await;
+
+    let old_stop = client
+        .interrupt(&old_id)
+        .await
+        .expect_err("old-generation /stop must fail visibly");
+    assert!(
+        old_stop.to_string().contains("lost") && old_stop.to_string().contains("restarted"),
+        "{old_stop}"
+    );
+    assert_eq!(
+        fake.requests()
+            .into_iter()
+            .filter(|(method, _)| method == "session/cancel")
+            .count(),
+        0,
+        "old-generation /stop sends no cancel to the replacement process"
+    );
+    assert_eq!(
+        client.session_status(&new_id, None).await.expect("new status"),
+        Some(SessionStatus::Busy),
+        "the old waiter/stop never settled the new-generation turn"
+    );
+    let new_transcript = client.transcript(&new_id).await.expect("new transcript");
+    assert!(
+        new_transcript
+            .messages
+            .iter()
+            .all(|message| message.error.is_none()),
+        "the new turn carries no old error"
+    );
+    assert!(
+        new_transcript
+            .messages
+            .iter()
+            .any(|message| message.text() == "新问题")
+    );
+
+    client.interrupt(&new_id).await.expect("new-generation /stop");
+    wait_idle(&client, &new_id).await;
+    let cancels: Vec<Value> = fake
+        .requests()
+        .into_iter()
+        .filter(|(method, _)| method == "session/cancel")
+        .map(|(_, request)| request)
+        .collect();
+    assert_eq!(cancels.len(), 1, "new-generation /stop sends one cancel");
+    assert_eq!(cancels[0]["params"]["sessionId"], json!("reused-session"));
+    let new_transcript = client.transcript(&new_id).await.expect("new transcript");
+    let assistant = new_transcript.messages.last().expect("assistant message");
+    assert_eq!(
+        assistant.error.as_ref().map(|error| &error.kind),
+        Some(&MessageErrorKind::Aborted)
+    );
+}
+
+#[tokio::test]
+async fn create_session_times_out_against_live_hung_agent() {
+    let fake = FakeAcpAgent::new();
+    let args = vec!["--hang-on-method".to_string(), "session/new".to_string()];
+    let settings = config_with_args(&fake, &args);
+    let command = settings.command.clone();
+    let client = AcpClient::new(settings).with_timeouts(AcpTimeouts {
+        request: Duration::from_millis(80),
+        prompt: Duration::from_millis(80),
+    });
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let started = Instant::now();
+    let error = client
+        .create_session(&session_input(&directory))
+        .await
+        .expect_err("a live agent withholding session/new must time out");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the timeout must be prompt, took {elapsed:?}"
+    );
+    let message = error.to_string();
+    for expected in [command.as_str(), "session/new", "80ms", "did not answer"] {
+        assert!(
+            message.contains(expected),
+            "timeout error must name {expected:?}: {message}"
+        );
+    }
+    let process = super::process_of(&client).await;
+    assert_eq!(
+        process.pending_count(),
+        0,
+        "the timed-out request leaves no pending entry"
+    );
+    assert!(process.is_alive().await, "the live agent process stays attached");
+    client.detach(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn prompt_waiter_times_out_and_fails_the_turn_visibly() {
+    let fake = FakeAcpAgent::new();
+    let args = vec!["--hang-on-method".to_string(), "session/prompt".to_string()];
+    let settings = config_with_args(&fake, &args);
+    let command = settings.command.clone();
+    let client = AcpClient::new(settings).with_timeouts(AcpTimeouts {
+        request: Duration::from_millis(500),
+        prompt: Duration::from_millis(80),
+    });
+    let directory = fake.dir().to_string_lossy().into_owned();
+    let session_id = create_session(&client, &directory).await;
+    prompt(&client, &session_id, "问题", "msg_cola_timeout").await;
+    wait_until("timed-out turn idle", || async {
+        (client.session_status(&session_id, None).await.ok().flatten() == Some(SessionStatus::Idle))
+            .then_some(())
+    })
+    .await;
+    let transcript = client.transcript(&session_id).await.expect("transcript");
+    let assistant = transcript.messages.last().expect("assistant message");
+    let error = assistant.error.as_ref().expect("timeout is a turn failure");
+    let message = error.message.clone();
+    assert!(!error.kind.is_aborted(), "a timeout is a failure");
+    for expected in [command.as_str(), "session/prompt", "80ms", "did not answer"] {
+        assert!(
+            message.contains(expected),
+            "timeout failure must name {expected:?}: {message}"
+        );
+    }
+    assert!(matches!(
+        settle_for(&transcript, "msg_cola_timeout"),
+        TurnSettle::Failed(error) if !error.kind.is_aborted()
+    ));
+    let process = super::process_of(&client).await;
+    assert_eq!(
+        process.pending_count(),
+        0,
+        "the timed-out prompt leaves no pending entry"
+    );
+    assert!(process.is_alive().await, "the agent process stays alive");
 }

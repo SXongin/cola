@@ -52,6 +52,14 @@ pub(crate) enum AcpError {
     /// The process was already gone when a request was attempted.
     #[error("ACP agent `{command}` is not running: {detail}")]
     NotRunning { command: String, detail: String },
+
+    /// The live agent withheld its answer past the request budget.
+    #[error("ACP agent `{command}` did not answer `{method}` within {millis}ms")]
+    Timeout {
+        command: String,
+        method: String,
+        millis: u128,
+    },
 }
 
 impl AcpError {
