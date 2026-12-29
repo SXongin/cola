@@ -25,6 +25,15 @@ fn main() {
     let mut exit_before_initialize = false;
     let mut initialize_delay_ms = 0u64;
     let mut ignore_stdin_eof = false;
+    let mut session_prefix = "fake-session".to_string();
+    let mut next_session = 0u64;
+    let mut prompt_updates: Vec<String> = Vec::new();
+    let mut prompt_stop_reason = "end_turn".to_string();
+    let mut cancel_stop_reason = "cancelled".to_string();
+    let mut prompt_error = None;
+    let mut fail_method = None;
+    let mut fail_message = "scripted method failure".to_string();
+    let mut prompt_wait_for_cancel = false;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -68,6 +77,28 @@ fn main() {
                 initialize_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
             }
             "--ignore-stdin-eof" => ignore_stdin_eof = true,
+            "--session-id-prefix" => {
+                session_prefix = arguments.next().unwrap_or_else(|| "fake-session".to_string());
+            }
+            "--prompt-update" => {
+                if let Some(update) = arguments.next() {
+                    prompt_updates.push(update);
+                }
+            }
+            "--prompt-stop-reason" => {
+                prompt_stop_reason = arguments.next().unwrap_or_else(|| "end_turn".to_string());
+            }
+            "--cancel-stop-reason" => {
+                cancel_stop_reason = arguments.next().unwrap_or_else(|| "cancelled".to_string());
+            }
+            "--prompt-error" => prompt_error = arguments.next(),
+            "--fail-method" => fail_method = arguments.next(),
+            "--fail-message" => {
+                fail_message = arguments
+                    .next()
+                    .unwrap_or_else(|| "scripted method failure".to_string());
+            }
+            "--prompt-wait-for-cancel" => prompt_wait_for_cancel = true,
             _ => {}
         }
     }
@@ -106,6 +137,7 @@ fn main() {
     }
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    let mut pending_prompts: Vec<(String, String)> = Vec::new();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let line = line.trim();
@@ -116,6 +148,23 @@ fn main() {
         let method = string_field(line, "method").unwrap_or_default();
         if die_on_method.as_deref() == Some(method.as_str()) {
             std::process::exit(0);
+        }
+        if method == "session/cancel" {
+            let session_id = string_field(line, "sessionId");
+            if let Some(index) = pending_prompts
+                .iter()
+                .position(|(_, pending)| Some(pending.as_str()) == session_id.as_deref())
+            {
+                let (id, _) = pending_prompts.remove(index);
+                let response = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"stopReason\":\"{}\"}}}}",
+                    escape(&cancel_stop_reason)
+                );
+                if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+                    break;
+                }
+            }
+            continue;
         }
         let Some(id) = id_token(line) else {
             continue;
@@ -233,6 +282,45 @@ fn main() {
                         _ => base,
                     }
                 }
+            }
+        } else if fail_method.as_deref() == Some(method.as_str()) {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"{}\"}}}}",
+                escape(&fail_message)
+            )
+        } else if method == "session/new" {
+            next_session += 1;
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"{}-{}-{}\"}}}}",
+                escape(&session_prefix),
+                std::process::id(),
+                next_session
+            )
+        } else if method == "session/prompt" {
+            let session_id = string_field(line, "sessionId").unwrap_or_default();
+            for update in &prompt_updates {
+                let frame = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{}\",\"update\":{}}}}}",
+                    escape(&session_id),
+                    update
+                );
+                if writeln!(stdout, "{frame}").is_err() || stdout.flush().is_err() {
+                    return;
+                }
+            }
+            match &prompt_error {
+                Some(message) => format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"{}\"}}}}",
+                    escape(message)
+                ),
+                None if prompt_wait_for_cancel => {
+                    pending_prompts.push((id.to_string(), session_id));
+                    continue;
+                }
+                None => format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"stopReason\":\"{}\"}}}}",
+                    escape(&prompt_stop_reason)
+                ),
             }
         } else {
             format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")
