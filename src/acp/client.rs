@@ -39,7 +39,7 @@ use crate::config::AcpConfig;
 use crate::error::{BridgeError, Result as BridgeResult};
 
 use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
-use super::session::{AcpSessionStore, CancelState, abandoned_session_error};
+use super::session::{AcpSessionStore, CancelState, PromptTimeoutOutcome, abandoned_session_error};
 use super::transport::{AcpProcess, AcpRequest, DEFAULT_REQUEST_TIMEOUT, NotificationHandler, WaitStep};
 
 /// How long `initialize` may take before the spawned agent is called wedged.
@@ -150,7 +150,7 @@ impl AcpClient {
         self
     }
 
-    fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(
             self.session_locks
                 .lock()
@@ -894,15 +894,15 @@ impl PromptWaiter {
             ..
         } = self;
         let timeout_error = pending.timeout_error(timeouts.prompt);
-        {
+        let outcome = {
             let _operation = session_lock.lock().await;
-            let marked = store.timeout_prompt(
+            let outcome = store.timeout_prompt(
                 &session,
                 generation,
                 turn_id,
                 MessageError::unclassified(timeout_error.to_string()),
             );
-            if marked
+            if outcome == PromptTimeoutOutcome::MarkedTimeout
                 && let Err(error) = process
                     .notify(
                         "session/cancel",
@@ -916,6 +916,11 @@ impl PromptWaiter {
                     "ACP timed-out prompt cancel failed: {error}"
                 );
             }
+            outcome
+        };
+        if outcome == PromptTimeoutOutcome::NotActive {
+            drop(pending);
+            return;
         }
         match pending.wait_step(timeouts.cancel_grace).await {
             WaitStep::Finished(result) => match result {
@@ -1303,11 +1308,13 @@ impl Backend for AcpClient {
 }
 
 fn absolute_directory(directory: Option<&str>) -> BridgeResult<String> {
-    let fallback = std::env::current_dir().map_err(|error| BridgeError::Client {
-        client: "acp",
-        detail: format!("could not resolve the ACP session cwd: {error}"),
-    })?;
-    let raw = directory.map(PathBuf::from).unwrap_or(fallback);
+    let raw = match directory {
+        Some(directory) => PathBuf::from(directory),
+        None => std::env::current_dir().map_err(|error| BridgeError::Client {
+            client: "acp",
+            detail: format!("could not resolve the ACP session cwd: {error}"),
+        })?,
+    };
     let absolute = std::path::absolute(&raw).map_err(|error| BridgeError::Client {
         client: "acp",
         detail: format!(
