@@ -1166,6 +1166,13 @@ pub fn select_reject_option_id(options: &[PermissionOption]) -> &str {
         .unwrap_or("reject")
 }
 
+/// Whether an option list is exactly the fixed legacy once/always/reject
+/// projection. A custom agent option list must be reconstructed from pending
+/// state, never replaced by this projection on a failed read.
+pub fn is_legacy_permission_options(options: &[PermissionOption], always_supported: bool) -> bool {
+    options == default_permission_options(always_supported).as_slice()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PermissionRequest {
     #[serde(rename = "id")]

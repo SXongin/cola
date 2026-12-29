@@ -9,8 +9,8 @@
 use serde_json::json;
 
 use crate::backend::types::{
-    PermissionDecision, PermissionOption, PermissionOptionKind, options_offer_allow_once,
-    options_offer_always, select_reject_option_id,
+    PermissionDecision, PermissionOption, PermissionOptionKind, is_legacy_permission_options,
+    options_offer_allow_once, options_offer_always, select_reject_option_id,
 };
 
 use super::element::CardElement;
@@ -348,6 +348,7 @@ fn fallback_permission_buttons(
 ) -> Vec<serde_json::Value> {
     let digest = target_digest_hex(target_digest);
     let always_supported = options_offer_always(options);
+    let custom_options = !is_legacy_permission_options(options, always_supported);
     permission_control_elements(options, surface, |reply, option, label, color| {
         let kind = option.map(|option| option.kind);
         let first_step = kind.is_some_and(|kind| kind.is_allow());
@@ -381,6 +382,9 @@ fn fallback_permission_buttons(
                 value["perm_control"] = json!("confirm");
                 value["decision"] = json!(option.option_id);
                 value["option_name"] = json!(option.name);
+                if custom_options {
+                    value["custom_options"] = json!(true);
+                }
             } else {
                 value["option_id"] = json!(option.option_id);
             }
@@ -447,6 +451,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
     selected: &PermissionOption,
     surface: PermissionDecision,
     always_supported: bool,
+    custom_options: bool,
     loss: FallbackLoss,
 ) -> serde_json::Value {
     let (summary_line, detail) =
@@ -470,7 +475,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "option_kind": selected.kind.callback_key(),
         "option_id": selected.option_id,
     });
-    let cancel = json!({
+    let mut cancel = json!({
         "action": "perm",
         "reply": "cancel_confirm",
         "session_id": session_id,
@@ -485,6 +490,9 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "permission_decision": surface.callback_key(),
         "perm_control": "cancel_confirm",
     });
+    if custom_options {
+        cancel["custom_options"] = json!(true);
+    }
     card_shell(FALLBACK_PERMISSION_CONFIRM_HEADER, "red", {
         let mut elements = vec![
             CardElement::markdown(summary_line).into_value(),

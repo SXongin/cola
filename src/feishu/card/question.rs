@@ -1696,6 +1696,7 @@ mod tests {
             &permission_options(true)[0],
             PermissionDecision::Explicit,
             true,
+            false,
             FallbackLoss::NotDelivered,
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
@@ -3558,6 +3559,7 @@ mod tests {
             &permission_options(true)[0],
             PermissionDecision::Explicit,
             true,
+            false,
             FallbackLoss::NotDelivered,
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
@@ -3593,6 +3595,7 @@ mod tests {
             &permission_options(true)[0],
             PermissionDecision::Explicit,
             true,
+            false,
             FallbackLoss::NotDelivered,
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
@@ -5355,6 +5358,7 @@ mod tests {
             &options[0],
             PermissionDecision::Ordinary,
             true,
+            true,
             FallbackLoss::NotDelivered,
         );
         let json = card.to_string();
@@ -5374,5 +5378,6 @@ mod tests {
         assert_eq!(confirm["option_kind"], "allow_once");
         let cancel = button_with_label(&card, "取消");
         assert_eq!(cancel["perm_control"], "cancel_confirm");
+        assert_eq!(cancel["custom_options"], true);
     }
 }
