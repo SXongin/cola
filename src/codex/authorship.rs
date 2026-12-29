@@ -597,6 +597,52 @@ impl Authorship {
         }
     }
 
+    /// Record a turn id cola itself assigned or learned, without a pending
+    /// submission phase. ACP is the second client whose turns carry an id cola
+    /// must vouch for (ADR-0147); it knows the id before it submits, so one
+    /// durable write is enough. Refuses when the record is untrusted, exactly
+    /// like [`Self::begin`], so a prompt is never sent without a provenance
+    /// record.
+    pub(crate) fn record_authored(&self, thread: &str, turn: &str) -> Result<(), String> {
+        let mut state = self.state.lock().expect("authorship record");
+        if self.path.is_some() && state.untrusted {
+            return Err(format!(
+                "the authored-turn record is unusable; refusing to submit `{turn}` \
+                 without a durable provenance record"
+            ));
+        }
+        if !record_turn(&mut state, &self.client_id, thread, turn) {
+            return Ok(());
+        }
+        if self.path.is_some()
+            && let Err(error) = self.persist(&state)
+        {
+            state.untrusted = true;
+            if let Some(path) = &self.path {
+                untrusted(path, &error);
+            }
+            return Err(format!(
+                "the authored-turn record could not be persisted: {error}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `turn` is a recorded cola-authored turn under any thread of this
+    /// client. ACP's `Backend::is_cola_authored` receives only the message id,
+    /// not the session it belongs to, so this is the client-global lookup over
+    /// the same durable record. Fails closed when the record is untrusted.
+    pub(crate) fn is_authored_anywhere(&self, turn: &str) -> bool {
+        let state = self.state.lock().expect("authorship record");
+        if state.untrusted {
+            return true;
+        }
+        state
+            .turns
+            .iter_client(&self.client_id)
+            .any(|(_, turns)| turns.iter().any(|recorded| recorded == turn))
+    }
+
     /// Write the record through the shared atomic writer, reporting a failure
     /// to the caller, which makes the record untrusted for this process: a
     /// restart would lose a turn, and answering "external" for it is the one

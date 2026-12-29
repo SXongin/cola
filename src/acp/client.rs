@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,18 +22,20 @@ use crate::backend::lifecycle::{
 use crate::backend::types::{
     AgentCapabilities, AgentInfo, CreateSessionInput, FormAnswer, ModelInfo, ModelSurface, ModelSurfaceQuery,
     PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionCapabilities,
-    SessionInfo, SessionList, SessionListQuery, SessionStatus, ThreadSettings, ThreadSettingsPatch,
+    SessionInfo, SessionList, SessionListQuery, SessionStatus, SessionTime, ThreadSettings,
+    ThreadSettingsPatch,
 };
 use crate::backend::{
-    Backend, BackendDirectory, PendingRequestRecovery, PromptSkill, SessionTranscript, SkillInfo,
-    SteerOutcome, TurnDiff,
+    Backend, BackendDirectory, MessageError, PendingRequestRecovery, PromptSkill, SessionTranscript,
+    SkillInfo, SteerOutcome, TurnDiff,
 };
 use crate::bridge::tasks::TasksHandle;
 use crate::config::AcpConfig;
 use crate::error::{BridgeError, Result as BridgeResult};
 
 use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
-use super::transport::AcpProcess;
+use super::session::AcpSessionStore;
+use super::transport::{AcpProcess, NotificationHandler};
 
 /// How long `initialize` may take before the spawned agent is called wedged.
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -41,6 +44,7 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) struct AttachedAgent {
     pub(super) process: Arc<AcpProcess>,
     pub(crate) initialize: AcpInitialize,
+    pub(crate) generation: u64,
 }
 
 /// How the agent identified itself during `initialize`.
@@ -82,6 +86,9 @@ impl AcpInitialize {
 pub(crate) struct AcpClient {
     settings: AcpConfig,
     pub(super) attached: tokio::sync::Mutex<Option<AttachedAgent>>,
+    sessions: Arc<AcpSessionStore>,
+    authored: Arc<crate::codex::Authorship>,
+    next_generation: AtomicU64,
     pass: tokio::sync::Mutex<()>,
     detaching: tokio::sync::watch::Sender<bool>,
     _detaching_keepalive: tokio::sync::watch::Receiver<bool>,
@@ -90,10 +97,17 @@ pub(crate) struct AcpClient {
 
 impl AcpClient {
     pub(crate) fn new(settings: AcpConfig) -> Self {
+        Self::with_authorship(settings, crate::codex::Authorship::in_memory())
+    }
+
+    pub(crate) fn with_authorship(settings: AcpConfig, authored: Arc<crate::codex::Authorship>) -> Self {
         let (detaching, detaching_keepalive) = tokio::sync::watch::channel(false);
         Self {
             settings,
             attached: tokio::sync::Mutex::new(None),
+            sessions: Arc::new(AcpSessionStore::new()),
+            authored,
+            next_generation: AtomicU64::new(0),
             pass: tokio::sync::Mutex::new(()),
             detaching,
             _detaching_keepalive: detaching_keepalive,
@@ -118,7 +132,9 @@ impl AcpClient {
 
     async fn spawn_and_initialize(&self) -> Result<AttachedAgent> {
         let command = self.command_line();
-        let process = AcpProcess::spawn(&self.settings).await?;
+        let sessions = Arc::clone(&self.sessions);
+        let notifications: NotificationHandler = Arc::new(move |params| sessions.apply_update(&params));
+        let process = AcpProcess::spawn(&self.settings, notifications).await?;
         let mut detach_rx = self.detaching.subscribe();
         if *detach_rx.borrow() {
             process.shutdown().await;
@@ -162,7 +178,14 @@ impl AcpClient {
             }
         };
         match parse_initialize(&command, response) {
-            Ok(initialize) => Ok(AttachedAgent { process, initialize }),
+            Ok(initialize) => {
+                let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(AttachedAgent {
+                    process,
+                    initialize,
+                    generation,
+                })
+            }
             Err(error) => {
                 process.shutdown().await;
                 Err(error)
@@ -226,6 +249,31 @@ impl AcpClient {
             user_clients: Vec::new(),
             client_binary: resolved.map(|path| path.display().to_string()),
         }
+    }
+
+    /// Ensure the shared agent process is attached and alive, spawning a fresh
+    /// one on demand (ADR-0147 decision 3), and return it with its generation.
+    async fn attached_for_operation(&self) -> BridgeResult<(Arc<AcpProcess>, u64)> {
+        let busy = || false;
+        let outcome = self
+            .ensure_attached(EnsureAttached {
+                allow_spawn: true,
+                heal_when_busy: false,
+                busy: &busy,
+                boot: false,
+            })
+            .await?;
+        if !matches!(outcome, AttachOutcome::Attached) {
+            return Err(unsupported("ACP agent is not attached"));
+        }
+        let slot = self.attached.lock().await;
+        let attached = slot
+            .as_ref()
+            .ok_or_else(|| unsupported("ACP agent is not attached"))?;
+        if !attached.process.is_alive().await {
+            return Err(unsupported("ACP agent process is not running"));
+        }
+        Ok((Arc::clone(&attached.process), attached.generation))
     }
 }
 
@@ -640,8 +688,41 @@ impl Backend for AcpClient {
         }
     }
 
-    async fn create_session(&self, _input: &CreateSessionInput) -> BridgeResult<Session> {
-        Err(unsupported("ACP session creation is not available yet"))
+    async fn create_session(&self, input: &CreateSessionInput) -> BridgeResult<Session> {
+        if input.id.is_some() {
+            return Err(unsupported(
+                "ACP session/new assigns the session id; a caller-supplied session id is not supported",
+            ));
+        }
+        let directory = input
+            .location
+            .as_ref()
+            .map(|location| location.directory.as_str())
+            .map(str::trim)
+            .filter(|directory| !directory.is_empty());
+        let cwd = absolute_directory(directory)?;
+        let (process, generation) = self.attached_for_operation().await?;
+        let result = process
+            .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
+            .await
+            .map_err(Self::client_error)?;
+        let session_id = parse_session_id(&result)?;
+        let now = jiff::Timestamp::now().as_millisecond();
+        self.sessions
+            .insert(session_id.clone(), cwd.clone(), generation, now);
+        Ok(Session {
+            id: session_id,
+            project_id: None,
+            agent: None,
+            title: None,
+            location: Some(json!({ "directory": cwd })),
+            cost: None,
+            time: Some(SessionTime {
+                created: now,
+                updated: now,
+                archived: None,
+            }),
+        })
     }
 
     async fn list_sessions(&self, _query: SessionListQuery) -> BridgeResult<SessionList> {
@@ -663,16 +744,59 @@ impl Backend for AcpClient {
     #[allow(clippy::too_many_arguments)] // session/text/files/skills/model/variant/agent/message-id (#1602)
     async fn prompt(
         &self,
-        _session_id: &str,
-        _text: &str,
-        _files: &[PromptFile],
-        _skills: &[PromptSkill],
+        session_id: &str,
+        text: &str,
+        files: &[PromptFile],
+        skills: &[PromptSkill],
         _model: Option<&ModelInfo>,
         _variant: Option<&str>,
         _agent: Option<&str>,
-        _message_id: Option<&str>,
+        message_id: Option<&str>,
     ) -> BridgeResult<()> {
-        Err(unsupported("ACP prompt turns are not available yet"))
+        if !files.is_empty() {
+            return Err(unsupported("ACP prompt attachments are not available yet"));
+        }
+        if !skills.is_empty() {
+            return Err(unsupported("ACP prompt skills are not available yet"));
+        }
+        let (process, generation) = self.attached_for_operation().await?;
+        let chosen_id = message_id
+            .map(str::to_string)
+            .unwrap_or_else(crate::backend::parsing::cola_message_id);
+        self.sessions.check_prompt(session_id, generation)?;
+        self.authored
+            .record_authored(session_id, &chosen_id)
+            .map_err(|detail| BridgeError::Client {
+                client: "acp",
+                detail,
+            })?;
+        self.sessions
+            .begin_prompt(session_id, generation, &chosen_id, text)?;
+        let params = json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": text }],
+        });
+        let pending = match process.start_request("session/prompt", params).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                let error = Self::client_error(error);
+                self.sessions
+                    .fail_prompt(session_id, MessageError::unclassified(error.to_string()));
+                return Err(error);
+            }
+        };
+        let store = Arc::clone(&self.sessions);
+        let session = session_id.to_string();
+        tokio::spawn(async move {
+            match pending.wait().await {
+                Ok(result) => match super::session::parse_stop_reason(&result) {
+                    Ok(stop) => store.complete_prompt(&session, stop),
+                    Err(detail) => store.fail_prompt(&session, MessageError::unclassified(detail)),
+                },
+                Err(error) => store.fail_prompt(&session, MessageError::unclassified(error.to_string())),
+            }
+        });
+        Ok(())
     }
 
     async fn reply_permission(
@@ -716,8 +840,15 @@ impl Backend for AcpClient {
         !id.is_empty()
     }
 
-    async fn transcript(&self, _session_id: &str) -> BridgeResult<SessionTranscript> {
-        Ok(SessionTranscript::new(Vec::new()))
+    async fn is_cola_authored(&self, message_id: &str) -> bool {
+        self.authored.is_authored_anywhere(message_id)
+    }
+
+    async fn transcript(&self, session_id: &str) -> BridgeResult<SessionTranscript> {
+        Ok(self
+            .sessions
+            .transcript(session_id)
+            .unwrap_or_else(|| SessionTranscript::new(Vec::new())))
     }
 
     async fn session_diff(
@@ -732,10 +863,12 @@ impl Backend for AcpClient {
 
     async fn session_status(
         &self,
-        _session_id: &str,
+        session_id: &str,
         _directory: Option<&str>,
     ) -> BridgeResult<Option<SessionStatus>> {
-        Ok(Some(SessionStatus::Idle))
+        Ok(Some(
+            self.sessions.status(session_id).unwrap_or(SessionStatus::Idle),
+        ))
     }
 
     async fn session_capabilities(
@@ -788,11 +921,33 @@ impl Backend for AcpClient {
     }
 
     async fn session_info(&self, session_id: &str, _directory: Option<&str>) -> BridgeResult<SessionInfo> {
-        Err(BridgeError::SessionNotFound(session_id.to_string()))
+        self.sessions
+            .session_info(session_id)
+            .ok_or_else(|| BridgeError::SessionNotFound(session_id.to_string()))
     }
 
-    async fn interrupt(&self, _session_id: &str) -> BridgeResult<()> {
-        Err(unsupported("ACP cancellation is not available yet"))
+    async fn interrupt(&self, session_id: &str) -> BridgeResult<()> {
+        let Some((_generation, in_flight)) = self.sessions.cancel_state(session_id) else {
+            return Ok(());
+        };
+        if !in_flight {
+            return Ok(());
+        }
+        let process = {
+            let slot = self.attached.lock().await;
+            let Some(attached) = slot.as_ref() else {
+                return Err(unsupported("ACP agent is not running"));
+            };
+            if !attached.process.is_alive().await {
+                return Err(unsupported("ACP agent process is not running"));
+            }
+            Arc::clone(&attached.process)
+        };
+        process
+            .notify("session/cancel", json!({ "sessionId": session_id }))
+            .await
+            .map_err(Self::client_error)?;
+        Ok(())
     }
 
     async fn compact(&self, _session_id: &str) -> BridgeResult<()> {
@@ -827,6 +982,31 @@ impl Backend for AcpClient {
         _message_id: Option<&str>,
         _may_start_turn: bool,
     ) -> BridgeResult<SteerOutcome> {
-        Err(unsupported("ACP prompt turns are not available yet"))
+        Err(unsupported("ACP prompt steering is not available yet"))
     }
+}
+
+fn absolute_directory(directory: Option<&str>) -> BridgeResult<String> {
+    let fallback = std::env::current_dir().map_err(|error| BridgeError::Client {
+        client: "acp",
+        detail: format!("could not resolve the ACP session cwd: {error}"),
+    })?;
+    let raw = directory.map(PathBuf::from).unwrap_or(fallback);
+    let absolute = std::path::absolute(&raw).map_err(|error| BridgeError::Client {
+        client: "acp",
+        detail: format!(
+            "could not resolve the ACP session cwd `{}`: {error}",
+            raw.display()
+        ),
+    })?;
+    Ok(absolute.to_string_lossy().into_owned())
+}
+
+fn parse_session_id(value: &Value) -> BridgeResult<String> {
+    value
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| unsupported("ACP session/new result carries no non-empty sessionId"))
 }

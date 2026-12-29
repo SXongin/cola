@@ -36,6 +36,11 @@ struct Pending {
     reply: oneshot::Sender<Result<Value>>,
 }
 
+/// Sink the reader calls synchronously for every `session/update` notification,
+/// so the adapter folds updates before the `session/prompt` response that
+/// follows them wakes its waiter.
+pub(crate) type NotificationHandler = Arc<dyn Fn(Value) + Send + Sync>;
+
 /// State shared with the reader, writer, stderr and watcher tasks.
 struct ProcessShared {
     command: String,
@@ -44,6 +49,7 @@ struct ProcessShared {
     closed: AtomicBool,
     next_id: AtomicU64,
     outgoing: mpsc::Sender<Value>,
+    notifications: NotificationHandler,
 }
 
 impl ProcessShared {
@@ -124,8 +130,9 @@ pub(crate) struct AcpProcess {
 impl AcpProcess {
     /// Spawn the configured agent and start its transport tasks. This does not
     /// perform ACP `initialize`; [`crate::acp::client::AcpClient`] owns that
-    /// handshake.
-    pub(crate) async fn spawn(settings: &AcpConfig) -> Result<Arc<Self>> {
+    /// handshake. `notifications` receives each `session/update` payload in
+    /// arrival order from the reader task.
+    pub(crate) async fn spawn(settings: &AcpConfig, notifications: NotificationHandler) -> Result<Arc<Self>> {
         let command_line = settings.command_line();
         let program = super::client::resolve_command(&settings.command, &settings.env).ok_or_else(|| {
             AcpError::Spawn {
@@ -201,6 +208,7 @@ impl AcpProcess {
             closed: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             outgoing,
+            notifications,
         });
         let child = Arc::new(Mutex::new(Some(ChildSlot {
             child,
@@ -219,9 +227,10 @@ impl AcpProcess {
         }))
     }
 
-    /// Send one JSON-RPC request and await its response. A dropped process
-    /// fails every pending waiter through [`ProcessShared::fail_all`].
-    pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value> {
+    /// Queue one JSON-RPC request and return its waiter. The frame is in the
+    /// outgoing queue when this returns, so a later notification (for example
+    /// `session/cancel`) is written after it.
+    pub(crate) async fn start_request(&self, method: &str, params: Value) -> Result<AcpRequest> {
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
         let (reply, response) = oneshot::channel();
         {
@@ -240,7 +249,7 @@ impl AcpProcess {
                 },
             );
         }
-        let _pending = PendingEntry {
+        let entry = PendingEntry {
             shared: Arc::clone(&self.shared),
             id,
         };
@@ -256,14 +265,41 @@ impl AcpProcess {
                 detail: "the outgoing queue closed".to_string(),
             });
         }
-        match response.await {
-            Ok(result) => result,
-            Err(_) => Err(AcpError::ProcessExited {
+        Ok(AcpRequest {
+            shared: Arc::clone(&self.shared),
+            method: method.to_string(),
+            response,
+            _pending: entry,
+        })
+    }
+
+    /// Send one JSON-RPC request and await its response. A dropped process
+    /// fails every pending waiter through [`ProcessShared::fail_all`].
+    pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.start_request(method, params).await?.wait().await
+    }
+
+    /// Send one JSON-RPC notification (no response expected), failing when the
+    /// process is closed or the outgoing queue is gone.
+    pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<()> {
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(AcpError::NotRunning {
                 command: self.shared.command.clone(),
-                method: method.to_string(),
                 detail: self.shared.current_close_detail(),
-            }),
+            });
         }
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        if self.shared.outgoing.send(frame).await.is_err() {
+            return Err(AcpError::NotRunning {
+                command: self.shared.command.clone(),
+                detail: "the outgoing queue closed".to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Whether the spawned process is still alive and its stream open.
@@ -360,6 +396,35 @@ impl AcpProcess {
         }
     }
 }
+/// One pending JSON-RPC request whose frame has been queued.
+pub(crate) struct AcpRequest {
+    shared: Arc<ProcessShared>,
+    method: String,
+    response: oneshot::Receiver<Result<Value>>,
+    _pending: PendingEntry,
+}
+
+impl AcpRequest {
+    /// Await the agent's answer. A dropped process fails every pending waiter
+    /// through [`ProcessShared::fail_all`].
+    pub(crate) async fn wait(self) -> Result<Value> {
+        let AcpRequest {
+            shared,
+            method,
+            response,
+            _pending,
+        } = self;
+        match response.await {
+            Ok(result) => result,
+            Err(_) => Err(AcpError::ProcessExited {
+                command: shared.command.clone(),
+                method,
+                detail: shared.current_close_detail(),
+            }),
+        }
+    }
+}
+
 impl Drop for AcpProcess {
     fn drop(&mut self) {
         if let Ok(mut tasks) = self.tasks.lock() {
@@ -840,6 +905,11 @@ fn handle_inbound(shared: &Weak<ProcessShared>, object: &serde_json::Map<String,
                 "ACP agent `{}` sent notification `{method_log}` with params {params}",
                 shared.command
             );
+            if method == "session/update"
+                && let Some(params) = object.get("params")
+            {
+                (shared.notifications)(params.clone());
+            }
         }
         return;
     }
