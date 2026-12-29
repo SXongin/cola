@@ -6452,3 +6452,382 @@ async fn autoaccept_on_approves_a_pending_request_via_its_allow_once_option() {
         "the command approves through the request's allow-once option id"
     );
 }
+
+/// Agent option ids are arbitrary strings: one that spells a card control
+/// verb ("autoaccept", "confirm", "cancel_confirm") must still be replied as
+/// an option id, never routed to a control handler.
+#[tokio::test]
+async fn agent_option_ids_colliding_with_control_verbs_are_replied_as_options() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    for (option_id, kind) in [
+        ("autoaccept", PermissionOptionKind::AllowOnce),
+        ("confirm", PermissionOptionKind::RejectOnce),
+        ("cancel_confirm", PermissionOptionKind::RejectOnce),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let request_id = format!("per_collision_{option_id}");
+        let mut backend = MockBackend::new(realistic_parts());
+        backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+            request_id: request_id.clone(),
+            session_id: Some("ses_test".into()),
+            permission: Some("bash".into()),
+            patterns: vec!["ls".into()],
+            metadata: None,
+            always: Vec::new(),
+            options: vec![
+                PermissionOption {
+                    option_id: option_id.into(),
+                    name: format!("Option {option_id}"),
+                    kind,
+                },
+                PermissionOption {
+                    option_id: "other".into(),
+                    name: "Other".into(),
+                    kind: PermissionOptionKind::RejectOnce,
+                },
+            ],
+            decision: Default::default(),
+        }]);
+        let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+        let (app, platform) = build_app(cfg, backend).await;
+        seed_session(&app, "ses_test", "/work").await;
+        let mut seen = std::collections::HashSet::new();
+        app.permission.sweep(&app.flow_handles(), &mut seen).await;
+
+        let card = platform
+            .sent_cards()
+            .await
+            .into_iter()
+            .next()
+            .expect("the standalone permission card");
+        let button = button_with_label(&card, &format!("Option {option_id}"));
+        assert_eq!(button["option_id"], option_id, "the callback names the option");
+        assert!(
+            button.get("perm_control").is_none(),
+            "an option button is never marked as a control: {button}"
+        );
+        let message_id = app
+            .permission
+            .sent_cards
+            .lock()
+            .await
+            .get(&request_id)
+            .expect("the standalone card is recorded")
+            .message_id
+            .clone();
+        app.host_action_on_message(button, &message_id)
+            .await
+            .expect("the option click returns a result");
+        assert_eq!(
+            replies.lock().await.as_slice(),
+            &[(request_id.clone(), option_id.to_string())],
+            "the selected option id reaches reply_permission, not a control action"
+        );
+        assert!(
+            !app.sessions
+                .lock()
+                .await
+                .entry_for_session("ses_test")
+                .is_some_and(|entry| entry.auto_accept),
+            "an option id spelling `autoaccept` never flips the Auto-Accept flag"
+        );
+    }
+}
+
+/// A blocked proof forces a refusal through the shared reject selector: a
+/// request ordering RejectAlways before RejectOnce still sends the reject-once
+/// id from the card callback, never the persistent reject.
+#[tokio::test]
+async fn a_blocked_proof_refusal_uses_reject_once_when_reject_always_comes_first() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let command = format!("echo {}", "x".repeat(5_000));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_order".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec![command],
+        metadata: None,
+        always: Vec::new(),
+        options: vec![
+            PermissionOption {
+                option_id: "yes".into(),
+                name: "Yes, once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "yes_always".into(),
+                name: "Always".into(),
+                kind: PermissionOptionKind::AllowAlways,
+            },
+            PermissionOption {
+                option_id: "never".into(),
+                name: "Never".into(),
+                kind: PermissionOptionKind::RejectAlways,
+            },
+            PermissionOption {
+                option_id: "no".into(),
+                name: "No".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ],
+        decision: Default::default(),
+    }]);
+    let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_live_card(&app, "ses_test", "om_live").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+
+    let card = Turn::rendered_card(&app.cards_handle(), "ses_test")
+        .await
+        .expect("the summary card renders");
+    let mut allow = button_with_label(&card, "Yes, once");
+    assert_eq!(allow["reject_option_id"], "no");
+    // Drop the summary proof markers so the click takes the blocked companion
+    // proof path instead of the digest-mismatch rebuild.
+    if let Some(object) = allow.as_object_mut() {
+        object.remove("summary");
+        object.remove("target_digest");
+    }
+    app.permission.surfaces.set_companion(
+        "per_order",
+        crate::bridge::surfaces::CompanionDelivery {
+            message_id: "om_post".into(),
+            lane: crate::bridge::surfaces::CompanionLane::RichText,
+            target_digest: 0,
+        },
+    );
+    Turn::set_card_state(
+        &app.cards_handle(),
+        "ses_test",
+        crate::feishu::card::CardState::Idle,
+    )
+    .await;
+
+    let result = app.host_action(allow).await.expect("the click returns a result");
+    assert_eq!(
+        replies.lock().await.as_slice(),
+        &[("per_order".to_string(), "no".to_string())],
+        "the blocked refusal sends RejectOnce, not the earlier RejectAlways"
+    );
+    assert_eq!(
+        result.toast.as_deref(),
+        Some("已拒绝：没有匹配的完整内容"),
+        "the refusal names the missing companion proof"
+    );
+}
+
+/// The card's Auto-Accept toggle answers through the request's own allow-once
+/// option id, not the legacy `once` spelling.
+#[tokio::test]
+async fn autoaccept_toggle_on_permission_card_uses_custom_allow_once_option() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_toggle_custom".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec!["ls -la".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: vec![
+            PermissionOption {
+                option_id: "opt_allow".into(),
+                name: "Just this once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "opt_reject".into(),
+                name: "No".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ],
+        decision: Default::default(),
+    }]);
+    let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_live_card(&app, "ses_test", "om_live").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+
+    let card = Turn::rendered_card(&app.cards_handle(), "ses_test")
+        .await
+        .expect("the streaming card renders");
+    let toggle = button_with_label(&card, "⚡ 开启自动授权");
+    assert_eq!(toggle["perm_control"], "autoaccept");
+    let result = app.host_action(toggle).await.expect("toggle result");
+    assert_eq!(result.toast.as_deref(), Some("已开启自动授权"));
+    assert_eq!(
+        replies.lock().await.as_slice(),
+        &[("per_toggle_custom".to_string(), "opt_allow".to_string())],
+        "the toggle approves through the custom allow-once option id"
+    );
+    assert!(
+        app.sessions
+            .lock()
+            .await
+            .entry_for_session("ses_test")
+            .is_some_and(|entry| entry.auto_accept),
+        "the mode flipped on"
+    );
+}
+
+/// An Ordinary request with no allow-once option cannot be answered through
+/// `/autoaccept`: the card hides the toggle, and even a legacy toggle click
+/// leaves the pending request's card and claim intact instead of orphaning it.
+#[tokio::test]
+async fn ordinary_request_without_allow_once_hides_toggle_and_keeps_its_card() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_no_once".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec!["ls".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: vec![
+            PermissionOption {
+                option_id: "always".into(),
+                name: "Always".into(),
+                kind: PermissionOptionKind::AllowAlways,
+            },
+            PermissionOption {
+                option_id: "no".into(),
+                name: "No".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ],
+        decision: Default::default(),
+    }]);
+    let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_live_card(&app, "ses_test", "om_live").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+
+    let card = Turn::rendered_card(&app.cards_handle(), "ses_test")
+        .await
+        .expect("the streaming card renders");
+    let text = card_text(&card);
+    assert!(
+        !text.contains("⚡ 开启自动授权"),
+        "no Auto-Accept toggle is offered without an allow-once option: {text}"
+    );
+    assert_eq!(
+        Turn::live_permissions(&app.cards_handle(), "ses_test")
+            .await
+            .len(),
+        1
+    );
+
+    // Simulate an older card's toggle callback: the mode still turns on for
+    // future requests, but this request is not approved or dropped.
+    let legacy_toggle = serde_json::json!({
+        "action": "perm",
+        "reply": "autoaccept",
+        "session_id": "ses_test",
+        "request_id": "per_no_once",
+        "directory": "/work",
+        "perm_label": "✅ 已开启自动授权",
+        "perm_color": "blue",
+    });
+    let result = app.host_action(legacy_toggle).await.expect("toggle result");
+    assert!(
+        replies.lock().await.is_empty(),
+        "nothing is replied for this request"
+    );
+    assert!(result.card.is_none(), "the clicked card stays in place");
+    assert_eq!(result.toast.as_deref(), Some("已开启自动授权"));
+    assert!(
+        !app.requests_handle()
+            .answered_requests
+            .lock()
+            .await
+            .contains("per_no_once"),
+        "the click claim is released so the request can still be answered"
+    );
+    assert_eq!(
+        Turn::live_permissions(&app.cards_handle(), "ses_test")
+            .await
+            .len(),
+        1,
+        "the pending permission block remains live"
+    );
+}
+
+/// A RejectAlways option click renders the refusal receipt and toast, with
+/// the selected option id reaching the backend.
+#[tokio::test]
+async fn a_reject_always_option_click_keeps_refusal_receipt_and_toast() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_reject_always".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec!["ls -la".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: vec![
+            PermissionOption {
+                option_id: "opt_allow".into(),
+                name: "Just this once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "opt_never".into(),
+                name: "No, never ask again".into(),
+                kind: PermissionOptionKind::RejectAlways,
+            },
+        ],
+        decision: Default::default(),
+    }]);
+    let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_live_card(&app, "ses_test", "om_live").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+
+    let card = Turn::rendered_card(&app.cards_handle(), "ses_test")
+        .await
+        .expect("the streaming card renders");
+    let reject = button_with_label(&card, "No, never ask again");
+    let result = app.host_action(reject).await.expect("reject click result");
+    assert_eq!(
+        replies.lock().await.as_slice(),
+        &[("per_reject_always".to_string(), "opt_never".to_string())],
+        "the RejectAlways option id reaches the backend"
+    );
+    assert_eq!(result.toast.as_deref(), Some("已拒绝"));
+    let ack = result
+        .card
+        .as_ref()
+        .expect("inline click carries the updated card")
+        .to_string();
+    assert!(
+        ack.contains("🚫 已拒绝：⚡ 执行 Shell 命令 `ls -la`"),
+        "the refusal receipt renders: {ack}"
+    );
+    assert!(
+        Turn::live_permissions(&app.cards_handle(), "ses_test")
+            .await
+            .is_empty(),
+        "the permission block resolved"
+    );
+}

@@ -1077,11 +1077,6 @@ impl PermissionOptionKind {
         matches!(self, Self::AllowOnce | Self::AllowAlways)
     }
 
-    /// Whether this option persists the choice beyond the current request.
-    pub fn is_always(self) -> bool {
-        matches!(self, Self::AllowAlways | Self::RejectAlways)
-    }
-
     /// The stable spelling a card callback carries.
     pub fn callback_key(self) -> &'static str {
         match self {
@@ -1135,6 +1130,40 @@ pub fn default_permission_options(always_supported: bool) -> Vec<PermissionOptio
         kind: PermissionOptionKind::RejectOnce,
     });
     options
+}
+
+/// Whether an option list offers a session-scoped always allow. One predicate
+/// shared by the request accessor, the card controls and the split estimate,
+/// so the scope note and the control cannot disagree.
+pub fn options_offer_always(options: &[PermissionOption]) -> bool {
+    options
+        .iter()
+        .any(|option| option.kind == PermissionOptionKind::AllowAlways)
+}
+
+/// Whether an option list offers the allow-once option `/autoaccept` answers
+/// through. A request without it cannot be auto-accepted or auto-toggled.
+pub fn options_offer_allow_once(options: &[PermissionOption]) -> bool {
+    options
+        .iter()
+        .any(|option| option.kind == PermissionOptionKind::AllowOnce)
+}
+
+/// The option id a refusal should carry: the first `reject_once` option, else
+/// the first `reject_always`, else the legacy `reject` id. Every refusal path
+/// (card, estimate, block, command) asks this one selector so an ordering like
+/// `[RejectAlways, RejectOnce]` never sends a persistent reject where an
+/// ordinary one was offered.
+pub fn select_reject_option_id(options: &[PermissionOption]) -> &str {
+    let find = |kind: PermissionOptionKind| {
+        options
+            .iter()
+            .find(|option| option.kind == kind)
+            .map(|option| option.option_id.as_str())
+    };
+    find(PermissionOptionKind::RejectOnce)
+        .or_else(|| find(PermissionOptionKind::RejectAlways))
+        .unwrap_or("reject")
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1262,37 +1291,21 @@ impl PermissionRequest {
     /// an `allow_always` option's presence, never a separate flag that could
     /// disagree with the options the card renders.
     pub fn always_supported(&self) -> bool {
-        self.options
-            .iter()
-            .any(|option| option.kind == PermissionOptionKind::AllowAlways)
-    }
-
-    /// The request's allow-once option, if it carries one. `/autoaccept`
-    /// answers an ordinary request through this option id.
-    pub fn allow_once_option(&self) -> Option<&PermissionOption> {
-        self.options
-            .iter()
-            .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+        options_offer_always(&self.options)
     }
 
     /// The id `/autoaccept` should reply with: the request's allow-once option
     /// id, if any.
     pub fn allow_once_option_id(&self) -> Option<&str> {
-        self.allow_once_option().map(|option| option.option_id.as_str())
+        self.options
+            .iter()
+            .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+            .map(|option| option.option_id.as_str())
     }
 
-    /// The option id a refusal should carry: the request's reject-once option
-    /// when present, else any reject option, else the legacy `reject` id.
+    /// The option id a refusal should carry, from the shared reject selector.
     pub fn reject_option_id(&self) -> &str {
-        let find = |kind: PermissionOptionKind| {
-            self.options
-                .iter()
-                .find(|option| option.kind == kind)
-                .map(|option| option.option_id.as_str())
-        };
-        find(PermissionOptionKind::RejectOnce)
-            .or_else(|| find(PermissionOptionKind::RejectAlways))
-            .unwrap_or("reject")
+        select_reject_option_id(&self.options)
     }
 
     /// Whether the card renders **every** target in full within
@@ -1640,14 +1653,57 @@ mod tests {
     fn explicit_options_define_always_supported() {
         let request: PermissionRequest = serde_json::from_str(
             r#"{"id":"per_1","always_supported":true,"options":[
+                {"option_id":"yes_always","name":"Always","kind":"allow_always"},
                 {"option_id":"no","name":"No","kind":"reject_once"}
             ]}"#,
         )
         .expect("explicit options deserialize");
         assert!(
-            !request.always_supported(),
+            request.always_supported(),
+            "an explicit allow_always option defines the session scope"
+        );
+        let without_always: PermissionRequest = serde_json::from_str(
+            r#"{"id":"per_2","always_supported":true,"options":[
+                {"option_id":"no","name":"No","kind":"reject_once"}
+            ]}"#,
+        )
+        .expect("explicit options without always deserialize");
+        assert!(
+            !without_always.always_supported(),
             "an explicit option list wins over a legacy always_supported flag"
         );
+    }
+
+    #[test]
+    fn reject_option_id_prefers_reject_once_over_reject_always() {
+        let options = vec![
+            PermissionOption {
+                option_id: "allow".into(),
+                name: "Allow".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "never".into(),
+                name: "Never".into(),
+                kind: PermissionOptionKind::RejectAlways,
+            },
+            PermissionOption {
+                option_id: "no".into(),
+                name: "No".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ];
+        assert_eq!(select_reject_option_id(&options), "no");
+        let request = PermissionRequest {
+            request_id: "per_1".into(),
+            session_id: None,
+            permission: None,
+            patterns: Vec::new(),
+            metadata: None,
+            always: Vec::new(),
+            options,
+            decision: PermissionDecision::Ordinary,
+        };
         assert_eq!(request.reject_option_id(), "no");
     }
 

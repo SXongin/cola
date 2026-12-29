@@ -5198,4 +5198,82 @@ mod tests {
             "an allow-always option keeps the scope note: {card}"
         );
     }
+
+    /// An Ordinary request with no allow-once option cannot be answered through
+    /// `/autoaccept`, so the card must not offer its toggle.
+    #[test]
+    fn permission_card_hides_auto_accept_without_an_allow_once_option() {
+        use crate::backend::types::PermissionOptionKind;
+        let options = vec![
+            PermissionOption {
+                option_id: "always".into(),
+                name: "Always".into(),
+                kind: PermissionOptionKind::AllowAlways,
+            },
+            PermissionOption {
+                option_id: "no".into(),
+                name: "No".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ];
+        let card = build_permission_card(
+            "ses",
+            "per",
+            PermissionCardBody {
+                summary: "summary",
+                body: "body",
+            },
+            "/w",
+            &options,
+            PermissionDecision::Ordinary,
+            None,
+        );
+        let text = card.to_string();
+        assert!(
+            !text.contains("⚡ 开启自动授权"),
+            "no Auto-Accept toggle without an allow-once option: {text}"
+        );
+        assert_eq!(
+            permission_button_count(&options, PermissionDecision::Ordinary),
+            3,
+            "two options plus the scope note, no Auto-Accept button"
+        );
+    }
+
+    /// The legacy completed-label copy is keyed on the id **and** its kind: an
+    /// agent option that happens to use the id `always` with a reject kind is
+    /// styled as a refusal, not as the legacy allow-always decision.
+    #[test]
+    fn legacy_result_copy_requires_the_matching_option_kind() {
+        use crate::backend::types::PermissionOptionKind;
+        let options = vec![PermissionOption {
+            option_id: "always".into(),
+            name: "Never".into(),
+            kind: PermissionOptionKind::RejectAlways,
+        }];
+        let card = build_permission_card(
+            "ses",
+            "per",
+            PermissionCardBody {
+                summary: "summary",
+                body: "body",
+            },
+            "/w",
+            &options,
+            PermissionDecision::Ordinary,
+            None,
+        );
+        let reject = card["body"]["elements"]
+            .as_array()
+            .expect("body elements")
+            .iter()
+            .find(|element| element["tag"] == "button")
+            .expect("the option button");
+        let label = reject["value"]["perm_label"].as_str().expect("result label");
+        assert!(
+            label.contains("Never") && !label.contains("已始终允许"),
+            "a reject-kind option does not borrow the allow-always copy: {label}"
+        );
+        assert_eq!(reject["value"]["perm_color"], "red");
+    }
 }

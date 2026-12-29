@@ -8,7 +8,10 @@
 
 use serde_json::json;
 
-use crate::backend::types::{PermissionDecision, PermissionOption, PermissionOptionKind};
+use crate::backend::types::{
+    PermissionDecision, PermissionOption, PermissionOptionKind, options_offer_allow_once,
+    options_offer_always, select_reject_option_id,
+};
 
 use super::element::CardElement;
 use super::sanitize::CardMarkdown;
@@ -23,12 +26,10 @@ use super::vocab::PERMISSION_ASK;
 /// for a permanent offer.
 pub(crate) const ALWAYS_SCOPE_NOTE: &str = "🔁 始终允许：按服务端提供的范围记住该选择";
 
-/// The permission controls, as body elements: Allow Once / Allow Always (only
-/// when the backend advertised a session-scoped grant) / Deny / Auto-Accept.
-/// Shared by the standalone permission card and the inline section on the
-/// streaming card. The fourth turns on the session's Auto-Accept (cola-side,
-/// `/autoaccept`), distinct from "Allow Always" which is a backend-side
-/// session rule.
+/// The permission controls, as body elements: every agent-offered Permission
+/// Option in request order, then the cola-side Auto-Accept toggle when the
+/// request is ordinary and carries an allow-once option. Shared by the
+/// standalone permission card and the inline section on the streaming card.
 pub(crate) fn permission_buttons(
     session_id: &str,
     request_id: &str,
@@ -45,8 +46,8 @@ pub(crate) fn permission_buttons(
     let summary_digest = target_digest.map(target_digest_hex);
     let reject_id = options
         .iter()
-        .find(|option| !option.kind.is_allow())
-        .map(|option| option.option_id.clone());
+        .any(|option| !option.kind.is_allow())
+        .then(|| select_reject_option_id(options).to_string());
     permission_control_elements(options, decision, |reply, kind, label, color| {
         let mut value = json!({
             "action": "perm",
@@ -59,6 +60,9 @@ pub(crate) fn permission_buttons(
         });
         if let Some(kind) = kind {
             value["option_kind"] = json!(kind.callback_key());
+            value["option_id"] = json!(reply);
+        } else {
+            value["perm_control"] = json!("autoaccept");
         }
         if let Some(reject_id) = &reject_id {
             value["reject_option_id"] = json!(reject_id);
@@ -93,28 +97,27 @@ fn option_color(kind: PermissionOptionKind) -> &'static str {
 /// fixed option ids keep the established copy; a new client's option keeps the
 /// agent-supplied name, styled by kind.
 fn option_result_label(option: &PermissionOption) -> String {
-    match option.option_id.as_str() {
-        "once" => "✅ 已允许一次".to_string(),
-        "always" => "✅ 已始终允许".to_string(),
-        "reject" => "🚫 已拒绝".to_string(),
+    match (option.option_id.as_str(), option.kind) {
+        ("once", PermissionOptionKind::AllowOnce) => "✅ 已允许一次".to_string(),
+        ("always", PermissionOptionKind::AllowAlways) => "✅ 已始终允许".to_string(),
+        ("reject", PermissionOptionKind::RejectOnce) => "🚫 已拒绝".to_string(),
         _ if option.kind.is_allow() => format!("✅ {}", option.name),
         _ => format!("🚫 {}", option.name),
     }
 }
 
 /// The permission controls in the request's option order, followed by the
-/// cola-side Auto-Accept toggle when `/autoaccept` may answer this request and
-/// the scope note when an allow-always option is offered. `value` supplies each
-/// button's callback payload, so the ordinary and fallback cards share every
-/// label, type and ordering decision and differ only in what a click means.
+/// cola-side Auto-Accept toggle when this request is ordinary **and** carries
+/// an allow-once option, and the scope note when an allow-always option is
+/// offered. `value` supplies each button's callback payload, so the ordinary
+/// and fallback cards share every label, type and ordering decision and differ
+/// only in what a click means.
 fn permission_control_elements(
     options: &[PermissionOption],
     decision: PermissionDecision,
     mut value: impl FnMut(&str, Option<PermissionOptionKind>, &str, &str) -> serde_json::Value,
 ) -> Vec<serde_json::Value> {
-    let allow_always = options
-        .iter()
-        .any(|option| option.kind == PermissionOptionKind::AllowAlways);
+    let allow_always = options_offer_always(options);
     let mut elements = Vec::new();
     for option in options {
         let kind = option.kind;
@@ -130,9 +133,9 @@ fn permission_control_elements(
             ),
         }));
     }
-    // A privileged approval is never `/autoaccept`'s decision, so offering the
-    // toggle beside it would promise an approval it will not make.
-    if decision.auto_acceptable() {
+    // A privileged approval is never `/autoaccept`'s decision, and a request
+    // with no allow-once option has nothing for the flag to answer through.
+    if auto_accept_offered(options, decision) {
         elements.push(json!({
             "tag": "button",
             "text": { "tag": "plain_text", "content": "⚡ 开启自动授权" },
@@ -344,9 +347,7 @@ fn fallback_permission_buttons(
     loss: FallbackLoss,
 ) -> Vec<serde_json::Value> {
     let digest = target_digest_hex(target_digest);
-    let always_supported = options
-        .iter()
-        .any(|option| option.kind == PermissionOptionKind::AllowAlways);
+    let always_supported = options_offer_always(options);
     let options_json = serde_json::to_value(options).unwrap_or_else(|_| json!([]));
     permission_control_elements(options, surface, |reply, kind, label, color| {
         let first_step = kind.is_some_and(|kind| kind.is_allow());
@@ -379,7 +380,12 @@ fn fallback_permission_buttons(
             value["option_kind"] = json!(kind.callback_key());
         }
         if first_step {
+            value["perm_control"] = json!("confirm");
             value["decision"] = json!(reply);
+        } else if kind.is_some() {
+            value["option_id"] = json!(reply);
+        } else {
+            value["perm_control"] = json!("autoaccept");
         }
         value
     })
@@ -446,9 +452,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
     let (summary_line, detail) =
         permission_card_prompt_parts(summary, "确认批准将执行上面这个未能在卡片上完整显示的目标。");
     let digest = target_digest_hex(target_digest);
-    let always_supported = options
-        .iter()
-        .any(|option| option.kind == PermissionOptionKind::AllowAlways);
+    let always_supported = options_offer_always(options);
     let options_json = serde_json::to_value(options).unwrap_or_else(|_| json!([]));
     let perm_label = format!("{}（目标未完整展示）", option_result_label(selected));
     let confirm = json!({
@@ -466,6 +470,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "loss": loss.key(),
         "permission_decision": surface.callback_key(),
         "option_kind": selected.kind.callback_key(),
+        "option_id": selected.option_id,
         "permission_options": options_json.clone(),
     });
     let cancel = json!({
@@ -481,6 +486,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "always_supported": always_supported,
         "loss": loss.key(),
         "permission_decision": surface.callback_key(),
+        "perm_control": "cancel_confirm",
         "permission_options": options_json,
     });
     card_shell(FALLBACK_PERMISSION_CONFIRM_HEADER, "red", {
@@ -544,19 +550,19 @@ fn permission_block_markdown_components(content: PermissionCardBody<'_>) -> usiz
     normal.max(folded)
 }
 
-/// Whether a request offers a session-scoped always allow: derived from its
-/// options, so the control count and the rendered note cannot disagree.
-fn options_offer_always(options: &[PermissionOption]) -> bool {
-    options
-        .iter()
-        .any(|option| option.kind == PermissionOptionKind::AllowAlways)
+/// Whether the card offers its cola-side Auto-Accept toggle: only an ordinary
+/// request with an allow-once option can be answered through the flag.
+fn auto_accept_offered(options: &[PermissionOption], decision: PermissionDecision) -> bool {
+    decision.auto_acceptable() && options_offer_allow_once(options)
 }
 
 /// How many elements [`permission_buttons`] renders: every Permission Option in
-/// request order, `autoaccept` (only when `/autoaccept` may answer this
-/// request), plus the scope note when an allow-always option is present.
+/// request order, `autoaccept` (only when the toggle is offered), plus the
+/// scope note when an allow-always option is present.
 pub(crate) fn permission_button_count(options: &[PermissionOption], decision: PermissionDecision) -> usize {
-    options.len() + usize::from(decision.auto_acceptable()) + usize::from(options_offer_always(options))
+    options.len()
+        + usize::from(auto_accept_offered(options, decision))
+        + usize::from(options_offer_always(options))
 }
 
 /// How many body elements one permission block adds: its one-line summary
@@ -617,11 +623,11 @@ pub(crate) fn permission_block_estimate(
     let markdown = cleaned.max(fenced);
     let routing = json_escaped_len(request_id) + json_escaped_len(session_id) + json_escaped_len(directory);
     let buttons = permission_button_count(options, decision);
-    let reject_id = options
-        .iter()
-        .find(|option| !option.kind.is_allow())
-        .map(|option| option.option_id.as_str())
-        .unwrap_or("");
+    let reject_id = if options.iter().any(|option| !option.kind.is_allow()) {
+        select_reject_option_id(options)
+    } else {
+        ""
+    };
     let option_slots: usize = options
         .iter()
         .map(|option| {

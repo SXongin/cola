@@ -467,6 +467,15 @@ impl RequestKind for PermissionKind {
             .get("risk_confirmed")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let option_id = value.get("option_id").and_then(|v| v.as_str());
+        // New cards mark controls explicitly so an agent-supplied option id
+        // can never be mistaken for one of cola's control verbs. A card from
+        // an older build carries no such marker and still routes its bare
+        // verb replies.
+        let control = value.get("perm_control").and_then(|v| v.as_str()).or_else(|| {
+            (option_id.is_none() && matches!(reply, "confirm" | "cancel_confirm" | "autoaccept"))
+                .then_some(reply)
+        });
         let option_kind = value
             .get("option_kind")
             .and_then(|v| v.as_str())
@@ -476,12 +485,12 @@ impl RequestKind for PermissionKind {
                 "once" => crate::backend::types::PermissionOptionKind::AllowOnce,
                 _ => crate::backend::types::PermissionOptionKind::RejectOnce,
             });
-        let action_control = matches!(reply, "confirm" | "cancel_confirm" | "autoaccept");
+        let action_control = control.is_some();
         let click = PermissionClick {
             session_id,
             req_id,
             value,
-            reply,
+            reply: option_id.unwrap_or(reply),
             label: display_label,
             color: value
                 .get("perm_color")
@@ -506,10 +515,10 @@ impl RequestKind for PermissionKind {
             option_kind,
             reject_option_id: value.get("reject_option_id").and_then(|v| v.as_str()),
         };
-        match click.reply {
-            "confirm" => return Some(confirm_permission_click(flow, handles, &click).await),
-            "cancel_confirm" => return Some(cancel_permission_click(flow, handles, &click).await),
-            "autoaccept" => return Some(enable_auto_accept_click(flow, handles, &click).await),
+        match control {
+            Some("confirm") => return Some(confirm_permission_click(flow, handles, &click).await),
+            Some("cancel_confirm") => return Some(cancel_permission_click(flow, handles, &click).await),
+            Some("autoaccept") => return Some(enable_auto_accept_click(flow, handles, &click).await),
             _ => {}
         }
 
@@ -791,11 +800,11 @@ pub(crate) async fn decline_permission(
     }
 }
 
-/// After `/autoaccept on`: answer every permission request that is ALREADY
-/// pending for `session_id` (or one of its sub-task child sessions) with
-/// "once". The permission poller's `seen` set skips requests it has already
-/// surfaced, so enabling autoaccept would otherwise leave old cards hanging
-/// forever. Returns the ids of the requests that were approved.
+/// After `/autoaccept on`: answer every eligible pending permission request for
+/// `session_id` (or one of its sub-task child sessions) through its own
+/// allow-once option. The permission poller's `seen` set skips requests it has
+/// already surfaced, so enabling autoaccept would otherwise leave old cards
+/// hanging forever. Returns the ids of the requests that were approved.
 pub(crate) async fn approve_pending_for_session(
     sessions: &SessionsHandle,
     requests: &RequestsHandle,
@@ -1029,7 +1038,7 @@ pub(crate) fn permission_receipt_target(
     }
 }
 
-/// Answer one auto-accepted permission with the ordinary "once" reply and
+/// Answer one auto-accepted permission through its allow-once option and
 /// record the outcome. Extracted from `PermissionKind::prepare` so the
 /// auto-accept decision and the reply keep one home each.
 async fn auto_accept_permission(
