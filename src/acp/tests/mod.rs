@@ -199,6 +199,56 @@ async fn oversized_newline_free_stderr_line_is_truncated_and_drained() {
 }
 
 #[tokio::test]
+async fn repeated_large_malformed_stdout_frames_do_not_flood_logs() {
+    let fake = FakeAcpAgent::new();
+    let lines = "6";
+    let line_bytes = super::transport::MAX_FRAME_BYTES.to_string();
+    let settings = fake.config(&["--malformed-lines", lines, "--malformed-line-bytes", &line_bytes]);
+    let client = AcpClient::new(settings.clone());
+
+    let (error, logs) = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::bridge::test_support::capture_logs(async {
+            let busy = never_busy();
+            client
+                .ensure_attached(EnsureAttached {
+                    allow_spawn: true,
+                    heal_when_busy: false,
+                    busy: &busy,
+                    boot: false,
+                })
+                .await
+                .expect_err("an agent flooding malformed stdout must fail initializing")
+        }),
+    )
+    .await
+    .expect("a malformed stdout flood must not hang");
+    let message = error.to_string();
+    assert!(message.contains(&settings.command), "{message}");
+    assert_eq!(
+        logs.matches("wrote invalid JSON on stdout").count(),
+        super::transport::MAX_MALFORMED_FRAME_WARNINGS,
+        "{logs}"
+    );
+    assert_eq!(
+        logs.matches("suppressed further invalid JSON stdout warnings")
+            .count(),
+        1,
+        "{logs}"
+    );
+    let longest = logs.lines().map(str::len).max().unwrap_or(0);
+    assert!(
+        longest <= super::transport::MAX_MALFORMED_LOG_SNIPPET_BYTES + 1024,
+        "malformed stdout logging must stay bounded: longest line {longest}"
+    );
+    assert!(logs.len() < 32 * 1024, "logs grew to {} bytes", logs.len());
+    assert!(
+        !logs.contains(&"x".repeat(super::transport::MAX_MALFORMED_LOG_SNIPPET_BYTES + 1)),
+        "raw malformed payload leaked into logs"
+    );
+}
+
+#[tokio::test]
 async fn version_mismatch_fails_naming_command_and_version() {
     let fake = FakeAcpAgent::new();
     let config = fake.config(&["--protocol-version", "2"]);
@@ -989,6 +1039,143 @@ fn watcher_cleans_up_background_tree_when_pipes_close_after_wrapper_exit() {
         child_watch_action(true, false, false, ChildWaitState::Exited),
         WatchAction::Exit
     );
+}
+
+#[cfg(unix)]
+fn posix_background_agent_settings(
+    fake: &FakeAcpAgent,
+    extra_args: &[&str],
+) -> (crate::config::AcpConfig, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut settings = fake.config(extra_args);
+    let executable = settings.command.clone();
+    let script_path = fake.dir().join("fake-acp-background.sh");
+    let wrapper_pid_path = fake.dir().join("wrapper.pid");
+    let quoted_executable = format!("'{}'", executable.replace('\'', "'\\''"));
+    let quoted_pid = format!("'{}'", wrapper_pid_path.to_string_lossy().replace('\'', "'\\''"));
+    let script = format!("#!/bin/sh\necho $$ > {quoted_pid}\n{quoted_executable} \"$@\" <&0 &\n");
+    std::fs::write(&script_path, script).expect("write background wrapper script");
+    let mut permissions = std::fs::metadata(&script_path)
+        .expect("wrapper metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script_path, permissions).expect("chmod wrapper script");
+    settings.command = script_path.to_string_lossy().into_owned();
+    (settings, wrapper_pid_path)
+}
+
+#[cfg(unix)]
+async fn wait_wrapper_exited(pid_path: &std::path::Path) -> i32 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        if let Ok(text) = std::fs::read_to_string(pid_path)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "wrapper never recorded its pid"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    wait_pid_gone(pid).await;
+    pid
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn posix_background_wrapper_agent_stays_owned_through_status_and_restart() {
+    let fake = FakeAcpAgent::new();
+    let (settings, wrapper_pid_path) = posix_background_agent_settings(&fake, &["--ignore-stdin-eof"]);
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let client = AcpClient::new(settings);
+
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let first_pid = fake.starts()[0]["pid"].as_u64().expect("agent pid") as i32;
+    wait_wrapper_exited(&wrapper_pid_path).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    assert_eq!(fake.starts().len(), 1);
+    let report = client.client_report().await.expect("report");
+    assert_eq!(
+        report.state,
+        crate::backend::lifecycle::ClientState::Attached,
+        "{}",
+        report.detail
+    );
+    assert_eq!(client.restart_plan().await.unwrap(), RestartPlan::Restartable);
+
+    let status = crate::status::gather(&state, &fake.dir().join("cola.log"), Some(&client)).await;
+    let row = status.client.expect("client row");
+    assert_eq!(row.state, "attached");
+    let doctor = crate::preflight::local_preflight(&state, Some(&client), false, true).await;
+    assert!(doctor.ready, "{:?}", doctor.checks);
+    assert_eq!(fake.starts().len(), 1, "doctor reuses the live background agent");
+
+    assert_eq!(client.restart_server().await.unwrap(), RestartOutcome::Restarted);
+    let starts = fake.starts();
+    assert_eq!(starts.len(), 2, "restart spawns one replacement");
+    let second_pid = starts[1]["pid"].as_u64().expect("second pid") as i32;
+    assert_ne!(first_pid, second_pid);
+    wait_pid_gone(first_pid).await;
+
+    client.detach(Duration::from_secs(2)).await;
+    wait_pid_gone(second_pid).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn posix_background_wrapper_overflow_kills_descendant_after_wrapper_exit() {
+    let fake = FakeAcpAgent::new();
+    let frame_bytes = (super::transport::MAX_FRAME_BYTES * 2).to_string();
+    let (settings, wrapper_pid_path) = posix_background_agent_settings(
+        &fake,
+        &[
+            "--ignore-stdin-eof",
+            "--stdout-line-bytes",
+            &frame_bytes,
+            "--stdout-line-bytes-method",
+            "session/list",
+        ],
+    );
+    let command = settings.command.clone();
+    let client = AcpClient::new(settings);
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let pid = fake.starts()[0]["pid"].as_u64().expect("agent pid") as i32;
+    wait_wrapper_exited(&wrapper_pid_path).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let process = process_of(&client).await;
+    let error = tokio::time::timeout(Duration::from_secs(5), process.request("session/list", json!({})))
+        .await
+        .expect("an oversized background frame must not hang")
+        .expect_err("an oversized background frame must fail");
+    let message = error.to_string();
+    assert!(message.contains(&command), "{message}");
+    assert!(
+        message.contains(&format!("{}-byte limit", super::transport::MAX_FRAME_BYTES)),
+        "{message}"
+    );
+    wait_pid_gone(pid).await;
+    client.detach(Duration::from_secs(2)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn posix_background_wrapper_drop_kills_descendant() {
+    let fake = FakeAcpAgent::new();
+    let (settings, wrapper_pid_path) = posix_background_agent_settings(&fake, &["--ignore-stdin-eof"]);
+    let client = AcpClient::new(settings);
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let pid = fake.starts()[0]["pid"].as_u64().expect("agent pid") as i32;
+    wait_wrapper_exited(&wrapper_pid_path).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    drop(client);
+    wait_pid_gone(pid).await;
 }
 
 #[cfg(windows)]

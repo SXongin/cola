@@ -23,6 +23,10 @@ const STOP_GRACE: Duration = Duration::from_millis(200);
 pub(crate) const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum stderr line prefix kept for logging; the rest is drained.
 pub(crate) const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
+/// Maximum malformed stdout-frame snippet kept in one warning log line.
+pub(crate) const MAX_MALFORMED_LOG_SNIPPET_BYTES: usize = 512;
+/// Number of detailed warnings logged for repeated malformed stdout frames.
+pub(crate) const MAX_MALFORMED_FRAME_WARNINGS: usize = 3;
 
 /// One pending JSON-RPC call waiting for its response.
 struct Pending {
@@ -70,8 +74,8 @@ impl ProcessShared {
     }
 }
 
-/// The owned child process plus, on Windows, the wrapper PID whose process
-/// tree must be terminated for batch-launched agents.
+/// The owned child process plus its owned process tree/group id: on Windows a
+/// batch wrapper PID, on Unix the child's process group id.
 struct ChildSlot {
     child: Child,
     tree_pid: Option<u32>,
@@ -95,7 +99,13 @@ impl Drop for ChildSlot {
                 kill_process_tree(pid, root_exited);
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            if let Some(pid) = pid {
+                kill_owned_process_tree(pid, self.wrapper_exited);
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = pid;
         }
@@ -151,6 +161,8 @@ impl AcpProcess {
                 command
             }
         };
+        #[cfg(unix)]
+        command.process_group(0);
         command
             .envs(&settings.env)
             .stdin(Stdio::piped())
@@ -175,7 +187,9 @@ impl AcpProcess {
         })?;
         #[cfg(windows)]
         let tree_pid = if batch_wrapped { child.id() } else { None };
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        let tree_pid = child.id();
+        #[cfg(not(any(windows, unix)))]
         let tree_pid = None;
         let (outgoing, outgoing_rx) = mpsc::channel(OUTGOING_CAPACITY);
         let shared = Arc::new(ProcessShared {
@@ -259,12 +273,12 @@ impl AcpProcess {
         let Some(state) = slot.as_mut() else {
             return false;
         };
-        let batch_wrapped = state.tree_pid.is_some();
+        let tree_owned = state.tree_pid.is_some();
         match state.child.try_wait() {
             Ok(None) => true,
-            Ok(Some(_status)) if batch_wrapped => {
-                // A batch wrapper may have launched the real agent in the
-                // background and exited while the stdio pipes stay open.
+            Ok(Some(_status)) if tree_owned => {
+                // A wrapper (or process-group leader on Unix) may have launched
+                // the real agent in the background and exited while stdio stays open.
                 state.wrapper_exited = true;
                 true
             }
@@ -299,43 +313,51 @@ impl AcpProcess {
             return;
         };
         #[cfg(windows)]
-        let wrapper_already_exited = slot.wrapper_exited || matches!(slot.child.try_wait(), Ok(Some(_)));
-        #[cfg(not(windows))]
-        let wrapper_already_exited = false;
-        if wrapper_already_exited && slot.tree_pid.is_some() {
-            #[cfg(windows)]
-            {
+        {
+            let wrapper_already_exited = slot.wrapper_exited || matches!(slot.child.try_wait(), Ok(Some(_)));
+            if wrapper_already_exited && slot.tree_pid.is_some() {
                 if let Some(pid) = slot.tree_pid.take() {
                     kill_process_tree(pid, true);
                 }
-            }
-            slot.disarm();
-            return;
-        }
-        match tokio::time::timeout(STOP_GRACE, slot.child.wait()).await {
-            Ok(_) => {
-                #[cfg(windows)]
-                if let Some(pid) = slot.tree_pid.take() {
-                    if has_live_descendants(pid) {
-                        kill_process_tree(pid, true);
-                    }
-                }
                 slot.disarm();
+                return;
             }
-            Err(_) => {
-                #[cfg(windows)]
-                {
+            match tokio::time::timeout(STOP_GRACE, slot.child.wait()).await {
+                Ok(_) => {
+                    if let Some(pid) = slot.tree_pid.take() {
+                        if has_live_descendants(pid) {
+                            kill_process_tree(pid, true);
+                        }
+                    }
+                    slot.disarm();
+                }
+                Err(_) => {
                     if let Some(pid) = slot.tree_pid.take() {
                         kill_process_tree(pid, false);
                     }
+                    let _ = slot.child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), slot.child.wait()).await;
                 }
-                let _ = slot.child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(2), slot.child.wait()).await;
             }
+        }
+        #[cfg(unix)]
+        {
+            terminate_unix_process_group(&mut slot).await;
+            slot.disarm();
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            match tokio::time::timeout(STOP_GRACE, slot.child.wait()).await {
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = slot.child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), slot.child.wait()).await;
+                }
+            }
+            slot.disarm();
         }
     }
 }
-
 impl Drop for AcpProcess {
     fn drop(&mut self) {
         if let Ok(mut tasks) = self.tasks.lock() {
@@ -347,6 +369,113 @@ impl Drop for AcpProcess {
             drop(slot.take());
         }
         self.shared.fail_all("process dropped");
+    }
+}
+
+/// Terminate the whole Unix process group and reap the spawned root. The group
+/// leader may already have exited after launching a background agent, so this
+/// waits on group membership rather than only the root child.
+#[cfg(unix)]
+async fn terminate_unix_process_group(slot: &mut ChildSlot) {
+    let pgid = slot.tree_pid;
+    if process_group_alive(pgid) {
+        signal_unix_process_group(pgid, rustix::process::Signal::TERM);
+    }
+    let mut root_exited = false;
+    let grace = tokio::time::Instant::now() + STOP_GRACE;
+    loop {
+        if !root_exited {
+            root_exited = match slot.child.try_wait() {
+                Ok(Some(_)) | Err(_) => true,
+                Ok(None) => false,
+            };
+        }
+        if root_exited && !process_group_alive(pgid) {
+            return;
+        }
+        if tokio::time::Instant::now() >= grace {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    signal_unix_process_group(pgid, rustix::process::Signal::KILL);
+    let confirm = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if !root_exited {
+            root_exited = match slot.child.try_wait() {
+                Ok(Some(_)) | Err(_) => true,
+                Ok(None) => false,
+            };
+        }
+        if root_exited && !process_group_alive(pgid) {
+            return;
+        }
+        if tokio::time::Instant::now() >= confirm {
+            if process_group_alive(pgid) {
+                tracing::warn!("ACP agent process group {pgid:?} still has members after SIGKILL");
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !root_exited {
+        let _ = slot.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_millis(200), slot.child.wait()).await;
+    }
+}
+
+/// Kill an owned process tree/group. Unix signals the child's dedicated process
+/// group; Windows uses the wrapper tree cleanup.
+fn kill_owned_process_tree(pid: u32, root_exited: bool) {
+    #[cfg(windows)]
+    kill_process_tree(pid, root_exited);
+    #[cfg(unix)]
+    {
+        let _ = root_exited;
+        signal_unix_process_group(Some(pid), rustix::process::Signal::KILL);
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (pid, root_exited);
+    }
+}
+
+/// The `Pid` a Unix process group is signalled through. `process_group(0)`
+/// makes the spawned agent its own group leader, so its pid is the group id.
+/// Pid 0/1 would address cola's own group or init.
+#[cfg(unix)]
+fn unix_group_pid(pgid: Option<u32>) -> Option<rustix::process::Pid> {
+    let pgid = pgid.filter(|pid| *pid > 1)?;
+    let pid = i32::try_from(pgid).ok()?;
+    rustix::process::Pid::from_raw(pid)
+}
+
+/// Whether any process still belongs to the owned group (`kill(-pgid, 0)`).
+#[cfg(unix)]
+fn process_group_alive(pgid: Option<u32>) -> bool {
+    let Some(group) = unix_group_pid(pgid) else {
+        return false;
+    };
+    match rustix::process::test_kill_process_group(group) {
+        Ok(()) => true,
+        Err(error) => error != rustix::io::Errno::SRCH,
+    }
+}
+
+/// Signal a live Unix process group through rustix's safe wrapper. Guarding on
+/// membership first avoids signalling an empty group whose id was reused.
+#[cfg(unix)]
+fn signal_unix_process_group(pgid: Option<u32>, signal: rustix::process::Signal) {
+    let Some(group) = unix_group_pid(pgid) else {
+        return;
+    };
+    if !process_group_alive(pgid) {
+        return;
+    }
+    if let Err(error) = rustix::process::kill_process_group(group, signal)
+        && error != rustix::io::Errno::SRCH
+    {
+        tracing::warn!("ACP agent process group {pgid:?} signal failed: {error}");
     }
 }
 
@@ -586,8 +715,20 @@ async fn read_bounded_stderr_line<R: AsyncBufRead + Unpin>(
     }
 }
 
+fn bounded_log_snippet(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… ({} bytes total)", &line[..end], line.len())
+}
+
 async fn read_loop(stdout: ChildStdout, shared: Weak<ProcessShared>) {
     let mut reader = BufReader::new(stdout);
+    let mut malformed_frames = 0usize;
     loop {
         match read_bounded_line(&mut reader, MAX_FRAME_BYTES).await {
             Ok(BoundedLine::Eof) => {
@@ -613,9 +754,19 @@ async fn read_loop(stdout: ChildStdout, shared: Weak<ProcessShared>) {
                 match serde_json::from_str::<Value>(line) {
                     Ok(value) => handle_inbound(&shared, value),
                     Err(error) => {
-                        if let Some(shared) = shared.upgrade() {
+                        malformed_frames += 1;
+                        let Some(shared) = shared.upgrade() else {
+                            continue;
+                        };
+                        if malformed_frames <= MAX_MALFORMED_FRAME_WARNINGS {
+                            let snippet = bounded_log_snippet(line, MAX_MALFORMED_LOG_SNIPPET_BYTES);
                             tracing::warn!(
-                                "ACP agent `{}` wrote invalid JSON on stdout ({error}): {line}",
+                                "ACP agent `{}` wrote invalid JSON on stdout ({error}) on frame #{malformed_frames}: {snippet}",
+                                shared.command
+                            );
+                        } else if malformed_frames == MAX_MALFORMED_FRAME_WARNINGS + 1 {
+                            tracing::warn!(
+                                "ACP agent `{}` suppressed further invalid JSON stdout warnings after {MAX_MALFORMED_FRAME_WARNINGS} malformed frames",
                                 shared.command
                             );
                         }
@@ -811,9 +962,8 @@ async fn watch_child(child: Arc<Mutex<Option<ChildSlot>>>, shared: Weak<ProcessS
                     continue;
                 }
                 WatchAction::KillTreeThenRoot => {
-                    #[cfg(windows)]
                     if let Some(pid) = state.tree_pid.take() {
-                        kill_process_tree(pid, false);
+                        kill_owned_process_tree(pid, false);
                     }
                     let _ = state.child.start_kill();
                     continue;
@@ -823,9 +973,8 @@ async fn watch_child(child: Arc<Mutex<Option<ChildSlot>>>, shared: Weak<ProcessS
                     continue;
                 }
                 WatchAction::KillTreeThenExit => {
-                    #[cfg(windows)]
                     if let Some(pid) = state.tree_pid.take() {
-                        kill_process_tree(pid, false);
+                        kill_owned_process_tree(pid, false);
                     }
                     if let Some(mut exited) = slot.take() {
                         exited.disarm();
@@ -833,9 +982,8 @@ async fn watch_child(child: Arc<Mutex<Option<ChildSlot>>>, shared: Weak<ProcessS
                     detail.unwrap_or_else(|| "process ended".to_string())
                 }
                 WatchAction::CleanupExitedTreeAndExit => {
-                    #[cfg(windows)]
                     if let Some(pid) = state.tree_pid.take() {
-                        kill_process_tree(pid, true);
+                        kill_owned_process_tree(pid, true);
                     }
                     if let Some(mut exited) = slot.take() {
                         exited.disarm();
