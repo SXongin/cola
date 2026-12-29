@@ -943,6 +943,54 @@ fn windows_taskkill_tree_arguments_force_kill_the_pid_tree() {
     );
 }
 
+#[test]
+fn watcher_keeps_background_batch_agent_alive_after_wrapper_exits() {
+    use super::transport::{ChildWaitState, WatchAction, child_watch_action};
+
+    assert_eq!(
+        child_watch_action(false, true, true, ChildWaitState::Running),
+        WatchAction::Wait
+    );
+    assert_eq!(
+        child_watch_action(false, true, false, ChildWaitState::Exited),
+        WatchAction::RecordWrapperExitAndWait
+    );
+    assert_eq!(
+        child_watch_action(false, false, false, ChildWaitState::Exited),
+        WatchAction::Exit
+    );
+}
+
+#[test]
+fn watcher_cleans_up_background_tree_when_pipes_close_after_wrapper_exit() {
+    use super::transport::{ChildWaitState, WatchAction, child_watch_action};
+
+    assert_eq!(
+        child_watch_action(true, true, true, ChildWaitState::Exited),
+        WatchAction::CleanupExitedTreeAndExit
+    );
+    assert_eq!(
+        child_watch_action(true, true, false, ChildWaitState::Exited),
+        WatchAction::CleanupExitedTreeAndExit
+    );
+    assert_eq!(
+        child_watch_action(true, true, true, ChildWaitState::PollError),
+        WatchAction::CleanupExitedTreeAndExit
+    );
+    assert_eq!(
+        child_watch_action(true, true, false, ChildWaitState::Running),
+        WatchAction::KillTreeThenRoot
+    );
+    assert_eq!(
+        child_watch_action(true, true, false, ChildWaitState::PollError),
+        WatchAction::KillTreeThenExit
+    );
+    assert_eq!(
+        child_watch_action(true, false, false, ChildWaitState::Exited),
+        WatchAction::Exit
+    );
+}
+
 #[cfg(windows)]
 fn batch_agent_settings(fake: &FakeAcpAgent, extra_args: &[&str]) -> crate::config::AcpConfig {
     let mut settings = fake.config(extra_args);
@@ -1026,6 +1074,72 @@ async fn windows_background_batch_agent_first_demand_and_detach_kills_descendant
 
     client.detach(Duration::from_secs(2)).await;
     wait_pid_gone(pid).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_background_batch_agent_stays_attached_and_restartable_after_wrapper_exits() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(background_batch_agent_settings(&fake, &["--ignore-stdin-eof"]));
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let pid = fake.starts()[0]["pid"].as_u64().expect("agent pid") as i32;
+    wait_background_wrapper_gone("fake-acp-background.cmd").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(fake.starts().len(), 1);
+    let report = client.client_report().await.expect("report");
+    assert_eq!(
+        report.state,
+        crate::backend::lifecycle::ClientState::Attached,
+        "{}",
+        report.detail
+    );
+    assert_eq!(client.restart_plan().await.unwrap(), RestartPlan::Restartable);
+    let process = process_of(&client).await;
+    let response = tokio::time::timeout(Duration::from_secs(2), process.request("session/list", json!({})))
+        .await
+        .expect("background agent must answer after wrapper exit");
+    response.expect("background agent answers after wrapper exit");
+
+    client.detach(Duration::from_secs(2)).await;
+    wait_pid_gone(pid).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_background_batch_agent_overflow_after_wrapper_exit_kills_descendant() {
+    let fake = FakeAcpAgent::new();
+    let frame_bytes = (super::transport::MAX_FRAME_BYTES * 2).to_string();
+    let settings = background_batch_agent_settings(
+        &fake,
+        &[
+            "--ignore-stdin-eof",
+            "--stdout-line-bytes",
+            &frame_bytes,
+            "--stdout-line-bytes-method",
+            "session/list",
+        ],
+    );
+    let command = settings.command.clone();
+    let client = AcpClient::new(settings);
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let pid = fake.starts()[0]["pid"].as_u64().expect("agent pid") as i32;
+    wait_background_wrapper_gone("fake-acp-background.cmd").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let process = process_of(&client).await;
+    let error = tokio::time::timeout(Duration::from_secs(5), process.request("session/list", json!({})))
+        .await
+        .expect("an oversized background frame must not hang")
+        .expect_err("an oversized background frame must fail");
+    let message = error.to_string();
+    assert!(message.contains(&command), "{message}");
+    assert!(
+        message.contains(&format!("{}-byte limit", super::transport::MAX_FRAME_BYTES)),
+        "{message}"
+    );
+    wait_pid_gone(pid).await;
+    client.detach(Duration::from_secs(2)).await;
 }
 
 #[cfg(windows)]
