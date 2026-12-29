@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 
@@ -19,6 +19,10 @@ use crate::config::AcpConfig;
 const OUTGOING_CAPACITY: usize = 64;
 const WATCH_INTERVAL: Duration = Duration::from_millis(20);
 const STOP_GRACE: Duration = Duration::from_millis(200);
+/// Maximum newline-delimited JSON-RPC frame accepted from an ACP agent.
+pub(crate) const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum stderr line prefix kept for logging; the rest is drained.
+pub(crate) const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
 
 /// One pending JSON-RPC call waiting for its response.
 struct Pending {
@@ -513,19 +517,94 @@ async fn write_loop(mut stdin: ChildStdin, mut outgoing: mpsc::Receiver<Value>, 
     }
 }
 
+enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(line));
+        }
+        if let Some(pos) = available.iter().position(|byte| *byte == b'\n') {
+            if line.len().saturating_add(pos) > max {
+                return Ok(BoundedLine::TooLong);
+            }
+            line.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            return Ok(BoundedLine::Line(line));
+        }
+        if line.len().saturating_add(available.len()) > max {
+            return Ok(BoundedLine::TooLong);
+        }
+        line.extend_from_slice(available);
+        let consumed = available.len();
+        reader.consume(consumed);
+    }
+}
+
+async fn read_bounded_stderr_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+    let mut line = Vec::new();
+    let mut truncated = false;
+    let mut any = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(any.then_some((line, truncated)));
+        }
+        any = true;
+        let pos = available.iter().position(|byte| *byte == b'\n');
+        let chunk_end = pos.unwrap_or(available.len());
+        let chunk = &available[..chunk_end];
+        if !truncated {
+            let room = max.saturating_sub(line.len());
+            if chunk.len() > room {
+                line.extend_from_slice(&chunk[..room]);
+                truncated = true;
+            } else {
+                line.extend_from_slice(chunk);
+            }
+        }
+        let consume = pos.map_or(available.len(), |index| index + 1);
+        reader.consume(consume);
+        if pos.is_some() {
+            return Ok(Some((line, truncated)));
+        }
+    }
+}
+
 async fn read_loop(stdout: ChildStdout, shared: Weak<ProcessShared>) {
     let mut reader = BufReader::new(stdout);
-    let mut buffer = Vec::new();
     loop {
-        buffer.clear();
-        match reader.read_until(b'\n', &mut buffer).await {
-            Ok(0) => {
+        match read_bounded_line(&mut reader, MAX_FRAME_BYTES).await {
+            Ok(BoundedLine::Eof) => {
                 if let Some(shared) = shared.upgrade() {
                     shared.fail_all("agent stdout closed");
                 }
                 return;
             }
-            Ok(_) => {
+            Ok(BoundedLine::TooLong) => {
+                if let Some(shared) = shared.upgrade() {
+                    let detail = format!("agent stdout frame exceeded the {MAX_FRAME_BYTES}-byte limit");
+                    tracing::warn!("ACP agent `{}` {detail}; closing connection", shared.command);
+                    shared.fail_all(&detail);
+                }
+                return;
+            }
+            Ok(BoundedLine::Line(buffer)) => {
                 let line = String::from_utf8_lossy(&buffer);
                 let line = line.trim();
                 if line.is_empty() {
@@ -614,15 +693,17 @@ fn handle_inbound(shared: &Weak<ProcessShared>, value: Value) {
 
 async fn stderr_loop(stderr: tokio::process::ChildStderr, command: String) {
     let mut reader = BufReader::new(stderr);
-    let mut buffer = Vec::new();
     loop {
-        buffer.clear();
-        match reader.read_until(b'\n', &mut buffer).await {
-            Ok(0) => return,
-            Ok(_) => {
+        match read_bounded_stderr_line(&mut reader, MAX_STDERR_LINE_BYTES).await {
+            Ok(None) => return,
+            Ok(Some((buffer, truncated))) => {
                 let line = String::from_utf8_lossy(&buffer);
                 let line = line.trim_end_matches(['\r', '\n']);
-                if !line.is_empty() {
+                if truncated {
+                    tracing::warn!(
+                        "ACP agent `{command}` stderr (truncated at {MAX_STDERR_LINE_BYTES} bytes): {line}"
+                    );
+                } else if !line.is_empty() {
                     tracing::warn!("ACP agent `{command}` stderr: {line}");
                 }
             }
@@ -643,10 +724,32 @@ async fn watch_child(child: Arc<Mutex<Option<ChildSlot>>>, shared: Weak<ProcessS
                 return;
             };
             let batch_wrapped = state.tree_pid.is_some();
-            if batch_wrapped && state.wrapper_exited {
-                if !pipes_closed {
-                    continue;
+            if pipes_closed {
+                match state.child.try_wait() {
+                    Ok(None) => {
+                        #[cfg(windows)]
+                        {
+                            if let Some(pid) = state.tree_pid.take() {
+                                kill_process_tree(pid, false);
+                            }
+                        }
+                        let _ = state.child.start_kill();
+                        continue;
+                    }
+                    Ok(Some(status)) => {
+                        if let Some(mut exited) = slot.take() {
+                            exited.disarm();
+                        }
+                        Some(format!("process exited with {status}"))
+                    }
+                    Err(error) => {
+                        if let Some(mut exited) = slot.take() {
+                            exited.disarm();
+                        }
+                        Some(format!("process status failed: {error}"))
+                    }
                 }
+            } else if batch_wrapped && state.wrapper_exited {
                 if let Some(mut exited) = slot.take() {
                     exited.disarm();
                 }
@@ -654,7 +757,7 @@ async fn watch_child(child: Arc<Mutex<Option<ChildSlot>>>, shared: Weak<ProcessS
             } else {
                 match state.child.try_wait() {
                     Ok(None) => continue,
-                    Ok(Some(_status)) if batch_wrapped && !pipes_closed => {
+                    Ok(Some(_status)) if batch_wrapped => {
                         state.wrapper_exited = true;
                         continue;
                     }
