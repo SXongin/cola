@@ -25,6 +25,7 @@ pub(crate) fn runtime_noun(kind: ClientKind) -> &'static str {
     match kind {
         ClientKind::Opencode => "OpenCode 服务器",
         ClientKind::Codex => "Codex app-server daemon",
+        ClientKind::Acp => "ACP Agent 进程",
     }
 }
 

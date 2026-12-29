@@ -1,0 +1,456 @@
+//! Production ACP transport/client tests against the real compiled fake agent
+//! over stdio pipes.
+
+#![cfg(test)]
+
+use std::time::Duration;
+
+use serde_json::json;
+
+mod agent;
+
+use super::client::AcpClient;
+use crate::backend::{AttachOutcome, EnsureAttached, RestartOutcome, RestartPlan, ServerLifecycle};
+use agent::FakeAcpAgent;
+
+fn never_busy() -> impl Fn() -> bool {
+    || false
+}
+
+async fn process_of(client: &AcpClient) -> std::sync::Arc<super::transport::AcpProcess> {
+    let slot = client.attached.lock().await;
+    std::sync::Arc::clone(&slot.as_ref().expect("attached agent").process)
+}
+
+async fn ensure(client: &AcpClient, allow_spawn: bool, boot: bool) -> AttachOutcome {
+    let busy = never_busy();
+    client
+        .ensure_attached(EnsureAttached {
+            allow_spawn,
+            heal_when_busy: false,
+            busy: &busy,
+            boot,
+        })
+        .await
+        .expect("ensure_attached")
+}
+
+#[tokio::test]
+async fn boot_stays_serverless_and_spawns_no_process() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+
+    let outcome = ensure(&client, false, true).await;
+
+    assert_eq!(outcome, AttachOutcome::Serverless);
+    assert_eq!(fake.starts().len(), 0, "boot must not spawn the agent");
+}
+
+#[tokio::test]
+async fn first_demand_spawns_one_process_and_reuses_it() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    assert_eq!(fake.starts().len(), 1);
+    let first_pid = fake.starts()[0]["pid"].as_u64();
+
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    assert_eq!(fake.starts().len(), 1, "later demands reuse the live process");
+    assert_eq!(fake.starts()[0]["pid"].as_u64(), first_pid);
+}
+
+#[tokio::test]
+async fn initialize_sends_protocol_version_client_info_and_capabilities() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&["--agent-name", "Scripted ACP", "--agent-version", "9.8.7"]));
+
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+
+    let params = fake.initialize_params();
+    assert_eq!(params["protocolVersion"], json!(1));
+    assert_eq!(params["clientInfo"]["name"], json!("cola"));
+    assert_eq!(
+        params["clientInfo"]["version"],
+        json!(crate::version::release_version())
+    );
+    let caps = &params["clientCapabilities"];
+    assert_eq!(caps["fs"]["readTextFile"], json!(true));
+    assert_eq!(caps["fs"]["writeTextFile"], json!(true));
+    assert_eq!(caps["terminal"], json!(true));
+    assert_eq!(caps["plan"], json!({}));
+    assert_eq!(caps["session"]["compaction"], json!({}));
+    assert_eq!(caps["session"]["configOptions"]["boolean"], json!({}));
+    assert_eq!(caps["subagents"], json!({}));
+    assert_eq!(caps["elicitation"]["form"], json!({}));
+    assert_eq!(caps["elicitation"]["url"], json!({}));
+    assert_eq!(caps["auth"]["terminal"], json!(false));
+
+    let starts = fake.starts();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["marker"], json!("from-config"));
+    let report = client.client_report().await.expect("report");
+    assert_eq!(report.state, crate::backend::lifecycle::ClientState::Attached);
+    assert_eq!(report.version.as_deref(), Some("9.8.7"));
+    assert!(report.detail.contains("Scripted ACP 9.8.7"), "{}", report.detail);
+    assert!(report.detail.contains("protocolVersion 1"), "{}", report.detail);
+}
+
+#[tokio::test]
+async fn agent_stderr_is_captured_to_cola_log() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&["--stderr", "agent-stderr-marker"]));
+
+    let (outcome, logs) = crate::bridge::test_support::capture_logs(async {
+        let outcome = ensure(&client, true, false).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        outcome
+    })
+    .await;
+
+    assert_eq!(outcome, AttachOutcome::Attached);
+    assert!(
+        logs.contains("agent-stderr-marker"),
+        "stderr must be logged: {logs}"
+    );
+    assert!(
+        logs.contains(&fake.config(&[]).command),
+        "the logged stderr line names the command: {logs}"
+    );
+}
+
+#[tokio::test]
+async fn version_mismatch_fails_naming_command_and_version() {
+    let fake = FakeAcpAgent::new();
+    let config = fake.config(&["--protocol-version", "2"]);
+    let command = config.command.clone();
+    let client = AcpClient::new(config);
+
+    let error = client
+        .ensure_attached(EnsureAttached {
+            allow_spawn: true,
+            heal_when_busy: false,
+            busy: &never_busy(),
+            boot: false,
+        })
+        .await
+        .expect_err("a protocol mismatch must fail");
+
+    let message = error.to_string();
+    assert!(
+        message.contains(&command),
+        "names the configured command: {message}"
+    );
+    assert!(message.contains('2'), "names the agent's version: {message}");
+    assert!(message.contains('1'), "names the required version: {message}");
+    assert_eq!(fake.starts().len(), 1);
+}
+
+#[tokio::test]
+async fn initialize_error_fails_naming_command_and_version() {
+    let fake = FakeAcpAgent::new();
+    let config = fake.config(&["--fail-initialize", "login-required-marker"]);
+    let command = config.command.clone();
+    let client = AcpClient::new(config);
+
+    let error = client
+        .ensure_attached(EnsureAttached {
+            allow_spawn: true,
+            heal_when_busy: false,
+            busy: &never_busy(),
+            boot: false,
+        })
+        .await
+        .expect_err("a failed initialize must fail");
+
+    let message = error.to_string();
+    assert!(
+        message.contains(&command),
+        "names the configured command: {message}"
+    );
+    assert!(message.contains("ACP version 1"), "names the version: {message}");
+    assert!(message.contains("login-required-marker"), "{message}");
+}
+
+#[tokio::test]
+async fn process_death_fails_in_flight_requests_and_next_demand_respawns() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&["--die-on-method", "session/list"]));
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let first_pid = fake.starts()[0]["pid"].as_u64();
+
+    let process = process_of(&client).await;
+    let failure = tokio::time::timeout(Duration::from_secs(2), process.request("session/list", json!({})))
+        .await
+        .expect("the in-flight request must fail rather than hang")
+        .expect_err("process death is an error");
+    assert!(failure.to_string().contains("ACP agent"), "{failure}");
+
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let second_pid = fake.starts()[1]["pid"].as_u64();
+    assert_ne!(second_pid, first_pid);
+    assert_eq!(fake.starts().len(), 2);
+}
+
+#[tokio::test]
+async fn restart_stops_and_respawns_the_owned_process() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let old_pid = fake.starts()[0]["pid"].as_u64().expect("old pid") as i32;
+
+    assert_eq!(client.restart_plan().await.unwrap(), RestartPlan::Restartable);
+    assert_eq!(client.restart_server().await.unwrap(), RestartOutcome::Restarted);
+
+    let starts = fake.starts();
+    assert_eq!(starts.len(), 2, "a restart spawns exactly one replacement");
+    let new_pid = starts[1]["pid"].as_u64().expect("new pid");
+    assert_ne!(new_pid as i32, old_pid);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while crate::process::alive(old_pid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the old ACP process must be stopped"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn restart_without_a_running_process_reports_no_process_and_spawns_nothing() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+
+    assert_eq!(
+        client.restart_plan().await.unwrap(),
+        RestartPlan::NoServer { may_start: true }
+    );
+    assert_eq!(client.restart_server().await.unwrap(), RestartOutcome::NoServer);
+    assert_eq!(fake.starts().len(), 0);
+}
+
+fn toml_string(value: &str) -> String {
+    serde_json::to_string(value).expect("quote TOML string")
+}
+
+fn write_acp_config(fake: &FakeAcpAgent, settings: &crate::config::AcpConfig) -> std::path::PathBuf {
+    let path = fake.dir().join("cola.toml");
+    let mut text = format!(
+        "[feishu]\napp_id = \"cli_test\"\napp_secret = \"secret\"\n\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"acp\"\ncommand = {}\nargs = {}\n",
+        toml_string(&settings.command),
+        serde_json::to_string(&settings.args).expect("serialize args")
+    );
+    if !settings.env.is_empty() {
+        text.push_str("\n[clients.ada.env]\n");
+        for (key, value) in &settings.env {
+            text.push_str(&format!("{key} = {}\n", toml_string(value)));
+        }
+    }
+    std::fs::write(&path, text).expect("write acp config");
+    path
+}
+
+#[tokio::test]
+async fn concurrent_requests_share_the_one_process() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(fake.config(&[]));
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let process = process_of(&client).await;
+
+    let (first, second) = tokio::join!(
+        process.request("session/list", json!({})),
+        process.request("session/list", json!({})),
+    );
+
+    first.expect("first request");
+    second.expect("second request");
+    fake.wait_for_requests("session/list", 2).await;
+    assert_eq!(fake.starts().len(), 1, "one process serves both requests");
+}
+
+#[tokio::test]
+async fn setup_preflight_checks_acp_command_without_spawning() {
+    let fake = FakeAcpAgent::new();
+    let settings = fake.config(&[]);
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let client = AcpClient::new(settings.clone());
+
+    let report = crate::preflight::local_preflight(&state, Some(&client), false, false).await;
+
+    assert!(report.ready, "{:?}", report.checks);
+    let configured = report
+        .clients
+        .iter()
+        .find(|client| client.id == "ada")
+        .expect("configured acp client listed");
+    assert_eq!(configured.kind, "acp");
+    assert!(
+        configured.endpoint.contains(&settings.command),
+        "{}",
+        configured.endpoint
+    );
+    let command = report
+        .checks
+        .iter()
+        .find(|check| check.label == "ACP 命令")
+        .expect("command row");
+    assert_eq!(command.status, crate::status::CheckStatus::Pass);
+    assert!(command.detail.contains(&settings.command), "{}", command.detail);
+    assert!(
+        !report.checks.iter().any(|check| check.label == "ACP 初始化"),
+        "setup preflight never runs the initialize probe"
+    );
+    assert_eq!(fake.starts().len(), 0, "setup preflight must not spawn");
+}
+
+#[tokio::test]
+async fn target_preflight_for_client_switch_recognizes_acp_without_spawning() {
+    let fake = FakeAcpAgent::new();
+    let settings = fake.config(&[]);
+    let path = write_acp_config(&fake, &settings);
+    let mut cfg: crate::config::Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    cfg.resolve_active_client().unwrap();
+    let client = AcpClient::new(settings);
+
+    let report = crate::preflight::preflight_for_target(&cfg, "ada", Some(&client), false, false).await;
+
+    assert!(report.ready, "{:?}", report.checks);
+    assert_eq!(report.active_client.as_deref(), Some("ada"));
+    assert_eq!(fake.starts().len(), 0);
+}
+
+#[tokio::test]
+async fn doctor_preflight_spawns_one_process_and_reports_identity() {
+    let fake = FakeAcpAgent::new();
+    let settings = fake.config(&["--agent-name", "Fake Agent", "--agent-version", "1.2.3"]);
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let client = AcpClient::new(settings);
+
+    let report = crate::preflight::local_preflight(&state, Some(&client), false, true).await;
+
+    assert!(report.ready, "{:?}", report.checks);
+    let identity = agent::fake_agent_identity();
+    let name = identity["name"].as_str().unwrap();
+    let version = identity["version"].as_str().unwrap();
+    let initialize = report
+        .checks
+        .iter()
+        .find(|check| check.label == "ACP 初始化")
+        .expect("initialize row");
+    assert_eq!(initialize.status, crate::status::CheckStatus::Pass);
+    for expected in [name, version, "protocolVersion 1"] {
+        assert!(
+            initialize.detail.contains(expected),
+            "initialize row should name {expected}: {}",
+            initialize.detail
+        );
+    }
+    assert_eq!(fake.starts().len(), 1, "doctor probe spawns exactly one process");
+
+    let again = crate::preflight::local_preflight(&state, Some(&client), false, true).await;
+    assert!(again.ready, "{:?}", again.checks);
+    assert_eq!(fake.starts().len(), 1, "a repeated probe reuses the process");
+}
+
+#[tokio::test]
+async fn doctor_preflight_reports_version_mismatch_naming_command_and_version() {
+    let fake = FakeAcpAgent::new();
+    let settings = fake.config(&["--protocol-version", "2"]);
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let client = AcpClient::new(settings.clone());
+
+    let report = crate::preflight::local_preflight(&state, Some(&client), false, true).await;
+
+    assert!(!report.ready);
+    let initialize = report
+        .checks
+        .iter()
+        .find(|check| check.label == "ACP 初始化")
+        .expect("initialize row");
+    assert_eq!(initialize.status, crate::status::CheckStatus::Fail);
+    assert!(
+        initialize.detail.contains(&settings.command),
+        "{}",
+        initialize.detail
+    );
+    assert!(initialize.detail.contains('2'), "{}", initialize.detail);
+    assert!(initialize.detail.contains('1'), "{}", initialize.detail);
+}
+
+#[tokio::test]
+async fn doctor_preflight_reports_a_missing_command() {
+    let fake = FakeAcpAgent::new();
+    let settings = crate::config::AcpConfig {
+        command: fake.dir().join("missing-acp-agent").display().to_string(),
+        args: Vec::new(),
+        env: Default::default(),
+    };
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let client = AcpClient::new(settings.clone());
+
+    let report = crate::preflight::local_preflight(&state, Some(&client), false, true).await;
+
+    assert!(!report.ready);
+    let command = report
+        .checks
+        .iter()
+        .find(|check| check.label == "ACP 命令")
+        .expect("command row");
+    assert_eq!(command.status, crate::status::CheckStatus::Fail);
+    assert!(command.detail.contains(&settings.command), "{}", command.detail);
+}
+
+#[tokio::test]
+async fn status_reports_acp_absent_without_spawning_and_attached_after_initialize() {
+    let fake = FakeAcpAgent::new();
+    let settings = fake.config(&[]);
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let client = AcpClient::new(settings.clone());
+    let log = fake.dir().join("cola.log");
+
+    let before = crate::status::gather(&state, &log, Some(&client)).await;
+    let row = before.client.as_ref().expect("client row");
+    assert_eq!(row.id, "ada");
+    assert_eq!(row.kind, "acp");
+    assert_eq!(row.state, "absent");
+    assert!(row.endpoint.starts_with("stdio://"), "{}", row.endpoint);
+    assert_eq!(fake.starts().len(), 0, "status must not spawn the agent");
+
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    let after = crate::status::gather(&state, &log, Some(&client)).await;
+    let row = after.client.as_ref().expect("client row");
+    assert_eq!(row.state, "attached");
+    assert_eq!(row.version.as_deref(), Some("1.2.3"));
+    assert!(row.detail.contains("Fake Agent"), "{}", row.detail);
+    assert_eq!(fake.starts().len(), 1);
+}
+
+#[tokio::test]
+async fn an_agent_exiting_during_initialize_fails_promptly_naming_command() {
+    let fake = FakeAcpAgent::new();
+    let settings = fake.config(&["--exit-before-initialize"]);
+    let client = AcpClient::new(settings.clone());
+
+    let error = tokio::time::timeout(Duration::from_secs(2), async {
+        client
+            .ensure_attached(EnsureAttached {
+                allow_spawn: true,
+                heal_when_busy: false,
+                busy: &never_busy(),
+                boot: false,
+            })
+            .await
+    })
+    .await
+    .expect("an early exit must not hang initialize")
+    .expect_err("an agent that exits before initialize fails");
+    let message = error.to_string();
+    assert!(message.contains(&settings.command), "{message}");
+    assert!(message.contains("ACP version 1"), "{message}");
+}

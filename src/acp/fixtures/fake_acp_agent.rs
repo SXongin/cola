@@ -1,0 +1,145 @@
+//! A scripted ACP v1 agent over real stdio pipes, compiled by the test helper
+//! with `rustc`. It records its startup and every request to a trace file and
+//! answers `initialize` as configured.
+
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, Write};
+
+fn main() {
+    let mut trace = None;
+    let mut protocol_version = 1u64;
+    let mut agent_name = "Fake Agent".to_string();
+    let mut agent_version = "1.2.3".to_string();
+    let mut fail_initialize = None;
+    let mut die_on_method = None;
+    let mut stderr_text = None;
+    let mut exit_before_initialize = false;
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--probe" => std::process::exit(7),
+            "--trace" => trace = arguments.next(),
+            "--protocol-version" => {
+                protocol_version = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(1);
+            }
+            "--agent-name" => agent_name = arguments.next().unwrap_or_else(|| "Fake Agent".to_string()),
+            "--agent-version" => agent_version = arguments.next().unwrap_or_else(|| "1.2.3".to_string()),
+            "--fail-initialize" => fail_initialize = arguments.next(),
+            "--die-on-method" => die_on_method = arguments.next(),
+            "--stderr" => stderr_text = arguments.next(),
+            "--exit-before-initialize" => exit_before_initialize = true,
+            _ => {}
+        }
+    }
+    if let Some(text) = stderr_text {
+        eprintln!("{text}");
+        let _ = io::stderr().flush();
+    }
+    let marker = std::env::var("COLA_FAKE_AGENT_MARKER").ok();
+    let marker_json = match marker {
+        Some(value) => format!("\"{}\"", escape(&value)),
+        None => "null".to_string(),
+    };
+    record(
+        trace.as_deref(),
+        &format!(
+            "start {{\"pid\":{},\"marker\":{marker_json}}}",
+            std::process::id()
+        ),
+    );
+    if exit_before_initialize {
+        std::process::exit(2);
+    }
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        record(trace.as_deref(), &format!("request {line}"));
+        let method = string_field(line, "method").unwrap_or_default();
+        if die_on_method.as_deref() == Some(method.as_str()) {
+            std::process::exit(0);
+        }
+        let Some(id) = id_token(line) else {
+            continue;
+        };
+        let response = if method == "initialize" {
+            match &fail_initialize {
+                Some(message) => format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"{}\"}}}}",
+                    escape(message)
+                ),
+                None => format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":{protocol_version},\"agentCapabilities\":{{\"loadSession\":false,\"promptCapabilities\":{{\"image\":false}},\"mcpCapabilities\":{{\"http\":false,\"sse\":false}},\"sessionCapabilities\":{{}}}},\"agentInfo\":{{\"name\":\"{}\",\"version\":\"{}\"}},\"authMethods\":[]}}}}",
+                    escape(&agent_name),
+                    escape(&agent_version)
+                ),
+            }
+        } else {
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")
+        };
+        if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+            break;
+        }
+    }
+}
+
+fn record(trace: Option<&str>, line: &str) {
+    let Some(path) = trace else { return };
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let _ = writeln!(file, "{line}");
+}
+
+fn string_field(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let mut out = String::new();
+    let mut escaped = false;
+    for character in rest.chars() {
+        if escaped {
+            out.push(character);
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            '"' => return Some(out),
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn id_token(line: &str) -> Option<&str> {
+    let start = line.find("\"id\":")? + 5;
+    let rest = line[start..].trim_start();
+    if rest.starts_with('"') {
+        let end = rest[1..].find('"')? + 2;
+        return Some(&rest[..end]);
+    }
+    let length = rest
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(rest.len());
+    (length > 0).then(|| &rest[..length])
+}
+
+fn escape(value: &str) -> String {
+    let mut out = String::new();
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}

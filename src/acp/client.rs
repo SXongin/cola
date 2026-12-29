@@ -1,0 +1,648 @@
+//! The ACP Agent Client: one lazily spawned, initialized ACP v1 agent process
+//! shared by the client's Sessions (ADR-0147).
+//!
+//! This slice owns the process lifecycle, the `initialize` negotiation and the
+//! diagnostics/restart surface. Prompt Turns and session surfaces are later
+//! slices; the backend core answers their absent shapes until those land.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+
+use crate::backend::lifecycle::{
+    AttachOutcome, Capability, ClientReport, ClientState, EnsureAttached, RestartOutcome, RestartPlan,
+    ServerLifecycle,
+};
+use crate::backend::types::{
+    AgentCapabilities, AgentInfo, CreateSessionInput, FormAnswer, ModelInfo, ModelSurface, ModelSurfaceQuery,
+    PermissionRequest, PromptFile, ProviderModels, QuestionRequest, Session, SessionCapabilities,
+    SessionInfo, SessionList, SessionListQuery, SessionStatus, ThreadSettings, ThreadSettingsPatch,
+};
+use crate::backend::{
+    Backend, BackendDirectory, PendingRequestRecovery, PromptSkill, SessionTranscript, SkillInfo,
+    SteerOutcome, TurnDiff,
+};
+use crate::bridge::tasks::TasksHandle;
+use crate::config::AcpConfig;
+use crate::error::{BridgeError, Result as BridgeResult};
+
+use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
+use super::transport::AcpProcess;
+
+/// How long `initialize` may take before the spawned agent is called wedged.
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// One initialized agent process and the identity it reported.
+pub(crate) struct AttachedAgent {
+    pub(super) process: Arc<AcpProcess>,
+    pub(crate) initialize: AcpInitialize,
+}
+
+/// How the agent identified itself during `initialize`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AcpAgentInfo {
+    pub name: String,
+    pub title: Option<String>,
+    pub version: String,
+}
+
+impl AcpAgentInfo {
+    pub(crate) fn display_name(&self) -> &str {
+        self.title
+            .as_deref()
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&self.name)
+    }
+}
+
+/// The negotiated initialization facts kept for diagnostics and later slices.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AcpInitialize {
+    pub protocol_version: u32,
+    pub agent_info: Option<AcpAgentInfo>,
+    pub agent_capabilities: Value,
+    pub auth_methods: Vec<Value>,
+}
+
+impl AcpInitialize {
+    fn agent_label(&self) -> String {
+        match &self.agent_info {
+            Some(info) => format!("{} {}", info.display_name(), info.version),
+            None => "unknown agent".to_string(),
+        }
+    }
+}
+
+/// The active `kind = "acp"` Agent Client.
+pub(crate) struct AcpClient {
+    settings: AcpConfig,
+    pub(super) attached: tokio::sync::Mutex<Option<AttachedAgent>>,
+    pass: tokio::sync::Mutex<()>,
+    tasks: TasksHandle,
+}
+
+impl AcpClient {
+    pub(crate) fn new(settings: AcpConfig) -> Self {
+        Self {
+            settings,
+            attached: tokio::sync::Mutex::new(None),
+            pass: tokio::sync::Mutex::new(()),
+            tasks: TasksHandle::new(),
+        }
+    }
+
+    fn command_line(&self) -> String {
+        self.settings.command_line()
+    }
+
+    fn client_error(error: AcpError) -> BridgeError {
+        BridgeError::Client {
+            client: "acp",
+            detail: error.to_string(),
+        }
+    }
+
+    async fn spawn_and_initialize(&self) -> Result<AttachedAgent> {
+        let command = self.command_line();
+        let process = AcpProcess::spawn(&self.settings).await?;
+        let params = initialize_params();
+        let response =
+            match tokio::time::timeout(INITIALIZE_TIMEOUT, process.request("initialize", params)).await {
+                Err(_) => {
+                    process.shutdown().await;
+                    return Err(AcpError::Initialize {
+                        command,
+                        version: ACP_PROTOCOL_VERSION,
+                        detail: format!("initialize did not answer within {INITIALIZE_TIMEOUT:?}"),
+                    });
+                }
+                Ok(Err(error)) => {
+                    process.shutdown().await;
+                    return Err(AcpError::initialize_failure(&command, error));
+                }
+                Ok(Ok(response)) => response,
+            };
+        match parse_initialize(&command, response) {
+            Ok(initialize) => Ok(AttachedAgent { process, initialize }),
+            Err(error) => {
+                process.shutdown().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn report(&self) -> ClientReport {
+        let resolved = resolve_command(&self.settings.command, std::env::var_os("PATH").as_deref());
+        let slot = self.attached.lock().await;
+        let attached = match slot.as_ref() {
+            Some(attached) if attached.process.is_alive().await => Some(attached),
+            _ => None,
+        };
+        let (state, detail, version, capabilities, runtime_binary, surface_source) = match attached {
+            Some(attached) => {
+                let init = &attached.initialize;
+                let version = init.agent_info.as_ref().map(|info| info.version.clone());
+                let detail = format!(
+                    "{} initialized (ACP protocolVersion {})",
+                    init.agent_label(),
+                    init.protocol_version
+                );
+                let capabilities = vec![
+                    Capability {
+                        name: "protocol".to_string(),
+                        value: init.protocol_version.to_string(),
+                    },
+                    Capability {
+                        name: "agent".to_string(),
+                        value: init.agent_label(),
+                    },
+                ];
+                (
+                    ClientState::Attached,
+                    detail,
+                    version,
+                    capabilities,
+                    resolved.as_ref().map(|path| path.display().to_string()),
+                    Some(format!("ACP protocolVersion {}", init.protocol_version)),
+                )
+            }
+            None => (
+                ClientState::Absent,
+                "ACP agent is not running (lazy start on first demand)".to_string(),
+                None,
+                Vec::new(),
+                None,
+                None,
+            ),
+        };
+        ClientReport {
+            endpoint: self.settings.endpoint(),
+            state,
+            detail,
+            runtime_binary,
+            version,
+            platform: None,
+            surface_source,
+            capabilities,
+            user_clients: Vec::new(),
+            client_binary: resolved.map(|path| path.display().to_string()),
+        }
+    }
+}
+
+/// The `initialize` request cola sends: v1, its client identity, and the
+/// client capabilities ADR-0147 advertises (agent-method auth only, never
+/// `auth.terminal`).
+pub(crate) fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": ACP_PROTOCOL_VERSION,
+        "clientCapabilities": client_capabilities(),
+        "clientInfo": {
+            "name": "cola",
+            "title": "cola",
+            "version": crate::version::release_version(),
+        },
+    })
+}
+
+pub(crate) fn client_capabilities() -> Value {
+    json!({
+        "auth": { "terminal": false },
+        "fs": { "readTextFile": true, "writeTextFile": true },
+        "terminal": true,
+        "plan": {},
+        "session": {
+            "compaction": {},
+            "configOptions": { "boolean": {} },
+        },
+        "subagents": {},
+        "elicitation": { "form": {}, "url": {} },
+    })
+}
+
+fn parse_initialize(command: &str, value: Value) -> Result<AcpInitialize> {
+    let object = value.as_object().ok_or_else(|| AcpError::Initialize {
+        command: command.to_string(),
+        version: ACP_PROTOCOL_VERSION,
+        detail: "initialize result is not a JSON object".to_string(),
+    })?;
+    let protocol_version = object
+        .get("protocolVersion")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| AcpError::Initialize {
+            command: command.to_string(),
+            version: ACP_PROTOCOL_VERSION,
+            detail: "initialize result carries no numeric protocolVersion".to_string(),
+        })?;
+    if protocol_version != u64::from(ACP_PROTOCOL_VERSION) {
+        return Err(AcpError::VersionMismatch {
+            command: command.to_string(),
+            expected: ACP_PROTOCOL_VERSION,
+            got: protocol_version.min(u32::MAX as u64) as u32,
+        });
+    }
+    let agent_info = match object.get("agentInfo") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_agent_info(command, value)?),
+    };
+    Ok(AcpInitialize {
+        protocol_version: ACP_PROTOCOL_VERSION,
+        agent_info,
+        agent_capabilities: object
+            .get("agentCapabilities")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        auth_methods: object
+            .get("authMethods")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    })
+}
+
+fn parse_agent_info(command: &str, value: &Value) -> Result<AcpAgentInfo> {
+    let object = value.as_object().ok_or_else(|| AcpError::Initialize {
+        command: command.to_string(),
+        version: ACP_PROTOCOL_VERSION,
+        detail: "initialize agentInfo is not a JSON object".to_string(),
+    })?;
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| AcpError::Initialize {
+            command: command.to_string(),
+            version: ACP_PROTOCOL_VERSION,
+            detail: "initialize agentInfo carries no name".to_string(),
+        })?
+        .to_string();
+    let version = object
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Ok(AcpAgentInfo {
+        name,
+        title: object.get("title").and_then(Value::as_str).map(str::to_string),
+        version,
+    })
+}
+
+/// Resolve a configured command the way a spawn will: a path is checked as-is,
+/// a bare name is searched on `path`.
+pub(crate) fn resolve_command(command: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    if command.trim().is_empty() {
+        return None;
+    }
+    let candidate = Path::new(command);
+    if candidate.is_absolute() || command.contains('/') || command.contains('\\') {
+        return crate::update::is_executable_file(candidate).then(|| candidate.to_path_buf());
+    }
+    let path = path?;
+    for directory in std::env::split_paths(path) {
+        if let Some(found) = executable_in_dir(&directory, command) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn executable_in_dir(directory: &Path, command: &str) -> Option<PathBuf> {
+    let direct = directory.join(command);
+    if crate::update::is_executable_file(&direct) {
+        return Some(direct);
+    }
+    #[cfg(windows)]
+    {
+        let extensions = std::env::var_os("PATHEXT")
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+        for extension in extensions.split(';') {
+            let extension = extension.trim_start_matches('.').trim();
+            if extension.is_empty() {
+                continue;
+            }
+            let candidate = directory.join(format!("{command}.{extension}"));
+            if crate::update::is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[async_trait]
+impl ServerLifecycle for AcpClient {
+    async fn ensure_attached(&self, request: EnsureAttached<'_>) -> BridgeResult<AttachOutcome> {
+        let _pass = self.pass.lock().await;
+        // Serverless at boot: the first demand (or doctor's explicit probe)
+        // starts the one process; boot never does.
+        if request.boot {
+            return Ok(AttachOutcome::Serverless);
+        }
+        {
+            let mut slot = self.attached.lock().await;
+            if let Some(attached) = slot.as_ref()
+                && attached.process.is_alive().await
+            {
+                return Ok(AttachOutcome::Attached);
+            }
+            if let Some(dead) = slot.take() {
+                dead.process.shutdown().await;
+            }
+        }
+        let want_spawn = request.allow_spawn || (request.heal_when_busy && (request.busy)());
+        if !want_spawn {
+            return Ok(AttachOutcome::Serverless);
+        }
+        let attached = self.spawn_and_initialize().await.map_err(Self::client_error)?;
+        *self.attached.lock().await = Some(attached);
+        Ok(AttachOutcome::Attached)
+    }
+
+    async fn client_report(&self) -> Option<ClientReport> {
+        Some(self.report().await)
+    }
+
+    async fn restart_plan(&self) -> BridgeResult<RestartPlan> {
+        let slot = self.attached.lock().await;
+        let alive = match slot.as_ref() {
+            Some(attached) => attached.process.is_alive().await,
+            None => false,
+        };
+        Ok(if alive {
+            RestartPlan::Restartable
+        } else {
+            RestartPlan::NoServer { may_start: true }
+        })
+    }
+
+    async fn restart_server(&self) -> BridgeResult<RestartOutcome> {
+        let _pass = self.pass.lock().await;
+        let previous = {
+            let mut slot = self.attached.lock().await;
+            let Some(attached) = slot.as_ref() else {
+                return Ok(RestartOutcome::NoServer);
+            };
+            if !attached.process.is_alive().await {
+                if let Some(dead) = slot.take() {
+                    dead.process.shutdown().await;
+                }
+                return Ok(RestartOutcome::NoServer);
+            }
+            slot.take()
+        };
+        if let Some(previous) = previous {
+            previous.process.shutdown().await;
+        }
+        let fresh = self.spawn_and_initialize().await.map_err(Self::client_error)?;
+        *self.attached.lock().await = Some(fresh);
+        Ok(RestartOutcome::Restarted)
+    }
+
+    async fn detach(&self, budget: Duration) {
+        let _ = tokio::time::timeout(budget, async {
+            let attached = self.attached.lock().await.take();
+            if let Some(attached) = attached {
+                attached.process.shutdown().await;
+            }
+        })
+        .await;
+    }
+}
+
+fn unsupported(detail: &str) -> BridgeError {
+    BridgeError::Client {
+        client: "acp",
+        detail: detail.to_string(),
+    }
+}
+
+#[async_trait]
+impl Backend for AcpClient {
+    fn capabilities(&self) -> AgentCapabilities {
+        AgentCapabilities::none()
+    }
+
+    fn client_name(&self) -> &'static str {
+        "ACP Agent"
+    }
+
+    fn client_kind(&self) -> crate::config::ClientKind {
+        crate::config::ClientKind::Acp
+    }
+
+    fn start_hint(&self) -> &'static str {
+        "检查 `[clients.<id>]` 的 `command`、`args` 和 `env`，并确认该 ACP Agent 可以手动启动。"
+    }
+
+    fn pending_request_recovery(&self) -> PendingRequestRecovery {
+        PendingRequestRecovery::Reattach
+    }
+
+    fn new_session_input(&self, directory: Option<&str>) -> CreateSessionInput {
+        CreateSessionInput {
+            id: None,
+            agent: None,
+            model: None,
+            location: directory.map(|directory| crate::backend::types::Location {
+                directory: directory.to_string(),
+            }),
+            origin: crate::config::ThreadOrigin::Unknown,
+        }
+    }
+
+    async fn create_session(&self, _input: &CreateSessionInput) -> BridgeResult<Session> {
+        Err(unsupported("ACP session creation is not available yet"))
+    }
+
+    async fn list_sessions(&self, _query: SessionListQuery) -> BridgeResult<SessionList> {
+        Err(unsupported("ACP session listing is not available yet"))
+    }
+
+    async fn readiness_probe(&self) -> BridgeResult<()> {
+        Ok(())
+    }
+
+    async fn update_session_title(&self, _session_id: &str, _title: &str) -> BridgeResult<()> {
+        Err(unsupported("ACP session titles are not available yet"))
+    }
+
+    async fn delete_session(&self, _session_id: &str) -> BridgeResult<()> {
+        Err(unsupported("ACP session deletion is not available yet"))
+    }
+
+    #[allow(clippy::too_many_arguments)] // session/text/files/skills/model/variant/agent/message-id (#1602)
+    async fn prompt(
+        &self,
+        _session_id: &str,
+        _text: &str,
+        _files: &[PromptFile],
+        _skills: &[PromptSkill],
+        _model: Option<&ModelInfo>,
+        _variant: Option<&str>,
+        _agent: Option<&str>,
+        _message_id: Option<&str>,
+    ) -> BridgeResult<()> {
+        Err(unsupported("ACP prompt turns are not available yet"))
+    }
+
+    async fn reply_permission(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _reply: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<()> {
+        Err(unsupported("ACP permission replies are not available yet"))
+    }
+
+    async fn list_permissions(&self, _directory: Option<&str>) -> BridgeResult<Vec<PermissionRequest>> {
+        Ok(Vec::new())
+    }
+
+    async fn list_questions(&self, _directory: Option<&str>) -> BridgeResult<Vec<QuestionRequest>> {
+        Ok(Vec::new())
+    }
+
+    async fn reply_question(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _answers: &[FormAnswer],
+        _directory: Option<&str>,
+    ) -> BridgeResult<()> {
+        Err(unsupported("ACP questions are not available yet"))
+    }
+
+    async fn reject_question(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<()> {
+        Err(unsupported("ACP questions are not available yet"))
+    }
+
+    fn is_addressable_session_id(&self, id: &str) -> bool {
+        !id.is_empty()
+    }
+
+    async fn transcript(&self, _session_id: &str) -> BridgeResult<SessionTranscript> {
+        Ok(SessionTranscript::new(Vec::new()))
+    }
+
+    async fn session_diff(
+        &self,
+        _session_id: &str,
+        _from: Option<&str>,
+        _to: Option<&str>,
+        _context: Option<u32>,
+    ) -> BridgeResult<Option<TurnDiff>> {
+        Ok(None)
+    }
+
+    async fn session_status(
+        &self,
+        _session_id: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<Option<SessionStatus>> {
+        Ok(Some(SessionStatus::Idle))
+    }
+
+    async fn session_capabilities(
+        &self,
+        _session_id: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<Option<SessionCapabilities>> {
+        Ok(None)
+    }
+
+    async fn thread_settings(
+        &self,
+        _session_id: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<Option<ThreadSettings>> {
+        Ok(None)
+    }
+
+    async fn update_thread_settings(
+        &self,
+        _session_id: &str,
+        _patch: &ThreadSettingsPatch,
+        _directory: Option<&str>,
+    ) -> BridgeResult<Option<ThreadSettings>> {
+        Ok(None)
+    }
+
+    async fn model_context_window(&self, _provider: &str, _model: &str) -> BridgeResult<Option<i64>> {
+        Ok(None)
+    }
+
+    fn configured_default_model(&self) -> Option<ModelInfo> {
+        None
+    }
+
+    async fn list_agents(&self) -> Vec<AgentInfo> {
+        Vec::new()
+    }
+
+    async fn list_skills(&self, _directory: Option<&str>) -> Vec<SkillInfo> {
+        Vec::new()
+    }
+
+    async fn model_surface(&self, _query: ModelSurfaceQuery<'_>) -> ModelSurface {
+        ModelSurface::default()
+    }
+
+    async fn list_models(&self) -> Vec<ProviderModels> {
+        Vec::new()
+    }
+
+    async fn session_info(&self, session_id: &str, _directory: Option<&str>) -> BridgeResult<SessionInfo> {
+        Err(BridgeError::SessionNotFound(session_id.to_string()))
+    }
+
+    async fn interrupt(&self, _session_id: &str) -> BridgeResult<()> {
+        Err(unsupported("ACP cancellation is not available yet"))
+    }
+
+    async fn compact(&self, _session_id: &str) -> BridgeResult<()> {
+        Err(unsupported("ACP compaction is not available yet"))
+    }
+
+    fn base_url(&self) -> String {
+        self.settings.endpoint()
+    }
+
+    fn for_directory(self: Arc<Self>, directory: &str) -> Arc<dyn crate::backend::DirectoryBackend> {
+        Arc::new(BackendDirectory::new(self, directory.to_string()))
+    }
+
+    fn tasks(&self) -> &TasksHandle {
+        &self.tasks
+    }
+
+    fn runs(&self) -> &crate::backend::runs::RunLifecycle {
+        self.tasks.runs()
+    }
+
+    async fn steer(
+        &self,
+        _session_id: &str,
+        _text: &str,
+        _files: &[PromptFile],
+        _skills: &[PromptSkill],
+        _model: Option<&ModelInfo>,
+        _variant: Option<&str>,
+        _agent: Option<&str>,
+        _message_id: Option<&str>,
+        _may_start_turn: bool,
+    ) -> BridgeResult<SteerOutcome> {
+        Err(unsupported("ACP prompt turns are not available yet"))
+    }
+}

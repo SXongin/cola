@@ -6,12 +6,13 @@
 //! sessions are queried by `grep session_id=... cola-*.log` — the log layer
 //! never knows about sessions as a business object.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use tracing_subscriber::field::MakeVisitor;
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// Implements `tracing_subscriber::fmt::MakeWriter`: each write goes to the
 /// day's `cola.log`, rotating (and sweeping) when the date changes.
@@ -227,6 +228,24 @@ where
         .with(filter)
         .with(file_layer)
         .with(mirror_layer)
+}
+
+/// Install cola's process logger: daily file plus a stdout mirror on a real
+/// terminal, and record the boot line and build identity.
+pub(crate) fn init(log_path: &Path, log_days: u32) -> io::Result<()> {
+    let daily = DailyLog::new(log_path.to_path_buf(), log_days)?;
+    let mirror = std::io::stdout()
+        .is_terminal()
+        .then_some(std::io::stdout as fn() -> std::io::Stdout);
+    subscriber(
+        daily,
+        mirror,
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "cola=info".into()),
+    )
+    .init();
+    tracing::info!("logging to {}", log_path.display());
+    tracing::info!("{}", crate::version::display_version());
+    Ok(())
 }
 
 /// The rotated file for a day (`cola-YYYY-MM-DD.log`), mirroring the rotation

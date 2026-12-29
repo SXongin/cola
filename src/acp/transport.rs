@@ -1,0 +1,418 @@
+//! ACP's JSON-RPC 2.0 over stdio transport: one spawned agent process, newline-
+//! delimited JSON messages, one reader/writer pair, and pending calls that fail
+//! when the process dies instead of hanging (ADR-0147).
+
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot};
+
+use super::error::{AcpError, Result};
+use crate::config::AcpConfig;
+
+const OUTGOING_CAPACITY: usize = 64;
+const WATCH_INTERVAL: Duration = Duration::from_millis(20);
+const STOP_GRACE: Duration = Duration::from_millis(500);
+
+/// One pending JSON-RPC call waiting for its response.
+struct Pending {
+    method: String,
+    reply: oneshot::Sender<Result<Value>>,
+}
+
+/// State shared with the reader, writer, stderr and watcher tasks.
+struct ProcessShared {
+    command: String,
+    pending: Mutex<HashMap<u64, Pending>>,
+    close_detail: Mutex<String>,
+    closed: AtomicBool,
+    next_id: AtomicU64,
+    outgoing: mpsc::Sender<Value>,
+}
+
+impl ProcessShared {
+    fn fail_all(&self, detail: &str) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            *self.close_detail.lock().expect("acp close detail") = detail.to_string();
+        }
+        let pending: Vec<(u64, Pending)> = self
+            .pending
+            .lock()
+            .expect("acp pending requests")
+            .drain()
+            .collect();
+        for (_, call) in pending {
+            let _ = call.reply.send(Err(AcpError::ProcessExited {
+                command: self.command.clone(),
+                method: call.method,
+                detail: detail.to_string(),
+            }));
+        }
+    }
+
+    fn current_close_detail(&self) -> String {
+        let detail = self.close_detail.lock().expect("acp close detail");
+        if detail.is_empty() {
+            "connection closed".to_string()
+        } else {
+            detail.clone()
+        }
+    }
+}
+
+/// One live ACP agent process and its JSON-RPC transport.
+pub(crate) struct AcpProcess {
+    shared: Arc<ProcessShared>,
+    child: Arc<tokio::sync::Mutex<Option<Child>>>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl AcpProcess {
+    /// Spawn the configured agent and start its transport tasks. This does not
+    /// perform ACP `initialize`; [`crate::acp::client::AcpClient`] owns that
+    /// handshake.
+    pub(crate) async fn spawn(settings: &AcpConfig) -> Result<Arc<Self>> {
+        let command_line = settings.command_line();
+        let mut command = Command::new(&settings.command);
+        command
+            .args(&settings.args)
+            .envs(&settings.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().map_err(|error| AcpError::Spawn {
+            command: command_line.clone(),
+            detail: error.to_string(),
+        })?;
+        let stdin = child.stdin.take().ok_or_else(|| AcpError::Spawn {
+            command: command_line.clone(),
+            detail: "process did not expose a stdin pipe".to_string(),
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| AcpError::Spawn {
+            command: command_line.clone(),
+            detail: "process did not expose a stdout pipe".to_string(),
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| AcpError::Spawn {
+            command: command_line.clone(),
+            detail: "process did not expose a stderr pipe".to_string(),
+        })?;
+        let (outgoing, outgoing_rx) = mpsc::channel(OUTGOING_CAPACITY);
+        let shared = Arc::new(ProcessShared {
+            command: command_line.clone(),
+            pending: Mutex::new(HashMap::new()),
+            close_detail: Mutex::new(String::new()),
+            closed: AtomicBool::new(false),
+            next_id: AtomicU64::new(1),
+            outgoing,
+        });
+        let child = Arc::new(tokio::sync::Mutex::new(Some(child)));
+        let weak = Arc::downgrade(&shared);
+        let writer = tokio::spawn(write_loop(stdin, outgoing_rx, weak.clone()));
+        let reader = tokio::spawn(read_loop(stdout, weak.clone()));
+        let stderr_task = tokio::spawn(stderr_loop(stderr, command_line));
+        let watcher = tokio::spawn(watch_child(Arc::clone(&child), weak));
+        Ok(Arc::new(Self {
+            shared,
+            child,
+            tasks: Mutex::new(vec![writer, reader, stderr_task, watcher]),
+        }))
+    }
+
+    /// Send one JSON-RPC request and await its response. A dropped process
+    /// fails every pending waiter through [`ProcessShared::fail_all`].
+    pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(AcpError::NotRunning {
+                command: self.shared.command.clone(),
+                detail: self.shared.current_close_detail(),
+            });
+        }
+        let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
+        let (reply, response) = oneshot::channel();
+        self.shared.pending.lock().expect("acp pending requests").insert(
+            id,
+            Pending {
+                method: method.to_string(),
+                reply,
+            },
+        );
+        let _pending = PendingEntry {
+            shared: Arc::clone(&self.shared),
+            id,
+        };
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if self.shared.outgoing.send(frame).await.is_err() {
+            return Err(AcpError::NotRunning {
+                command: self.shared.command.clone(),
+                detail: "the outgoing queue closed".to_string(),
+            });
+        }
+        match response.await {
+            Ok(result) => result,
+            Err(_) => Err(AcpError::ProcessExited {
+                command: self.shared.command.clone(),
+                method: method.to_string(),
+                detail: self.shared.current_close_detail(),
+            }),
+        }
+    }
+
+    /// Whether the spawned process is still alive and its stream open.
+    pub(crate) async fn is_alive(&self) -> bool {
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut slot = self.child.lock().await;
+        let Some(child) = slot.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                *slot = None;
+                drop(slot);
+                self.shared.fail_all(&format!("process exited with {status}"));
+                false
+            }
+            Err(error) => {
+                *slot = None;
+                drop(slot);
+                self.shared.fail_all(&format!("process status failed: {error}"));
+                false
+            }
+        }
+    }
+
+    /// Stop the owned process: fail pending requests, close its stdin, give it
+    /// a short grace to exit, then kill and reap it.
+    pub(crate) async fn shutdown(&self) {
+        self.shared.fail_all("process stopped");
+        let taken = self.child.lock().await.take();
+        for task in self.tasks.lock().expect("acp process tasks").drain(..) {
+            task.abort();
+        }
+        let Some(mut child) = taken else {
+            return;
+        };
+        match tokio::time::timeout(STOP_GRACE, child.wait()).await {
+            Ok(_) => {}
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            }
+        }
+    }
+}
+
+impl Drop for AcpProcess {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            for task in tasks.drain(..) {
+                task.abort();
+            }
+        }
+        self.shared.fail_all("process dropped");
+    }
+}
+
+/// Removes a cancelled request from the pending table so a dropped future
+/// cannot leak an entry.
+struct PendingEntry {
+    shared: Arc<ProcessShared>,
+    id: u64,
+}
+
+impl Drop for PendingEntry {
+    fn drop(&mut self) {
+        self.shared
+            .pending
+            .lock()
+            .expect("acp pending requests")
+            .remove(&self.id);
+    }
+}
+
+async fn write_loop(mut stdin: ChildStdin, mut outgoing: mpsc::Receiver<Value>, shared: Weak<ProcessShared>) {
+    while let Some(frame) = outgoing.recv().await {
+        let mut line = match serde_json::to_vec(&frame) {
+            Ok(line) => line,
+            Err(error) => {
+                if let Some(shared) = shared.upgrade() {
+                    shared.fail_all(&format!("could not encode JSON-RPC request: {error}"));
+                }
+                break;
+            }
+        };
+        line.push(b'\n');
+        if let Err(error) = async {
+            stdin.write_all(&line).await?;
+            stdin.flush().await
+        }
+        .await
+        {
+            if let Some(shared) = shared.upgrade() {
+                shared.fail_all(&format!("writing to agent stdin failed: {error}"));
+            }
+            break;
+        }
+    }
+}
+
+async fn read_loop(stdout: ChildStdout, shared: Weak<ProcessShared>) {
+    let mut reader = BufReader::new(stdout);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer).await {
+            Ok(0) => {
+                if let Some(shared) = shared.upgrade() {
+                    shared.fail_all("agent stdout closed");
+                }
+                return;
+            }
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buffer);
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(line) {
+                    Ok(value) => handle_inbound(&shared, value),
+                    Err(error) => {
+                        if let Some(shared) = shared.upgrade() {
+                            tracing::warn!(
+                                "ACP agent `{}` wrote invalid JSON on stdout ({error}): {line}",
+                                shared.command
+                            );
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                if let Some(shared) = shared.upgrade() {
+                    shared.fail_all(&format!("reading agent stdout failed: {error}"));
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn handle_inbound(shared: &Weak<ProcessShared>, value: Value) {
+    let Some(shared) = shared.upgrade() else {
+        return;
+    };
+    let Some(object) = value.as_object() else {
+        tracing::warn!("ACP agent `{}` wrote a non-object JSON message", shared.command);
+        return;
+    };
+    let id = object.get("id").and_then(Value::as_u64);
+    if let Some(method) = object.get("method").and_then(Value::as_str) {
+        let params = object.get("params").cloned().unwrap_or(Value::Null);
+        if let Some(id) = id {
+            tracing::debug!(
+                "ACP agent `{}` sent request `{method}` before callbacks are wired",
+                shared.command
+            );
+            let response = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("client method `{method}` is not supported yet") },
+            });
+            let sender = shared.outgoing.clone();
+            tokio::spawn(async move {
+                let _ = sender.send(response).await;
+            });
+        } else {
+            tracing::debug!(
+                "ACP agent `{}` sent notification `{method}` with params {params}",
+                shared.command
+            );
+        }
+        return;
+    }
+    let Some(id) = id else {
+        return;
+    };
+    let Some(call) = shared.pending.lock().expect("acp pending requests").remove(&id) else {
+        tracing::debug!("ACP agent `{}` answered unknown request id {id}", shared.command);
+        return;
+    };
+    if let Some(error) = object.get("error") {
+        let code = error.get("code").and_then(Value::as_i64);
+        let detail = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("JSON-RPC error")
+            .to_string();
+        let _ = call.reply.send(Err(AcpError::Rpc {
+            command: shared.command.clone(),
+            method: call.method,
+            code,
+            detail,
+        }));
+        return;
+    }
+    let result = object.get("result").cloned().unwrap_or(Value::Null);
+    let _ = call.reply.send(Ok(result));
+}
+
+async fn stderr_loop(stderr: tokio::process::ChildStderr, command: String) {
+    let mut reader = BufReader::new(stderr);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer).await {
+            Ok(0) => return,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buffer);
+                let line = line.trim_end_matches(['\r', '\n']);
+                if !line.is_empty() {
+                    tracing::warn!("ACP agent `{command}` stderr: {line}");
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+async fn watch_child(child: Arc<tokio::sync::Mutex<Option<Child>>>, shared: Weak<ProcessShared>) {
+    loop {
+        tokio::time::sleep(WATCH_INTERVAL).await;
+        let status = {
+            let mut slot = child.lock().await;
+            let Some(child) = slot.as_mut() else {
+                return;
+            };
+            match child.try_wait() {
+                Ok(None) => continue,
+                Ok(Some(status)) => {
+                    *slot = None;
+                    Some(format!("process exited with {status}"))
+                }
+                Err(error) => {
+                    *slot = None;
+                    Some(format!("process status failed: {error}"))
+                }
+            }
+        };
+        if let Some(detail) = status {
+            if let Some(shared) = shared.upgrade() {
+                shared.fail_all(&detail);
+            }
+            return;
+        }
+    }
+}

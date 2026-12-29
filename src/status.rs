@@ -73,7 +73,7 @@ pub struct Status {
 pub struct ClientStatus {
     /// The configured id (`default` for the implicit `[opencode]` client).
     pub id: String,
-    /// The adapter `kind` (`opencode` / `codex`).
+    /// The adapter `kind` (`opencode` / `codex` / `acp`).
     pub kind: String,
     /// The endpoint the client targets, even when it is absent.
     pub endpoint: String,

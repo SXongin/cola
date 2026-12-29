@@ -265,6 +265,7 @@ pub(crate) fn not_owned_text(kind: ClientKind) -> String {
         ClientKind::Codex => "Codex app-server daemon 由 Codex 自己管理，cola 不会重启它；在终端运行 \
              `codex app-server daemon restart`。"
             .to_string(),
+        ClientKind::Acp => "ACP Agent 进程由 cola 启动并管理，没有外部进程需要处理。".to_string(),
     }
 }
 
@@ -284,6 +285,9 @@ pub(crate) fn no_runtime_text(kind: ClientKind, may_start: bool) -> String {
         }
         (ClientKind::Codex, false) => {
             "没有发现 Codex app-server daemon；start_server = \"never\"，cola 不会代为启动。".to_string()
+        }
+        (ClientKind::Acp, _) => {
+            "当前没有正在运行的 ACP Agent 进程；下一条消息会在需要时启动一个。".to_string()
         }
     }
 }
