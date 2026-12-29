@@ -6589,7 +6589,11 @@ async fn a_blocked_proof_refusal_uses_reject_once_when_reject_always_comes_first
         .await
         .expect("the summary card renders");
     let mut allow = button_with_label(&card, "Yes, once");
-    assert_eq!(allow["reject_option_id"], "no");
+    assert!(
+        allow.get("reject_option_id").is_none(),
+        "callbacks do not duplicate the reject id; the proof resolves it: {allow}"
+    );
+    assert_eq!(allow["option_index"], 0);
     // Drop the summary proof markers so the click takes the blocked companion
     // proof path instead of the digest-mismatch rebuild.
     if let Some(object) = allow.as_object_mut() {
@@ -7746,4 +7750,396 @@ async fn a_very_long_option_name_is_clipped_on_fallback_and_confirmation_cards()
             "the exact option id still replies after confirmation"
         );
     }
+}
+
+/// A short allow-once option next to an 11,000-character reject-once id keeps
+/// the ordinary and inline cards within budget (the raw id never enters the
+/// JSON) and clicking reject still replies with the exact long id.
+#[tokio::test]
+async fn a_long_reject_option_id_stays_within_ordinary_and_inline_cards() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let long_reject = format!("reject_{}", "r".repeat(11_000));
+    for inline in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let request_id = if inline {
+            "per_long_reject_inline"
+        } else {
+            "per_long_reject_ordinary"
+        };
+        let mut backend = MockBackend::new(realistic_parts());
+        backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+            request_id: request_id.into(),
+            session_id: Some("ses_test".into()),
+            permission: Some("bash".into()),
+            patterns: vec!["ls".into()],
+            metadata: None,
+            always: Vec::new(),
+            options: vec![
+                PermissionOption {
+                    option_id: "opt_allow".into(),
+                    name: "Allow once".into(),
+                    kind: PermissionOptionKind::AllowOnce,
+                },
+                PermissionOption {
+                    option_id: long_reject.clone(),
+                    name: "Reject huge".into(),
+                    kind: PermissionOptionKind::RejectOnce,
+                },
+            ],
+            decision: Default::default(),
+        }]);
+        let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+        let (app, platform) = build_app(cfg, backend).await;
+        if inline {
+            seed_live_card(&app, "ses_test", "om_live").await;
+        } else {
+            seed_session(&app, "ses_test", "/work").await;
+        }
+        let mut seen = std::collections::HashSet::new();
+        app.permission.sweep(&app.flow_handles(), &mut seen).await;
+        let (card, message_id) = if inline {
+            (
+                Turn::rendered_card(&app.cards_handle(), "ses_test")
+                    .await
+                    .expect("inline card renders"),
+                None,
+            )
+        } else {
+            (
+                platform
+                    .sent_cards()
+                    .await
+                    .into_iter()
+                    .next()
+                    .expect("standalone card"),
+                Some(
+                    app.permission
+                        .sent_cards
+                        .lock()
+                        .await
+                        .get(request_id)
+                        .expect("standalone card recorded")
+                        .message_id
+                        .clone(),
+                ),
+            )
+        };
+        assert_permission_card_budget(&card);
+        assert!(
+            !card.to_string().contains(&long_reject),
+            "the 11,000-char reject id must not enter the card JSON"
+        );
+        let reject = button_with_label(&card, "Reject huge");
+        assert_eq!(reject["option_index"], 1);
+        assert!(reject.get("option_id").is_none());
+        if inline {
+            app.host_action(reject).await.expect("inline reject click");
+        } else {
+            app.host_action_on_message(reject, message_id.as_deref().unwrap())
+                .await
+                .expect("standalone reject click");
+        }
+        assert_eq!(
+            replies.lock().await.as_slice(),
+            &[(request_id.to_string(), long_reject.clone())],
+            "the exact long reject id reaches the backend"
+        );
+    }
+}
+
+/// The same long reject id stays out of the fallback and confirmation cards;
+/// confirming the short allow option and choosing the long reject option both
+/// reply their exact ids.
+#[tokio::test]
+async fn a_long_reject_option_id_stays_within_fallback_and_confirmation_cards() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let long_reject = format!("reject_{}", "r".repeat(11_000));
+    for choose_reject in [true, false] {
+        let mut request = long_permission("per_long", "ses_test", 5_000);
+        request.options = vec![
+            PermissionOption {
+                option_id: "opt_allow".into(),
+                name: "Allow once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: long_reject.clone(),
+                name: "Reject huge".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ];
+        let (app, platform, replies, _dir) = fallback_app_for(request).await;
+        let (message_id, card) = fallback_surface(&app, &platform, "per_long").await;
+        assert_permission_card_budget(&card);
+        assert!(
+            !card.to_string().contains(&long_reject),
+            "the fallback card never embeds the long reject id"
+        );
+        if choose_reject {
+            let reject = button_with_label(&card, "Reject huge");
+            assert_eq!(reject["option_index"], 1);
+            app.host_action_on_message(reject, &message_id)
+                .await
+                .expect("fallback reject click");
+            assert_eq!(
+                replies.lock().await.as_slice(),
+                &[("per_long".to_string(), long_reject.clone())],
+                "the exact long reject id replies from the fallback card"
+            );
+        } else {
+            let allow = button_with_label(&card, "Allow once");
+            let confirmation = app
+                .host_action_on_message(allow, &message_id)
+                .await
+                .expect("first step returns confirmation")
+                .card
+                .expect("confirmation card");
+            assert_permission_card_budget(&confirmation);
+            assert!(
+                !confirmation.to_string().contains(&long_reject),
+                "the confirmation card never embeds the long reject id"
+            );
+            let confirm = button_with_label(&confirmation, "✅ 确认批准");
+            assert_eq!(confirm["reply"], "opt_allow");
+            app.host_action_on_message(confirm, &message_id)
+                .await
+                .expect("confirmation returns a result");
+            assert_eq!(
+                replies.lock().await.as_slice(),
+                &[("per_long".to_string(), "opt_allow".to_string())],
+                "the short allow option id still replies"
+            );
+        }
+    }
+}
+
+/// A full page of 11,000-character option ids stays within the ordinary and
+/// inline card budgets, pages normally, and replies the exact id of the last
+/// option.
+#[tokio::test]
+async fn a_full_page_of_long_option_ids_pages_within_budget_and_replies_exact_id() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let long_options: Vec<PermissionOption> = (0..13)
+        .map(|index| PermissionOption {
+            option_id: format!("opt_{index:02}_{}", "q".repeat(11_000)),
+            name: format!("Choice {index:02}"),
+            kind: PermissionOptionKind::RejectOnce,
+        })
+        .collect();
+    for inline in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let request_id = if inline {
+            "per_long_page_inline"
+        } else {
+            "per_long_page_ordinary"
+        };
+        let mut backend = MockBackend::new(realistic_parts());
+        backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+            request_id: request_id.into(),
+            session_id: Some("ses_test".into()),
+            permission: Some("bash".into()),
+            patterns: vec!["ls".into()],
+            metadata: None,
+            always: Vec::new(),
+            options: long_options.clone(),
+            decision: Default::default(),
+        }]);
+        let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+        let (app, platform) = build_app(cfg, backend).await;
+        if inline {
+            seed_live_card(&app, "ses_test", "om_live").await;
+        } else {
+            seed_session(&app, "ses_test", "/work").await;
+        }
+        let mut seen = std::collections::HashSet::new();
+        app.permission.sweep(&app.flow_handles(), &mut seen).await;
+        let mut card = if inline {
+            Turn::rendered_card(&app.cards_handle(), "ses_test")
+                .await
+                .expect("inline card renders")
+        } else {
+            platform
+                .sent_cards()
+                .await
+                .into_iter()
+                .next()
+                .expect("standalone card")
+        };
+        let message_id = if inline {
+            None
+        } else {
+            Some(
+                app.permission
+                    .sent_cards
+                    .lock()
+                    .await
+                    .get(request_id)
+                    .expect("standalone card recorded")
+                    .message_id
+                    .clone(),
+            )
+        };
+        assert_permission_card_budget(&card);
+        assert!(!card.to_string().contains(&long_options[0].option_id));
+        let next = button_with_label(&card, "下一页 ▶");
+        let result = if inline {
+            app.host_action(next).await.expect("inline page click")
+        } else {
+            app.host_action_on_message(next, message_id.as_deref().unwrap())
+                .await
+                .expect("standalone page click")
+        };
+        card = result.card.expect("the next page card");
+        assert_permission_card_budget(&card);
+        assert!(!card.to_string().contains(&long_options[12].option_id));
+        let last = button_with_label(&card, "Choice 12");
+        assert_eq!(last["option_index"], 12);
+        if inline {
+            app.host_action(last).await.expect("inline last option click");
+        } else {
+            app.host_action_on_message(last, message_id.as_deref().unwrap())
+                .await
+                .expect("standalone last option click");
+        }
+        assert_eq!(
+            replies.lock().await.as_slice(),
+            &[(request_id.to_string(), long_options[12].option_id.clone())],
+            "the exact long option id replies from the paged card"
+        );
+    }
+}
+
+/// A long allow-once option id also stays within ordinary/inline cards and
+/// the fallback confirmation, and its exact id replies after confirmation.
+#[tokio::test]
+async fn a_long_allow_option_id_stays_within_cards_and_confirms_exact_id() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let long_allow = format!("allow_{}", "a".repeat(11_000));
+    for inline in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let request_id = if inline {
+            "per_long_allow_inline"
+        } else {
+            "per_long_allow_ordinary"
+        };
+        let mut backend = MockBackend::new(realistic_parts());
+        backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+            request_id: request_id.into(),
+            session_id: Some("ses_test".into()),
+            permission: Some("bash".into()),
+            patterns: vec!["ls".into()],
+            metadata: None,
+            always: Vec::new(),
+            options: vec![
+                PermissionOption {
+                    option_id: long_allow.clone(),
+                    name: "Allow huge".into(),
+                    kind: PermissionOptionKind::AllowOnce,
+                },
+                PermissionOption {
+                    option_id: "opt_no".into(),
+                    name: "No".into(),
+                    kind: PermissionOptionKind::RejectOnce,
+                },
+            ],
+            decision: Default::default(),
+        }]);
+        let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+        let (app, platform) = build_app(cfg, backend).await;
+        if inline {
+            seed_live_card(&app, "ses_test", "om_live").await;
+        } else {
+            seed_session(&app, "ses_test", "/work").await;
+        }
+        let mut seen = std::collections::HashSet::new();
+        app.permission.sweep(&app.flow_handles(), &mut seen).await;
+        let (card, message_id) = if inline {
+            (
+                Turn::rendered_card(&app.cards_handle(), "ses_test")
+                    .await
+                    .expect("inline card renders"),
+                None,
+            )
+        } else {
+            (
+                platform
+                    .sent_cards()
+                    .await
+                    .into_iter()
+                    .next()
+                    .expect("standalone card"),
+                Some(
+                    app.permission
+                        .sent_cards
+                        .lock()
+                        .await
+                        .get(request_id)
+                        .expect("standalone card recorded")
+                        .message_id
+                        .clone(),
+                ),
+            )
+        };
+        assert_permission_card_budget(&card);
+        assert!(!card.to_string().contains(&long_allow));
+        let allow = button_with_label(&card, "Allow huge");
+        assert_eq!(allow["option_index"], 0);
+        if inline {
+            app.host_action(allow).await.expect("inline allow click");
+        } else {
+            app.host_action_on_message(allow, message_id.as_deref().unwrap())
+                .await
+                .expect("standalone allow click");
+        }
+        assert_eq!(
+            replies.lock().await.as_slice(),
+            &[(request_id.to_string(), long_allow.clone())],
+            "the exact long allow id replies"
+        );
+    }
+
+    // Fallback confirmation with a long allow id.
+    let mut request = long_permission("per_long", "ses_test", 5_000);
+    request.options = vec![
+        PermissionOption {
+            option_id: long_allow.clone(),
+            name: "Allow huge".into(),
+            kind: PermissionOptionKind::AllowOnce,
+        },
+        PermissionOption {
+            option_id: "opt_no".into(),
+            name: "No".into(),
+            kind: PermissionOptionKind::RejectOnce,
+        },
+    ];
+    let (app, platform, replies, _dir) = fallback_app_for(request).await;
+    let (message_id, card) = fallback_surface(&app, &platform, "per_long").await;
+    assert_permission_card_budget(&card);
+    assert!(!card.to_string().contains(&long_allow));
+    let allow = button_with_label(&card, "Allow huge");
+    let confirmation = app
+        .host_action_on_message(allow, &message_id)
+        .await
+        .expect("first step returns confirmation")
+        .card
+        .expect("confirmation card");
+    assert_permission_card_budget(&confirmation);
+    assert!(!confirmation.to_string().contains(&long_allow));
+    let confirm = button_with_label(&confirmation, "✅ 确认批准");
+    assert_eq!(confirm["option_index"], 0);
+    app.host_action_on_message(confirm, &message_id)
+        .await
+        .expect("confirmation returns a result");
+    assert_eq!(
+        replies.lock().await.as_slice(),
+        &[("per_long".to_string(), long_allow)],
+        "the exact long allow id replies after confirmation"
+    );
 }

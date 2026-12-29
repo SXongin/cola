@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::backend::types::{
     PermissionDecision, PermissionOption, PermissionOptionKind, is_legacy_permission_options,
-    options_offer_allow_once, options_offer_always, select_reject_option_id,
+    options_offer_allow_once, options_offer_always,
 };
 
 use super::budget::PERMISSION_OPTION_NAME;
@@ -33,6 +33,16 @@ pub(crate) const ALWAYS_SCOPE_NOTE: &str = "🔁 始终允许：按服务端提�
 /// and the summary/body stays well below `MAX_CARD_COMPONENTS` and the JSON
 /// budget even with long agent-supplied names.
 const PERMISSION_OPTIONS_PER_PAGE: usize = 12;
+
+/// Option ids at most this many characters may ride a callback directly so
+/// short/legacy ids keep their normal callback shape. Longer ids are referenced
+/// only by `option_index` and resolved from the authoritative pending request at
+/// click time, keeping the card JSON bounded regardless of id length.
+const INLINE_OPTION_ID_MAX_CHARS: usize = 64;
+
+fn inline_option_id(option_id: &str) -> Option<&str> {
+    (!option_id.is_empty() && option_id.chars().count() <= INLINE_OPTION_ID_MAX_CHARS).then_some(option_id)
+}
 
 /// One option-list page slice: clamped to the last valid page so a stale
 /// callback never leaves the list empty.
@@ -84,7 +94,6 @@ pub(crate) fn permission_buttons_at_page(
     // rebuilds the result body from what it already has (the verified pending
     // request, or the block's recorded target).
     let summary_digest = target_digest.map(target_digest_hex);
-    let reject_id = select_reject_option_id(options).map(str::to_string);
     permission_control_elements(
         options,
         decision,
@@ -99,14 +108,14 @@ pub(crate) fn permission_buttons_at_page(
                 "perm_label": label,
                 "perm_color": color,
             });
-            if let Some(option) = option {
+            if let Some((option, index)) = option {
                 value["option_kind"] = json!(option.kind.callback_key());
-                value["option_id"] = json!(reply);
+                value["option_index"] = json!(index);
+                if let Some(id) = inline_option_id(&option.option_id) {
+                    value["option_id"] = json!(id);
+                }
             } else {
                 value["perm_control"] = json!("autoaccept");
-            }
-            if let Some(reject_id) = &reject_id {
-                value["reject_option_id"] = json!(reject_id);
             }
             if let Some(digest) = &summary_digest {
                 // A summary surface proves itself again at the click: the marker
@@ -175,21 +184,27 @@ fn permission_control_elements(
     options: &[PermissionOption],
     decision: PermissionDecision,
     option_page: usize,
-    mut value: impl FnMut(&str, Option<&PermissionOption>, &str, &str) -> serde_json::Value,
+    mut value: impl FnMut(&str, Option<(&PermissionOption, usize)>, &str, &str) -> serde_json::Value,
     mut page_value: impl FnMut(usize) -> serde_json::Value,
 ) -> Vec<serde_json::Value> {
     let allow_always = options_offer_always(options);
     let page = permission_option_page(options.len(), option_page);
     let mut elements = Vec::new();
-    for option in options.get(page.start..page.end).unwrap_or(&[]) {
+    for (offset, option) in options
+        .get(page.start..page.end)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
         let kind = option.kind;
+        let index = page.start + offset;
         elements.push(json!({
             "tag": "button",
             "text": { "tag": "plain_text", "content": option_display_name(option) },
             "type": option_button_type(kind),
             "value": value(
-                &option.option_id,
-                Some(option),
+                inline_option_id(&option.option_id).unwrap_or(""),
+                Some((option, index)),
                 &option_result_label(option),
                 option_color(kind),
             ),
@@ -471,13 +486,12 @@ fn fallback_permission_buttons(
     let digest = target_digest_hex(target_digest);
     let always_supported = options_offer_always(options);
     let custom_options = !is_legacy_permission_options(options, always_supported);
-    let reject_id = select_reject_option_id(options).map(str::to_string);
     permission_control_elements(
         options,
         surface,
         option_page,
         |reply, option, label, color| {
-            let kind = option.map(|option| option.kind);
+            let kind = option.map(|(option, _)| option.kind);
             let first_step = kind.is_some_and(|kind| kind.is_allow());
             // The allow options are a first step, not a decision: the click opens
             // the confirmation card and never reaches the backend.
@@ -503,20 +517,18 @@ fn fallback_permission_buttons(
                 "loss": loss.key(),
                 "permission_decision": surface.callback_key(),
             });
-            if let Some(reject_id) = &reject_id {
-                value["reject_option_id"] = json!(reject_id);
-            }
-            if let Some(option) = option {
+            if let Some((option, index)) = option {
                 value["option_kind"] = json!(option.kind.callback_key());
+                value["option_index"] = json!(index);
                 if first_step {
                     value["perm_control"] = json!("confirm");
-                    value["decision"] = json!(option.option_id);
+                    value["decision"] = json!(inline_option_id(&option.option_id).unwrap_or(""));
                     value["option_name"] = json!(option_display_name(option));
                     if custom_options {
                         value["custom_options"] = json!(true);
                     }
-                } else {
-                    value["option_id"] = json!(option.option_id);
+                } else if let Some(id) = inline_option_id(&option.option_id) {
+                    value["option_id"] = json!(id);
                 }
             } else {
                 value["perm_control"] = json!("autoaccept");
@@ -619,7 +631,7 @@ pub(crate) fn build_fallback_permission_card_at_page(
 /// Build the second-step confirmation card: the same summary and risk, then
 /// 确认批准 (which carries the original decision, `risk_confirmed`, and the
 /// target digest) and 取消 (which returns to the fallback card without a reply).
-#[allow(clippy::too_many_arguments)] // routing, summary, decision and surface — #1094
+#[allow(clippy::too_many_arguments)] // routing, summary, selected option and page — #1094
 pub(crate) fn build_fallback_permission_confirm_card(
     session_id: &str,
     request_id: &str,
@@ -627,6 +639,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
     summary: &str,
     target_digest: u64,
     selected: &PermissionOption,
+    option_index: Option<usize>,
     surface: PermissionDecision,
     always_supported: bool,
     custom_options: bool,
@@ -636,9 +649,9 @@ pub(crate) fn build_fallback_permission_confirm_card(
         permission_card_prompt_parts(summary, "确认批准将执行上面这个未能在卡片上完整显示的目标。");
     let digest = target_digest_hex(target_digest);
     let perm_label = format!("{}（目标未完整展示）", option_result_label(selected));
-    let confirm = json!({
+    let mut confirm = json!({
         "action": "perm",
-        "reply": selected.option_id,
+        "reply": "",
         "session_id": session_id,
         "request_id": request_id,
         "directory": directory,
@@ -651,8 +664,14 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "loss": loss.key(),
         "permission_decision": surface.callback_key(),
         "option_kind": selected.kind.callback_key(),
-        "option_id": selected.option_id,
     });
+    if let Some(id) = inline_option_id(&selected.option_id) {
+        confirm["reply"] = json!(id);
+        confirm["option_id"] = json!(id);
+    }
+    if let Some(index) = option_index {
+        confirm["option_index"] = json!(index);
+    }
     let mut cancel = json!({
         "action": "perm",
         "reply": "cancel_confirm",
@@ -846,7 +865,6 @@ pub(crate) fn permission_block_estimate_at_page(
     let routing = json_escaped_len(request_id) + json_escaped_len(session_id) + json_escaped_len(directory);
     let buttons = permission_button_count_at_page(options, decision, option_page);
     let page = permission_option_page(options.len(), option_page);
-    let reject_id = select_reject_option_id(options).unwrap_or("");
     let option_slots: usize = options
         .get(page.start..page.end)
         .unwrap_or(&[])
@@ -854,14 +872,14 @@ pub(crate) fn permission_block_estimate_at_page(
         .map(|option| {
             // The clipped display name appears in the button text, the result
             // label, and (on a first-step allow control) option_name; charge
-            // three copies so the estimate stays conservative.
+            // three copies so the estimate stays conservative. Long option ids
+            // ride only option_index and are charged no raw id bytes.
             3 * json_escaped_len(&option_display_name(option))
-                + json_escaped_len(&option.option_id)
+                + inline_option_id(&option.option_id).map_or(0, json_escaped_len)
                 + std::mem::size_of::<PermissionOptionKind>()
                 + 96
         })
-        .sum::<usize>()
-        + buttons * json_escaped_len(reject_id);
+        .sum::<usize>();
     let note = if options_offer_always(options) {
         let note = CardMarkdown::new().element(ALWAYS_SCOPE_NOTE);
         markdown_element_json_len(&note) + 60

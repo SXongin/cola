@@ -28,7 +28,7 @@ use super::flow::{RequestFlow, session_belongs_to};
 use super::permission_click::{
     PermissionClick, cancel_permission_click, clicked_permission_body, confirm_permission_click,
     enable_auto_accept_click, finish_permission_click, permission_click_proof, permission_option_page_click,
-    settle_permission_reply,
+    resolve_permission_reply, settle_permission_reply,
 };
 use super::question_click::{
     QuestionClick, answer_question_click, defer_question_click, open_question_click, option_page_click,
@@ -509,6 +509,10 @@ impl RequestKind for PermissionKind {
             approval: !action_control && option_kind.is_allow(),
             option_kind,
             reject_option_id: value.get("reject_option_id").and_then(|v| v.as_str()),
+            option_index: value
+                .get("option_index")
+                .and_then(|v| v.as_u64())
+                .map(|index| index as usize),
         };
         match control {
             Some("confirm") => return Some(confirm_permission_click(flow, handles, &click).await),
@@ -536,15 +540,11 @@ impl RequestKind for PermissionKind {
         };
         // A blocked proof is always declined, whatever the button asked for:
         // the click sought an approval the user could not have reviewed.
-        let blocked = proof.is_blocked();
-        let reply = if blocked {
-            click
-                .reject_option_id
-                .or_else(|| proof.offered_reject_option_id())
-        } else {
-            Some(click.reply)
+        let reply = match resolve_permission_reply(flow, handles, &click, &proof).await {
+            Ok(reply) => reply,
+            Err(result) => return Some(result),
         };
-        let option_kind = if blocked {
+        let option_kind = if proof.is_blocked() {
             crate::backend::types::PermissionOptionKind::RejectOnce
         } else {
             click.option_kind
@@ -563,13 +563,20 @@ impl RequestKind for PermissionKind {
         // `resolve_blocks` forgets either, and only when this click has no
         // verified request to describe — an allow never needs them.
         let clicked_body = clicked_permission_body(flow, handles, &click, &proof).await;
-        let cached =
-            match settle_permission_reply(flow, handles, &click, self.label(), reply, option_kind, &proof)
-                .await
-            {
-                Ok(cached) => cached,
-                Err(result) => return Some(result),
-            };
+        let cached = match settle_permission_reply(
+            flow,
+            handles,
+            &click,
+            self.label(),
+            reply.as_deref(),
+            option_kind,
+            &proof,
+        )
+        .await
+        {
+            Ok(cached) => cached,
+            Err(result) => return Some(result),
+        };
         Some(finish_permission_click(flow, handles, &click, option_kind, &proof, clicked_body, cached).await)
     }
 }
