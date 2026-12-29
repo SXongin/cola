@@ -15,6 +15,7 @@ fn main() {
     let mut stderr_text = None;
     let mut stderr_line_bytes: Option<usize> = None;
     let mut stdout_line_bytes: Option<usize> = None;
+    let mut stdout_line_method: Option<String> = None;
     let mut initialize_frame_bytes: Option<usize> = None;
     let mut exit_before_initialize = false;
     let mut initialize_delay_ms = 0u64;
@@ -38,6 +39,7 @@ fn main() {
             "--stdout-line-bytes" => {
                 stdout_line_bytes = arguments.next().and_then(|value| value.parse().ok());
             }
+            "--stdout-line-bytes-method" => stdout_line_method = arguments.next(),
             "--initialize-frame-bytes" => {
                 initialize_frame_bytes = arguments.next().and_then(|value| value.parse().ok());
             }
@@ -98,7 +100,11 @@ fn main() {
         let Some(id) = id_token(line) else {
             continue;
         };
-        if let Some(bytes) = stdout_line_bytes {
+        if let Some(bytes) = stdout_line_bytes.filter(|_| {
+            stdout_line_method
+                .as_deref()
+                .is_none_or(|expected| expected == method)
+        }) {
             let chunk = vec![b'x'; 64 * 1024];
             let mut remaining = bytes;
             while remaining > 0 {

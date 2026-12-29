@@ -712,6 +712,69 @@ async fn stderr_loop(stderr: tokio::process::ChildStderr, command: String) {
     }
 }
 
+/// The state of the watched child when the watcher last polled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildWaitState {
+    Running,
+    Exited,
+    PollError,
+}
+
+/// What the watcher should do next for one child state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchAction {
+    Wait,
+    RecordWrapperExitAndWait,
+    KillTreeThenRoot,
+    KillRoot,
+    KillTreeThenExit,
+    CleanupExitedTreeAndExit,
+    Exit,
+}
+
+pub(crate) fn child_watch_action(
+    pipes_closed: bool,
+    batch_wrapped: bool,
+    wrapper_exited: bool,
+    wait: ChildWaitState,
+) -> WatchAction {
+    match wait {
+        ChildWaitState::Running => {
+            if !pipes_closed {
+                WatchAction::Wait
+            } else if batch_wrapped {
+                WatchAction::KillTreeThenRoot
+            } else {
+                WatchAction::KillRoot
+            }
+        }
+        ChildWaitState::Exited => {
+            if pipes_closed {
+                if batch_wrapped {
+                    WatchAction::CleanupExitedTreeAndExit
+                } else {
+                    WatchAction::Exit
+                }
+            } else if !batch_wrapped {
+                WatchAction::Exit
+            } else if wrapper_exited {
+                WatchAction::Wait
+            } else {
+                WatchAction::RecordWrapperExitAndWait
+            }
+        }
+        ChildWaitState::PollError => {
+            if !pipes_closed || !batch_wrapped {
+                WatchAction::Exit
+            } else if wrapper_exited {
+                WatchAction::CleanupExitedTreeAndExit
+            } else {
+                WatchAction::KillTreeThenExit
+            }
+        }
+    }
+}
+
 async fn watch_child(child: Arc<Mutex<Option<ChildSlot>>>, shared: Weak<ProcessShared>) {
     loop {
         tokio::time::sleep(WATCH_INTERVAL).await;
@@ -724,63 +787,72 @@ async fn watch_child(child: Arc<Mutex<Option<ChildSlot>>>, shared: Weak<ProcessS
                 return;
             };
             let batch_wrapped = state.tree_pid.is_some();
-            if pipes_closed {
-                match state.child.try_wait() {
-                    Ok(None) => {
-                        #[cfg(windows)]
-                        {
-                            if let Some(pid) = state.tree_pid.take() {
-                                kill_process_tree(pid, false);
-                            }
-                        }
-                        let _ = state.child.start_kill();
-                        continue;
-                    }
-                    Ok(Some(status)) => {
-                        if let Some(mut exited) = slot.take() {
-                            exited.disarm();
-                        }
-                        Some(format!("process exited with {status}"))
-                    }
-                    Err(error) => {
-                        if let Some(mut exited) = slot.take() {
-                            exited.disarm();
-                        }
-                        Some(format!("process status failed: {error}"))
-                    }
-                }
-            } else if batch_wrapped && state.wrapper_exited {
-                if let Some(mut exited) = slot.take() {
-                    exited.disarm();
-                }
-                Some("batch wrapper and pipes already closed".to_string())
+            let background_alive = batch_wrapped && state.wrapper_exited && !pipes_closed;
+            let (wait, detail) = if background_alive {
+                (ChildWaitState::Running, None)
             } else {
                 match state.child.try_wait() {
-                    Ok(None) => continue,
-                    Ok(Some(_status)) if batch_wrapped => {
-                        state.wrapper_exited = true;
-                        continue;
+                    Ok(None) => (ChildWaitState::Running, None),
+                    Ok(Some(status)) => (
+                        ChildWaitState::Exited,
+                        Some(format!("process exited with {status}")),
+                    ),
+                    Err(error) => (
+                        ChildWaitState::PollError,
+                        Some(format!("process status failed: {error}")),
+                    ),
+                }
+            };
+            let action = child_watch_action(pipes_closed, batch_wrapped, state.wrapper_exited, wait);
+            match action {
+                WatchAction::Wait => continue,
+                WatchAction::RecordWrapperExitAndWait => {
+                    state.wrapper_exited = true;
+                    continue;
+                }
+                WatchAction::KillTreeThenRoot => {
+                    #[cfg(windows)]
+                    if let Some(pid) = state.tree_pid.take() {
+                        kill_process_tree(pid, false);
                     }
-                    Ok(Some(status)) => {
-                        if let Some(mut exited) = slot.take() {
-                            exited.disarm();
-                        }
-                        Some(format!("process exited with {status}"))
+                    let _ = state.child.start_kill();
+                    continue;
+                }
+                WatchAction::KillRoot => {
+                    let _ = state.child.start_kill();
+                    continue;
+                }
+                WatchAction::KillTreeThenExit => {
+                    #[cfg(windows)]
+                    if let Some(pid) = state.tree_pid.take() {
+                        kill_process_tree(pid, false);
                     }
-                    Err(error) => {
-                        if let Some(mut exited) = slot.take() {
-                            exited.disarm();
-                        }
-                        Some(format!("process status failed: {error}"))
+                    if let Some(mut exited) = slot.take() {
+                        exited.disarm();
                     }
+                    detail.unwrap_or_else(|| "process ended".to_string())
+                }
+                WatchAction::CleanupExitedTreeAndExit => {
+                    #[cfg(windows)]
+                    if let Some(pid) = state.tree_pid.take() {
+                        kill_process_tree(pid, true);
+                    }
+                    if let Some(mut exited) = slot.take() {
+                        exited.disarm();
+                    }
+                    detail.unwrap_or_else(|| "process ended".to_string())
+                }
+                WatchAction::Exit => {
+                    if let Some(mut exited) = slot.take() {
+                        exited.disarm();
+                    }
+                    detail.unwrap_or_else(|| "process ended".to_string())
                 }
             }
         };
-        if let Some(detail) = status {
-            if let Some(shared) = shared.upgrade() {
-                shared.fail_all(&detail);
-            }
-            return;
+        if let Some(shared) = shared.upgrade() {
+            shared.fail_all(&status);
         }
+        return;
     }
 }
