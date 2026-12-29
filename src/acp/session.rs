@@ -78,6 +78,13 @@ pub(crate) struct CancelState {
     pub(crate) wire_id: String,
 }
 
+pub(crate) fn abandoned_session_error(session_id: &str) -> BridgeError {
+    BridgeError::Client {
+        client: "acp",
+        detail: format!("ACP session `{session_id}` was lost: its prompt timed out and was abandoned"),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ActiveTurn {
     id: u64,
@@ -138,6 +145,7 @@ impl AcpSessionStore {
                 active_assistant: None,
                 active_external_user: None,
                 active_turn: None,
+                abandoned: false,
                 discard_updates: false,
                 next_turn: 0,
                 next_seq: 0,
@@ -173,6 +181,15 @@ impl AcpSessionStore {
             .map(|session| session.wire_id.clone())
     }
 
+    pub(crate) fn is_abandoned(&self, session_id: &str) -> bool {
+        self.state
+            .lock()
+            .expect("acp sessions")
+            .sessions
+            .get(session_id)
+            .is_some_and(|session| session.abandoned)
+    }
+
     /// Check that a Session exists on the live process and has no Turn running
     /// before a prompt records its authorship or mutates the transcript.
     pub(crate) fn check_prompt(&self, session_id: &str, generation: u64) -> BridgeResult<()> {
@@ -188,6 +205,9 @@ impl AcpSessionStore {
                     "ACP agent process restarted; session `{session_id}` was lost and must be started again"
                 ),
             });
+        }
+        if session.abandoned {
+            return Err(abandoned_session_error(session_id));
         }
         if let Some(active) = &session.active_turn {
             let detail = if active.timed_out {
@@ -227,6 +247,9 @@ impl AcpSessionStore {
                     "ACP agent process restarted; session `{session_id}` was lost and must be started again"
                 ),
             });
+        }
+        if session.abandoned {
+            return Err(abandoned_session_error(session_id));
         }
         if let Some(active) = &session.active_turn {
             let detail = if active.timed_out {
@@ -285,6 +308,10 @@ impl AcpSessionStore {
         };
         if session.generation != generation || session.wire_id != wire_session_id {
             tracing::debug!(session = %neutral, generation, "ACP update generation mismatch");
+            return;
+        }
+        if session.abandoned {
+            tracing::debug!(session = %neutral, "ignoring ACP update for an abandoned session");
             return;
         }
         if session.discard_updates
@@ -448,6 +475,33 @@ impl AcpSessionStore {
         }
     }
 
+    /// Mark a timed-out turn permanently abandoned after its cancel grace
+    /// expired without a late response. The shared process stays up; this
+    /// Session alone becomes a lost timeout tombstone.
+    pub(crate) fn abandon_timed_out_prompt(&self, session_id: &str, generation: u64, turn_id: u64) -> bool {
+        let mut state = self.state.lock().expect("acp sessions");
+        let Some(session) = state.sessions.get_mut(session_id) else {
+            return false;
+        };
+        if session.generation != generation {
+            return false;
+        }
+        let matched = session
+            .active_turn
+            .is_some_and(|active| active.id == turn_id && active.timed_out);
+        if !matched {
+            return false;
+        }
+        session.active_turn = None;
+        session.abandoned = true;
+        session.discard_updates = true;
+        session.status = SessionStatus::Idle;
+        session.active_assistant = None;
+        session.active_external_user = None;
+        session.updated_ms = session.next_time();
+        true
+    }
+
     /// Whether a cancellation snapshot still names the Session's live turn.
     pub(crate) fn turn_matches(&self, session_id: &str, generation: u64, turn: Option<u64>) -> bool {
         let state = self.state.lock().expect("acp sessions");
@@ -510,6 +564,7 @@ struct AcpSession {
     active_assistant: Option<usize>,
     active_external_user: Option<usize>,
     active_turn: Option<ActiveTurn>,
+    abandoned: bool,
     discard_updates: bool,
     next_turn: u64,
     next_seq: u64,
