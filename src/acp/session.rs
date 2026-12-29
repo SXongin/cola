@@ -74,8 +74,14 @@ impl StopReason {
 /// One generation-scoped view of a Session's cancellation state.
 pub(crate) struct CancelState {
     pub(crate) generation: u64,
-    pub(crate) in_flight: bool,
+    pub(crate) active_turn: Option<u64>,
     pub(crate) wire_id: String,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveTurn {
+    id: u64,
+    timed_out: bool,
 }
 
 /// Every ACP Session this client knows, in creation order irrelevant to reads.
@@ -131,7 +137,9 @@ impl AcpSessionStore {
                 messages: Vec::new(),
                 active_assistant: None,
                 active_external_user: None,
-                in_flight: false,
+                active_turn: None,
+                discard_updates: false,
+                next_turn: 0,
                 next_seq: 0,
             },
         );
@@ -181,23 +189,32 @@ impl AcpSessionStore {
                 ),
             });
         }
-        if session.in_flight {
+        if let Some(active) = &session.active_turn {
+            let detail = if active.timed_out {
+                format!(
+                    "ACP session `{session_id}` is still cancelling a timed-out turn; retry after it settles"
+                )
+            } else {
+                format!("ACP session `{session_id}` already has a turn in progress")
+            };
             return Err(BridgeError::Client {
                 client: "acp",
-                detail: format!("ACP session `{session_id}` already has a turn in progress"),
+                detail,
             });
         }
         Ok(())
     }
 
     /// Append cola's user message and mark the Session busy for its Turn.
+    /// Returns the turn's unique id for completion, failure and cancellation
+    /// ordering.
     pub(crate) fn begin_prompt(
         &self,
         session_id: &str,
         generation: u64,
         message_id: &str,
         text: &str,
-    ) -> BridgeResult<()> {
+    ) -> BridgeResult<u64> {
         let mut state = self.state.lock().expect("acp sessions");
         let session = state
             .sessions
@@ -211,20 +228,33 @@ impl AcpSessionStore {
                 ),
             });
         }
-        if session.in_flight {
+        if let Some(active) = &session.active_turn {
+            let detail = if active.timed_out {
+                format!(
+                    "ACP session `{session_id}` is still cancelling a timed-out turn; retry after it settles"
+                )
+            } else {
+                format!("ACP session `{session_id}` already has a turn in progress")
+            };
             return Err(BridgeError::Client {
                 client: "acp",
-                detail: format!("ACP session `{session_id}` already has a turn in progress"),
+                detail,
             });
         }
+        session.next_turn += 1;
+        let turn_id = session.next_turn;
         let created = session.next_time();
         session.push_user_message(message_id, text, created);
-        session.in_flight = true;
+        session.active_turn = Some(ActiveTurn {
+            id: turn_id,
+            timed_out: false,
+        });
+        session.discard_updates = false;
         session.status = SessionStatus::Busy;
         session.active_assistant = None;
         session.active_external_user = None;
         session.updated_ms = created;
-        Ok(())
+        Ok(turn_id)
     }
 
     /// Fold one `session/update` params payload emitted by `generation` into
@@ -257,6 +287,15 @@ impl AcpSessionStore {
             tracing::debug!(session = %neutral, generation, "ACP update generation mismatch");
             return;
         }
+        if session.discard_updates
+            || session
+                .active_turn
+                .as_ref()
+                .is_some_and(|active| active.timed_out)
+        {
+            tracing::debug!(session = %neutral, "ignoring ACP update for a timed-out turn");
+            return;
+        }
         match kind {
             "agent_message_chunk" => {
                 session.active_external_user = None;
@@ -286,16 +325,20 @@ impl AcpSessionStore {
     }
 
     /// Complete the outstanding Turn from its `session/prompt` stop reason.
-    /// A result from an older generation or a session with no turn in flight is
-    /// ignored rather than mutating a newer reused session id.
-    pub(crate) fn complete_prompt(&self, session_id: &str, generation: u64, stop: StopReason) {
+    /// Only the matching generation, turn id and live turn are settled; a late
+    /// result from another turn or generation is ignored.
+    pub(crate) fn complete_prompt(&self, session_id: &str, generation: u64, turn_id: u64, stop: StopReason) {
         let mut state = self.state.lock().expect("acp sessions");
         let Some(session) = state.sessions.get_mut(session_id) else {
             tracing::debug!(session = %session_id, "ACP prompt completed for unknown session");
             return;
         };
-        if session.generation != generation || !session.in_flight {
-            tracing::debug!(session = %session_id, generation, "ignoring stale ACP prompt completion");
+        let matches = session.generation == generation
+            && session
+                .active_turn
+                .is_some_and(|active| active.id == turn_id && !active.timed_out);
+        if !matches {
+            tracing::debug!(session = %session_id, generation, turn_id, "ignoring stale ACP prompt completion");
             return;
         }
         let index = session.ensure_assistant();
@@ -313,15 +356,19 @@ impl AcpSessionStore {
 
     /// Fail the outstanding Turn: the agent answered with a JSON-RPC error, its
     /// response was malformed, a request timed out, or the process exited.
-    /// Older-generation failures are dropped instead of touching a newer turn.
-    pub(crate) fn fail_prompt(&self, session_id: &str, generation: u64, error: MessageError) {
+    /// Only the matching generation, turn id and live turn are settled.
+    pub(crate) fn fail_prompt(&self, session_id: &str, generation: u64, turn_id: u64, error: MessageError) {
         let mut state = self.state.lock().expect("acp sessions");
         let Some(session) = state.sessions.get_mut(session_id) else {
             tracing::debug!(session = %session_id, "ACP prompt failed for unknown session");
             return;
         };
-        if session.generation != generation || !session.in_flight {
-            tracing::debug!(session = %session_id, generation, "ignoring stale ACP prompt failure");
+        let matches = session.generation == generation
+            && session
+                .active_turn
+                .is_some_and(|active| active.id == turn_id && !active.timed_out);
+        if !matches {
+            tracing::debug!(session = %session_id, generation, turn_id, "ignoring stale ACP prompt failure");
             return;
         }
         let index = session.ensure_assistant();
@@ -335,6 +382,77 @@ impl AcpSessionStore {
         }));
         message.error = Some(error);
         session.finish_turn(ts);
+    }
+
+    /// Record a visible timeout failure for the turn while quarantining the
+    /// Session until its late response or process death settles the agent turn.
+    pub(crate) fn timeout_prompt(
+        &self,
+        session_id: &str,
+        generation: u64,
+        turn_id: u64,
+        error: MessageError,
+    ) -> bool {
+        let mut state = self.state.lock().expect("acp sessions");
+        let Some(session) = state.sessions.get_mut(session_id) else {
+            return false;
+        };
+        if session.generation != generation {
+            return false;
+        }
+        let matched = session.active_turn.as_mut().is_some_and(|active| {
+            if active.id == turn_id && !active.timed_out {
+                active.timed_out = true;
+                true
+            } else {
+                false
+            }
+        });
+        if !matched {
+            return false;
+        }
+        session.discard_updates = true;
+        let index = session.ensure_assistant();
+        let ts = session.next_time();
+        let message = &mut session.messages[index];
+        if let Some(time) = message.time.as_mut() {
+            time.completed = Some(ts);
+        }
+        message.parts.push(Part::StepFinish(StepFinish {
+            reason: FinishReason::Error,
+        }));
+        message.error = Some(error);
+        session.status = SessionStatus::Idle;
+        session.active_assistant = None;
+        session.active_external_user = None;
+        session.updated_ms = ts;
+        true
+    }
+
+    /// Release the timeout quarantine once the timed-out turn's pending request
+    /// settles or its process dies/restarts.
+    pub(crate) fn settle_timed_out_prompt(&self, session_id: &str, generation: u64, turn_id: u64) {
+        let mut state = self.state.lock().expect("acp sessions");
+        let Some(session) = state.sessions.get_mut(session_id) else {
+            return;
+        };
+        if session.generation != generation {
+            return;
+        }
+        if session
+            .active_turn
+            .is_some_and(|active| active.id == turn_id && active.timed_out)
+        {
+            session.active_turn = None;
+        }
+    }
+
+    /// Whether a cancellation snapshot still names the Session's live turn.
+    pub(crate) fn turn_matches(&self, session_id: &str, generation: u64, turn: Option<u64>) -> bool {
+        let state = self.state.lock().expect("acp sessions");
+        state.sessions.get(session_id).is_some_and(|session| {
+            session.generation == generation && session.active_turn.map(|active| active.id) == turn
+        })
     }
 
     pub(crate) fn transcript(&self, session_id: &str) -> Option<SessionTranscript> {
@@ -354,7 +472,7 @@ impl AcpSessionStore {
         let state = self.state.lock().expect("acp sessions");
         state.sessions.get(session_id).map(|session| CancelState {
             generation: session.generation,
-            in_flight: session.in_flight,
+            active_turn: session.active_turn.map(|active| active.id),
             wire_id: session.wire_id.clone(),
         })
     }
@@ -390,7 +508,9 @@ struct AcpSession {
     messages: Vec<TranscriptMessage>,
     active_assistant: Option<usize>,
     active_external_user: Option<usize>,
-    in_flight: bool,
+    active_turn: Option<ActiveTurn>,
+    discard_updates: bool,
+    next_turn: u64,
     next_seq: u64,
 }
 
@@ -523,7 +643,7 @@ impl AcpSession {
 
     fn finish_turn(&mut self, ts: i64) {
         self.status = SessionStatus::Idle;
-        self.in_flight = false;
+        self.active_turn = None;
         self.active_assistant = None;
         self.active_external_user = None;
         self.updated_ms = ts;

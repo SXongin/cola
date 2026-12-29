@@ -233,10 +233,17 @@ impl AcpProcess {
         }))
     }
 
-    /// Queue one JSON-RPC request and return its waiter. The frame is in the
-    /// outgoing queue when this returns, so a later notification (for example
-    /// `session/cancel`) is written after it.
-    pub(crate) async fn start_request(&self, method: &str, params: Value) -> Result<AcpRequest> {
+    /// Queue one JSON-RPC request within `timeout` and return its waiter. The
+    /// frame is in the outgoing queue when this returns, so a later
+    /// notification (for example `session/cancel`) is written after it. A full
+    /// outgoing queue (a stalled agent) times out instead of hanging before
+    /// the response budget begins.
+    pub(crate) async fn start_request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<AcpRequest> {
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
         let (reply, response) = oneshot::channel();
         {
@@ -265,11 +272,21 @@ impl AcpProcess {
             "method": method,
             "params": params,
         });
-        if self.shared.outgoing.send(frame).await.is_err() {
-            return Err(AcpError::NotRunning {
-                command: self.shared.command.clone(),
-                detail: "the outgoing queue closed".to_string(),
-            });
+        match tokio::time::timeout(timeout, self.shared.outgoing.send(frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err(AcpError::NotRunning {
+                    command: self.shared.command.clone(),
+                    detail: "the outgoing queue closed".to_string(),
+                });
+            }
+            Err(_) => {
+                return Err(AcpError::Timeout {
+                    command: self.shared.command.clone(),
+                    method: method.to_string(),
+                    millis: timeout.as_millis(),
+                });
+            }
         }
         Ok(AcpRequest {
             shared: Arc::clone(&self.shared),
@@ -287,23 +304,34 @@ impl AcpProcess {
             .await
     }
 
-    /// Send one JSON-RPC request and await its response within `timeout`.
+    /// Send one JSON-RPC request and await its response within one total
+    /// `timeout` budget that includes outgoing-queue admission.
     pub(crate) async fn request_with_timeout(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        self.start_request(method, params).await?.wait(timeout).await
+        let started = tokio::time::Instant::now();
+        let mut request = self.start_request(method, params, timeout).await?;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        match request.wait_step(remaining).await {
+            WaitStep::Finished(result) => result,
+            WaitStep::TimedOut => {
+                let error = request.timeout_error(timeout);
+                drop(request);
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn pending_count(&self) -> usize {
         self.shared.pending_count()
     }
 
-    /// Send one JSON-RPC notification (no response expected), failing when the
-    /// process is closed or the outgoing queue is gone.
-    pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<()> {
+    /// Send one JSON-RPC notification (no response expected), bounded by
+    /// `timeout` while admitting to the outgoing queue.
+    pub(crate) async fn notify(&self, method: &str, params: Value, timeout: Duration) -> Result<()> {
         if self.shared.closed.load(Ordering::SeqCst) {
             return Err(AcpError::NotRunning {
                 command: self.shared.command.clone(),
@@ -315,13 +343,18 @@ impl AcpProcess {
             "method": method,
             "params": params,
         });
-        if self.shared.outgoing.send(frame).await.is_err() {
-            return Err(AcpError::NotRunning {
+        match tokio::time::timeout(timeout, self.shared.outgoing.send(frame)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(AcpError::NotRunning {
                 command: self.shared.command.clone(),
                 detail: "the outgoing queue closed".to_string(),
-            });
+            }),
+            Err(_) => Err(AcpError::Timeout {
+                command: self.shared.command.clone(),
+                method: method.to_string(),
+                millis: timeout.as_millis(),
+            }),
         }
-        Ok(())
     }
 
     /// Whether the spawned process is still alive and its stream open.
@@ -433,39 +466,54 @@ pub(crate) struct AcpRequest {
     _pending: PendingEntry,
 }
 
+/// One non-blocking wait result for a pending ACP request.
+pub(crate) enum WaitStep {
+    Finished(Result<Value>),
+    TimedOut,
+}
+
 impl AcpRequest {
-    /// Await the agent's answer within `timeout`. A timeout drops the pending
-    /// entry (the `_pending` guard removes it) and returns a clear timeout
-    /// error naming the command, method and budget.
-    pub(crate) async fn wait(self, timeout: Duration) -> Result<Value> {
+    /// Wait up to `timeout` for the next response without consuming the
+    /// request. On timeout the waiter can stay alive for a timed-out turn's
+    /// late settlement; callers that drop the request release its pending
+    /// entry through the `_pending` guard.
+    pub(crate) async fn wait_step(&mut self, timeout: Duration) -> WaitStep {
+        match tokio::time::timeout(timeout, &mut self.response).await {
+            Ok(Ok(result)) => WaitStep::Finished(result),
+            Ok(Err(_)) => WaitStep::Finished(Err(AcpError::ProcessExited {
+                command: self.shared.command.clone(),
+                method: self.method.clone(),
+                detail: self.shared.current_close_detail(),
+            })),
+            Err(_) => WaitStep::TimedOut,
+        }
+    }
+
+    pub(crate) fn timeout_error(&self, timeout: Duration) -> AcpError {
+        AcpError::Timeout {
+            command: self.shared.command.clone(),
+            method: self.method.clone(),
+            millis: timeout.as_millis(),
+        }
+    }
+
+    /// Await a response after a timeout with no further bound, used only to
+    /// wait for a timed-out Turn's late settlement or process death so its
+    /// quarantine can be released.
+    pub(crate) async fn finish(self) -> Result<Value> {
         let AcpRequest {
             shared,
             method,
             response,
             _pending,
         } = self;
-        match tokio::time::timeout(timeout, response).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(AcpError::ProcessExited {
+        match response.await {
+            Ok(result) => result,
+            Err(_) => Err(AcpError::ProcessExited {
                 command: shared.command.clone(),
                 method,
                 detail: shared.current_close_detail(),
             }),
-            Err(_) => {
-                drop(_pending);
-                tracing::debug!(
-                    command = %shared.command,
-                    method = %method,
-                    timeout_ms = timeout.as_millis(),
-                    pending = shared.pending_count(),
-                    "ACP request timed out"
-                );
-                Err(AcpError::Timeout {
-                    command: shared.command.clone(),
-                    method,
-                    millis: timeout.as_millis(),
-                })
-            }
         }
     }
 }

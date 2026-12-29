@@ -36,6 +36,10 @@ fn main() {
     let mut fail_method = None;
     let mut fail_message = "scripted method failure".to_string();
     let mut prompt_wait_for_cancel = false;
+    let mut prompt_delay_ms = 0u64;
+    let mut cancel_updates: Vec<String> = Vec::new();
+    let mut cancel_delay_ms = 0u64;
+    let mut stall_after_method: Option<String> = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -103,6 +107,18 @@ fn main() {
                     .unwrap_or_else(|| "scripted method failure".to_string());
             }
             "--prompt-wait-for-cancel" => prompt_wait_for_cancel = true,
+            "--prompt-delay-ms" => {
+                prompt_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            }
+            "--cancel-update" => {
+                if let Some(update) = arguments.next() {
+                    cancel_updates.push(update);
+                }
+            }
+            "--cancel-delay-ms" => {
+                cancel_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+            }
+            "--stall-after-method" => stall_after_method = arguments.next(),
             _ => {}
         }
     }
@@ -154,12 +170,25 @@ fn main() {
             std::process::exit(0);
         }
         if method == "session/cancel" {
-            let session_id = string_field(line, "sessionId");
+            let session_id = string_field(line, "sessionId").unwrap_or_default();
             if let Some(index) = pending_prompts
                 .iter()
-                .position(|(_, pending)| Some(pending.as_str()) == session_id.as_deref())
+                .position(|(_, pending)| pending == &session_id)
             {
                 let (id, _) = pending_prompts.remove(index);
+                for update in &cancel_updates {
+                    let frame = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{}\",\"update\":{}}}}}",
+                        escape(&session_id),
+                        update
+                    );
+                    if writeln!(stdout, "{frame}").is_err() || stdout.flush().is_err() {
+                        return;
+                    }
+                }
+                if cancel_delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(cancel_delay_ms));
+                }
                 let response = format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"stopReason\":\"{}\"}}}}",
                     escape(&cancel_stop_reason)
@@ -319,6 +348,9 @@ fn main() {
                     return;
                 }
             }
+            if prompt_delay_ms > 0 && !prompt_wait_for_cancel && prompt_error.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(prompt_delay_ms));
+            }
             match &prompt_error {
                 Some(message) => format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"{}\"}}}}",
@@ -338,6 +370,11 @@ fn main() {
         };
         if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
             break;
+        }
+        if stall_after_method.as_deref() == Some(method.as_str()) {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
         }
     }
     if ignore_stdin_eof {
