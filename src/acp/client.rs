@@ -936,7 +936,6 @@ impl Backend for AcpClient {
             .location
             .as_ref()
             .map(|location| location.directory.as_str())
-            .map(str::trim)
             .filter(|directory| !directory.is_empty());
         let cwd = absolute_directory(directory)?;
         let (process, generation) = self.attached_for_operation().await?;
