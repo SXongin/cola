@@ -130,6 +130,15 @@ impl Backend for OpenCodeBackend {
         OpenCodeBackend::reply_permission(self, session_id, request_id, reply, directory).await
     }
 
+    async fn cancel_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        directory: Option<&str>,
+    ) -> Result<()> {
+        OpenCodeBackend::cancel_permission(self, session_id, request_id, directory).await
+    }
+
     async fn list_permissions(&self, directory: Option<&str>) -> Result<Vec<PermissionRequest>> {
         OpenCodeBackend::list_permissions(self, directory).await
     }

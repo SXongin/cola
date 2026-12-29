@@ -456,6 +456,18 @@ impl OpenCodeBackend {
             .await
     }
 
+    /// The fixed `reject` wire decision for a refusal that has no offered
+    /// reject option id to send.
+    pub async fn cancel_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        directory: Option<&str>,
+    ) -> crate::error::Result<()> {
+        self.reply_permission(session_id, request_id, "reject", directory)
+            .await
+    }
+
     pub async fn list_permissions(
         &self,
         directory: Option<&str>,

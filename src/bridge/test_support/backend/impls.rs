@@ -1038,6 +1038,31 @@ impl crate::backend::Backend for MockBackend {
         Ok(())
     }
 
+    async fn cancel_permission(
+        &self,
+        _session_id: &str,
+        r: &str,
+        _d: Option<&str>,
+    ) -> crate::error::Result<()> {
+        self.cancel_permission_calls.lock().await.push(r.to_string());
+        if self.reply_permission_not_found {
+            return Err(crate::error::BridgeError::NotFound(format!("permission {r}")));
+        }
+        if self
+            .fail_reply_permission_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            self.fail_reply_permission_count
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(crate::error::BridgeError::OpenCode(
+                "simulated permission cancel failure".into(),
+            ));
+        }
+        self.replied_permissions.lock().await.insert(r.to_string());
+        Ok(())
+    }
+
     async fn session_info(
         &self,
         session_id: &str,

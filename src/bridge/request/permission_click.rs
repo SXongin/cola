@@ -48,15 +48,28 @@ pub(super) enum ClickProof {
     RiskConfirmed {
         request: crate::backend::types::PermissionRequest,
     },
-    /// An over-budget request whose only record is an uncertain marker.
-    Uncertain,
+    /// An over-budget request whose only record is an uncertain marker; the
+    /// re-read request carries its offered reject id when one exists.
+    Uncertain {
+        request: crate::backend::types::PermissionRequest,
+    },
     /// An over-budget request with no matching companion record.
-    Missing,
+    Missing {
+        request: crate::backend::types::PermissionRequest,
+    },
 }
 
 impl ClickProof {
     pub(super) fn is_blocked(&self) -> bool {
-        matches!(self, Self::Uncertain | Self::Missing)
+        matches!(self, Self::Uncertain { .. } | Self::Missing { .. })
+    }
+
+    /// The offered reject option id from the blocked request, if any.
+    pub(super) fn offered_reject_option_id(&self) -> Option<&str> {
+        match self {
+            Self::Uncertain { request } | Self::Missing { request } => request.reject_option_id(),
+            _ => None,
+        }
     }
 }
 
@@ -131,9 +144,9 @@ pub(super) fn companion_proof(
         },
         None => {
             if flow.surfaces.matching_companion(req_id, digest).is_some() {
-                ClickProof::Uncertain
+                ClickProof::Uncertain { request: p.clone() }
             } else {
-                ClickProof::Missing
+                ClickProof::Missing { request: p.clone() }
             }
         }
     }
@@ -629,7 +642,7 @@ pub(super) async fn settle_permission_reply(
     handles: &FlowHandles,
     click: &PermissionClick<'_>,
     kind: &str,
-    reply: &str,
+    reply: Option<&str>,
     option_kind: PermissionOptionKind,
     proof: &ClickProof,
 ) -> Result<Option<serde_json::Value>, CardActionResult> {
@@ -639,8 +652,8 @@ pub(super) async fn settle_permission_reply(
         click.req_id,
     )
     .await;
-    let reply_result = match click.directory {
-        Some(dir) => {
+    let reply_result = match (click.directory, reply) {
+        (Some(dir), Some(reply)) => {
             handles
                 .backend
                 .clone()
@@ -648,7 +661,15 @@ pub(super) async fn settle_permission_reply(
                 .reply_permission(click.session_id, click.req_id, reply)
                 .await
         }
-        None => Err(crate::error::BridgeError::OpenCode(
+        (Some(dir), None) => {
+            handles
+                .backend
+                .clone()
+                .for_directory(dir)
+                .cancel_permission(click.session_id, click.req_id)
+                .await
+        }
+        (None, _) => Err(crate::error::BridgeError::OpenCode(
             "permission card carries no directory".into(),
         )),
     };
@@ -656,7 +677,10 @@ pub(super) async fn settle_permission_reply(
         Ok(()) => {
             // The span already carries the session; the id here is the
             // request's, so it is named as one.
-            tracing::info!("Permission reply sent: {} request={}", reply, click.req_id);
+            match reply {
+                Some(reply) => tracing::info!("Permission reply sent: {} request={}", reply, click.req_id),
+                None => tracing::info!("Permission cancel sent: request={}", click.req_id),
+            }
             if let ClickProof::RiskConfirmed { request } = proof {
                 // The one auditable record of an approval the card could not
                 // fully show (ADR-0102 / #1013): WARN, with the request id, the
@@ -668,7 +692,7 @@ pub(super) async fn settle_permission_reply(
                      complete target",
                     request.request_id,
                     click.session_id,
-                    reply,
+                    reply.unwrap_or("cancel"),
                     request.total_target_len()
                 );
             }
@@ -682,8 +706,8 @@ pub(super) async fn settle_permission_reply(
                 |_target: &str| crate::feishu::card::question::UNCERTAIN_PERMISSION_RECEIPT.to_string();
             let normal_receipt = |target: &str| permission_receipt(target, option_kind);
             let residue = match proof {
-                ClickProof::Uncertain => Residue::PerBlock(&uncertain_receipt),
-                ClickProof::Missing => Residue::PerBlock(&missing_receipt),
+                ClickProof::Uncertain { .. } => Residue::PerBlock(&uncertain_receipt),
+                ClickProof::Missing { .. } => Residue::PerBlock(&missing_receipt),
                 // A fallback decision has no inline block (the surface is
                 // withdrawn before the standalone card is posted), so its
                 // result card is the decision record (ADR-0102).
@@ -791,13 +815,13 @@ pub(super) async fn finish_permission_click(
             describe_permission_for(request, delivery.as_ref()),
             click.color,
         ),
-        ClickProof::Uncertain => (
+        ClickProof::Uncertain { .. } => (
             crate::feishu::card::question::UNCERTAIN_PERMISSION_CLICK_LABEL,
             "已拒绝：完整内容送达结果未知".to_string(),
             crate::feishu::card::question::uncertain_permission_note().to_string(),
             "red",
         ),
-        ClickProof::Missing => (
+        ClickProof::Missing { .. } => (
             crate::feishu::card::question::MISSING_PERMISSION_CLICK_LABEL,
             "已拒绝：没有匹配的完整内容".to_string(),
             crate::feishu::card::question::missing_permission_click_note(),

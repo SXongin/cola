@@ -82,10 +82,7 @@ pub(crate) fn permission_buttons_at_page(
     // rebuilds the result body from what it already has (the verified pending
     // request, or the block's recorded target).
     let summary_digest = target_digest.map(target_digest_hex);
-    let reject_id = options
-        .iter()
-        .any(|option| !option.kind.is_allow())
-        .then(|| select_reject_option_id(options).to_string());
+    let reject_id = select_reject_option_id(options).map(str::to_string);
     permission_control_elements(
         options,
         decision,
@@ -466,6 +463,7 @@ fn fallback_permission_buttons(
     let digest = target_digest_hex(target_digest);
     let always_supported = options_offer_always(options);
     let custom_options = !is_legacy_permission_options(options, always_supported);
+    let reject_id = select_reject_option_id(options).map(str::to_string);
     permission_control_elements(
         options,
         surface,
@@ -497,6 +495,9 @@ fn fallback_permission_buttons(
                 "loss": loss.key(),
                 "permission_decision": surface.callback_key(),
             });
+            if let Some(reject_id) = &reject_id {
+                value["reject_option_id"] = json!(reject_id);
+            }
             if let Some(option) = option {
                 value["option_kind"] = json!(option.kind.callback_key());
                 if first_step {
@@ -837,11 +838,7 @@ pub(crate) fn permission_block_estimate_at_page(
     let routing = json_escaped_len(request_id) + json_escaped_len(session_id) + json_escaped_len(directory);
     let buttons = permission_button_count_at_page(options, decision, option_page);
     let page = permission_option_page(options.len(), option_page);
-    let reject_id = if options.iter().any(|option| !option.kind.is_allow()) {
-        select_reject_option_id(options)
-    } else {
-        ""
-    };
+    let reject_id = select_reject_option_id(options).unwrap_or("");
     let option_slots: usize = options
         .get(page.start..page.end)
         .unwrap_or(&[])

@@ -2542,6 +2542,23 @@ async fn reply_permission_posts_the_session_scoped_decision_body() {
     }
 }
 
+#[tokio::test]
+async fn cancel_permission_posts_the_fixed_reject_decision() {
+    let server = TestHttpServer::start().await;
+    server.route("POST", "/api/session/ses_1/permission/per_cancel/reply", 204, "");
+    let client = v2_wire_client(&server);
+
+    client
+        .cancel_permission("ses_1", "per_cancel", None)
+        .await
+        .unwrap();
+
+    let request = last_request(&server);
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/api/session/ses_1/permission/per_cancel/reply");
+    assert_eq!(body_json(&request), serde_json::json!({"decision": "reject"}));
+}
+
 /// The location-scoped pending-form read: one `GET /api/form` per known
 /// directory, never one per session, with V2's typed `Form.Field` union decoded
 /// into the neutral fields — keys, kinds, option values vs display labels.
