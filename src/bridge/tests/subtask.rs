@@ -21,7 +21,7 @@ async fn subtask_permission_routes_to_mapped_parent_and_reply_carries_directory(
         patterns: vec!["git status".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let parent_id = backend.session_id.clone();
@@ -138,7 +138,7 @@ async fn subtask_permission_whose_host_goes_idle_before_insert_surfaces_standalo
         patterns: vec!["git status".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let info_calls = backend.session_info_calls.clone();
@@ -247,7 +247,7 @@ async fn subtask_permission_without_streaming_card_sends_card_to_parent_chat() {
         patterns: vec!["git status".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let (app, platform) = build_app(cfg, backend).await;

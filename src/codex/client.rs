@@ -876,7 +876,7 @@ mod tests {
         _server.request_to_all("item/commandExecution/requestApproval", approval.clone());
         let permission = recorded_permission(&client, "/work").await;
         assert!(
-            permission.always_supported,
+            permission.always_supported(),
             "the card offers the session control the response schema declares"
         );
 
@@ -900,7 +900,7 @@ mod tests {
         _server.request_to_all("item/commandExecution/requestApproval", approval);
         let permission = recorded_permission(&client, "/work").await;
         assert!(
-            !permission.always_supported,
+            !permission.always_supported(),
             "no session control is offered for a variant the server dropped"
         );
     }

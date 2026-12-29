@@ -509,7 +509,7 @@ mod tests {
             patterns: patterns.into_iter().map(str::to_string).collect(),
             metadata,
             always: Vec::new(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         }
     }

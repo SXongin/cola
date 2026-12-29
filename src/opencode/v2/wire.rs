@@ -427,7 +427,7 @@ impl RawPermission {
             patterns: self.resources,
             metadata: self.metadata,
             always: self.save,
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         }
     }

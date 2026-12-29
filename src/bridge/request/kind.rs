@@ -343,7 +343,11 @@ impl RequestKind for PermissionKind {
             return Ok(());
         };
         backend
-            .reply_permission(p.session_id.as_deref().unwrap_or(""), &p.request_id, "reject")
+            .reply_permission(
+                p.session_id.as_deref().unwrap_or(""),
+                &p.request_id,
+                p.reject_option_id(),
+            )
             .await
     }
 
@@ -463,6 +467,16 @@ impl RequestKind for PermissionKind {
             .get("risk_confirmed")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let option_kind = value
+            .get("option_kind")
+            .and_then(|v| v.as_str())
+            .and_then(crate::backend::types::PermissionOptionKind::from_callback_key)
+            .unwrap_or(match reply {
+                "always" => crate::backend::types::PermissionOptionKind::AllowAlways,
+                "once" => crate::backend::types::PermissionOptionKind::AllowOnce,
+                _ => crate::backend::types::PermissionOptionKind::RejectOnce,
+            });
+        let action_control = matches!(reply, "confirm" | "cancel_confirm" | "autoaccept");
         let click = PermissionClick {
             session_id,
             req_id,
@@ -488,7 +502,9 @@ impl RequestKind for PermissionKind {
                 .get("target_digest")
                 .and_then(|v| v.as_str())
                 .and_then(|hex| u64::from_str_radix(hex, 16).ok()),
-            approval: matches!(reply, "once" | "always"),
+            approval: !action_control && option_kind.is_allow(),
+            option_kind,
+            reject_option_id: value.get("reject_option_id").and_then(|v| v.as_str()),
         };
         match click.reply {
             "confirm" => return Some(confirm_permission_click(flow, handles, &click).await),
@@ -513,7 +529,17 @@ impl RequestKind for PermissionKind {
         };
         // A blocked proof is always declined, whatever the button asked for:
         // the click sought an approval the user could not have reviewed.
-        let reply = if proof.is_blocked() { "reject" } else { click.reply };
+        let blocked = proof.is_blocked();
+        let reply = if blocked {
+            click.reject_option_id.unwrap_or("reject")
+        } else {
+            click.reply
+        };
+        let option_kind = if blocked {
+            crate::backend::types::PermissionOptionKind::RejectOnce
+        } else {
+            click.option_kind
+        };
 
         // Double-click guard: the atomic claim decides who replies. A click
         // that loses the race re-serves the winning click's result; only the
@@ -528,11 +554,14 @@ impl RequestKind for PermissionKind {
         // `resolve_blocks` forgets either, and only when this click has no
         // verified request to describe — an allow never needs them.
         let clicked_body = clicked_permission_body(flow, handles, &click, &proof).await;
-        let cached = match settle_permission_reply(flow, handles, &click, self.label(), reply, &proof).await {
-            Ok(cached) => cached,
-            Err(result) => return Some(result),
-        };
-        Some(finish_permission_click(flow, handles, &click, reply, &proof, clicked_body, cached).await)
+        let cached =
+            match settle_permission_reply(flow, handles, &click, self.label(), reply, option_kind, &proof)
+                .await
+            {
+                Ok(cached) => cached,
+                Err(result) => return Some(result),
+            };
+        Some(finish_permission_click(flow, handles, &click, option_kind, &proof, clicked_body, cached).await)
     }
 }
 
@@ -727,7 +756,7 @@ pub(crate) async fn decline_permission(
         .backend
         .clone()
         .for_directory(directory)
-        .reply_permission(&session_id, &p.request_id, "reject")
+        .reply_permission(&session_id, &p.request_id, p.reject_option_id())
         .await
     {
         Ok(()) => {
@@ -815,6 +844,9 @@ async fn approve_pending_inner(
         if !p.decision.auto_acceptable() {
             continue;
         }
+        let Some(option_id) = p.allow_once_option_id() else {
+            continue;
+        };
         let sid = p.session_id.clone().unwrap_or_default();
         if !session_belongs_to(sessions, backend, &sid, session_id, directory).await {
             continue;
@@ -839,7 +871,7 @@ async fn approve_pending_inner(
         match backend
             .clone()
             .for_directory(directory)
-            .reply_permission(&sid, &p.request_id, "once")
+            .reply_permission(&sid, &p.request_id, option_id)
             .await
         {
             Ok(()) => {
@@ -1007,11 +1039,17 @@ async fn auto_accept_permission(
     p: &crate::backend::types::PermissionRequest,
     sid: &str,
 ) -> Prepared {
+    // `/autoaccept` answers an ordinary request through its own allow-once
+    // option id: a client whose ids differ from cola's legacy spelling still
+    // receives the choice the option list declared.
+    let Some(option_id) = p.allow_once_option_id() else {
+        return Prepared::NotHandled;
+    };
     match handles
         .backend
         .clone()
         .for_directory(dir)
-        .reply_permission(sid, &p.request_id, "once")
+        .reply_permission(sid, &p.request_id, option_id)
         .await
     {
         Ok(()) => {
@@ -1075,7 +1113,7 @@ fn permission_card(
             body: &body,
         },
         dir,
-        p.always_supported,
+        &p.options,
         p.decision,
         summary_digest,
     )
@@ -1649,7 +1687,7 @@ mod tests {
             patterns: vec!["/proj/src/main.rs".into()],
             metadata: Some(metadata),
             always: vec![],
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         }
     }
@@ -1839,7 +1877,7 @@ Index: /proj/src/main.rs
             patterns: vec![command.clone()],
             metadata: None,
             always: vec![],
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
         let rendered = describe_permission(&p);
@@ -1878,7 +1916,7 @@ Index: /proj/src/main.rs
             patterns: vec![command],
             metadata: None,
             always: vec![],
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
         let bare = rendered_permission_chars(&p);
@@ -1921,7 +1959,7 @@ Index: /proj/src/main.rs
             patterns: vec!["x".repeat(crate::backend::PERMISSION_TARGET_MAX_CHARS)],
             metadata: Some(serde_json::json!({ "cwd": "" })),
             always: vec![],
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
         assert_eq!(
@@ -1977,7 +2015,7 @@ Index: /proj/src/main.rs
                 "description": "w".repeat(200),
             })),
             always: vec![],
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
         assert!(
@@ -2028,7 +2066,7 @@ Index: /proj/src/main.rs
                 "files": [{ "file": paths[0], "patch": diff }]
             })),
             always: vec![],
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
         assert!(
@@ -2185,7 +2223,7 @@ Index: /proj/src/main.rs
             patterns: vec!["echo ok\n`rm -rf /`".into()],
             metadata: None,
             always: Vec::new(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
         let target = permission_target(&p);
@@ -2207,7 +2245,7 @@ Index: /proj/src/main.rs
             patterns: vec!["/tmp/opencode/permission-demo.env".into()],
             metadata: None,
             always: Vec::new(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
         assert_eq!(
@@ -2235,7 +2273,7 @@ Index: /proj/src/main.rs
                 patterns: vec![target.into()],
                 metadata: None,
                 always: Vec::new(),
-                always_supported: true,
+                options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
             };
             let details = describe_permission_details(&p);
@@ -2265,7 +2303,7 @@ Index: /proj/src/main.rs
                 patterns: vec![pattern.into()],
                 metadata: None,
                 always: Vec::new(),
-                always_supported: true,
+                options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
             };
             assert_eq!(permission_target(&p), expected);
@@ -2289,7 +2327,7 @@ Index: /proj/src/main.rs
                 patterns: vec![raw.into()],
                 metadata: None,
                 always: Vec::new(),
-                always_supported: true,
+                options: crate::backend::types::default_permission_options(true),
                 decision: Default::default(),
             };
             let details = describe_permission_details(&p);
@@ -2334,7 +2372,7 @@ Index: /proj/src/main.rs
             patterns: vec!["ls -la".into()],
             metadata: Some(serde_json::json!({ "command": "ls -la", "cwd": "/work" })),
             always: Vec::new(),
-            always_supported: true,
+            options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
         };
         let details = describe_permission_details(&p);

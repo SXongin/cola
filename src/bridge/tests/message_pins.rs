@@ -17,7 +17,7 @@ fn permission(request_id: &str, session_id: &str) -> crate::backend::types::Perm
         patterns: vec!["ls -la".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }
 }

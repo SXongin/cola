@@ -982,6 +982,20 @@ async fn permission_list_and_reply_round_trip_on_every_generation() {
             vec![fixture.resource],
             "{generation}: resources"
         );
+        let option_ids: Vec<&str> = permissions[0]
+            .options
+            .iter()
+            .map(|option| option.option_id.as_str())
+            .collect();
+        assert_eq!(
+            option_ids,
+            vec!["once", "always", "reject"],
+            "{generation}: the fixed once/always/reject projection"
+        );
+        assert!(
+            permissions[0].always_supported(),
+            "{generation}: the projection includes allow-always"
+        );
 
         backend
             .reply_permission(

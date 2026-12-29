@@ -8,7 +8,7 @@
 
 use serde_json::json;
 
-use crate::backend::types::PermissionDecision;
+use crate::backend::types::{PermissionDecision, PermissionOption, PermissionOptionKind};
 
 use super::element::CardElement;
 use super::sanitize::CardMarkdown;
@@ -33,7 +33,7 @@ pub(crate) fn permission_buttons(
     session_id: &str,
     request_id: &str,
     directory: &str,
-    always_supported: bool,
+    options: &[PermissionOption],
     decision: PermissionDecision,
     target_digest: Option<u64>,
 ) -> Vec<serde_json::Value> {
@@ -43,7 +43,11 @@ pub(crate) fn permission_buttons(
     // rebuilds the result body from what it already has (the verified pending
     // request, or the block's recorded target).
     let summary_digest = target_digest.map(target_digest_hex);
-    permission_control_elements(always_supported, decision, |reply, _decision, label, color| {
+    let reject_id = options
+        .iter()
+        .find(|option| !option.kind.is_allow())
+        .map(|option| option.option_id.clone());
+    permission_control_elements(options, decision, |reply, kind, label, color| {
         let mut value = json!({
             "action": "perm",
             "reply": reply,
@@ -53,6 +57,12 @@ pub(crate) fn permission_buttons(
             "perm_label": label,
             "perm_color": color,
         });
+        if let Some(kind) = kind {
+            value["option_kind"] = json!(kind.callback_key());
+        }
+        if let Some(reject_id) = &reject_id {
+            value["reject_option_id"] = json!(reject_id);
+        }
         if let Some(digest) = &summary_digest {
             // A summary surface proves itself again at the click: the marker
             // and the digest let the guard reject a request whose target
@@ -64,41 +74,65 @@ pub(crate) fn permission_buttons(
     })
 }
 
-/// The four permission controls in their shared order: Allow Once / Allow
-/// Always (only when the backend advertised a session-scoped grant) / Deny /
-/// Auto-Accept. `value` supplies each button's callback payload, so the
-/// ordinary card and the fallback card share every label, type and ordering
-/// decision and differ only in what a click means.
+/// The button type a Permission Option kind styles to. Allow once is the
+/// primary action, allow always the quieter persistent choice, and both reject
+/// kinds are dangerous.
+fn option_button_type(kind: PermissionOptionKind) -> &'static str {
+    match kind {
+        PermissionOptionKind::AllowOnce => "primary",
+        PermissionOptionKind::AllowAlways => "default",
+        PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways => "danger",
+    }
+}
+
+fn option_color(kind: PermissionOptionKind) -> &'static str {
+    if kind.is_allow() { "green" } else { "red" }
+}
+
+/// The completed label a clicked option shows on its result card. Legacy
+/// fixed option ids keep the established copy; a new client's option keeps the
+/// agent-supplied name, styled by kind.
+fn option_result_label(option: &PermissionOption) -> String {
+    match option.option_id.as_str() {
+        "once" => "✅ 已允许一次".to_string(),
+        "always" => "✅ 已始终允许".to_string(),
+        "reject" => "🚫 已拒绝".to_string(),
+        _ if option.kind.is_allow() => format!("✅ {}", option.name),
+        _ => format!("🚫 {}", option.name),
+    }
+}
+
+/// The permission controls in the request's option order, followed by the
+/// cola-side Auto-Accept toggle when `/autoaccept` may answer this request and
+/// the scope note when an allow-always option is offered. `value` supplies each
+/// button's callback payload, so the ordinary and fallback cards share every
+/// label, type and ordering decision and differ only in what a click means.
 fn permission_control_elements(
-    always_supported: bool,
+    options: &[PermissionOption],
     decision: PermissionDecision,
-    mut value: impl FnMut(&str, Option<&str>, &str, &str) -> serde_json::Value,
+    mut value: impl FnMut(&str, Option<PermissionOptionKind>, &str, &str) -> serde_json::Value,
 ) -> Vec<serde_json::Value> {
-    let (session_scope, auto_acceptable) = permission_control_plan(always_supported, decision);
+    let allow_always = options
+        .iter()
+        .any(|option| option.kind == PermissionOptionKind::AllowAlways);
     let mut elements = Vec::new();
-    elements.push(json!({
-        "tag": "button",
-        "text": { "tag": "plain_text", "content": "✅ 允许一次" },
-        "type": "primary",
-        "value": value("once", Some("once"), "✅ 已允许一次", "green"),
-    }));
-    if session_scope {
+    for option in options {
+        let kind = option.kind;
         elements.push(json!({
             "tag": "button",
-            "text": { "tag": "plain_text", "content": "🔁 始终允许" },
-            "type": "default",
-            "value": value("always", Some("always"), "✅ 已始终允许", "green"),
+            "text": { "tag": "plain_text", "content": option.name },
+            "type": option_button_type(kind),
+            "value": value(
+                &option.option_id,
+                Some(kind),
+                &option_result_label(option),
+                option_color(kind),
+            ),
         }));
     }
-    elements.push(json!({
-        "tag": "button",
-        "text": { "tag": "plain_text", "content": "🚫 拒绝" },
-        "type": "danger",
-        "value": value("reject", None, "🚫 已拒绝", "red"),
-    }));
     // A privileged approval is never `/autoaccept`'s decision, so offering the
     // toggle beside it would promise an approval it will not make.
-    if auto_acceptable {
+    if decision.auto_acceptable() {
         elements.push(json!({
             "tag": "button",
             "text": { "tag": "plain_text", "content": "⚡ 开启自动授权" },
@@ -109,7 +143,7 @@ fn permission_control_elements(
     // The scope note stays with the controls, AFTER the buttons: a PC card
     // folds below the summary, so the markdown above the button row is the
     // one-line target summary only.
-    if session_scope {
+    if allow_always {
         elements.push(json!({ "tag": "markdown", "content": ALWAYS_SCOPE_NOTE }));
     }
     elements
@@ -170,7 +204,7 @@ pub(crate) fn build_permission_card(
     request_id: &str,
     content: PermissionCardBody<'_>,
     directory: &str,
-    always_supported: bool,
+    options: &[PermissionOption],
     decision: PermissionDecision,
     target_digest: Option<u64>,
 ) -> serde_json::Value {
@@ -181,7 +215,7 @@ pub(crate) fn build_permission_card(
         session_id,
         request_id,
         directory,
-        always_supported,
+        options,
         decision,
         target_digest,
     ));
@@ -304,20 +338,24 @@ fn fallback_permission_buttons(
     session_id: &str,
     request_id: &str,
     directory: &str,
-    always_supported: bool,
+    options: &[PermissionOption],
     surface: PermissionDecision,
     target_digest: u64,
     loss: FallbackLoss,
 ) -> Vec<serde_json::Value> {
     let digest = target_digest_hex(target_digest);
-    permission_control_elements(always_supported, surface, |reply, decision, label, color| {
-        let first_step = matches!(reply, "once" | "always");
-        // The allow buttons are a first step, not a decision: the click opens
+    let always_supported = options
+        .iter()
+        .any(|option| option.kind == PermissionOptionKind::AllowAlways);
+    let options_json = serde_json::to_value(options).unwrap_or_else(|_| json!([]));
+    permission_control_elements(options, surface, |reply, kind, label, color| {
+        let first_step = kind.is_some_and(|kind| kind.is_allow());
+        // The allow options are a first step, not a decision: the click opens
         // the confirmation card and never reaches the backend.
         let callback_reply = if first_step { "confirm" } else { reply };
-        // Deny and Auto-Accept keep their ordinary wording; the three
-        // decisions that touch the unseen target name it.
-        let label = if first_step || reply == "reject" {
+        // Deny and Auto-Accept keep their ordinary wording; decisions that
+        // touch the unseen target name it.
+        let label = if first_step || kind.is_some_and(|kind| !kind.is_allow()) {
             format!("{label}（目标未完整展示）")
         } else {
             label.to_string()
@@ -335,9 +373,13 @@ fn fallback_permission_buttons(
             "target_digest": digest,
             "loss": loss.key(),
             "permission_decision": surface.callback_key(),
+            "permission_options": options_json.clone(),
         });
-        if let Some(decision) = decision {
-            value["decision"] = json!(decision);
+        if let Some(kind) = kind {
+            value["option_kind"] = json!(kind.callback_key());
+        }
+        if first_step {
+            value["decision"] = json!(reply);
         }
         value
     })
@@ -364,7 +406,7 @@ pub(crate) fn build_fallback_permission_card(
     request_id: &str,
     directory: &str,
     summary: &str,
-    always_supported: bool,
+    options: &[PermissionOption],
     decision: PermissionDecision,
     target_digest: u64,
     loss: FallbackLoss,
@@ -375,7 +417,7 @@ pub(crate) fn build_fallback_permission_card(
         session_id,
         request_id,
         directory,
-        always_supported,
+        options,
         decision,
         target_digest,
         loss,
@@ -396,33 +438,35 @@ pub(crate) fn build_fallback_permission_confirm_card(
     directory: &str,
     summary: &str,
     target_digest: u64,
-    decision: &str,
+    selected: &PermissionOption,
     surface: PermissionDecision,
-    always_supported: bool,
+    options: &[PermissionOption],
     loss: FallbackLoss,
 ) -> serde_json::Value {
     let (summary_line, detail) =
         permission_card_prompt_parts(summary, "确认批准将执行上面这个未能在卡片上完整显示的目标。");
     let digest = target_digest_hex(target_digest);
-    let perm_label = if decision == "always" {
-        "✅ 已始终允许（目标未完整展示）"
-    } else {
-        "✅ 已允许一次（目标未完整展示）"
-    };
+    let always_supported = options
+        .iter()
+        .any(|option| option.kind == PermissionOptionKind::AllowAlways);
+    let options_json = serde_json::to_value(options).unwrap_or_else(|_| json!([]));
+    let perm_label = format!("{}（目标未完整展示）", option_result_label(selected));
     let confirm = json!({
         "action": "perm",
-        "reply": decision,
+        "reply": selected.option_id,
         "session_id": session_id,
         "request_id": request_id,
         "directory": directory,
         "perm_label": perm_label,
-        "perm_color": "green",
+        "perm_color": option_color(selected.kind),
         "fallback": true,
         "risk_confirmed": true,
         "target_digest": digest,
         "always_supported": always_supported,
         "loss": loss.key(),
         "permission_decision": surface.callback_key(),
+        "option_kind": selected.kind.callback_key(),
+        "permission_options": options_json.clone(),
     });
     let cancel = json!({
         "action": "perm",
@@ -437,6 +481,7 @@ pub(crate) fn build_fallback_permission_confirm_card(
         "always_supported": always_supported,
         "loss": loss.key(),
         "permission_decision": surface.callback_key(),
+        "permission_options": options_json,
     });
     card_shell(FALLBACK_PERMISSION_CONFIRM_HEADER, "red", {
         let mut elements = vec![
@@ -499,20 +544,19 @@ fn permission_block_markdown_components(content: PermissionCardBody<'_>) -> usiz
     normal.max(folded)
 }
 
-/// The controls a permission surface offers: `(session_scope,
-/// auto_acceptable)`. [`permission_control_elements`] and
-/// [`permission_button_count`] read this ONE plan, so the render and its count
-/// cannot disagree.
-fn permission_control_plan(always_supported: bool, decision: PermissionDecision) -> (bool, bool) {
-    (always_supported, decision.auto_acceptable())
+/// Whether a request offers a session-scoped always allow: derived from its
+/// options, so the control count and the rendered note cannot disagree.
+fn options_offer_always(options: &[PermissionOption]) -> bool {
+    options
+        .iter()
+        .any(|option| option.kind == PermissionOptionKind::AllowAlways)
 }
 
-/// How many elements [`permission_buttons`] renders: `once`, `always` (only
-/// when advertised), `reject`, `autoaccept` (only when `/autoaccept` may
-/// answer this request), plus the scope note.
-pub(crate) fn permission_button_count(always_supported: bool, decision: PermissionDecision) -> usize {
-    let (session_scope, auto_acceptable) = permission_control_plan(always_supported, decision);
-    2 + 2 * usize::from(session_scope) + usize::from(auto_acceptable)
+/// How many elements [`permission_buttons`] renders: every Permission Option in
+/// request order, `autoaccept` (only when `/autoaccept` may answer this
+/// request), plus the scope note when an allow-always option is present.
+pub(crate) fn permission_button_count(options: &[PermissionOption], decision: PermissionDecision) -> usize {
+    options.len() + usize::from(decision.auto_acceptable()) + usize::from(options_offer_always(options))
 }
 
 /// How many body elements one permission block adds: its one-line summary
@@ -527,10 +571,10 @@ pub(crate) fn permission_button_count(always_supported: bool, decision: Permissi
 /// Feishu's limit.
 pub(crate) fn permission_block_components(
     content: PermissionCardBody<'_>,
-    always_supported: bool,
+    options: &[PermissionOption],
     decision: PermissionDecision,
 ) -> usize {
-    permission_block_markdown_components(content) + permission_button_count(always_supported, decision)
+    permission_block_markdown_components(content) + permission_button_count(options, decision)
 }
 
 /// The serialized-JSON size estimate of one permission block.
@@ -548,7 +592,7 @@ pub(crate) fn permission_block_components(
 /// underestimate itself past Feishu's limit.
 pub(crate) fn permission_block_estimate(
     content: PermissionCardBody<'_>,
-    always_supported: bool,
+    options: &[PermissionOption],
     decision: PermissionDecision,
     summary: bool,
     request_id: &str,
@@ -557,7 +601,7 @@ pub(crate) fn permission_block_estimate(
 ) -> usize {
     // A button's own labels, action, reply, colour and JSON punctuation. CJK
     // labels cost three bytes a character, which is why this is generous.
-    const BUTTON_OVERHEAD: usize = 360;
+    const BUTTON_OVERHEAD: usize = 420;
     // A summary block's buttons also carry the surface marker and the
     // hex digest. Charge them explicitly so a split estimate cannot drift
     // behind the rendered callback.
@@ -572,12 +616,27 @@ pub(crate) fn permission_block_estimate(
     let fenced = markdown_elements_bytes(&summary_text, true) + markdown_elements_bytes(content.body, true);
     let markdown = cleaned.max(fenced);
     let routing = json_escaped_len(request_id) + json_escaped_len(session_id) + json_escaped_len(directory);
-    let buttons = permission_button_count(always_supported, decision);
-    let note = if always_supported {
+    let buttons = permission_button_count(options, decision);
+    let reject_id = options
+        .iter()
+        .find(|option| !option.kind.is_allow())
+        .map(|option| option.option_id.as_str())
+        .unwrap_or("");
+    let option_slots: usize = options
+        .iter()
+        .map(|option| {
+            json_escaped_len(&option.name)
+                + json_escaped_len(&option.option_id)
+                + std::mem::size_of::<PermissionOptionKind>()
+                + 96
+        })
+        .sum::<usize>()
+        + buttons * json_escaped_len(reject_id);
+    let note = if options_offer_always(options) {
         let note = CardMarkdown::new().element(ALWAYS_SCOPE_NOTE);
         markdown_element_json_len(&note) + 60
     } else {
         0
     };
-    markdown + buttons * (routing + BUTTON_OVERHEAD + summary_keys) + note
+    markdown + buttons * (routing + BUTTON_OVERHEAD + summary_keys) + option_slots + note
 }

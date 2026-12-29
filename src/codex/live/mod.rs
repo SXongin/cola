@@ -483,7 +483,7 @@ async fn live_codex_tier1_scripted_transport() {
         "the approval names the command it gates: {permission_a:?}"
     );
     assert!(
-        permission_a.always_supported,
+        permission_a.always_supported(),
         "the 0.166 response schemas advertise the session decision"
     );
     assert_ne!(

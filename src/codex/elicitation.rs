@@ -703,7 +703,7 @@ mod tests {
         });
         let request = permission_from_mcp_tool_call(&e, &meta(&value));
         assert_eq!(request.permission.as_deref(), Some("mcp_tool_call"));
-        assert!(request.always_supported);
+        assert!(request.always_supported());
         assert_eq!(request.decision, PermissionDecision::Ordinary);
         let summary = request.patterns.join(" ");
         assert!(summary.contains("connector · write_record"), "{summary}");

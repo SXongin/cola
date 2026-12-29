@@ -332,7 +332,7 @@ async fn a_surfaced_permission_carries_its_session_chat_and_topic() {
         patterns: vec!["ls -la".into()],
         metadata: None,
         always: Vec::new(),
-        always_supported: true,
+        options: crate::backend::types::default_permission_options(true),
         decision: Default::default(),
     }]);
     let (app, _platform) = build_app(cfg, backend).await;
