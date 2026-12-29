@@ -1170,6 +1170,32 @@ pub fn is_legacy_permission_options(options: &[PermissionOption], always_support
     options == default_permission_options(always_supported).as_slice()
 }
 
+/// A stable fingerprint (16 hex characters) of the ordered Permission Option
+/// list — every option's id, name and kind in order. New card callbacks carry
+/// it so a click can prove the authoritative pending request still has the
+/// exact option list the card was rendered from before resolving an index,
+/// kind, or short inline id.
+pub fn permission_options_digest(options: &[PermissionOption]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update((options.len() as u64).to_be_bytes());
+    for option in options {
+        hasher.update((option.option_id.len() as u64).to_be_bytes());
+        hasher.update(option.option_id.as_bytes());
+        hasher.update((option.name.len() as u64).to_be_bytes());
+        hasher.update(option.name.as_bytes());
+        hasher.update([match option.kind {
+            PermissionOptionKind::AllowOnce => 0u8,
+            PermissionOptionKind::AllowAlways => 1,
+            PermissionOptionKind::RejectOnce => 2,
+            PermissionOptionKind::RejectAlways => 3,
+        }]);
+    }
+    let digest = hasher.finalize();
+    let value = u64::from_be_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"));
+    format!("{value:016x}")
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PermissionRequest {
     #[serde(rename = "id")]
@@ -1728,6 +1754,50 @@ mod tests {
             None,
             "an allow-only request never invents a reject id"
         );
+    }
+
+    #[test]
+    fn permission_options_digest_covers_ids_names_kinds_and_order() {
+        let base = vec![
+            PermissionOption {
+                option_id: "allow".into(),
+                name: "Allow".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "no".into(),
+                name: "No".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ];
+        let digest = permission_options_digest(&base);
+        assert_eq!(digest.len(), 16);
+        assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(digest, permission_options_digest(&base.clone()));
+
+        let mut changed_id = base.clone();
+        changed_id[1].option_id = "never".into();
+        assert_ne!(digest, permission_options_digest(&changed_id));
+
+        let mut changed_name = base.clone();
+        changed_name[0].name = "Allow once".into();
+        assert_ne!(digest, permission_options_digest(&changed_name));
+
+        let mut changed_kind = base.clone();
+        changed_kind[1].kind = PermissionOptionKind::RejectAlways;
+        assert_ne!(digest, permission_options_digest(&changed_kind));
+
+        let mut reordered = base.clone();
+        reordered.reverse();
+        assert_ne!(digest, permission_options_digest(&reordered));
+
+        let mut appended = base.clone();
+        appended.push(PermissionOption {
+            option_id: "extra".into(),
+            name: "Extra".into(),
+            kind: PermissionOptionKind::AllowAlways,
+        });
+        assert_ne!(digest, permission_options_digest(&appended));
     }
 
     #[test]
