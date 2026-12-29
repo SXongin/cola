@@ -1707,13 +1707,14 @@ mod tests {
     #[test]
     fn a_rebuilt_fallback_card_keeps_its_decision() {
         let explicit = serde_json::json!({ "permission_decision": "explicit" });
+        let options = crate::backend::types::default_permission_options(true);
         let card = fallback_card_from_callback(
             &explicit,
             "ses",
             "per",
             Some("/w"),
             "summary",
-            true,
+            &options,
             1,
             FallbackLoss::NotDelivered,
         );
@@ -1729,7 +1730,7 @@ mod tests {
             "per",
             Some("/w"),
             "summary",
-            true,
+            &options,
             1,
             FallbackLoss::NotDelivered,
         );

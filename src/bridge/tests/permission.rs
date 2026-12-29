@@ -6831,3 +6831,97 @@ async fn a_reject_always_option_click_keeps_refusal_receipt_and_toast() {
         "the permission block resolved"
     );
 }
+
+/// A fallback request with 25 long agent option names must not copy the whole
+/// option list into every callback: both the fallback and its confirmation
+/// card stay within the card budget, cancel restores the custom options from
+/// the pending request, and the chosen custom option id still reaches the
+/// reply.
+#[tokio::test]
+async fn a_large_custom_option_list_fallback_and_confirmation_stay_within_budget() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let options: Vec<PermissionOption> = (0..25)
+        .map(|index| PermissionOption {
+            option_id: format!("opt_{index:02}"),
+            name: format!("Option {index:02} {}", "x".repeat(90)),
+            kind: match index {
+                0 => PermissionOptionKind::AllowOnce,
+                1 => PermissionOptionKind::AllowAlways,
+                _ => PermissionOptionKind::RejectOnce,
+            },
+        })
+        .collect();
+    let mut request = long_permission("per_long", "ses_test", 5_000);
+    request.options = options.clone();
+    let (app, platform, replies, _dir) = fallback_app_for(request).await;
+    let (message_id, card) = fallback_surface(&app, &platform, "per_long").await;
+    let card_json = card.to_string();
+    assert!(
+        card_json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "fallback card is {} bytes, over the {} budget",
+        card_json.len(),
+        crate::feishu::card::MAX_CARD_JSON_CHARS
+    );
+    assert!(
+        !card_json.contains("permission_options"),
+        "the fallback card does not duplicate the option list in callbacks"
+    );
+
+    let once = button_with_label(&card, &options[0].name);
+    let confirmation = app
+        .host_action_on_message(once, &message_id)
+        .await
+        .expect("the first step returns the confirmation card")
+        .card
+        .expect("the confirmation card");
+    let confirmation_json = confirmation.to_string();
+    assert!(
+        confirmation_json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "confirmation card is {} bytes, over the {} budget",
+        confirmation_json.len(),
+        crate::feishu::card::MAX_CARD_JSON_CHARS
+    );
+    assert!(
+        !confirmation_json.contains("permission_options"),
+        "the confirmation card does not duplicate the option list"
+    );
+
+    // Cancel rebuilds the fallback from the pending request, keeping the
+    // custom option labels and ids instead of degrading to legacy controls.
+    let cancel = button_with_label(&confirmation, "取消");
+    let restored = app
+        .host_action_on_message(cancel, &message_id)
+        .await
+        .expect("cancel returns to the fallback card")
+        .card
+        .expect("the restored fallback card");
+    let restored_json = restored.to_string();
+    assert!(
+        restored_json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "restored fallback card is {} bytes, over the {} budget",
+        restored_json.len(),
+        crate::feishu::card::MAX_CARD_JSON_CHARS
+    );
+    assert!(
+        restored_json.contains(&options[24].name),
+        "the restored fallback card keeps the custom option label: {restored_json}"
+    );
+
+    let once = button_with_label(&restored, &options[0].name);
+    let confirmation = app
+        .host_action_on_message(once, &message_id)
+        .await
+        .expect("the restored card's first step")
+        .card
+        .expect("the confirmation card again");
+    let confirm = button_with_label(&confirmation, "✅ 确认批准");
+    app.host_action_on_message(confirm, &message_id)
+        .await
+        .expect("the confirmation returns a result");
+    assert_eq!(
+        replies.lock().await.as_slice(),
+        &[("per_long".to_string(), "opt_00".to_string())],
+        "the chosen custom option id reaches the backend after cancel and confirm"
+    );
+}

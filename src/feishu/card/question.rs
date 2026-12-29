@@ -1672,6 +1672,16 @@ mod tests {
         crate::backend::types::default_permission_options(always)
     }
 
+    fn button_with_label(card: &serde_json::Value, label: &str) -> serde_json::Value {
+        card["body"]["elements"]
+            .as_array()
+            .expect("body elements")
+            .iter()
+            .find(|element| element["tag"] == "button" && element["text"]["content"].as_str() == Some(label))
+            .unwrap_or_else(|| panic!("button `{label}` missing from card: {card}"))["value"]
+            .clone()
+    }
+
     /// #1094's gate finding: the fallback confirmation's Cancel must carry the
     /// surface decision, or its rebuild treats an Explicit request as Ordinary
     /// and re-offers Auto-Accept.
@@ -1685,7 +1695,7 @@ mod tests {
             1,
             &permission_options(true)[0],
             PermissionDecision::Explicit,
-            &permission_options(true),
+            true,
             FallbackLoss::NotDelivered,
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
@@ -3547,7 +3557,7 @@ mod tests {
             42,
             &permission_options(true)[0],
             PermissionDecision::Explicit,
-            &permission_options(true),
+            true,
             FallbackLoss::NotDelivered,
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
@@ -3582,7 +3592,7 @@ mod tests {
             42,
             &permission_options(true)[0],
             PermissionDecision::Explicit,
-            &permission_options(true),
+            true,
             FallbackLoss::NotDelivered,
         );
         let elements = card["body"]["elements"].as_array().expect("body elements");
@@ -5275,5 +5285,94 @@ mod tests {
             "a reject-kind option does not borrow the allow-always copy: {label}"
         );
         assert_eq!(reject["value"]["perm_color"], "red");
+    }
+
+    fn large_permission_options() -> Vec<PermissionOption> {
+        use crate::backend::types::PermissionOptionKind;
+        (0..25)
+            .map(|index| PermissionOption {
+                option_id: format!("opt_{index:02}"),
+                name: format!("Option {index:02} {}", "x".repeat(90)),
+                kind: match index {
+                    0 => PermissionOptionKind::AllowOnce,
+                    1 => PermissionOptionKind::AllowAlways,
+                    _ => PermissionOptionKind::RejectOnce,
+                },
+            })
+            .collect()
+    }
+
+    /// A fallback card with many long agent options keeps every callback
+    /// minimal (no duplicated option list), so the rendered JSON stays inside
+    /// the card budget and the selected option id still reaches the reply.
+    #[test]
+    fn a_large_option_list_fallback_card_stays_within_budget() {
+        let options = large_permission_options();
+        let summary = "⚡ **执行 Shell 命令** `echo long`\n**目标长度**: 5000 字符\n**完整内容**: 未能送达。\n**风险**: 完整目标未能送达。";
+        let card = build_fallback_permission_card(
+            "ses",
+            "per_long",
+            "/proj",
+            summary,
+            &options,
+            PermissionDecision::Ordinary,
+            42,
+            FallbackLoss::NotDelivered,
+        );
+        let json = card.to_string();
+        assert!(
+            json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+            "fallback card is {} bytes, over the {} budget",
+            json.len(),
+            crate::feishu::card::MAX_CARD_JSON_CHARS
+        );
+        assert!(
+            !json.contains("permission_options"),
+            "the fallback card does not copy the whole option list into callbacks"
+        );
+        let first = button_with_label(&card, &options[0].name);
+        assert_eq!(first["reply"], "confirm");
+        assert_eq!(first["decision"], options[0].option_id);
+        assert_eq!(first["perm_control"], "confirm");
+        assert_eq!(first["option_name"], options[0].name);
+        let last = button_with_label(&card, &options[24].name);
+        assert_eq!(last["option_id"], options[24].option_id);
+    }
+
+    /// The confirmation card carries only the selected option/control data and
+    /// stays inside the card budget even when the request had a large option
+    /// list.
+    #[test]
+    fn a_large_option_list_fallback_confirm_card_stays_within_budget() {
+        let options = large_permission_options();
+        let summary = "⚡ **执行 Shell 命令** `echo long`\n**目标长度**: 5000 字符\n**完整内容**: 未能送达。\n**风险**: 完整目标未能送达。";
+        let card = build_fallback_permission_confirm_card(
+            "ses",
+            "per_long",
+            "/proj",
+            summary,
+            42,
+            &options[0],
+            PermissionDecision::Ordinary,
+            true,
+            FallbackLoss::NotDelivered,
+        );
+        let json = card.to_string();
+        assert!(
+            json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+            "confirmation card is {} bytes, over the {} budget",
+            json.len(),
+            crate::feishu::card::MAX_CARD_JSON_CHARS
+        );
+        assert!(
+            !json.contains("permission_options"),
+            "the confirmation card does not duplicate the option list"
+        );
+        let confirm = button_with_label(&card, "✅ 确认批准");
+        assert_eq!(confirm["reply"], "opt_00");
+        assert_eq!(confirm["option_id"], "opt_00");
+        assert_eq!(confirm["option_kind"], "allow_once");
+        let cancel = button_with_label(&card, "取消");
+        assert_eq!(cancel["perm_control"], "cancel_confirm");
     }
 }
