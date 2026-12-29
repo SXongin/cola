@@ -9,6 +9,8 @@ use std::time::Duration;
 use serde_json::json;
 
 mod agent;
+mod bridge;
+mod session;
 
 use super::client::AcpClient;
 use crate::backend::{AttachOutcome, EnsureAttached, RestartOutcome, RestartPlan, ServerLifecycle};
