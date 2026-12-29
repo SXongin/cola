@@ -14,6 +14,12 @@
 > slices add each capability with its handler; decision 4's full list remains
 > the final state.
 
+> **Amended (2026-12-29, #1590)**: session restore across ACP process or cola
+> restart is staged for #1591 — #1590 fails a lost generation visibly and never
+> pretends a mapped Session survived; #1591 adds `session/resume` when
+> advertised, else `session/load`, else the typed lost-session failure with the
+> `/new` remedy.
+
 ## Context
 
 ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:
@@ -197,3 +203,18 @@ and `terminal`; #1593 adds `plan` and `session.compaction`; #1596 adds
 `elicitation` (`form` and `url`); #1597 adds `session.configOptions.boolean`;
 #1598 adds agent-method authentication (`auth.terminal` stays unadvertised);
 #1600 adds `subagents`. The final spec state remains the full list in decision 4.
+
+
+## Update (2026-12-29, ticket #1590): session restore is staged
+
+Decision 3's recovery path (`session/resume` when advertised, else
+`session/load`, else the plain lost-session message) is staged per ticket rather
+than withheld: a mapped Session must never be reported as survived by a false
+success. #1590 adds `session/new` and text Turns on the shared agent process;
+after an ACP process respawn a Session from the old generation fails visibly as
+lost, and a Session unknown to a restarted cola process reads as
+`SessionNotFound` rather than an empty idle transcript. #1591 owns the Session
+surfaces and restore path: `session/list`, `session/set_title`,
+`session/delete`, `session/close`, `session/resume`/`session/load` reattach, and
+the typed lost-session failure with the `/new` remedy. The final state of
+decision 3 remains the full restore list.

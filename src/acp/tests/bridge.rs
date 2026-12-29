@@ -17,7 +17,7 @@ use crate::bridge::tests::drain::{wait_for_card_header, wait_for_card_text};
 use crate::feishu::card::CardState;
 use crate::state::StateLayout;
 
-use super::agent::FakeAcpAgent;
+use super::agent::{FakeAcpAgent, config_with_args, update};
 
 struct AcpBridgeFixture {
     fake: FakeAcpAgent,
@@ -25,15 +25,6 @@ struct AcpBridgeFixture {
     app: Arc<App>,
     platform: Arc<RecordingPlatform>,
     session_id: String,
-}
-
-fn update(value: serde_json::Value) -> String {
-    value.to_string()
-}
-
-fn config_with_args(fake: &FakeAcpAgent, args: &[String]) -> crate::config::AcpConfig {
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    fake.config(&refs)
 }
 
 async fn acp_bridge_app(args: &[String]) -> AcpBridgeFixture {

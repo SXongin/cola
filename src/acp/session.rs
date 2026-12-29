@@ -104,8 +104,17 @@ impl AcpSessionStore {
         );
     }
 
+    pub(crate) fn contains(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .expect("acp sessions")
+            .contains_key(session_id)
+    }
+
     /// Check that a Session exists on the live process and has no Turn running
     /// before a prompt records its authorship or mutates the transcript.
+    /// Restore after process/cola restart is staged for #1591 (ADR-0147 Update
+    /// 2026-12-29, ticket #1590); a lost generation fails visibly here.
     pub(crate) fn check_prompt(&self, session_id: &str, generation: u64) -> BridgeResult<()> {
         let sessions = self.sessions.lock().expect("acp sessions");
         let session = sessions

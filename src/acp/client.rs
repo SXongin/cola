@@ -1,9 +1,11 @@
 //! The ACP Agent Client: one lazily spawned, initialized ACP v1 agent process
 //! shared by the client's Sessions (ADR-0147).
 //!
-//! This slice owns the process lifecycle, the `initialize` negotiation and the
-//! diagnostics/restart surface. Prompt Turns and session surfaces are later
-//! slices; the backend core answers their absent shapes until those land.
+//! This slice owns the process lifecycle, the `initialize` negotiation,
+//! diagnostics/restart, `session/new` and text Turn streaming. Session
+//! surfaces and restore after an ACP process or cola restart are staged for
+//! #1591 (ADR-0147 Update 2026-12-29, ticket #1590); this slice fails a lost
+//! session visibly instead of pretending it survived.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -759,6 +761,12 @@ impl Backend for AcpClient {
         if !skills.is_empty() {
             return Err(unsupported("ACP prompt skills are not available yet"));
         }
+        if !self.sessions.contains(session_id) {
+            // Staged restore (ADR-0147 Update 2026-12-29, ticket #1590):
+            // #1591 owns resume/load; #1590 must fail visibly, never report an
+            // unknown mapped Session as an empty success.
+            return Err(BridgeError::SessionNotFound(session_id.to_string()));
+        }
         let (process, generation) = self.attached_for_operation().await?;
         let chosen_id = message_id
             .map(str::to_string)
@@ -845,10 +853,9 @@ impl Backend for AcpClient {
     }
 
     async fn transcript(&self, session_id: &str) -> BridgeResult<SessionTranscript> {
-        Ok(self
-            .sessions
+        self.sessions
             .transcript(session_id)
-            .unwrap_or_else(|| SessionTranscript::new(Vec::new())))
+            .ok_or_else(|| BridgeError::SessionNotFound(session_id.to_string()))
     }
 
     async fn session_diff(
@@ -866,9 +873,9 @@ impl Backend for AcpClient {
         session_id: &str,
         _directory: Option<&str>,
     ) -> BridgeResult<Option<SessionStatus>> {
-        Ok(Some(
-            self.sessions.status(session_id).unwrap_or(SessionStatus::Idle),
-        ))
+        Ok(Some(self.sessions.status(session_id).ok_or_else(|| {
+            BridgeError::SessionNotFound(session_id.to_string())
+        })?))
     }
 
     async fn session_capabilities(
