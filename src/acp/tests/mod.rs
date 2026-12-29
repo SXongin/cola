@@ -128,6 +128,77 @@ async fn agent_stderr_is_captured_to_cola_log() {
 }
 
 #[tokio::test]
+async fn near_limit_stdout_frame_parses_within_the_limit() {
+    let fake = FakeAcpAgent::new();
+    let frame_bytes = super::transport::MAX_FRAME_BYTES.to_string();
+    let client = AcpClient::new(fake.config(&["--initialize-frame-bytes", &frame_bytes]));
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), ensure(&client, true, false))
+        .await
+        .expect("a maximum-size frame must not hang");
+    assert_eq!(outcome, AttachOutcome::Attached);
+    let report = client.client_report().await.expect("report");
+    assert_eq!(report.version.as_deref(), Some("1.2.3"));
+}
+
+#[tokio::test]
+async fn oversized_newline_free_stdout_frame_fails_naming_command_and_limit() {
+    let fake = FakeAcpAgent::new();
+    let frame_bytes = (super::transport::MAX_FRAME_BYTES * 2).to_string();
+    let settings = fake.config(&["--stdout-line-bytes", &frame_bytes]);
+    let client = AcpClient::new(settings.clone());
+
+    let error = tokio::time::timeout(Duration::from_secs(10), async {
+        client
+            .ensure_attached(EnsureAttached {
+                allow_spawn: true,
+                heal_when_busy: false,
+                busy: &never_busy(),
+                boot: false,
+            })
+            .await
+    })
+    .await
+    .expect("an oversized stdout frame must fail promptly")
+    .expect_err("an oversized stdout frame must fail");
+    let message = error.to_string();
+    assert!(message.contains(&settings.command), "{message}");
+    assert!(
+        message.contains(&format!("{}-byte limit", super::transport::MAX_FRAME_BYTES)),
+        "{message}"
+    );
+
+    let pid = fake.starts()[0]["pid"].as_u64().expect("pid") as i32;
+    wait_pid_gone(pid).await;
+}
+
+#[tokio::test]
+async fn oversized_newline_free_stderr_line_is_truncated_and_drained() {
+    let fake = FakeAcpAgent::new();
+    let line_bytes = (super::transport::MAX_FRAME_BYTES * 2).to_string();
+    let settings = fake.config(&["--stderr-line-bytes", &line_bytes]);
+    let client = AcpClient::new(settings.clone());
+
+    let (outcome, logs) = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::bridge::test_support::capture_logs_until(
+            async { ensure(&client, true, false).await },
+            "truncated at",
+        ),
+    )
+    .await
+    .expect("a huge stderr line must not hang");
+    assert_eq!(outcome, AttachOutcome::Attached);
+    assert!(logs.contains(&settings.command), "{logs}");
+    assert!(logs.contains("truncated at"), "{logs}");
+    let longest = logs.lines().map(str::len).max().unwrap_or(0);
+    assert!(
+        longest <= super::transport::MAX_STDERR_LINE_BYTES + 1024,
+        "stderr logging must stay bounded: longest line {longest}"
+    );
+}
+
+#[tokio::test]
 async fn version_mismatch_fails_naming_command_and_version() {
     let fake = FakeAcpAgent::new();
     let config = fake.config(&["--protocol-version", "2"]);

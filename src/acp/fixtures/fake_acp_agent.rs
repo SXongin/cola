@@ -13,6 +13,9 @@ fn main() {
     let mut fail_initialize = None;
     let mut die_on_method = None;
     let mut stderr_text = None;
+    let mut stderr_line_bytes: Option<usize> = None;
+    let mut stdout_line_bytes: Option<usize> = None;
+    let mut initialize_frame_bytes: Option<usize> = None;
     let mut exit_before_initialize = false;
     let mut initialize_delay_ms = 0u64;
     let mut ignore_stdin_eof = false;
@@ -29,6 +32,15 @@ fn main() {
             "--fail-initialize" => fail_initialize = arguments.next(),
             "--die-on-method" => die_on_method = arguments.next(),
             "--stderr" => stderr_text = arguments.next(),
+            "--stderr-line-bytes" => {
+                stderr_line_bytes = arguments.next().and_then(|value| value.parse().ok());
+            }
+            "--stdout-line-bytes" => {
+                stdout_line_bytes = arguments.next().and_then(|value| value.parse().ok());
+            }
+            "--initialize-frame-bytes" => {
+                initialize_frame_bytes = arguments.next().and_then(|value| value.parse().ok());
+            }
             "--exit-before-initialize" => exit_before_initialize = true,
             "--initialize-delay-ms" => {
                 initialize_delay_ms = arguments.next().and_then(|value| value.parse().ok()).unwrap_or(0);
@@ -40,6 +52,20 @@ fn main() {
     if let Some(text) = stderr_text {
         eprintln!("{text}");
         let _ = io::stderr().flush();
+    }
+    if let Some(bytes) = stderr_line_bytes {
+        let mut stderr = io::stderr();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut remaining = bytes;
+        while remaining > 0 {
+            let take = remaining.min(chunk.len());
+            if stderr.write_all(&chunk[..take]).is_err() {
+                break;
+            }
+            remaining -= take;
+        }
+        let _ = stderr.write_all(b"\n");
+        let _ = stderr.flush();
     }
     let marker = std::env::var("COLA_FAKE_AGENT_MARKER").ok();
     let marker_json = match marker {
@@ -72,6 +98,21 @@ fn main() {
         let Some(id) = id_token(line) else {
             continue;
         };
+        if let Some(bytes) = stdout_line_bytes {
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut remaining = bytes;
+            while remaining > 0 {
+                let take = remaining.min(chunk.len());
+                if stdout.write_all(&chunk[..take]).is_err() {
+                    break;
+                }
+                remaining -= take;
+            }
+            let _ = stdout.flush();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
         let response = if method == "initialize" {
             if initialize_delay_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(initialize_delay_ms));
@@ -81,11 +122,20 @@ fn main() {
                     "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"{}\"}}}}",
                     escape(message)
                 ),
-                None => format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":{protocol_version},\"agentCapabilities\":{{\"loadSession\":false,\"promptCapabilities\":{{\"image\":false}},\"mcpCapabilities\":{{\"http\":false,\"sse\":false}},\"sessionCapabilities\":{{}}}},\"agentInfo\":{{\"name\":\"{}\",\"version\":\"{}\"}},\"authMethods\":[]}}}}",
-                    escape(&agent_name),
-                    escape(&agent_version)
-                ),
+                None => {
+                    let render = |pad: &str| {
+                        format!(
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":{protocol_version},\"agentCapabilities\":{{\"loadSession\":false,\"promptCapabilities\":{{\"image\":false}},\"mcpCapabilities\":{{\"http\":false,\"sse\":false}},\"sessionCapabilities\":{{}}}},\"agentInfo\":{{\"name\":\"{}\",\"version\":\"{}\"}},\"authMethods\":[],\"pad\":\"{pad}\"}}}}",
+                            escape(&agent_name),
+                            escape(&agent_version)
+                        )
+                    };
+                    let base = render("");
+                    match initialize_frame_bytes {
+                        Some(target) if target >= base.len() => render(&"x".repeat(target - base.len())),
+                        _ => base,
+                    }
+                }
             }
         } else {
             format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}")
