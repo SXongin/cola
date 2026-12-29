@@ -180,6 +180,9 @@ pub(crate) const REASONING_ELEMENT: SurfaceBudget = SurfaceBudget::chars(800);
 /// guarding the card against a title that did not pass through that cap.
 pub(crate) const CARD_TITLE: SurfaceBudget = SurfaceBudget::chars(100);
 
+/// A Permission Option's display name (80 chars keeps a 12-option page in budget).
+pub(crate) const PERMISSION_OPTION_NAME: SurfaceBudget = SurfaceBudget::chars(80);
+
 /// The whole-card fenced fallback's plain chunk: the caller fences each chunk
 /// itself, so the split is fence-blind.
 pub(crate) const PLAIN_ELEMENT: SurfaceBudget = SurfaceBudget::plain(3_000);

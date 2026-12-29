@@ -6869,7 +6869,7 @@ async fn a_large_custom_option_list_fallback_and_confirmation_stay_within_budget
         "the fallback card does not duplicate the option list in callbacks"
     );
 
-    let once = button_with_label(&card, &options[0].name);
+    let once = button_with_label(&card, &clipped_option_name(&options[0].name));
     let confirmation = app
         .host_action_on_message(once, &message_id)
         .await
@@ -6905,11 +6905,11 @@ async fn a_large_custom_option_list_fallback_and_confirmation_stay_within_budget
         crate::feishu::card::MAX_CARD_JSON_CHARS
     );
     assert!(
-        restored_json.contains(&options[0].name),
+        restored_json.contains(&clipped_option_name(&options[0].name)),
         "the restored fallback card keeps the custom option label: {restored_json}"
     );
 
-    let once = button_with_label(&restored, &options[0].name);
+    let once = button_with_label(&restored, &clipped_option_name(&options[0].name));
     let confirmation = app
         .host_action_on_message(once, &message_id)
         .await
@@ -7036,6 +7036,18 @@ fn many_custom_permission_options() -> Vec<crate::backend::types::PermissionOpti
         .collect()
 }
 
+fn clipped_option_name(name: &str) -> String {
+    crate::feishu::card::clip::clip(name).cut(crate::feishu::card::budget::PERMISSION_OPTION_NAME)
+}
+
+fn button_with_callback(card: &serde_json::Value, key: &str, value: &str) -> serde_json::Value {
+    crate::bridge::test_support::card_buttons(card)
+        .into_iter()
+        .find(|button| button["value"][key] == value)
+        .unwrap_or_else(|| panic!("button with {key}={value} missing from card: {card}"))["value"]
+        .clone()
+}
+
 fn assert_permission_card_budget(card: &serde_json::Value) {
     let json_len = card.to_string().len();
     assert!(
@@ -7119,7 +7131,7 @@ async fn a_200_option_ordinary_card_pages_to_the_last_option_and_replies_its_id(
         card.to_string().contains("选项 193–200 / 200"),
         "the last page indicator names the range: {card}"
     );
-    let last = button_with_label(&card, &options[199].name);
+    let last = button_with_label(&card, &clipped_option_name(&options[199].name));
     assert_eq!(last["option_id"], "opt_199");
     app.host_action_on_message(last, &message_id)
         .await
@@ -7180,10 +7192,10 @@ async fn a_200_option_inline_permission_pages_within_budget_and_replies_its_id()
     }
     assert_permission_card_budget(&card);
     assert!(
-        card_text(&card).contains(&options[199].name),
+        card_text(&card).contains(&clipped_option_name(&options[199].name)),
         "the last page renders the last option: {card}"
     );
-    let last = button_with_label(&card, &options[199].name);
+    let last = button_with_label(&card, &clipped_option_name(&options[199].name));
     let result = app
         .host_action(last)
         .await
@@ -7229,7 +7241,7 @@ async fn a_200_option_fallback_card_pages_within_budget_and_replies_last_option(
         assert!(replies.lock().await.is_empty(), "a page control never replies");
     }
     assert_permission_card_budget(&card);
-    let last = button_with_label(&card, &options[199].name);
+    let last = button_with_label(&card, &clipped_option_name(&options[199].name));
     assert_eq!(last["option_id"], "opt_199");
     app.host_action_on_message(last, &message_id)
         .await
@@ -7595,4 +7607,143 @@ async fn an_allow_only_blocked_proof_refuses_through_the_cancel_seam() {
         Some("已拒绝：没有匹配的完整内容"),
         "the result still names the missing companion proof"
     );
+}
+
+/// A 13,000-character option name is clipped on ordinary and inline cards
+/// (including a long CJK name), stays within the card budget, and the exact
+/// option id still replies.
+#[tokio::test]
+async fn a_very_long_option_name_is_clipped_on_ordinary_and_inline_cards() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    for (inline, name) in [(false, "a".repeat(13_000)), (true, "长".repeat(13_000))] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(&dir.path().join("sessions.json"));
+        let request_id = if inline {
+            "per_long_inline"
+        } else {
+            "per_long_ordinary"
+        };
+        let mut backend = MockBackend::new(realistic_parts());
+        backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+            request_id: request_id.into(),
+            session_id: Some("ses_test".into()),
+            permission: Some("bash".into()),
+            patterns: vec!["ls".into()],
+            metadata: None,
+            always: Vec::new(),
+            options: vec![PermissionOption {
+                option_id: "opt_long_allow".into(),
+                name: name.clone(),
+                kind: PermissionOptionKind::AllowOnce,
+            }],
+            decision: Default::default(),
+        }]);
+        let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+        let (app, platform) = build_app(cfg, backend).await;
+        if inline {
+            seed_live_card(&app, "ses_test", "om_live").await;
+        } else {
+            seed_session(&app, "ses_test", "/work").await;
+        }
+        let mut seen = std::collections::HashSet::new();
+        app.permission.sweep(&app.flow_handles(), &mut seen).await;
+        let (card, message_id) = if inline {
+            (
+                Turn::rendered_card(&app.cards_handle(), "ses_test")
+                    .await
+                    .expect("the inline card renders"),
+                None,
+            )
+        } else {
+            (
+                platform
+                    .sent_cards()
+                    .await
+                    .into_iter()
+                    .next()
+                    .expect("the standalone card"),
+                Some(
+                    app.permission
+                        .sent_cards
+                        .lock()
+                        .await
+                        .get(request_id)
+                        .expect("standalone card recorded")
+                        .message_id
+                        .clone(),
+                ),
+            )
+        };
+        assert_permission_card_budget(&card);
+        let json = card.to_string();
+        assert!(!json.contains(&name), "the raw long name never reaches the card");
+        assert!(json.contains('…'), "the clipped label carries the marker");
+        let button = button_with_callback(&card, "option_id", "opt_long_allow");
+        assert!(button["perm_label"].as_str().unwrap().contains('…'));
+        if inline {
+            app.host_action(button)
+                .await
+                .expect("the inline option click returns an ack");
+        } else {
+            app.host_action_on_message(button, message_id.as_deref().unwrap())
+                .await
+                .expect("the standalone option click returns a result");
+        }
+        assert_eq!(
+            replies.lock().await.as_slice(),
+            &[(request_id.to_string(), "opt_long_allow".to_string())],
+            "the exact option id still replies"
+        );
+    }
+}
+
+/// A very long option name is clipped on the fallback card and its
+/// confirmation card, and confirming still replies the exact option id.
+#[tokio::test]
+async fn a_very_long_option_name_is_clipped_on_fallback_and_confirmation_cards() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    for name in ["a".repeat(13_000), "长".repeat(13_000)] {
+        let mut request = long_permission("per_long", "ses_test", 5_000);
+        request.options = vec![PermissionOption {
+            option_id: "opt_long_allow".into(),
+            name: name.clone(),
+            kind: PermissionOptionKind::AllowOnce,
+        }];
+        let (app, platform, replies, _dir) = fallback_app_for(request).await;
+        let (message_id, card) = fallback_surface(&app, &platform, "per_long").await;
+        assert_permission_card_budget(&card);
+        let json = card.to_string();
+        assert!(!json.contains(&name), "fallback card never carries the raw name");
+        assert!(json.contains('…'), "fallback label carries the marker");
+        let first = button_with_callback(&card, "decision", "opt_long_allow");
+        assert!(first["option_name"].as_str().unwrap().contains('…'));
+        let confirmation = app
+            .host_action_on_message(first, &message_id)
+            .await
+            .expect("the first step returns confirmation")
+            .card
+            .expect("the confirmation card");
+        assert_permission_card_budget(&confirmation);
+        let confirm_json = confirmation.to_string();
+        assert!(
+            !confirm_json.contains(&name),
+            "confirmation card never carries the raw name"
+        );
+        assert!(
+            confirm_json.contains('…'),
+            "confirmation label carries the marker"
+        );
+        let confirm = button_with_label(&confirmation, "✅ 确认批准");
+        assert_eq!(confirm["reply"], "opt_long_allow");
+        app.host_action_on_message(confirm, &message_id)
+            .await
+            .expect("the confirmation returns a result");
+        assert_eq!(
+            replies.lock().await.as_slice(),
+            &[("per_long".to_string(), "opt_long_allow".to_string())],
+            "the exact option id still replies after confirmation"
+        );
+    }
 }
