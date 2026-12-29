@@ -88,9 +88,31 @@ impl AcpProcess {
                 ),
             }
         })?;
-        let mut command = Command::new(program);
+        let invocation =
+            super::client::process_invocation(&program, settings).map_err(|detail| AcpError::Spawn {
+                command: command_line.clone(),
+                detail,
+            })?;
+        let mut command = match invocation {
+            super::client::ProcessInvocation::Direct { program, args } => {
+                let mut command = Command::new(program);
+                command.args(args);
+                command
+            }
+            super::client::ProcessInvocation::WindowsBatch(invocation) => {
+                let mut command = Command::new(&invocation.program);
+                command.args(&invocation.flags);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.raw_arg(std::ffi::OsStr::new(&invocation.command_line));
+                }
+                #[cfg(not(windows))]
+                let _ = &invocation.command_line;
+                command
+            }
+        };
         command
-            .args(&settings.args)
             .envs(&settings.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

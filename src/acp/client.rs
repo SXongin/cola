@@ -378,6 +378,126 @@ fn executable_in_dir(directory: &Path, command: &str, pathext: Option<&OsStr>) -
     None
 }
 
+/// One resolved launch invocation: a direct executable or a Windows batch
+/// script wrapped through the command interpreter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProcessInvocation {
+    Direct { program: PathBuf, args: Vec<String> },
+    WindowsBatch(WindowsBatchInvocation),
+}
+
+/// The Windows `cmd.exe` invocation for one `.cmd`/`.bat` agent script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsBatchInvocation {
+    pub(crate) program: OsString,
+    pub(crate) flags: Vec<&'static str>,
+    pub(crate) command_line: String,
+}
+
+pub(crate) fn process_invocation(
+    resolved: &Path,
+    settings: &AcpConfig,
+) -> std::result::Result<ProcessInvocation, String> {
+    if cfg!(windows) && is_windows_batch_script(resolved) {
+        return batch_invocation(resolved, &settings.args, &settings.env)
+            .map(ProcessInvocation::WindowsBatch);
+    }
+    Ok(ProcessInvocation::Direct {
+        program: resolved.to_path_buf(),
+        args: settings.args.clone(),
+    })
+}
+
+fn is_windows_batch_script(path: &Path) -> bool {
+    path.extension().and_then(OsStr::to_str).is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    })
+}
+
+/// Build the `cmd.exe` invocation for a batch script. The command line mirrors
+/// Rust std's batch-file escaping: an outer quote around the script plus each
+/// argument, `%` neutralized with the `%cd:~,%` no-op, and embedded quotes
+/// doubled behind their backslash run.
+pub(crate) fn batch_invocation(
+    script: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> std::result::Result<WindowsBatchInvocation, String> {
+    let script = script.to_string_lossy();
+    if script.contains('"') || script.ends_with('\\') {
+        return Err("a Windows batch script path may not contain `\"` or end with `\\`".to_string());
+    }
+    let mut command_line = String::from("\"\"");
+    command_line.push_str(&script);
+    command_line.push('"');
+    for arg in args {
+        if arg.contains(['\r', '\n', '\0']) {
+            return Err("a Windows batch argument may not contain CR, LF or NUL".to_string());
+        }
+        command_line.push(' ');
+        append_bat_arg(&mut command_line, arg);
+    }
+    command_line.push('"');
+    Ok(WindowsBatchInvocation {
+        program: batch_interpreter(env),
+        flags: vec!["/e:ON", "/v:OFF", "/d", "/c"],
+        command_line,
+    })
+}
+
+fn batch_interpreter(env: &BTreeMap<String, String>) -> OsString {
+    let Some(raw) = effective_env(env, "COMSPEC") else {
+        return OsString::from("cmd.exe");
+    };
+    let text = raw.to_string_lossy();
+    let trimmed = text.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    if unquoted.is_empty() {
+        OsString::from("cmd.exe")
+    } else {
+        OsString::from(unquoted)
+    }
+}
+
+fn append_bat_arg(out: &mut String, arg: &str) {
+    let mut quote = arg.is_empty() || arg.ends_with('\\');
+    const UNQUOTED: &str = r"#$*+-./:?@\_";
+    for ch in arg.chars() {
+        if (ch.is_ascii() && !(ch.is_ascii_alphanumeric() || UNQUOTED.contains(ch))) || ch.is_control() {
+            quote = true;
+        }
+    }
+    if quote {
+        out.push('"');
+    }
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else {
+            if ch == '"' {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push('"');
+            } else if ch == '%' || ch == '\r' {
+                out.push_str("%%cd:~,");
+            }
+            backslashes = 0;
+        }
+        out.push(ch);
+    }
+    if quote {
+        for _ in 0..backslashes {
+            out.push('\\');
+        }
+        out.push('"');
+    }
+}
+
 #[async_trait]
 impl ServerLifecycle for AcpClient {
     async fn ensure_attached(&self, request: EnsureAttached<'_>) -> BridgeResult<AttachOutcome> {
