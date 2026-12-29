@@ -24,7 +24,9 @@ use super::flow::RequestFlow;
 use super::kind::{
     AUTOACCEPT_RECEIPT, InteractionKind, PendingRequest, name_surface, permission_overflow, set_auto_accept,
 };
-use crate::backend::types::{PermissionOption, PermissionOptionKind};
+use crate::backend::types::{
+    PermissionOption, PermissionOptionKind, default_permission_options, is_legacy_permission_options,
+};
 
 /// What the click's verification read proved about the request it was
 /// approving. One value drives the forced decision, the residue and the result
@@ -163,7 +165,17 @@ pub(super) async fn confirm_permission_click(
     }
     let confirmation = async {
         let dir = click.directory?;
-        let legacy_options = callback_options(click.value, click.always_supported);
+        let carried = callback_permission_options(click.value);
+        let custom_options = click
+            .value
+            .get("custom_options")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                carried
+                    .as_deref()
+                    .is_some_and(|options| !is_legacy_permission_options(options, click.always_supported))
+            });
+        let legacy_options = carried.unwrap_or_else(|| default_permission_options(click.always_supported));
         let name = click
             .value
             .get("option_name")
@@ -189,6 +201,7 @@ pub(super) async fn confirm_permission_click(
             &selected,
             surface,
             click.always_supported,
+            custom_options,
             click.digest,
             click.loss,
         )
@@ -253,9 +266,25 @@ pub(super) async fn cancel_permission_click(
         )
         .await;
     };
-    let options = match pending_permission_options(flow, handles, click.req_id, click.directory).await {
-        Some(options) => options,
-        None => callback_options(click.value, click.always_supported),
+    let custom_options = click
+        .value
+        .get("custom_options")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let options = if let Some(options) = callback_permission_options(click.value) {
+        options
+    } else {
+        match pending_permission_options(flow, handles, click.req_id, click.directory).await {
+            Some(options) => options,
+            None if custom_options => {
+                return failed_result_card(
+                    true,
+                    "无法读取该权限请求的选项，请重试。",
+                    "无法读取选项，请重试",
+                );
+            }
+            None => default_permission_options(click.always_supported),
+        }
     };
     let mut card = fallback_card_from_callback(
         click.value,
@@ -850,6 +879,7 @@ pub(super) async fn fallback_confirmation_card(
     selected: &PermissionOption,
     surface: crate::backend::types::PermissionDecision,
     always_supported: bool,
+    custom_options: bool,
     target_digest: Option<u64>,
     loss: FallbackLoss,
 ) -> Option<serde_json::Value> {
@@ -866,6 +896,7 @@ pub(super) async fn fallback_confirmation_card(
         selected,
         surface,
         always_supported,
+        custom_options,
         loss,
     );
     name_surface(flow, &mut card, req_id, session_id, directory);
@@ -1077,8 +1108,9 @@ pub(super) async fn recover_from_risk_mismatch(
 }
 
 /// Read the pending request's option list from the backend for a cancel
-/// rebuild. `None` when the request is gone or the bounded read fails, so the
-/// caller can fall back to the legacy callback projection.
+/// rebuild. `None` when the request is gone or the bounded read fails/times
+/// out; the caller decides whether legacy reconstruction is safe or the
+/// confirmation must stay in place.
 async fn pending_permission_options(
     flow: &RequestFlow,
     handles: &FlowHandles,
@@ -1108,13 +1140,12 @@ async fn pending_permission_options(
     }
 }
 
-/// The option list a fallback callback carries, or the legacy projection when
-/// an older card carried only `always_supported`.
-fn callback_options(value: &serde_json::Value, always_supported: bool) -> Vec<PermissionOption> {
+/// The option list an older fallback callback carried (the 65aae card shape),
+/// when present and decodable.
+fn callback_permission_options(value: &serde_json::Value) -> Option<Vec<PermissionOption>> {
     value
         .get("permission_options")
         .and_then(|options| serde_json::from_value::<Vec<PermissionOption>>(options.clone()).ok())
-        .unwrap_or_else(|| crate::backend::types::default_permission_options(always_supported))
 }
 
 /// Rebuild a fallback card from the click's own callback and the option list

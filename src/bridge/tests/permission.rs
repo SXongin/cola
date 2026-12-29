@@ -6925,3 +6925,96 @@ async fn a_large_custom_option_list_fallback_and_confirmation_stay_within_budget
         "the chosen custom option id reaches the backend after cancel and confirm"
     );
 }
+
+/// Cancel on a custom-option fallback confirmation must not fabricate legacy
+/// once/always/reject controls when the pending-options read fails or times
+/// out: the confirmation stays in place with a retry toast, and no unoffered
+/// option id is rendered or replied. Once the read recovers, confirming still
+/// replies the custom option id.
+#[tokio::test]
+async fn cancel_keeps_a_custom_confirmation_when_the_pending_options_read_fails_or_times_out() {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mut backend = MockBackend::new(realistic_parts());
+    let mut request = long_permission("per_long", "ses_test", 5_000);
+    request.options = vec![
+        PermissionOption {
+            option_id: "opt_allow".into(),
+            name: "Yes, custom".into(),
+            kind: PermissionOptionKind::AllowOnce,
+        },
+        PermissionOption {
+            option_id: "opt_no".into(),
+            name: "No, custom".into(),
+            kind: PermissionOptionKind::RejectOnce,
+        },
+    ];
+    backend.ask_permissions(vec![request]);
+    let fail_list = Arc::clone(&backend.fail_list_permissions);
+    let hang_list = Arc::clone(&backend.hang_list_permissions);
+    let replies = Arc::clone(&backend.reply_permission_calls);
+    let (app, platform) = build_app(cfg, backend).await;
+    platform
+        .fail_send_message_definite_count
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    seed_live_card(&app, "ses_test", "om_live").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+
+    let (message_id, card) = fallback_surface(&app, &platform, "per_long").await;
+    assert!(card_text(&card).contains("Yes, custom"));
+    let allow = button_with_label(&card, "Yes, custom");
+    let confirmation = app
+        .host_action_on_message(allow, &message_id)
+        .await
+        .expect("the first step returns the confirmation card")
+        .card
+        .expect("the confirmation card");
+    let cancel = button_with_label(&confirmation, "取消");
+
+    // A failing list read leaves the confirmation card in place and never
+    // rebuilds the fallback with default once/always/reject controls.
+    fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = app
+        .host_action_on_message(cancel.clone(), &message_id)
+        .await
+        .expect("the failed cancel returns a result");
+    assert!(result.card.is_none(), "the confirmation card stays in place");
+    assert_eq!(result.toast.as_deref(), Some("无法读取选项，请重试"));
+    assert!(replies.lock().await.is_empty(), "cancel never replies");
+    let confirmation_text = card_text(&confirmation);
+    assert!(
+        !confirmation_text.contains("✅ 允许一次")
+            && !confirmation_text.contains("🔁 始终允许")
+            && !confirmation_text.contains("🚫 拒绝"),
+        "the confirmation never gains legacy option ids: {confirmation_text}"
+    );
+
+    // A timed-out read behaves the same way.
+    fail_list.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.permission
+        .list_timeout_ms
+        .store(100, std::sync::atomic::Ordering::SeqCst);
+    hang_list.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let result = app
+        .host_action_on_message(cancel, &message_id)
+        .await
+        .expect("the timed-out cancel returns a result");
+    assert!(result.card.is_none(), "the confirmation card stays in place");
+    assert_eq!(result.toast.as_deref(), Some("无法读取选项，请重试"));
+    assert!(replies.lock().await.is_empty(), "cancel never replies");
+
+    // The confirmation is still actionable: recovery lets confirm reply the
+    // custom option id.
+    let confirm = button_with_label(&confirmation, "✅ 确认批准");
+    app.host_action_on_message(confirm, &message_id)
+        .await
+        .expect("the confirmation returns a result");
+    assert_eq!(
+        replies.lock().await.as_slice(),
+        &[("per_long".to_string(), "opt_allow".to_string())],
+        "the custom option id still reaches the backend"
+    );
+}
