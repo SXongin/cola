@@ -17,8 +17,8 @@ use super::companion::{
     patterns_target_digest,
 };
 use super::delivery::{
-    DENIED_PREFIX, Origin, RECEIPT_MAX_CHARS, Residue, already_handled_result, failed_result_card,
-    handled_elsewhere_receipt, receipt_line, resolve_blocks, settle_ack,
+    DENIED_PREFIX, Origin, RECEIPT_MAX_CHARS, Residue, ack_inline_card, already_handled_result,
+    failed_result_card, handled_elsewhere_receipt, receipt_line, resolve_blocks, settle_ack,
 };
 use super::flow::RequestFlow;
 use super::kind::{
@@ -274,8 +274,8 @@ pub(super) async fn cancel_permission_click(
     let options = if let Some(options) = callback_permission_options(click.value) {
         options
     } else {
-        match pending_permission_options(flow, handles, click.req_id, click.directory).await {
-            Some(options) => options,
+        match pending_permission_request(flow, handles, click.req_id, click.directory).await {
+            Some(p) => p.options,
             None if custom_options => {
                 return failed_result_card(
                     true,
@@ -1107,36 +1107,111 @@ pub(super) async fn recover_from_risk_mismatch(
     }
 }
 
-/// Read the pending request's option list from the backend for a cancel
-/// rebuild. `None` when the request is gone or the bounded read fails/times
-/// out; the caller decides whether legacy reconstruction is safe or the
-/// confirmation must stay in place.
-async fn pending_permission_options(
+/// Read the pending request from the backend for a page/cancel rebuild. `None`
+/// when the request is gone or the bounded read fails/times out.
+async fn pending_permission_request(
     flow: &RequestFlow,
     handles: &FlowHandles,
     req_id: &str,
     directory: Option<&str>,
-) -> Option<Vec<PermissionOption>> {
+) -> Option<crate::backend::types::PermissionRequest> {
     let dir = directory?;
     let listed = crate::bridge::bounded_call(
-        "permission cancel: list pending",
+        "permission rebuild: list pending",
         flow.list_timeout_ms.load(std::sync::atomic::Ordering::Relaxed),
         handles.backend.clone().for_directory(dir).list_permissions(),
     )
     .await;
     match listed {
-        Some(Ok(perms)) => perms
-            .into_iter()
-            .find(|p| p.request_id == req_id)
-            .map(|p| p.options),
+        Some(Ok(perms)) => perms.into_iter().find(|p| p.request_id == req_id),
         Some(Err(e)) => {
-            tracing::warn!("permission {req_id}: could not rebuild options on cancel: {e}");
+            tracing::warn!("permission {req_id}: could not read pending request: {e}");
             None
         }
         None => {
-            tracing::warn!("permission {req_id}: listing pending options on cancel timed out");
+            tracing::warn!("permission {req_id}: listing pending request timed out");
             None
         }
+    }
+}
+
+/// Flip a permission card to another option page. Page controls never reply or
+/// claim the request: the inline block's page is remembered in the
+/// accumulator, while standalone/fallback cards rebuild from the pending
+/// request at the target page.
+pub(super) async fn permission_option_page_click(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+) -> CardActionResult {
+    let target = click
+        .value
+        .get("option_page")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let dir = action_directory(click.directory, handles, click.session_id).await;
+    let fallback = click
+        .value
+        .get("fallback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if click.inline && !fallback {
+        let host = click.host.as_deref().unwrap_or(click.session_id);
+        let write_lock = handles.cards.write_lock(host).await;
+        let actual = {
+            let _guard = write_lock.lock().await;
+            Turn::update_permission_page(&handles.cards, host, click.req_id, target).await
+        };
+        let Some(actual) = actual else {
+            return failed_result_card(true, "该权限请求已失效，请重试。", "该权限请求已失效");
+        };
+        let card = ack_inline_card(&handles.cards, click.host, click.session_id).await;
+        return CardActionResult {
+            card,
+            toast: Some(format!("已切到第 {} 页选项", actual + 1)),
+        };
+    }
+    let Some(p) = pending_permission_request(flow, handles, click.req_id, click.directory).await else {
+        return failed_result_card(true, "无法读取该权限请求的选项，请重试。", "无法读取选项，请重试");
+    };
+    let actual =
+        target.min(crate::feishu::card::permission::permission_option_page_count(p.options.len()) - 1);
+    let toast = format!("已切到第 {} 页选项", actual + 1);
+    if fallback {
+        let summary = flow
+            .sent_cards
+            .lock()
+            .await
+            .get(click.req_id)
+            .map(|c| c.summary.clone());
+        let Some(summary) = summary.filter(|s| !s.is_empty()) else {
+            return failed_result_card(true, "无法读取该权限请求的卡片，请重试。", "无法读取卡片，请重试");
+        };
+        let decision = crate::backend::types::PermissionDecision::from_callback_key(
+            click.value.get("permission_decision").and_then(|v| v.as_str()),
+        );
+        let mut card = crate::feishu::card::permission::build_fallback_permission_card_at_page(
+            click.session_id,
+            click.req_id,
+            &dir,
+            &summary,
+            &p.options,
+            decision,
+            patterns_target_digest(&p),
+            click.loss,
+            actual,
+        );
+        name_surface(flow, &mut card, click.req_id, click.session_id, &dir);
+        return CardActionResult {
+            card: Some(card),
+            toast: Some(toast),
+        };
+    }
+    let mut card = crate::bridge::request::kind::permission_card_at_page(flow, &p, &dir, actual);
+    name_surface(flow, &mut card, click.req_id, click.session_id, &dir);
+    CardActionResult {
+        card: Some(card),
+        toast: Some(toast),
     }
 }
 

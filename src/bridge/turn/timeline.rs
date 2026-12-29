@@ -2970,6 +2970,7 @@ mod tests {
             directory: "/w".into(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            option_page: 0,
             summary_digest: None,
             asked_at: Some(1_000),
         }));
@@ -3073,6 +3074,7 @@ mod tests {
             directory: "/w".into(),
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
+            option_page: 0,
             summary_digest: None,
             asked_at: None,
         }));

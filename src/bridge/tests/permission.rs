@@ -6904,7 +6904,7 @@ async fn a_large_custom_option_list_fallback_and_confirmation_stay_within_budget
         crate::feishu::card::MAX_CARD_JSON_CHARS
     );
     assert!(
-        restored_json.contains(&options[24].name),
+        restored_json.contains(&options[0].name),
         "the restored fallback card keeps the custom option label: {restored_json}"
     );
 
@@ -7016,5 +7016,226 @@ async fn cancel_keeps_a_custom_confirmation_when_the_pending_options_read_fails_
         replies.lock().await.as_slice(),
         &[("per_long".to_string(), "opt_allow".to_string())],
         "the custom option id still reaches the backend"
+    );
+}
+
+fn many_custom_permission_options() -> Vec<crate::backend::types::PermissionOption> {
+    use crate::backend::types::{PermissionOption, PermissionOptionKind};
+    (0..200)
+        .map(|index| PermissionOption {
+            option_id: format!("opt_{index:03}"),
+            name: format!("Option {index:03} {}", "y".repeat(89)),
+            kind: match index {
+                0 => PermissionOptionKind::AllowOnce,
+                1 => PermissionOptionKind::AllowAlways,
+                199 => PermissionOptionKind::RejectAlways,
+                _ => PermissionOptionKind::RejectOnce,
+            },
+        })
+        .collect()
+}
+
+fn assert_permission_card_budget(card: &serde_json::Value) {
+    let json_len = card.to_string().len();
+    assert!(
+        json_len <= crate::feishu::card::MAX_CARD_JSON_CHARS,
+        "card is {json_len} bytes, over the {} budget",
+        crate::feishu::card::MAX_CARD_JSON_CHARS
+    );
+    let components = crate::feishu::card::session::card_components(card);
+    assert!(
+        components <= crate::feishu::card::MAX_CARD_COMPONENTS,
+        "card has {components} components, over the {} ceiling",
+        crate::feishu::card::MAX_CARD_COMPONENTS
+    );
+}
+
+/// A 200-option ordinary card pages every option, keeps Auto-Accept, never
+/// exceeds the card ceilings, and replies the exact id of the last option once
+/// the user pages to it.
+#[tokio::test]
+async fn a_200_option_ordinary_card_pages_to_the_last_option_and_replies_its_id() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let options = many_custom_permission_options();
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_many".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec!["ls".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: options.clone(),
+        decision: Default::default(),
+    }]);
+    let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+    let (app, platform) = build_app(cfg, backend).await;
+    seed_session(&app, "ses_test", "/work").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+
+    let message_id = app
+        .permission
+        .sent_cards
+        .lock()
+        .await
+        .get("per_many")
+        .expect("the standalone card is recorded")
+        .message_id
+        .clone();
+    let mut card = platform
+        .sent_cards()
+        .await
+        .into_iter()
+        .next()
+        .expect("the standalone permission card");
+    assert_permission_card_budget(&card);
+    assert_eq!(
+        button_with_label(&card, "⚡ 开启自动授权")["perm_control"],
+        "autoaccept"
+    );
+    let total_pages = crate::feishu::card::permission::permission_option_page_count(options.len());
+    for page in 0..total_pages - 1 {
+        assert_permission_card_budget(&card);
+        let next = button_with_label(&card, "下一页 ▶");
+        assert_eq!(next["perm_control"], "option_page");
+        assert_eq!(next["option_page"], (page + 1) as u64);
+        let result = app
+            .host_action_on_message(next, &message_id)
+            .await
+            .expect("the page click returns a card");
+        assert_eq!(
+            result.toast.as_deref(),
+            Some(format!("已切到第 {} 页选项", page + 2).as_str())
+        );
+        card = result.card.expect("the page click returns the next page card");
+        assert!(replies.lock().await.is_empty(), "a page control never replies");
+    }
+    assert_permission_card_budget(&card);
+    assert!(
+        card.to_string().contains("选项 193–200 / 200"),
+        "the last page indicator names the range: {card}"
+    );
+    let last = button_with_label(&card, &options[199].name);
+    assert_eq!(last["option_id"], "opt_199");
+    app.host_action_on_message(last, &message_id)
+        .await
+        .expect("the last option click returns a result");
+    assert_eq!(
+        replies.lock().await.as_slice(),
+        &[("per_many".to_string(), "opt_199".to_string())],
+        "the last option replies with its exact id"
+    );
+}
+
+/// A 200-option inline permission block pages in place on the streaming card
+/// without crossing the card ceilings, and its last option replies its id.
+#[tokio::test]
+async fn a_200_option_inline_permission_pages_within_budget_and_replies_its_id() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let options = many_custom_permission_options();
+    let mut backend = MockBackend::new(realistic_parts());
+    backend.ask_permissions(vec![crate::backend::types::PermissionRequest {
+        request_id: "per_many_inline".into(),
+        session_id: Some("ses_test".into()),
+        permission: Some("bash".into()),
+        patterns: vec!["ls".into()],
+        metadata: None,
+        always: Vec::new(),
+        options: options.clone(),
+        decision: Default::default(),
+    }]);
+    let replies = std::sync::Arc::clone(&backend.reply_permission_calls);
+    let (app, _platform) = build_app(cfg, backend).await;
+    seed_live_card(&app, "ses_test", "om_live").await;
+    let mut seen = std::collections::HashSet::new();
+    app.permission.sweep(&app.flow_handles(), &mut seen).await;
+
+    let mut card = Turn::rendered_card(&app.cards_handle(), "ses_test")
+        .await
+        .expect("the streaming card renders");
+    assert_permission_card_budget(&card);
+    assert!(card_text(&card).contains("⚡ 开启自动授权"));
+    let total_pages = crate::feishu::card::permission::permission_option_page_count(options.len());
+    for page in 0..total_pages - 1 {
+        assert_permission_card_budget(&card);
+        let next = button_with_label(&card, "下一页 ▶");
+        let result = app
+            .host_action(next)
+            .await
+            .expect("the page click returns a card");
+        assert_eq!(
+            result.toast.as_deref(),
+            Some(format!("已切到第 {} 页选项", page + 2).as_str())
+        );
+        card = result
+            .card
+            .expect("the inline page click returns the updated card");
+        assert!(replies.lock().await.is_empty(), "a page control never replies");
+    }
+    assert_permission_card_budget(&card);
+    assert!(
+        card_text(&card).contains(&options[199].name),
+        "the last page renders the last option: {card}"
+    );
+    let last = button_with_label(&card, &options[199].name);
+    let result = app
+        .host_action(last)
+        .await
+        .expect("the last option returns an ack");
+    assert_eq!(
+        replies.lock().await.as_slice(),
+        &[("per_many_inline".to_string(), "opt_199".to_string())],
+        "the inline last option replies with its exact id"
+    );
+    assert!(result.card.is_some(), "the inline click ack updates the card");
+}
+
+/// A 200-option fallback card pages within both card ceilings, and its last
+/// option is reachable and replies its exact id.
+#[tokio::test]
+async fn a_200_option_fallback_card_pages_within_budget_and_replies_last_option() {
+    let _wd = test_work_dir();
+    let options = many_custom_permission_options();
+    let mut request = long_permission("per_many_fallback", "ses_test", 5_000);
+    request.options = options.clone();
+    let (app, platform, replies, _dir) = fallback_app_for(request).await;
+    let (message_id, mut card) = fallback_surface(&app, &platform, "per_many_fallback").await;
+    assert_permission_card_budget(&card);
+    assert!(
+        !card.to_string().contains("permission_options"),
+        "the fallback card does not duplicate the option list"
+    );
+    let total_pages = crate::feishu::card::permission::permission_option_page_count(options.len());
+    for page in 0..total_pages - 1 {
+        assert_permission_card_budget(&card);
+        let next = button_with_label(&card, "下一页 ▶");
+        let result = app
+            .host_action_on_message(next, &message_id)
+            .await
+            .expect("the fallback page click returns a card");
+        assert_eq!(
+            result.toast.as_deref(),
+            Some(format!("已切到第 {} 页选项", page + 2).as_str())
+        );
+        card = result
+            .card
+            .expect("the fallback page click returns the next page");
+        assert!(replies.lock().await.is_empty(), "a page control never replies");
+    }
+    assert_permission_card_budget(&card);
+    let last = button_with_label(&card, &options[199].name);
+    assert_eq!(last["option_id"], "opt_199");
+    app.host_action_on_message(last, &message_id)
+        .await
+        .expect("the last fallback option returns a result");
+    assert_eq!(
+        replies.lock().await.as_slice(),
+        &[("per_many_fallback".to_string(), "opt_199".to_string())],
+        "the fallback last option replies with its exact id"
     );
 }
