@@ -631,6 +631,130 @@ fn command_resolution_honours_an_env_path_that_hides_the_ambient_path() {
     assert_eq!(super::client::resolve_command("sh", &env), None);
 }
 
+#[test]
+fn windows_batch_invocation_uses_comspec_and_quotes_path_and_arguments() {
+    use std::collections::BTreeMap;
+    let env = BTreeMap::from([
+        (
+            "COMSPEC".to_string(),
+            "\"C:\\Windows\\System32\\cmd.exe\"".to_string(),
+        ),
+        ("PATH".to_string(), "C:\\ignored".to_string()),
+    ]);
+    let script = std::path::Path::new(r"C:\Program Files\ACP Agent\agent.cmd");
+    let args = vec![
+        "--stdio".to_string(),
+        "hello world".to_string(),
+        "a&b".to_string(),
+        "100%".to_string(),
+    ];
+    let invocation = super::client::batch_invocation(script, &args, &env).expect("batch invocation");
+    assert_eq!(
+        invocation.program,
+        std::ffi::OsString::from(r"C:\Windows\System32\cmd.exe")
+    );
+    assert_eq!(invocation.flags, vec!["/e:ON", "/v:OFF", "/d", "/c"]);
+    assert_eq!(
+        invocation.command_line,
+        "\"\"C:\\Program Files\\ACP Agent\\agent.cmd\" --stdio \"hello world\" \"a&b\" \"100%%cd:~,%\"\""
+    );
+
+    let fallback_env = BTreeMap::from([("COMSPEC".to_string(), String::new())]);
+    let fallback = super::client::batch_invocation(std::path::Path::new(r"C:\agent.bat"), &[], &fallback_env)
+        .expect("fallback invocation");
+    assert_eq!(fallback.program, std::ffi::OsString::from("cmd.exe"));
+    assert_eq!(fallback.command_line, "\"\"C:\\agent.bat\"\"");
+}
+
+#[test]
+fn windows_batch_invocation_rejects_unsafe_paths_and_arguments() {
+    use std::collections::BTreeMap;
+    let env = BTreeMap::new();
+    for script in [r#"C:\agent"name.cmd"#, r"C:\dir\"] {
+        assert!(
+            super::client::batch_invocation(std::path::Path::new(script), &[], &env).is_err(),
+            "unsafe script path must fail: {script}"
+        );
+    }
+    for arg in ["line\nbreak", "carriage\rreturn", "nul\0byte"] {
+        assert!(
+            super::client::batch_invocation(std::path::Path::new(r"C:\agent.cmd"), &[arg.to_string()], &env)
+                .is_err(),
+            "unsafe argument must fail: {arg:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+fn batch_agent_settings(fake: &FakeAcpAgent) -> crate::config::AcpConfig {
+    let mut settings = fake.config(&[]);
+    let executable = settings.command.clone();
+    let bin_dir = fake.dir().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("bin dir");
+    let script = format!("@echo off\r\n\"{executable}\" %*\r\n");
+    std::fs::write(bin_dir.join("fake-acp-batch.cmd"), script).expect("write batch agent");
+    settings.command = "fake-acp-batch".to_string();
+    settings
+        .env
+        .insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+    settings
+        .env
+        .insert("PATHEXT".to_string(), ".CMD;.EXE;.BAT;.COM".to_string());
+    settings
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_batch_agent_first_demand_initializes_through_configured_path() {
+    let fake = FakeAcpAgent::new();
+    let settings = batch_agent_settings(&fake);
+    let name = settings.command.clone();
+    assert!(
+        super::client::resolve_command(&name, &settings.env).is_some_and(|path| path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd")))
+    );
+    let client = AcpClient::new(settings);
+
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    assert_eq!(fake.starts().len(), 1);
+    assert!(fake.requests().iter().any(|(method, _)| method == "initialize"));
+    let report = client.client_report().await.expect("report");
+    assert_eq!(report.state, crate::backend::lifecycle::ClientState::Attached);
+    assert_eq!(report.version.as_deref(), Some("1.2.3"));
+    client.detach(Duration::from_secs(2)).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_batch_agent_doctor_probe_initializes_through_configured_path() {
+    let fake = FakeAcpAgent::new();
+    let settings = batch_agent_settings(&fake);
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let client = AcpClient::new(settings);
+
+    let report = crate::preflight::local_preflight(&state, Some(&client), false, true).await;
+
+    assert!(report.ready, "{:?}", report.checks);
+    let initialize = report
+        .checks
+        .iter()
+        .find(|check| check.label == "ACP 初始化")
+        .expect("initialize row");
+    assert_eq!(initialize.status, crate::status::CheckStatus::Pass);
+    for expected in ["Fake Agent", "1.2.3", "protocolVersion 1"] {
+        assert!(
+            initialize.detail.contains(expected),
+            "initialize detail should name {expected}: {}",
+            initialize.detail
+        );
+    }
+    assert_eq!(fake.starts().len(), 1);
+    assert!(fake.requests().iter().any(|(method, _)| method == "initialize"));
+    client.detach(Duration::from_secs(2)).await;
+}
+
 #[tokio::test]
 async fn detach_stops_the_owned_process_and_prevents_a_later_spawn() {
     let fake = FakeAcpAgent::new();
