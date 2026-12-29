@@ -112,9 +112,13 @@ pub(super) struct PermissionClick<'a> {
     /// persistent), so result copy and toasts follow the option the agent
     /// offered rather than its id spelling.
     pub(super) option_kind: PermissionOptionKind,
-    /// The request's reject option id carried on the callback, for a forced
-    /// refusal when the surface proof is blocked.
+    /// The request's reject option id carried on a legacy callback, for a
+    /// forced refusal when the surface proof is blocked.
     pub(super) reject_option_id: Option<&'a str>,
+    /// The selected option's index in the authoritative request's option list.
+    /// New cards always carry it; long option ids are resolved from the
+    /// re-read pending request at click time instead of riding the callback.
+    pub(super) option_index: Option<usize>,
 }
 
 /// The toast for an ordinary permission decision.
@@ -212,6 +216,7 @@ pub(super) async fn confirm_permission_click(
             click.session_id,
             dir,
             &selected,
+            click.option_index,
             surface,
             click.always_supported,
             custom_options,
@@ -631,6 +636,57 @@ pub(super) async fn clicked_permission_body(
     ))
 }
 
+/// Resolve the option id a permission click should send to the adapter:
+/// blocked proofs refuse through the authoritative re-read request's offered
+/// reject option (else the legacy callback field, else the neutral cancel
+/// seam); ordinary/confirmation clicks use the inline callback id for short
+/// ids, and otherwise resolve the selected index from the verified pending
+/// request so unbounded ids never ride the card JSON.
+pub(super) async fn resolve_permission_reply(
+    flow: &RequestFlow,
+    handles: &FlowHandles,
+    click: &PermissionClick<'_>,
+    proof: &ClickProof,
+) -> Result<Option<String>, CardActionResult> {
+    if proof.is_blocked() {
+        return Ok(proof
+            .offered_reject_option_id()
+            .or(click.reject_option_id)
+            .map(str::to_string));
+    }
+    if !click.reply.is_empty() {
+        return Ok(Some(click.reply.to_string()));
+    }
+    let request = match proof {
+        ClickProof::Confirmed { request, .. } | ClickProof::RiskConfirmed { request } => Some(request),
+        _ => None,
+    };
+    if let Some(request) = request
+        && let Some(index) = click.option_index
+        && let Some(option) = request.options.get(index)
+    {
+        return Ok(Some(option.option_id.clone()));
+    }
+    if let Some(index) = click.option_index {
+        return match pending_permission_request(flow, handles, click.req_id, click.directory).await {
+            Some(p) => match p.options.get(index) {
+                Some(option) => Ok(Some(option.option_id.clone())),
+                None => Err(failed_result_card(
+                    true,
+                    "该权限选项已失效，请重试。",
+                    "该权限选项已失效",
+                )),
+            },
+            None => Err(failed_result_card(
+                true,
+                "无法读取该权限请求的选项，请重试。",
+                "无法读取选项，请重试",
+            )),
+        };
+    }
+    Ok(Some(click.reply.to_string()))
+}
+
 /// Send the reply to the instance owning the session and settle the blocks.
 /// The card carries the owning directory (ADR-0010); without it the reply
 /// cannot be routed, so that failure is surfaced instead of guessed at. A
@@ -901,6 +957,7 @@ pub(super) async fn fallback_confirmation_card(
     session_id: &str,
     directory: &str,
     selected: &PermissionOption,
+    option_index: Option<usize>,
     surface: crate::backend::types::PermissionDecision,
     always_supported: bool,
     custom_options: bool,
@@ -918,6 +975,7 @@ pub(super) async fn fallback_confirmation_card(
         &summary,
         target_digest?,
         selected,
+        option_index,
         surface,
         always_supported,
         custom_options,

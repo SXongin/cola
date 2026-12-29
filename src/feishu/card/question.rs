@@ -1694,6 +1694,7 @@ mod tests {
             "summary",
             1,
             &permission_options(true)[0],
+            None,
             PermissionDecision::Explicit,
             true,
             false,
@@ -3557,6 +3558,7 @@ mod tests {
             &summary,
             42,
             &permission_options(true)[0],
+            None,
             PermissionDecision::Explicit,
             true,
             false,
@@ -3593,6 +3595,7 @@ mod tests {
             "summary",
             42,
             &permission_options(true)[0],
+            None,
             PermissionDecision::Explicit,
             true,
             false,
@@ -5448,6 +5451,7 @@ mod tests {
             summary,
             42,
             &options[0],
+            None,
             PermissionDecision::Ordinary,
             true,
             true,
@@ -5535,6 +5539,7 @@ mod tests {
                 "summary",
                 42,
                 &option,
+                None,
                 PermissionDecision::Ordinary,
                 true,
                 true,
@@ -5613,6 +5618,7 @@ mod tests {
             "summary",
             42,
             &options[0],
+            None,
             PermissionDecision::Ordinary,
             true,
             true,
@@ -5622,5 +5628,95 @@ mod tests {
         let confirm_button = button_with_label(&confirm, "✅ 确认批准");
         assert_eq!(confirm_button["reply"], "opt_00");
         assert!(confirm_button["perm_label"].as_str().unwrap().contains('…'));
+    }
+
+    /// Arbitrarily long option ids ride only `option_index` in callbacks: a
+    /// full page of 11,000-character ids stays within ordinary, fallback and
+    /// confirmation card budgets without embedding any raw id.
+    #[test]
+    fn a_full_page_of_very_long_option_ids_stays_within_card_budgets() {
+        use crate::backend::types::PermissionOptionKind;
+        let options: Vec<PermissionOption> = (0..12)
+            .map(|index| PermissionOption {
+                option_id: format!("Option-{index:02}-{}", "z".repeat(11_000)),
+                name: format!("Choice {index:02}"),
+                kind: if index == 0 {
+                    PermissionOptionKind::AllowOnce
+                } else {
+                    PermissionOptionKind::RejectOnce
+                },
+            })
+            .collect();
+        let ordinary = build_permission_card(
+            "ses",
+            "per_long_ids",
+            PermissionCardBody {
+                summary: "summary",
+                body: "body",
+            },
+            "/w",
+            &options,
+            PermissionDecision::Ordinary,
+            None,
+        );
+        let ordinary_json = ordinary.to_string();
+        assert!(ordinary_json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS);
+        assert!(
+            crate::feishu::card::session::card_components(&ordinary)
+                <= crate::feishu::card::MAX_CARD_COMPONENTS
+        );
+        for option in &options {
+            assert!(
+                !ordinary_json.contains(&option.option_id),
+                "long option id must not embed in card JSON"
+            );
+        }
+        let reject = button_with_label(&ordinary, "Choice 01");
+        assert_eq!(reject["option_index"], 1);
+        assert!(reject.get("option_id").is_none());
+        assert_eq!(reject["reply"], "");
+
+        let fallback = build_fallback_permission_card(
+            "ses",
+            "per_long_ids",
+            "/w",
+            "summary",
+            &options,
+            PermissionDecision::Ordinary,
+            42,
+            FallbackLoss::NotDelivered,
+        );
+        let fallback_json = fallback.to_string();
+        assert!(fallback_json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS);
+        assert!(
+            crate::feishu::card::session::card_components(&fallback)
+                <= crate::feishu::card::MAX_CARD_COMPONENTS
+        );
+        for option in &options {
+            assert!(!fallback_json.contains(&option.option_id));
+        }
+        let first = button_with_label(&fallback, "Choice 00");
+        assert_eq!(first["decision"], "");
+        assert_eq!(first["option_index"], 0);
+
+        let confirm = build_fallback_permission_confirm_card(
+            "ses",
+            "per_long_ids",
+            "/w",
+            "summary",
+            42,
+            &options[0],
+            Some(0),
+            PermissionDecision::Ordinary,
+            true,
+            true,
+            FallbackLoss::NotDelivered,
+        );
+        let confirm_json = confirm.to_string();
+        assert!(confirm_json.len() <= crate::feishu::card::MAX_CARD_JSON_CHARS);
+        assert!(!confirm_json.contains(&options[0].option_id));
+        let confirm_button = button_with_label(&confirm, "✅ 确认批准");
+        assert_eq!(confirm_button["reply"], "");
+        assert_eq!(confirm_button["option_index"], 0);
     }
 }
