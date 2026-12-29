@@ -1162,14 +1162,16 @@ pub(super) async fn permission_option_page_click(
             let _guard = write_lock.lock().await;
             Turn::update_permission_page(&handles.cards, host, click.req_id, target).await
         };
-        let Some(actual) = actual else {
-            return failed_result_card(true, "该权限请求已失效，请重试。", "该权限请求已失效");
-        };
-        let card = ack_inline_card(&handles.cards, click.host, click.session_id).await;
-        return CardActionResult {
-            card,
-            toast: Some(format!("已切到第 {} 页选项", actual + 1)),
-        };
+        if let Some(actual) = actual {
+            let card = ack_inline_card(&handles.cards, click.host, click.session_id).await;
+            return CardActionResult {
+                card,
+                toast: Some(format!("已切到第 {} 页选项", actual + 1)),
+            };
+        }
+        // No inline block for this request: the click landed on an old
+        // standalone card while the session also has a live card. Fall through
+        // to the standalone rebuild from the pending request.
     }
     let Some(p) = pending_permission_request(flow, handles, click.req_id, click.directory).await else {
         return failed_result_card(true, "无法读取该权限请求的选项，请重试。", "无法读取选项，请重试");
@@ -1197,7 +1199,7 @@ pub(super) async fn permission_option_page_click(
             &summary,
             &p.options,
             decision,
-            patterns_target_digest(&p),
+            click.digest.unwrap_or_default(),
             click.loss,
             actual,
         );
