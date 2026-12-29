@@ -18,7 +18,7 @@ use crate::config::AcpConfig;
 
 const OUTGOING_CAPACITY: usize = 64;
 const WATCH_INTERVAL: Duration = Duration::from_millis(20);
-const STOP_GRACE: Duration = Duration::from_millis(500);
+const STOP_GRACE: Duration = Duration::from_millis(200);
 
 /// One pending JSON-RPC call waiting for its response.
 struct Pending {
@@ -128,21 +128,24 @@ impl AcpProcess {
     /// Send one JSON-RPC request and await its response. A dropped process
     /// fails every pending waiter through [`ProcessShared::fail_all`].
     pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        if self.shared.closed.load(Ordering::SeqCst) {
-            return Err(AcpError::NotRunning {
-                command: self.shared.command.clone(),
-                detail: self.shared.current_close_detail(),
-            });
-        }
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
         let (reply, response) = oneshot::channel();
-        self.shared.pending.lock().expect("acp pending requests").insert(
-            id,
-            Pending {
-                method: method.to_string(),
-                reply,
-            },
-        );
+        {
+            let mut pending = self.shared.pending.lock().expect("acp pending requests");
+            if self.shared.closed.load(Ordering::SeqCst) {
+                return Err(AcpError::NotRunning {
+                    command: self.shared.command.clone(),
+                    detail: self.shared.current_close_detail(),
+                });
+            }
+            pending.insert(
+                id,
+                Pending {
+                    method: method.to_string(),
+                    reply,
+                },
+            );
+        }
         let _pending = PendingEntry {
             shared: Arc::clone(&self.shared),
             id,

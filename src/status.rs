@@ -716,6 +716,9 @@ pub async fn run_doctor(
         crate::codex::discovery::Environment::from_env,
     );
     let ready = doctor_ok(&report.checks);
+    if let Some(client) = client {
+        crate::backend::lifecycle::detach_within(client, crate::backend::lifecycle::DETACH_BUDGET).await;
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&doctor_json_value(&report))?);
     } else {

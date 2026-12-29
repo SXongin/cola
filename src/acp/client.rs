@@ -5,7 +5,8 @@
 //! diagnostics/restart surface. Prompt Turns and session surfaces are later
 //! slices; the backend core answers their absent shapes until those land.
 
-use std::ffi::OsStr;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,17 +83,26 @@ pub(crate) struct AcpClient {
     settings: AcpConfig,
     pub(super) attached: tokio::sync::Mutex<Option<AttachedAgent>>,
     pass: tokio::sync::Mutex<()>,
+    detaching: tokio::sync::watch::Sender<bool>,
+    _detaching_keepalive: tokio::sync::watch::Receiver<bool>,
     tasks: TasksHandle,
 }
 
 impl AcpClient {
     pub(crate) fn new(settings: AcpConfig) -> Self {
+        let (detaching, detaching_keepalive) = tokio::sync::watch::channel(false);
         Self {
             settings,
             attached: tokio::sync::Mutex::new(None),
             pass: tokio::sync::Mutex::new(()),
+            detaching,
+            _detaching_keepalive: detaching_keepalive,
             tasks: TasksHandle::new(),
         }
+    }
+
+    fn is_detaching(&self) -> bool {
+        *self.detaching.borrow()
     }
 
     fn command_line(&self) -> String {
@@ -109,23 +119,48 @@ impl AcpClient {
     async fn spawn_and_initialize(&self) -> Result<AttachedAgent> {
         let command = self.command_line();
         let process = AcpProcess::spawn(&self.settings).await?;
-        let params = initialize_params();
-        let response =
-            match tokio::time::timeout(INITIALIZE_TIMEOUT, process.request("initialize", params)).await {
-                Err(_) => {
+        let mut detach_rx = self.detaching.subscribe();
+        if *detach_rx.borrow() {
+            process.shutdown().await;
+            return Err(AcpError::Initialize {
+                command,
+                version: ACP_PROTOCOL_VERSION,
+                detail: "client detached before initialize".to_string(),
+            });
+        }
+        let response = {
+            let params = initialize_params();
+            let initialize = process.request("initialize", params);
+            tokio::pin!(initialize);
+            let initialized = tokio::time::timeout(INITIALIZE_TIMEOUT, &mut initialize);
+            tokio::pin!(initialized);
+            tokio::select! {
+                biased;
+                _ = detach_rx.changed() => {
                     process.shutdown().await;
                     return Err(AcpError::Initialize {
                         command,
                         version: ACP_PROTOCOL_VERSION,
-                        detail: format!("initialize did not answer within {INITIALIZE_TIMEOUT:?}"),
+                        detail: "client detached while initializing".to_string(),
                     });
                 }
-                Ok(Err(error)) => {
-                    process.shutdown().await;
-                    return Err(AcpError::initialize_failure(&command, error));
-                }
-                Ok(Ok(response)) => response,
-            };
+                result = &mut initialized => match result {
+                    Err(_) => {
+                        process.shutdown().await;
+                        return Err(AcpError::Initialize {
+                            command,
+                            version: ACP_PROTOCOL_VERSION,
+                            detail: format!("initialize did not answer within {INITIALIZE_TIMEOUT:?}"),
+                        });
+                    }
+                    Ok(Err(error)) => {
+                        process.shutdown().await;
+                        return Err(AcpError::initialize_failure(&command, error));
+                    }
+                    Ok(Ok(response)) => response,
+                },
+            }
+        };
         match parse_initialize(&command, response) {
             Ok(initialize) => Ok(AttachedAgent { process, initialize }),
             Err(error) => {
@@ -136,7 +171,7 @@ impl AcpClient {
     }
 
     async fn report(&self) -> ClientReport {
-        let resolved = resolve_command(&self.settings.command, std::env::var_os("PATH").as_deref());
+        let resolved = resolve_command(&self.settings.command, &self.settings.env);
         let slot = self.attached.lock().await;
         let attached = match slot.as_ref() {
             Some(attached) if attached.process.is_alive().await => Some(attached),
@@ -194,9 +229,10 @@ impl AcpClient {
     }
 }
 
-/// The `initialize` request cola sends: v1, its client identity, and the
-/// client capabilities ADR-0147 advertises (agent-method auth only, never
-/// `auth.terminal`).
+/// The `initialize` request cola sends: v1, its client identity, and only the
+/// client capabilities this build actually handles. ACP treats every omitted
+/// capability as unsupported; later slices extend this declaration only with
+/// their handlers (ADR-0147 decision 4).
 pub(crate) fn initialize_params() -> Value {
     json!({
         "protocolVersion": ACP_PROTOCOL_VERSION,
@@ -210,18 +246,7 @@ pub(crate) fn initialize_params() -> Value {
 }
 
 pub(crate) fn client_capabilities() -> Value {
-    json!({
-        "auth": { "terminal": false },
-        "fs": { "readTextFile": true, "writeTextFile": true },
-        "terminal": true,
-        "plan": {},
-        "session": {
-            "compaction": {},
-            "configOptions": { "boolean": {} },
-        },
-        "subagents": {},
-        "elicitation": { "form": {}, "url": {} },
-    })
+    json!({})
 }
 
 fn parse_initialize(command: &str, value: Value) -> Result<AcpInitialize> {
@@ -293,8 +318,10 @@ fn parse_agent_info(command: &str, value: &Value) -> Result<AcpAgentInfo> {
 }
 
 /// Resolve a configured command the way a spawn will: a path is checked as-is,
-/// a bare name is searched on `path`.
-pub(crate) fn resolve_command(command: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+/// a bare name is searched on the effective `PATH` (the configured `env`
+/// override, else the ambient environment). Windows `PATHEXT` follows the same
+/// effective-environment rule.
+pub(crate) fn resolve_command(command: &str, env: &BTreeMap<String, String>) -> Option<PathBuf> {
     if command.trim().is_empty() {
         return None;
     }
@@ -302,23 +329,35 @@ pub(crate) fn resolve_command(command: &str, path: Option<&OsStr>) -> Option<Pat
     if candidate.is_absolute() || command.contains('/') || command.contains('\\') {
         return crate::update::is_executable_file(candidate).then(|| candidate.to_path_buf());
     }
-    let path = path?;
-    for directory in std::env::split_paths(path) {
-        if let Some(found) = executable_in_dir(&directory, command) {
+    let path = effective_env(env, "PATH")?;
+    let pathext = effective_env(env, "PATHEXT");
+    for directory in std::env::split_paths(&path) {
+        if let Some(found) = executable_in_dir(&directory, command, pathext.as_deref()) {
             return Some(found);
         }
     }
     None
 }
 
-fn executable_in_dir(directory: &Path, command: &str) -> Option<PathBuf> {
+fn effective_env(env: &BTreeMap<String, String>, key: &str) -> Option<OsString> {
+    let configured = if cfg!(windows) {
+        env.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| OsString::from(value))
+    } else {
+        env.get(key).map(OsString::from)
+    };
+    configured.or_else(|| std::env::var_os(key))
+}
+
+fn executable_in_dir(directory: &Path, command: &str, pathext: Option<&OsStr>) -> Option<PathBuf> {
     let direct = directory.join(command);
     if crate::update::is_executable_file(&direct) {
         return Some(direct);
     }
     #[cfg(windows)]
     {
-        let extensions = std::env::var_os("PATHEXT")
+        let extensions = pathext
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
         for extension in extensions.split(';') {
@@ -332,6 +371,8 @@ fn executable_in_dir(directory: &Path, command: &str) -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(not(windows))]
+    let _ = pathext;
     None
 }
 
@@ -341,7 +382,7 @@ impl ServerLifecycle for AcpClient {
         let _pass = self.pass.lock().await;
         // Serverless at boot: the first demand (or doctor's explicit probe)
         // starts the one process; boot never does.
-        if request.boot {
+        if request.boot || self.is_detaching() {
             return Ok(AttachOutcome::Serverless);
         }
         {
@@ -359,7 +400,15 @@ impl ServerLifecycle for AcpClient {
         if !want_spawn {
             return Ok(AttachOutcome::Serverless);
         }
-        let attached = self.spawn_and_initialize().await.map_err(Self::client_error)?;
+        let attached = match self.spawn_and_initialize().await {
+            Ok(attached) => attached,
+            Err(_) if self.is_detaching() => return Ok(AttachOutcome::Serverless),
+            Err(error) => return Err(Self::client_error(error)),
+        };
+        if self.is_detaching() {
+            attached.process.shutdown().await;
+            return Ok(AttachOutcome::Serverless);
+        }
         *self.attached.lock().await = Some(attached);
         Ok(AttachOutcome::Attached)
     }
@@ -383,6 +432,9 @@ impl ServerLifecycle for AcpClient {
 
     async fn restart_server(&self) -> BridgeResult<RestartOutcome> {
         let _pass = self.pass.lock().await;
+        if self.is_detaching() {
+            return Ok(RestartOutcome::NoServer);
+        }
         let previous = {
             let mut slot = self.attached.lock().await;
             let Some(attached) = slot.as_ref() else {
@@ -399,13 +451,23 @@ impl ServerLifecycle for AcpClient {
         if let Some(previous) = previous {
             previous.process.shutdown().await;
         }
-        let fresh = self.spawn_and_initialize().await.map_err(Self::client_error)?;
+        let fresh = match self.spawn_and_initialize().await {
+            Ok(fresh) => fresh,
+            Err(_) if self.is_detaching() => return Ok(RestartOutcome::NoServer),
+            Err(error) => return Err(Self::client_error(error)),
+        };
+        if self.is_detaching() {
+            fresh.process.shutdown().await;
+            return Ok(RestartOutcome::NoServer);
+        }
         *self.attached.lock().await = Some(fresh);
         Ok(RestartOutcome::Restarted)
     }
 
     async fn detach(&self, budget: Duration) {
+        self.detaching.send_replace(true);
         let _ = tokio::time::timeout(budget, async {
+            let _pass = self.pass.lock().await;
             let attached = self.attached.lock().await.take();
             if let Some(attached) = attached {
                 attached.process.shutdown().await;
