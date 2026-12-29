@@ -720,6 +720,38 @@ fn windows_batch_invocation_quotes_embedded_quote_trailing_slash_and_specials() 
 }
 
 #[test]
+fn windows_descendant_cleanup_builds_a_guarded_powershell_walk() {
+    let script = super::transport::descendant_kill_powershell_script(4321, true);
+    assert!(script.contains("$root = 4321"), "{script}");
+    assert!(script.contains("$rootExited = $true"), "{script}");
+    assert!(script.contains("Get-CimInstance Win32_Process"), "{script}");
+    assert!(script.contains("ParentProcessId"), "{script}");
+    assert!(script.contains("Stop-Process -Id $target -Force"), "{script}");
+    assert!(script.contains("ProcessId -eq $root"), "{script}");
+    assert!(
+        !script.to_ascii_lowercase().contains("$pid ="),
+        "must not overwrite PowerShell's read-only $PID: {script}"
+    );
+
+    let live_script = super::transport::descendant_kill_powershell_script(987, false);
+    assert!(live_script.contains("$rootExited = $false"), "{live_script}");
+    assert!(live_script.contains("$targets.Add($root)"), "{live_script}");
+
+    let args = super::transport::powershell_command_args(&script);
+    assert_eq!(
+        args,
+        vec![
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script.as_str()
+        ]
+    );
+}
+
+#[test]
 fn windows_taskkill_tree_arguments_force_kill_the_pid_tree() {
     assert_eq!(
         super::transport::taskkill_tree_args(4321),
@@ -743,6 +775,94 @@ fn batch_agent_settings(fake: &FakeAcpAgent, extra_args: &[&str]) -> crate::conf
         .env
         .insert("PATHEXT".to_string(), ".CMD;.EXE;.BAT;.COM".to_string());
     settings
+}
+
+#[cfg(windows)]
+fn background_batch_agent_settings(fake: &FakeAcpAgent, extra_args: &[&str]) -> crate::config::AcpConfig {
+    let mut settings = fake.config(extra_args);
+    let executable = settings.command.clone();
+    let bin_dir = fake.dir().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("bin dir");
+    let script = format!("@echo off\r\nstart \"\" /b \"{executable}\" %*\r\n");
+    std::fs::write(bin_dir.join("fake-acp-background.cmd"), script).expect("write background batch agent");
+    settings.command = "fake-acp-background".to_string();
+    settings
+        .env
+        .insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+    settings
+        .env
+        .insert("PATHEXT".to_string(), ".CMD;.EXE;.BAT;.COM".to_string());
+    settings
+}
+
+#[cfg(windows)]
+async fn wait_background_wrapper_gone(script_name: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut system = sysinfo::System::new();
+        system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let alive = system.processes().values().any(|process| {
+            process
+                .cmd()
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains(script_name))
+                && process
+                    .exe()
+                    .is_some_and(|exe| exe.to_string_lossy().to_ascii_lowercase().contains("cmd"))
+        });
+        if !alive {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background batch wrapper stayed alive"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_background_batch_agent_first_demand_and_detach_kills_descendant() {
+    let fake = FakeAcpAgent::new();
+    let client = AcpClient::new(background_batch_agent_settings(&fake, &["--ignore-stdin-eof"]));
+    assert_eq!(ensure(&client, true, false).await, AttachOutcome::Attached);
+    assert_eq!(fake.starts().len(), 1);
+    let pid = fake.starts()[0]["pid"].as_u64().expect("agent pid") as i32;
+    wait_background_wrapper_gone("fake-acp-background.cmd").await;
+    assert!(fake.requests().iter().any(|(method, _)| method == "initialize"));
+    let report = client.client_report().await.expect("report");
+    assert_eq!(report.state, crate::backend::lifecycle::ClientState::Attached);
+
+    client.detach(Duration::from_secs(2)).await;
+    wait_pid_gone(pid).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_background_batch_agent_doctor_probe_and_restart_kill_descendants() {
+    let fake = FakeAcpAgent::new();
+    let settings = background_batch_agent_settings(&fake, &["--ignore-stdin-eof"]);
+    let path = write_acp_config(&fake, &settings);
+    let state = crate::status::ConfigState::from_path(&path);
+    let client = AcpClient::new(settings);
+
+    let report = crate::preflight::local_preflight(&state, Some(&client), false, true).await;
+    assert!(report.ready, "{:?}", report.checks);
+    assert_eq!(fake.starts().len(), 1);
+    let first_pid = fake.starts()[0]["pid"].as_u64().expect("first pid") as i32;
+    wait_background_wrapper_gone("fake-acp-background.cmd").await;
+
+    assert_eq!(client.restart_plan().await.unwrap(), RestartPlan::Restartable);
+    assert_eq!(client.restart_server().await.unwrap(), RestartOutcome::Restarted);
+    let starts = fake.starts();
+    assert_eq!(starts.len(), 2, "restart spawns a replacement");
+    let second_pid = starts[1]["pid"].as_u64().expect("second pid") as i32;
+    assert_ne!(first_pid, second_pid);
+    wait_pid_gone(first_pid).await;
+
+    client.detach(Duration::from_secs(2)).await;
+    wait_pid_gone(second_pid).await;
 }
 
 #[cfg(windows)]
