@@ -49,9 +49,13 @@ tested the release commit on every platform.
    `Cargo.toml`, be the merge commit of a merged `release/<tag>` PR whose gate
    checks passed, and have the same tree as that PR's head. The tree equality
    closes the rebase-merge gap where newer `main` commits could enter the
-   tagged tree after the PR checks ran. Only then does the three-platform build
-   matrix run; `publish` needs the build, not a repeated test matrix. A
-   hand-pushed tag on an unrelated or unverified commit still cannot publish.
+   tagged tree after the PR checks ran. To keep that equality reachable,
+   `cargo xtask release` refuses to merge if `main` advanced while the release
+   branch waited (the release branch must be rebased and re-tested), and a
+   resumed merged cut verifies the merged PR head's tree before tagging. Only
+   then does the three-platform build matrix run; `publish` needs the build,
+   not a repeated test matrix. A hand-pushed tag on an unrelated or unverified
+   commit still cannot publish.
 5. **The smoke test stays human.** `cargo xtask release` keeps its Feishu smoke
    checklist before creating the release PR, because real-client card behavior
    cannot be fully exercised in CI.

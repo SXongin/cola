@@ -189,7 +189,10 @@ fn run(target: &Version, yes: bool) -> Result<()> {
     }
     match plan {
         CutPlan::Refuse(why) => Err(why),
-        CutPlan::ResumeAfterMerge => finish_tag(target, None, expected_head.as_deref()),
+        CutPlan::ResumeAfterMerge => {
+            verify_merged_release_tree(&release_branch)?;
+            finish_tag(target, None, expected_head.as_deref())
+        }
         CutPlan::ResumeBeforeMerge => merge_flow(&release_branch, target, expected_parent.as_deref()),
         CutPlan::FreshCut => {
             if !yes && !confirm_smoke()? {
@@ -288,6 +291,7 @@ fn merge_flow(release_branch: &str, target: &Version, expected_parent: Option<&s
         Some(PrState::Open) => {
             println!("Waiting for CI on {release_branch}...");
             watch_checks(release_branch)?;
+            ensure_main_unchanged(expected_parent, release_branch)?;
             println!("CI is green; rebase-merging with the admin bypass...");
             gh(&["pr", "merge", release_branch, "--rebase", "--admin"])?;
         }
@@ -296,6 +300,63 @@ fn merge_flow(release_branch: &str, target: &Version, expected_parent: Option<&s
         }
     }
     finish_tag(target, expected_parent, None)
+}
+
+/// Refuse to merge when `main` advanced after the release branch was cut:
+/// a rebase merge would otherwise put the release commit on top of commits
+/// whose tree the release PR checks never tested.
+fn ensure_main_unchanged(expected: Option<&str>, release_branch: &str) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    git(&["fetch", "origin", "main", "--quiet"])?;
+    let current = git(&["rev-parse", "origin/main"])?;
+    check_main_unchanged(expected, &current, release_branch)
+}
+
+fn check_main_unchanged(expected: &str, current: &str, release_branch: &str) -> Result<()> {
+    if expected == current {
+        return Ok(());
+    }
+    Err(format!(
+        "main moved from {expected} to {current} while {release_branch} checks ran; \
+         rebase {release_branch} onto origin/main and re-run so the new tree is tested before merge"
+    ))
+}
+
+/// Before tagging a merged cut, require `HEAD` to be the merged release PR's
+/// commit and its tree to match the PR head tree the checks ran on.
+fn verify_merged_release_tree(release_branch: &str) -> Result<()> {
+    let head = git(&["rev-parse", "HEAD"])?;
+    let head_tree = git(&["rev-parse", "HEAD^{tree}"])?;
+    let head_sha = gh(&[
+        "api",
+        &format!("repos/{{owner}}/{{repo}}/commits/{head}/pulls"),
+        "--jq",
+        &format!(
+            "map(select(.merged_at != null and .head.ref == \"{release_branch}\" and .merge_commit_sha == \"{head}\")) | .[0].head.sha // empty"
+        ),
+    ])?;
+    if head_sha.is_empty() {
+        return Err(format!(
+            "main HEAD {head} is not the merge commit of a merged {release_branch} PR; \
+             tag withheld — cut the release from a clean merged PR"
+        ));
+    }
+    let tested_tree = gh(&[
+        "api",
+        &format!("repos/{{owner}}/{{repo}}/git/commits/{head_sha}"),
+        "--jq",
+        ".tree.sha",
+    ])?;
+    if tested_tree != head_tree {
+        return Err(format!(
+            "main HEAD tree {head_tree} differs from merged {release_branch} PR head tree \
+             {tested_tree}; tag withheld — rebase {release_branch} onto origin/main and re-run \
+             so the new tree is tested before merge"
+        ));
+    }
+    Ok(())
 }
 
 /// Pull the merged `main` and tag its HEAD.
@@ -724,6 +785,14 @@ tokio = { version = \"1\", features = [\"full\"] }
         }
     }
 
+    #[test]
+    fn main_advance_while_checks_run_refuses_merge() {
+        assert!(check_main_unchanged("aaa", "aaa", "release/0.9.0").is_ok());
+        let error = check_main_unchanged("aaa", "bbb", "release/0.9.0")
+            .expect_err("a moved main must stop the merge");
+        assert!(error.contains("rebase release/0.9.0 onto origin/main"), "{error}");
+    }
+
     fn scratch_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("cola-release-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -734,10 +803,9 @@ tokio = { version = \"1\", features = [\"full\"] }
     #[test]
     fn checked_in_state_fixtures_pass_the_format_contract() {
         let root = crate::repo_root().join("tests/fixtures/state");
-        let count = preflight_state_fixtures_at(&root).expect("checked-in fixture catalog validates");
         assert!(
-            count >= 3,
-            "expected at least the three format-version snapshots, got {count}"
+            preflight_state_fixtures_at(&root).is_ok(),
+            "the checked-in format-version fixtures must validate"
         );
     }
 

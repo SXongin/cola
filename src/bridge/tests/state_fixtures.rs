@@ -327,11 +327,9 @@ fn every_state_fixture_upgrades_to_current_format_once() {
 #[test]
 fn missing_shipped_current_format_coverage_is_refused() {
     let root = tempfile::tempdir().unwrap();
-    copy_fixture(
-        "state-v1-chain-v1-sessions-v1",
-        &root.path().join("state-v1-chain-v1-sessions-v1"),
-    );
-    let error = validate_state_fixtures(root.path()).expect_err("older coverage alone is refused");
+    let dir = root.path().join("state-v1-chain-v3-sessions-v1");
+    copy_fixture("state-v1-chain-v3-sessions-v1", &dir);
+    let error = validate_state_fixtures(root.path()).expect_err("current sessions coverage is required");
     assert!(
         error.contains("no state fixture covers shipped sessions format version 2"),
         "{error}"
@@ -341,11 +339,13 @@ fn missing_shipped_current_format_coverage_is_refused() {
 #[test]
 fn missing_shipped_older_format_coverage_is_refused() {
     let root = tempfile::tempdir().unwrap();
-    copy_fixture(
-        "state-v1-chain-v3-sessions-v2",
-        &root.path().join("state-v1-chain-v3-sessions-v2"),
-    );
-    let error = validate_state_fixtures(root.path()).expect_err("current coverage alone is refused");
+    let dir = root.path().join("state-v1-chain-v1-sessions-v2");
+    copy_fixture("state-v1-chain-v3-sessions-v2", &dir);
+    let chain_path = dir.join("chain_records.json");
+    let chain = std::fs::read_to_string(&chain_path).unwrap();
+    let chain = chain.replacen("\"version\": 3", "\"version\": 1", 1);
+    std::fs::write(&chain_path, chain).unwrap();
+    let error = validate_state_fixtures(root.path()).expect_err("older sessions coverage is required");
     assert!(
         error.contains("no state fixture covers shipped sessions format version 1"),
         "{error}"
@@ -367,10 +367,25 @@ fn mislabeled_state_fixture_directory_is_refused() {
 }
 
 #[test]
-fn missing_or_empty_state_fixture_root_is_refused() {
+fn mixed_state_format_versions_in_one_fixture_are_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("state-v1-chain-v1-sessions-v1");
+    copy_fixture("state-v1-chain-v1-sessions-v1", &dir);
+    std::fs::write(dir.join("access.json"), r#"{"host":"ou_fixture_host"}"#).unwrap();
+    let error = validate_state_fixtures(root.path()).expect_err("mixed state versions are refused");
+    assert!(error.contains("mixes state format versions 0 and 1"), "{error}");
+}
+
+#[test]
+fn empty_state_fixture_root_is_refused() {
     let root = tempfile::tempdir().unwrap();
     let error = validate_state_fixtures(root.path()).expect_err("an empty root is refused");
     assert!(error.contains("contains no fixture directories"), "{error}");
+}
+
+#[test]
+fn missing_state_fixture_root_is_refused() {
+    let root = tempfile::tempdir().unwrap();
     let missing = root.path().join("does-not-exist");
     let error = validate_state_fixtures(&missing).expect_err("a missing root is refused");
     assert!(error.contains("is missing"), "{error}");
