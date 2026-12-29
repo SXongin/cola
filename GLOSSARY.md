@@ -24,12 +24,20 @@ _Avoid_: Engine, model, provider
 A configured **Backend** instance — one `[clients.<id>]` table plus the adapter `kind` behind it. One is active per cola process; switching the active one rewrites `bridge.default_client` and restarts cola (ADR-0090, ADR-0145).
 _Avoid_: client (bare — the Platform's users and the Codex/VS Code clients both use the word; `/client` is the slash command name), adapter (the adapter is what an Agent Client's `kind` selects)
 
+**ACP Agent**:
+A third-party program speaking the Agent Client Protocol over stdio to an **ACP Agent Client**; cola spawns and owns it as that client's **Runtime**. Distinct from an **agent** (what `/agent` selects inside a Session).
+_Avoid_: ACP server (the agent is a stdio subprocess, not a server), ACP adapter (the adapter is what `kind = "acp"` selects)
+
+**ACP Agent Client**:
+The **Agent Client** whose `kind = "acp"` spawns one configured **ACP Agent** process and serves all of its **Sessions** through it. It makes no **Peer Attachment** promise — cola connects only to the agent it spawned, neither advertising nor forbidding any peer capability of the underlying agent (ADR-0147).
+_Avoid_: ACP adapter, peer sync (that is **Peer Attachment**, which this kind does not claim)
+
 **Agent Capabilities** (`AgentCapabilities`):
 The one declaration an **Agent Client** makes about what its attachment can produce — the axes ADR-0106 records (background runs, child-agent mode, **child evidence**, plan, compaction, usage, questions, modes, session/turn diffs, MCP), plus the derived `reports_live_runs()` the live-run ledger reads. The permission always-scope is **not** here: it is per request (`PermissionRequest::always_supported`, ADR-0018). Read per attachment, not per **Session**, because a reattach can change it. Every capability-gated card surface gates on it and is omitted — never rendered empty and never guessed — when its gate is false (ADR-0106). Distinct from the **Model Surface**, which describes *choices* rather than the presence of a surface.
 _Avoid_: feature flags (they describe cola's build, not the attached client), client profile
 
 **Agent Run**:
-One child agent/thread a **Turn** set running — OpenCode's `task`/`subagent` child session, or Codex's collaboration agent — as one neutral fact: a live identity (`run_id`: the child id, the id first minted for it; later ids are aliases), the durable **Task Run Id** it maps to (`task_run_id`: its child id; a report naming no child starts a call-keyed run, ADR-0080, amended; ADR-0105), a label, the child's activity, a status, and the calls that **launched**, **addressed** or **reported** on it. A report (Codex's `subAgentActivity`) updates the run rather than rendering as a **Tool Panel**; a call that addresses an existing run (`sendInput`/`wait`/`closeAgent`) is a receipt on it. It is a read-model fact, so the panel's liveness line, the **Background Task Ledger** row, the completion entry and `/sub` read the same run (ADR-0105). Distinct from a **Background Task**: a run is live work whether or not it outlived its Turn.
+One child agent/thread a **Turn** set running — OpenCode's `task`/`subagent` child session, Codex's collaboration agent, or an ACP agent's exposed subagent child session — as one neutral fact: a live identity (`run_id`: the child id, the id first minted for it; later ids are aliases), the durable **Task Run Id** it maps to (`task_run_id`: its child id; a report naming no child starts a call-keyed run, ADR-0080, amended; ADR-0105), a label, the child's activity, a status, and the calls that **launched**, **addressed** or **reported** on it. A report (Codex's `subAgentActivity`) updates the run rather than rendering as a **Tool Panel**; a call that addresses an existing run (`sendInput`/`wait`/`closeAgent`) is a receipt on it. It is a read-model fact, so the panel's liveness line, the **Background Task Ledger** row, the completion entry and `/sub` read the same run (ADR-0105). Distinct from a **Background Task**: a run is live work whether or not it outlived its Turn.
 _Avoid_: subagent call (that is the launching **Tool Call**), task (the OpenCode tool id), child session (the Backend's identity, not the run)
 
 **Peer Attachment**:
@@ -247,7 +255,7 @@ The stable identity of one run, and the key its **Task Ending**s are recorded un
 _Avoid_: Call id (the launch's own id, one spelling), shell id / child id (the run's other names)
 
 **Runtime**:
-The one process an **Agent Client** attaches to or owns, and what `/restart-runtime` acts on: OpenCode's server (an **Owned Server**, a **Coexistent Server**, or the **Shared Service**), Codex's **app-server daemon**, and, once ACP lands, the agent process cola spawns. It is the neutral noun that lets one command answer for every client without naming a provider. Distinct from the **Backend** (the provider — OpenCode, Codex), the **Agent Client** (the configured instance), and an **agent** (what `/agent` selects inside a session).
+The one process an **Agent Client** attaches to or owns, and what `/restart-runtime` acts on: OpenCode's server (an **Owned Server**, a **Coexistent Server**, or the **Shared Service**), Codex's **app-server daemon**, and an **ACP Agent Client**'s spawned **ACP Agent** process. It is the neutral noun that lets one command answer for every client without naming a provider. Distinct from the **Backend** (the provider — OpenCode, Codex), the **Agent Client** (the configured instance), and an **agent** (what `/agent` selects inside a session).
 _Avoid_: server (that is OpenCode's concrete form — Codex's daemon is shared and not cola's), backend (that is the provider), agent (that is the in-session selection)
 
 **Runtime Reconciliation**:
@@ -455,6 +463,10 @@ _Avoid_: Model list, the provider's catalog (the catalog is the Agent Client's)
 What an **Agent Client** declares for `/model`, and where each axis may change: the running selection (`current`) plus a list of `ModelScope`s, each with a title, a `ChangeScope` (`ThisTurn` / `NewThread`), a `PickKind` (`Model` / `DrillDown` — a pick's behaviour, independent of the scope's name), its options, an optional note and an optional hand-write hint. The bridge renders scopes and assumes no shape: OpenCode maps its provider → model tree onto two levels (visually unchanged), while Codex declares a **single** `ThisTurn` `model` scope (titled 「模型」 — the pick is a one-shot **Pending Model**, never a switch of the running pair) whose options are the built-in catalog, the config default and the current channel's `/models` ids, and whose values and hand-write hint are `<provider>/<model>` (the neutral `codex/<id>` only when the channel is unknown). There is no provider scope, pair row or drill on Codex: its note states once that a provider is a **config fact** — edit `model_provider` in the daemon's `config.toml` and restart it (#930). `[profiles.*]` is not a source: Codex 0.134+ does not read it. A further client only has to answer this description, and a scope with no options renders its note and hint, never an empty button group.
 _Avoid_: Model card (that is the rendering), model picker (the card component), provider tree (OpenCode's projection of its catalog, not a domain fact)
 
+**Session Config Option**:
+One agent-declared select or boolean setting for an ACP **Session** (ACP's `configOptions`, such as a model parameter, speed or reasoning level), changed by `session/set_config_option` and updated by `config_option_update`. Model-category options map to `/model`, mode-category options and legacy modes map to `/agent`, and the rest ride the generic `/settings` + **Session Card** surface (ADR-0147).
+_Avoid_: Thread Settings (that is Codex's server-owned thread state), Model Surface (that is the model picker)
+
 **Variant**:
 A model-declared reasoning-effort setting (e.g. "low"/"high"/"minimal"), selectable per session via the `/think` command. Each model declares its own variant set — there is no universal scale across models — and "unset" means the server's default for that model. Selecting a model that doesn't declare the current session's variant clears it. How it reaches the backend is generation-specific: V1 sends `PromptInput.variant` per prompt, while V2 carries it inside the session's durable model ref (a session switch, not a prompt field). The user-facing label on cards is "思考等级"/thinking; "variant" is the backend protocol term, never a command name.
 _Avoid_: Thinking level as the domain term (it's the presentation label); calling the command `/variant`
@@ -522,11 +534,23 @@ _Avoid_: Free-text answer, custom option, note
 
 **Elicitation** (MCP 输入请求):
 A structured input request raised by an MCP server while it serves a tool, a resource, or its own connection — distinct from a **Question**, which the model asks. It names the server asking, and its answer supplies data to that server connection: a Session-owned elicitation takes the ordinary Question path, while one owned only by a directory belongs to a **Location Form**. The one exception is a secret-format field (`password`, and defensively `secret`): a form carrying one is decline-only whichever owner it has, because the Feishu card is a shared surface either way (ADR-0103's 2026-11-09 update). Distinct from a **Permission**, which decides whether a tool may act rather than asking for data (ADR-0103).
-_Avoid_: Question (that is the model's prompt), permission (that is a tool's access decision)
+_Avoid_: Question (that is the model's prompt), permission (that is a tool's access decision), ACP Elicitation (that is the agent's request)
+
+**ACP Elicitation**:
+A structured input request an **ACP Agent** raises over the connection (`elicitation/create`): a form takes the ordinary **Question** path, a URL request renders a consent card naming the full host and URL and opens it on accept, and a request-scoped one with no **Session** routes to the Chat that initiated the operation, else the Host's main conversation. Distinct from an **Elicitation**, which is an MCP server's request (ADR-0147).
+_Avoid_: Elicitation (bare — that is the MCP server's request)
 
 **Location Form** (目录级输入请求):
 An **Elicitation** whose MCP connection belongs to a directory rather than to a Session, so no Session — and no **Turn** — owns it. It carries no requester: its answer speaks for every Session using that directory — or, for a caller-less form on a shared connection, for every directory holding it (ADR-0103).
 _Avoid_: Session-less question, global form (the wire sentinel, not the concept)
+
+**Root Set**:
+The workspace scope of an ACP **Session** — its `cwd` plus any `additionalDirectories` cola sent — that bounds the host file and terminal work cola performs for that Session. Operations inside it run directly; an out-of-root request or a write to an execution-controlling file asks the user through a **Permission** confirmation card (ADR-0147).
+_Avoid_: sandbox (the agent process itself is not confined), workspace roots (that is the ACP spelling)
+
+**Permission Option**:
+One agent-offered answer to a **Permission** request (ACP's `optionId`, `name`, `kind`): the card styles it by `kind`, labels it with the agent's own `name` and replies with the chosen `optionId`. Existing clients project their fixed once/always/reject decisions onto the same list (ADR-0147).
+_Avoid_: Permission button (that is the card element), decision (that is the user's answer, `PermissionDecision`)
 
 **Session Card** (会话卡):
 The one **Card** a **Session** renders into, whatever drives it. A renderer (a **Turn**, an external follow, a Wake continuation) owns it while the Session runs — then it streams, and `/card` pulls it down to the newest position (ADR-0043). When nothing owns it, `/card` posts it from a **Session Snapshot** read in its idle state: read-only, one-shot, joining no **Card Chain** and no Chain Record. It carries the status line, a count-only pointer to the requests waiting on the user, and the 最近对话 tail. An **Interaction Block** never rides an idle card — an unanswered **Permission**/**Question** *is* a session state, so it lives on a live card (inline on the **Turn** it blocks) or on its own standalone card (ADR-0074).
@@ -740,6 +764,8 @@ _Avoid_: Notification, message, signal
 
 - A **Bot** contains one **Platform** and one or more **Backend** adapters
 - A cola process has one active **Agent Client**: a supported client attaches to a runtime as a **Peer Attachment** (one **Session**, two faces, both able to answer the same pending **Permission**), while an **Owned Runtime** client is the only face on the agent it started (ADR-0090)
+- An **ACP Agent Client** owns one lazily spawned **ACP Agent** process as its **Runtime**, shared by all of its **Sessions**; no **Peer Attachment** is promised or forbidden (ADR-0147)
+- `/settings` renders ACP **Session Config Option**s not owned by `/model` or `/agent` (ADR-0147)
 - `/client` switches the one active **Agent Client** by rewriting `bridge.default_client` and restarting cola; **Session Mapping**s, **Chain Record**s, surfaces and terminal records stay scoped to their client id, while a successful switch clears every **Pending Session** (ADR-0091, ADR-0145)
 - A **Backend** attachment speaks exactly one **Generation**; its **Generation Strategy** is the adapter-internal module that owns it, and the **Attached Generation** is a property of the attachment, never of a **Session** (ADR-0055)
 - Every inbound message or card action carries exactly one **Principal** (its sender or clicking user), which the **Access List** authorizes

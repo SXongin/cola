@@ -1,0 +1,180 @@
+# An ACP agent is one generic Agent Client kind
+
+> **Amends ADR-0090 decision 4**: the deferred ACP mode lands as the generic
+> `kind = "acp"` Agent Client — one cola-spawned ACP v1 stdio agent process,
+> full client-side file-system/terminal callbacks on the host, and no **Peer
+> Attachment** promise (neither advertised nor forbidden).
+>
+> **Extends the neutral model**: `PermissionRequest` carries the agent's option
+> list, `TokenUsage` carries optional cost, and ACP's session config options get
+> a generic `/settings` + **Session Card** surface beside `/model` and `/agent`.
+
+## Context
+
+ADR-0090 decision 4 put ACP aside as a later, cola-owned mode for breadth:
+agents that only speak the Agent Client Protocol over stdio, with the agent as
+cola's subprocess. ACP v1 is now stable and covers far more than the early
+research recorded: session setup/list/resume/close/delete/title, plans,
+compaction, usage and cost, subagents with exposed child sessions, elicitation
+(form and URL), session config options, legacy session modes, notices, slash
+commands, authentication status, and agent/terminal auth methods. ACP v2 is
+still a preview and is out of scope.
+
+cola's neutral vocabulary was already borrowed from ACP (ADR-0105's `ToolKind`,
+ADR-0106's capability-first rendering and ADR-0107's copy). The local
+environment can exercise four real agents: `opencode acp` 2.6.7 and
+`hermes-acp` 1.1.0 on Linux, plus `codex-acp` (wrapping `codex`) and a Claude
+ACP adapter on Windows. `codex-acp` is a smoke agent for the ACP client surface,
+not a replacement for the native `codex` peer path; the same stays true for
+OpenCode.
+
+## Decision
+
+**1. One generic `kind = "acp"` Agent Client, explicit launch configuration.**
+`[clients.<id>] kind = "acp"` adds `command`, `args` and `env`; cola spawns any
+ACP v1 agent that command starts and speaks ACP v1 over stdio. There are no
+brand presets, no PATH discovery and no install management — the user installs
+and authenticates the agent outside cola. Native `opencode` and `codex` kinds
+are unchanged and remain the **Peer Attachment** paths. One Agent Client is
+active per cola process; `/client` switches and restarts as ADR-0145 defines,
+and per-chat multi-client routing stays deferred.
+
+**2. An ACP Agent Client makes no peer promise.** cola connects only to the
+agent process it spawned itself. Whether the underlying agent happens to expose
+peer-like behavior to another face is neither advertised nor forbidden; cola
+does not configure or describe an ACP Agent Client as peer sync, and does not
+attempt to attach to an externally started ACP agent or a future HTTP transport
+in this cut.
+
+**3. One lazily spawned agent process per active ACP Agent Client.** All of the
+client's Sessions share one long-lived subprocess, created on first use;
+`session/new` carries each Session's directory as its absolute `cwd`. If the
+process exits, the next operation spawns a fresh one. `/restart-runtime` owns
+this process and restarts it. Restoring a mapped Session across a cola restart
+or process respawn uses `session/resume` when the agent advertises
+`sessionCapabilities.resume`, else `session/load` when it advertises
+`loadSession` (replay rebuilds the adapter cache). An agent that advertises
+neither is told plainly that the Session was lost and is guided to `/new`; cola
+never pretends a mapped Session survived.
+
+**4. The client-side ACP surface is real, not withheld.** Initialize advertises
+`fs.readTextFile`, `fs.writeTextFile`, `terminal`, `plan`, `session.compaction`,
+`subagents`, `session.configOptions.boolean`, `elicitation` (both `form` and
+`url`), and agent-method authentication; `auth.terminal` is not advertised.
+`session.notices` is not advertised in this cut (the agent falls back to an
+ordinary `agent_message`, which the existing card renders); a follow-up issue
+tracks a transient notice surface.
+
+- **Host callbacks are confined by the Session's root set.** The root set is
+  the Session's `cwd` (plus any `additionalDirectories` cola sends). `fs/*`
+  paths and `terminal/*` `cwd`s resolved inside the root set execute directly.
+  A path or `cwd` outside it is not hard-denied: cola raises its own
+  **Permission** confirmation card (allow once / reject) and executes on
+  approval. Writes to execution-controlling files (version-control hooks, agent
+  or editor settings, MCP configuration) also ask through that card. The agent's
+  own `session/request_permission` is a separate, agent-driven request and keeps
+  using the existing Permission card; rejecting a host callback never triggers
+  one on its own.
+- **Authentication is protocol-internal, agent-method only.** An
+  `auth_required` error (or an advertised unauthenticated status) raises an
+  auth card listing the agent's agent-type `authMethods`; a click calls
+  `authenticate(methodId)`. A terminal-type method is shown as instructions and
+  never invoked. Any URL or instructions the agent sends while authenticating
+  render on the card. Flows that need a loopback callback or a browser on the
+  cola host are best-effort: a loopback URL or timeout produces a clear
+  instruction to finish on the cola host or by running the agent's own login
+  command, plus retry — no tunnel, proxy or faked success. Logout and an
+  interactive auth-status screen are deferred with terminal auth.
+
+**5. Prompt content and slash commands.** Feishu prompt attachments map to ACP
+content blocks according to the agent's `promptCapabilities`: the baseline is
+`text` + `resource_link`; images become `image` when advertised; text files use
+`embeddedContext` when advertised, else `resource_link`; audio is never sent.
+No block type the agent did not advertise is sent. `available_commands_update`
+is not turned into a command catalog or picker: agent slash commands are
+ordinary prompt text (`/cmd args`), and unknown `/cmd` continues to pass through
+as prompt text. A follow-up issue covers cola command shadowing and the growing
+scarcity of command sigils beyond ACP (the `#` token currently belongs to skills
+alone).
+
+**6. ACP maps onto the existing neutral model, extending it only where ACP
+carries a fact the model lacked.**
+
+- **Turns, tools and permissions.** Text/thought/user chunks, `tool_call` and
+  `tool_call_update` (kind, title, locations, content including diff, terminal
+  and session references), plans, cancellation and stop reasons map onto the
+  existing Turn/Tool Panel/Todo/cancel paths. `session/request_permission` keeps
+  the existing Permission card, but the neutral `PermissionRequest` is extended
+  to carry the agent's option list (`optionId`, `name`, `kind`); the card styles
+  each by `kind`, shows the agent's own label and replies with the chosen
+  `optionId`. Existing clients project their fixed once/always/reject decisions
+  onto the same option list. `/autoaccept` still applies only to ordinary
+  requests and their allow-once option.
+- **Usage, cost and compaction.** `usage_update` maps context tokens into
+  `TokenUsage` and gains an optional `cost { amount, currency }` field rendered
+  in the Turn card footer when present; compaction updates map onto the existing
+  Compaction path.
+- **Subagents.** The client advertises `subagents`; an exposed child session
+  and its `subagent_update` state map to the existing **Agent Run** / live-run
+  ledger facts.
+- **Elicitation.** Form mode maps to an ordinary **Question** on the owning
+  Session; URL mode renders a consent card naming the full host and URL, and on
+  accept returns `accept` and opens the link; `elicitation/complete` clears it.
+  A session-scoped request routes to the Chat that owns the Session; a
+  request-scoped one with no Session routes to the Chat that initiated the
+  operation, else the Host's main conversation.
+- **Model, agent mode and other config options.** ACP `configOptions` is the
+  preferred surface (legacy `modes` remains a fallback for agents that only send
+  it). Options in category `model` map to `/model`; category `mode` and legacy
+  modes map to `/agent`; every other select/boolean option is carried by a new
+  generic **Session Config Option** surface reachable from a new `/settings`
+  command and a Session Card entry. It sends `session/set_config_option` and
+  follows `config_option_update`. Model-category options never use a vendor
+  provider tree.
+- **Sessions.** `session/list` feeds the existing `/switch` list/adopt path;
+  `session/set_title` feeds `/name`; `session/close` is called only by
+  `release_idle_session` when close is advertised; `session/delete` maps to
+  `Backend::delete_session` (no command calls it today); `fork` is not wired.
+  `/switch forget` only unmaps the Chat — it never closes or deletes the agent
+  Session — and `release_session` does not call `session/close` because ACP
+  close cancels ongoing work, unlike a mirror release.
+- **Absent surfaces stay absent.** ACP carries no background-run read, no
+  session/turn diff read and no MCP status pull; those capability gates remain
+  false rather than being faked.
+
+**7. Acceptance runs against real agents.** The smoke matrix is `opencode acp`
+and `hermes-acp` locally, `codex-acp` over the existing Codex install, and a
+Claude ACP adapter on Windows. Binary paths and adapter package versions are
+recorded when the smoke run is built; none of them becomes a cola preset.
+
+## Considered options
+
+- **Per-vendor ACP adapters or brand presets.** Rejected: one ACP v1 adapter
+  plus explicit launch configuration covers every ACP agent, and presets would
+  have to track each vendor's CLI.
+- **One agent process per Session or per directory.** Rejected: ACP's session
+  model already multiplexes sessions in one connection, and one process per
+  client matches `/restart-runtime`, shared auth state and `session/list`.
+- **Hard-deny out-of-root host callbacks.** Rejected: agents do not
+  automatically raise a Permission card after a host callback error, so denial
+  degrades compared with other ACP clients. Confirmation preserves parity while
+  keeping the user in control.
+- **Drop protocol authentication and only print login instructions.** Rejected
+  after confirming that agent-method auth can work for remote flows; loopback
+  cases still fall back to instructions instead of building a proxy.
+- **Advertise `session.notices` immediately or add a command catalog now.**
+  Rejected for the first cut: both need a new neutral surface/namespace design,
+  so the adapter lets agents use their specified fallbacks and records the
+  follow-ups instead.
+
+## Consequences
+
+- ACP joins the Agent Client set without becoming a peer promise or forcing
+  per-chat multi-client routing.
+- Permission cards, usage footers and the Session Card gain neutral fields or
+  entries that all clients must tolerate; existing adapter tests keep the old
+  three-button/default rendering.
+- `/settings`, an auth confirmation card and the loopback warning are new
+  user-facing surfaces that need card/render tests and docs.
+- Two follow-ups are recorded as GitHub issues: an ACP session-notice surface,
+  and agent command catalogs / cola command shadowing and notation.
