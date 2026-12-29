@@ -356,3 +356,22 @@ async fn setup_json_reports_feishu_and_local_agent_verdicts_separately() {
     assert_eq!(value["local_agent"]["checks"][0]["label"], "Agent 客户端");
     assert_eq!(value["local_agent"]["checks"][0]["status"], "fail");
 }
+
+#[test]
+fn setup_validation_accepts_an_acp_client_config_and_keeps_it_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cola.toml");
+    let original = "# keep head\n[feishu]\napp_id = \"cli_1\"\napp_secret = \"s\"\n\n\
+                    [clients.ada]\nkind = \"acp\"\ncommand = \"/usr/local/bin/acp-agent\"\n\
+                    args = [\"--stdio\"]\n\n[clients.ada.env]\nACP_TOKEN = \"secret\"\n";
+    std::fs::write(&path, original).unwrap();
+
+    let state = config::inspect(&path);
+    assert!(
+        matches!(state, ConfigState::Existing(_)),
+        "a valid acp client must pass setup inspection: {state:?}"
+    );
+    let outcome = config::ensure_minimal_client_scaffold(&path, true, true).unwrap();
+    assert!(!outcome.written, "explicit acp client config is left alone");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}

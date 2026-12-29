@@ -154,3 +154,33 @@ async fn every_outcome_row_matches_the_table() {
         }
     }
 }
+
+#[test]
+fn acp_restart_copy_uses_the_neutral_process_noun() {
+    let noun = crate::feishu::card::restart::runtime_noun(ClientKind::Acp);
+    assert_eq!(noun, "ACP Agent 进程");
+    for may_start in [true, false] {
+        let text = no_runtime_text(ClientKind::Acp, may_start);
+        assert!(text.contains(noun), "{text}");
+        assert!(!text.contains("OpenCode"), "{text}");
+        assert!(!text.contains("Codex"), "{text}");
+    }
+    let not_owned = not_owned_text(ClientKind::Acp);
+    assert!(not_owned.contains(noun), "{not_owned}");
+    assert!(!not_owned.contains("OpenCode"), "{not_owned}");
+}
+
+#[tokio::test]
+async fn an_acp_restart_reports_the_neutral_restarted_outcome() {
+    use crate::bridge::test_support::*;
+
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let (app, _platform) = build_app(cfg, MockBackend::new(realistic_parts())).await;
+    let flow = app.flow_handles();
+    assert_eq!(
+        crate::bridge::restart::outcome_text(&flow, ClientKind::Acp, RestartOutcome::Restarted).await,
+        "♻️ 已重启 ACP Agent 进程。"
+    );
+}

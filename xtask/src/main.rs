@@ -246,23 +246,27 @@ fn run_fmt() {
 /// it. This is its format gate: the same `rustfmt --check` the rest of the tree
 /// gets, with the edition the fixture is compiled under.
 fn check_fixture_format() {
-    let fixture = repo_root().join("src/codex/fixtures/proxy_fixture.rs");
     let rustfmt = std::env::var_os("RUSTFMT").unwrap_or_else(|| "rustfmt".into());
-    let status = Command::new(rustfmt)
-        .args(["--edition", "2024", "--check"])
-        .arg(&fixture)
-        .status()
-        .unwrap_or_else(|error| {
-            eprintln!("error: running rustfmt on {}: {error}", fixture.display());
-            exit(1);
-        });
-    if !status.success() {
-        eprintln!(
-            "{} is not rustfmt-clean; run: rustfmt --edition 2024 {}",
-            fixture.display(),
-            fixture.display()
-        );
-        exit(status.code().unwrap_or(1));
+    for fixture in [
+        repo_root().join("src/codex/fixtures/proxy_fixture.rs"),
+        repo_root().join("src/acp/fixtures/fake_acp_agent.rs"),
+    ] {
+        let status = Command::new(&rustfmt)
+            .args(["--edition", "2024", "--check"])
+            .arg(&fixture)
+            .status()
+            .unwrap_or_else(|error| {
+                eprintln!("error: running rustfmt on {}: {error}", fixture.display());
+                exit(1);
+            });
+        if !status.success() {
+            eprintln!(
+                "{} is not rustfmt-clean; run: rustfmt --edition 2024 {}",
+                fixture.display(),
+                fixture.display()
+            );
+            exit(status.code().unwrap_or(1));
+        }
     }
 }
 
