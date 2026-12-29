@@ -1,8 +1,10 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
 
+mod acp;
 mod autostart;
 mod backend;
 mod bridge;
+mod client_support;
 mod codex;
 mod companion;
 mod stop;
@@ -38,7 +40,6 @@ mod windows_process;
 use clap::Parser;
 use std::io::IsTerminal;
 use std::sync::Arc;
-use tracing_subscriber::{EnvFilter, util::SubscriberInitExt};
 
 #[derive(Parser)]
 #[command(name = "cola", about = "Bridge bot connecting OpenCode to Feishu")]
@@ -239,20 +240,6 @@ fn resolve_config_or_exit(explicit: &Option<String>) -> std::path::PathBuf {
             );
             std::process::exit(1);
         }
-    }
-}
-
-/// The active Agent Client this build can actually construct (ADR-0090 §5).
-///
-/// Both known kinds have a `Backend` in this build: OpenCode's is the legacy
-/// adapter, Codex's landed with ticket #879 (thread discovery, the adapter-owned
-/// subscription and the neutral read model). The gate stays explicit — a future
-/// `kind` with no adapter must be refused here rather than booting with the
-/// legacy OpenCode settings the config did not ask for. Resolution itself stays
-/// pure and `cola config validate` still calls such a config valid.
-fn require_supported_client(active: &config::ActiveClient) -> anyhow::Result<()> {
-    match active.kind {
-        config::ClientKind::Opencode | config::ClientKind::Codex => Ok(()),
     }
 }
 
@@ -1646,6 +1633,7 @@ fn target_client_with_environment(
                 Box::new(codex::lifecycle::ManagedProbe),
             )))
         }
+        config::ClientKind::Acp => Some(Arc::new(acp::AcpClient::new(active.acp()?.clone()))),
     }
 }
 
@@ -1727,7 +1715,6 @@ impl setup::SetupProbe for LiveSetupProbe {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let _ = cli.companion_marker;
-
     // Print the version before any config/log/lock machinery (ADR-0027): a
     // version query must work even for a bot whose config is broken.
     if cli.version || matches!(cli.subcommand.as_ref(), Some(Subcommand::Version)) {
@@ -1797,38 +1784,16 @@ async fn main() -> anyhow::Result<()> {
     // OpenCode options into the effective config keeps every later reader on
     // one set of settings rather than re-interpreting `[clients.*]`.
     let active = cfg.resolve_active_client()?;
-    require_supported_client(&active)?;
+    client_support::require_supported_client(&active)?;
     // The one owner of the on-disk layout (ADR-0090 §6): every path below —
     // the log, the singleton lock, the Owned Server's pid record, the Session
     // sidecars — is derived from it rather than from a hand-joined `.cola`.
     let layout = state::StateLayout::from_config(&cfg);
 
     // Logs always append to a file (default ~/.cola/cola.log; --log-file
-    // overrides) so a restart keeps history instead of wiping it like a shell
-    // `>` redirect does. The file is ANSI-free and rotates daily: yesterday's
-    // content moves to cola-YYYY-MM-DD.log, older files are swept after
-    // `log_days`. When stdout is a real terminal it mirrors the logs too (with
-    // ANSI); a redirected stdout gets no cola logs, so the redirect target
-    // stays clean and the file is authoritative. `logging` owns the wiring —
-    // including the mirror layer's own field formatter, which keeps its
-    // span-fields extension private (see `logging::subscriber`).
+    // overrides), rotate daily, and mirror on a real terminal.
     let log_path = cli.log_file.clone().unwrap_or_else(|| layout.log());
-    let daily = logging::DailyLog::new(log_path.clone(), cfg.bridge.log_days)?;
-    // The mirror layer's default writer is the `fn() -> Stdout` maker, which
-    // is what implements `MakeWriter` (a bare `Stdout` does not).
-    let mirror = std::io::stdout()
-        .is_terminal()
-        .then_some(std::io::stdout as fn() -> std::io::Stdout);
-    logging::subscriber(
-        daily,
-        mirror,
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| "cola=info".into()),
-    )
-    .init();
-    tracing::info!("logging to {}", log_path.display());
-    // Every boot records the exact build in the log so a report can be traced
-    // back to a release or a dev build (ADR-0027).
-    tracing::info!("{}", version::display_version());
+    logging::init(&log_path, cfg.bridge.log_days)?;
 
     // Grab the singleton lock BEFORE touching the network or the store — a
     // duplicate cola must die before it can double-connect to the Feishu WS. A
@@ -1888,7 +1853,9 @@ async fn main() -> anyhow::Result<()> {
         config::ClientKind::Codex => {
             let settings = match &active.settings {
                 config::ClientSettings::Codex(settings) => settings.clone(),
-                config::ClientSettings::Opencode(_) => unreachable!("the arm selects codex settings"),
+                config::ClientSettings::Opencode(_) | config::ClientSettings::Acp(_) => {
+                    unreachable!("the arm selects codex settings")
+                }
             };
             crate::codex::computer_use_host::spawn_if_enabled(settings.capabilities.computer_use);
             let environment = codex::discovery::Environment::from_env()?;
@@ -1904,6 +1871,7 @@ async fn main() -> anyhow::Result<()> {
             let url = attach_at_boot(&client, eager).await?;
             (Arc::new(client), url)
         }
+        config::ClientKind::Acp => acp::boot_client(&active).await?,
     };
 
     tracing::info!(
@@ -4352,7 +4320,8 @@ start_server = "never"
         let active = cfg.resolve_active_client().unwrap();
         assert_eq!(active.kind, config::ClientKind::Codex);
 
-        require_supported_client(&active).expect("the codex adapter is constructed by this build");
+        client_support::require_supported_client(&active)
+            .expect("the codex adapter is constructed by this build");
     }
 
     #[test]
@@ -4360,6 +4329,6 @@ start_server = "never"
         let mut cfg: config::Config =
             toml::from_str("[feishu]\napp_id = \"cli_test\"\napp_secret = \"secret\"\n").unwrap();
         let active = cfg.resolve_active_client().unwrap();
-        require_supported_client(&active).unwrap();
+        client_support::require_supported_client(&active).unwrap();
     }
 }

@@ -205,6 +205,7 @@ fn configured_clients(cfg: &config::Config) -> (Option<String>, Vec<ConfiguredCl
                 opencode_endpoint(entry.opencode.url.as_deref()),
             ),
             Some("codex") => ("codex".to_string(), codex_endpoint.clone()),
+            Some("acp") => ("acp".to_string(), entry.acp_endpoint_hint()),
             Some(other) => (other.to_string(), "unknown".to_string()),
             None => ("unknown".to_string(), "unknown".to_string()),
         };
@@ -391,6 +392,96 @@ pub(crate) async fn client_branch_checks(
                 .unwrap_or_default();
             opencode_checks(client, start_server).await
         }
+        config::ClientKind::Acp => acp_checks(active, client, include_turn_row || check_turn).await,
+    }
+}
+
+/// ACP's preflight rows: command resolution always; in `cola doctor`, also the
+/// explicit initialize probe. Setup and `/client` preflight never spawn.
+async fn acp_checks(
+    active: &ActiveClient,
+    client: Option<&dyn Backend>,
+    include_initialize: bool,
+) -> Vec<Check> {
+    let Some(settings) = active.acp() else {
+        return vec![Check::fail(
+            "ACP 命令",
+            "活动 ACP Agent Client 缺少启动配置；请运行 `cola config validate` 检查",
+        )];
+    };
+    let resolved = crate::acp::resolve_command(&settings.command, std::env::var_os("PATH").as_deref());
+    let mut checks = Vec::new();
+    match &resolved {
+        Some(path) => checks.push(Check::pass(
+            "ACP 命令",
+            format!(
+                "{}（解析为 {}，参数 {}）",
+                settings.command,
+                path.display(),
+                settings.args.len()
+            ),
+        )),
+        None => checks.push(Check::fail(
+            "ACP 命令",
+            format!(
+                "无法解析 ACP Agent 命令 `{}`；请安装该程序或把 `command`/`env` 配成可执行的路径",
+                settings.command
+            ),
+        )),
+    }
+    if include_initialize {
+        checks.push(acp_initialize_check(active, client).await);
+    }
+    checks
+}
+
+async fn acp_initialize_check(active: &ActiveClient, client: Option<&dyn Backend>) -> Check {
+    let command = active
+        .acp()
+        .map(|settings| settings.command_line())
+        .unwrap_or_default();
+    let Some(client) = client else {
+        return Check::fail("ACP 初始化", format!("无法构建 ACP 客户端（命令 `{command}`）"));
+    };
+    let never_busy = || false;
+    let request = crate::backend::EnsureAttached {
+        allow_spawn: true,
+        heal_when_busy: false,
+        busy: &never_busy,
+        boot: false,
+    };
+    match client.ensure_attached(request).await {
+        Ok(crate::backend::AttachOutcome::Attached) => match client.client_report().await {
+            Some(report) if report.state == ClientState::Attached => Check::pass(
+                "ACP 初始化",
+                format!(
+                    "{}；agent {}，version {}，{}",
+                    report.detail,
+                    report
+                        .capabilities
+                        .iter()
+                        .find(|capability| capability.name == "agent")
+                        .map(|capability| capability.value.as_str())
+                        .unwrap_or("unknown"),
+                    report.version.as_deref().unwrap_or("unknown"),
+                    report.surface_source.as_deref().unwrap_or("protocol unknown")
+                ),
+            ),
+            Some(report) => Check::fail(
+                "ACP 初始化",
+                format!("ACP Agent 未处于已初始化状态：{}", report.detail),
+            ),
+            None => Check::fail("ACP 初始化", "ACP 客户端没有返回诊断报告".to_string()),
+        },
+        Ok(crate::backend::AttachOutcome::Serverless) => Check::fail(
+            "ACP 初始化",
+            format!("ACP Agent `{command}` 未启动；初始化没有发生"),
+        ),
+        Ok(crate::backend::AttachOutcome::Inconclusive { url, evidence }) => Check::fail(
+            "ACP 初始化",
+            format!("ACP Agent `{command}` 状态未知（{url}）：{evidence}"),
+        ),
+        Err(error) => Check::fail("ACP 初始化", format!("ACP Agent `{command}` 初始化失败：{error}")),
     }
 }
 

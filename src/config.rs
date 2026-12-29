@@ -2,7 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+mod acp;
 mod codex;
+use acp::ACP_CLIENT_KEYS;
+#[allow(unused_imports)]
+pub use acp::AcpConfig;
 use codex::{CODEX_CLIENT_KEYS, RETIRED_APPLY_ON_ADOPT, RETIRED_APPLY_ON_ADOPT_REPLACEMENT};
 #[allow(unused_imports)]
 pub use codex::{CodexCapabilityOptions, CodexConfig, CodexConnectionOptions, CodexNewThreadDefaults};
@@ -596,6 +600,8 @@ pub enum ClientKind {
     ///
     /// [`Backend`]: crate::backend::Backend
     Codex,
+    /// A cola-spawned ACP v1 agent process over stdio (ADR-0147).
+    Acp,
 }
 
 impl ClientKind {
@@ -603,6 +609,7 @@ impl ClientKind {
         match self {
             Self::Opencode => "opencode",
             Self::Codex => "codex",
+            Self::Acp => "acp",
         }
     }
 
@@ -610,6 +617,7 @@ impl ClientKind {
         match raw {
             "opencode" => Some(Self::Opencode),
             "codex" => Some(Self::Codex),
+            "acp" => Some(Self::Acp),
             _ => None,
         }
     }
@@ -637,7 +645,11 @@ const OPENCODE_CLIENT_KEYS: &[&str] = &["url", "model", "start_server", "generat
 /// A shared key appears twice, which the parser tolerates (the second
 /// `remove` simply finds nothing).
 fn client_option_keys() -> impl Iterator<Item = &'static str> {
-    OPENCODE_CLIENT_KEYS.iter().chain(CODEX_CLIENT_KEYS).copied()
+    OPENCODE_CLIENT_KEYS
+        .iter()
+        .chain(CODEX_CLIENT_KEYS)
+        .chain(ACP_CLIENT_KEYS)
+        .copied()
 }
 
 /// One `[clients.<id>]` table: a `kind` plus that kind's options (ADR-0090
@@ -660,6 +672,10 @@ pub struct ClientEntry {
     /// This Agent Client's Codex options. Read only for `kind = "codex"`; the
     /// same rule as `opencode` — a named Agent Client inherits nothing.
     pub codex: CodexConfig,
+    /// Raw ACP launch options. Validated and turned into [`AcpConfig`] during
+    /// resolution so wrong types and blank values can name
+    /// `clients.<id>.<key>`.
+    raw_acp: std::collections::BTreeMap<String, toml::Value>,
     /// Which option keys the table actually spelled. The parsed settings
     /// cannot answer that (`start_server`/`generation` carry defaults), but a
     /// key written on the wrong kind must be named, so presence is recorded
@@ -685,7 +701,7 @@ impl<'de> Deserialize<'de> for ClientEntry {
             Some(toml::Value::String(kind)) => Some(kind),
             Some(other) => {
                 return Err(D::Error::custom(format!(
-                    "`kind` must be a string (`opencode` or `codex`), got {}",
+                    "`kind` must be a string (`opencode`, `codex` or `acp`), got {}",
                     other.type_str()
                 )));
             }
@@ -698,6 +714,10 @@ impl<'de> Deserialize<'de> for ClientEntry {
                 options.insert((*key).to_string(), value);
             }
         }
+        let raw_acp = ACP_CLIENT_KEYS
+            .iter()
+            .filter_map(|key| options.get(*key).map(|value| ((*key).to_string(), value.clone())))
+            .collect();
         let opencode =
             OpenCodeConfig::deserialize(toml::Value::Table(options.clone())).map_err(D::Error::custom)?;
         let codex = CodexConfig::deserialize(toml::Value::Table(options)).map_err(D::Error::custom)?;
@@ -705,6 +725,7 @@ impl<'de> Deserialize<'de> for ClientEntry {
             kind,
             opencode,
             codex,
+            raw_acp,
             present,
             unknown: table.into_iter().collect(),
         })
@@ -745,6 +766,7 @@ impl Serialize for ClientEntry {
                     options.extend(table);
                 }
             }
+            options.extend(self.raw_acp.clone());
             for (key, value) in options {
                 let always_shown = is_opencode && OPENCODE_CLIENT_KEYS.contains(&key.as_str());
                 if always_shown || self.present.contains(&key) {
@@ -801,6 +823,7 @@ impl ClientEntry {
         let accepted = match kind {
             ClientKind::Opencode => OPENCODE_CLIENT_KEYS,
             ClientKind::Codex => CODEX_CLIENT_KEYS,
+            ClientKind::Acp => ACP_CLIENT_KEYS,
         };
         match self.present.iter().find(|key| !accepted.contains(&key.as_str())) {
             Some(key) => Err(ClientConfigError::OptionForAnotherKind {
@@ -809,6 +832,98 @@ impl ClientEntry {
                 kind: kind.as_str().to_string(),
             }),
             None => Ok(()),
+        }
+    }
+
+    /// Resolve this `kind = "acp"` table's raw options into typed launch
+    /// settings, naming `clients.<id>.<key>` on every invalid value.
+    fn acp_settings(&self, id: &str) -> Result<AcpConfig, ClientConfigError> {
+        let command = match self.raw_acp.get("command") {
+            None => return Err(ClientConfigError::InvalidAcpCommand { id: id.to_string() }),
+            Some(toml::Value::String(command)) if !command.trim().is_empty() => command.clone(),
+            Some(toml::Value::String(_)) => {
+                return Err(ClientConfigError::InvalidAcpCommand { id: id.to_string() });
+            }
+            Some(other) => {
+                return Err(ClientConfigError::InvalidAcpOption {
+                    id: id.to_string(),
+                    key: "command".to_string(),
+                    expected: "a string",
+                    got: other.type_str().to_string(),
+                });
+            }
+        };
+        let args = match self.raw_acp.get("args") {
+            None => Vec::new(),
+            Some(toml::Value::Array(items)) => items
+                .iter()
+                .map(|item| match item {
+                    toml::Value::String(value) => Ok(value.clone()),
+                    other => Err(ClientConfigError::InvalidAcpOption {
+                        id: id.to_string(),
+                        key: "args".to_string(),
+                        expected: "an array of strings",
+                        got: format!("array containing {}", other.type_str()),
+                    }),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(other) => {
+                return Err(ClientConfigError::InvalidAcpOption {
+                    id: id.to_string(),
+                    key: "args".to_string(),
+                    expected: "an array of strings",
+                    got: other.type_str().to_string(),
+                });
+            }
+        };
+        let env = match self.raw_acp.get("env") {
+            None => BTreeMap::new(),
+            Some(toml::Value::Table(table)) => table
+                .iter()
+                .map(|(key, value)| match value {
+                    toml::Value::String(text) => Ok((key.clone(), text.clone())),
+                    other => Err(ClientConfigError::InvalidAcpOption {
+                        id: id.to_string(),
+                        key: "env".to_string(),
+                        expected: "a table of strings",
+                        got: format!("entry `{key}` is {}", other.type_str()),
+                    }),
+                })
+                .collect::<Result<BTreeMap<_, _>, _>>()?,
+            Some(other) => {
+                return Err(ClientConfigError::InvalidAcpOption {
+                    id: id.to_string(),
+                    key: "env".to_string(),
+                    expected: "a table of strings",
+                    got: other.type_str().to_string(),
+                });
+            }
+        };
+        Ok(AcpConfig { command, args, env })
+    }
+
+    /// The configured ACP command line for preflight's configured-client row,
+    /// without validating the rest of the table.
+    pub(crate) fn acp_endpoint_hint(&self) -> String {
+        let Some(command) = self.raw_acp.get("command").and_then(toml::Value::as_str) else {
+            return "unknown".to_string();
+        };
+        let args = self
+            .raw_acp
+            .get("args")
+            .and_then(toml::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        if args.is_empty() {
+            format!("stdio://{command}")
+        } else {
+            format!("stdio://{command} {args}")
         }
     }
 }
@@ -834,7 +949,7 @@ impl ActiveClient {
     pub fn opencode(&self) -> Option<&OpenCodeConfig> {
         match &self.settings {
             ClientSettings::Opencode(settings) => Some(settings),
-            ClientSettings::Codex(_) => None,
+            ClientSettings::Codex(_) | ClientSettings::Acp(_) => None,
         }
     }
 
@@ -844,6 +959,15 @@ impl ActiveClient {
         match &self.settings {
             ClientSettings::Opencode(_) => None,
             ClientSettings::Codex(settings) => Some(settings),
+            ClientSettings::Acp(_) => None,
+        }
+    }
+
+    /// This client's ACP launch options when it is an `acp` client.
+    pub fn acp(&self) -> Option<&AcpConfig> {
+        match &self.settings {
+            ClientSettings::Acp(settings) => Some(settings),
+            ClientSettings::Opencode(_) | ClientSettings::Codex(_) => None,
         }
     }
 }
@@ -855,6 +979,8 @@ pub enum ClientSettings {
     /// Codex's options (spec #860 ticket #877): the daemon is discovered under
     /// `$CODEX_HOME`, and `start_server` decides whether cola may start it.
     Codex(CodexConfig),
+    /// ACP's explicit launch configuration (ADR-0147).
+    Acp(AcpConfig),
 }
 
 /// Why a config cannot resolve its active client. Every message names the
@@ -870,17 +996,31 @@ pub enum ClientConfigError {
     )]
     DuplicateDefaultClient,
     /// `[clients.<id>]` exists but carries no `kind`.
-    #[error("`clients.{id}.kind` is required; set it to `opencode` or `codex`")]
+    #[error("`clients.{id}.kind` is required; set it to `opencode`, `codex` or `acp`")]
     MissingKind { id: String },
     /// `[clients.<id>] kind = "<unknown>"`.
-    #[error("`clients.{id}.kind = \"{kind}\"` is not a known client kind; expected `opencode` or `codex`")]
+    #[error(
+        "`clients.{id}.kind = \"{kind}\"` is not a known client kind; expected `opencode`, `codex` or `acp`"
+    )]
     UnknownKind { id: String, kind: String },
+    /// `[clients.<id>] kind = "acp"` needs a non-empty command.
+    #[error("`clients.{id}.command` is required for `kind = \"acp\"` and must be a non-empty string")]
+    InvalidAcpCommand { id: String },
+    /// An ACP option carried a value of the wrong type.
+    #[error("`clients.{id}.{key}` must be {expected}, got {got}")]
+    InvalidAcpOption {
+        id: String,
+        key: String,
+        expected: &'static str,
+        got: String,
+    },
     /// `[clients.<id>]` carries a key no option list defines.
     #[error(
         "`clients.{id}.{key}` is not a recognised Agent Client setting; `[clients.{id}]` takes `kind` \
          plus that kind's option keys (`url`, `model`, `start_server`, `generation` for `opencode`; \
          `start_server`, `sandbox`, `approval_policy`, \
-         `reasoning_summary`, `computer_use` for `codex`), never a nested table"
+         `reasoning_summary`, `computer_use` for `codex`; `command`, `args`, `env` for `acp`), \
+         never a nested table"
     )]
     UnknownSetting { id: String, key: String },
     /// `[clients.<id>]` still spells a retired key; name what replaced it.
@@ -926,6 +1066,9 @@ impl Config {
             let kind = entry.kind_for(entry_id)?;
             entry.unknown_setting(entry_id)?;
             entry.options_for_kind(entry_id, kind)?;
+            if kind == ClientKind::Acp {
+                entry.acp_settings(entry_id)?;
+            }
         }
         let id = self.bridge.default_client.as_deref().unwrap_or(DEFAULT_CLIENT_ID);
         if id == DEFAULT_CLIENT_ID {
@@ -949,6 +1092,7 @@ impl Config {
         let settings = match kind {
             ClientKind::Opencode => ClientSettings::Opencode(entry.opencode.clone()),
             ClientKind::Codex => ClientSettings::Codex(entry.codex.clone()),
+            ClientKind::Acp => ClientSettings::Acp(entry.acp_settings(id)?),
         };
         Ok(ActiveClient {
             id: id.to_string(),
@@ -1781,12 +1925,12 @@ mod tests {
         );
 
         let unknown: Config =
-            toml::from_str(&format!("{}\n[clients.ada]\nkind = \"acp\"\n", minimal())).unwrap();
+            toml::from_str(&format!("{}\n[clients.ada]\nkind = \"other\"\n", minimal())).unwrap();
         assert_eq!(
             unknown.active_client().unwrap_err(),
             ClientConfigError::UnknownKind {
                 id: "ada".into(),
-                kind: "acp".into(),
+                kind: "other".into(),
             }
         );
     }
@@ -1794,7 +1938,7 @@ mod tests {
     #[test]
     fn an_unknown_client_kind_names_the_key() {
         let cfg: Config = toml::from_str(&format!(
-            "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"acp\"\n",
+            "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"other\"\n",
             minimal()
         ))
         .unwrap();
@@ -1803,12 +1947,12 @@ mod tests {
             err,
             ClientConfigError::UnknownKind {
                 id: "ada".into(),
-                kind: "acp".into(),
+                kind: "other".into(),
             }
         );
         let message = err.to_string();
         assert!(message.contains("clients.ada.kind"), "{message}");
-        assert!(message.contains("acp"), "{message}");
+        assert!(message.contains("other"), "{message}");
     }
 
     /// `[clients.ada.opencode]` is a nested table, not an option: it must fail
@@ -1951,6 +2095,7 @@ mod tests {
         let expected: BTreeSet<&str> = OPENCODE_CLIENT_KEYS
             .iter()
             .chain(CODEX_CLIENT_KEYS)
+            .chain(ACP_CLIENT_KEYS)
             .copied()
             .collect();
         assert_eq!(union, expected);
@@ -2553,5 +2698,187 @@ mod tests {
             dumped.contains("[clients.ada.opencode]"),
             "unknown settings stay visible: {dumped}"
         );
+    }
+
+    // ---- ACP Agent Client launch config (ADR-0147, ticket #1602) ----
+
+    fn acp_minimal(default_client: &str, table: &str) -> String {
+        format!(
+            "{}[bridge]\ndefault_client = \"{default_client}\"\n\n[clients.ada]\nkind = \"acp\"\n{table}",
+            minimal()
+        )
+    }
+
+    #[test]
+    fn an_acp_client_resolves_command_args_and_env() {
+        let cfg: Config = toml::from_str(&acp_minimal(
+            "ada",
+            "command = \"/usr/local/bin/acp-agent\"\nargs = [\"--stdio\", \"--verbose\"]\n\n\
+             [clients.ada.env]\nACP_TOKEN = \"secret\"\nDEBUG = \"1\"\n",
+        ))
+        .unwrap();
+
+        let active = cfg.active_client().unwrap();
+        assert_eq!(active.id, "ada");
+        assert_eq!(active.kind, ClientKind::Acp);
+        assert_eq!(
+            active.acp().unwrap(),
+            &AcpConfig {
+                command: "/usr/local/bin/acp-agent".into(),
+                args: vec!["--stdio".into(), "--verbose".into()],
+                env: BTreeMap::from([
+                    ("ACP_TOKEN".into(), "secret".into()),
+                    ("DEBUG".into(), "1".into()),
+                ]),
+            }
+        );
+        assert!(active.opencode().is_none());
+        assert!(active.codex().is_none());
+        assert_eq!(
+            active.settings,
+            ClientSettings::Acp(active.acp().unwrap().clone())
+        );
+        assert!(
+            active
+                .acp()
+                .unwrap()
+                .command_line()
+                .contains("acp-agent --stdio --verbose")
+        );
+    }
+
+    #[test]
+    fn acp_command_defaults_args_and_env_when_omitted() {
+        let cfg: Config = toml::from_str(&acp_minimal("ada", "command = \"acp-agent\"\n")).unwrap();
+        let active = cfg.active_client().unwrap();
+        let settings = active.acp().unwrap();
+        assert_eq!(settings.command, "acp-agent");
+        assert!(settings.args.is_empty());
+        assert!(settings.env.is_empty());
+    }
+
+    #[test]
+    fn an_acp_client_rejects_missing_and_blank_command_naming_the_key() {
+        let missing: Config = toml::from_str(&acp_minimal("ada", "")).unwrap();
+        let error = missing.active_client().unwrap_err();
+        assert_eq!(error, ClientConfigError::InvalidAcpCommand { id: "ada".into() });
+        assert!(error.to_string().contains("clients.ada.command"), "{error}");
+
+        for blank in ["\"\"", "\"   \""] {
+            let cfg: Config = toml::from_str(&acp_minimal("ada", &format!("command = {blank}\n"))).unwrap();
+            let error = cfg.active_client().unwrap_err();
+            assert_eq!(error, ClientConfigError::InvalidAcpCommand { id: "ada".into() });
+            assert!(error.to_string().contains("clients.ada.command"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_acp_client_rejects_wrong_types_naming_each_key() {
+        let cases = [
+            ("command = 123\n", "command"),
+            ("command = \"agent\"\nargs = \"--flag\"\n", "args"),
+            ("command = \"agent\"\nargs = [\"ok\", 5]\n", "args"),
+            ("command = \"agent\"\nenv = [\"A=1\"]\n", "env"),
+            ("command = \"agent\"\n\n[clients.ada.env]\nKEY = 5\n", "env"),
+        ];
+        for (table, key) in cases {
+            let cfg: Config = toml::from_str(&acp_minimal("ada", table)).unwrap();
+            let error = cfg.active_client().unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("clients.ada.{key}")),
+                "expected clients.ada.{key}, got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_acp_client_rejects_unknown_and_foreign_keys_naming_the_key() {
+        let unknown: Config =
+            toml::from_str(&acp_minimal("ada", "command = \"agent\"\nmodel_typo = \"x\"\n")).unwrap();
+        let error = unknown.active_client().unwrap_err();
+        assert_eq!(
+            error,
+            ClientConfigError::UnknownSetting {
+                id: "ada".into(),
+                key: "model_typo".into(),
+            }
+        );
+        assert!(error.to_string().contains("clients.ada.model_typo"), "{error}");
+
+        let foreign: Config = toml::from_str(&acp_minimal(
+            "ada",
+            "command = \"agent\"\nmodel = \"provider/model\"\n",
+        ))
+        .unwrap();
+        let error = foreign.active_client().unwrap_err();
+        assert_eq!(
+            error,
+            ClientConfigError::OptionForAnotherKind {
+                id: "ada".into(),
+                key: "model".into(),
+                kind: "acp".into(),
+            }
+        );
+        assert!(error.to_string().contains("clients.ada.model"), "{error}");
+
+        let acp_key_on_codex: Config = toml::from_str(&format!(
+            "{}\n[bridge]\ndefault_client = \"ada\"\n\n[clients.ada]\nkind = \"codex\"\n\
+             command = \"agent\"\n",
+            minimal()
+        ))
+        .unwrap();
+        let error = acp_key_on_codex.active_client().unwrap_err();
+        assert_eq!(
+            error,
+            ClientConfigError::OptionForAnotherKind {
+                id: "ada".into(),
+                key: "command".into(),
+                kind: "codex".into(),
+            }
+        );
+        assert!(error.to_string().contains("clients.ada.command"), "{error}");
+    }
+
+    #[test]
+    fn the_acp_key_list_matches_the_config_struct() {
+        use std::collections::BTreeSet;
+
+        let full = AcpConfig {
+            command: "agent".into(),
+            args: vec!["--stdio".into()],
+            env: BTreeMap::from([("KEY".into(), "value".into())]),
+        };
+        let toml::Value::Table(serialised) = toml::Value::try_from(&full).unwrap() else {
+            panic!("AcpConfig serialises to a table");
+        };
+        let declared: BTreeSet<&str> = ACP_CLIENT_KEYS.iter().copied().collect();
+        let fields: BTreeSet<&str> = serialised.keys().map(String::as_str).collect();
+        assert_eq!(
+            declared, fields,
+            "ACP_CLIENT_KEYS must list every AcpConfig field"
+        );
+    }
+
+    #[test]
+    fn config_show_keeps_acp_launch_options_flat_and_visible() {
+        let cfg: Config = toml::from_str(&acp_minimal(
+            "ada",
+            "command = \"/bin/acp\"\nargs = [\"--stdio\"]\n\n[clients.ada.env]\nKEY = \"value\"\n",
+        ))
+        .unwrap();
+        let dumped = masked_config_toml(&cfg).unwrap();
+        for expected in [
+            "kind = \"acp\"",
+            "command = \"/bin/acp\"",
+            "args = [\"--stdio\"]",
+            "KEY = \"value\"",
+        ] {
+            assert!(
+                dumped.contains(expected),
+                "config show must print {expected}: {dumped}"
+            );
+        }
+        assert!(!dumped.contains("[clients.ada.acp]"), "{dumped}");
     }
 }
