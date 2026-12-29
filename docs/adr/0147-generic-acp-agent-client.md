@@ -178,3 +178,17 @@ recorded when the smoke run is built; none of them becomes a cola preset.
   user-facing surfaces that need card/render tests and docs.
 - Two follow-ups are recorded as GitHub issues: an ACP session-notice surface,
   and agent command catalogs / cola command shadowing and notation.
+
+## Update (2026-12-29, ticket #1602): client-capability advertisement is staged
+
+Decision 4's final client-side capability declaration is staged per ticket rather
+than withheld: a client advertises only the capabilities whose handlers this
+build actually implements, so no agent is told a method is supported and then
+answered `-32601`. #1602 establishes the process/transport and initialize
+foundation, handles no agent-initiated request yet, and therefore advertises an
+empty `clientCapabilities` object (`{}`). Later slices extend the declaration
+together with their handlers: #1592 adds `fs.readTextFile`/`fs.writeTextFile`
+and `terminal`; #1593 adds `plan` and `session.compaction`; #1596 adds
+`elicitation` (`form` and `url`); #1597 adds `session.configOptions.boolean`;
+#1598 adds agent-method authentication (`auth.terminal` stays unadvertised);
+#1600 adds `subagents`. The final spec state remains the full list in decision 4.

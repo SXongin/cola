@@ -63,7 +63,7 @@ async fn first_demand_spawns_one_process_and_reuses_it() {
 }
 
 #[tokio::test]
-async fn initialize_sends_protocol_version_client_info_and_capabilities() {
+async fn initialize_sends_protocol_version_client_info_and_staged_capabilities() {
     let fake = FakeAcpAgent::new();
     let client = AcpClient::new(fake.config(&["--agent-name", "Scripted ACP", "--agent-version", "9.8.7"]));
 
@@ -76,6 +76,8 @@ async fn initialize_sends_protocol_version_client_info_and_capabilities() {
         params["clientInfo"]["version"],
         json!(crate::version::release_version())
     );
+    // ADR-0147 Update (ticket #1602): the capability declaration is staged
+    // with its handlers, so this slice advertises none of the unimplemented ones.
     let caps = &params["clientCapabilities"];
     assert_eq!(caps, &json!({}));
     for unhandled in [

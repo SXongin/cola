@@ -245,6 +245,8 @@ pub(crate) fn initialize_params() -> Value {
     })
 }
 
+/// Only what this build handles is advertised; see ADR-0147's `## Update
+/// (2026-12-29, ticket #1602)` for the per-ticket staging of decision 4.
 pub(crate) fn client_capabilities() -> Value {
     json!({})
 }
