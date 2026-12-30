@@ -1615,7 +1615,7 @@ fn windows_safe_open_rejects_parent_and_leaf_reparse_points() {
 
     let leaf = project.join("leaf.txt");
     symlink_file(outside.join("victim.txt"), &leaf).expect("leaf reparse");
-    write_file_verified(&project, &leaf, "escape", false).expect_err("write must reject a reparse leaf");
+    write_file_verified(&project, &leaf, "escape").expect_err("write must reject a reparse leaf");
     assert_eq!(
         std::fs::read_to_string(outside.join("victim.txt")).expect("victim unchanged"),
         "keep"
