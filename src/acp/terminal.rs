@@ -260,10 +260,15 @@ fn signal_group(pgid: Option<u32>, signal: rustix::process::Signal) {
     }
 }
 
+struct TerminalLedger {
+    entries: HashMap<String, Arc<TerminalEntry>>,
+    closed: bool,
+}
+
 /// All terminals owned by one ACP agent process generation.
 pub(crate) struct HostTerminals {
     generation: u64,
-    entries: Mutex<HashMap<String, Arc<TerminalEntry>>>,
+    entries: Mutex<TerminalLedger>,
     next_id: AtomicU64,
 }
 
@@ -271,7 +276,10 @@ impl HostTerminals {
     pub(crate) fn new(generation: u64) -> Self {
         Self {
             generation,
-            entries: Mutex::new(HashMap::new()),
+            entries: Mutex::new(TerminalLedger {
+                entries: HashMap::new(),
+                closed: false,
+            }),
             next_id: AtomicU64::new(0),
         }
     }
@@ -296,6 +304,13 @@ impl HostTerminals {
         command.kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
+        // Check the closed flag, spawn the child and register it under the
+        // same lock shutdown uses, so no child can slip between the sweep and
+        // its exit.
+        let mut ledger = self.entries.lock().expect("acp terminals");
+        if ledger.closed {
+            return Err("ACP host terminals are shutting down".to_string());
+        }
         let mut child = command
             .spawn()
             .map_err(|error| format!("could not start `{}`: {error}", create.command))?;
@@ -327,10 +342,7 @@ impl HostTerminals {
         tokio::spawn(reap_terminal(Arc::clone(&entry)));
         let number = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let id = format!("acp-terminal-{}-{number}", self.generation);
-        self.entries
-            .lock()
-            .expect("acp terminals")
-            .insert(id.clone(), entry);
+        ledger.entries.insert(id.clone(), entry);
         Ok(id)
     }
 
@@ -338,6 +350,7 @@ impl HostTerminals {
         self.entries
             .lock()
             .expect("acp terminals")
+            .entries
             .get(id)
             .cloned()
             .ok_or_else(|| format!("unknown terminal id `{id}`"))
@@ -375,6 +388,7 @@ impl HostTerminals {
             .entries
             .lock()
             .expect("acp terminals")
+            .entries
             .remove(id)
             .ok_or_else(|| format!("unknown terminal id `{id}`"))?;
         terminate_entry(&entry).await;
@@ -386,23 +400,26 @@ impl HostTerminals {
         // Cancellation-safe: entries stay in the map until their termination
         // completes, so an aborted cleanup leaves the rest retryable.
         loop {
-            let next = self
-                .entries
-                .lock()
-                .expect("acp terminals")
-                .iter()
-                .next()
-                .map(|(id, entry)| (id.clone(), Arc::clone(entry)));
+            let next = {
+                let mut ledger = self.entries.lock().expect("acp terminals");
+                ledger.closed = true;
+                ledger
+                    .entries
+                    .iter()
+                    .next()
+                    .map(|(id, entry)| (id.clone(), Arc::clone(entry)))
+            };
             let Some((id, entry)) = next else {
                 return;
             };
             terminate_entry(&entry).await;
-            let mut entries = self.entries.lock().expect("acp terminals");
-            if entries
+            let mut ledger = self.entries.lock().expect("acp terminals");
+            if ledger
+                .entries
                 .get(&id)
                 .is_some_and(|current| Arc::ptr_eq(current, &entry))
             {
-                entries.remove(&id);
+                ledger.entries.remove(&id);
             }
         }
     }

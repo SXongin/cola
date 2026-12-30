@@ -1394,6 +1394,158 @@ async fn windows_verified_terminal_dir_pins_directory_handles() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn terminals_refuse_spawn_after_shutdown() {
+    use super::super::terminal::{HostTerminals, TerminalCreate};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cwd = std::fs::canonicalize(dir.path()).expect("canonical temp");
+    let marker = dir.path().join("spawned-after-shutdown");
+    let terminals = HostTerminals::new(55);
+    terminals.shutdown_all().await;
+    let error = terminals
+        .spawn(TerminalCreate {
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("echo spawned > '{}'; exec sleep 30", marker.display()),
+            ],
+            env: Vec::new(),
+            cwd,
+            output_byte_limit: None,
+        })
+        .expect_err("spawn after shutdown must be refused");
+    assert!(error.contains("shutting down"), "{error}");
+    assert!(!marker.exists(), "no child may be spawned after the sweep");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_shutdown_rejects_after_sweep_terminal_create_and_fails_confirmations() {
+    use std::sync::Arc;
+
+    use super::super::host::AcpHost;
+    use super::super::session::AcpSessionStore;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("project");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&project).expect("project dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let store = Arc::new(AcpSessionStore::new());
+    store
+        .insert(
+            "wire-session".to_string(),
+            project.to_string_lossy().into_owned(),
+            9,
+            1,
+        )
+        .expect("session record");
+    let host = Arc::new(AcpHost::new(store, 9));
+
+    let write_target = outside.join("write.txt");
+    let pending_host = Arc::clone(&host);
+    let pending_write = tokio::spawn(async move {
+        pending_host
+            .handle_request(
+                "fs/write_text_file",
+                json!({
+                    "sessionId": "wire-session",
+                    "path": write_target.to_string_lossy(),
+                    "content": "blocked",
+                }),
+            )
+            .await
+    });
+    wait_until("pending host confirmation", || async {
+        (host.list_permissions(None).len() == 1).then_some(())
+    })
+    .await;
+    host.shutdown().await;
+    let pending_result = pending_write.await.expect("pending write task");
+    assert!(
+        pending_result.is_err(),
+        "shutdown must fail a pending confirmation"
+    );
+    assert!(host.list_permissions(None).is_empty());
+    assert!(!outside.join("write.txt").exists());
+
+    let marker = dir.path().join("terminal-after-sweep");
+    let error = host
+        .handle_request(
+            "terminal/create",
+            json!({
+                "sessionId": "wire-session",
+                "command": "sh",
+                "args": ["-c", format!("echo spawned > '{}'; sleep 30", marker.display())],
+                "cwd": project.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect_err("terminal/create after shutdown must fail");
+    assert!(error.message.contains("shutting down"), "{error:?}");
+    assert!(!marker.exists(), "no child may be spawned after shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_spawn_racing_shutdown_leaves_no_child() {
+    use std::sync::Arc;
+
+    use super::super::terminal::{HostTerminals, TerminalCreate};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cwd = std::fs::canonicalize(dir.path()).expect("canonical temp");
+    let terminals = Arc::new(HostTerminals::new(66));
+    let mut tasks = Vec::new();
+    for index in 0..6 {
+        let terminals = Arc::clone(&terminals);
+        let cwd = cwd.clone();
+        let pid_file = dir.path().join(format!("race-{index}.pid"));
+        tasks.push(tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            terminals.spawn(TerminalCreate {
+                command: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    format!("echo $$ > '{}'; exec sleep 30", pid_file.display()),
+                ],
+                env: Vec::new(),
+                cwd,
+                output_byte_limit: None,
+            })
+        }));
+    }
+    terminals.shutdown_all().await;
+    for task in tasks {
+        let _ = task.await.expect("spawn task");
+    }
+    for index in 0..6 {
+        let pid_file = dir.path().join(format!("race-{index}.pid"));
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            super::wait_pid_gone(pid).await;
+        }
+    }
+    let marker = dir.path().join("after-race");
+    let error = terminals
+        .spawn(TerminalCreate {
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("echo spawned > '{}'; exec sleep 30", marker.display()),
+            ],
+            env: Vec::new(),
+            cwd,
+            output_byte_limit: None,
+        })
+        .expect_err("spawn after a completed shutdown must fail");
+    assert!(error.contains("shutting down"), "{error}");
+    assert!(!marker.exists());
+}
+
 #[test]
 fn root_set_rules_pin_component_symlink_and_execution_controlling_paths() {
     use super::super::paths::RootSet;
