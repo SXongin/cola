@@ -728,6 +728,39 @@ async fn root_set_confirmation_and_agent_permission_remain_distinct() {
     assert!(client.list_permissions(None).await.expect("list").is_empty());
 }
 
+/// A permission request whose toolCall has no usable context and no recorded
+/// tool call is refused with invalid params instead of offering approval for an
+/// empty “执行操作” card.
+#[tokio::test]
+async fn permission_tool_call_without_usable_context_is_rejected() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let mut params = permission_params(custom_options());
+    params["toolCall"] = json!({ "toolCallId": "call_empty_context" });
+    let args = script_args(&[("session/request_permission", params)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_perm_empty_context").await;
+
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["error"]["code"],
+        json!(-32602),
+        "an empty toolCall context is invalid params: {responses:?}"
+    );
+    assert!(
+        responses[0]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("usable context")),
+        "{responses:?}"
+    );
+    assert!(
+        client.list_permissions(None).await.expect("list").is_empty(),
+        "the refused request leaves no pending permission"
+    );
+}
+
 #[tokio::test]
 async fn partial_permission_tool_call_merges_with_the_recorded_session_context() {
     let fake = FakeAcpAgent::new();
@@ -1224,6 +1257,93 @@ async fn cancel_before_permission_handler_registration_answers_cancelled() {
         .await
         .expect("answer the later request");
     let result = later.await.expect("later handler result");
+    assert_eq!(result, json!({ "outcome": "selected", "optionId": "yes_once" }));
+}
+
+/// Idle `/stop` opens and closes a cancellation window without sending
+/// `session/cancel`. A permission that captured the clock while that window was
+/// open is still rejected when its handler registers after the stop, while a
+/// fresh permission after the window closes registers normally.
+#[tokio::test]
+async fn idle_stop_window_close_rejects_delayed_arrival_and_admits_fresh_one() {
+    use std::sync::Arc;
+
+    use super::super::host::{AcpHost, request_handler};
+    use super::super::session::AcpSessionStore;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(AcpSessionStore::new());
+    let session_id = store
+        .insert(
+            "wire".into(),
+            dir.path().to_string_lossy().into_owned(),
+            20,
+            1_000,
+        )
+        .expect("insert session");
+    let host = Arc::new(AcpHost::with_nonce(Arc::clone(&store), 20, "test-nonce"));
+    let handler = request_handler(Arc::clone(&host));
+    let params = json!({
+        "sessionId": "wire",
+        "toolCall": {
+            "toolCallId": "call_idle_stop",
+            "title": "Idle stop context",
+            "kind": "execute",
+            "status": "pending",
+            "rawInput": { "command": "true" }
+        },
+        "options": [
+            { "optionId": "yes_once", "name": "Yes", "kind": "allow_once" },
+            { "optionId": "no", "name": "No", "kind": "reject_once" }
+        ]
+    });
+
+    // The idle /stop window: begin, drain nothing, finish without session/cancel.
+    let window = host.begin_cancellation_window_guard(&session_id);
+    let arrival = (handler.arrival)("session/request_permission", &params);
+    host.cancel_session_permissions(&session_id)
+        .await
+        .expect("idle stop drains no pending permissions");
+    host.finish_cancellation_window(&session_id)
+        .await
+        .expect("idle stop closes its window");
+    drop(window);
+    let result = (handler.handle)(
+        json!("idle-stop-delayed"),
+        "session/request_permission".to_string(),
+        params.clone(),
+        arrival,
+        immediate_delivery(),
+    )
+    .await
+    .expect("a delayed in-window arrival answers cancelled");
+    assert_eq!(result, json!({ "outcome": "cancelled" }));
+    assert!(
+        host.list_permissions(None).is_empty(),
+        "the delayed arrival is never admitted pending"
+    );
+
+    let fresh_arrival = (handler.arrival)("session/request_permission", &params);
+    let fresh = (handler.handle)(
+        json!("idle-stop-fresh"),
+        "session/request_permission".to_string(),
+        params,
+        fresh_arrival,
+        immediate_delivery(),
+    );
+    tokio::pin!(fresh);
+    tokio::select! {
+        result = &mut fresh => panic!("fresh request resolved before an answer: {result:?}"),
+        _ = wait_until("fresh permission pending", || async {
+            (!host.list_permissions(None).is_empty()).then_some(())
+        }) => {}
+    }
+    let mut pending = host.list_permissions(None);
+    let request = pending.remove(0);
+    host.reply_permission(&session_id, &request.request_id, "yes_once")
+        .await
+        .expect("answer the fresh request");
+    let result = fresh.await.expect("fresh handler result");
     assert_eq!(result, json!({ "outcome": "selected", "optionId": "yes_once" }));
 }
 
