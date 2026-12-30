@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
+use super::safe_fs::VerifiedDir;
+
 /// Output retained when the agent does not set `outputByteLimit`.
 const DEFAULT_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 /// How long a killed child gets to be reaped before the caller stops waiting.
@@ -282,10 +284,12 @@ impl HostTerminals {
             .output_byte_limit
             .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
             .unwrap_or(DEFAULT_OUTPUT_LIMIT_BYTES);
+        let dir = VerifiedDir::open(&create.cwd)
+            .map_err(|error| format!("terminal cwd `{}`: {error}", create.cwd.display()))?;
         let mut command = Command::new(&create.command);
         command.args(&create.args);
         command.envs(create.env);
-        command.current_dir(&create.cwd);
+        dir.configure_command(&mut command)?;
         command.stdin(Stdio::null());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
