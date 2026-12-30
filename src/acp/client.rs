@@ -46,9 +46,7 @@ use super::listed::{SESSION_LIST_PAGE_CAP, WireListedSession, WireListedSessions
 use super::session::{
     AcpSessionStore, CancelState, ListedAcpSession, PromptTimeoutOutcome, abandoned_session_error,
 };
-use super::transport::{
-    AcpProcess, AcpRequest, DEFAULT_REQUEST_TIMEOUT, NotificationHandler, RequestHandler, WaitStep,
-};
+use super::transport::{AcpProcess, AcpRequest, DEFAULT_REQUEST_TIMEOUT, NotificationHandler, WaitStep};
 
 /// How long `initialize` may take before the spawned agent is called wedged.
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -291,21 +289,7 @@ impl AcpClient {
             generation,
             &self.connection_nonce,
         ));
-        let arrival_host = Arc::clone(&host);
-        let request_host = Arc::clone(&host);
-        let requests = RequestHandler {
-            arrival: Arc::new(move |method, params| arrival_host.request_arrival_epoch(method, params)),
-            handle: Arc::new(move |_id, method, params, arrival| {
-                let host = Arc::clone(&request_host);
-                Box::pin(async move {
-                    if method == "session/request_permission" {
-                        host.handle_request_at(&method, params, arrival).await
-                    } else {
-                        host.handle_request(&method, params).await
-                    }
-                })
-            }),
-        };
+        let requests = super::host::request_handler(Arc::clone(&host));
         let process = AcpProcess::spawn(&self.settings, notifications, requests).await?;
         let mut detach_rx = self.detaching.subscribe();
         if *detach_rx.borrow() {

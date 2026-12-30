@@ -741,7 +741,7 @@ async fn permission_ids_are_unique_across_connections_and_stale_ids_are_not_not_
 async fn cancel_before_permission_handler_registration_answers_cancelled() {
     use std::sync::Arc;
 
-    use super::super::host::AcpHost;
+    use super::super::host::{AcpHost, request_handler};
     use super::super::session::AcpSessionStore;
 
     let dir = tempfile::tempdir().expect("temp dir");
@@ -755,6 +755,7 @@ async fn cancel_before_permission_handler_registration_answers_cancelled() {
         )
         .expect("insert session");
     let host = Arc::new(AcpHost::with_nonce(Arc::clone(&store), 20, "test-nonce"));
+    let handler = request_handler(Arc::clone(&host));
     let params = json!({
         "sessionId": "wire",
         "toolCall": {
@@ -770,15 +771,19 @@ async fn cancel_before_permission_handler_registration_answers_cancelled() {
         ]
     });
 
-    // The transport stamps arrival synchronously when the frame is received;
-    // the spawned handler has not run yet when cancellation happens.
-    let arrival = host.request_arrival_epoch("session/request_permission", &params);
+    // Drive the real transport seam: arrival stamps synchronously when the
+    // frame is received, before the spawned handler has registered anything.
+    let arrival = (handler.arrival)("session/request_permission", &params);
     host.cancel_session_permissions(&session_id);
 
-    let result = host
-        .handle_request_at("session/request_permission", params.clone(), arrival)
-        .await
-        .expect("late handler answers cancelled");
+    let result = (handler.handle)(
+        json!("acp-client-1"),
+        "session/request_permission".to_string(),
+        params.clone(),
+        arrival,
+    )
+    .await
+    .expect("late handler answers cancelled");
     assert_eq!(result, json!({ "outcome": "cancelled" }));
     assert!(
         host.list_permissions(None).is_empty(),
@@ -786,11 +791,16 @@ async fn cancel_before_permission_handler_registration_answers_cancelled() {
     );
 
     // A later request has a newer arrival epoch and behaves normally.
-    let later_arrival = host.request_arrival_epoch("session/request_permission", &params);
-    let handler = host.handle_request_at("session/request_permission", params, later_arrival);
-    tokio::pin!(handler);
+    let later_arrival = (handler.arrival)("session/request_permission", &params);
+    let later = (handler.handle)(
+        json!("acp-client-2"),
+        "session/request_permission".to_string(),
+        params,
+        later_arrival,
+    );
+    tokio::pin!(later);
     tokio::select! {
-        result = &mut handler => panic!("later request resolved before an answer: {result:?}"),
+        result = &mut later => panic!("later request resolved before an answer: {result:?}"),
         _ = wait_until("later permission pending", || async {
             (!host.list_permissions(None).is_empty()).then_some(())
         }) => {}
@@ -799,6 +809,50 @@ async fn cancel_before_permission_handler_registration_answers_cancelled() {
     let request = pending.remove(0);
     host.reply_permission(&session_id, &request.request_id, "yes_once")
         .expect("answer the later request");
-    let result = handler.await.expect("later handler result");
+    let result = later.await.expect("later handler result");
     assert_eq!(result, json!({ "outcome": "selected", "optionId": "yes_once" }));
+}
+
+/// A late permission whose Session route was already detached/abandoned still
+/// answers cancelled from its arrival stamp instead of failing Session lookup.
+#[tokio::test]
+async fn cancelled_late_permission_after_route_loss_answers_cancelled() {
+    use std::sync::Arc;
+
+    use super::super::host::{AcpHost, request_handler};
+    use super::super::session::AcpSessionStore;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(AcpSessionStore::new());
+    let session_id = store
+        .insert(
+            "wire-lost".into(),
+            dir.path().to_string_lossy().into_owned(),
+            20,
+            1_000,
+        )
+        .expect("insert session");
+    let host = Arc::new(AcpHost::with_nonce(Arc::clone(&store), 20, "test-nonce"));
+    let handler = request_handler(Arc::clone(&host));
+    let params = json!({
+        "sessionId": "wire-lost",
+        "toolCall": { "toolCallId": "call_lost", "title": "Lost", "kind": "execute" },
+        "options": [
+            { "optionId": "yes_once", "name": "Yes", "kind": "allow_once" }
+        ]
+    });
+    let arrival = (handler.arrival)("session/request_permission", &params);
+    host.cancel_session_permissions(&session_id);
+    store.mark_detached(&session_id, 20);
+
+    let result = (handler.handle)(
+        json!("acp-client-late"),
+        "session/request_permission".to_string(),
+        params,
+        arrival,
+    )
+    .await
+    .expect("a cancelled request after route loss still answers cancelled");
+    assert_eq!(result, json!({ "outcome": "cancelled" }));
+    assert!(host.list_permissions(None).is_empty());
 }
