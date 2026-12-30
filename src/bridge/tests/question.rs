@@ -2304,6 +2304,118 @@ async fn sweep_prunes_state_of_requests_resolved_elsewhere() {
     );
 }
 
+/// A zero-mapping card recorded with directory "" must still be reconciled by
+/// the unscoped lane after a Session mapping is added, and a failed unscoped
+/// list must keep that card live until a sweep can speak for it.
+#[tokio::test]
+async fn unscoped_lane_reconciles_zero_mapping_cards_and_holds_on_list_failure() {
+    use crate::bridge::request::flow::SentCard;
+    use crate::bridge::request::kind::InteractionKind;
+    use crate::bridge::surfaces::StandaloneSurface;
+
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let backend = Arc::new(MockBackend::new(realistic_parts()));
+    let platform = Arc::new(RecordingPlatform::new());
+    let app = Arc::new(App::new(cfg, backend.clone(), platform.clone()).unwrap());
+    app.question.sent_cards.lock().await.insert(
+        "que_zero".into(),
+        SentCard {
+            message_id: "om_zero".into(),
+            summary: "未映射问题".into(),
+            directory: String::new(),
+            session_id: String::new(),
+            session_title: String::new(),
+        },
+    );
+    app.question.surfaces.set_standalone(
+        "que_zero",
+        StandaloneSurface {
+            client_id: String::new(),
+            kind: InteractionKind::Question,
+            message_id: "om_zero".into(),
+            summary: "未映射问题".into(),
+            directory: String::new(),
+            session_id: String::new(),
+            session_title: String::new(),
+        },
+    );
+
+    // A mapped directory does not by itself provide the unscoped lane; the
+    // tracked empty-directory card keeps that lane active for reconciliation.
+    seed_work_dir(&app).await;
+    let mut seen = std::collections::HashSet::new();
+    app.question.sweep(&app.flow_handles(), &mut seen).await;
+    assert!(
+        !app.question.sent_cards.lock().await.contains_key("que_zero"),
+        "the empty-directory card is stale even with directories mapped"
+    );
+    assert!(
+        app.question.surfaces.standalone("que_zero").is_none(),
+        "its persisted standalone surface is pruned"
+    );
+    let stale = platform
+        .calls
+        .lock()
+        .await
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            PlatformCall::UpdateMessage { message_id, card } if message_id == "om_zero" => Some(card.clone()),
+            _ => None,
+        })
+        .expect("the stale card is repainted");
+    assert!(
+        card_buttons(&stale).is_empty(),
+        "the stale card must not retain live controls: {stale}"
+    );
+
+    // Fresh card for the failure path, now with zero mapped Sessions: the
+    // unscoped lane runs but its list fails, so the card stays live.
+    app.question.sent_cards.lock().await.insert(
+        "que_fail".into(),
+        SentCard {
+            message_id: "om_fail".into(),
+            summary: "未映射失败".into(),
+            directory: String::new(),
+            session_id: String::new(),
+            session_title: String::new(),
+        },
+    );
+    app.question.surfaces.set_standalone(
+        "que_fail",
+        StandaloneSurface {
+            client_id: String::new(),
+            kind: InteractionKind::Question,
+            message_id: "om_fail".into(),
+            summary: "未映射失败".into(),
+            directory: String::new(),
+            session_id: String::new(),
+            session_title: String::new(),
+        },
+    );
+    backend
+        .fail_list_questions
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut seen = std::collections::HashSet::new();
+    app.question.sweep(&app.flow_handles(), &mut seen).await;
+    assert!(
+        app.question.sent_cards.lock().await.contains_key("que_fail"),
+        "a failed unscoped list must not mark the empty-directory card stale"
+    );
+    assert!(
+        app.question.surfaces.standalone("que_fail").is_some(),
+        "a failed unscoped list must keep the standalone surface"
+    );
+    assert!(
+        !platform.calls.lock().await.iter().any(
+            |call| matches!(call, PlatformCall::UpdateMessage { message_id, .. } if message_id == "om_fail")
+        ),
+        "no stale repaint is emitted while the unscoped list is unknown"
+    );
+}
+
 /// #130: a directory whose list call fails or times out this sweep says
 /// nothing about its requests — their state must survive (unknown ≠ resolved).
 #[tokio::test]

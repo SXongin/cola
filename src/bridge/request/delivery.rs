@@ -136,17 +136,24 @@ pub(super) async fn send_standalone_card(
 }
 
 /// Apply one capability gate to a question list: the poll listing and the
-/// unscoped session-less listing share the same acceptance rule.
-pub(super) fn question_pending_requests(
+/// unscoped session-less listing share the same absence check and acceptance
+/// rule.
+pub(super) async fn list_question_pending(
     mode: crate::backend::QuestionMode,
-    questions: Vec<crate::backend::types::QuestionRequest>,
+    questions: impl std::future::Future<
+        Output = crate::error::Result<Vec<crate::backend::types::QuestionRequest>>,
+    >,
     request_only: bool,
-) -> Vec<PendingRequest> {
-    questions
+) -> crate::error::Result<Vec<PendingRequest>> {
+    if mode.is_absent() {
+        return Ok(Vec::new());
+    }
+    let questions = questions.await?;
+    Ok(questions
         .into_iter()
         .filter(|question| mode.accepts(question) && (!request_only || question.is_request()))
         .map(PendingRequest::Question)
-        .collect()
+        .collect())
 }
 
 /// The listing scopes for one sweep: mapped session directories, plus the
@@ -177,11 +184,7 @@ pub(super) async fn list_pending_requests(
         return Ok(Vec::new());
     }
     let mode = handles.backend.capabilities().questions;
-    if mode.is_absent() {
-        return Ok(Vec::new());
-    }
-    let questions = handles.backend.list_questions(None).await?;
-    Ok(question_pending_requests(mode, questions, true))
+    list_question_pending(mode, handles.backend.list_questions(None), true).await
 }
 
 /// The error-result block, shared by every kind: a red "处理失败" card (kept in

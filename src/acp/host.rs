@@ -21,7 +21,9 @@ use super::elicitation::{self, ElicitationKind, ElicitationScope, FormSchema};
 use super::paths::RootSet;
 use super::session::AcpSessionStore;
 use super::terminal::{HostTerminals, TerminalCreate};
-use super::transport::{RequestArrival, RequestHandler, RequestOrigins, ResponseDelivery, RpcError};
+use super::transport::{
+    RequestArrival, RequestHandler, RequestOrigins, ResponseDelivery, RpcError, UrlArrival,
+};
 
 /// What an agent-driven permission request's JSON-RPC handler receives back.
 enum AgentPermissionAnswer {
@@ -80,12 +82,54 @@ struct Elicitations {
     /// `elicitation/complete`. Completing an unknown or already-completed id
     /// is a no-op.
     outstanding_urls: HashSet<String>,
-    /// URL elicitation ids whose `elicitation/create` frame arrival was stamped
-    /// before the handler registered. A same-burst `elicitation/complete` marks
-    /// one completed early so a delayed registration cannot leave a stale card.
-    arrived_urls: HashSet<String>,
-    completed_early: HashSet<String>,
+    /// URL elicitation ids with handler registration still in flight, each
+    /// carrying the exact arrival tokens that reserved them. A same-burst
+    /// `elicitation/complete` marks those tokens completed early so a delayed
+    /// registration cannot leave a stale card; rejection cleanup removes only
+    /// its own token.
+    arrived_urls: HashMap<String, HashSet<u64>>,
+    completed_early: HashMap<String, HashSet<u64>>,
+    next_arrival_token: u64,
     closed: bool,
+}
+
+impl Elicitations {
+    fn reserve_url_arrival(&mut self, elicitation_id: &str) -> u64 {
+        self.next_arrival_token = self.next_arrival_token.wrapping_add(1);
+        let token = self.next_arrival_token;
+        self.arrived_urls
+            .entry(elicitation_id.to_string())
+            .or_default()
+            .insert(token);
+        token
+    }
+
+    fn release_url_arrival(&mut self, arrival: &UrlArrival) {
+        if let Some(tokens) = self.arrived_urls.get_mut(&arrival.elicitation_id) {
+            tokens.remove(&arrival.token);
+            if tokens.is_empty() {
+                self.arrived_urls.remove(&arrival.elicitation_id);
+            }
+        }
+        if let Some(tokens) = self.completed_early.get_mut(&arrival.elicitation_id) {
+            tokens.remove(&arrival.token);
+            if tokens.is_empty() {
+                self.completed_early.remove(&arrival.elicitation_id);
+            }
+        }
+    }
+
+    fn completed_early(&self, arrival: &UrlArrival) -> bool {
+        self.completed_early
+            .get(&arrival.elicitation_id)
+            .is_some_and(|tokens| tokens.contains(&arrival.token))
+    }
+
+    fn release_arrival(&mut self, arrival: &RequestArrival) {
+        if let Some(url_arrival) = &arrival.url_arrival {
+            self.release_url_arrival(url_arrival);
+        }
+    }
 }
 
 struct PendingPermission {
@@ -134,17 +178,20 @@ struct Confirmations {
     cancelling: HashMap<String, CancellingSession>,
 }
 
-/// The URL-mode `elicitationId` carried by an `elicitation/create` frame, used
-/// to reserve the arrival synchronously before the handler is spawned.
-fn url_elicitation_id(params: &Value) -> Option<String> {
+/// The validated URL-mode `elicitationId` carried by an `elicitation/create`
+/// frame. Malformed URL requests reserve nothing, so a later unknown
+/// completion cannot tombstone an id that will be reused by a valid create.
+fn valid_url_elicitation_id(params: &Value) -> Option<String> {
     if params.get("mode").and_then(Value::as_str) != Some("url") {
         return None;
     }
-    params
-        .get("elicitationId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
+    match elicitation::decode(params) {
+        Ok(parsed) => match parsed.mode {
+            ElicitationKind::Url { elicitation_id, .. } => Some(elicitation_id),
+            ElicitationKind::Form(_) => None,
+        },
+        Err(_) => None,
+    }
 }
 
 /// A random namespace for one ACP Agent Client connection. Cola persists
@@ -250,13 +297,12 @@ impl AcpHost {
         }
     }
 
-    fn take_early_completed_url(&self, params: &Value) -> bool {
-        let Some(id) = url_elicitation_id(params) else {
-            return false;
+    fn release_url_arrival(&self, arrival: &RequestArrival) {
+        let Some(url_arrival) = &arrival.url_arrival else {
+            return;
         };
         let mut state = self.elicitations.lock().expect("acp elicitations");
-        state.arrived_urls.remove(&id);
-        state.completed_early.remove(&id)
+        state.release_url_arrival(url_arrival);
     }
 
     fn route_elicitation(
@@ -295,35 +341,64 @@ impl AcpHost {
         }
     }
 
-    fn start_elicitation(
+    /// Validate and route one create before any tombstone is consumed,
+    /// releasing this exact arrival reservation on every rejection path.
+    fn validate_and_route_elicitation(
         &self,
         params: &Value,
         arrival: &RequestArrival,
-        delivery: ResponseDelivery,
-    ) -> StartedElicitation {
+    ) -> Result<
+        (
+            elicitation::ParsedElicitation,
+            RequestScope,
+            Option<String>,
+            Option<String>,
+        ),
+        StartedElicitation,
+    > {
         if self.elicitations.lock().expect("acp elicitations").closed {
-            return StartedElicitation::Immediate(Err(RpcError::failed("ACP host is shutting down")));
+            self.release_url_arrival(arrival);
+            return Err(StartedElicitation::Immediate(Err(RpcError::failed(
+                "ACP host is shutting down",
+            ))));
         }
-        // Validate the request before consuming an early completion tombstone:
-        // a malformed URL remains Invalid params (-32602), never a cancel.
         let parsed = match elicitation::decode(params) {
             Ok(parsed) => parsed,
-            Err(error) => return StartedElicitation::Immediate(Err(error)),
+            Err(error) => {
+                self.release_url_arrival(arrival);
+                return Err(StartedElicitation::Immediate(Err(error)));
+            }
         };
-        if self.take_early_completed_url(params) {
-            return StartedElicitation::Immediate(Ok(json!({ "action": "cancel" })));
-        }
-        let (scope, session_id, wire_session_id) = match self.route_elicitation(parsed.scope, arrival) {
+        let (scope, session_id, wire_session_id) = match self.route_elicitation(parsed.scope.clone(), arrival)
+        {
             Ok(ElicitationRoute::Cancelled) => {
-                return StartedElicitation::Immediate(Ok(json!({ "action": "cancel" })));
+                self.release_url_arrival(arrival);
+                return Err(StartedElicitation::Immediate(Ok(json!({ "action": "cancel" }))));
             }
             Ok(ElicitationRoute::Resolved {
                 scope,
                 session_id,
                 wire_session_id,
             }) => (scope, session_id, wire_session_id),
-            Err(error) => return StartedElicitation::Immediate(Err(error)),
+            Err(error) => {
+                self.release_url_arrival(arrival);
+                return Err(StartedElicitation::Immediate(Err(error)));
+            }
         };
+        Ok((parsed, scope, session_id, wire_session_id))
+    }
+
+    fn start_elicitation(
+        &self,
+        params: &Value,
+        arrival: &RequestArrival,
+        delivery: ResponseDelivery,
+    ) -> StartedElicitation {
+        let (parsed, scope, session_id, wire_session_id) =
+            match self.validate_and_route_elicitation(params, arrival) {
+                Ok(routed) => routed,
+                Err(started) => return started,
+            };
         let (questions, form, url, elicitation_id, uncollectable) = match parsed.mode {
             ElicitationKind::Form(schema) => {
                 let uncollectable = elicitation::secret_uncollectable(&schema);
@@ -374,15 +449,32 @@ impl AcpHost {
             if !cancel_without_registering {
                 let mut state = self.elicitations.lock().expect("acp elicitations");
                 if state.closed {
+                    state.release_arrival(arrival);
                     return StartedElicitation::Immediate(Err(RpcError::failed("ACP host is shutting down")));
                 }
                 if let Some(id) = &elicitation_id
-                    && !state.outstanding_urls.insert(id.clone())
+                    && state.outstanding_urls.contains(id)
                 {
+                    state.release_arrival(arrival);
                     return StartedElicitation::Immediate(Err(RpcError::invalid_params(format!(
                         "elicitationId `{id}` is already outstanding"
                     ))));
                 }
+                // Only a validated, uniquely registrable create may consume its
+                // early-completion tombstone.
+                let early_completed = elicitation_id.as_ref().is_some_and(|id| {
+                    arrival.url_arrival.as_ref().is_some_and(|url_arrival| {
+                        url_arrival.elicitation_id == *id && state.completed_early(url_arrival)
+                    })
+                });
+                if early_completed {
+                    state.release_arrival(arrival);
+                    return StartedElicitation::Immediate(Ok(json!({ "action": "cancel" })));
+                }
+                if let Some(id) = &elicitation_id {
+                    state.outstanding_urls.insert(id.clone());
+                }
+                state.release_arrival(arrival);
                 state.pending.insert(
                     request_id,
                     PendingElicitation {
@@ -396,6 +488,7 @@ impl AcpHost {
             }
         }
         if cancel_without_registering {
+            self.release_url_arrival(arrival);
             return StartedElicitation::Immediate(Ok(json!({ "action": "cancel" })));
         }
         StartedElicitation::Waiting(answer)
@@ -624,8 +717,13 @@ impl AcpHost {
                     .map(|(key, _)| key.clone());
                 key.and_then(|key| state.pending.remove(&key))
             } else {
-                if state.arrived_urls.contains(elicitation_id) {
-                    state.completed_early.insert(elicitation_id.to_string());
+                if let Some(tokens) = state.arrived_urls.get(elicitation_id) {
+                    let tokens = tokens.clone();
+                    state
+                        .completed_early
+                        .entry(elicitation_id.to_string())
+                        .or_default()
+                        .extend(tokens);
                 }
                 None
             }
@@ -657,13 +755,17 @@ impl AcpHost {
     /// a lookup between the arrival stamp and the cancellation epoch.
     pub(crate) fn request_arrival_epoch(&self, method: &str, params: &Value) -> RequestArrival {
         if method == "elicitation/create" {
-            if let Some(elicitation_id) = url_elicitation_id(params) {
-                self.elicitations
+            let url_arrival = valid_url_elicitation_id(params).map(|elicitation_id| {
+                let token = self
+                    .elicitations
                     .lock()
                     .expect("acp elicitations")
-                    .arrived_urls
-                    .insert(elicitation_id);
-            }
+                    .reserve_url_arrival(&elicitation_id);
+                UrlArrival {
+                    elicitation_id,
+                    token,
+                }
+            });
             let request_id = match params.get("requestId") {
                 Some(Value::String(id)) => Some(id.clone()),
                 Some(Value::Number(id)) => Some(id.to_string()),
@@ -673,6 +775,7 @@ impl AcpHost {
             return RequestArrival {
                 epoch: self.cancel_clock.load(Ordering::SeqCst),
                 origin_session,
+                url_arrival,
             };
         }
         if method != "session/request_permission" {
@@ -681,6 +784,7 @@ impl AcpHost {
         RequestArrival {
             epoch: self.cancel_clock.load(Ordering::SeqCst),
             origin_session: None,
+            url_arrival: None,
         }
     }
 
