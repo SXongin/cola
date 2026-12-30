@@ -465,7 +465,7 @@ async fn terminal_control_enforces_session_ownership() {
     store
         .insert("session-b".to_string(), cwd.clone(), 20, 2)
         .expect("session b");
-    let host = Arc::new(AcpHost::new(store, 20));
+    let host = Arc::new(AcpHost::with_nonce(store, 20, "test-nonce"));
 
     let created = host
         .handle_request(
@@ -1107,7 +1107,7 @@ async fn terminal_exited_leader_holds_pgid_until_release() {
     store
         .insert("session-a".to_string(), cwd.clone(), 20, 1)
         .expect("session");
-    let host = Arc::new(AcpHost::new(store, 20));
+    let host = Arc::new(AcpHost::with_nonce(store, 20, "test-nonce"));
     let created = host
         .handle_request(
             "terminal/create",
@@ -1905,7 +1905,7 @@ async fn host_shutdown_rejects_after_sweep_terminal_create_and_fails_confirmatio
             1,
         )
         .expect("session record");
-    let host = Arc::new(AcpHost::new(store, 9));
+    let host = Arc::new(AcpHost::with_nonce(store, 9, "test-nonce"));
 
     let write_target = outside.join("write.txt");
     let pending_host = Arc::clone(&host);

@@ -1109,15 +1109,19 @@ pub struct PermissionOption {
 
 /// The neutral tool-call context an agent-driven permission request carries
 /// (ACP `session/request_permission`'s `toolCall`): the same `ToolKind`,
-/// `ToolDetail`, title and locations the Tool Panel renders. Cola's host
-/// confirmations and existing adapters leave the context empty and keep the
-/// action-name table (ADR-0105, ADR-0147).
+/// `ToolDetail`, title and locations the Tool Panel renders, plus the
+/// renderable output blocks the call carries. Cola's host confirmations and
+/// existing adapters leave the context empty and keep the action-name table
+/// (ADR-0105, ADR-0147).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PermissionToolContext {
     pub kind: crate::backend::ToolKind,
     pub detail: crate::backend::ToolDetail,
     pub title: Option<String>,
     pub locations: Vec<crate::backend::ToolLocation>,
+    /// Renderable content blocks the tool call carried, including the diff
+    /// text a mixed-content edit produces beside `ToolDetail::Opaque`.
+    pub blocks: Vec<crate::backend::ContentBlock>,
 }
 
 impl PermissionToolContext {
@@ -1129,11 +1133,46 @@ impl PermissionToolContext {
             detail: call.detail.clone(),
             title: call.title.clone(),
             locations: call.locations.clone(),
+            blocks: call.output.blocks.clone(),
+        }
+    }
+
+    /// One location in the display spelling `path` or `path:line`; shared by
+    /// the card renderer and the target budget.
+    pub fn location_text(location: &crate::backend::ToolLocation) -> String {
+        match location.line {
+            Some(line) => format!("{}:{line}", location.path),
+            None => location.path.clone(),
+        }
+    }
+
+    /// Every detail subject the context names, in order: a command, a read
+    /// path, every edited file or a search query.
+    pub fn detail_subjects(&self) -> Vec<String> {
+        match &self.detail {
+            crate::backend::ToolDetail::Command { command, .. } if !command.trim().is_empty() => {
+                vec![command.clone()]
+            }
+            crate::backend::ToolDetail::Read { path: Some(path), .. } if !path.trim().is_empty() => {
+                vec![path.clone()]
+            }
+            crate::backend::ToolDetail::FileEdits(edits) => edits
+                .iter()
+                .map(|edit| edit.path.clone())
+                .filter(|path| !path.trim().is_empty())
+                .collect(),
+            crate::backend::ToolDetail::Search {
+                query: Some(query), ..
+            } if !query.trim().is_empty() => {
+                vec![query.clone()]
+            }
+            _ => Vec::new(),
         }
     }
 
     /// The context's target strings for the Permission card's display budget
-    /// and companion lane: the title, locations and the detail's own subject.
+    /// and companion lane: the title, locations, detail subjects and every
+    /// renderable block's text.
     pub fn targets(&self) -> Vec<String> {
         let mut targets = Vec::new();
         let mut push = |value: &str| {
@@ -1146,24 +1185,20 @@ impl PermissionToolContext {
             push(title);
         }
         for location in &self.locations {
-            let text = match location.line {
-                Some(line) => format!("{}:{line}", location.path),
-                None => location.path.clone(),
-            };
-            push(&text);
+            push(&Self::location_text(location));
         }
-        match &self.detail {
-            crate::backend::ToolDetail::Command { command, .. } => push(command),
-            crate::backend::ToolDetail::Read { path: Some(path), .. } => push(path),
-            crate::backend::ToolDetail::FileEdits(edits) => {
-                for edit in edits {
-                    push(&edit.path);
+        for subject in self.detail_subjects() {
+            push(&subject);
+        }
+        for block in &self.blocks {
+            match block {
+                crate::backend::ContentBlock::Text(text) => push(text),
+                crate::backend::ContentBlock::Terminal { output, .. } if !output.trim().is_empty() => {
+                    push(output);
                 }
+                crate::backend::ContentBlock::SessionReference(id) => push(id),
+                _ => {}
             }
-            crate::backend::ToolDetail::Search {
-                query: Some(query), ..
-            } => push(query),
-            _ => {}
         }
         targets
     }
@@ -1281,7 +1316,7 @@ pub struct PermissionRequest {
     /// for existing action-name requests and cola host confirmations. Not
     /// serialized: the context is rebuilt from the live pending request.
     #[serde(skip)]
-    pub tool: Option<PermissionToolContext>,
+    pub tool: Option<Box<PermissionToolContext>>,
 }
 
 /// The pre-options serialized shape: `always_supported` still deserializes a

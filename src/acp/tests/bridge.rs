@@ -1110,29 +1110,36 @@ async fn host_confirmation_card_reject_on_execution_controlling_file_keeps_it_ab
     );
 }
 
-fn acp_permission_args(options: serde_json::Value) -> Vec<String> {
+fn acp_permission_args_for(tool_call: serde_json::Value, options: serde_json::Value) -> Vec<String> {
     let request = json!({
         "method": "session/request_permission",
         "params": {
             "sessionId": "{{sessionId}}",
-            "toolCall": {
-                "toolCallId": "call_edit_config",
-                "title": "Update config",
-                "kind": "edit",
-                "status": "pending",
-                "content": [{
-                    "type": "diff",
-                    "path": "/work/config.json",
-                    "oldText": "debug = false",
-                    "newText": "debug = true",
-                }],
-                "locations": [{ "path": "/work/config.json", "line": 3 }],
-            },
+            "toolCall": tool_call,
             "options": options,
         }
     })
     .to_string();
     vec!["--client-request".to_string(), request]
+}
+
+fn acp_permission_args(options: serde_json::Value) -> Vec<String> {
+    acp_permission_args_for(
+        json!({
+            "toolCallId": "call_edit_config",
+            "title": "Update config",
+            "kind": "edit",
+            "status": "pending",
+            "content": [{
+                "type": "diff",
+                "path": "/work/config.json",
+                "oldText": "debug = false",
+                "newText": "debug = true",
+            }],
+            "locations": [{ "path": "/work/config.json", "line": 3 }],
+        }),
+        options,
+    )
 }
 
 fn acp_custom_options() -> serde_json::Value {
@@ -1439,4 +1446,177 @@ async fn slash_stop_cancels_pending_acp_permission_requests() {
     );
     let card = final_card(&fixture.platform).await;
     assert_eq!(card_header(&card), "⏹ 已停止");
+}
+
+#[tokio::test]
+async fn acp_permission_card_surfaces_every_edit_and_mixed_content_block() {
+    let cases = vec![
+        (
+            "multi diff",
+            json!({
+                "toolCallId": "call_multi",
+                "title": "Edit both files",
+                "kind": "edit",
+                "status": "pending",
+                "content": [
+                    {
+                        "type": "diff",
+                        "path": "/work/a.txt",
+                        "oldText": "a-old",
+                        "newText": "a-new",
+                    },
+                    {
+                        "type": "diff",
+                        "path": "/work/b.txt",
+                        "oldText": "b-old",
+                        "newText": "b-new",
+                    }
+                ],
+            }),
+            vec!["/work/a.txt", "+a-new", "/work/b.txt", "+b-new"],
+        ),
+        (
+            "mixed text and diff",
+            json!({
+                "toolCallId": "call_mixed",
+                "title": "Edit with note",
+                "kind": "edit",
+                "status": "pending",
+                "content": [
+                    {
+                        "type": "diff",
+                        "path": "/work/c.txt",
+                        "oldText": "c-old",
+                        "newText": "c-new",
+                    },
+                    {
+                        "type": "content",
+                        "content": { "type": "text", "text": "mixed accompanying note" }
+                    }
+                ],
+            }),
+            vec!["/work/c.txt", "+c-new", "mixed accompanying note"],
+        ),
+    ];
+    for (name, tool_call, expected) in cases {
+        let args = acp_permission_args_for(tool_call, acp_custom_options());
+        let fixture = acp_bridge_app(&args).await;
+        fixture
+            .app
+            .handle_message(incoming(
+                "msg_1".into(),
+                "chat_1".into(),
+                "p2p".into(),
+                None,
+                "改文件".into(),
+                None,
+            ))
+            .await;
+        let _ = acp_wait_pending(&fixture.client, 1).await;
+        let mut seen = std::collections::HashSet::new();
+        fixture
+            .app
+            .permission
+            .sweep(&fixture.app.flow_handles(), &mut seen)
+            .await;
+        let cards = fixture.platform.sent_cards().await;
+        let card = cards
+            .iter()
+            .find(|card| card_text(card).contains("权限请求"))
+            .unwrap_or_else(|| panic!("{name}: permission card missing"));
+        let text = card_text(card);
+        for needle in expected {
+            assert!(
+                text.contains(needle),
+                "{name}: `{needle}` missing from card: {text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn slash_stop_cancels_an_idle_pending_acp_permission_without_session_cancel() {
+    let mut args = acp_permission_args(acp_custom_options());
+    args.push("--client-request-trigger".to_string());
+    args.push("session/set_title".to_string());
+    args.push("--session-capability".to_string());
+    args.push("title".to_string());
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .client
+        .update_session_title(&fixture.session_id, "Idle pending")
+        .await
+        .expect("title call triggers the permission request");
+    let _ = acp_wait_pending(&fixture.client, 1).await;
+
+    send_command(&fixture.app, "/stop", "msg_stop_idle").await;
+    let responses = fixture.fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "outcome": "cancelled" }),
+        "an idle /stop still cancels its pending permission: {responses:?}"
+    );
+    assert_eq!(
+        request_count(&fixture.fake, "session/cancel"),
+        0,
+        "an idle session sends no session/cancel notification"
+    );
+    assert!(
+        fixture
+            .client
+            .list_permissions(None)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn acp_permission_context_fields_are_single_line_hygienic() {
+    let args = acp_permission_args_for(
+        json!({
+            "toolCallId": "call_hygiene",
+            "title": "Run `pytest`\nfull suite",
+            "kind": "execute",
+            "status": "pending",
+            "rawInput": {
+                "command": "cargo test\n`arg`",
+                "cwd": "/work",
+            },
+            "locations": [{ "path": "/work/a`b\nc.rs", "line": 4 }],
+        }),
+        acp_custom_options(),
+    );
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "跑测试".into(),
+            None,
+        ))
+        .await;
+    let _ = acp_wait_pending(&fixture.client, 1).await;
+    let mut seen = std::collections::HashSet::new();
+    fixture
+        .app
+        .permission
+        .sweep(&fixture.app.flow_handles(), &mut seen)
+        .await;
+    let cards = fixture.platform.sent_cards().await;
+    let card = cards
+        .iter()
+        .find(|card| card_text(card).contains("权限请求"))
+        .expect("permission card");
+    let text = card_text(card);
+    assert!(text.contains("Run 'pytest' full suite"), "{text}");
+    assert!(text.contains("cargo test 'arg'"), "{text}");
+    assert!(text.contains("/work/a'b c.rs:4"), "{text}");
+    assert!(
+        !text.contains("`pytest`") && !text.contains("`arg`"),
+        "agent-supplied backticks/line breaks cannot break the card: {text}"
+    );
 }

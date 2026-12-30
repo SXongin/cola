@@ -41,7 +41,7 @@ use crate::config::AcpConfig;
 use crate::error::{BridgeError, Result as BridgeResult};
 
 use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
-use super::host::AcpHost;
+use super::host::{AcpHost, connection_nonce};
 use super::listed::{SESSION_LIST_PAGE_CAP, WireListedSession, WireListedSessions};
 use super::session::{
     AcpSessionStore, CancelState, ListedAcpSession, PromptTimeoutOutcome, abandoned_session_error,
@@ -170,6 +170,7 @@ pub(crate) struct AcpClient {
     authored: Arc<crate::codex::Authorship>,
     timeouts: AcpTimeouts,
     next_generation: AtomicU64,
+    connection_nonce: String,
     pass: tokio::sync::Mutex<()>,
     detaching: tokio::sync::watch::Sender<bool>,
     _detaching_keepalive: tokio::sync::watch::Receiver<bool>,
@@ -209,6 +210,7 @@ impl AcpClient {
             authored,
             timeouts: AcpTimeouts::default(),
             next_generation: AtomicU64::new(0),
+            connection_nonce: connection_nonce(),
             pass: tokio::sync::Mutex::new(()),
             detaching,
             _detaching_keepalive: detaching_keepalive,
@@ -260,6 +262,14 @@ impl AcpClient {
                 ),
             });
         }
+        if !attached.host.owns_request_id(request_id) {
+            return Err(BridgeError::Client {
+                client: "acp",
+                detail: format!(
+                    "ACP permission request `{request_id}` belongs to an older connection generation and is no longer answerable"
+                ),
+            });
+        }
         Ok(Arc::clone(&attached.host))
     }
 
@@ -276,7 +286,11 @@ impl AcpClient {
         let sessions = Arc::clone(&self.sessions);
         let notifications: NotificationHandler =
             Arc::new(move |params| sessions.apply_update(generation, &params));
-        let host = Arc::new(AcpHost::new(Arc::clone(&self.sessions), generation));
+        let host = Arc::new(AcpHost::with_nonce(
+            Arc::clone(&self.sessions),
+            generation,
+            &self.connection_nonce,
+        ));
         let request_host = Arc::clone(&host);
         let requests: RequestHandler = Arc::new(move |_id, method, params| {
             let host = Arc::clone(&request_host);
@@ -617,12 +631,12 @@ impl AcpClient {
             if !attached.process.is_alive().await {
                 return Err(lost_session_error(session_id, "process exited"));
             }
-            if snapshot.active_turn.is_none() {
-                return Ok(());
-            }
             (Arc::clone(&attached.process), Arc::clone(&attached.host))
         };
         host.cancel_session_permissions(session_id);
+        if snapshot.active_turn.is_none() {
+            return Ok(());
+        }
         process
             .notify(
                 "session/cancel",
@@ -704,6 +718,7 @@ async fn close_idle_session_owned(
             wire_session_id,
         )
     };
+    host.cancel_session_permissions(&session_id);
     match request_classified(
         &process,
         "session/close",
@@ -1256,6 +1271,9 @@ impl PromptWaiter {
             ..
         } = self;
         let timeout_error = pending.timeout_error(timeouts.prompt);
+        if let Some(host) = &host {
+            host.cancel_session_permissions(&session);
+        }
         let outcome = {
             let _operation = session_lock.lock().await;
             let outcome = store.timeout_prompt(
@@ -1264,23 +1282,19 @@ impl PromptWaiter {
                 turn_id,
                 MessageError::unclassified(timeout_error.to_string()),
             );
-            if outcome == PromptTimeoutOutcome::MarkedTimeout {
-                if let Some(host) = &host {
-                    host.cancel_session_permissions(&session);
-                }
-                if let Err(error) = process
+            if outcome == PromptTimeoutOutcome::MarkedTimeout
+                && let Err(error) = process
                     .notify(
                         "session/cancel",
                         json!({ "sessionId": &wire_session_id }),
                         timeouts.request,
                     )
                     .await
-                {
-                    tracing::warn!(
-                        session = %session,
-                        "ACP timed-out prompt cancel failed: {error}"
-                    );
-                }
+            {
+                tracing::warn!(
+                    session = %session,
+                    "ACP timed-out prompt cancel failed: {error}"
+                );
             }
             outcome
         };

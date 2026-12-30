@@ -989,31 +989,20 @@ pub(crate) fn permission_request_view(p: &crate::backend::types::PermissionReque
     }
 }
 
-/// A location rendered as the neutral target string `path` or `path:line`.
-fn context_location_text(location: &crate::backend::ToolLocation) -> String {
-    match location.line {
-        Some(line) => format!("{}:{line}", location.path),
-        None => location.path.clone(),
-    }
-}
-
 /// The one-line target object a neutral tool-call context names in its summary:
-/// the shared detail's own subject, else the first location, else the title.
+/// the shared detail's own first subject, else the first location, else the
+/// title.
 fn context_object(context: &crate::backend::types::PermissionToolContext) -> Option<String> {
-    let from_detail = match &context.detail {
-        ToolDetail::Command { command, .. } if !command.trim().is_empty() => Some(command.clone()),
-        ToolDetail::Read { path: Some(path), .. } if !path.trim().is_empty() => Some(path.clone()),
-        ToolDetail::FileEdits(edits) => edits
-            .first()
-            .map(|edit| edit.path.clone())
-            .filter(|path| !path.trim().is_empty()),
-        ToolDetail::Search {
-            query: Some(query), ..
-        } if !query.trim().is_empty() => Some(query.clone()),
-        _ => None,
-    };
-    from_detail
-        .or_else(|| context.locations.first().map(context_location_text))
+    context
+        .detail_subjects()
+        .into_iter()
+        .next()
+        .or_else(|| {
+            context
+                .locations
+                .first()
+                .map(crate::backend::types::PermissionToolContext::location_text)
+        })
         .or_else(|| context.title.clone().filter(|title| !title.trim().is_empty()))
 }
 
@@ -1673,9 +1662,23 @@ fn append_diff_change(
     }
 }
 
+/// Sanitize one agent-supplied inline field: flatten line breaks, replace
+/// backticks so a value cannot break its code span, and clip per field. The
+/// raw value stays in the context targets for the card budget and companion.
+fn inline_context_value(value: &str) -> Option<String> {
+    let flattened = value.replace("\r\n", "\n").replace(
+        [
+            '\r', '\n', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
+        ],
+        " ",
+    );
+    let safe = flattened.trim().replace('`', "'");
+    (!safe.is_empty()).then(|| clip::clip(&safe).cut(SurfaceBudget::chars(PERMISSION_TARGET_MAX_CHARS)))
+}
+
 /// Render the neutral tool-call context an agent permission request carries:
-/// its title, detail-specific facts, diff when the detail is file edits, and
-/// every location the call named.
+/// its title, every detail-specific fact, every edit diff, every renderable
+/// content block and every location the call named.
 fn append_tool_context(
     s: &mut String,
     context: &crate::backend::types::PermissionToolContext,
@@ -1690,12 +1693,14 @@ fn append_tool_context(
         if details_only && summary_object.is_some_and(|object| summary_object_matches(object, value)) {
             return;
         }
-        s.push_str(&format!("**{label}**: `{value}`\n"));
+        let Some(display) = inline_context_value(value) else {
+            return;
+        };
+        s.push_str(&format!("**{label}**: `{display}`\n"));
     };
     if let Some(title) = &context.title {
         render_value(s, "标题", title);
     }
-    let mut rendered_edits = false;
     match &context.detail {
         ToolDetail::Command {
             command,
@@ -1712,19 +1717,12 @@ fn append_tool_context(
             }
         }
         ToolDetail::FileEdits(edits) => {
-            if let Some(edit) = edits
-                .iter()
-                .find(|edit| edit.diff.as_deref().is_some_and(|diff| !diff.trim().is_empty()))
-            {
+            for edit in edits {
                 let path = edit.rename_to.as_deref().unwrap_or(&edit.path);
-                if let Some(diff) = edit.diff.as_deref() {
+                if let Some(diff) = edit.diff.as_deref().filter(|diff| !diff.trim().is_empty()) {
                     append_tool_diff(s, path, diff);
-                    rendered_edits = true;
-                }
-            }
-            if !rendered_edits {
-                for edit in edits {
-                    render_value(s, "对象", &edit.path);
+                } else {
+                    render_value(s, "对象", path);
                 }
             }
         }
@@ -1749,21 +1747,53 @@ fn append_tool_context(
         }
         _ => {}
     }
+    append_tool_blocks(s, context);
     if !context.locations.is_empty() {
         let locations: Vec<String> = context
             .locations
             .iter()
-            .map(context_location_text)
+            .map(crate::backend::types::PermissionToolContext::location_text)
             .filter(|location| {
                 !(details_only
                     && summary_object.is_some_and(|object| summary_object_matches(object, location)))
             })
+            .filter_map(|location| inline_context_value(&location))
             .collect();
         if !locations.is_empty() {
             s.push_str("**位置**:\n");
             for location in locations {
                 s.push_str(&format!("- `{location}`\n"));
             }
+        }
+    }
+}
+
+/// Render every renderable content block a neutral tool-call context carries.
+fn append_tool_blocks(s: &mut String, context: &crate::backend::types::PermissionToolContext) {
+    for block in &context.blocks {
+        match block {
+            crate::backend::ContentBlock::Text(text) if !text.trim().is_empty() => {
+                s.push_str("**内容**:\n");
+                s.push_str(&crate::feishu::card::fenced_code(text, None));
+                s.push('\n');
+            }
+            crate::backend::ContentBlock::Terminal {
+                output, truncated, ..
+            } if !output.trim().is_empty() => {
+                s.push_str("**终端输出**:\n");
+                s.push_str(&crate::feishu::card::fenced_code(output, None));
+                s.push('\n');
+                if *truncated {
+                    s.push_str("**说明**: 输出已截断\n");
+                }
+            }
+            crate::backend::ContentBlock::SessionReference(id) if !id.trim().is_empty() => {
+                let Some(display) = inline_context_value(id) else {
+                    continue;
+                };
+                s.push_str(&format!("**会话**: `{display}`\n"));
+            }
+            _ => {}
         }
     }
 }

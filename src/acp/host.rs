@@ -46,25 +46,44 @@ struct Confirmations {
     closed: bool,
 }
 
+/// A random namespace for one ACP Agent Client connection. Cola persists
+/// standalone permission cards across process restarts, so request ids must
+/// never repeat across a fresh connection (or a later connection could
+/// re-adopt an old card as its own; see the Codex approvals namespace).
+pub(crate) fn connection_nonce() -> String {
+    let uuid = uuid::Uuid::new_v4().simple().to_string();
+    uuid[..12].to_string()
+}
+
 /// State shared by the ACP transport request handler and the backend's
 /// permission seams for one agent process generation.
 pub(crate) struct AcpHost {
     sessions: Arc<AcpSessionStore>,
     generation: u64,
+    nonce: String,
     confirmations: Mutex<Confirmations>,
     next_confirmation: AtomicU64,
     terminals: HostTerminals,
 }
 
 impl AcpHost {
-    pub(crate) fn new(sessions: Arc<AcpSessionStore>, generation: u64) -> Self {
+    pub(crate) fn with_nonce(sessions: Arc<AcpSessionStore>, generation: u64, nonce: &str) -> Self {
         Self {
             sessions,
             generation,
+            nonce: nonce.to_string(),
             confirmations: Mutex::new(Confirmations::default()),
             next_confirmation: AtomicU64::new(0),
             terminals: HostTerminals::new(generation),
         }
+    }
+
+    /// Whether `request_id` was minted by this exact connection generation.
+    /// A current-generation id that has left the pending map is `NotFound`;
+    /// an id from an older connection/generation is unanswerable.
+    pub(crate) fn owns_request_id(&self, request_id: &str) -> bool {
+        request_id.starts_with(&format!("acp-permission-{}-{}-", self.nonce, self.generation))
+            || request_id.starts_with(&format!("acp-host-{}-{}-", self.nonce, self.generation))
     }
 
     /// Answer one agent-initiated request. Only the capabilities advertised in
@@ -237,12 +256,28 @@ impl AcpHost {
             .get("toolCall")
             .filter(|value| value.is_object())
             .ok_or_else(|| RpcError::invalid_params("missing object `toolCall`"))?;
+        let call_id = tool_call
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                RpcError::invalid_params("`toolCall` must carry a non-empty string `toolCallId`")
+            })?;
         let now = jiff::Timestamp::now().as_millisecond();
-        let call = super::tool::decode_tool_call(tool_call, now).ok_or_else(|| {
-            RpcError::invalid_params("`toolCall` must carry a non-empty string `toolCallId`")
-        })?;
+        let call = match self
+            .sessions
+            .tool_call_context(&session_id, self.generation, call_id)
+        {
+            Some(mut recorded) => {
+                super::tool::apply_tool_update(&mut recorded, tool_call);
+                recorded
+            }
+            None => super::tool::decode_tool_call(tool_call, now).ok_or_else(|| {
+                RpcError::invalid_params("`toolCall` must carry a non-empty string `toolCallId`")
+            })?,
+        };
         let sequence = self.next_confirmation.fetch_add(1, Ordering::SeqCst) + 1;
-        let request_id = format!("acp-permission-{}-{sequence}", self.generation);
+        let request_id = format!("acp-permission-{}-{}-{sequence}", self.nonce, self.generation);
         let context = PermissionToolContext::from_tool_call(&call);
         let request = PermissionRequest {
             request_id: request_id.clone(),
@@ -253,7 +288,7 @@ impl AcpHost {
             always: Vec::new(),
             options,
             decision: PermissionDecision::Ordinary,
-            tool: Some(context),
+            tool: Some(Box::new(context)),
         };
         let (reply, answer) = oneshot::channel();
         {
@@ -311,7 +346,7 @@ impl AcpHost {
         detail: String,
     ) -> Result<(), RpcError> {
         let sequence = self.next_confirmation.fetch_add(1, Ordering::SeqCst) + 1;
-        let request_id = format!("acp-host-{}-{sequence}", self.generation);
+        let request_id = format!("acp-host-{}-{}-{sequence}", self.nonce, self.generation);
         let request = PermissionRequest {
             request_id: request_id.clone(),
             session_id: Some(session_id.to_string()),
@@ -546,10 +581,7 @@ fn deliver_cancel(responder: PermissionResponder, request_id: &str) -> Result<()
 }
 
 fn not_pending(request_id: &str) -> BridgeError {
-    BridgeError::Client {
-        client: "acp",
-        detail: format!("ACP permission request `{request_id}` is not pending"),
-    }
+    BridgeError::NotFound(format!("ACP permission request `{request_id}` is not pending"))
 }
 
 fn unanswerable_permission(request_id: &str) -> BridgeError {
@@ -565,42 +597,49 @@ fn parse_permission_options(value: Option<&Value>) -> Result<Vec<PermissionOptio
     let Some(Value::Array(items)) = value else {
         return Err(RpcError::invalid_params("missing array `options`"));
     };
-    if items.is_empty() {
+    let mut options: Vec<PermissionOption> = Vec::new();
+    for item in items {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let Some(option_id) = object
+            .get("optionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+        else {
+            continue;
+        };
+        if options.iter().any(|option| option.option_id == option_id) {
+            continue;
+        }
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(option_id)
+            .to_string();
+        // ACP's option kinds are a closed enum. An unknown future kind degrades
+        // to the least-privilege reject decision instead of failing the whole
+        // request; it can never be auto-accepted.
+        let kind = match object.get("kind").and_then(Value::as_str) {
+            Some("allow_once") => PermissionOptionKind::AllowOnce,
+            Some("allow_always") => PermissionOptionKind::AllowAlways,
+            Some("reject_once") => PermissionOptionKind::RejectOnce,
+            Some("reject_always") => PermissionOptionKind::RejectAlways,
+            Some(_) | None => PermissionOptionKind::RejectOnce,
+        };
+        options.push(PermissionOption {
+            option_id: option_id.to_string(),
+            name,
+            kind,
+        });
+    }
+    if options.is_empty() {
         return Err(RpcError::invalid_params(
-            "`options` must contain at least one Permission Option",
+            "`options` must contain at least one usable Permission Option",
         ));
     }
-    items
-        .iter()
-        .map(|item| {
-            let object = item
-                .as_object()
-                .ok_or_else(|| RpcError::invalid_params("`options` entries must be objects"))?;
-            let option_id = required_string(object, "optionId")?.to_string();
-            if option_id.is_empty() {
-                return Err(RpcError::invalid_params(
-                    "permission option `optionId` must not be empty",
-                ));
-            }
-            let name = required_string(object, "name")?.to_string();
-            let kind = match required_string(object, "kind")? {
-                "allow_once" => PermissionOptionKind::AllowOnce,
-                "allow_always" => PermissionOptionKind::AllowAlways,
-                "reject_once" => PermissionOptionKind::RejectOnce,
-                "reject_always" => PermissionOptionKind::RejectAlways,
-                other => {
-                    return Err(RpcError::invalid_params(format!(
-                        "unknown permission option kind `{other}`"
-                    )));
-                }
-            };
-            Ok(PermissionOption {
-                option_id,
-                name,
-                kind,
-            })
-        })
-        .collect()
+    Ok(options)
 }
 
 fn directories_match(left: &str, right: &str) -> bool {

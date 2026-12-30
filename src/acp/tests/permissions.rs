@@ -2,13 +2,15 @@
 //! agent options, neutral tool-call context, selected/cancelled outcomes,
 //! process death and connection-scoped recovery.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
-use crate::acp::client::AcpClient;
+use crate::acp::client::{AcpClient, AcpTimeouts};
 use crate::backend::types::{
-    CreateSessionInput, Location, PermissionDecision, PermissionOptionKind, SessionListQuery,
+    CreateSessionInput, Location, PermissionDecision, PermissionOptionKind, SessionListQuery, SessionStatus,
 };
-use crate::backend::{Backend, PendingRequestRecovery, ToolDetail, ToolKind, ToolLocation};
+use crate::backend::{Backend, PendingRequestRecovery, ServerLifecycle, ToolDetail, ToolKind, ToolLocation};
 
 use super::agent::{FakeAcpAgent, config_with_args};
 use super::wait_until;
@@ -411,6 +413,7 @@ async fn process_death_makes_pending_permissions_unanswerable_and_respawn_resets
         !stale.is_not_found(),
         "the stale request fails clearly rather than claiming success: {stale}"
     );
+    assert!(stale.to_string().contains("older connection"), "{stale}");
 }
 
 #[tokio::test]
@@ -506,4 +509,226 @@ async fn root_set_confirmation_and_agent_permission_remain_distinct() {
         "{responses:?}"
     );
     assert!(client.list_permissions(None).await.expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn partial_permission_tool_call_merges_with_the_recorded_session_context() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let permission_request = json!({
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "{{sessionId}}",
+            "toolCall": { "toolCallId": "call_streamed" },
+            "options": custom_options(),
+        }
+    })
+    .to_string();
+    let args = vec![
+        "--prompt-update".to_string(),
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_streamed",
+            "title": "Edit streamed file",
+            "kind": "edit",
+            "status": "in_progress",
+            "content": [{
+                "type": "diff",
+                "path": "/work/streamed.json",
+                "oldText": "old = true",
+                "newText": "new = true",
+            }],
+            "locations": [{ "path": "/work/streamed.json", "line": 2 }],
+        })
+        .to_string(),
+        "--client-request".to_string(),
+        permission_request,
+        "--client-request-trigger".to_string(),
+        "session/set_title".to_string(),
+        "--session-capability".to_string(),
+        "title".to_string(),
+    ];
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_stream_tool").await;
+    wait_until("streamed tool call turn idle", || async {
+        (client.session_status(&session, None).await.ok().flatten() == Some(SessionStatus::Idle))
+            .then_some(())
+    })
+    .await;
+    client
+        .update_session_title(&session, "trigger partial permission")
+        .await
+        .expect("set_title triggers the partial permission");
+    let pending = wait_pending(&client, 1).await;
+    let context = pending[0].tool.as_ref().expect("neutral context");
+    assert_eq!(context.kind, ToolKind::Edit);
+    assert_eq!(context.title.as_deref(), Some("Edit streamed file"));
+    assert_eq!(
+        context.locations,
+        vec![ToolLocation {
+            path: "/work/streamed.json".into(),
+            line: Some(2),
+        }]
+    );
+    let ToolDetail::FileEdits(edits) = &context.detail else {
+        panic!(
+            "partial update must keep the recorded FileEdits: {:?}",
+            context.detail
+        );
+    };
+    assert_eq!(edits[0].path, "/work/streamed.json");
+    assert!(
+        edits[0]
+            .diff
+            .as_deref()
+            .is_some_and(|diff| diff.contains("+new = true")),
+        "{:?}",
+        edits[0].diff
+    );
+}
+
+#[tokio::test]
+async fn prompt_timeout_cancels_pending_permission_and_sends_session_cancel() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let params = permission_params(custom_options());
+    let mut args = script_args(&[("session/request_permission", params)]);
+    args.push("--prompt-wait-for-cancel".to_string());
+    let client = AcpClient::new(config_with_args(&fake, &args)).with_timeouts(AcpTimeouts {
+        request: Duration::from_millis(500),
+        prompt: Duration::from_millis(300),
+        cancel_grace: Duration::from_millis(500),
+    });
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_perm_timeout").await;
+    let _ = wait_pending(&client, 1).await;
+
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "outcome": "cancelled" }),
+        "a prompt timeout cancels its pending permission: {responses:?}"
+    );
+    fake.wait_for_requests("session/cancel", 1).await;
+}
+
+#[tokio::test]
+async fn malformed_permission_options_degrade_and_empty_options_fail_the_request() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let params = permission_params(json!([
+        { "optionId": "yes_once", "name": "Yes", "kind": "allow_once" },
+        { "optionId": "yes_once", "name": "Duplicate", "kind": "allow_always" },
+        { "optionId": "   ", "name": "Blank id", "kind": "allow_once" },
+        { "optionId": "future", "name": "", "kind": "future_kind" },
+        { "optionId": "missing_kind", "name": "No kind" },
+        { "name": "No id", "kind": "allow_once" }
+    ]));
+    let args = script_args(&[("session/request_permission", params)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_perm_degrade").await;
+    let pending = wait_pending(&client, 1).await;
+    let options = &pending[0].options;
+    let ids: Vec<_> = options.iter().map(|option| option.option_id.as_str()).collect();
+    assert_eq!(ids, vec!["yes_once", "future", "missing_kind"]);
+    assert_eq!(options[0].name, "Yes");
+    assert_eq!(options[1].name, "future", "blank names fall back to the id");
+    assert_eq!(options[0].kind, PermissionOptionKind::AllowOnce);
+    assert_eq!(options[1].kind, PermissionOptionKind::RejectOnce);
+    assert_eq!(options[2].kind, PermissionOptionKind::RejectOnce);
+    client
+        .cancel_permission(&session, &pending[0].request_id, None)
+        .await
+        .expect("clean up the pending request");
+    fake.wait_for_client_responses(1).await;
+
+    let empty_fake = FakeAcpAgent::new();
+    let empty_project = empty_fake.dir().join("project");
+    std::fs::create_dir_all(&empty_project).expect("project dir");
+    let empty_params = permission_params(json!([]));
+    let empty_args = script_args(&[("session/request_permission", empty_params)]);
+    let empty_client = AcpClient::new(config_with_args(&empty_fake, &empty_args));
+    let empty_session = create_session(&empty_client, &empty_project.to_string_lossy()).await;
+    trigger(&empty_client, &empty_session, "msg_perm_empty").await;
+    let responses = empty_fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["error"]["code"],
+        json!(-32602),
+        "an unusable option list is invalid params: {responses:?}"
+    );
+    assert!(
+        empty_client
+            .list_permissions(None)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn permission_ids_are_unique_across_connections_and_stale_ids_are_not_not_found() {
+    let fake1 = FakeAcpAgent::new();
+    let project1 = fake1.dir().join("project");
+    std::fs::create_dir_all(&project1).expect("project dir");
+    let params = permission_params(custom_options());
+    let args = script_args(&[("session/request_permission", params.clone())]);
+    let client1 = AcpClient::new(config_with_args(&fake1, &args));
+    let session1 = create_session(&client1, &project1.to_string_lossy()).await;
+    trigger(&client1, &session1, "msg_perm_conn1").await;
+    let first_id = wait_pending(&client1, 1).await[0].request_id.clone();
+    client1.detach(Duration::from_secs(2)).await;
+
+    let fake2 = FakeAcpAgent::new();
+    let project2 = fake2.dir().join("project");
+    std::fs::create_dir_all(&project2).expect("project dir");
+    let client2 = AcpClient::new(config_with_args(&fake2, &args));
+    let session2 = create_session(&client2, &project2.to_string_lossy()).await;
+    trigger(&client2, &session2, "msg_perm_conn2").await;
+    let pending = wait_pending(&client2, 1).await;
+    let second_id = pending[0].request_id.clone();
+    assert_ne!(first_id, second_id, "a new connection must mint a fresh id");
+    assert!(
+        !first_id.contains('@') && !second_id.contains('@'),
+        "ids stay unre-keyed"
+    );
+
+    let stale = client2
+        .reply_permission(&session2, &first_id, "yes_once", None)
+        .await
+        .expect_err("a previous connection's request id is unanswerable");
+    assert!(
+        !stale.is_not_found(),
+        "another connection's id is not a benign current-generation 404: {stale}"
+    );
+    assert!(stale.to_string().contains("older connection"), "{stale}");
+    assert_eq!(wait_pending(&client2, 1).await.len(), 1);
+
+    client2
+        .reply_permission(&session2, &second_id, "yes_once", None)
+        .await
+        .expect("answer the current request");
+    let responses = fake2.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "outcome": "selected", "optionId": "yes_once" }),
+        "{responses:?}"
+    );
+    let resolved_again = client2
+        .reply_permission(&session2, &second_id, "yes_once", None)
+        .await
+        .expect_err("the answered current-generation request is gone");
+    assert!(
+        resolved_again.is_not_found(),
+        "a current-generation request that left the pending map is benign NotFound: {resolved_again}"
+    );
+    let cancel_again = client2
+        .cancel_permission(&session2, &second_id, None)
+        .await
+        .expect_err("the answered request cannot be cancelled");
+    assert!(cancel_again.is_not_found(), "{cancel_again}");
 }

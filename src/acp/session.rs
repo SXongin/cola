@@ -22,7 +22,7 @@ use crate::state_format::STATE_FORMAT_VERSION;
 use crate::backend::types::{SessionInfo, SessionStatus, SessionTime};
 use crate::backend::{
     ContentBlock, FinishReason, MessageError, MessageId, MessageRole, MessageTime, Part, ReasoningPart,
-    SessionTranscript, StepFinish, TextPart, TodoList, TranscriptMessage,
+    SessionTranscript, StepFinish, TextPart, TodoList, ToolCall, TranscriptMessage,
 };
 use crate::error::{BridgeError, Result as BridgeResult};
 
@@ -488,6 +488,31 @@ impl AcpSessionStore {
             .sessions
             .get(session_id)
             .map(|session| (session.wire_id.clone(), session.cwd.clone()))
+    }
+
+    /// The recorded neutral tool call an ACP `ToolCallUpdate` refers to by id,
+    /// for the current generation only. A later partial permission `toolCall`
+    /// must resolve against this context instead of decoding as an empty call.
+    pub(crate) fn tool_call_context(
+        &self,
+        session_id: &str,
+        generation: u64,
+        call_id: &str,
+    ) -> Option<ToolCall> {
+        let state = self.state.lock().expect("acp sessions");
+        let session = state.sessions.get(session_id)?;
+        if session.generation != generation || session.lost.is_some() || session.abandoned {
+            return None;
+        }
+        session
+            .messages
+            .iter()
+            .rev()
+            .flat_map(|message| message.parts.iter().rev())
+            .find_map(|part| match part {
+                Part::Tool(call) if call.identity.call_id == call_id => Some(call.clone()),
+                _ => None,
+            })
     }
 
     pub(crate) fn require_identity(&self, session_id: &str) -> BridgeResult<(String, String)> {
