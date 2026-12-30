@@ -40,10 +40,10 @@ struct Pending {
     reply: oneshot::Sender<Result<Value>>,
 }
 
-/// Sink the reader calls synchronously for every `session/update` notification,
-/// so the adapter folds updates before the `session/prompt` response that
-/// follows them wakes its waiter.
-pub(crate) type NotificationHandler = Arc<dyn Fn(Value) + Send + Sync>;
+/// Sink the reader calls synchronously for every modelled agent notification
+/// (`session/update`, `elicitation/complete`), so the adapter folds updates
+/// before the `session/prompt` response that follows them wakes its waiter.
+pub(crate) type NotificationHandler = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 /// A JSON-RPC error returned by a client-side request handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,9 +132,31 @@ impl OutgoingFrame {
 
 /// One arrived agent request's ordered arrival stamp, taken synchronously at
 /// frame receipt before any Session lookup.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RequestArrival {
     pub(crate) epoch: u64,
+    /// The initiating neutral Session captured synchronously for a
+    /// request-scoped ACP elicitation whose `requestId` maps to an in-flight
+    /// client request.
+    pub(crate) origin_session: Option<String>,
+}
+
+/// Shared map of outgoing client-request id → initiating neutral Session id.
+pub(crate) type RequestOrigins = Arc<Mutex<HashMap<String, String>>>;
+
+/// Registration of one outgoing request id to its initiating neutral Session;
+/// dropped when the request handle is gone.
+pub(crate) struct RequestOrigin {
+    origins: RequestOrigins,
+    id: String,
+}
+
+impl Drop for RequestOrigin {
+    fn drop(&mut self) {
+        if let Ok(mut origins) = self.origins.lock() {
+            origins.remove(&self.id);
+        }
+    }
 }
 
 pub(crate) type RequestArrivalHandler = Arc<dyn Fn(&str, &Value) -> RequestArrival + Send + Sync>;
@@ -314,14 +336,14 @@ impl AcpProcess {
                 detail,
             })?;
         #[cfg(windows)]
-        let batch_wrapped = matches!(&invocation, super::client::ProcessInvocation::WindowsBatch(_));
+        let batch_wrapped = matches!(&invocation, super::command::ProcessInvocation::WindowsBatch(_));
         let mut command = match invocation {
-            super::client::ProcessInvocation::Direct { program, args } => {
+            super::command::ProcessInvocation::Direct { program, args } => {
                 let mut command = Command::new(program);
                 command.args(args);
                 command
             }
-            super::client::ProcessInvocation::WindowsBatch(invocation) => {
+            super::command::ProcessInvocation::WindowsBatch(invocation) => {
                 let mut command = Command::new(&invocation.program);
                 command.args(&invocation.flags);
                 #[cfg(windows)]
@@ -407,7 +429,28 @@ impl AcpProcess {
         params: Value,
         timeout: Duration,
     ) -> Result<AcpRequest> {
-        self.start_request_inner(method, params, None, timeout).await
+        self.start_request_inner(method, params, None, None, timeout)
+            .await
+    }
+
+    /// Queue one JSON-RPC request and remember its allocated id as originating
+    /// from `session_id`, before the frame can reach the agent.
+    pub(crate) async fn start_request_with_origin(
+        &self,
+        method: &str,
+        params: Value,
+        origins: RequestOrigins,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<AcpRequest> {
+        self.start_request_inner(
+            method,
+            params,
+            None,
+            Some((origins, session_id.to_string())),
+            timeout,
+        )
+        .await
     }
 
     /// Queue one JSON-RPC request after every in-flight permission response for
@@ -420,7 +463,7 @@ impl AcpProcess {
         permissions_session: &str,
         timeout: Duration,
     ) -> Result<AcpRequest> {
-        self.start_request_inner(method, params, Some(permissions_session), timeout)
+        self.start_request_inner(method, params, Some(permissions_session), None, timeout)
             .await
     }
 
@@ -429,9 +472,20 @@ impl AcpProcess {
         method: &str,
         params: Value,
         permissions_session: Option<&str>,
+        origin: Option<(RequestOrigins, String)>,
         timeout: Duration,
     ) -> Result<AcpRequest> {
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
+        let request_origin = origin.map(|(origins, session_id)| {
+            origins
+                .lock()
+                .expect("acp request origins")
+                .insert(id.to_string(), session_id);
+            RequestOrigin {
+                origins,
+                id: id.to_string(),
+            }
+        });
         let (reply, response) = oneshot::channel();
         {
             let mut pending = self.shared.pending.lock().expect("acp pending requests");
@@ -489,6 +543,7 @@ impl AcpProcess {
             method: method.to_string(),
             response,
             _pending: entry,
+            _origin: request_origin,
         })
     }
 
@@ -759,6 +814,7 @@ pub(crate) struct AcpRequest {
     method: String,
     response: oneshot::Receiver<Result<Value>>,
     _pending: PendingEntry,
+    _origin: Option<RequestOrigin>,
 }
 
 /// One non-blocking wait result for a pending ACP request.
@@ -1335,10 +1391,10 @@ fn handle_inbound(shared: &Weak<ProcessShared>, object: &serde_json::Map<String,
                 "ACP agent `{}` sent notification `{method_log}` with params {params}",
                 shared.command
             );
-            if method == "session/update"
+            if matches!(method, "session/update" | "elicitation/complete")
                 && let Some(params) = object.get("params")
             {
-                (shared.notifications)(params.clone());
+                (shared.notifications)(method, params.clone());
             }
         }
         return;

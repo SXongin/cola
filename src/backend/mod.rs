@@ -112,6 +112,12 @@ pub trait DirectoryBackend: Send + Sync {
 
     async fn reject_question(&self, session_id: &str, request_id: &str) -> Result<()>;
 
+    /// Dismiss a pending question/form without choosing a decline (ACP's
+    /// `cancel` elicitation action). Defaults to the client's reject path.
+    async fn cancel_question(&self, session_id: &str, request_id: &str) -> Result<()> {
+        self.reject_question(session_id, request_id).await
+    }
+
     /// Answer a directory-owned **Location Form** (ADR-0103): no Session owns
     /// it, so the route carries the owning directory instead.
     async fn reply_location_form(&self, request_id: &str, answers: &[FormAnswer]) -> Result<()>;
@@ -172,6 +178,12 @@ impl DirectoryBackend for BackendDirectory {
     async fn reject_question(&self, session_id: &str, request_id: &str) -> Result<()> {
         self.backend
             .reject_question(session_id, request_id, Some(&self.directory))
+            .await
+    }
+
+    async fn cancel_question(&self, session_id: &str, request_id: &str) -> Result<()> {
+        self.backend
+            .cancel_question(session_id, request_id, Some(&self.directory))
             .await
     }
 
@@ -1023,6 +1035,18 @@ pub trait Backend: ServerLifecycle + Send + Sync {
         request_id: &str,
         directory: Option<&str>,
     ) -> Result<()>;
+
+    /// Dismiss a pending question/form without choosing a decline (ACP's
+    /// `cancel` elicitation action). The default keeps existing clients on
+    /// their reject path.
+    async fn cancel_question(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        directory: Option<&str>,
+    ) -> Result<()> {
+        self.reject_question(session_id, request_id, directory).await
+    }
 
     /// Answer a directory-owned **Location Form** (ADR-0103) — an MCP
     /// elicitation whose owner is a directory, not a Session. The route carries

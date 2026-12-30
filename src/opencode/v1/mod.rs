@@ -896,6 +896,7 @@ impl WireQuestion {
                     custom: question.custom,
                     required: false,
                     url: None,
+                    default_value: None,
                     secret: false,
                 })
                 .collect(),
@@ -905,6 +906,7 @@ impl WireQuestion {
             scope: crate::backend::types::RequestScope::Session,
             server: None,
             message: None,
+            url: None,
         }
     }
 }

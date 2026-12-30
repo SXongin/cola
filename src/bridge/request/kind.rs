@@ -33,7 +33,7 @@ use super::permission_click::{
 };
 use super::question_click::{
     QuestionClick, answer_question_click, defer_question_click, open_question_click, option_page_click,
-    reject_question_click, submit_question_click,
+    reject_question_click, submit_question_click, url_elicitation_click,
 };
 
 /// How long the 「稍后」 handler waits for its best-effort Message Pin release.
@@ -89,6 +89,28 @@ impl PendingRequest {
             PendingRequest::Permission(_) => false,
             PendingRequest::Question(q) => q.is_location(),
         }
+    }
+
+    /// Whether this request is an ACP request-scoped elicitation.
+    pub fn is_request(&self) -> bool {
+        match self {
+            PendingRequest::Permission(_) => false,
+            PendingRequest::Question(q) => q.is_request(),
+        }
+    }
+
+    /// Whether this request is a URL elicitation consent surface.
+    pub fn is_url(&self) -> bool {
+        match self {
+            PendingRequest::Permission(_) => false,
+            PendingRequest::Question(q) => q.is_url(),
+        }
+    }
+
+    /// Whether this request has no Session to inline on or track liveness for:
+    /// a Location Form, or a request-scoped elicitation whose initiator is unknown.
+    pub fn is_addressless(&self) -> bool {
+        self.is_location() || (self.is_request() && self.session_id().is_empty())
     }
 }
 
@@ -1370,6 +1392,9 @@ impl RequestKind for QuestionKind {
         let PendingRequest::Question(q) = req else {
             return serde_json::json!({});
         };
+        if q.is_url() {
+            return crate::feishu::card::question::build_url_elicitation_card(q, dir);
+        }
         // A Location Form card is always standalone and carries the
         // server/message/directory context plus the shared-connection caveat
         // (ADR-0103). A session-backed form keeps its ordinary card (and its
@@ -1385,6 +1410,9 @@ impl RequestKind for QuestionKind {
         match req {
             PendingRequest::Question(q) if q.is_location() => {
                 crate::feishu::card::question::location_form_summary(q)
+            }
+            PendingRequest::Question(q) if q.is_url() => {
+                crate::feishu::card::question::url_elicitation_summary(q)
             }
             PendingRequest::Question(q) => crate::feishu::card::question::question_summary(&q.questions),
             PendingRequest::Permission(_) => String::new(),
@@ -1440,6 +1468,7 @@ impl RequestKind for QuestionKind {
             "submit" => submit_question_click(flow, handles, &click).await,
             "defer" => defer_question_click(flow, handles, &click).await,
             "reject" => reject_question_click(flow, handles, &click).await,
+            "accept" | "decline" | "cancel" => url_elicitation_click(flow, handles, &click).await,
             _ => None,
         }
     }
@@ -1455,7 +1484,9 @@ pub(super) fn question_surface(
     directory: &str,
     paint: &crate::bridge::question::QuestionPaint,
 ) -> serde_json::Value {
-    let mut card = if req.is_location() {
+    let mut card = if req.is_url() {
+        crate::feishu::card::question::build_url_elicitation_card(req, directory)
+    } else if req.is_location() {
         crate::feishu::card::question::build_location_form_card(
             req,
             directory,

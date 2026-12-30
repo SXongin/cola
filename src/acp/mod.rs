@@ -3,7 +3,9 @@
 //! stdio, and process-level diagnostics/restart.
 
 pub(crate) mod client;
+mod command;
 mod compaction;
+mod elicitation;
 mod error;
 mod host;
 mod listed;

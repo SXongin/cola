@@ -2398,7 +2398,7 @@ async fn acp_capabilities_declare_plan_and_compaction_and_keep_other_surfaces_ab
     assert_eq!(capabilities.plan, crate::backend::PlanMode::TurnPlan);
     assert!(capabilities.compaction);
     assert_eq!(capabilities.usage, crate::backend::UsageMode::Cumulative);
-    assert_eq!(capabilities.questions, crate::backend::QuestionMode::None);
+    assert_eq!(capabilities.questions, crate::backend::QuestionMode::Session);
     assert!(!capabilities.modes);
     assert!(!capabilities.background_runs);
     assert!(!capabilities.diffs);

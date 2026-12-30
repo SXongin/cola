@@ -1,0 +1,625 @@
+//! ACP elicitation decoding and form validation (ADR-0147, ticket #1596).
+//!
+//! `elicitation/create` carries either a flat JSON-schema form or a URL
+//! consent request. Support is advertised for both modes; any other mode is
+//! refused with JSON-RPC Invalid params. Submitted form answers are validated
+//! against the requested schema before the client replies `accept`.
+
+use serde_json::{Map, Value, json};
+
+use crate::backend::types::{
+    FormAnswer, FormFieldKind, FormValue, QuestionInfo, QuestionOption, UncollectableReason,
+};
+
+use super::transport::RpcError;
+
+/// One decoded `elicitation/create` request.
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedElicitation {
+    pub(crate) message: String,
+    pub(crate) scope: ElicitationScope,
+    pub(crate) mode: ElicitationKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ElicitationScope {
+    Session(String),
+    Request(Option<String>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ElicitationKind {
+    Form(FormSchema),
+    Url { elicitation_id: String, url: String },
+}
+
+/// The flat form schema accepted by ACP elicitation.
+#[derive(Debug, Clone)]
+pub(crate) struct FormSchema {
+    pub(crate) fields: Vec<FormField>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FormField {
+    pub(crate) info: QuestionInfo,
+    constraint: FieldConstraint,
+}
+
+#[derive(Debug, Clone)]
+enum FieldConstraint {
+    String {
+        min_length: Option<usize>,
+        max_length: Option<usize>,
+        values: Option<Vec<String>>,
+    },
+    Number {
+        minimum: Option<f64>,
+        maximum: Option<f64>,
+    },
+    Integer {
+        minimum: Option<i64>,
+        maximum: Option<i64>,
+    },
+    Boolean,
+    Multiselect {
+        values: Vec<String>,
+        min_items: Option<usize>,
+        max_items: Option<usize>,
+    },
+}
+
+impl FieldConstraint {
+    fn kind(&self) -> FormFieldKind {
+        match self {
+            Self::String { .. } => FormFieldKind::String,
+            Self::Number { .. } => FormFieldKind::Number,
+            Self::Integer { .. } => FormFieldKind::Integer,
+            Self::Boolean => FormFieldKind::Boolean,
+            Self::Multiselect { .. } => FormFieldKind::Multiselect,
+        }
+    }
+}
+
+fn invalid(detail: impl Into<String>) -> RpcError {
+    RpcError::invalid_params(detail)
+}
+
+/// Decode one `elicitation/create` params object. Unknown modes, malformed
+/// schemas and invalid URLs are refused with `-32602`.
+pub(crate) fn decode(params: &Value) -> Result<ParsedElicitation, RpcError> {
+    let object = params
+        .as_object()
+        .ok_or_else(|| invalid("elicitation/create params must be a JSON object"))?;
+    let message = object
+        .get("message")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("elicitation/create requires a string `message`"))?
+        .to_string();
+    let scope = parse_scope(object)?;
+    let mode_name = object
+        .get("mode")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("elicitation/create requires a string `mode`"))?;
+    let mode = match mode_name {
+        "form" => ElicitationKind::Form(parse_form_schema(object.get("requestedSchema"))?),
+        "url" => parse_url_mode(object)?,
+        other => {
+            return Err(invalid(format!(
+                "elicitation mode `{other}` is not advertised; supported modes are `form` and `url`"
+            )));
+        }
+    };
+    Ok(ParsedElicitation { message, scope, mode })
+}
+
+fn parse_scope(object: &Map<String, Value>) -> Result<ElicitationScope, RpcError> {
+    match object.get("sessionId") {
+        Some(Value::String(session_id)) if !session_id.is_empty() => {
+            return Ok(ElicitationScope::Session(session_id.clone()));
+        }
+        Some(Value::Null) | None => {}
+        Some(Value::String(_)) => {
+            return Err(invalid("elicitation `sessionId` must not be empty"));
+        }
+        Some(_) => {
+            return Err(invalid("elicitation `sessionId` must be a string"));
+        }
+    }
+    let request_id = match object.get("requestId") {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        Some(Value::String(_)) => return Err(invalid("elicitation `requestId` must not be empty")),
+        Some(Value::Number(number)) => Some(number.to_string()),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err(invalid("elicitation `requestId` must be a string or number")),
+    };
+    Ok(ElicitationScope::Request(request_id))
+}
+
+fn parse_url_mode(object: &Map<String, Value>) -> Result<ElicitationKind, RpcError> {
+    let raw_url = object
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("URL elicitation requires a string `url`"))?;
+    let url = url::Url::parse(raw_url)
+        .map_err(|error| invalid(format!("URL elicitation `url` is invalid: {error}")))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+        return Err(invalid(
+            "URL elicitation `url` must be an absolute http(s) URL with a host",
+        ));
+    }
+    let elicitation_id = object
+        .get("elicitationId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| invalid("URL elicitation requires a non-empty string `elicitationId`"))?
+        .to_string();
+    Ok(ElicitationKind::Url {
+        elicitation_id,
+        url: raw_url.to_string(),
+    })
+}
+
+fn parse_form_schema(schema: Option<&Value>) -> Result<FormSchema, RpcError> {
+    let schema = schema
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid("form elicitation requires an object `requestedSchema`"))?;
+    if let Some(kind) = schema.get("type")
+        && kind.as_str() != Some("object")
+    {
+        return Err(invalid(
+            "form elicitation `requestedSchema` must be an object schema",
+        ));
+    }
+    let properties = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .filter(|properties| !properties.is_empty())
+        .ok_or_else(|| invalid("form elicitation schema must declare at least one property"))?;
+    let required: Vec<String> = match schema.get("required") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| invalid("form schema `required` entries must be strings"))
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(invalid("form schema `required` must be an array of strings")),
+    };
+    let mut fields = Vec::with_capacity(properties.len());
+    for (name, raw) in properties {
+        if name.is_empty() {
+            return Err(invalid("form schema property names must not be empty"));
+        }
+        let raw = raw
+            .as_object()
+            .ok_or_else(|| invalid(format!("form schema property `{name}` must be an object")))?;
+        let field = parse_field(name, raw, required.iter().any(|key| key == name))
+            .map_err(|detail| invalid(format!("form schema property `{name}`: {detail}")))?;
+        fields.push(field);
+    }
+    for key in &required {
+        if !properties.contains_key(key) {
+            return Err(invalid(format!(
+                "form schema `required` names unknown property `{key}`"
+            )));
+        }
+    }
+    Ok(FormSchema { fields })
+}
+
+fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<FormField, String> {
+    let kind_name = raw
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string `type`".to_string())?;
+    let title = raw
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(name);
+    let description = raw
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|description| !description.is_empty());
+    let question = description.unwrap_or(title).to_string();
+    let secret = raw
+        .get("format")
+        .and_then(Value::as_str)
+        .is_some_and(|format| matches!(format, "password" | "secret"));
+
+    let (constraint, options, custom, default_value) = match kind_name {
+        "string" => parse_string_field(raw)?,
+        "number" => {
+            let minimum = optional_f64(raw, "minimum")?;
+            let maximum = optional_f64(raw, "maximum")?;
+            let default_value = match raw.get("default") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(FormValue::Number(
+                    value
+                        .as_f64()
+                        .filter(|number| number.is_finite())
+                        .ok_or_else(|| "number default must be a finite number".to_string())?,
+                )),
+            };
+            (
+                FieldConstraint::Number { minimum, maximum },
+                Vec::new(),
+                false,
+                default_value,
+            )
+        }
+        "integer" => {
+            let minimum = optional_i64(raw, "minimum")?;
+            let maximum = optional_i64(raw, "maximum")?;
+            let default_value = match raw.get("default") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(FormValue::Integer(
+                    value
+                        .as_i64()
+                        .ok_or_else(|| "integer default must be an integer".to_string())?,
+                )),
+            };
+            (
+                FieldConstraint::Integer { minimum, maximum },
+                Vec::new(),
+                false,
+                default_value,
+            )
+        }
+        "boolean" => {
+            let default_value = match raw.get("default") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(value)) => Some(FormValue::Bool(*value)),
+                Some(_) => return Err("boolean default must be a boolean".to_string()),
+            };
+            (FieldConstraint::Boolean, Vec::new(), false, default_value)
+        }
+        "array" => parse_multiselect_field(raw)?,
+        other => {
+            return Err(format!(
+                "unsupported property type `{other}`; only flat primitive and enum fields are supported"
+            ));
+        }
+    };
+    let kind = constraint.kind();
+    let info = QuestionInfo {
+        key: name.to_string(),
+        question,
+        header: title.to_string(),
+        kind,
+        options,
+        custom: Some(custom),
+        required,
+        url: None,
+        default_value,
+        secret,
+    };
+    Ok(FormField { info, constraint })
+}
+
+fn parse_string_field(
+    raw: &Map<String, Value>,
+) -> Result<(FieldConstraint, Vec<QuestionOption>, bool, Option<FormValue>), String> {
+    let min_length = optional_usize(raw, "minLength")?;
+    let max_length = optional_usize(raw, "maxLength")?;
+    let options = parse_enum_options(raw)?;
+    let values = if options.is_empty() {
+        None
+    } else {
+        Some(
+            options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    if options.is_empty() && raw.get("enum").is_some() {
+        return Err("string `enum` must list at least one value".to_string());
+    }
+    if options.is_empty() && raw.get("oneOf").is_some() {
+        return Err("string `oneOf` must list at least one option".to_string());
+    }
+    let custom = options.is_empty();
+    let default_value = match raw.get("default") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            if let Some(values) = &values
+                && !values.contains(value)
+            {
+                return Err("string default is not one of the enum values".to_string());
+            }
+            Some(FormValue::Text(value.clone()))
+        }
+        Some(_) => return Err("string default must be a string".to_string()),
+    };
+    Ok((
+        FieldConstraint::String {
+            min_length,
+            max_length,
+            values,
+        },
+        options,
+        custom,
+        default_value,
+    ))
+}
+
+fn parse_multiselect_field(
+    raw: &Map<String, Value>,
+) -> Result<(FieldConstraint, Vec<QuestionOption>, bool, Option<FormValue>), String> {
+    let items = raw
+        .get("items")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "array property requires an object `items` schema".to_string())?;
+    let options = parse_enum_options(items)?;
+    if options.is_empty() {
+        return Err("array property requires a string enum in `items`".to_string());
+    }
+    let min_items = optional_usize(raw, "minItems")?;
+    let max_items = optional_usize(raw, "maxItems")?;
+    let values: Vec<String> = options.iter().map(|option| option.value.clone()).collect();
+    let default_value = match raw.get("default") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            let mut selected = Vec::with_capacity(items.len());
+            for item in items {
+                let value = item
+                    .as_str()
+                    .ok_or_else(|| "array default entries must be strings".to_string())?;
+                if !values.contains(&value.to_string()) {
+                    return Err("array default contains a value outside the enum".to_string());
+                }
+                selected.push(value.to_string());
+            }
+            Some(FormValue::List(selected))
+        }
+        Some(_) => return Err("array default must be an array of strings".to_string()),
+    };
+    Ok((
+        FieldConstraint::Multiselect {
+            values,
+            min_items,
+            max_items,
+        },
+        options,
+        false,
+        default_value,
+    ))
+}
+
+fn parse_enum_options(raw: &Map<String, Value>) -> Result<Vec<QuestionOption>, String> {
+    if let Some(one_of) = raw.get("oneOf") {
+        let entries = one_of
+            .as_array()
+            .ok_or_else(|| "`oneOf` must be an array".to_string())?;
+        let mut options = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let entry = entry
+                .as_object()
+                .ok_or_else(|| "`oneOf` entries must be objects".to_string())?;
+            let value = entry
+                .get("const")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "`oneOf` entry requires a string `const`".to_string())?;
+            let label = entry
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(value);
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            options.push(QuestionOption {
+                value: value.to_string(),
+                label: label.to_string(),
+                description: description.to_string(),
+            });
+        }
+        return Ok(options);
+    }
+    if let Some(enumerated) = raw.get("enum") {
+        let entries = enumerated
+            .as_array()
+            .ok_or_else(|| "`enum` must be an array".to_string())?;
+        return entries
+            .iter()
+            .map(|entry| {
+                let value = entry
+                    .as_str()
+                    .ok_or_else(|| "string `enum` entries must be strings".to_string())?;
+                Ok(QuestionOption {
+                    value: value.to_string(),
+                    label: value.to_string(),
+                    description: String::new(),
+                })
+            })
+            .collect();
+    }
+    Ok(Vec::new())
+}
+
+fn optional_f64(object: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be a finite number")),
+    }
+}
+
+fn optional_i64(object: &Map<String, Value>, key: &str) -> Result<Option<i64>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be an integer")),
+    }
+}
+
+fn optional_usize(object: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be a non-negative integer")),
+    }
+}
+
+fn form_value_json(value: &FormValue) -> Result<Value, String> {
+    match value {
+        FormValue::Text(text) => Ok(Value::String(text.clone())),
+        FormValue::Number(number) => serde_json::Number::from_f64(*number)
+            .map(Value::Number)
+            .ok_or_else(|| "number is not a finite JSON value".to_string()),
+        FormValue::Integer(integer) => Ok(json!(integer)),
+        FormValue::Bool(flag) => Ok(Value::Bool(*flag)),
+        FormValue::List(values) => Ok(json!(values)),
+    }
+}
+
+fn validate_field_value(field: &FormField, value: &FormValue) -> Result<Value, String> {
+    match &field.constraint {
+        FieldConstraint::String {
+            min_length,
+            max_length,
+            values,
+        } => {
+            let FormValue::Text(text) = value else {
+                return Err("expected a string".to_string());
+            };
+            if field.info.required && text.is_empty() && min_length.is_none() {
+                return Err("required string must not be empty".to_string());
+            }
+            if let Some(values) = values
+                && !values.contains(text)
+            {
+                return Err(format!("`{text}` is not one of the allowed values"));
+            }
+            let length = text.chars().count();
+            if min_length.is_some_and(|min| length < min) {
+                return Err(format!(
+                    "string is shorter than {} characters",
+                    min_length.unwrap()
+                ));
+            }
+            if max_length.is_some_and(|max| length > max) {
+                return Err(format!(
+                    "string is longer than {} characters",
+                    max_length.unwrap()
+                ));
+            }
+            Ok(Value::String(text.clone()))
+        }
+        FieldConstraint::Number { minimum, maximum } => {
+            let FormValue::Number(number) = value else {
+                return Err("expected a number".to_string());
+            };
+            if !number.is_finite() {
+                return Err("number must be finite".to_string());
+            }
+            if minimum.is_some_and(|min| *number < min) {
+                return Err(format!("number is below the minimum {minimum:?}"));
+            }
+            if maximum.is_some_and(|max| *number > max) {
+                return Err(format!("number is above the maximum {maximum:?}"));
+            }
+            form_value_json(value)
+        }
+        FieldConstraint::Integer { minimum, maximum } => {
+            let FormValue::Integer(integer) = value else {
+                return Err("expected an integer".to_string());
+            };
+            if minimum.is_some_and(|min| *integer < min) {
+                return Err(format!("integer is below the minimum {minimum:?}"));
+            }
+            if maximum.is_some_and(|max| *integer > max) {
+                return Err(format!("integer is above the maximum {maximum:?}"));
+            }
+            Ok(json!(integer))
+        }
+        FieldConstraint::Boolean => {
+            let FormValue::Bool(flag) = value else {
+                return Err("expected a boolean".to_string());
+            };
+            Ok(Value::Bool(*flag))
+        }
+        FieldConstraint::Multiselect {
+            values,
+            min_items,
+            max_items,
+        } => {
+            let FormValue::List(selected) = value else {
+                return Err("expected a list of strings".to_string());
+            };
+            for value in selected {
+                if !values.contains(value) {
+                    return Err(format!("`{value}` is not one of the allowed values"));
+                }
+            }
+            if min_items.is_some_and(|min| selected.len() < min) {
+                return Err(format!("expected at least {} selections", min_items.unwrap()));
+            }
+            if max_items.is_some_and(|max| selected.len() > max) {
+                return Err(format!("expected at most {} selections", max_items.unwrap()));
+            }
+            Ok(json!(selected))
+        }
+    }
+}
+
+/// Validate keyed answers against the form schema and build the JSON content
+/// object for an `accept` reply. Optional unanswered fields with a declared
+/// default contribute their default; required missing or ill-typed answers are
+/// refused so the agent never receives content that violates its schema.
+pub(crate) fn accept_content(
+    schema: &FormSchema,
+    answers: &[FormAnswer],
+) -> Result<Map<String, Value>, String> {
+    let mut content = Map::new();
+    for field in &schema.fields {
+        let key = &field.info.key;
+        let answer = answers.iter().rev().find(|answer| &answer.key == key);
+        let value = match answer.and_then(|answer| answer.value.as_ref()) {
+            Some(value) => {
+                let validated = validate_field_value(field, value)
+                    .map_err(|detail| format!("field `{key}`: {detail}"))?;
+                Some(validated)
+            }
+            None => match &field.info.default_value {
+                Some(default) => Some(
+                    validate_field_value(field, default)
+                        .map_err(|detail| format!("field `{key}` default: {detail}"))?,
+                ),
+                None => None,
+            },
+        };
+        match value {
+            Some(value) => {
+                content.insert(key.clone(), value);
+            }
+            None if field.info.required => {
+                return Err(format!("field `{key}` is required"));
+            }
+            None => {}
+        }
+    }
+    Ok(content)
+}
+
+/// The secret marker of a form field; a secret-bearing form is rendered
+/// decline-only on the shared card surface, matching every other elicitation.
+pub(crate) fn secret_uncollectable(schema: &FormSchema) -> Option<UncollectableReason> {
+    schema
+        .fields
+        .iter()
+        .any(|field| field.info.secret)
+        .then_some(UncollectableReason::SecretInput)
+}

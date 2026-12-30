@@ -901,6 +901,9 @@ fn question_heading(
         if let Some(url) = &q.url {
             heading.push_str(&format!("\n🔗 {url}"));
         }
+        if let Some(default) = &q.default_value {
+            heading.push_str(&format!("\n默认：{}", default.to_strings().join("、")));
+        }
     }
     if let Some(values) = selected.filter(|values| !values.is_empty()) {
         heading.push_str(&format!("\n👉 已选：{}", q.display_values(values).join("、")));
@@ -1370,6 +1373,97 @@ fn custom_answer_label(raw: &str) -> String {
     } else {
         head
     }
+}
+
+/// The header of a URL-mode ACP elicitation consent card (ADR-0147).
+pub(crate) const URL_ELICITATION_HEADER: &str = "🔗 外部链接确认";
+
+/// The full target host of a URL elicitation: host plus any explicit port, so
+/// the user sees exactly where the link points before consenting.
+pub(crate) fn url_elicitation_host(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return String::new();
+    };
+    let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
+        return String::new();
+    };
+    match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
+/// Build the URL-mode ACP elicitation consent card: the agent's message, the
+/// full target host and full URL, and explicit accept / decline / cancel
+/// controls. Rendering is pure — cola never prefetches or opens the URL.
+pub fn build_url_elicitation_card(
+    req: &crate::backend::types::QuestionRequest,
+    directory: &str,
+) -> serde_json::Value {
+    let Some(url) = req.url.as_deref() else {
+        return serde_json::json!({});
+    };
+    let mut md = CardMarkdown::new();
+    let mut elements = Vec::new();
+    if !req.title.is_empty() {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": md.clean(&format!("**{}**", req.title)),
+        }));
+    }
+    let host = url_elicitation_host(url);
+    let host_line = if host.is_empty() {
+        "**目标主机**：`（无法解析）`".to_string()
+    } else {
+        format!("**目标主机**：`{host}`")
+    };
+    // The URL is shown in full but deliberately not clickable before the
+    // explicit accept: rendering a link must not open or prefetch it.
+    elements.push(json!({
+        "tag": "markdown",
+        "content": md.clean(&format!("{host_line}\n\n**完整链接**：\n`{url}`")),
+    }));
+    let control = |label: &str, reply: &str, button_type: &str| {
+        json!({
+            "tag": "button",
+            "text": { "tag": "plain_text", "content": label },
+            "type": button_type,
+            "value": {
+                "action": "question",
+                "reply": reply,
+                "request_id": req.id,
+                "session_id": req.session_id,
+                "directory": directory,
+            },
+        })
+    };
+    elements.push(control("✅ 接受并打开链接", "accept", "primary"));
+    elements.push(control("🚫 拒绝", "decline", "danger"));
+    elements.push(control("取消", "cancel", "default"));
+    card_shell(URL_ELICITATION_HEADER, "blue", elements)
+}
+
+/// The one-line summary a stale URL elicitation card carries.
+pub fn url_elicitation_summary(req: &crate::backend::types::QuestionRequest) -> String {
+    let host = req
+        .url
+        .as_deref()
+        .map(url_elicitation_host)
+        .filter(|host| !host.is_empty());
+    let mut text = String::new();
+    if !req.title.is_empty() {
+        text.push_str(&req.title);
+    }
+    if let Some(host) = host {
+        if !text.is_empty() {
+            text.push_str(" · ");
+        }
+        text.push_str(&host);
+    }
+    if text.is_empty() && req.url.is_some() {
+        text.push_str("外部链接请求");
+    }
+    CardMarkdown::new().clean(&text)
 }
 
 /// Build the interactive question card (JSON 2.0): a header plus the question
@@ -4264,6 +4358,69 @@ mod tests {
         );
     }
 
+    /// A URL elicitation renders a consent card with the full target host
+    /// (including an explicit port) and the complete URL, plus distinct
+    /// accept/decline/cancel controls and no text input.
+    #[test]
+    fn url_elicitation_card_shows_full_host_and_url_with_consent_controls() {
+        let req = crate::backend::types::QuestionRequest {
+            id: "elic_1".into(),
+            session_id: "ses_1".into(),
+            title: "请授权仓库访问".into(),
+            url: Some("https://auth.example.test:8443/connect?elicitationId=oauth-1".into()),
+            ..Default::default()
+        };
+        let card = build_url_elicitation_card(&req, "/work");
+        let text = card_text(&card);
+        assert!(text.contains("auth.example.test:8443"), "{text}");
+        assert!(
+            text.contains("https://auth.example.test:8443/connect?elicitationId=oauth-1"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("[https://"),
+            "the URL is not clickable before explicit accept: {text}"
+        );
+        assert!(text.contains("请授权仓库访问"), "{text}");
+        let replies: Vec<&str> = card["body"]["elements"]
+            .as_array()
+            .expect("elements")
+            .iter()
+            .filter(|element| element["tag"] == "button")
+            .filter_map(|button| button["value"]["reply"].as_str())
+            .collect();
+        assert_eq!(replies, vec!["accept", "decline", "cancel"]);
+        assert!(
+            !card.to_string().contains("\"tag\":\"input\""),
+            "a URL consent card has no text input: {card}"
+        );
+        assert!(
+            !card.to_string().contains("\"tag\":\"form\""),
+            "a URL consent card is button-only: {card}"
+        );
+        assert_eq!(
+            url_elicitation_host("https://user:pass@example.test:9443/x"),
+            "example.test:9443"
+        );
+    }
+
+    /// Schema defaults are shown on an open field so the user can review them
+    /// before editing or accepting the form.
+    #[test]
+    fn question_heading_renders_the_schema_default() {
+        let field = crate::backend::types::QuestionInfo {
+            key: "strategy".into(),
+            question: "策略".into(),
+            header: "策略".into(),
+            kind: crate::backend::types::FormFieldKind::String,
+            default_value: Some(crate::backend::types::FormValue::Text("conservative".into())),
+            ..Default::default()
+        };
+        let card = build_question_card("", "req", "ses", &[field], "/work", &[], &[], 0, &[], &[]);
+        let text = card_text(&card);
+        assert!(text.contains("默认：conservative"), "{text}");
+    }
+
     /// A V2 form's typed fields render as their own controls: a string field's
     /// options show the display label but submit the option value; a boolean
     /// gets 是/否 buttons whose values are JSON booleans; a number gets a typed
@@ -4285,6 +4442,7 @@ mod tests {
             custom: Some(false),
             required: true,
             url: None,
+            default_value: None,
             secret: false,
         };
         let boolean = QuestionInfo {

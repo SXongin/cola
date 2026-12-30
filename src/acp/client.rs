@@ -12,11 +12,10 @@
 //! Control waits are timeout-bounded; a timed-out Turn gets a bounded cancel
 //! grace, after which its session is abandoned without disturbing shared turns.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -170,6 +169,7 @@ pub(crate) struct AcpClient {
     pub(super) sessions: Arc<AcpSessionStore>,
     session_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     authored: Arc<crate::codex::Authorship>,
+    request_origins: Arc<StdMutex<HashMap<String, String>>>,
     timeouts: AcpTimeouts,
     next_generation: AtomicU64,
     connection_nonce: String,
@@ -210,6 +210,7 @@ impl AcpClient {
             sessions,
             session_locks: std::sync::Mutex::new(HashMap::new()),
             authored,
+            request_origins: Arc::new(StdMutex::new(HashMap::new())),
             timeouts: AcpTimeouts::default(),
             next_generation: AtomicU64::new(0),
             connection_nonce: connection_nonce(),
@@ -275,6 +276,35 @@ impl AcpClient {
         Ok(Arc::clone(&attached.host))
     }
 
+    async fn answerable_elicitation_host(&self, request_id: &str) -> BridgeResult<Arc<AcpHost>> {
+        let slot = self.attached.lock().await;
+        let Some(attached) = slot.as_ref() else {
+            return Err(BridgeError::Client {
+                client: "acp",
+                detail: format!(
+                    "ACP agent process is not running; elicitation `{request_id}` is not answerable"
+                ),
+            });
+        };
+        if !attached.process.is_alive().await {
+            return Err(BridgeError::Client {
+                client: "acp",
+                detail: format!(
+                    "ACP agent process exited; pending elicitation `{request_id}` is no longer answerable"
+                ),
+            });
+        }
+        if !attached.host.owns_request_id(request_id) {
+            return Err(BridgeError::Client {
+                client: "acp",
+                detail: format!(
+                    "ACP elicitation `{request_id}` belongs to an older connection generation and is no longer answerable"
+                ),
+            });
+        }
+        Ok(Arc::clone(&attached.host))
+    }
+
     fn client_error(error: AcpError) -> BridgeError {
         BridgeError::Client {
             client: "acp",
@@ -286,13 +316,18 @@ impl AcpClient {
         let command = self.command_line();
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let sessions = Arc::clone(&self.sessions);
-        let notifications: NotificationHandler =
-            Arc::new(move |params| sessions.apply_update(generation, &params));
-        let host = Arc::new(AcpHost::with_nonce(
+        let host = Arc::new(AcpHost::with_nonce_and_origins(
             Arc::clone(&self.sessions),
             generation,
             &self.connection_nonce,
+            Arc::clone(&self.request_origins),
         ));
+        let notification_host = Arc::clone(&host);
+        let notifications: NotificationHandler = Arc::new(move |method, params| match method {
+            "session/update" => sessions.apply_update(generation, &params),
+            "elicitation/complete" => notification_host.handle_notification(method, &params),
+            _ => {}
+        });
         let requests = super::host::request_handler(Arc::clone(&host));
         let process = AcpProcess::spawn(&self.settings, notifications, requests).await?;
         let mut detach_rx = self.detaching.subscribe();
@@ -634,6 +669,7 @@ impl AcpClient {
         let _window = host.begin_cancellation_window_guard(session_id);
         let outcome: BridgeResult<()> = async {
             host.cancel_session_permissions(session_id).await?;
+            host.cancel_session_elicitations(session_id).await?;
             if snapshot.active_turn.is_none() {
                 return Ok(());
             }
@@ -726,6 +762,7 @@ async fn close_idle_session_owned(
     let _window = host.begin_cancellation_window_guard(&session_id);
     let outcome: BridgeResult<()> = async {
         host.cancel_session_permissions(&session_id).await?;
+        host.cancel_session_elicitations(&session_id).await?;
         match request_classified_after_permissions(
             &process,
             "session/close",
@@ -793,6 +830,10 @@ pub(crate) fn client_capabilities() -> Value {
         "session": {
             "compaction": {},
         },
+        "elicitation": {
+            "form": {},
+            "url": {},
+        },
     })
 }
 
@@ -804,7 +845,7 @@ fn acp_capabilities() -> AgentCapabilities {
         plan: PlanMode::TurnPlan,
         compaction: true,
         usage: UsageMode::Cumulative,
-        questions: QuestionMode::None,
+        questions: QuestionMode::Session,
         modes: false,
         diffs: false,
         mcp: false,
@@ -879,184 +920,9 @@ fn parse_agent_info(command: &str, value: &Value) -> Result<AcpAgentInfo> {
     })
 }
 
-/// Resolve a configured command the way a spawn will: a path is checked as-is,
-/// a bare name is searched on the effective `PATH` (the configured `env`
-/// override, else the ambient environment). Windows `PATHEXT` follows the same
-/// effective-environment rule.
-pub(crate) fn resolve_command(command: &str, env: &BTreeMap<String, String>) -> Option<PathBuf> {
-    if command.trim().is_empty() {
-        return None;
-    }
-    let candidate = Path::new(command);
-    if candidate.is_absolute() || command.contains('/') || command.contains('\\') {
-        return crate::update::is_executable_file(candidate).then(|| candidate.to_path_buf());
-    }
-    let path = effective_env(env, "PATH")?;
-    let pathext = effective_env(env, "PATHEXT");
-    for directory in std::env::split_paths(&path) {
-        if let Some(found) = executable_in_dir(&directory, command, pathext.as_deref()) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn effective_env(env: &BTreeMap<String, String>, key: &str) -> Option<OsString> {
-    let configured = if cfg!(windows) {
-        env.iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(key))
-            .map(|(_, value)| OsString::from(value))
-    } else {
-        env.get(key).map(OsString::from)
-    };
-    configured.or_else(|| std::env::var_os(key))
-}
-
-fn executable_in_dir(directory: &Path, command: &str, pathext: Option<&OsStr>) -> Option<PathBuf> {
-    let direct = directory.join(command);
-    if crate::update::is_executable_file(&direct) {
-        return Some(direct);
-    }
-    #[cfg(windows)]
-    {
-        let extensions = pathext
-            .map(|value| value.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
-        for extension in extensions.split(';') {
-            let extension = extension.trim_start_matches('.').trim();
-            if extension.is_empty() {
-                continue;
-            }
-            let candidate = directory.join(format!("{command}.{extension}"));
-            if crate::update::is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = pathext;
-    None
-}
-
-/// One resolved launch invocation: a direct executable or a Windows batch
-/// script wrapped through the command interpreter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ProcessInvocation {
-    Direct { program: PathBuf, args: Vec<String> },
-    WindowsBatch(WindowsBatchInvocation),
-}
-
-/// The Windows `cmd.exe` invocation for one `.cmd`/`.bat` agent script.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WindowsBatchInvocation {
-    pub(crate) program: OsString,
-    pub(crate) flags: Vec<&'static str>,
-    pub(crate) command_line: String,
-}
-
-pub(crate) fn process_invocation(
-    resolved: &Path,
-    settings: &AcpConfig,
-) -> std::result::Result<ProcessInvocation, String> {
-    if cfg!(windows) && is_windows_batch_script(resolved) {
-        return batch_invocation(resolved, &settings.args, &settings.env)
-            .map(ProcessInvocation::WindowsBatch);
-    }
-    Ok(ProcessInvocation::Direct {
-        program: resolved.to_path_buf(),
-        args: settings.args.clone(),
-    })
-}
-
-fn is_windows_batch_script(path: &Path) -> bool {
-    path.extension().and_then(OsStr::to_str).is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
-    })
-}
-
-/// Build the `cmd.exe` invocation for a batch script. The command line mirrors
-/// Rust std's batch-file escaping: an outer quote around the script plus each
-/// argument, `%` neutralized with the `%cd:~,%` no-op, and embedded quotes
-/// doubled behind their backslash run.
-pub(crate) fn batch_invocation(
-    script: &Path,
-    args: &[String],
-    env: &BTreeMap<String, String>,
-) -> std::result::Result<WindowsBatchInvocation, String> {
-    let script = script.to_string_lossy();
-    if script.contains('"') || script.ends_with('\\') {
-        return Err("a Windows batch script path may not contain `\"` or end with `\\`".to_string());
-    }
-    let mut command_line = String::from("\"\"");
-    command_line.push_str(&script);
-    command_line.push('"');
-    for arg in args {
-        if arg.contains(['\r', '\n', '\0']) {
-            return Err("a Windows batch argument may not contain CR, LF or NUL".to_string());
-        }
-        command_line.push(' ');
-        append_bat_arg(&mut command_line, arg);
-    }
-    command_line.push('"');
-    Ok(WindowsBatchInvocation {
-        program: batch_interpreter(env),
-        flags: vec!["/e:ON", "/v:OFF", "/d", "/c"],
-        command_line,
-    })
-}
-
-fn batch_interpreter(env: &BTreeMap<String, String>) -> OsString {
-    let Some(raw) = effective_env(env, "COMSPEC") else {
-        return OsString::from("cmd.exe");
-    };
-    let text = raw.to_string_lossy();
-    let trimmed = text.trim();
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .unwrap_or(trimmed);
-    if unquoted.is_empty() {
-        OsString::from("cmd.exe")
-    } else {
-        OsString::from(unquoted)
-    }
-}
-
-fn append_bat_arg(out: &mut String, arg: &str) {
-    let mut quote = arg.is_empty() || arg.ends_with('\\');
-    const UNQUOTED: &str = r"#$*+-./:?@\_";
-    for ch in arg.chars() {
-        if (ch.is_ascii() && !(ch.is_ascii_alphanumeric() || UNQUOTED.contains(ch))) || ch.is_control() {
-            quote = true;
-        }
-    }
-    if quote {
-        out.push('"');
-    }
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else {
-            if ch == '"' {
-                for _ in 0..backslashes {
-                    out.push('\\');
-                }
-                out.push('"');
-            } else if ch == '%' || ch == '\r' {
-                out.push_str("%%cd:~,");
-            }
-            backslashes = 0;
-        }
-        out.push(ch);
-    }
-    if quote {
-        for _ in 0..backslashes {
-            out.push('\\');
-        }
-        out.push('"');
-    }
-}
+#[allow(unused_imports)]
+pub(crate) use super::command::{WindowsBatchInvocation, batch_invocation};
+pub(crate) use super::command::{process_invocation, resolve_command};
 
 #[async_trait]
 impl ServerLifecycle for AcpClient {
@@ -1298,6 +1164,14 @@ impl PromptWaiter {
             },
             None => true,
         };
+        if let Some(host) = &host
+            && let Err(error) = host.cancel_session_elicitations(&session).await
+        {
+            tracing::warn!(
+                session = %session,
+                "ACP timed-out prompt elicitation cancel failed: {error}"
+            );
+        }
         let outcome = {
             let _operation = session_lock.lock().await;
             let outcome = store.timeout_prompt(
@@ -1688,7 +1562,13 @@ impl Backend for AcpClient {
             "prompt": [{ "type": "text", "text": text }],
         });
         let pending = match process
-            .start_request("session/prompt", params, self.timeouts.request)
+            .start_request_with_origin(
+                "session/prompt",
+                params,
+                Arc::clone(&self.request_origins),
+                session_id,
+                self.timeouts.request,
+            )
             .await
         {
             Ok(pending) => pending,
@@ -1755,27 +1635,48 @@ impl Backend for AcpClient {
             .unwrap_or_default())
     }
 
-    async fn list_questions(&self, _directory: Option<&str>) -> BridgeResult<Vec<QuestionRequest>> {
-        Ok(Vec::new())
+    async fn list_questions(&self, directory: Option<&str>) -> BridgeResult<Vec<QuestionRequest>> {
+        let host = {
+            let slot = self.attached.lock().await;
+            match slot.as_ref() {
+                Some(attached) if attached.process.is_alive().await => Some(Arc::clone(&attached.host)),
+                _ => None,
+            }
+        };
+        Ok(host
+            .map(|host| host.list_questions(directory))
+            .unwrap_or_default())
     }
 
     async fn reply_question(
         &self,
-        _session_id: &str,
-        _request_id: &str,
-        _answers: &[FormAnswer],
+        session_id: &str,
+        request_id: &str,
+        answers: &[FormAnswer],
         _directory: Option<&str>,
     ) -> BridgeResult<()> {
-        Err(unsupported("ACP questions are not available yet"))
+        let host = self.answerable_elicitation_host(request_id).await?;
+        host.reply_question(session_id, request_id, answers).await
     }
 
     async fn reject_question(
         &self,
-        _session_id: &str,
-        _request_id: &str,
+        session_id: &str,
+        request_id: &str,
         _directory: Option<&str>,
     ) -> BridgeResult<()> {
-        Err(unsupported("ACP questions are not available yet"))
+        let host = self.answerable_elicitation_host(request_id).await?;
+        host.reject_question(session_id, request_id).await
+    }
+
+    async fn cancel_question(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        _directory: Option<&str>,
+    ) -> BridgeResult<()> {
+        let host = self.answerable_elicitation_host(request_id).await?;
+        host.cancel_question(session_id, request_id).await
     }
 
     fn is_addressable_session_id(&self, id: &str) -> bool {
