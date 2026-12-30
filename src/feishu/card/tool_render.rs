@@ -538,9 +538,26 @@ fn tool_output(call: &ToolCall, detail_failed: bool) -> Option<String> {
     let mut out = String::new();
     let mut has_output = false;
     for block in &call.output.blocks {
-        if let ContentBlock::Text(text) = block {
-            has_output = true;
-            out.push_str(text);
+        match block {
+            ContentBlock::Text(text) => {
+                has_output = true;
+                out.push_str(text);
+            }
+            ContentBlock::Terminal { output, .. } if !output.is_empty() => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                has_output = true;
+                out.push_str(output);
+            }
+            ContentBlock::SessionReference(id) => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                has_output = true;
+                out.push_str(&format!("↪ 会话 {}", inline_code(id)));
+            }
+            _ => {}
         }
     }
     if (call.status.is_failure() || detail_failed)

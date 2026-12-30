@@ -44,6 +44,7 @@ fn main() {
     let mut hang_on_method: Option<String> = None;
     let mut next_session = 0u64;
     let mut prompt_updates: Vec<String> = Vec::new();
+    let mut defer_prompt_updates = false;
     let mut prompt_stop_reason = "end_turn".to_string();
     let mut cancel_stop_reason = "cancelled".to_string();
     let mut prompt_error = None;
@@ -156,6 +157,7 @@ fn main() {
                     prompt_updates.push(update);
                 }
             }
+            "--defer-prompt-updates-until-client-requests" => defer_prompt_updates = true,
             "--prompt-stop-reason" => {
                 prompt_stop_reason = arguments.next().unwrap_or_else(|| "end_turn".to_string());
             }
@@ -259,6 +261,7 @@ fn main() {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut pending_prompts: Vec<(String, String)> = Vec::new();
+    let mut deferred_prompts: Vec<(String, String)> = Vec::new();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let line = line.trim();
@@ -304,6 +307,31 @@ fn main() {
                         }
                     } else {
                         client_request_next = None;
+                        if let Some((id, session_id)) = deferred_prompts.first().cloned() {
+                            deferred_prompts.remove(0);
+                            let response = emit_scripted_prompt(
+                                &mut stdout,
+                                trace.as_deref(),
+                                &id,
+                                &session_id,
+                                &prompt_updates,
+                                &prompt_stop_reason,
+                                prompt_error.as_deref(),
+                                prompt_delay_ms,
+                                prompt_wait_for_cancel,
+                                &mut pending_prompts,
+                                client_request_terminal_id.as_deref(),
+                                Some(line),
+                            );
+                            match response {
+                                Some(frame) => {
+                                    if writeln!(stdout, "{frame}").is_err() || stdout.flush().is_err() {
+                                        break;
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
                     }
                 }
             }
@@ -603,6 +631,10 @@ fn main() {
                 *remaining -= 1;
                 continue;
             }
+            if defer_prompt_updates && !prompt_updates.is_empty() && client_request_next.is_some() {
+                deferred_prompts.push((id.to_string(), session_id));
+                continue;
+            }
             for update in &prompt_updates {
                 let frame = format!(
                     "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{}\",\"update\":{}}}}}",
@@ -647,6 +679,75 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
     }
+}
+
+fn emit_scripted_prompt(
+    stdout: &mut io::Stdout,
+    _trace: Option<&str>,
+    id: &str,
+    session_id: &str,
+    prompt_updates: &[String],
+    prompt_stop_reason: &str,
+    prompt_error: Option<&str>,
+    prompt_delay_ms: u64,
+    prompt_wait_for_cancel: bool,
+    pending_prompts: &mut Vec<(String, String)>,
+    remembered_terminal_id: Option<&str>,
+    last_response: Option<&str>,
+) -> Option<String> {
+    for update in prompt_updates {
+        let update = expand_placeholders(update, remembered_terminal_id, last_response);
+        let frame = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{}\",\"update\":{}}}}}",
+            escape(session_id),
+            update
+        );
+        if writeln!(stdout, "{frame}").is_err() || stdout.flush().is_err() {
+            return None;
+        }
+    }
+    if prompt_delay_ms > 0 && !prompt_wait_for_cancel && prompt_error.is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(prompt_delay_ms));
+    }
+    match prompt_error {
+        Some(message) => Some(format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"{}\"}}}}",
+            escape(message)
+        )),
+        None if prompt_wait_for_cancel => {
+            pending_prompts.push((id.to_string(), session_id.to_string()));
+            None
+        }
+        None => Some(format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"stopReason\":\"{}\"}}}}",
+            escape(prompt_stop_reason)
+        )),
+    }
+}
+
+fn expand_placeholders(
+    template: &str,
+    remembered_terminal_id: Option<&str>,
+    last_response: Option<&str>,
+) -> String {
+    let mut body = template.to_string();
+    while let Some(start) = body.find("{{") {
+        let rest = &body[start + 2..];
+        let Some(end) = rest.find("}}") else {
+            break;
+        };
+        let key = &rest[..end];
+        let value = if key == "terminalId" || key == "last.terminalId" {
+            remembered_terminal_id.map(str::to_string)
+        } else if let Some(key) = key.strip_prefix("last.") {
+            last_response.and_then(|line| string_field(line, key))
+        } else {
+            break;
+        };
+        let replacement = value.map(|value| escape(&value)).unwrap_or_default();
+        body.replace_range(start..start + 2 + end + 2, &replacement);
+    }
+    body
 }
 
 fn send_client_request(

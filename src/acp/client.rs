@@ -32,8 +32,8 @@ use crate::backend::types::{
     ThreadSettingsPatch,
 };
 use crate::backend::{
-    Backend, BackendDirectory, MessageError, PendingRequestRecovery, PromptSkill, SessionTranscript,
-    SkillInfo, SteerOutcome, TurnDiff,
+    Backend, BackendDirectory, ChildAgentMode, MessageError, PendingRequestRecovery, PlanMode, PromptSkill,
+    QuestionMode, SessionTranscript, SkillInfo, SteerOutcome, TurnDiff, UsageMode,
 };
 use crate::bridge::tasks::TasksHandle;
 use crate::config::AcpConfig;
@@ -725,8 +725,8 @@ pub(crate) fn initialize_params() -> Value {
 }
 
 /// Only what this build handles is advertised; see ADR-0147's `## Update
-/// (2026-12-30, ticket #1592)` (following #1602's staged foundation) for the
-/// per-ticket capability declaration.
+/// (2026-12-30, ticket #1593)` (following #1602's staged foundation and
+/// #1592's fs/terminal slice) for the per-ticket capability declaration.
 pub(crate) fn client_capabilities() -> Value {
     json!({
         "fs": {
@@ -734,7 +734,26 @@ pub(crate) fn client_capabilities() -> Value {
             "writeTextFile": true,
         },
         "terminal": true,
+        "plan": {},
+        "session": {
+            "compaction": {},
+        },
     })
+}
+
+fn acp_capabilities() -> AgentCapabilities {
+    AgentCapabilities {
+        background_runs: false,
+        child_agents: ChildAgentMode::None,
+        child_evidence: false,
+        plan: PlanMode::TurnPlan,
+        compaction: true,
+        usage: UsageMode::None,
+        questions: QuestionMode::None,
+        modes: false,
+        diffs: false,
+        mcp: false,
+    }
 }
 
 fn parse_initialize(command: &str, value: Value) -> Result<AcpInitialize> {
@@ -1334,7 +1353,7 @@ fn lost_restore_error(session_id: &str, detail: String) -> BridgeError {
 #[async_trait]
 impl Backend for AcpClient {
     fn capabilities(&self) -> AgentCapabilities {
-        AgentCapabilities::none()
+        acp_capabilities()
     }
 
     fn client_name(&self) -> &'static str {
@@ -1697,9 +1716,19 @@ impl Backend for AcpClient {
     async fn transcript(&self, session_id: &str) -> BridgeResult<SessionTranscript> {
         let session_lock = self.session_lock(session_id);
         let _operation = session_lock.lock().await;
-        self.ensure_session_live(session_id).await?;
+        let (_, generation) = self.ensure_session_live(session_id).await?;
+        let host = {
+            let slot = self.attached.lock().await;
+            slot.as_ref()
+                .filter(|attached| attached.generation == generation)
+                .map(|attached| Arc::clone(&attached.host))
+        };
+        let terminals = |terminal_id: &str| {
+            host.as_ref()
+                .and_then(|host| host.terminal_snapshot(session_id, terminal_id))
+        };
         self.sessions
-            .transcript(session_id)
+            .transcript_with_terminal(session_id, &terminals)
             .ok_or_else(|| BridgeError::SessionNotFound(session_id.to_string()))
     }
 

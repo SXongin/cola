@@ -3,13 +3,16 @@
 //! stdio, and process-level diagnostics/restart.
 
 pub(crate) mod client;
+mod compaction;
 mod error;
 mod host;
 mod listed;
 mod paths;
+mod plan;
 mod safe_fs;
 mod session;
 mod terminal;
+mod tool;
 mod transport;
 
 pub(crate) use client::{AcpClient, AcpTimeouts, resolve_command};

@@ -17,6 +17,7 @@
 pub mod diff_html;
 pub mod file_content;
 pub mod lifecycle;
+pub mod output;
 pub mod parsing;
 pub mod runs;
 pub mod transcript;

@@ -136,6 +136,12 @@ impl AcpHost {
         })
     }
 
+    /// The current output of a terminal embedded in one of `session_id`'s tool
+    /// calls (live, or the retained snapshot after release).
+    pub(crate) fn terminal_snapshot(&self, session_id: &str, terminal_id: &str) -> Option<(String, bool)> {
+        self.terminals.snapshot(terminal_id, session_id)
+    }
+
     /// Clear pending prompts and reap every terminal owned by this process.
     pub(crate) async fn shutdown(&self) {
         {

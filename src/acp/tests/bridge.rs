@@ -11,8 +11,8 @@ use crate::backend::types::{CreateSessionInput, Location};
 use crate::backend::{Backend, RestartOutcome, ServerLifecycle};
 use crate::bridge::handler::App;
 use crate::bridge::test_support::{
-    HostCardAction, RecordingPlatform, card_header, card_text, final_card, incoming, seed_session,
-    send_command, test_config,
+    ElementTag, HostCardAction, RecordingPlatform, card_header, card_tags, card_text, final_card, incoming,
+    seed_session, send_command, test_config,
 };
 use crate::bridge::tests::drain::{wait_for_card_header, wait_for_card_text};
 use crate::config::ThreadKey;
@@ -154,6 +154,240 @@ async fn turn_card_streams_acp_text_and_reasoning_to_done() {
         1,
         "the whole Turn runs on the client's one agent process"
     );
+    assert!(
+        !body.contains("📋 plan"),
+        "no plan facts means no plan surface: {body}"
+    );
+    assert!(
+        !body.contains("已压缩上下文"),
+        "no compaction facts means no compaction surface: {body}"
+    );
+}
+
+fn panel_ids(card: &serde_json::Value) -> Vec<String> {
+    card_tags(card, ElementTag::Panel)
+        .into_iter()
+        .filter_map(|panel| panel.get("element_id").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn turn_card_renders_acp_tool_content_plan_and_compaction() {
+    let fixture = acp_bridge_app_with_builder(AcpTimeouts::default(), "project", |fake| {
+        let project = fake.dir().join("project");
+        #[cfg(windows)]
+        let terminal_command = json!({
+            "sessionId": "{{sessionId}}",
+            "command": "cmd",
+            "args": ["/C", "echo terminal-card-marker"],
+            "cwd": project.to_string_lossy(),
+        });
+        #[cfg(unix)]
+        let terminal_command = json!({
+            "sessionId": "{{sessionId}}",
+            "command": "sh",
+            "args": ["-c", "printf 'terminal-card-marker\\n'"],
+            "cwd": project.to_string_lossy(),
+        });
+        let mut args = Vec::new();
+        for (method, params) in [
+            ("terminal/create", terminal_command),
+            (
+                "terminal/wait_for_exit",
+                json!({ "sessionId": "{{sessionId}}", "terminalId": "{{last.terminalId}}" }),
+            ),
+            (
+                "terminal/release",
+                json!({ "sessionId": "{{sessionId}}", "terminalId": "{{last.terminalId}}" }),
+            ),
+        ] {
+            args.push("--client-request".to_string());
+            args.push(json!({ "method": method, "params": params }).to_string());
+        }
+        args.push("--defer-prompt-updates-until-client-requests".to_string());
+        for value in [
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_text",
+                "title": "Read listing",
+                "name": "read_file",
+                "kind": "read",
+                "status": "completed",
+                "rawInput": { "path": "/work/read.txt" },
+                "locations": [{ "path": "/work/read.txt", "line": 1 }],
+                "content": [{ "type": "content", "content": { "type": "text", "text": "已读取配置内容" } }],
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_diff",
+                "title": "Edit config",
+                "name": "edit_file",
+                "kind": "edit",
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": "/work/config.json",
+                    "oldText": "debug = false",
+                    "newText": "debug = true",
+                }],
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_terminal",
+                "title": "Run tests",
+                "name": "shell",
+                "kind": "execute",
+                "status": "completed",
+                "rawInput": { "command": "cargo test" },
+                "content": [{ "type": "terminal", "terminalId": "{{last.terminalId}}" }],
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_session",
+                "title": "Join children",
+                "name": "custom",
+                "kind": "other",
+                "status": "completed",
+                "content": [{ "type": "session", "sessionId": "ses_child_card" }],
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_failed",
+                "title": "Failing command",
+                "name": "shell",
+                "kind": "execute",
+                "status": "failed",
+                "rawInput": { "command": "false" },
+                "rawOutput": { "error": "exit 1" },
+                "content": [{ "type": "content", "content": { "type": "text", "text": "命令行输出" } }],
+            }),
+            json!({
+                "sessionUpdate": "plan_update",
+                "plan": {
+                    "type": "items",
+                    "planId": "plan-card",
+                    "entries": [
+                        { "content": "Inspect parser", "priority": "high", "status": "completed" },
+                        { "content": "Patch decoder", "priority": "medium", "status": "in_progress" },
+                        { "content": "Run tests", "priority": "low", "status": "pending" },
+                    ],
+                },
+            }),
+            json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "cmp-card",
+                "status": "completed",
+                "summary": [{ "type": "text", "text": "卡片压缩摘要" }],
+            }),
+        ] {
+            args.push("--prompt-update".to_string());
+            args.push(update(value));
+        }
+        args
+    })
+    .await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "做点活".into(),
+            None,
+        ))
+        .await;
+
+    let card = final_card(&fixture.platform).await;
+    assert_eq!(card_header(&card), "✅ 完成");
+    let body = card_text(&card);
+    assert!(
+        body.contains("已读取配置内容"),
+        "text tool content renders: {body}"
+    );
+    assert!(body.contains("config.json"), "diff path renders: {body}");
+    assert!(body.contains("-debug = false"), "diff old lines render: {body}");
+    assert!(body.contains("+debug = true"), "diff new lines render: {body}");
+    assert!(
+        body.contains("terminal-card-marker"),
+        "live host terminal output renders: {body}"
+    );
+    assert!(
+        body.contains("ses_child_card"),
+        "session reference renders: {body}"
+    );
+    assert!(body.contains("命令行输出"), "failure output renders: {body}");
+    assert!(body.contains("❌ exit 1"), "failure message renders: {body}");
+    assert!(body.contains("📋 plan"), "plan surface renders: {body}");
+    assert!(body.contains("共 3 项"), "plan counts render: {body}");
+    assert!(body.contains("Inspect parser"), "plan rows render: {body}");
+    assert!(
+        body.contains("已压缩上下文（自动）"),
+        "compaction title renders: {body}"
+    );
+    assert!(
+        body.contains("卡片压缩摘要"),
+        "compaction summary renders: {body}"
+    );
+    assert!(
+        body.contains(&format!("❌ {}", crate::feishu::card::vocab::TOOL_SHELL)),
+        "the failed call renders its failure icon: {body}"
+    );
+    let ids = panel_ids(&card);
+    for expected in [
+        "tool_call_text",
+        "tool_call_diff",
+        "tool_call_terminal",
+        "tool_call_session",
+        "tool_call_failed",
+        "todo",
+    ] {
+        assert!(
+            ids.iter().any(|id| id == expected),
+            "panel {expected} missing: {ids:?}"
+        );
+    }
+    assert!(
+        ids.iter().any(|id| id.starts_with("compaction_")),
+        "compaction row missing: {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn turn_card_omits_plan_after_plan_removed() {
+    let args = vec![
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "plan-temp",
+                "entries": [{ "content": "临时步骤", "priority": "high", "status": "pending" }],
+            },
+        })),
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "plan_removed",
+            "planId": "plan-temp",
+        })),
+    ];
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "做点活".into(),
+            None,
+        ))
+        .await;
+    let card = final_card(&fixture.platform).await;
+    let body = card_text(&card);
+    assert!(!body.contains("临时步骤"), "removed plan step is gone: {body}");
+    assert!(!body.contains("📋 plan"), "removed plan surface is gone: {body}");
 }
 
 #[tokio::test]

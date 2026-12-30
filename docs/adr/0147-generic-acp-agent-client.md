@@ -312,3 +312,36 @@ existing stdio JSON-RPC transport:
 - These confirmations surface through `Backend::list_permissions` /
   `reply_permission` on the existing Permission card and stay independent of
   the agent-initiated `session/request_permission` surface (#1594).
+
+
+## Update (2026-12-30, ticket #1593): tool calls, plans and compaction landed
+
+The staged client-capability declaration now also advertises `plan` and
+`session.compaction`, together with their handlers:
+
+- `tool_call` decodes ACP's `kind`, `title`, `status`, `locations`, `rawInput`
+  and `rawOutput` into the neutral `ToolCall`; `pending`/`in_progress`/
+  `completed`/`failed` map to the neutral `ToolStatus`, and shared details
+  (`Read`, `FileEdits`, `Search`, `Command`, `Fetch`, and `Opaque` for the
+  rest) are declared by the adapter so the existing `(kind, detail)` Tool Panel
+  renders every kind without a vendor-name arm. `tool_call_update` patches only
+  its provided fields and replaces `content`/`locations` when present.
+- Tool content maps `content` text to `ContentBlock::Text`, `diff`
+  `path`/`oldText`/`newText` to a neutral `FileEdit` hunk (or a unified text
+  diff when mixed with other content), `terminal` to a neutral
+  `ContentBlock::Terminal` whose output is refreshed from the host terminal
+  service (including the retained snapshot after release), and `session` to a
+  neutral `ContentBlock::SessionReference`. A failed call carries its failure
+  message and renders the failure.
+- `plan` entries and identified `plan_update` (`items`, plus checklist/first-step
+  Markdown) map to the neutral `TodoList`; `plan_removed` removes that id (an
+  unknown id is ignored) and clears the surface when it was the visible plan.
+- `compaction_update` and `compaction_summary_chunk` create and patch one neutral
+  `Compaction` per `compactionId` (first-seen position, summary chunks,
+  replacement/clear patch semantics, failure error), rendered by the existing
+  Compaction card row.
+- `AgentCapabilities` declares `plan = TurnPlan` and `compaction = true` while
+  keeping diffs, MCP, background runs, usage, questions and modes absent until
+  their own slices; a surface still renders only when its facts arrive, so an
+  agent that sends no plan or compaction produces no plan or compaction
+  surface.

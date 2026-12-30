@@ -12,6 +12,7 @@ mod agent;
 mod bridge;
 mod host;
 mod session;
+mod tools;
 
 use super::client::AcpClient;
 use crate::backend::{AttachOutcome, EnsureAttached, RestartOutcome, RestartPlan, ServerLifecycle};
@@ -97,17 +98,20 @@ async fn initialize_sends_protocol_version_client_info_and_staged_capabilities()
         params["clientInfo"]["version"],
         json!(crate::version::release_version())
     );
-    // ADR-0147 Update (2026-12-29, #1602/#1592): capabilities are staged with
-    // the handlers this build implements; fs and terminal land here.
+    // ADR-0147 Update (2026-12-30, #1593): capabilities are staged with the
+    // handlers this build implements; fs/terminal and plan/compaction land
+    // here.
     let caps = &params["clientCapabilities"];
     assert_eq!(
         caps,
         &json!({
             "fs": { "readTextFile": true, "writeTextFile": true },
             "terminal": true,
+            "plan": {},
+            "session": { "compaction": {} },
         })
     );
-    for unhandled in ["plan", "session", "subagents", "elicitation", "auth"] {
+    for unhandled in ["subagents", "elicitation", "auth"] {
         assert!(
             caps.get(unhandled).is_none(),
             "unimplemented capability `{unhandled}` must not be advertised: {caps}"

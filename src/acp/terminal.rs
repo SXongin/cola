@@ -280,8 +280,20 @@ pub(crate) fn effective_output_limit(limit: Option<u64>) -> usize {
         .unwrap_or(DEFAULT_OUTPUT_LIMIT_BYTES)
 }
 
+struct RetainedTerminal {
+    owner: String,
+    output: String,
+    truncated: bool,
+}
+
+const MAX_RETAINED_TERMINALS: usize = 64;
+
 struct TerminalLedger {
     entries: HashMap<String, Arc<TerminalEntry>>,
+    /// The last output of released terminals, so a tool call that embedded a
+    /// terminal keeps showing what it printed after the agent releases the id.
+    retained: HashMap<String, RetainedTerminal>,
+    retained_order: std::collections::VecDeque<String>,
     closed: bool,
 }
 
@@ -298,6 +310,8 @@ impl HostTerminals {
             generation,
             entries: Mutex::new(TerminalLedger {
                 entries: HashMap::new(),
+                retained: HashMap::new(),
+                retained_order: std::collections::VecDeque::new(),
                 closed: false,
             }),
             next_id: AtomicU64::new(0),
@@ -390,6 +404,22 @@ impl HostTerminals {
         Ok(result)
     }
 
+    /// The live (or retained released) output for a tool call's embedded
+    /// terminal; `None` when this generation never owned `id` for `owner`.
+    pub(crate) fn snapshot(&self, id: &str, owner: &str) -> Option<(String, bool)> {
+        let ledger = self.entries.lock().expect("acp terminals");
+        if let Some(entry) = ledger.entries.get(id)
+            && entry.owner == owner
+        {
+            return Some(entry.output_snapshot());
+        }
+        ledger
+            .retained
+            .get(id)
+            .filter(|retained| retained.owner == owner)
+            .map(|retained| (retained.output.clone(), retained.truncated))
+    }
+
     pub(crate) async fn wait_for_exit(&self, id: &str, owner: &str) -> Result<Value, String> {
         let entry = self.owned_entry(id, owner)?;
         let exit = entry.wait_exit().await;
@@ -421,6 +451,22 @@ impl HostTerminals {
         };
         terminate_entry(&entry).await;
         let _ = tokio::time::timeout(READER_DRAIN_TIMEOUT, entry.wait_readers()).await;
+        let (output, truncated) = entry.output_snapshot();
+        let mut ledger = self.entries.lock().expect("acp terminals");
+        ledger.retained.insert(
+            id.to_string(),
+            RetainedTerminal {
+                owner: owner.to_string(),
+                output,
+                truncated,
+            },
+        );
+        ledger.retained_order.push_back(id.to_string());
+        while ledger.retained_order.len() > MAX_RETAINED_TERMINALS {
+            if let Some(evicted) = ledger.retained_order.pop_front() {
+                ledger.retained.remove(&evicted);
+            }
+        }
         Ok(json!({}))
     }
 
