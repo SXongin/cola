@@ -22,6 +22,7 @@ pub(crate) fn decode_usage_update(update: &Value) -> Option<TokenUsage> {
         cache_write: 0,
         context_window: (size > 0).then_some(size),
         cost,
+        reported: true,
     })
 }
 

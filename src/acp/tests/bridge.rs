@@ -287,6 +287,48 @@ async fn turn_card_footer_replaces_stale_usage_with_a_zero_used_update() {
 }
 
 #[tokio::test]
+async fn turn_card_footer_clears_stale_context_for_zero_used_zero_size_update() {
+    let args = vec![
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "usage_update",
+            "used": 50_000,
+            "size": 100_000
+        })),
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "usage_update",
+            "used": 0,
+            "size": 0
+        })),
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "清零无窗口" }
+        })),
+    ];
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "用量？".into(),
+            None,
+        ))
+        .await;
+
+    let body = card_text(&final_card(&fixture.platform).await);
+    assert!(
+        !body.contains("50k") && !body.contains("📊"),
+        "the explicit zero/zero usage_update must clear the stale context: {body}"
+    );
+    assert!(!body.contains("💰"), "no cost was reported: {body}");
+}
+
+#[tokio::test]
 async fn turn_card_footer_omits_malformed_acp_cost() {
     let args = vec![
         "--prompt-update".to_string(),

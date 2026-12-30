@@ -399,9 +399,11 @@ ACP `usage_update` now feeds the neutral Token Usage and Turn Footer surfaces:
   the footer cost segment. `Backend::model_context_window` stays `None` because
   ACP has no model identity to bind a window to; the footer reads the per-Session
   snapshot instead. A malformed `usage_update` is ignored; a malformed or
-  missing cost omits only the cost. Every valid `usage_update` replaces the
-  Session's snapshot (including an explicit `used: 0`) rather than summing it,
-  and a child Session's usage never sums into an ancestor's. An idle Session
+  missing cost omits only the cost. `TokenUsage` carries an explicit `reported`
+  flag so every valid `usage_update` replaces the Session's snapshot (including
+  `used: 0`, `size: 0`, no cost) rather than summing it, while an in-flight
+  synthetic all-zero placeholder still preserves the last completed figure. A
+  child Session's usage never sums into an ancestor's, and an idle Session
   `usage_update` does not invent an assistant message.
 - `AgentCapabilities.usage` is `UsageMode::Cumulative`. The Turn Footer renders
   cost as `💰 <amount> <currency>` with the agent's reported currency or unit
