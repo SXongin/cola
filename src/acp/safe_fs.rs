@@ -4,13 +4,13 @@
 
 use std::io::BufRead;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn unique_temp_name(kind: &str) -> String {
     format!(
         ".cola-acp-{kind}-{}-{}",
@@ -113,6 +113,7 @@ mod platform {
     use std::path::{Component, Path, PathBuf};
 
     use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+    use std::os::unix::fs::MetadataExt;
 
     fn resolve_flags() -> ResolveFlags {
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS
@@ -171,6 +172,12 @@ mod platform {
             .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
         if !meta.is_file() {
             return Err(format!("`{}` is not a regular file", path.display()));
+        }
+        if meta.nlink() > 1 {
+            return Err(format!(
+                "`{}` has multiple hard links and cannot be confined to the root set",
+                path.display()
+            ));
         }
         super::verify_open_file(anchor, path, &file, false)?;
         let read_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
@@ -257,6 +264,12 @@ mod platform {
                 if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
                     return Err(format!("`{}` is not a regular file", path.display()));
                 }
+                if stat.st_nlink > 1 {
+                    return Err(format!(
+                        "`{}` has multiple hard links and cannot be confined to the root set",
+                        path.display()
+                    ));
+                }
                 Some(rustix::fs::Mode::from_bits_truncate(stat.st_mode & 0o777))
             }
             Err(error) if error == rustix::io::Errno::NOENT => None,
@@ -309,8 +322,6 @@ mod platform {
         flags: OFlags,
         path: &Path,
     ) -> Result<(), String> {
-        use std::os::unix::fs::MetadataExt;
-
         let fd = openat2(root, relative, flags, Mode::empty(), resolve_flags())
             .map_err(|error| format!("`{}` is no longer inside the root set: {error}", path.display()))?;
         let reopened = File::from(fd);
@@ -418,6 +429,7 @@ mod platform {
     use std::path::{Component, Path, PathBuf};
 
     use rustix::fs::{CWD, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
 
     pub(crate) struct VerifiedDir {
         dir: File,
@@ -475,6 +487,12 @@ mod platform {
             .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
         if !meta.is_file() {
             return Err(format!("`{}` is not a regular file", path.display()));
+        }
+        if meta.nlink() > 1 {
+            return Err(format!(
+                "`{}` has multiple hard links and cannot be confined to the root set",
+                path.display()
+            ));
         }
         super::verify_open_file(anchor, path, &file, false)?;
         let read_flags =
@@ -561,6 +579,12 @@ mod platform {
                 if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
                     return Err(format!("`{}` is not a regular file", path.display()));
                 }
+                if stat.st_nlink > 1 {
+                    return Err(format!(
+                        "`{}` has multiple hard links and cannot be confined to the root set",
+                        path.display()
+                    ));
+                }
                 Some(rustix::fs::Mode::from_bits_truncate(stat.st_mode & 0o777))
             }
             Err(error) if error == rustix::io::Errno::NOENT => None,
@@ -613,8 +637,6 @@ mod platform {
         flags: OFlags,
         path: &Path,
     ) -> Result<(), String> {
-        use std::os::unix::fs::MetadataExt;
-
         let fd = rustix::fs::openat(root, relative, flags, Mode::empty())
             .map_err(|error| format!("`{}` is no longer inside the root set: {error}", path.display()))?;
         let reopened = File::from(fd);
@@ -821,28 +843,41 @@ mod platform {
     pub(crate) fn write_file_verified(_anchor: &Path, path: &Path, content: &str) -> Result<(), String> {
         let (handles, parent_path, leaf) = open_parent_dirs(path)?;
         let full = parent_path.join(&leaf);
-        let mut file = match OpenOptions::new()
+        match OpenOptions::new()
             .read(true)
             .write(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&full)
         {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&full)
-                .map_err(|error| format!("could not create `{}`: {error}", full.display()))?,
+            Ok(existing) => verify_regular(&existing, &full)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("could not open `{}`: {error}", full.display())),
-        };
-        verify_regular(&file, &full)?;
-        file.set_len(0)
-            .map_err(|error| format!("could not truncate `{}`: {error}", full.display()))?;
-        file.write_all(content.as_bytes())
-            .map_err(|error| format!("could not write `{}`: {error}", full.display()))?;
+        }
+        let temp_name = super::unique_temp_name("write");
+        let temp_path = parent_path.join(&temp_name);
+        let mut temp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&temp_path)
+            .map_err(|error| {
+                format!(
+                    "could not create a temporary file for `{}`: {error}",
+                    full.display()
+                )
+            })?;
+        if let Err(error) = temp.write_all(content.as_bytes()) {
+            drop(temp);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(format!("could not write `{}`: {error}", full.display()));
+        }
+        drop(temp);
+        if let Err(error) = std::fs::rename(&temp_path, &full) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(format!("could not replace `{}`: {error}", full.display()));
+        }
         drop(handles);
         Ok(())
     }
@@ -912,6 +947,12 @@ mod platform {
         }
         if !meta.is_file() {
             return Err(format!("`{}` is not a regular file", path.display()));
+        }
+        if matches!(meta.number_of_links(), Some(links) if links > 1) {
+            return Err(format!(
+                "`{}` has multiple hard links and cannot be confined to the root set",
+                path.display()
+            ));
         }
         Ok(())
     }
