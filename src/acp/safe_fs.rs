@@ -83,7 +83,6 @@ mod platform {
     use std::path::{Component, Path, PathBuf};
 
     use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
-    use rustix::io::Errno;
 
     fn resolve_flags() -> ResolveFlags {
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS
@@ -113,18 +112,7 @@ mod platform {
         }
 
         pub(crate) fn configure_command(&self, command: &mut tokio::process::Command) -> Result<(), String> {
-            let fd = self.dir.as_raw_fd();
-            let base = if Path::new("/proc/self/fd").is_dir() {
-                "/proc/self/fd"
-            } else if Path::new("/dev/fd").is_dir() {
-                "/dev/fd"
-            } else {
-                return Err("no descriptor path is available to pin the terminal cwd".to_string());
-            };
-            // The child resolves the opened directory through its own fd, so
-            // renaming or replacing the pathname after open cannot redirect it.
-            command.current_dir(format!("{base}/{fd}"));
-            Ok(())
+            pin_command_dir(self.dir.as_raw_fd(), command)
         }
     }
 
@@ -166,18 +154,12 @@ mod platform {
             .map_err(|error| format!("could not read `{}`: {error}", path.display()))
     }
 
-    pub(crate) fn write_file_verified(
-        anchor: &Path,
-        path: &Path,
-        content: &str,
-        create_missing_parents: bool,
-    ) -> Result<(), String> {
+    pub(crate) fn write_file_verified(anchor: &Path, path: &Path, content: &str) -> Result<(), String> {
         let root = open_anchor(anchor)?;
         let relative = relative_to_anchor(anchor, path)?;
         if relative.as_os_str().is_empty() {
             return Err(format!("`{}` names the anchor directory", path.display()));
         }
-        ensure_parent_dirs(&root, &relative, create_missing_parents)?;
         let fd = openat2(
             &root,
             &relative,
@@ -197,65 +179,6 @@ mod platform {
             .map_err(|error| format!("could not truncate `{}`: {error}", path.display()))?;
         file.write_all(content.as_bytes())
             .map_err(|error| format!("could not write `{}`: {error}", path.display()))?;
-        Ok(())
-    }
-
-    fn ensure_parent_dirs(root: &OwnedFd, relative: &Path, create_missing: bool) -> Result<(), String> {
-        let Some(parent) = relative.parent() else {
-            return Ok(());
-        };
-        let mut prefix = PathBuf::new();
-        for component in parent.components() {
-            match component {
-                Component::Normal(part) => prefix.push(part),
-                Component::CurDir => continue,
-                _ => {
-                    return Err(format!(
-                        "`{}` cannot be opened component-verified",
-                        relative.display()
-                    ));
-                }
-            }
-            match openat2(
-                root,
-                &prefix,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-                resolve_flags(),
-            ) {
-                Ok(_) => {}
-                Err(Errno::NOENT) if create_missing => {
-                    match rustix::fs::mkdirat(root, &prefix, Mode::from_bits_truncate(0o777)) {
-                        Ok(()) | Err(Errno::EXIST) => {}
-                        Err(error) => {
-                            return Err(format!(
-                                "could not create directory `{}`: {error}",
-                                prefix.display()
-                            ));
-                        }
-                    }
-                    openat2(
-                        root,
-                        &prefix,
-                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                        Mode::empty(),
-                        resolve_flags(),
-                    )
-                    .map_err(|error| {
-                        format!(
-                            "cannot open directory `{}` after creating it: {error}",
-                            prefix.display()
-                        )
-                    })?;
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "cannot open directory `{}` without following symlinks: {error}",
-                        prefix.display()
-                    ));
-                }
-            }
-        }
         Ok(())
     }
 
@@ -280,6 +203,183 @@ mod platform {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
             resolve_flags(),
+        )
+        .map_err(|error| format!("could not open anchor `{}`: {error}", anchor.display()))
+    }
+
+    fn pin_command_dir(fd: i32, command: &mut tokio::process::Command) -> Result<(), String> {
+        let base = if Path::new("/proc/self/fd").is_dir() {
+            "/proc/self/fd"
+        } else if Path::new("/dev/fd").is_dir() {
+            "/dev/fd"
+        } else {
+            return Err("no descriptor path is available to pin the terminal cwd".to_string());
+        };
+        // The child resolves the opened directory through its own fd, so
+        // renaming or replacing the pathname after open cannot redirect it.
+        command.current_dir(format!("{base}/{fd}"));
+        Ok(())
+    }
+
+    fn relative_to_anchor(anchor: &Path, path: &Path) -> Result<PathBuf, String> {
+        if !anchor.is_absolute() || !path.is_absolute() {
+            return Err(format!(
+                "`{}` and anchor `{}` must be absolute",
+                path.display(),
+                anchor.display()
+            ));
+        }
+        let relative = path
+            .strip_prefix(anchor)
+            .map_err(|_| format!("`{}` is outside anchor `{}`", path.display(), anchor.display()))?;
+        let mut out = PathBuf::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(part) => out.push(part),
+                Component::CurDir => {}
+                _ => {
+                    return Err(format!(
+                        "`{}` cannot be resolved beneath `{}`",
+                        path.display(),
+                        anchor.display()
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::path::{Component, Path, PathBuf};
+
+    use rustix::fs::{CWD, Mode, OFlags};
+
+    pub(crate) struct VerifiedDir {
+        dir: File,
+    }
+
+    impl VerifiedDir {
+        pub(crate) fn open(anchor: &Path, path: &Path) -> Result<Self, String> {
+            let root = open_anchor(anchor)?;
+            let relative = relative_to_anchor(anchor, path)?;
+            let dir = if relative.as_os_str().is_empty() {
+                root
+            } else {
+                rustix::fs::openat(
+                    &root,
+                    &relative,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY,
+                    Mode::empty(),
+                )
+                .map_err(|error| format!("could not open directory `{}`: {error}", path.display()))?
+            };
+            Ok(Self { dir: File::from(dir) })
+        }
+
+        pub(crate) fn configure_command(&self, command: &mut tokio::process::Command) -> Result<(), String> {
+            let fd = self.dir.as_raw_fd();
+            if !Path::new("/dev/fd").is_dir() {
+                return Err("no descriptor path is available to pin the terminal cwd".to_string());
+            }
+            command.current_dir(format!("/dev/fd/{fd}"));
+            Ok(())
+        }
+    }
+
+    pub(crate) fn read_file_verified(
+        anchor: &Path,
+        path: &Path,
+        line: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<String, String> {
+        let root = open_anchor(anchor)?;
+        let relative = relative_to_anchor(anchor, path)?;
+        if relative.as_os_str().is_empty() {
+            return Err(format!("`{}` names the anchor directory", path.display()));
+        }
+        let fd = rustix::fs::openat(
+            &root,
+            &relative,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| format!("could not open `{}`: {error}", path.display()))?;
+        let file = File::from(fd);
+        let meta = file
+            .metadata()
+            .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("`{}` is not a regular file", path.display()));
+        }
+        if line.is_none() && limit.is_none() {
+            let mut content = String::new();
+            let mut file = file;
+            file.read_to_string(&mut content)
+                .map_err(|error| format!("could not read `{}`: {error}", path.display()))?;
+            return Ok(content);
+        }
+        let mut reader = std::io::BufReader::new(file);
+        super::read_line_range(&mut reader, line, limit)
+            .map_err(|error| format!("could not read `{}`: {error}", path.display()))
+    }
+
+    pub(crate) fn write_file_verified(anchor: &Path, path: &Path, content: &str) -> Result<(), String> {
+        let root = open_anchor(anchor)?;
+        let relative = relative_to_anchor(anchor, path)?;
+        if relative.as_os_str().is_empty() {
+            return Err(format!("`{}` names the anchor directory", path.display()));
+        }
+        let fd = rustix::fs::openat(
+            &root,
+            &relative,
+            OFlags::WRONLY
+                | OFlags::CREATE
+                | OFlags::NOFOLLOW
+                | OFlags::NOFOLLOW_ANY
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o644),
+        )
+        .map_err(|error| format!("could not open `{}`: {error}", path.display()))?;
+        let mut file = File::from(fd);
+        let meta = file
+            .metadata()
+            .map_err(|error| format!("could not inspect `{}`: {error}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("`{}` is not a regular file", path.display()));
+        }
+        file.set_len(0)
+            .map_err(|error| format!("could not truncate `{}`: {error}", path.display()))?;
+        file.write_all(content.as_bytes())
+            .map_err(|error| format!("could not write `{}`: {error}", path.display()))?;
+        Ok(())
+    }
+
+    fn open_anchor(anchor: &Path) -> Result<OwnedFd, String> {
+        let root = rustix::fs::openat(
+            CWD,
+            "/",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| format!("could not open `/`: {error}"))?;
+        if anchor == Path::new("/") {
+            return Ok(root);
+        }
+        let relative = relative_to_anchor(Path::new("/"), anchor)?;
+        if relative.as_os_str().is_empty() {
+            return Ok(root);
+        }
+        rustix::fs::openat(
+            &root,
+            &relative,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY,
+            Mode::empty(),
         )
         .map_err(|error| format!("could not open anchor `{}`: {error}", anchor.display()))
     }
@@ -313,10 +413,8 @@ mod platform {
     }
 }
 
-/// Platforms without `openat2` cannot resolve the full relative path from an
-/// anchored root descriptor atomically; fail closed instead of risking a
-/// parent rename escape.
-#[cfg(all(unix, not(target_os = "linux")))]
+/// Unsupported Unix targets fail closed rather than risking a path escape.
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
 mod platform {
     use std::path::Path;
 
@@ -325,7 +423,7 @@ mod platform {
     impl VerifiedDir {
         pub(crate) fn open(_anchor: &Path, path: &Path) -> Result<Self, String> {
             Err(format!(
-                "verified host filesystem access requires openat2 (`{}`)",
+                "verified host filesystem access is unsupported on this Unix target (`{}`)",
                 path.display()
             ))
         }
@@ -342,14 +440,14 @@ mod platform {
         _limit: Option<usize>,
     ) -> Result<String, String> {
         Err(format!(
-            "verified host filesystem access requires openat2 (`{}`)",
+            "verified host filesystem access is unsupported on this Unix target (`{}`)",
             path.display()
         ))
     }
 
     pub(crate) fn write_file_verified(_anchor: &Path, path: &Path, _content: &str) -> Result<(), String> {
         Err(format!(
-            "verified host filesystem access requires openat2 (`{}`)",
+            "verified host filesystem access is unsupported on this Unix target (`{}`)",
             path.display()
         ))
     }
@@ -388,7 +486,7 @@ mod platform {
                 ));
             }
             let (root, names) = path_parts(&canonical)?;
-            let (handles, _final_path) = walk_directories(&root, &names, false)?;
+            let (handles, _final_path) = walk_directories(&root, &names)?;
             Ok(Self {
                 path: canonical,
                 handles,
@@ -410,7 +508,7 @@ mod platform {
         line: Option<usize>,
         limit: Option<usize>,
     ) -> Result<String, String> {
-        let (handles, parent_path, leaf) = open_parent_dirs(path, false)?;
+        let (handles, parent_path, leaf) = open_parent_dirs(path)?;
         let full = parent_path.join(&leaf);
         let file = OpenOptions::new()
             .read(true)
@@ -434,13 +532,8 @@ mod platform {
         Ok(content)
     }
 
-    pub(crate) fn write_file_verified(
-        _anchor: &Path,
-        path: &Path,
-        content: &str,
-        create_missing_parents: bool,
-    ) -> Result<(), String> {
-        let (handles, parent_path, leaf) = open_parent_dirs(path, create_missing_parents)?;
+    pub(crate) fn write_file_verified(_anchor: &Path, path: &Path, content: &str) -> Result<(), String> {
+        let (handles, parent_path, leaf) = open_parent_dirs(path)?;
         let full = parent_path.join(&leaf);
         let mut file = match OpenOptions::new()
             .read(true)
@@ -468,20 +561,16 @@ mod platform {
         Ok(())
     }
 
-    fn open_parent_dirs(path: &Path, create_missing: bool) -> Result<(Vec<File>, PathBuf, OsString), String> {
+    fn open_parent_dirs(path: &Path) -> Result<(Vec<File>, PathBuf, OsString), String> {
         let (root, names) = path_parts(path)?;
         let Some((leaf, parents)) = names.split_last() else {
             return Err("path names no file".to_string());
         };
-        let (handles, parent_path) = walk_directories(&root, parents, create_missing)?;
+        let (handles, parent_path) = walk_directories(&root, parents)?;
         Ok((handles, parent_path, leaf.clone()))
     }
 
-    fn walk_directories(
-        root: &Path,
-        names: &[OsString],
-        create_missing: bool,
-    ) -> Result<(Vec<File>, PathBuf), String> {
+    fn walk_directories(root: &Path, names: &[OsString]) -> Result<(Vec<File>, PathBuf), String> {
         let mut current = root.to_path_buf();
         let mut handles = Vec::new();
         let root_handle = open_directory_component(&current).map_err(|error| {
@@ -493,33 +582,12 @@ mod platform {
         handles.push(root_handle);
         for name in names {
             current.push(name);
-            let handle = match open_directory_component(&current) {
-                Ok(handle) => handle,
-                Err(error) if create_missing && error.kind() == std::io::ErrorKind::NotFound => {
-                    match std::fs::create_dir(&current) {
-                        Ok(()) => {}
-                        Err(create_error) if create_error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(create_error) => {
-                            return Err(format!(
-                                "could not create directory `{}`: {create_error}",
-                                current.display()
-                            ));
-                        }
-                    }
-                    open_directory_component(&current).map_err(|error| {
-                        format!(
-                            "cannot open directory `{}` after creating it: {error}",
-                            current.display()
-                        )
-                    })?
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "cannot open directory `{}` without following reparse points: {error}",
-                        current.display()
-                    ));
-                }
-            };
+            let handle = open_directory_component(&current).map_err(|error| {
+                format!(
+                    "cannot open directory `{}` without following reparse points: {error}",
+                    current.display()
+                )
+            })?;
             handles.push(handle);
         }
         Ok((handles, current))

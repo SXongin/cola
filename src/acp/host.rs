@@ -254,12 +254,6 @@ impl AcpHost {
         let resolved = roots.resolve(raw_path).map_err(RpcError::failed)?;
         let display = resolved.path.to_string_lossy().into_owned();
         let controlling = roots.is_execution_controlling(&resolved.path);
-        let create_missing_parents = resolved.path.parent().is_some_and(|parent| {
-            matches!(
-                std::fs::symlink_metadata(parent),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            )
-        });
         let mut target = resolved.path.clone();
         if !resolved.in_root || controlling {
             let reason = if !resolved.in_root {
@@ -290,8 +284,7 @@ impl AcpHost {
             target = rechecked.path;
         }
         let anchor = roots.anchor_for(&target);
-        super::safe_fs::write_file_verified(&anchor, &target, content, create_missing_parents)
-            .map_err(RpcError::failed)?;
+        super::safe_fs::write_file_verified(&anchor, &target, content).map_err(RpcError::failed)?;
         Ok(json!({}))
     }
 
