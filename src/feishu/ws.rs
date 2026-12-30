@@ -1592,6 +1592,45 @@ mod tests {
         assert_eq!(v["data"], serde_json::Value::Null);
     }
 
+    /// A URL consent card's accept button uses behaviors (open_url + callback);
+    /// its callback value carries the same routing payload as `value`, and the
+    /// extractor must decode that realistic callback shape into the accept
+    /// action.
+    #[test]
+    fn url_accept_behavior_callback_value_decodes_to_accept_action() {
+        let req = crate::backend::types::QuestionRequest {
+            id: "acp-elicitation-url-1".into(),
+            session_id: "ses_1".into(),
+            title: "授权".into(),
+            url: Some("https://auth.example.test/connect".into()),
+            ..Default::default()
+        };
+        let card = crate::feishu::card::question::build_url_elicitation_card(&req, "/work");
+        let accept = crate::bridge::test_support::card_buttons(&card)
+            .into_iter()
+            .find(|button| button["value"]["reply"] == serde_json::json!("accept"))
+            .expect("accept button");
+        let callback_value = accept["behaviors"]
+            .as_array()
+            .expect("behaviors")
+            .iter()
+            .find(|behavior| behavior["type"] == serde_json::json!("callback"))
+            .expect("callback behavior")["value"]
+            .clone();
+        assert_eq!(callback_value, accept["value"]);
+        let payload = serde_json::json!({
+            "schema": "2.0",
+            "event": { "action": { "tag": "button", "value": callback_value } }
+        });
+        let value = extract_card_action_value(payload.to_string().as_bytes())
+            .expect("the behavior callback payload decodes");
+        assert_eq!(value["action"], "question");
+        assert_eq!(value["reply"], "accept");
+        assert_eq!(value["request_id"], "acp-elicitation-url-1");
+        assert_eq!(value["session_id"], "ses_1");
+        assert_eq!(value["directory"], "/work");
+    }
+
     /// A folding button group (overflow) click delivers `action.option` as the
     /// encoded "qi|label" string; it must decode back into the standard answer.
     #[test]
