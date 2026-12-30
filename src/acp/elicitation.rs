@@ -58,8 +58,8 @@ enum FieldConstraint {
         values: Option<Vec<f64>>,
     },
     Integer {
-        minimum: Option<i64>,
-        maximum: Option<i64>,
+        minimum: Option<f64>,
+        maximum: Option<f64>,
         values: Option<Vec<i64>>,
     },
     Boolean {
@@ -275,6 +275,10 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
         }
     };
     let kind = constraint.kind();
+    let min_length = match &constraint {
+        FieldConstraint::String { min_length, .. } => *min_length,
+        _ => None,
+    };
     let info = QuestionInfo {
         key: name.to_string(),
         question,
@@ -283,6 +287,7 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
         options,
         custom: Some(custom),
         required,
+        min_length,
         url: None,
         default_value,
         accept_blank_submit: true,
@@ -309,10 +314,18 @@ fn parse_number_field(
     if let Some(number) = default_value.as_ref().and_then(|value| match value {
         FormValue::Number(number) => Some(*number),
         _ => None,
-    }) && let Some(values) = &values
-        && !values.contains(&number)
-    {
-        return Err("number default is not one of the allowed values".to_string());
+    }) {
+        if let Some(values) = &values
+            && !values.contains(&number)
+        {
+            return Err("number default is not one of the allowed values".to_string());
+        }
+        if minimum.is_some_and(|min| number < min) {
+            return Err(format!("number default is below the minimum {minimum:?}"));
+        }
+        if maximum.is_some_and(|max| number > max) {
+            return Err(format!("number default is above the maximum {maximum:?}"));
+        }
     }
     Ok((
         FieldConstraint::Number {
@@ -329,8 +342,8 @@ fn parse_number_field(
 fn parse_integer_field(
     raw: &Map<String, Value>,
 ) -> Result<(FieldConstraint, Vec<QuestionOption>, bool, Option<FormValue>), String> {
-    let minimum = optional_i64(raw, "minimum")?;
-    let maximum = optional_i64(raw, "maximum")?;
+    let minimum = optional_f64(raw, "minimum")?;
+    let maximum = optional_f64(raw, "maximum")?;
     let values = parse_integer_values(raw)?;
     let default_value = match raw.get("default") {
         None | Some(Value::Null) => None,
@@ -343,10 +356,18 @@ fn parse_integer_field(
     if let Some(integer) = default_value.as_ref().and_then(|value| match value {
         FormValue::Integer(integer) => Some(*integer),
         _ => None,
-    }) && let Some(values) = &values
-        && !values.contains(&integer)
-    {
-        return Err("integer default is not one of the allowed values".to_string());
+    }) {
+        if let Some(values) = &values
+            && !values.contains(&integer)
+        {
+            return Err("integer default is not one of the allowed values".to_string());
+        }
+        if minimum.is_some_and(|min| (integer as f64) < min) {
+            return Err(format!("integer default is below the minimum {minimum:?}"));
+        }
+        if maximum.is_some_and(|max| (integer as f64) > max) {
+            return Err(format!("integer default is above the maximum {maximum:?}"));
+        }
     }
     Ok((
         FieldConstraint::Integer {
@@ -759,16 +780,6 @@ fn optional_f64(object: &Map<String, Value>, key: &str) -> Result<Option<f64>, S
     }
 }
 
-fn optional_i64(object: &Map<String, Value>, key: &str) -> Result<Option<i64>, String> {
-    match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_i64()
-            .map(Some)
-            .ok_or_else(|| format!("`{key}` must be an integer")),
-    }
-}
-
 fn optional_usize(object: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -875,8 +886,8 @@ fn validate_number_value(
 }
 
 fn validate_integer_value(
-    minimum: Option<i64>,
-    maximum: Option<i64>,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
     values: Option<&[i64]>,
     value: &FormValue,
 ) -> Result<Value, String> {
@@ -888,10 +899,10 @@ fn validate_integer_value(
     {
         return Err(format!("`{integer}` is not one of the allowed values"));
     }
-    if minimum.is_some_and(|min| *integer < min) {
+    if minimum.is_some_and(|min| (*integer as f64) < min) {
         return Err(format!("integer is below the minimum {minimum:?}"));
     }
-    if maximum.is_some_and(|max| *integer > max) {
+    if maximum.is_some_and(|max| (*integer as f64) > max) {
         return Err(format!("integer is above the maximum {maximum:?}"));
     }
     Ok(json!(integer))

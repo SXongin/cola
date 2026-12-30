@@ -49,25 +49,23 @@ pub(super) async fn answer_question_click(
         .get("question_index")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize;
-    let answer = click
-        .value
-        .get("answer")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    // "confirm" carries no typed answer (the selection is already
-    // recorded); every other reply needs one. A blank custom
-    // submission is a common accident and gets an explicit hint; a
-    // blank option click (malformed/stale payload) stays silent.
-    if answer.is_empty() && click.reply != "confirm" {
-        if click.reply == "custom" {
-            return Some(CardActionResult {
-                card: None,
-                toast: Some("请输入自定义答案".to_string()),
-            });
-        }
-        return None;
+    let answer_value = click.value.get("answer").and_then(|v| v.as_str());
+    // "confirm" carries no typed answer (the selection is already recorded).
+    // A blank custom-add submission gets an explicit hint; a reply carrying no
+    // answer at all (malformed/stale) stays silent. An explicit empty string
+    // (`Some("")`) is a present value and proceeds to field validation, where
+    // a string without minLength accepts it.
+    if click.reply == "custom" && answer_value.is_none_or(str::is_empty) {
+        return Some(CardActionResult {
+            card: None,
+            toast: Some("请输入自定义答案".to_string()),
+        });
     }
+    let answer = match answer_value {
+        Some(answer) => answer.to_string(),
+        None if click.reply == "confirm" => String::new(),
+        None => return None,
+    };
     // A request is submitted ONLY when every question has an answer
     // (`reply_question` expects all of them).
     if flow.is_answered(&handles.requests, click.req_id).await {

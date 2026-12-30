@@ -608,6 +608,7 @@ fn elicitation_field(name: &str, field: &Value, required: bool) -> Option<Questi
         options,
         custom: Some(custom),
         required,
+        min_length: None,
         url: None,
         default_value: None,
         accept_blank_submit: false,

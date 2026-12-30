@@ -841,6 +841,19 @@ pub(crate) fn extract_card_action_value(payload: &[u8]) -> Option<serde_json::Va
                     break;
                 }
             }
+            // A single-string custom submit with an empty box is an explicit
+            // empty answer (valid for a required string with no minLength).
+            if val.get("answer").is_none()
+                && val.get("reply").and_then(serde_json::Value::as_str) == Some("answer")
+            {
+                let index = val
+                    .get("question_index")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                if let Some(s) = fv.get(&format!("custom_{index}")).and_then(|v| v.as_str()) {
+                    val["answer"] = serde_json::Value::String(s.to_string());
+                }
+            }
         }
         // The blank bottom submit can carry typed text (including an empty box
         // that cleared a prefilled default); keep the keyed input so the
@@ -1683,6 +1696,26 @@ mod tests {
         assert_eq!(value["answer"], "自己写的答案");
         assert_eq!(value["question_index"], 0);
         assert_eq!(value["request_id"], "que_1");
+    }
+
+    /// A single-string custom submit with an empty box forwards an explicit
+    /// empty `answer`, so a required string with no minLength can submit it.
+    #[test]
+    fn form_custom_answer_empty_is_an_explicit_answer() {
+        let payload = r#"{
+            "schema": "2.0",
+            "event": {
+                "action": {
+                    "tag": "button",
+                    "name": "submit|que_1|ses_1|0",
+                    "form_value": { "custom_0": "" }
+                }
+            }
+        }"#;
+        let value = extract_card_action_value(payload.as_bytes()).expect("value extracted");
+        assert_eq!(value["reply"], "answer");
+        assert_eq!(value["question_index"], 0);
+        assert_eq!(value["answer"], "");
     }
 
     /// The blank bottom submit preserves the keyed `form_value` beside the

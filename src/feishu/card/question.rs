@@ -5222,6 +5222,7 @@ mod tests {
             }],
             custom: Some(false),
             required: true,
+            min_length: None,
             url: None,
             default_value: None,
             accept_blank_submit: false,

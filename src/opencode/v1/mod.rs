@@ -895,6 +895,7 @@ impl WireQuestion {
                         .collect(),
                     custom: question.custom,
                     required: false,
+                    min_length: None,
                     url: None,
                     default_value: None,
                     accept_blank_submit: false,
