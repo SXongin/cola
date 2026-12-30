@@ -732,3 +732,73 @@ async fn permission_ids_are_unique_across_connections_and_stale_ids_are_not_not_
         .expect_err("the answered request cannot be cancelled");
     assert!(cancel_again.is_not_found(), "{cancel_again}");
 }
+
+/// A `session/request_permission` frame is stamped at transport arrival. If
+/// `/stop`, timeout or close cancels the Session before the spawned handler is
+/// polled/registers, the handler still answers cancelled and leaves nothing
+/// pending; a later request arriving after the cancellation is not poisoned.
+#[tokio::test]
+async fn cancel_before_permission_handler_registration_answers_cancelled() {
+    use std::sync::Arc;
+
+    use super::super::host::AcpHost;
+    use super::super::session::AcpSessionStore;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(AcpSessionStore::new());
+    let session_id = store
+        .insert(
+            "wire".into(),
+            dir.path().to_string_lossy().into_owned(),
+            20,
+            1_000,
+        )
+        .expect("insert session");
+    let host = Arc::new(AcpHost::with_nonce(Arc::clone(&store), 20, "test-nonce"));
+    let params = json!({
+        "sessionId": "wire",
+        "toolCall": {
+            "toolCallId": "call_race",
+            "title": "Race",
+            "kind": "execute",
+            "status": "pending",
+            "rawInput": { "command": "true" }
+        },
+        "options": [
+            { "optionId": "yes_once", "name": "Yes", "kind": "allow_once" },
+            { "optionId": "no", "name": "No", "kind": "reject_once" }
+        ]
+    });
+
+    // The transport stamps arrival synchronously when the frame is received;
+    // the spawned handler has not run yet when cancellation happens.
+    let arrival = host.request_arrival_epoch("session/request_permission", &params);
+    host.cancel_session_permissions(&session_id);
+
+    let result = host
+        .handle_request_at("session/request_permission", params.clone(), arrival)
+        .await
+        .expect("late handler answers cancelled");
+    assert_eq!(result, json!({ "outcome": "cancelled" }));
+    assert!(
+        host.list_permissions(None).is_empty(),
+        "a cancelled late handler leaves no pending request"
+    );
+
+    // A later request has a newer arrival epoch and behaves normally.
+    let later_arrival = host.request_arrival_epoch("session/request_permission", &params);
+    let handler = host.handle_request_at("session/request_permission", params, later_arrival);
+    tokio::pin!(handler);
+    tokio::select! {
+        result = &mut handler => panic!("later request resolved before an answer: {result:?}"),
+        _ = wait_until("later permission pending", || async {
+            (!host.list_permissions(None).is_empty()).then_some(())
+        }) => {}
+    }
+    let mut pending = host.list_permissions(None);
+    let request = pending.remove(0);
+    host.reply_permission(&session_id, &request.request_id, "yes_once")
+        .expect("answer the later request");
+    let result = handler.await.expect("later handler result");
+    assert_eq!(result, json!({ "outcome": "selected", "optionId": "yes_once" }));
+}

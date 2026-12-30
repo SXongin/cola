@@ -3,7 +3,7 @@
 //! agent-driven `session/request_permission`, all routed through the neutral
 //! Permission model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,6 +44,11 @@ struct PendingPermission {
 struct Confirmations {
     pending: BTreeMap<String, PendingPermission>,
     closed: bool,
+    /// Per-Session cancellation epoch, incremented whenever pending
+    /// permissions are cancelled for that Session. A request stamps its epoch
+    /// at transport arrival, so a handler that registers after the cancel still
+    /// answers `cancelled` instead of leaving a stale pending entry.
+    cancel_epochs: HashMap<String, u64>,
 }
 
 /// A random namespace for one ACP Agent Client connection. Cola persists
@@ -86,9 +91,40 @@ impl AcpHost {
             || request_id.starts_with(&format!("acp-host-{}-{}-", self.nonce, self.generation))
     }
 
-    /// Answer one agent-initiated request. Only the capabilities advertised in
-    /// `client_capabilities()` are dispatched.
-    pub(crate) async fn handle_request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+    /// Stamp a `session/request_permission` frame's arrival with the Session's
+    /// current cancellation epoch. Called synchronously by the transport before
+    /// the async handler is spawned.
+    pub(crate) fn request_arrival_epoch(&self, method: &str, params: &Value) -> u64 {
+        if method != "session/request_permission" {
+            return 0;
+        }
+        let Some(wire_id) = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return 0;
+        };
+        let Some((session_id, _)) = self.sessions.neutral_for_wire(self.generation, wire_id) else {
+            return 0;
+        };
+        self.confirmations
+            .lock()
+            .expect("acp host confirmations")
+            .cancel_epochs
+            .get(&session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Answer one agent-initiated request with the arrival epoch captured by
+    /// the transport, so a cancellation before handler registration is not lost.
+    pub(crate) async fn handle_request_at(
+        &self,
+        method: &str,
+        params: Value,
+        arrival_epoch: u64,
+    ) -> Result<Value, RpcError> {
         if self.confirmations.lock().expect("acp host confirmations").closed {
             return Err(RpcError::failed("ACP host is shutting down"));
         }
@@ -100,9 +136,17 @@ impl AcpHost {
             "terminal/wait_for_exit" => self.terminal_wait_for_exit(&params).await,
             "terminal/kill" => self.terminal_kill(&params).await,
             "terminal/release" => self.terminal_release(&params).await,
-            "session/request_permission" => self.request_permission(&params).await,
+            "session/request_permission" => self.request_permission(&params, arrival_epoch).await,
             other => Err(RpcError::method_not_found(other)),
         }
+    }
+
+    /// Answer one agent-initiated request using the arrival epoch derived at
+    /// the moment this helper is called. The transport uses
+    /// [`Self::handle_request_at`] with its pre-spawn stamp.
+    pub(crate) async fn handle_request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let arrival = self.request_arrival_epoch(method, &params);
+        self.handle_request_at(method, params, arrival).await
     }
 
     pub(crate) fn list_permissions(&self, directory: Option<&str>) -> Vec<PermissionRequest> {
@@ -212,6 +256,8 @@ impl AcpHost {
     pub(crate) fn cancel_session_permissions(&self, session_id: &str) -> usize {
         let drained: Vec<PendingPermission> = {
             let mut state = self.confirmations.lock().expect("acp host confirmations");
+            let epoch = state.cancel_epochs.entry(session_id.to_string()).or_insert(0);
+            *epoch = epoch.wrapping_add(1);
             let ids: Vec<String> = state
                 .pending
                 .iter()
@@ -246,7 +292,7 @@ impl AcpHost {
         self.terminals.shutdown_all().await;
     }
 
-    async fn request_permission(&self, params: &Value) -> Result<Value, RpcError> {
+    async fn request_permission(&self, params: &Value, arrival_epoch: u64) -> Result<Value, RpcError> {
         let object = params
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))?;
@@ -281,7 +327,7 @@ impl AcpHost {
         let context = PermissionToolContext::from_tool_call(&call);
         let request = PermissionRequest {
             request_id: request_id.clone(),
-            session_id: Some(session_id),
+            session_id: Some(session_id.clone()),
             permission: None,
             patterns: context.targets(),
             metadata: None,
@@ -295,6 +341,10 @@ impl AcpHost {
             let mut state = self.confirmations.lock().expect("acp host confirmations");
             if state.closed {
                 return Err(RpcError::failed("ACP host is shutting down"));
+            }
+            let current_epoch = state.cancel_epochs.get(&session_id).copied().unwrap_or(0);
+            if current_epoch > arrival_epoch {
+                return Ok(json!({ "outcome": "cancelled" }));
             }
             state.pending.insert(
                 request_id,

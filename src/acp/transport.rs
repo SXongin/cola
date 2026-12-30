@@ -73,12 +73,21 @@ impl RpcError {
     }
 }
 
-type RequestFuture = Pin<Box<dyn Future<Output = std::result::Result<Value, RpcError>> + Send>>;
+pub(crate) type RequestFuture = Pin<Box<dyn Future<Output = std::result::Result<Value, RpcError>> + Send>>;
 
-/// Async handler for one agent-initiated JSON-RPC request. The transport
-/// preserves the request id (number or string) and writes the matching
-/// response through its writer queue.
-pub(crate) type RequestHandler = Arc<dyn Fn(Value, String, Value) -> RequestFuture + Send + Sync>;
+/// The arrival stamp and async handler for one agent-initiated JSON-RPC
+/// request. The transport preserves the request id (number or string) and
+/// writes the matching response through its writer queue.
+pub(crate) type RequestArrivalHandler = Arc<dyn Fn(&str, &Value) -> u64 + Send + Sync>;
+pub(crate) type RequestHandleFn = Arc<dyn Fn(Value, String, Value, u64) -> RequestFuture + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct RequestHandler {
+    /// Called synchronously when the request frame arrives, before the async
+    /// handler is spawned, so a cancellation can be ordered against arrival.
+    pub(crate) arrival: RequestArrivalHandler,
+    pub(crate) handle: RequestHandleFn,
+}
 
 /// State shared with the reader, writer, stderr and watcher tasks.
 struct ProcessShared {
@@ -1033,12 +1042,12 @@ fn handle_inbound(shared: &Weak<ProcessShared>, object: &serde_json::Map<String,
         let method_log = bounded_log_snippet(method, MAX_DEBUG_LOG_SNIPPET_BYTES);
         if let Some(id) = id_value.clone() {
             let params = object.get("params").cloned().unwrap_or(Value::Null);
-            let handler = Arc::clone(&shared.requests);
+            let arrival = (shared.requests.arrival)(method, &params);
+            let future = (shared.requests.handle)(id.clone(), method.to_string(), params, arrival);
             let sender = shared.outgoing.clone();
             let command = shared.command.clone();
-            let method = method.to_string();
             tokio::spawn(async move {
-                let result = handler(id.clone(), method, params).await;
+                let result = future.await;
                 let response = match result {
                     Ok(result) => json!({
                         "jsonrpc": "2.0",
