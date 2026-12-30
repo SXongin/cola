@@ -296,6 +296,24 @@ fn malformed_cost_variants_are_omitted_without_dropping_usage() {
     }
 }
 
+#[tokio::test]
+async fn usage_update_accepts_i64_max_and_ignores_unrepresentable_counts() {
+    let max_plus_one = 9_223_372_036_854_775_808u64;
+    let updates = [
+        usage_update(i64::MAX, i64::MAX, None),
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": max_plus_one,
+            "size": 1_000
+        }),
+    ];
+    let (_, _, _, transcript) = run_updates(&updates).await;
+
+    let tokens = assistant_tokens(&transcript).expect("i64::MAX snapshot lands");
+    assert_eq!(tokens.context_used(), i64::MAX);
+    assert_eq!(tokens.context_window, Some(i64::MAX));
+}
+
 #[test]
 fn malformed_usage_variants_are_ignored_without_replacing_previous_usage() {
     let store = AcpSessionStore::new();
@@ -314,6 +332,31 @@ fn malformed_usage_variants_are_ignored_without_replacing_previous_usage() {
         json!({ "sessionUpdate": "usage_update", "used": "400", "size": 5_000 }),
         json!({ "sessionUpdate": "usage_update", "used": 400, "size": 5_000.5 }),
         json!({ "sessionUpdate": "usage_update", "used": 400.5, "size": 5_000 }),
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": 9_223_372_036_854_775_808u64,
+            "size": 5_000
+        }),
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": 400,
+            "size": 9_223_372_036_854_775_808u64
+        }),
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": 9_223_372_036_854_775_808.0_f64,
+            "size": 5_000
+        }),
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": 400,
+            "size": 9_223_372_036_854_775_808.0_f64
+        }),
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": 9_223_372_036_854_775_808u64,
+            "size": 9_223_372_036_854_775_808u64
+        }),
     ] {
         apply_store_update(&store, "wire", malformed);
         let tokens = store_tokens(&store, &id).expect("previous usage is kept");
