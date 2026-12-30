@@ -63,7 +63,7 @@ pub(crate) fn same_row(left: &Compaction, right: &Compaction) -> bool {
         && left.reason == right.reason
         && left.summary == right.summary
         && left.error == right.error
-        && left.usage.map(|usage| usage.total) == right.usage.map(|usage| usage.total)
+        && left.usage.as_ref().map(|usage| usage.total) == right.usage.as_ref().map(|usage| usage.total)
 }
 
 /// The durable fingerprint of a compaction row's revision (issue #1049): the
@@ -107,7 +107,7 @@ pub(crate) fn revision_digest(fact: &Compaction) -> u64 {
         }
         None => hasher.update([0]),
     }
-    match fact.usage.map(|usage| usage.total) {
+    match fact.usage.as_ref().map(|usage| usage.total) {
         Some(total) => {
             hasher.update([1]);
             hasher.update(total.to_be_bytes());
@@ -134,7 +134,7 @@ pub(crate) fn compaction_title(compaction: &Compaction) -> String {
     };
     // Presence, not magnitude: a request the server reports with a zero usage is
     // still a reported usage, and the row says so.
-    let suffix = match compaction.usage.map(|usage| usage.total) {
+    let suffix = match compaction.usage.as_ref().map(|usage| usage.total) {
         Some(total) => format!(" · {} tokens", format_tokens(total)),
         None => String::new(),
     };

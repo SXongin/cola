@@ -1528,10 +1528,7 @@ impl Turn {
                     if let Some(message) = latest_assistant {
                         render::capture_footer_model(acc, message);
                         if let Some(tokens) = &message.tokens {
-                            let used = tokens.context_used();
-                            if used > 0 {
-                                acc.set_context_tokens(used);
-                            }
+                            acc.observe_usage(tokens);
                         }
                     }
                 }

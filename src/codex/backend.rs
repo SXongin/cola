@@ -4596,7 +4596,7 @@ mod tests {
         transcript
             .messages
             .iter()
-            .filter_map(|message| message.tokens.map(|tokens| tokens.total))
+            .filter_map(|message| message.tokens.as_ref().map(|tokens| tokens.total))
             .next()
     }
 
@@ -6205,7 +6205,7 @@ mod tests {
         let usage = transcript
             .messages
             .iter()
-            .find_map(|message| message.tokens)
+            .find_map(|message| message.tokens.clone())
             .expect("token usage on the turn's newest assistant message");
         assert_eq!(usage.total, 12_345);
         assert_eq!(

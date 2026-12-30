@@ -1566,6 +1566,7 @@ fn decode_tokens(tokens: Option<&Value>) -> Option<TokenUsage> {
         total: input + output + reasoning + cache_read + cache_write,
         cache_read,
         cache_write,
+        ..Default::default()
     })
 }
 
@@ -2166,13 +2167,14 @@ mod tests {
         assert_eq!(model.model_id, "deepseek-v4-flash");
         assert_eq!(model.variant.as_deref(), Some("high"));
         assert_eq!(
-            message.tokens.unwrap(),
+            message.tokens.clone().unwrap(),
             TokenUsage {
                 input: 11,
                 output: 7,
                 total: 28,
                 cache_read: 5,
                 cache_write: 2,
+                ..Default::default()
             },
             "V2's token shape has no total; the neutral total is upstream's own sum"
         );
@@ -2567,13 +2569,14 @@ mod tests {
         assert_eq!(done.summary, "保留了结论。");
         assert_eq!(done.recent, "最近的对话");
         assert_eq!(
-            done.usage.unwrap(),
+            done.usage.clone().unwrap(),
             TokenUsage {
                 input: 11,
                 output: 7,
                 total: 28,
                 cache_read: 5,
                 cache_write: 2,
+                ..Default::default()
             },
             "the compaction's own usage is the server's own sum, like every V2 token shape"
         );
@@ -2590,7 +2593,7 @@ mod tests {
         };
         assert_eq!(failed.status, CompactionStatus::Failed);
         assert_eq!(failed.error.as_deref(), Some("provider exploded"));
-        assert_eq!(failed.usage.unwrap().total, 1);
+        assert_eq!(failed.usage.as_ref().unwrap().total, 1);
 
         // A compaction message without a numeric `time.created` cannot be
         // ordered among the parts, and one without a `status` is V1's shape:

@@ -803,7 +803,7 @@ fn acp_capabilities() -> AgentCapabilities {
         child_evidence: false,
         plan: PlanMode::TurnPlan,
         compaction: true,
-        usage: UsageMode::None,
+        usage: UsageMode::Cumulative,
         questions: QuestionMode::None,
         modes: false,
         diffs: false,
@@ -1854,7 +1854,7 @@ impl Backend for AcpClient {
     }
 
     async fn model_context_window(&self, _provider: &str, _model: &str) -> BridgeResult<Option<i64>> {
-        Ok(None)
+        Ok(self.sessions.any_context_window())
     }
 
     fn configured_default_model(&self) -> Option<ModelInfo> {

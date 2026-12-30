@@ -14,6 +14,7 @@ mod host;
 mod permissions;
 mod session;
 mod tools;
+mod usage;
 
 use super::client::AcpClient;
 use crate::backend::{AttachOutcome, EnsureAttached, RestartOutcome, RestartPlan, ServerLifecycle};

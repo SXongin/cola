@@ -380,3 +380,25 @@ Permission card and Backend permission seams:
   kind, custom labels, selected/cancelled replies, process death, stale clicks,
   `/autoaccept` staying limited to ordinary allow-once requests, and the
   neutral permission context.
+
+
+## Update (2026-12-31, ticket #1595): Usage tokens and cost footer landed
+
+ACP `usage_update` now feeds the neutral Token Usage and Turn Footer surfaces:
+
+- The neutral `TokenUsage` gains an optional `cost { amount, currency }` and an
+  optional reported `context_window` (`usage_update.size`), both skipped when
+  absent so existing OpenCode and Codex serialization and footers stay
+  byte-identical.
+- The adapter decodes `usage_update.used` into context tokens, `size` into the
+  context window (also served through `Backend::model_context_window`), and
+  `cost.amount`/`cost.currency` into the footer cost segment. A malformed
+  `usage_update` is ignored; a malformed or missing cost omits only the cost.
+  Every valid `usage_update` replaces the Session's snapshot rather than summing
+  it, and a child Session's usage never sums into an ancestor's.
+- `AgentCapabilities.usage` is `UsageMode::Cumulative`. The Turn Footer renders
+  cost as `💰 <amount> <currency>` with the agent's reported currency or unit
+  only when present, and keeps the existing footer bytes when absent.
+- Fake-agent wire, Backend conformance and card tests cover usage-only,
+  usage+cost, malformed/missing cost, non-USD units and present/absent footer
+  rendering.

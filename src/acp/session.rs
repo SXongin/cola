@@ -22,7 +22,7 @@ use crate::state_format::STATE_FORMAT_VERSION;
 use crate::backend::types::{SessionInfo, SessionStatus, SessionTime};
 use crate::backend::{
     ContentBlock, FinishReason, MessageError, MessageId, MessageRole, MessageTime, Part, ReasoningPart,
-    SessionTranscript, StepFinish, TextPart, TodoList, ToolCall, TranscriptMessage,
+    SessionTranscript, StepFinish, TextPart, TodoList, TokenUsage, ToolCall, TranscriptMessage,
 };
 use crate::error::{BridgeError, Result as BridgeResult};
 
@@ -32,6 +32,7 @@ use super::compaction::{
 };
 use super::plan::PlanBook;
 use super::tool::{apply_tool_update, decode_tool_call};
+use super::usage::decode_usage_update;
 
 /// The ACP `session/prompt` stop reasons cola models in this slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -989,6 +990,7 @@ impl AcpSessionStore {
                     "plan_removed" => session.apply_plan_removed(update),
                     "compaction_update" => session.apply_compaction_update(update),
                     "compaction_summary_chunk" => session.apply_compaction_summary_chunk(update),
+                    "usage_update" => session.apply_usage_update(update),
                     other => {
                         tracing::debug!(
                             session = %neutral,
@@ -1254,6 +1256,21 @@ impl AcpSessionStore {
         Some(transcript)
     }
 
+    /// The context window of the most recently updated Session that reported
+    /// one with its usage snapshot (ACP `usage_update.size`).
+    pub(crate) fn any_context_window(&self) -> Option<i64> {
+        let state = self.state.lock().expect("acp sessions");
+        state
+            .sessions
+            .values()
+            .filter_map(|session| {
+                let window = session.usage.as_ref().and_then(|usage| usage.context_window)?;
+                Some((session.updated_ms, window))
+            })
+            .max_by_key(|(updated_ms, _)| *updated_ms)
+            .map(|(_, window)| window)
+    }
+
     pub(crate) fn status(&self, session_id: &str) -> Option<SessionStatus> {
         let state = self.state.lock().expect("acp sessions");
         state.sessions.get(session_id).map(|session| session.status)
@@ -1312,6 +1329,10 @@ struct AcpSession {
     plans: PlanBook,
     todo_lists: HashMap<String, TodoList>,
     plan_anchor: Option<String>,
+    /// The latest ACP `usage_update` snapshot for this Session (cumulative
+    /// session context, optional cost). Session-scoped: a child Session never
+    /// sums into its ancestor.
+    usage: Option<TokenUsage>,
 }
 
 impl AcpSession {
@@ -1342,6 +1363,7 @@ impl AcpSession {
             plans: PlanBook::default(),
             todo_lists: HashMap::new(),
             plan_anchor: None,
+            usage: None,
         }
     }
 
@@ -1372,6 +1394,7 @@ impl AcpSession {
             plans: PlanBook::default(),
             todo_lists: HashMap::new(),
             plan_anchor: None,
+            usage: None,
         }
     }
 
@@ -1403,6 +1426,7 @@ impl AcpSession {
             plans: PlanBook::default(),
             todo_lists: HashMap::new(),
             plan_anchor: None,
+            usage: None,
         }
     }
 
@@ -1543,6 +1567,7 @@ impl AcpSession {
         self.plans = PlanBook::default();
         self.todo_lists.clear();
         self.plan_anchor = None;
+        self.usage = None;
     }
 
     fn apply_tool_call(&mut self, update: &Value) {
@@ -1694,6 +1719,29 @@ impl AcpSession {
         if existed {
             self.touch_updated();
         }
+    }
+
+    fn apply_usage_update(&mut self, update: &Value) {
+        let Some(usage) = decode_usage_update(update) else {
+            tracing::debug!("ignoring malformed ACP usage_update");
+            return;
+        };
+        let index = if let Some(index) = self.active_assistant
+            && index < self.messages.len()
+            && index + 1 == self.messages.len()
+        {
+            index
+        } else if self.active_turn.is_some() {
+            self.ensure_assistant()
+        } else {
+            self.messages
+                .iter()
+                .rposition(|message| message.role == MessageRole::Assistant)
+                .unwrap_or_else(|| self.ensure_assistant())
+        };
+        self.usage = Some(usage.clone());
+        self.messages[index].tokens = Some(usage);
+        self.touch_updated();
     }
 
     fn record_cancelled_outcome(&mut self, ts: i64) {

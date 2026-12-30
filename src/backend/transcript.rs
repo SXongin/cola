@@ -1111,13 +1111,28 @@ pub struct ModelIdentity {
 }
 
 /// Token usage a message reports.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input: i64,
     pub output: i64,
     pub total: i64,
     pub cache_read: i64,
     pub cache_write: i64,
+    /// The context window the usage snapshot was measured against, when the
+    /// client reports it alongside the tokens (ACP's `usage_update.size`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+    /// Optional cost the client reported with this usage snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<TokenCost>,
+}
+
+/// One reported cost: an amount with its currency or unit (e.g. `USD`,
+/// `credits`). Kept neutral so no adapter or card arm names a vendor currency.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenCost {
+    pub amount: f64,
+    pub currency: String,
 }
 
 impl TokenUsage {
@@ -5129,6 +5144,7 @@ mod tests {
             total: 612_920,
             cache_read: 612_096,
             cache_write: 0,
+            ..Default::default()
         };
         assert_eq!(tokens.context_used(), 612_920);
 
@@ -5143,6 +5159,57 @@ mod tests {
 
         // Degenerate: neither present.
         assert_eq!(TokenUsage::default().context_used(), 0);
+    }
+
+    #[test]
+    fn token_usage_serializes_without_new_fields_when_absent_and_round_trips_cost() {
+        let legacy = serde_json::json!({
+            "input": 1,
+            "output": 2,
+            "total": 3,
+            "cache_read": 4,
+            "cache_write": 5,
+        });
+        let parsed: TokenUsage = serde_json::from_value(legacy.clone()).expect("legacy token usage decodes");
+        assert_eq!(
+            parsed,
+            TokenUsage {
+                input: 1,
+                output: 2,
+                total: 3,
+                cache_read: 4,
+                cache_write: 5,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&parsed).expect("serialize"),
+            legacy,
+            "an absent cost or window leaves the serialized shape unchanged"
+        );
+
+        let rich = TokenUsage {
+            input: 10,
+            output: 20,
+            total: 30,
+            cache_read: 4,
+            cache_write: 5,
+            context_window: Some(200_000),
+            cost: Some(TokenCost {
+                amount: 0.25,
+                currency: "credits".into(),
+            }),
+        };
+        let value = serde_json::to_value(&rich).expect("serialize rich");
+        assert_eq!(value["context_window"], serde_json::json!(200_000));
+        assert_eq!(
+            value["cost"],
+            serde_json::json!({ "amount": 0.25, "currency": "credits" })
+        );
+        assert_eq!(
+            serde_json::from_value::<TokenUsage>(value).expect("deserialize"),
+            rich
+        );
     }
 
     /// ADR-0080: a durable evidence ending records the runtime's status

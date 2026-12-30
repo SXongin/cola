@@ -358,7 +358,7 @@ async fn set_ending_write(cards: &CardsHandle, session_id: &str, ending: super::
 /// carrying them was BUILT (see [`advance_sent_signatures`]).
 struct SentSignatures {
     header: String,
-    context: (i64, Option<i64>),
+    context: super::state::ContextSig,
 }
 
 /// Advance the render gate's signature cache to what `card_id` now shows.
@@ -386,7 +386,7 @@ async fn advance_sent_signatures(
         && card.card_message_id.as_deref() == Some(card_id)
     {
         card.last_header_sig = sent.header.clone();
-        card.last_context_sig = sent.context;
+        card.last_context_sig = sent.context.clone();
     }
 }
 
