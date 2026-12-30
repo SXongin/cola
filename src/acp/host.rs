@@ -28,6 +28,14 @@ enum AgentPermissionAnswer {
     Cancelled,
 }
 
+/// The synchronous outcome of registering a permission request: either an
+/// immediate JSON-RPC result/error (already cancelled, malformed, shutting
+/// down) or the answer channel the handler future waits on.
+enum StartedPermission {
+    Immediate(Result<Value, RpcError>),
+    Waiting(oneshot::Receiver<AgentPermissionAnswer>),
+}
+
 enum PermissionResponder {
     /// A cola-initiated Root Set or high-risk confirmation.
     Host(oneshot::Sender<bool>),
@@ -77,11 +85,11 @@ pub(crate) struct AcpHost {
     cancel_clock: AtomicU64,
     next_confirmation: AtomicU64,
     terminals: HostTerminals,
-    /// Optional test seam: pauses a permission reply after the pending entry
-    /// has been removed and before its answer oneshot is sent, so a test can
-    /// kill the agent in that exact window deterministically. `None` in
-    /// production.
-    pub(crate) reply_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Optional test seam: pauses one permission step deterministically —
+    /// either a reply/close after the pending entry is removed and before its
+    /// answer oneshot is sent, or the handler returning a selected/cancelled
+    /// outcome. `None` in production.
+    pub(crate) permission_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 impl AcpHost {
@@ -94,17 +102,34 @@ impl AcpHost {
             cancel_clock: AtomicU64::new(0),
             next_confirmation: AtomicU64::new(0),
             terminals: HostTerminals::new(generation),
-            reply_gate: Mutex::new(None),
+            permission_gate: Mutex::new(None),
         }
     }
 
-    async fn pause_after_permission_removal(&self) {
-        let gate = self.reply_gate.lock().expect("acp reply gate").take();
+    async fn pause_permission_gate(&self) {
+        let gate = self.permission_gate.lock().expect("acp permission gate").take();
         let Some((reached, release)) = gate else {
             return;
         };
         let _ = reached.send(());
         let _ = release.await;
+    }
+
+    async fn await_permission_answer(
+        &self,
+        answer: oneshot::Receiver<AgentPermissionAnswer>,
+    ) -> Result<Value, RpcError> {
+        let result = match answer.await {
+            Ok(AgentPermissionAnswer::Selected(option_id)) => {
+                Ok(json!({ "outcome": "selected", "optionId": option_id }))
+            }
+            Ok(AgentPermissionAnswer::Cancelled) => Ok(json!({ "outcome": "cancelled" })),
+            Err(_) => Err(RpcError::failed(
+                "ACP permission request was cancelled before an answer",
+            )),
+        };
+        self.pause_permission_gate().await;
+        result
     }
 
     /// Whether `request_id` was minted by this exact connection generation.
@@ -148,7 +173,10 @@ impl AcpHost {
             "terminal/wait_for_exit" => self.terminal_wait_for_exit(&params).await,
             "terminal/kill" => self.terminal_kill(&params).await,
             "terminal/release" => self.terminal_release(&params).await,
-            "session/request_permission" => self.request_permission(&params, arrival, delivery).await,
+            "session/request_permission" => match self.start_permission_request(&params, arrival, delivery) {
+                StartedPermission::Immediate(result) => result,
+                StartedPermission::Waiting(answer) => self.await_permission_answer(answer).await,
+            },
             other => Err(RpcError::method_not_found(other)),
         }
     }
@@ -216,7 +244,7 @@ impl AcpHost {
             };
             (option, pending)
         };
-        self.pause_after_permission_removal().await;
+        self.pause_permission_gate().await;
         match pending.responder {
             PermissionResponder::Host(answer) => answer.send(option.kind.is_allow()).map_err(|_| {
                 BridgeError::NotFound(format!(
@@ -268,8 +296,8 @@ impl AcpHost {
     /// Cancel every pending permission for one Session: ACP requires each
     /// pending `session/request_permission` to receive the cancelled outcome
     /// when the Session is cancelled or closed.
-    pub(crate) fn cancel_session_permissions(&self, session_id: &str) -> usize {
-        let drained: Vec<PendingPermission> = {
+    pub(crate) async fn cancel_session_permissions(&self, session_id: &str) -> Result<usize, BridgeError> {
+        let drained: Vec<(String, PendingPermission)> = {
             let mut state = self.confirmations.lock().expect("acp host confirmations");
             let epoch = self.cancel_clock.fetch_add(1, Ordering::SeqCst) + 1;
             state.cancel_epochs.insert(session_id.to_string(), epoch);
@@ -283,15 +311,28 @@ impl AcpHost {
                 .map(|(id, _)| id.clone())
                 .collect();
             ids.into_iter()
-                .filter_map(|id| state.pending.remove(&id))
+                .filter_map(|id| {
+                    let pending = state.pending.remove(&id)?;
+                    Some((id, pending))
+                })
                 .collect()
         };
         let count = drained.len();
-        for pending in drained {
-            let request_id = pending.request.request_id.clone();
-            let _ = deliver_cancel(pending.responder, &request_id);
+        let deliveries = drained.into_iter().map(|(request_id, pending)| async move {
+            let cancelled = deliver_cancel(pending.responder, &request_id);
+            let delivered = await_permission_delivery(&request_id, pending.delivery).await;
+            cancelled.and(delivered)
+        });
+        let mut first_error = None;
+        for result in futures_util::future::join_all(deliveries).await {
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
         }
-        count
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(count),
+        }
     }
 
     /// The current output of a terminal embedded in one of `session_id`'s tool
@@ -310,56 +351,75 @@ impl AcpHost {
         self.terminals.shutdown_all().await;
     }
 
-    async fn request_permission(
+    fn start_permission_request(
         &self,
         params: &Value,
         arrival: RequestArrival,
         delivery: ResponseDelivery,
-    ) -> Result<Value, RpcError> {
-        let object = params
-            .as_object()
-            .ok_or_else(|| RpcError::invalid_params("params must be a JSON object"))?;
-        let wire_id = object
+    ) -> StartedPermission {
+        if self.confirmations.lock().expect("acp host confirmations").closed {
+            return StartedPermission::Immediate(Err(RpcError::failed("ACP host is shutting down")));
+        }
+        let object = match params.as_object() {
+            Some(object) => object,
+            None => {
+                return StartedPermission::Immediate(Err(RpcError::invalid_params(
+                    "params must be a JSON object",
+                )));
+            }
+        };
+        let wire_id = match object
             .get("sessionId")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| RpcError::invalid_params("missing string `sessionId`"))?;
+        {
+            Some(id) => id,
+            None => {
+                return StartedPermission::Immediate(Err(RpcError::invalid_params(
+                    "missing string `sessionId`",
+                )));
+            }
+        };
         if self.wire_cancelled_since(wire_id, arrival.epoch) {
-            return Ok(json!({ "outcome": "cancelled" }));
+            return StartedPermission::Immediate(Ok(json!({ "outcome": "cancelled" })));
         }
         let (session_id, _cwd) = match self.session_context(params) {
             Ok(context) => context,
             Err(error) => {
                 if self.wire_cancelled_since(wire_id, arrival.epoch) {
-                    return Ok(json!({ "outcome": "cancelled" }));
+                    return StartedPermission::Immediate(Ok(json!({ "outcome": "cancelled" })));
                 }
-                return Err(error);
+                return StartedPermission::Immediate(Err(error));
             }
         };
-        let options = parse_permission_options(object.get("options"))?;
-        let tool_call = object
-            .get("toolCall")
-            .filter(|value| value.is_object())
-            .ok_or_else(|| RpcError::invalid_params("missing object `toolCall`"))?;
-        let call_id = tool_call
+        let options = match parse_permission_options(object.get("options")) {
+            Ok(options) => options,
+            Err(error) => return StartedPermission::Immediate(Err(error)),
+        };
+        let tool_call = match object.get("toolCall").filter(|value| value.is_object()) {
+            Some(tool_call) => tool_call,
+            None => {
+                return StartedPermission::Immediate(Err(RpcError::invalid_params(
+                    "missing object `toolCall`",
+                )));
+            }
+        };
+        let call_id = match tool_call
             .get("toolCallId")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| {
-                RpcError::invalid_params("`toolCall` must carry a non-empty string `toolCallId`")
-            })?;
-        let now = jiff::Timestamp::now().as_millisecond();
-        let call = match self
-            .sessions
-            .tool_call_context(&session_id, self.generation, call_id)
         {
-            Some(mut recorded) => {
-                super::tool::apply_tool_update(&mut recorded, tool_call);
-                recorded
+            Some(id) => id,
+            None => {
+                return StartedPermission::Immediate(Err(RpcError::invalid_params(
+                    "`toolCall` must carry a non-empty string `toolCallId`",
+                )));
             }
-            None => super::tool::decode_tool_call(tool_call, now).ok_or_else(|| {
-                RpcError::invalid_params("`toolCall` must carry a non-empty string `toolCallId`")
-            })?,
+        };
+        let Some(call) = self.permission_tool_call(&session_id, tool_call, call_id) else {
+            return StartedPermission::Immediate(Err(RpcError::invalid_params(
+                "`toolCall` must carry a non-empty string `toolCallId`",
+            )));
         };
         let sequence = self.next_confirmation.fetch_add(1, Ordering::SeqCst) + 1;
         let request_id = format!("acp-permission-{}-{}-{sequence}", self.nonce, self.generation);
@@ -379,12 +439,12 @@ impl AcpHost {
         {
             let mut state = self.confirmations.lock().expect("acp host confirmations");
             if state.closed {
-                return Err(RpcError::failed("ACP host is shutting down"));
+                return StartedPermission::Immediate(Err(RpcError::failed("ACP host is shutting down")));
             }
             let neutral_epoch = state.cancel_epochs.get(&session_id).copied().unwrap_or(0);
             let wire_epoch = state.wire_cancel_epochs.get(wire_id).copied().unwrap_or(0);
             if neutral_epoch.max(wire_epoch) > arrival.epoch {
-                return Ok(json!({ "outcome": "cancelled" }));
+                return StartedPermission::Immediate(Ok(json!({ "outcome": "cancelled" })));
             }
             state.pending.insert(
                 request_id,
@@ -395,14 +455,23 @@ impl AcpHost {
                 },
             );
         }
-        match answer.await {
-            Ok(AgentPermissionAnswer::Selected(option_id)) => {
-                Ok(json!({ "outcome": "selected", "optionId": option_id }))
-            }
-            Ok(AgentPermissionAnswer::Cancelled) => Ok(json!({ "outcome": "cancelled" })),
-            Err(_) => Err(RpcError::failed(
-                "ACP permission request was cancelled before an answer",
-            )),
+        StartedPermission::Waiting(answer)
+    }
+
+    fn permission_tool_call(
+        &self,
+        session_id: &str,
+        tool_call: &Value,
+        call_id: &str,
+    ) -> Option<crate::backend::ToolCall> {
+        if let Some(mut recorded) = self
+            .sessions
+            .tool_call_context(session_id, self.generation, call_id)
+        {
+            super::tool::apply_tool_update(&mut recorded, tool_call);
+            Some(recorded)
+        } else {
+            super::tool::decode_tool_call(tool_call, jiff::Timestamp::now().as_millisecond())
         }
     }
 
@@ -675,7 +744,17 @@ pub(crate) fn request_handler(host: Arc<AcpHost>) -> RequestHandler {
         arrival: Arc::new(move |method, params| arrival_host.request_arrival_epoch(method, params)),
         handle: Arc::new(move |_id, method, params, arrival, delivery| {
             let host = Arc::clone(&handle_host);
-            Box::pin(async move { host.handle_request_at(&method, params, arrival, delivery).await })
+            if method == "session/request_permission" {
+                let started = host.start_permission_request(&params, arrival, delivery);
+                Box::pin(async move {
+                    match started {
+                        StartedPermission::Immediate(result) => result,
+                        StartedPermission::Waiting(answer) => host.await_permission_answer(answer).await,
+                    }
+                })
+            } else {
+                Box::pin(async move { host.handle_request_at(&method, params, arrival, delivery).await })
+            }
         }),
     }
 }

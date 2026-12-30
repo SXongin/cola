@@ -627,7 +627,7 @@ impl AcpClient {
             }
             (Arc::clone(&attached.process), Arc::clone(&attached.host))
         };
-        host.cancel_session_permissions(session_id);
+        host.cancel_session_permissions(session_id).await?;
         if snapshot.active_turn.is_none() {
             return Ok(());
         }
@@ -712,7 +712,7 @@ async fn close_idle_session_owned(
             wire_session_id,
         )
     };
-    host.cancel_session_permissions(&session_id);
+    host.cancel_session_permissions(&session_id).await?;
     match request_classified(
         &process,
         "session/close",
@@ -727,7 +727,12 @@ async fn close_idle_session_owned(
             code: Some(-32002), ..
         })) => {}
         Err(RpcFailure::Ambiguous(error)) => {
-            host.cancel_session_permissions(&session_id);
+            if let Err(cancel_error) = host.cancel_session_permissions(&session_id).await {
+                tracing::warn!(
+                    session = %session_id,
+                    "ACP permission cancel during ambiguous close failed: {cancel_error}"
+                );
+            }
             let detail = format!("session/close outcome is unknown: {error}");
             let persisted = sessions.mark_lost(&session_id, &detail);
             let bridge = AcpClient::client_error(error);
@@ -741,7 +746,12 @@ async fn close_idle_session_owned(
             return Err(with_note(bridge, &note));
         }
     }
-    host.cancel_session_permissions(&session_id);
+    if let Err(cancel_error) = host.cancel_session_permissions(&session_id).await {
+        tracing::warn!(
+            session = %session_id,
+            "ACP permission cancel after close failed: {cancel_error}"
+        );
+    }
     sessions.mark_detached(&session_id, generation);
     Ok(true)
 }
@@ -1265,9 +1275,19 @@ impl PromptWaiter {
             ..
         } = self;
         let timeout_error = pending.timeout_error(timeouts.prompt);
-        if let Some(host) = &host {
-            host.cancel_session_permissions(&session);
-        }
+        let permissions_cancelled = match &host {
+            Some(host) => match host.cancel_session_permissions(&session).await {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::warn!(
+                        session = %session,
+                        "ACP timed-out prompt permission cancel failed: {error}"
+                    );
+                    false
+                }
+            },
+            None => true,
+        };
         let outcome = {
             let _operation = session_lock.lock().await;
             let outcome = store.timeout_prompt(
@@ -1277,6 +1297,7 @@ impl PromptWaiter {
                 MessageError::unclassified(timeout_error.to_string()),
             );
             if outcome == PromptTimeoutOutcome::MarkedTimeout
+                && permissions_cancelled
                 && let Err(error) = process
                     .notify(
                         "session/cancel",
