@@ -155,9 +155,10 @@ fn safe_read_line_range_matches_file_slice_semantics() {
     use super::super::safe_fs::read_file_verified;
 
     let dir = tempfile::tempdir().expect("temp dir");
-    let file = dir.path().join("semantics.txt");
+    let anchor = std::fs::canonicalize(dir.path()).expect("canonical temp");
+    let file = anchor.join("semantics.txt");
     std::fs::write(&file, "a\nb\nc\n").expect("semantics file");
-    let read = |line, limit| read_file_verified(&file, line, limit).expect("read range");
+    let read = |line, limit| read_file_verified(&anchor, &file, line, limit).expect("read range");
     assert_eq!(read(None, None), "a\nb\nc\n");
     assert_eq!(read(Some(1), Some(1)), "a");
     assert_eq!(read(Some(2), Some(2)), "b\nc");
@@ -165,14 +166,14 @@ fn safe_read_line_range_matches_file_slice_semantics() {
     assert_eq!(read(Some(4), Some(1)), "");
     assert_eq!(read(Some(1), Some(0)), "");
 
-    let no_trailing = dir.path().join("no-trailing.txt");
+    let no_trailing = anchor.join("no-trailing.txt");
     std::fs::write(&no_trailing, "x\ny").expect("no trailing file");
     assert_eq!(
-        read_file_verified(&no_trailing, Some(2), Some(1)).expect("second line"),
+        read_file_verified(&anchor, &no_trailing, Some(2), Some(1)).expect("second line"),
         "y"
     );
     assert_eq!(
-        read_file_verified(&no_trailing, None, None).expect("whole file"),
+        read_file_verified(&anchor, &no_trailing, None, None).expect("whole file"),
         "x\ny"
     );
 }
@@ -1218,6 +1219,7 @@ async fn terminal_shutdown_is_cancellation_safe_with_multiple_entries() {
         terminals
             .spawn(TerminalCreate {
                 owner: "test-session".to_string(),
+                anchor: cwd.clone(),
                 command: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
@@ -1232,11 +1234,12 @@ async fn terminal_shutdown_is_cancellation_safe_with_multiple_entries() {
     }
     let mut pids = Vec::new();
     for pid_file in &pid_files {
-        let text = wait_until("child pid file", || async {
-            std::fs::read_to_string(pid_file).ok()
+        let pid = wait_until("child pid file", || async {
+            let text = std::fs::read_to_string(pid_file).ok()?;
+            text.trim().parse::<i32>().ok()
         })
         .await;
-        pids.push(text.trim().parse::<i32>().expect("child pid"));
+        pids.push(pid);
     }
     {
         let shutdown = terminals.shutdown_all();
@@ -1407,6 +1410,46 @@ async fn execution_controlling_write_parent_swapped_to_symlink_fails_closed() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn execution_controlling_write_parent_renamed_outside_root_fails_closed() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    let outside = fake.dir().join("outside");
+    let claude = project.join(".claude");
+    std::fs::create_dir_all(&claude).expect("claude dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let settings = claude.join("settings.json");
+    let original = "original-inside";
+    std::fs::write(&settings, original).expect("inside settings");
+    let args = script_args(&[(
+        "fs/write_text_file",
+        session_params(json!({
+            "path": settings.to_string_lossy(),
+            "content": "escaped write",
+        })),
+    )]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_rename_parent").await;
+    let pending = wait_pending(&client, None, 1).await;
+    let moved = outside.join("moved-claude");
+    std::fs::rename(&claude, &moved).expect("rename parent outside root");
+    client
+        .reply_permission(&session, &pending[0].request_id, "once", None)
+        .await
+        .expect("approve confirmation");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert!(
+        responses[0].get("error").is_some(),
+        "a parent moved outside the root must fail closed: {responses:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(moved.join("settings.json")).expect("moved file unchanged"),
+        original
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn safe_open_rejects_parent_swaps_for_read_and_write() {
     use std::os::unix::fs::symlink;
@@ -1428,7 +1471,8 @@ fn safe_open_rejects_parent_swaps_for_read_and_write() {
     std::fs::remove_file(&read_target).expect("remove inside file");
     std::fs::remove_dir(project.join("sub")).expect("remove sub");
     symlink(&outside, project.join("sub")).expect("swap sub to symlink");
-    let error = read_file_verified(&read_target, None, None).expect_err("read must refuse a swapped parent");
+    let error = read_file_verified(&project, &read_target, None, None)
+        .expect_err("read must refuse a swapped parent");
     assert!(
         error.contains("cannot open directory") || error.contains("could not open"),
         "{error}"
@@ -1437,7 +1481,8 @@ fn safe_open_rejects_parent_swaps_for_read_and_write() {
     let write_target = project.join(".claude").join("settings.json");
     std::fs::remove_dir(project.join(".claude")).expect("remove claude");
     symlink(&outside, project.join(".claude")).expect("swap claude to symlink");
-    write_file_verified(&write_target, "escape").expect_err("write must refuse a swapped parent");
+    write_file_verified(&project, &write_target, "escape", false)
+        .expect_err("write must refuse a swapped parent");
     assert!(
         !outside.join("settings.json").exists(),
         "no write may escape through a swapped parent"
@@ -1461,7 +1506,7 @@ async fn verified_terminal_dir_uses_opened_inode_after_path_swap() {
     std::fs::create_dir_all(&work).expect("work dir");
     std::fs::create_dir_all(&outside).expect("outside dir");
 
-    let verified = VerifiedDir::open(&work).expect("open verified cwd");
+    let verified = VerifiedDir::open(&project, &work).expect("open verified cwd");
     std::fs::rename(&work, &moved).expect("move work");
     symlink(&outside, &work).expect("swap work to symlink");
 
@@ -1476,7 +1521,7 @@ async fn verified_terminal_dir_uses_opened_inode_after_path_swap() {
         "the child must start in the opened directory, not the swapped path"
     );
     assert!(
-        VerifiedDir::open(&work).is_err(),
+        VerifiedDir::open(&project, &work).is_err(),
         "a symlinked cwd path must fail closed"
     );
 }
@@ -1506,17 +1551,18 @@ fn windows_safe_open_rejects_parent_and_leaf_reparse_points() {
     if symlink_dir(&outside, project.join("sub")).is_err() {
         return;
     }
-    read_file_verified(&read_target, None, None).expect_err("read must reject a reparse parent");
+    read_file_verified(&project, &read_target, None, None).expect_err("read must reject a reparse parent");
 
     let write_target = project.join(".claude").join("settings.json");
     std::fs::remove_dir(project.join(".claude")).expect("remove claude");
     symlink_dir(&outside, project.join(".claude")).expect("swap claude to reparse");
-    write_file_verified(&write_target, "escape").expect_err("write must reject a reparse parent");
+    write_file_verified(&project, &write_target, "escape", false)
+        .expect_err("write must reject a reparse parent");
     assert!(!outside.join("settings.json").exists());
 
     let leaf = project.join("leaf.txt");
     symlink_file(outside.join("victim.txt"), &leaf).expect("leaf reparse");
-    write_file_verified(&leaf, "escape").expect_err("write must reject a reparse leaf");
+    write_file_verified(&project, &leaf, "escape", false).expect_err("write must reject a reparse leaf");
     assert_eq!(
         std::fs::read_to_string(outside.join("victim.txt")).expect("victim unchanged"),
         "keep"
@@ -1540,7 +1586,7 @@ async fn windows_verified_terminal_dir_pins_directory_handles() {
     std::fs::create_dir_all(&work).expect("work dir");
     std::fs::create_dir_all(&outside).expect("outside dir");
 
-    let verified = VerifiedDir::open(&work).expect("open verified cwd");
+    let verified = VerifiedDir::open(&project, &work).expect("open verified cwd");
     assert!(
         std::fs::rename(&work, &moved).is_err(),
         "held no-delete directory handles must block a rename"
@@ -1557,7 +1603,7 @@ async fn windows_verified_terminal_dir_pins_directory_handles() {
     let link = project.join("work-link");
     if symlink_dir(&outside, &link).is_ok() {
         assert!(
-            VerifiedDir::open(&link).is_err(),
+            VerifiedDir::open(&project, &link).is_err(),
             "a reparse-point cwd spelling must fail closed"
         );
     }
@@ -1576,6 +1622,7 @@ async fn terminals_refuse_spawn_after_shutdown() {
     let error = terminals
         .spawn(TerminalCreate {
             owner: "test-session".to_string(),
+            anchor: cwd.clone(),
             command: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
@@ -1677,6 +1724,7 @@ async fn terminal_spawn_racing_shutdown_leaves_no_child() {
             tokio::task::yield_now().await;
             terminals.spawn(TerminalCreate {
                 owner: "test-session".to_string(),
+                anchor: cwd.clone(),
                 command: "sh".to_string(),
                 args: vec![
                     "-c".to_string(),
@@ -1704,6 +1752,7 @@ async fn terminal_spawn_racing_shutdown_leaves_no_child() {
     let error = terminals
         .spawn(TerminalCreate {
             owner: "test-session".to_string(),
+            anchor: cwd.clone(),
             command: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
