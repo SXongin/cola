@@ -30,8 +30,13 @@ fn non_negative_tokens(value: &Value) -> Option<i64> {
     if let Some(count) = value.as_i64() {
         return (count >= 0).then_some(count);
     }
+    if let Some(count) = value.as_u64() {
+        return i64::try_from(count).ok();
+    }
     let number = value.as_f64()?;
-    if !number.is_finite() || number < 0.0 || number.fract() != 0.0 || number > i64::MAX as f64 {
+    // `i64::MAX as f64` rounds up to 2^63, so any rounded f64 at or above it
+    // would saturate on cast; reject it rather than fabricating i64::MAX.
+    if !number.is_finite() || number < 0.0 || number.fract() != 0.0 || number >= i64::MAX as f64 {
         return None;
     }
     Some(number as i64)
