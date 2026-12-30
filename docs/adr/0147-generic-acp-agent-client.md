@@ -153,8 +153,9 @@ carries a fact the model lacked.**
   and its `subagent_update` state map to the existing **Agent Run** / live-run
   ledger facts.
 - **Elicitation.** Form mode maps to an ordinary **Question** on the owning
-  Session; URL mode renders a consent card naming the full host and URL, and on
-  accept returns `accept` and the completion card exposes the link; `elicitation/complete` clears it.
+  Session; URL mode renders a consent card naming the full host and URL, and
+  accepting opens the exact URL in the same click while replying `accept` and
+  updating the completion card with the link; `elicitation/complete` clears it.
   A session-scoped request routes to the Chat that owns the Session; a
   request-scoped one with no Session routes to the Chat that initiated the
   operation, else the Host's main conversation.
@@ -440,14 +441,18 @@ handlers:
   `{"action":"accept","content":{...}}`, rejects reply `decline`, and session
   cancellation/close/timeout or the explicit cancel seam reply `cancel`.
 - URL requests require a valid absolute http(s) URL with a host and a non-empty
-  `elicitationId`. They render a dedicated consent card naming the full target
-  host (with any explicit port) and the full URL as non-clickable text before
-  explicit consent; the card offers accept, decline and cancel controls.
-  Accept replies `{"action":"accept"}` and returns a result card carrying the
-  clickable link; decline/cancel return their matching actions. cola never
-  prefetches or opens the URL on its own. The agent's `elicitation/complete`
-  notification clears the matching outstanding `elicitationId`; unknown and
-  replayed ids are ignored.
+  `elicitationId`; a URL whose full host/URL cannot fit on the consent card
+  within the card budget is refused with `-32602` before a surface exists.
+  The consent card names the full target host (with any explicit port) and the
+  full URL as non-clickable text before explicit consent, and offers accept,
+  decline and cancel controls. The accept button's `open_url` behavior opens
+  the exact consented URL on that same first click while its callback behavior
+  replies `{"action":"accept"}`; the callback result card also carries the
+  clickable link. Decline/cancel return their matching actions. cola never
+  prefetches or opens the URL before the user clicks, and oversized URLs are
+  never shown truncated with an accept control. The agent's
+  `elicitation/complete` notification clears the matching outstanding
+  `elicitationId`; unknown and replayed ids are ignored.
 - Session-scoped requests resolve through their ACP `sessionId` to the owning
   Chat. A request-scoped elicitation's `requestId` maps to the Session whose
   in-flight client request initiated the operation when known, routing to that

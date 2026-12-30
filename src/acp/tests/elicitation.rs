@@ -907,7 +907,7 @@ async fn url_elicitation_long_url_is_shown_in_full_and_clickable_after_accept() 
     let project = fake.dir().join("project");
     std::fs::create_dir_all(&project).expect("project dir");
     let project_text = project.to_string_lossy().into_owned();
-    let long_url = format!("https://auth.example.test/connect/{}", "a".repeat(2_600));
+    let long_url = format!("https://auth.example.test/connect/{}", "a".repeat(7_000));
     let request = json!({
         "sessionId": "{{sessionId}}",
         "mode": "url",
@@ -938,6 +938,17 @@ async fn url_elicitation_long_url_is_shown_in_full_and_clickable_after_accept() 
         text.contains(&format!("`{long_url}`")),
         "the long URL is inert inline code before consent: {text}"
     );
+    let accept = card_buttons(card)
+        .into_iter()
+        .find(|button| button["value"]["reply"] == json!("accept"))
+        .expect("accept control");
+    assert_eq!(
+        accept["behaviors"][0],
+        json!({ "type": "open_url", "default_url": long_url }),
+        "accept opens the exact consented URL on the first click: {accept}"
+    );
+    assert_eq!(accept["behaviors"][1]["type"], "callback");
+    assert_eq!(accept["behaviors"][1]["value"], accept["value"]);
     let message_id = app
         .question
         .sent_cards
@@ -961,6 +972,42 @@ async fn url_elicitation_long_url_is_shown_in_full_and_clickable_after_accept() 
         responses[0]["result"],
         json!({ "action": "accept" }),
         "{responses:?}"
+    );
+}
+
+#[tokio::test]
+async fn url_elicitation_refuses_url_too_long_to_display_before_consent() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let oversized = format!("https://auth.example.test/connect/{}", "a".repeat(30_000));
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "url",
+        "elicitationId": "oversized-url-1",
+        "url": oversized,
+        "message": "超长链接"
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project_text).await;
+    trigger(&client, &session, "msg_oversized_url").await;
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["error"]["code"],
+        json!(-32602),
+        "an undisplayable URL is refused as Invalid params: {responses:?}"
+    );
+    assert!(
+        responses[0]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("too long to display in full")),
+        "the refusal names the display bound: {responses:?}"
+    );
+    assert!(
+        client.list_questions(None).await.expect("list").is_empty(),
+        "no consent surface is created for an undisplayable URL"
     );
 }
 

@@ -1454,11 +1454,45 @@ pub(crate) const URL_ELICITATION_HEADER: &str = "🔗 外部链接确认";
 /// are rendered across bounded per-element chunks, clipped only well beyond
 /// what one card can carry.
 const URL_ELICITATION_TEXT_MAX_CHARS: usize = 1_000;
-const URL_ELICITATION_URL_MAX_CHARS: usize = MAX_CARD_JSON_CHARS - 5_000;
+/// Reserve below the whole-card JSON budget for the header, buttons, host,
+/// title and JSON envelope.
+const URL_ELICITATION_CARD_RESERVE_CHARS: usize = 6_000;
 /// One markdown element stays under the observed 8,000 ASCII-character render
 /// limit; a URL longer than this is split across elements instead of clipped.
-const URL_ELICITATION_URL_CHUNK_CHARS: usize = 6_000;
+const URL_ELICITATION_URL_CHUNK_CHARS: usize = 7_500;
 const URL_ELICITATION_HOST_MAX_CHARS: usize = 300;
+
+/// The largest URL (in characters, after normalization) whose full text fits
+/// on a consent card. The URL appears twice in the card — once as the inert
+/// display text and once in the accept button's `open_url` behavior — so it
+/// gets half the budget left after reserving the rest of the card.
+fn url_elicitation_url_max_chars() -> usize {
+    (MAX_CARD_JSON_CHARS - URL_ELICITATION_CARD_RESERVE_CHARS) / 2
+}
+
+/// Whether the full target host and full URL can both be displayed on a consent
+/// card. Anything false must never get an accept control: the user cannot
+/// consent to a destination they cannot inspect in full.
+pub(crate) fn url_elicitation_displayable(url: &str) -> bool {
+    let host = url_elicitation_host(url);
+    if host.is_empty() || host.chars().count() > URL_ELICITATION_HOST_MAX_CHARS {
+        return false;
+    }
+    if url.chars().count() > url_elicitation_url_max_chars() {
+        return false;
+    }
+    // The URL appears twice in the card JSON (inert display and open_url
+    // behavior); charge both copies using the actual JSON-escaped length plus
+    // per-element overhead against the card budget reserved for the rest.
+    let escaped = super::tool_render::json_escaped_len(url);
+    let chunks = url
+        .chars()
+        .count()
+        .div_ceil(URL_ELICITATION_URL_CHUNK_CHARS)
+        .max(1);
+    let cost = escaped.saturating_mul(2).saturating_add(chunks * 128);
+    cost <= MAX_CARD_JSON_CHARS - URL_ELICITATION_CARD_RESERVE_CHARS
+}
 
 /// The full target host of a URL elicitation: host plus any explicit port, so
 /// the user sees exactly where the link points before consenting.
@@ -1530,34 +1564,38 @@ pub fn build_url_elicitation_card(
     } else {
         format!("**目标主机**：{}", super::sanitize::inline_code_literal(&host))
     };
-    let display_url = clip::clip(url).cut(SurfaceBudget::chars(URL_ELICITATION_URL_MAX_CHARS));
-    // Code spans are opaque to Markdown and GFM bare-URL autolinking, so the
-    // full URL stays visible without becoming clickable before explicit accept.
-    // A long URL is split across safe chunks rather than clipped inside one
-    // oversized element.
-    let chunks = clip::clip(&display_url).split(SurfaceBudget::plain(URL_ELICITATION_URL_CHUNK_CHARS));
-    let link_label = if display_url == url {
-        "**完整链接**："
-    } else {
-        "**链接（超出卡片上限，末尾已省略）**："
-    };
-    if chunks.len() <= 1 {
-        let escaped_url = neutralized_lines(&display_url);
-        elements.push(json!({
-            "tag": "markdown",
-            "content": format!("{host_line}\n\n{link_label}\n{escaped_url}"),
-        }));
-    } else {
-        elements.push(json!({
-            "tag": "markdown",
-            "content": format!("{host_line}\n\n{link_label}"),
-        }));
-        for chunk in chunks {
+    let displayable = url_elicitation_displayable(url);
+    if displayable {
+        // Code spans are opaque to Markdown and GFM bare-URL autolinking, so
+        // the full URL stays visible without becoming clickable before
+        // explicit accept. A long URL is split across safe chunks, never
+        // clipped while an accept control is present.
+        let chunks = clip::clip(url).split(SurfaceBudget::plain(URL_ELICITATION_URL_CHUNK_CHARS));
+        if chunks.len() <= 1 {
+            let escaped_url = neutralized_lines(url);
             elements.push(json!({
                 "tag": "markdown",
-                "content": neutralized_lines(&chunk),
+                "content": format!("{host_line}\n\n**完整链接**：\n{escaped_url}"),
             }));
+        } else {
+            elements.push(json!({
+                "tag": "markdown",
+                "content": format!("{host_line}\n\n**完整链接**："),
+            }));
+            for chunk in chunks {
+                elements.push(json!({
+                    "tag": "markdown",
+                    "content": neutralized_lines(&chunk),
+                }));
+            }
         }
+    } else {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": format!(
+                "{host_line}\n\n**⚠️ 此链接无法在卡片内完整显示，已禁用接受。**\n\n请选择拒绝或取消。"
+            ),
+        }));
     }
     let control = |label: &str, reply: &str, button_type: &str| {
         json!({
@@ -1573,7 +1611,27 @@ pub fn build_url_elicitation_card(
             },
         })
     };
-    elements.push(control("✅ 接受并打开链接", "accept", "primary"));
+    if displayable {
+        let routing = json!({
+            "action": "question",
+            "reply": "accept",
+            "request_id": req.id,
+            "session_id": req.session_id,
+            "directory": directory,
+        });
+        // One click opens the exact consented URL and delivers the accept
+        // callback: the open_url and callback behaviors coexist on the button.
+        elements.push(json!({
+            "tag": "button",
+            "text": { "tag": "plain_text", "content": "✅ 接受并打开链接" },
+            "type": "primary",
+            "behaviors": [
+                { "type": "open_url", "default_url": url },
+                { "type": "callback", "value": routing.clone() },
+            ],
+            "value": routing,
+        }));
+    }
     elements.push(control("🚫 拒绝", "decline", "danger"));
     elements.push(control("取消", "cancel", "default"));
     card_shell(URL_ELICITATION_HEADER, "blue", elements)
@@ -1595,7 +1653,7 @@ pub fn build_url_elicitation_accepted_card(url: &str) -> serde_json::Value {
     let fits = |card: &serde_json::Value| {
         serde_json::to_string(card).is_ok_and(|json| json.len() <= MAX_CARD_JSON_CHARS)
     };
-    let display_url = clip::clip(url).cut(SurfaceBudget::chars(URL_ELICITATION_URL_MAX_CHARS));
+    let display_url = clip::clip(url).cut(SurfaceBudget::chars(url_elicitation_url_max_chars()));
     if display_url == url {
         let card = render(&super::sanitize::markdown_link(&display_url, url));
         if fits(&card) {
@@ -4657,6 +4715,29 @@ mod tests {
             .filter_map(|button| button["value"]["reply"].as_str())
             .collect();
         assert_eq!(replies, vec!["accept", "decline", "cancel"]);
+        let elements = card["body"]["elements"].as_array().expect("elements");
+        let accept = elements
+            .iter()
+            .find(|element| element["tag"] == "button" && element["value"]["reply"] == "accept")
+            .expect("accept button");
+        assert_eq!(
+            accept["behaviors"][0],
+            json!({
+                "type": "open_url",
+                "default_url": "https://auth.example.test:8443/connect?elicitationId=oauth-1"
+            }),
+            "accept opens the exact consented URL in one click: {accept}"
+        );
+        assert_eq!(accept["behaviors"][1]["type"], "callback");
+        assert_eq!(
+            accept["behaviors"][1]["value"], accept["value"],
+            "the callback behavior carries the same routing payload as value"
+        );
+        assert_eq!(accept["value"]["action"], "question");
+        assert_eq!(accept["value"]["reply"], "accept");
+        assert_eq!(accept["value"]["request_id"], "elic_1");
+        assert_eq!(accept["value"]["session_id"], "ses_1");
+        assert_eq!(accept["value"]["directory"], "/work");
         assert!(
             !card.to_string().contains("\"tag\":\"input\""),
             "a URL consent card has no text input: {card}"
@@ -4726,21 +4807,8 @@ mod tests {
             "the accepted link keeps its exact destination: {accepted_json}"
         );
 
-        let long_url = format!("https://good.test/{}", "a".repeat(30_000));
-        let accepted = build_url_elicitation_accepted_card(&long_url);
-        let accepted_json = serde_json::to_string(&accepted).expect("accepted JSON");
-        assert!(
-            accepted_json.len() < 30_000,
-            "accepted card JSON grew to {} bytes",
-            accepted_json.len()
-        );
-        assert!(
-            !accepted_json.contains(&"a".repeat(URL_ELICITATION_URL_MAX_CHARS + 1)),
-            "oversized URL must be clipped, not linked whole"
-        );
-
-        // An oversized pre-consent URL is clipped for the card budget but
-        // still rendered inert, never as an autolink.
+        // An undisplayable URL never reaches an accept control: the defense
+        // card fails closed with an explicit notice and decline/cancel only.
         let long_pre = format!("https://good.test/{}", "b".repeat(30_000));
         let req = crate::backend::types::QuestionRequest {
             id: "elic_long".into(),
@@ -4752,8 +4820,17 @@ mod tests {
         let card = build_url_elicitation_card(&req, "/work");
         assert_no_clickable_markdown(&card);
         assert!(
-            serde_json::to_string(&card).expect("card JSON").len() < 30_000,
-            "a long URL is clipped for the consent card budget"
+            !all_elements(&card)
+                .iter()
+                .any(|e| e["tag"] == "button" && e["value"]["reply"] == "accept"),
+            "an undisplayable URL must have no accept control: {card}"
+        );
+        let text = card_text(&card);
+        assert!(text.contains("无法在卡片内完整显示"), "{text}");
+        assert!(text.contains("已禁用接受"), "{text}");
+        assert!(
+            serde_json::to_string(&card).expect("card JSON").len() <= MAX_CARD_JSON_CHARS,
+            "the fail-closed consent card stays inside the card budget"
         );
     }
 
@@ -4853,45 +4930,59 @@ mod tests {
     /// link whose destination keeps the whole URL, within the card budget.
     #[test]
     fn url_elicitation_long_valid_url_is_shown_in_full_and_linked_after_accept() {
-        let url = format!("https://good.test/{}", "a".repeat(2_500));
-        assert!(url.len() > 2_000);
-        let req = crate::backend::types::QuestionRequest {
-            id: "elic_long_valid".into(),
-            session_id: "ses_1".into(),
-            title: "长链接授权".into(),
-            url: Some(url.clone()),
-            ..Default::default()
-        };
-        let card = build_url_elicitation_card(&req, "/work");
-        assert_no_clickable_markdown(&card);
-        let text = card_text(&card);
-        assert!(
-            text.contains(&url),
-            "the full long URL is displayed for inspection: {text}"
-        );
-        assert!(
-            serde_json::to_string(&card).expect("card JSON").len() <= MAX_CARD_JSON_CHARS,
-            "the consent card stays inside the card budget"
-        );
+        for length in [2_500usize, 7_000] {
+            let url = format!("https://good.test/{}", "a".repeat(length));
+            assert!(url.len() > 2_000);
+            let req = crate::backend::types::QuestionRequest {
+                id: format!("elic_long_{length}"),
+                session_id: "ses_1".into(),
+                title: "长链接授权".into(),
+                url: Some(url.clone()),
+                ..Default::default()
+            };
+            let card = build_url_elicitation_card(&req, "/work");
+            assert_no_clickable_markdown(&card);
+            let text = card_text(&card);
+            assert!(
+                text.contains(&url),
+                "the full {length}-char URL is displayed for inspection: {text}"
+            );
+            let accept = card["body"]["elements"]
+                .as_array()
+                .expect("elements")
+                .iter()
+                .find(|element| element["tag"] == "button" && element["value"]["reply"] == "accept")
+                .expect("accept control for a displayable long URL");
+            assert_eq!(
+                accept["behaviors"][0],
+                json!({ "type": "open_url", "default_url": url }),
+                "accept opens the exact long URL: {accept}"
+            );
+            assert_eq!(accept["behaviors"][1]["type"], "callback");
+            assert!(
+                serde_json::to_string(&card).expect("card JSON").len() <= MAX_CARD_JSON_CHARS,
+                "the consent card stays inside the card budget"
+            );
 
-        let accepted = build_url_elicitation_accepted_card(&url);
-        let accepted_json = serde_json::to_string(&accepted).expect("accepted JSON");
-        assert!(
-            accepted_json.contains(&format!("[{url}]({url})")),
-            "the accepted card exposes the full long URL as a clickable link: {accepted_json}"
-        );
-        assert!(
-            accepted_json.len() <= MAX_CARD_JSON_CHARS,
-            "the accepted card stays inside the card budget: {}",
-            accepted_json.len()
-        );
+            let accepted = build_url_elicitation_accepted_card(&url);
+            let accepted_json = serde_json::to_string(&accepted).expect("accepted JSON");
+            assert!(
+                accepted_json.contains(&format!("[{url}]({url})")),
+                "the accepted card exposes the full long URL as a clickable link: {accepted_json}"
+            );
+            assert!(
+                accepted_json.len() <= MAX_CARD_JSON_CHARS,
+                "the accepted card stays inside the card budget: {}",
+                accepted_json.len()
+            );
+        }
     }
 
     /// URLs longer than one safe element are split across multiple inert code
     /// spans instead of being clipped away.
     #[test]
     fn url_elicitation_very_long_valid_url_splits_across_elements() {
-        let url = format!("https://good.test/{}", "b".repeat(7_000));
+        let url = format!("https://good.test/{}", "b".repeat(9_000));
         let req = crate::backend::types::QuestionRequest {
             id: "elic_long_split".into(),
             session_id: "ses_1".into(),
@@ -4903,8 +4994,8 @@ mod tests {
         assert_no_clickable_markdown(&card);
         let contents = markdown_contents(&card);
         assert!(
-            contents.len() > 2,
-            "the long URL is split across elements: {contents:?}"
+            contents.len() > 3,
+            "the long URL is split across elements plus the prompt: {contents:?}"
         );
         let reconstructed: String = contents
             .iter()
@@ -4914,8 +5005,19 @@ mod tests {
             .collect();
         assert_eq!(
             reconstructed.len(),
-            7_000,
+            9_000,
             "every character of the URL remains displayed across chunks"
+        );
+        let accept = card["body"]["elements"]
+            .as_array()
+            .expect("elements")
+            .iter()
+            .find(|element| element["tag"] == "button" && element["value"]["reply"] == "accept")
+            .expect("accept control");
+        assert_eq!(
+            accept["behaviors"][0],
+            json!({ "type": "open_url", "default_url": url }),
+            "accept opens the exact chunked URL"
         );
         assert!(
             serde_json::to_string(&card).expect("card JSON").len() <= MAX_CARD_JSON_CHARS,

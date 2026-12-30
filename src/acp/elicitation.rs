@@ -157,10 +157,13 @@ fn parse_url_mode(object: &Map<String, Value>) -> Result<ElicitationKind, RpcErr
         .filter(|id| !id.is_empty())
         .ok_or_else(|| invalid("URL elicitation requires a non-empty string `elicitationId`"))?
         .to_string();
-    Ok(ElicitationKind::Url {
-        elicitation_id,
-        url: normalized_url(&parsed, raw_url),
-    })
+    let url = normalized_url(&parsed, raw_url);
+    if !crate::feishu::card::question::url_elicitation_displayable(&url) {
+        return Err(invalid(
+            "URL elicitation `url` is too long to display in full on the consent card",
+        ));
+    }
+    Ok(ElicitationKind::Url { elicitation_id, url })
 }
 
 /// Store the URL parser's normalized form so control characters, whitespace or
