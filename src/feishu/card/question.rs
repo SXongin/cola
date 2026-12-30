@@ -3329,6 +3329,22 @@ mod tests {
         out
     }
 
+    /// The decoded destination of the first explicit Markdown link in
+    /// `markdown`, unescaping CommonMark backslash punctuation.
+    fn markdown_link_destination(markdown: &str) -> String {
+        let start = markdown.find("](").expect("explicit link") + 2;
+        let mut out = String::new();
+        let mut chars = markdown[start..].chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.push(chars.next().expect("escaped destination character")),
+                ')' => return out,
+                other => out.push(other),
+            }
+        }
+        panic!("unterminated link destination in {markdown:?}");
+    }
+
     /// Markdown outside inline code spans, where GFM can autolink a bare URL
     /// or a Markdown link can parse.
     fn outside_code_spans(markdown: &str) -> String {
@@ -4791,20 +4807,32 @@ mod tests {
             "a backtick-heavy URL stays readable inside a longer code span: {card}"
         );
 
-        let accepted = build_url_elicitation_accepted_card("https://good.test/[click](https://evil.test)");
+        let malicious = "https://good.test/[click](https://evil.test)";
+        let accepted = build_url_elicitation_accepted_card(malicious);
         let accepted_json = serde_json::to_string(&accepted).expect("accepted JSON");
         assert!(
             !accepted_json.contains("](https://evil.test)"),
             "accepted card injected a nested link: {accepted_json}"
         );
+        assert_eq!(
+            markdown_link_destination(&markdown_contents(&accepted).join("\n")),
+            malicious,
+            "the accepted link decodes back to the exact consented URL: {accepted_json}"
+        );
         // An accepted destination carrying a closing parenthesis is
-        // percent-encoded by the strict destination encoder, so it cannot end
-        // the link early and lose its suffix.
+        // backslash-escaped, preserving the exact target instead of changing
+        // it to a percent-encoded path.
         let accepted = build_url_elicitation_accepted_card("https://good.test/a)b");
         let accepted_json = serde_json::to_string(&accepted).expect("accepted JSON");
-        assert!(
-            accepted_json.contains("](https://good.test/a%29b)"),
+        let accepted_markdown = markdown_contents(&accepted).join("\n");
+        assert_eq!(
+            markdown_link_destination(&accepted_markdown),
+            "https://good.test/a)b",
             "the accepted link keeps its exact destination: {accepted_json}"
+        );
+        assert!(
+            !accepted_markdown.contains("a%29b"),
+            "reserved parenthesis must not be percent-encoded: {accepted_markdown}"
         );
 
         // An undisplayable URL never reaches an accept control: the defense
@@ -4925,6 +4953,50 @@ mod tests {
         assert!(skip_button.get("name").is_none());
     }
 
+    /// Consent `open_url` and the accepted card's explicit link both target
+    /// the exact normalized URL, including reserved parentheses/brackets and
+    /// query punctuation that must not be percent-encoded into another
+    /// resource.
+    #[test]
+    fn url_elicitation_preserves_exact_reserved_characters_in_open_and_link() {
+        for raw in [
+            "https://auth.example.test/a(b)",
+            "https://auth.example.test/a)b",
+            "https://auth.example.test/a(b))",
+            "https://auth.example.test/a[b]c",
+            "https://auth.example.test/a(b)?next=[x]&tick=`t`",
+            "https://auth.example.test/p?x={y}|z^w",
+        ] {
+            let normalized = url::Url::parse(raw).expect("valid URL").as_str().to_string();
+            let req = crate::backend::types::QuestionRequest {
+                id: "elic_reserved".into(),
+                session_id: "ses_1".into(),
+                title: "保留字符".into(),
+                url: Some(normalized.clone()),
+                ..Default::default()
+            };
+            let card = build_url_elicitation_card(&req, "/work");
+            let accept = card["body"]["elements"]
+                .as_array()
+                .expect("elements")
+                .iter()
+                .find(|element| element["tag"] == "button" && element["value"]["reply"] == "accept")
+                .expect("accept control");
+            assert_eq!(
+                accept["behaviors"][0],
+                json!({ "type": "open_url", "default_url": normalized }),
+                "consent accept opens the exact normalized URL for {raw}: {accept}"
+            );
+            let accepted = build_url_elicitation_accepted_card(&normalized);
+            let markdown = markdown_contents(&accepted).join("\n");
+            assert_eq!(
+                markdown_link_destination(&markdown),
+                normalized,
+                "completion link decodes to the exact normalized URL for {raw}: {markdown}"
+            );
+        }
+    }
+
     /// A valid URL longer than the old 2,000-character clip is shown in full
     /// on the consent card as inert inline code, and accepted with a clickable
     /// link whose destination keeps the whole URL, within the card budget.
@@ -4966,9 +5038,15 @@ mod tests {
 
             let accepted = build_url_elicitation_accepted_card(&url);
             let accepted_json = serde_json::to_string(&accepted).expect("accepted JSON");
+            let accepted_markdown = markdown_contents(&accepted).join("\n");
             assert!(
-                accepted_json.contains(&format!("[{url}]({url})")),
+                accepted_markdown.contains(&format!("[{url}](")),
                 "the accepted card exposes the full long URL as a clickable link: {accepted_json}"
+            );
+            assert_eq!(
+                markdown_link_destination(&accepted_markdown),
+                url,
+                "the accepted link decodes to the exact long URL: {accepted_json}"
             );
             assert!(
                 accepted_json.len() <= MAX_CARD_JSON_CHARS,
@@ -5022,6 +5100,19 @@ mod tests {
         assert!(
             serde_json::to_string(&card).expect("card JSON").len() <= MAX_CARD_JSON_CHARS,
             "the split consent card stays inside the card budget"
+        );
+        let accepted = build_url_elicitation_accepted_card(&url);
+        let accepted_json = serde_json::to_string(&accepted).expect("accepted JSON");
+        assert!(
+            accepted_json.len() <= MAX_CARD_JSON_CHARS,
+            "the accepted card stays inside the card budget: {}",
+            accepted_json.len()
+        );
+        let accepted_markdown = markdown_contents(&accepted).join("\n");
+        assert_eq!(
+            markdown_link_destination(&accepted_markdown),
+            url,
+            "the very long accepted link decodes to the exact URL: {accepted_json}"
         );
     }
 

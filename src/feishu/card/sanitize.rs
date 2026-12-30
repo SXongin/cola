@@ -1352,10 +1352,9 @@ pub(crate) fn inline_code_literal(line: &str) -> String {
 }
 
 /// One safe explicit markdown link: the visible `label` is [`markdown_literal`]
-/// escaped and the destination goes through [`push_destination`], which
-/// percent-encodes characters an explicit link destination cannot carry. Used
-/// where a URL comes from an agent and must stay a single link with its exact
-/// destination.
+/// escaped and the destination goes through [`push_link_destination`]. Used
+/// where a URL comes from an agent and must stay a single link whose decoded
+/// destination is the exact authored target.
 pub(crate) fn markdown_link(label: &str, destination: &str) -> String {
     let mut link = String::with_capacity(label.len() + destination.len() + 8);
     link.push('[');
@@ -1366,31 +1365,35 @@ pub(crate) fn markdown_link(label: &str, destination: &str) -> String {
     link
 }
 
-/// The stricter destination encoder for agent-supplied links: even brackets
-/// and parentheses use percent-encoding so one link can never carry a second
-/// Markdown link or break the destination.
+/// Append an agent-supplied destination so the parser decodes it back to the
+/// exact URI: Markdown structural punctuation is backslash-escaped (CommonMark
+/// unescapes ASCII punctuation inside a destination), other URI characters are
+/// emitted verbatim — including reserved parentheses, brackets and query
+/// punctuation, since percent-encoding them can identify another resource —
+/// and only characters a URI cannot carry become percent-encoded octets.
 fn push_link_destination(out: &mut String, uri: &str) {
-    push_destination_mode(out, uri, true);
+    for c in uri.chars() {
+        if matches!(c, '[' | ']' | '(' | ')' | '\\' | '`' | '|') {
+            out.push('\\');
+            out.push(c);
+        } else if is_destination_char(c) {
+            out.push(c);
+        } else {
+            push_percent_encoded(out, c);
+        }
+    }
 }
 
 /// Append `uri` as a markdown link destination that resolves to the authored
-/// target: a character the URI grammar carries is emitted verbatim, an
-/// unbalanced parenthesis is backslash-escaped (CommonMark's own destination
-/// escape, which the renderer unescapes to the same target), and any other
-/// character — whitespace included — becomes its percent-encoded octets.
+/// target: a character the URI grammar carries is emitted verbatim, a
+/// parenthesis in an unbalanced destination is backslash-escaped (CommonMark's
+/// own destination escape, which the renderer unescapes to the same target),
+/// and any other character — whitespace included — becomes its percent-encoded
+/// octets.
 fn push_destination(out: &mut String, uri: &str) {
-    push_destination_mode(out, uri, false);
-}
-
-/// Shared encoder behind both destination forms; `strict` additionally
-/// percent-encodes brackets, parentheses and backticks so agent-supplied links
-/// cannot embed another Markdown construct.
-fn push_destination_mode(out: &mut String, uri: &str, strict: bool) {
-    let balanced = !strict && balanced_parens(uri);
+    let balanced = balanced_parens(uri);
     for c in uri.chars() {
-        if strict && matches!(c, '[' | ']' | '(' | ')' | '\\' | '`' | '<' | '>' | '|') {
-            push_percent_encoded(out, c);
-        } else if matches!(c, '(' | ')') && !balanced {
+        if matches!(c, '(' | ')') && !balanced {
             out.push('\\');
             out.push(c);
         } else if is_uri_char(c) {
@@ -1623,6 +1626,13 @@ fn is_uri_char(c: char) -> bool {
                 | '='
                 | '%'
         )
+}
+
+/// Characters a normalized URL can carry in a query even though RFC 3986 does
+/// not list them as URI characters: kept verbatim so an explicit destination
+/// resolves to the same resource rather than a percent-encoded variant.
+fn is_destination_char(c: char) -> bool {
+    is_uri_char(c) || matches!(c, '{' | '}' | '^')
 }
 
 /// Rewrite the markdown image starting at `start` (the `!`) into a plain
@@ -2913,21 +2923,43 @@ mod tests {
         assert_eq!(inline_code_literal(""), "");
     }
 
-    /// Agent-supplied link destinations use the shared encoder in strict mode:
-    /// brackets and parentheses are percent-encoded, so a destination cannot
-    /// carry a nested Markdown construct or close the link early.
+    fn decoded_link_destination(markdown: &str) -> String {
+        let start = markdown.find("](").expect("explicit link") + 2;
+        let mut out = String::new();
+        let mut chars = markdown[start..].chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.push(chars.next().expect("escaped destination character")),
+                ')' => return out,
+                other => out.push(other),
+            }
+        }
+        panic!("unterminated link destination in {markdown:?}");
+    }
+
+    /// Agent-supplied link destinations preserve the exact target: Markdown
+    /// structural punctuation is backslash-escaped (decoded back to the same
+    /// URI), while reserved URL characters are not percent-encoded into a
+    /// different resource. No nested link or early destination close remains.
     #[test]
-    fn markdown_link_strict_destination_encodes_brackets_and_parentheses() {
+    fn markdown_link_preserves_exact_destination_and_blocks_injection() {
+        let malicious = "https://good.test/a)b[click](https://evil.test)";
+        let link = markdown_link(malicious, malicious);
         assert_eq!(
-            markdown_link(
-                "https://good.test/a)b[click](https://evil.test)",
-                "https://good.test/a)b[click](https://evil.test)",
-            ),
-            "[https://good.test/a&#41;b&#91;click&#93;&#40;https://evil.test&#41;](https://good.test/a%29b%5Bclick%5D%28https://evil.test%29)"
+            link,
+            "[https://good.test/a&#41;b&#91;click&#93;&#40;https://evil.test&#41;](https://good.test/a\\)b\\[click\\]\\(https://evil.test\\))"
         );
-        assert_eq!(
-            markdown_link("label", "https://good.test/path_(x)"),
-            "[label](https://good.test/path_%28x%29)"
-        );
+        assert!(!link.contains("](https://evil.test)"), "{link}");
+        assert_eq!(decoded_link_destination(&link), malicious);
+
+        for target in [
+            "https://good.test/path_(x)",
+            "https://good.test/a)b",
+            "https://good.test/a[b]c",
+            "https://good.test/a`b?x={y}|z",
+        ] {
+            let link = markdown_link("label", target);
+            assert_eq!(decoded_link_destination(&link), target, "{link}");
+        }
     }
 }
