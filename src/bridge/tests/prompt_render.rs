@@ -1143,6 +1143,90 @@ async fn render_poll_shows_live_context_and_memoizes_the_window() {
     );
 }
 
+/// A cost change alone is footer state the header signature cannot see, so
+/// the render poll must flush a new PATCH when only the cost moved.
+#[tokio::test]
+async fn render_poll_flushes_on_a_cost_change_with_the_same_context() {
+    use crate::backend::{
+        MessageId, MessageRole, MessageTime, ModelIdentity, SessionTranscript, TokenCost, TokenUsage,
+        TranscriptMessage,
+    };
+    use crate::bridge::turn::Turn;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(&dir.path().join("sessions.json"));
+    let mock = MockBackend::new(realistic_parts());
+    let (app, platform) = build_app(cfg, mock).await;
+
+    let sid = "ses_cost_live";
+    {
+        let cards = app.core.cards_handle();
+        Turn::seed_card(&cards, sid, Some("om_cost")).await;
+        Turn::set_turn_anchor(&cards, sid, &turn_anchor(0)).await;
+        Turn::set_model(&cards, sid, "p", "m").await;
+    }
+    let transcript = |cost: f64| {
+        SessionTranscript::new(vec![TranscriptMessage {
+            id: MessageId::new("a1"),
+            role: MessageRole::Assistant,
+            time: Some(MessageTime {
+                created: 1_000,
+                completed: Some(1_000),
+            }),
+            model: Some(ModelIdentity {
+                provider_id: "p".into(),
+                model_id: "m".into(),
+                variant: None,
+            }),
+            tokens: Some(TokenUsage {
+                total: 42_000,
+                cost: Some(TokenCost {
+                    amount: cost,
+                    currency: "USD".into(),
+                }),
+                ..Default::default()
+            }),
+            error: None,
+            parts: vec![text_part("回答")],
+        }])
+    };
+
+    let _ = Turn::render_and_flush(
+        &app.cards_handle(),
+        &app.sessions_handle(),
+        &app.client,
+        &app.requests_handle(),
+        sid,
+        &transcript(0.1),
+    )
+    .await;
+    let updates = platform.updated_cards().await;
+    assert!(
+        updates.last().unwrap().to_string().contains("💰 0.1 USD"),
+        "the first cost renders"
+    );
+    let before = updates.len();
+
+    let _ = Turn::render_and_flush(
+        &app.cards_handle(),
+        &app.sessions_handle(),
+        &app.client,
+        &app.requests_handle(),
+        sid,
+        &transcript(0.2),
+    )
+    .await;
+    let updates = platform.updated_cards().await;
+    assert!(
+        updates.len() > before,
+        "a cost change with the same context and text must still flush a PATCH"
+    );
+    assert!(
+        updates.last().unwrap().to_string().contains("💰 0.2 USD"),
+        "the refreshed cost renders on the live card"
+    );
+}
+
 /// #310: a still-running assistant message created BEFORE the new Turn's anchor
 /// must render on the live card while the run is in flight — not leave the card
 /// blank until finalization. The previous Turn released its guard while the

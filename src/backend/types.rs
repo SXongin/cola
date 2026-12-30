@@ -1531,10 +1531,8 @@ pub enum UsageMode {
     PerTurn,
     /// Usage is a running cumulative total the client keeps across turns.
     ///
-    /// No current client states this: OpenCode's per-message counters and
-    /// Codex's turn-scoped notification are both per-turn. The arm stays as
-    /// part of spec #1057's canonical axis shape; a future client that reports
-    /// a session total declares it here.
+    /// ACP's session `usage_update` reports this shape; OpenCode's per-message
+    /// counters and Codex's turn-scoped notification remain per-turn.
     Cumulative,
 }
 

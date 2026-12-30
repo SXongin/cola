@@ -242,6 +242,87 @@ async fn turn_card_footer_omits_cost_for_usage_only_acp_update() {
     assert!(!body.contains("💰"), "absent cost must not render: {body}");
 }
 
+#[tokio::test]
+async fn turn_card_footer_replaces_stale_usage_with_a_zero_used_update() {
+    let args = vec![
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "usage_update",
+            "used": 50_000,
+            "size": 100_000,
+            "cost": { "amount": 1.0, "currency": "USD" }
+        })),
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "usage_update",
+            "used": 0,
+            "size": 200_000,
+            "cost": { "amount": 2.0, "currency": "USD" }
+        })),
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "清零" }
+        })),
+    ];
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "用量？".into(),
+            None,
+        ))
+        .await;
+
+    let body = card_text(&final_card(&fixture.platform).await);
+    assert!(
+        !body.contains("50k") && !body.contains("📊"),
+        "the explicit zero snapshot must not keep the stale numerator: {body}"
+    );
+    assert!(body.contains("💰 2 USD"), "the new cost renders: {body}");
+}
+
+#[tokio::test]
+async fn turn_card_footer_omits_malformed_acp_cost() {
+    let args = vec![
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "usage_update",
+            "used": 10_000,
+            "size": 100_000,
+            "cost": { "amount": "bad", "currency": "USD" }
+        })),
+        "--prompt-update".to_string(),
+        update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "坏费用" }
+        })),
+    ];
+    let fixture = acp_bridge_app(&args).await;
+    fixture
+        .app
+        .handle_message(incoming(
+            "msg_1".into(),
+            "chat_1".into(),
+            "p2p".into(),
+            None,
+            "用量？".into(),
+            None,
+        ))
+        .await;
+
+    let body = card_text(&final_card(&fixture.platform).await);
+    assert!(
+        body.contains("📊 上下文 10k/100k (10%)"),
+        "usage still renders when only the cost is malformed: {body}"
+    );
+    assert!(!body.contains("💰"), "a malformed cost is omitted: {body}");
+}
+
 fn panel_ids(card: &serde_json::Value) -> Vec<String> {
     card_tags(card, ElementTag::Panel)
         .into_iter()
