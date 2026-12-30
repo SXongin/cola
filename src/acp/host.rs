@@ -276,6 +276,7 @@ impl AcpHost {
             server: None,
             message: None,
             url,
+            supports_cancel: true,
         };
         let (reply, answer) = oneshot::channel();
         {

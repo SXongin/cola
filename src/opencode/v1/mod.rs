@@ -908,6 +908,7 @@ impl WireQuestion {
             server: None,
             message: None,
             url: None,
+            supports_cancel: false,
         }
     }
 }

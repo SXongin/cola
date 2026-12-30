@@ -191,6 +191,7 @@ impl Turn {
             open: paint.open,
             option_pages: paint.option_pages.clone(),
             drafts: paint.drafts.clone(),
+            supports_cancel: q.supports_cancel || q.is_request(),
             asked_at,
         });
         match cards.card(session_id).await {

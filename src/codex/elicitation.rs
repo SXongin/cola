@@ -478,6 +478,7 @@ fn action_required_question(elicitation: &Elicitation) -> QuestionRequest {
         server: None,
         message: None,
         url: None,
+        supports_cancel: false,
     }
 }
 
@@ -557,6 +558,7 @@ fn question_from_elicitation(
         server: None,
         message: None,
         url: None,
+        supports_cancel: false,
     })
 }
 

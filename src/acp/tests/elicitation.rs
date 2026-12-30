@@ -287,6 +287,83 @@ async fn form_elicitation_maps_schema_validates_answers_and_accepts_content() {
 }
 
 #[tokio::test]
+async fn primitive_enums_validate_integer_number_and_boolean_answers() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "form",
+        "message": "原生枚举校验",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "count": { "type": "integer", "title": "数量", "enum": [1, 2] },
+                "ratio": { "type": "number", "title": "比例", "enum": [0.5, 1.5] },
+                "enabled": { "type": "boolean", "title": "开关", "enum": [true] }
+            }
+        }
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project_text).await;
+    trigger(&client, &session, "msg_primitive_enums").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    let request_id = &pending[0].id;
+    let directory = Some(project_text.as_str());
+    let valid = |count: i64, ratio: f64, enabled: bool| {
+        vec![
+            answer("count", FormValue::Integer(count)),
+            answer("ratio", FormValue::Number(ratio)),
+            answer("enabled", FormValue::Bool(enabled)),
+        ]
+    };
+    let wrong_integer = client
+        .reply_question(&session, request_id, &valid(3, 1.5, true), directory)
+        .await
+        .expect_err("integer 3 is outside enum [1,2]");
+    assert!(
+        wrong_integer.to_string().contains("allowed values"),
+        "{wrong_integer}"
+    );
+    let wrong_number = client
+        .reply_question(&session, request_id, &valid(1, 2.5, true), directory)
+        .await
+        .expect_err("number 2.5 is outside enum [0.5,1.5]");
+    assert!(
+        wrong_number.to_string().contains("allowed values"),
+        "{wrong_number}"
+    );
+    let wrong_boolean = client
+        .reply_question(&session, request_id, &valid(1, 1.5, false), directory)
+        .await
+        .expect_err("boolean false is outside enum [true]");
+    assert!(
+        wrong_boolean.to_string().contains("allowed values"),
+        "{wrong_boolean}"
+    );
+    assert_eq!(
+        client.list_questions(None).await.expect("list").len(),
+        1,
+        "invalid enum answers leave the elicitation pending"
+    );
+    client
+        .reply_question(&session, request_id, &valid(2, 0.5, true), directory)
+        .await
+        .expect("valid primitive enum answers accepted");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({
+            "action": "accept",
+            "content": { "count": 2, "ratio": 0.5, "enabled": true }
+        }),
+        "{responses:?}"
+    );
+}
+
+#[tokio::test]
 async fn form_elicitation_decline_and_cancel_reply_matching_actions() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
@@ -678,6 +755,14 @@ async fn session_scoped_form_card_routes_to_owning_chat_and_accepts_edited_answe
         text.contains("默认：conservative"),
         "default is reviewable: {text}"
     );
+    let replies: Vec<&str> = card_buttons(card)
+        .into_iter()
+        .filter_map(|button| button["value"]["reply"].as_str())
+        .collect();
+    assert!(
+        replies.contains(&"reject") && replies.contains(&"cancel"),
+        "an ACP form card offers distinct decline and cancel controls: {replies:?}"
+    );
     assert_eq!(all_card_targets(&platform).await, vec!["chat_own".to_string()]);
 
     let message_id = app
@@ -814,6 +899,69 @@ async fn url_elicitation_consent_card_shows_host_and_url_and_accept_returns_link
         "{responses:?}"
     );
     assert!(client.list_questions(None).await.expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn url_elicitation_long_url_is_shown_in_full_and_clickable_after_accept() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let long_url = format!("https://auth.example.test/connect/{}", "a".repeat(2_600));
+    let request = json!({
+        "sessionId": "{{sessionId}}",
+        "mode": "url",
+        "elicitationId": "long-url-1",
+        "url": long_url,
+        "message": "长链接授权"
+    });
+    let args = script_args(&[("elicitation/create", request)]);
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[("chat_own", &session, &project_text)],
+    )
+    .await;
+    trigger(&client, &session, "msg_long_url").await;
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_own").await;
+    let card = &cards[0];
+    let text = card_text(card);
+    assert!(
+        text.contains(&long_url),
+        "the consent card shows the full >2000-char URL: {text}"
+    );
+    assert!(
+        text.contains(&format!("`{long_url}`")),
+        "the long URL is inert inline code before consent: {text}"
+    );
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("standalone consent record")
+        .message_id
+        .clone();
+    let result = app
+        .host_action_on_message(button_with_reply(card, "accept"), &message_id)
+        .await
+        .expect("accept click");
+    let result_text = result.card.as_ref().map(card_text).unwrap_or_default();
+    assert!(
+        result_text.contains(&format!("[{long_url}]({long_url})")),
+        "the accepted card exposes the full long URL as a clickable link: {result_text}"
+    );
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "accept" }),
+        "{responses:?}"
+    );
 }
 
 #[tokio::test]
@@ -1120,6 +1268,17 @@ async fn malformed_elicitation_requests_refused_with_invalid_params() {
             "url": "https://good.test/connect",
             "message": "missing id"
         }),
+        json!({
+            "sessionId": "{{sessionId}}",
+            "mode": "form",
+            "message": "bad enum default",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "count": { "type": "integer", "enum": [1, 2], "default": 3 }
+                }
+            }
+        }),
     ];
     let scripted = requests
         .iter()
@@ -1361,10 +1520,101 @@ async fn set_title_request_scoped_elicitation_routes_to_initiating_chat() {
         vec!["chat_initiator".to_string()],
         "set_title request-scoped elicitation reaches the initiating Chat"
     );
-    client
-        .reject_question(&session, &pending[0].id, None)
+    let cards = sent_cards_to(&platform, "chat_initiator").await;
+    let card = &cards[0];
+    let replies: Vec<&str> = card_buttons(card)
+        .into_iter()
+        .filter_map(|button| button["value"]["reply"].as_str())
+        .collect();
+    assert!(
+        replies.contains(&"reject") && replies.contains(&"cancel"),
+        "the request-scoped form card offers decline and cancel: {replies:?}"
+    );
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
         .await
-        .expect("cleanup");
+        .get(&pending[0].id)
+        .expect("request-scoped form record")
+        .message_id
+        .clone();
+    app.host_action_on_message(button_with_reply(card, "reject"), &message_id)
+        .await
+        .expect("decline click");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "decline" }),
+        "the reject control sends ACP decline: {responses:?}"
+    );
+    assert!(client.list_questions(None).await.expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn request_scoped_form_card_cancels_from_ui_without_an_active_prompt() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let request = json!({
+        "method": "elicitation/create",
+        "params": {
+            "requestId": "{{requestId}}",
+            "mode": "form",
+            "message": "改名确认",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "ok": { "type": "boolean", "title": "确认" } }
+            }
+        }
+    });
+    let args = vec![
+        "--session-capability".to_string(),
+        "title".to_string(),
+        "--client-request-trigger".to_string(),
+        "session/set_title".to_string(),
+        "--client-request".to_string(),
+        request.to_string(),
+    ];
+    let client = Arc::new(AcpClient::new(config_with_args(&fake, &args)));
+    let session = create_session(&client, &project_text).await;
+    let (app, platform) = bridge_app(
+        &fake,
+        Arc::clone(&client),
+        &[
+            ("chat_main", "ses_main", &project_text),
+            ("chat_initiator", &session, &project_text),
+        ],
+    )
+    .await;
+    client
+        .update_session_title(&session, "renamed")
+        .await
+        .expect("set title");
+    let pending = wait_questions(&client, Some(&project_text), 1).await;
+    sweep_questions(&app).await;
+    let cards = sent_cards_to(&platform, "chat_initiator").await;
+    let card = &cards[0];
+    let message_id = app
+        .question
+        .sent_cards
+        .lock()
+        .await
+        .get(&pending[0].id)
+        .expect("request-scoped form record")
+        .message_id
+        .clone();
+    app.host_action_on_message(button_with_reply(card, "cancel"), &message_id)
+        .await
+        .expect("cancel click");
+    let responses = fake.wait_for_client_responses(1).await;
+    assert_eq!(
+        responses[0]["result"],
+        json!({ "action": "cancel" }),
+        "the cancel control sends ACP cancel without needing a prompt: {responses:?}"
+    );
+    assert!(client.list_questions(None).await.expect("list").is_empty());
 }
 
 #[tokio::test]

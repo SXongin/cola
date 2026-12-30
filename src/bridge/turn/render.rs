@@ -6829,6 +6829,7 @@ Index: /x/src/main.rs
             open: 0,
             option_pages: vec![],
             drafts: vec![String::new()],
+            supports_cancel: false,
             asked_at: Some(2_100),
         })));
         // The Host answers: the receipt is keyed at cola's now, far ahead of
@@ -9911,6 +9912,7 @@ Index: /x/src/main.rs
             open: 0,
             option_pages: vec![],
             drafts: vec![String::new()],
+            supports_cancel: false,
             asked_at: None,
         })));
         let transcript = SessionTranscript::new(vec![typed_message(
@@ -13316,6 +13318,7 @@ Index: /x/src/main.rs
                 open: 0,
                 option_pages: vec![],
                 drafts: vec![String::new()],
+                supports_cancel: false,
                 asked_at: None,
             })));
             assert!(acc.awaits_typed_answer(), "the form would freeze the render");

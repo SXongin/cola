@@ -813,6 +813,11 @@ pub struct QuestionRequest {
     /// The URL of a URL-mode elicitation consent surface (ADR-0147). When set,
     /// the request has no answerable form fields and renders a consent card.
     pub url: Option<String>,
+    /// Whether the backend exposes a distinct `cancel` elicitation action
+    /// separate from `decline` (ACP form elicitations, ADR-0147). When set the
+    /// form card carries both a decline/reject control and an explicit cancel
+    /// control, dispatching `decline` and `cancel` respectively.
+    pub supports_cancel: bool,
 }
 
 impl QuestionRequest {
@@ -838,6 +843,7 @@ impl QuestionRequest {
             server,
             message,
             url: None,
+            supports_cancel: false,
         }
     }
 
@@ -861,6 +867,7 @@ impl QuestionRequest {
             server: None,
             message: None,
             url: None,
+            supports_cancel: true,
         }
     }
 
@@ -894,6 +901,7 @@ impl QuestionRequest {
             server: None,
             message: None,
             url: None,
+            supports_cancel: false,
         }
     }
 }

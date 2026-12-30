@@ -76,6 +76,12 @@ pub(super) fn denied_receipt(target: &str) -> String {
     receipt_line(DENIED_PREFIX, target)
 }
 
+/// Receipt for a form cancelled through the explicit ACP `cancel` action, which
+/// is distinct from a decline.
+pub(super) fn cancelled_receipt(target: &str) -> String {
+    receipt_line("🚫 已取消", target)
+}
+
 /// The error-result block, shared by every kind: a red "处理失败" card (kept in
 /// place when answered inline), with a toast that explains the failure.
 pub(super) fn failed_result_card(inline: bool, body: &str, toast: &str) -> CardActionResult {
@@ -501,6 +507,7 @@ pub(super) async fn refresh_question_block(
         paint.open,
         &paint.drafts,
         &paint.option_pages,
+        request.supports_cancel || request.is_request(),
     );
     cards
         .card_handles
