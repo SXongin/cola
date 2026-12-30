@@ -75,21 +75,20 @@ impl RpcError {
 
 pub(crate) type RequestFuture = Pin<Box<dyn Future<Output = std::result::Result<Value, RpcError>> + Send>>;
 
-/// The arrival stamp and async handler for one agent-initiated JSON-RPC
-/// request. The transport preserves the request id (number or string) and
-/// writes the matching response through its writer queue.
 /// One arrived agent request's ordered arrival stamp, taken synchronously at
-/// frame receipt before any Session lookup, plus the wire Session id it named.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// frame receipt before any Session lookup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RequestArrival {
     pub(crate) epoch: u64,
-    pub(crate) wire_session_id: Option<String>,
 }
 
 pub(crate) type RequestArrivalHandler = Arc<dyn Fn(&str, &Value) -> RequestArrival + Send + Sync>;
 pub(crate) type RequestHandleFn =
     Arc<dyn Fn(Value, String, Value, RequestArrival) -> RequestFuture + Send + Sync>;
 
+/// The arrival stamp and async handler for one agent-initiated JSON-RPC
+/// request. The transport preserves the request id (number or string) and
+/// writes the matching response through its writer queue.
 #[derive(Clone)]
 pub(crate) struct RequestHandler {
     /// Called synchronously when the request frame arrives, before the async
