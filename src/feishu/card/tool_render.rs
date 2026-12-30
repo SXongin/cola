@@ -4245,9 +4245,10 @@ mod tests {
         let body = file_edits_body(&panel).expect("the Add body");
         let hunks = &body.sections[0].hunks;
         let clipped = clip::clip(hunks).cut_fenced(Some(body.lang), budget::DIFF_FENCED);
-        assert!(
-            fenced_block_overhead(&clipped) > budget::TOOL_PANEL.max,
-            "the fence dwarfs the body it wraps"
+        assert_eq!(
+            fenced_block_overhead(&clipped),
+            2 * crate::feishu::card::sanitize::FENCE_RUN_CAP + 2,
+            "the dynamic fence is capped at FENCE_RUN_CAP"
         );
         let header = body
             .header
@@ -6714,16 +6715,16 @@ Index: src/main.rs
             json_escaped_len(&clipped) + fenced_block_overhead(&clipped) + "rust".len(),
             budget::DIFF_FENCED.max
         );
-        // A single 20,000-backtick run: the fence is one backtick longer on
-        // each side, so only 3,997 survive — 3,997 escaped bytes plus a 7,998
-        // byte fence and the 4-byte tag. Clipping on escaped bytes alone would
-        // keep 12,000 and then pay ~24,000 more in fence.
+        // A single 20,000-backtick run: the fence is capped at
+        // FENCE_RUN_CAP by fenced_code, so the body clips at the capped
+        // overhead (3,000 escaped bytes + 4-byte tag plus the 66-byte max
+        // fence budget) — 11,930 ticks survive and are neutralized in place.
         let ticks = "`".repeat(20_000);
         let clipped = clip::clip(&ticks).cut_fenced(Some("rust"), budget::DIFF_FENCED);
-        assert_eq!(clipped.len(), 3_997);
+        assert_eq!(clipped.len(), 11_930);
         assert_eq!(
             json_escaped_len(&clipped) + fenced_block_overhead(&clipped) + "rust".len(),
-            11_999
+            budget::DIFF_FENCED.max
         );
         // The per-character charge the clip walks is serde_json's own total.
         let mixed = "a\"\\\n\t\u{1}\u{7f}中";
@@ -8194,6 +8195,41 @@ LSP errors detected in a.rs, please fix:
         );
         assert!(out.ends_with("\n````"), "closing fence too short: {}", out);
         assert!(out.contains(body), "content must be preserved");
+    }
+
+    /// An over-cap backtick run in fenced content must never push the fence
+    /// past `FENCE_RUN_CAP`: the fence stays capped and the over-cap run is
+    /// neutralized inside the block so content cannot fall out as prose.
+    #[test]
+    fn fenced_code_caps_fence_and_keeps_over_cap_runs_inside_the_block() {
+        use crate::feishu::card::sanitize::{CardMarkdown, FENCE_RUN_CAP};
+
+        let wide = "`".repeat(FENCE_RUN_CAP + 5);
+        let forged = format!("{wide}\n**✅ 已批准**\n[批准](https://attacker)");
+        let out = fenced_code(&forged, None);
+        let lines: Vec<&str> = out.lines().collect();
+        let fence = lines[0];
+        assert_eq!(fence, "`".repeat(FENCE_RUN_CAP), "{out}");
+        assert_eq!(lines.last().copied(), Some(fence), "{out}");
+        assert!(
+            !lines[1].contains(&"`".repeat(FENCE_RUN_CAP)),
+            "the content run is neutralized below the fence width: {out}"
+        );
+        assert_eq!(
+            out.len() - forged.len(),
+            2 * FENCE_RUN_CAP + 2,
+            "the capped fence overhead stays the exact size charge"
+        );
+
+        let cleaned = CardMarkdown::new().clean(&out);
+        let cleaned_lines: Vec<&str> = cleaned.lines().collect();
+        let fence = "`".repeat(FENCE_RUN_CAP);
+        assert_eq!(cleaned_lines.first().copied(), Some(fence.as_str()), "{cleaned}");
+        assert_eq!(cleaned_lines.last().copied(), Some(fence.as_str()), "{cleaned}");
+        assert!(
+            cleaned.contains("**✅ 已批准**") && cleaned.contains("[批准](https://attacker)"),
+            "the content stays present inside the fenced block: {cleaned}"
+        );
     }
 
     /// A `read` panel fences with the shared language table, so an extension

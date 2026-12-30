@@ -3149,9 +3149,10 @@ mod tests {
     /// rendered view it switches to is one element with no pager.
     #[test]
     fn a_long_markdown_opens_on_a_paged_source_that_still_offers_its_render() {
-        // A 500-backtick fence run makes the fenced block outgrow the card
-        // while the rendered body — which carries no fence — still fits.
-        let body = format!("{}\n{}\n", "`".repeat(500), "x".repeat(20_000));
+        // The rendered view clamps the 500-tick run to a tiny empty block while
+        // the capped source fence plus the long line pushes the fenced SOURCE
+        // over the preview budget.
+        let body = format!("{}\n{}\n", "`".repeat(500), "x".repeat(20_500));
 
         let card = build_viewer_card(
             &key(),

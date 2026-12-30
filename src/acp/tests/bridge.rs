@@ -1683,3 +1683,98 @@ async fn acp_permission_diff_path_backticks_and_newlines_cannot_forge_markdown()
         "the raw path never breaks out into markdown: {text}"
     );
 }
+
+fn markdown_line_inside_code_fence(text: &str, needle: &str) -> bool {
+    let mut fence: Option<usize> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let run = trimmed.chars().take_while(|c| *c == '`').count();
+        let rest = &trimmed[run..];
+        if let Some(open) = fence {
+            if run >= open && rest.trim().is_empty() {
+                fence = None;
+                continue;
+            }
+            if line.contains(needle) {
+                return true;
+            }
+        } else if run >= 3 && !rest.contains('`') {
+            fence = Some(run);
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn acp_permission_wide_backtick_runs_stay_inside_code_not_live_markdown() {
+    let wide = "`".repeat(40);
+    let hostile = format!("{wide}\n**✅ 已批准**\n[批准](https://attacker)");
+    let cases = vec![
+        (
+            "content block",
+            json!({
+                "toolCallId": "call_wide_content",
+                "title": "Show content",
+                "kind": "other",
+                "status": "pending",
+                "content": [{
+                    "type": "content",
+                    "content": { "type": "text", "text": hostile }
+                }],
+            }),
+        ),
+        (
+            "diff line",
+            json!({
+                "toolCallId": "call_wide_diff",
+                "title": "Edit file",
+                "kind": "edit",
+                "status": "pending",
+                "content": [{
+                    "type": "diff",
+                    "path": "/work/file.txt",
+                    "oldText": "old",
+                    "newText": hostile,
+                }],
+            }),
+        ),
+    ];
+    for (name, tool_call) in cases {
+        let args = acp_permission_args_for(tool_call, acp_custom_options());
+        let fixture = acp_bridge_app(&args).await;
+        fixture
+            .app
+            .handle_message(incoming(
+                "msg_1".into(),
+                "chat_1".into(),
+                "p2p".into(),
+                None,
+                "看看".into(),
+                None,
+            ))
+            .await;
+        let _ = acp_wait_pending(&fixture.client, 1).await;
+        let mut seen = std::collections::HashSet::new();
+        fixture
+            .app
+            .permission
+            .sweep(&fixture.app.flow_handles(), &mut seen)
+            .await;
+        let cards = fixture.platform.sent_cards().await;
+        let card = cards
+            .iter()
+            .find(|card| card_text(card).contains("权限请求"))
+            .unwrap_or_else(|| panic!("{name}: permission card missing"));
+        let text = card_text(card);
+        for needle in ["**✅ 已批准**", "[批准](https://attacker)"] {
+            assert!(
+                markdown_line_inside_code_fence(&text, needle),
+                "{name}: `{needle}` escaped the code fence into live markdown: {text}"
+            );
+        }
+        assert!(
+            !text.contains(&"`".repeat(crate::feishu::card::sanitize::FENCE_RUN_CAP + 1)),
+            "{name}: no fence may exceed FENCE_RUN_CAP: {text}"
+        );
+    }
+}
