@@ -3,6 +3,7 @@
 //! routed through the neutral Permission model.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -78,7 +79,7 @@ impl AcpHost {
                     .session_id
                     .as_deref()
                     .and_then(|session_id| self.sessions.session_info(session_id))
-                    .is_some_and(|info| crate::bridge::session::same_directory(&info.directory, directory))
+                    .is_some_and(|info| directories_match(&info.directory, directory))
             })
             .collect()
     }
@@ -301,8 +302,17 @@ impl AcpHost {
                         format!("run `{command}` in `{display}`"),
                     )
                     .await?;
+                    let (_, rechecked_roots) = self.resolve_session(params)?;
+                    let rechecked = rechecked_roots.resolve(raw_cwd).map_err(RpcError::failed)?;
+                    if rechecked.path != resolved.path || rechecked.in_root != resolved.in_root {
+                        return Err(RpcError::failed(format!(
+                            "terminal cwd `{display}` changed after confirmation"
+                        )));
+                    }
+                    rechecked.path
+                } else {
+                    resolved.path
                 }
-                resolved.path
             }
             None => roots.resolve(".").map_err(RpcError::failed)?.path,
         };
@@ -354,6 +364,16 @@ impl AcpHost {
             .await
             .map_err(RpcError::failed)
     }
+}
+
+fn directories_match(left: &str, right: &str) -> bool {
+    if crate::bridge::session::same_directory(left, right) {
+        return true;
+    }
+    let (left, right) = (Path::new(left), Path::new(right));
+    let left = std::fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+    let right = std::fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+    left == right
 }
 
 fn required_string<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> Result<&'a str, RpcError> {
