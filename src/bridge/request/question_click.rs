@@ -653,6 +653,7 @@ pub(super) async fn submit_question_click(
                 .unwrap_or_else(|| question_replay_card(click.inline)),
         );
     }
+    absorb_submit_edits(flow, click).await;
     // The claim does not pin the state: re-validate so a sweep
     // racing the claim cannot turn this into a blind reply.
     let Some(snapshot) = flow.question_snapshot(click.req_id).await else {
@@ -706,6 +707,48 @@ pub(super) async fn submit_question_click(
 /// timer ever auto-declines. The dismissal is persisted, so a later
 /// sweep or a restart does not push the card again until a reopen
 /// clears it.
+/// A bottom-submit click can carry typed text for the open question's input.
+/// Absorb it into the snapshot before replying, so a blank submit never
+/// silently discards an edit (or a cleared prefilled default) and falls back to
+/// the schema default.
+async fn absorb_submit_edits(flow: &RequestFlow, click: &QuestionClick<'_>) {
+    let inputs = draft_inputs(click.value);
+    let mut applied = false;
+    if !inputs.is_empty() {
+        flow.with_question_state(click.req_id, |state| {
+            for (index, text) in inputs {
+                if state
+                    .request()
+                    .questions
+                    .get(index)
+                    .is_some_and(crate::feishu::card::question::renders_typed_input)
+                {
+                    state.record_answer(index, text);
+                    applied = true;
+                }
+            }
+        })
+        .await;
+    }
+    if applied {
+        return;
+    }
+    if let Some(answer) = click.value.get("answer").and_then(|v| v.as_str()) {
+        flow.with_question_state(click.req_id, |state| {
+            if let Some(index) = state.open()
+                && state
+                    .request()
+                    .questions
+                    .get(index)
+                    .is_some_and(crate::feishu::card::question::renders_typed_input)
+            {
+                state.record_answer(index, answer);
+            }
+        })
+        .await;
+    }
+}
+
 pub(super) async fn defer_question_click(
     flow: &RequestFlow,
     handles: &FlowHandles,

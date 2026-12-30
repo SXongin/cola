@@ -1436,13 +1436,17 @@ pub fn build_url_elicitation_card(
     let Some(url) = req.url.as_deref() else {
         return serde_json::json!({});
     };
-    let mut md = CardMarkdown::new();
     let mut elements = Vec::new();
     if !req.title.is_empty() {
         let title = clip::clip(&req.title).cut(SurfaceBudget::chars(URL_ELICITATION_TEXT_MAX_CHARS));
+        let title = title
+            .split('\n')
+            .map(|line| format!("**{}**", super::sanitize::markdown_literal(line)))
+            .collect::<Vec<_>>()
+            .join("\n");
         elements.push(json!({
             "tag": "markdown",
-            "content": md.clean(&format!("**{title}**")),
+            "content": title,
         }));
     }
     let host =
@@ -1511,18 +1515,18 @@ pub fn url_elicitation_summary(req: &crate::backend::types::QuestionRequest) -> 
     let title = clip::clip(&req.title).cut(SurfaceBudget::chars(URL_ELICITATION_TEXT_MAX_CHARS));
     let mut text = String::new();
     if !title.is_empty() {
-        text.push_str(&title);
+        text.push_str(&super::sanitize::markdown_literal(&title));
     }
     if let Some(host) = host {
         if !text.is_empty() {
             text.push_str(" · ");
         }
-        text.push_str(&host);
+        text.push_str(&super::sanitize::markdown_literal(&host));
     }
     if text.is_empty() && req.url.is_some() {
         text.push_str("外部链接请求");
     }
-    CardMarkdown::new().clean(&text)
+    text
 }
 
 /// Build the interactive question card (JSON 2.0): a header plus the question
@@ -4517,6 +4521,27 @@ mod tests {
             !accepted_json.contains(&"a".repeat(URL_ELICITATION_URL_MAX_CHARS + 1)),
             "oversized URL must be clipped, not linked whole"
         );
+    }
+
+    /// Agent-controlled message/title text cannot inject a clickable link
+    /// before consent either: the consent card renders it as literal Markdown.
+    #[test]
+    fn url_elicitation_card_escapes_malicious_message_links() {
+        let req = crate::backend::types::QuestionRequest {
+            id: "elic_msg".into(),
+            session_id: "ses_1".into(),
+            title: "[点我](https://evil.test)".into(),
+            url: Some("https://good.test/connect".into()),
+            ..Default::default()
+        };
+        let card = build_url_elicitation_card(&req, "/work");
+        let json = serde_json::to_string(&card).expect("card JSON");
+        assert!(
+            !json.contains("](https://evil.test)"),
+            "message link injected: {json}"
+        );
+        let text = card_text(&card);
+        assert!(text.contains("点我"), "the literal message still renders: {text}");
     }
 
     /// An explicit default port in a URL's authority stays visible in the

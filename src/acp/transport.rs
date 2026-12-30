@@ -141,35 +141,69 @@ pub(crate) struct RequestArrival {
     pub(crate) origin_session: Option<String>,
 }
 
-/// One outgoing request's initiating-Session attribution, generation-tokened
-/// so an old generation's dropping request can never clear a newer request
-/// that reused the same numeric id.
+/// One outgoing request's initiating-Session attribution, token-scoped across
+/// every process generation sharing the registry.
 #[derive(Debug, Clone)]
-pub(crate) struct RequestOriginEntry {
-    pub(crate) session_id: String,
-    pub(crate) token: u64,
+struct RequestOriginEntry {
+    session_id: String,
+    token: u64,
 }
 
-/// Shared map of outgoing client-request id → initiating neutral Session.
-pub(crate) type RequestOrigins = Arc<Mutex<HashMap<String, RequestOriginEntry>>>;
+/// Shared map of outgoing client-request id → initiating neutral Session plus
+/// the token allocator. The allocator lives here, not on one process, so a
+/// respawn that restarts request ids at 1 can never reuse an older token.
+#[derive(Default)]
+pub(crate) struct OriginRegistry {
+    entries: Mutex<HashMap<String, RequestOriginEntry>>,
+    next_token: AtomicU64,
+}
+
+impl OriginRegistry {
+    /// Attribute one outgoing request id to its initiating Session and return
+    /// the guard that clears it when that request handle goes away.
+    pub(crate) fn register(self: &Arc<Self>, request_id: u64, session_id: String) -> RequestOrigin {
+        let token = self.next_token.fetch_add(1, Ordering::SeqCst) + 1;
+        self.entries
+            .lock()
+            .expect("acp request origins")
+            .insert(request_id.to_string(), RequestOriginEntry { session_id, token });
+        RequestOrigin {
+            origins: Arc::clone(self),
+            id: request_id.to_string(),
+            token,
+        }
+    }
+
+    pub(crate) fn lookup(&self, request_id: &str) -> Option<String> {
+        self.entries
+            .lock()
+            .expect("acp request origins")
+            .get(request_id)
+            .map(|entry| entry.session_id.clone())
+    }
+}
+
+/// Shared originating-Session registry for one ACP Agent Client across process
+/// generations.
+pub(crate) type RequestOrigins = Arc<OriginRegistry>;
 
 /// Registration of one outgoing request id to its initiating neutral Session;
 /// dropped when the request handle is gone, only if this exact registration
 /// still owns the id.
 pub(crate) struct RequestOrigin {
-    pub(crate) origins: RequestOrigins,
-    pub(crate) id: String,
-    pub(crate) token: u64,
+    origins: RequestOrigins,
+    id: String,
+    token: u64,
 }
 
 impl Drop for RequestOrigin {
     fn drop(&mut self) {
-        if let Ok(mut origins) = self.origins.lock()
-            && origins
-                .get(&self.id)
-                .is_some_and(|entry| entry.token == self.token)
+        let mut entries = self.origins.entries.lock().expect("acp request origins");
+        if entries
+            .get(&self.id)
+            .is_some_and(|entry| entry.token == self.token)
         {
-            origins.remove(&self.id);
+            entries.remove(&self.id);
         }
     }
 }
@@ -197,7 +231,6 @@ struct ProcessShared {
     closed: AtomicBool,
     closed_notify: tokio::sync::Notify,
     next_id: AtomicU64,
-    next_origin_token: AtomicU64,
     outgoing: mpsc::Sender<OutgoingFrame>,
     /// Permission-request response tasks currently in flight, keyed by wire
     /// session id. A session control frame waits for the count to reach zero so
@@ -411,7 +444,6 @@ impl AcpProcess {
             closed: AtomicBool::new(false),
             closed_notify: tokio::sync::Notify::new(),
             next_id: AtomicU64::new(1),
-            next_origin_token: AtomicU64::new(1),
             outgoing,
             inbound_permissions: Mutex::new(HashMap::new()),
             inbound_permissions_notify: tokio::sync::Notify::new(),
@@ -514,18 +546,7 @@ impl AcpProcess {
         timeout: Duration,
     ) -> Result<AcpRequest> {
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
-        let request_origin = origin.map(|(origins, session_id)| {
-            let token = self.shared.next_origin_token.fetch_add(1, Ordering::SeqCst);
-            origins
-                .lock()
-                .expect("acp request origins")
-                .insert(id.to_string(), RequestOriginEntry { session_id, token });
-            RequestOrigin {
-                origins,
-                id: id.to_string(),
-                token,
-            }
-        });
+        let request_origin = origin.map(|(origins, session_id)| origins.register(id, session_id));
         let (reply, response) = oneshot::channel();
         {
             let mut pending = self.shared.pending.lock().expect("acp pending requests");
