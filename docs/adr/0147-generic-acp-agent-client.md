@@ -370,9 +370,12 @@ Permission card and Backend permission seams:
   that Session with the cancelled outcome.
 - Process death drops pending requests and any later reply fails clearly as
   unanswerable instead of succeeding; a respawn starts a fresh generation with
-  no pending requests. `PendingRequestRecovery::Reattach` is implemented by
-  reattaching the Session on `recover_pending_requests`, so recovery follows
-  the connection-scoped contract and never invents a replay ACP did not send.
+  no pending requests. Request ids carry a random per-connection nonce plus the
+  generation, so a restarted cola process never re-adopts a persisted card as
+  its own; a current-generation already-resolved id remains a benign
+  `NotFound`. `PendingRequestRecovery::Reattach` is implemented by reattaching
+  the Session on `recover_pending_requests`, so recovery follows the
+  connection-scoped contract and never invents a replay ACP did not send.
 - Fake-agent wire, Backend, bridge-card and autoaccept tests cover every option
   kind, custom labels, selected/cancelled replies, process death, stale clicks,
   `/autoaccept` staying limited to ordinary allow-once requests, and the

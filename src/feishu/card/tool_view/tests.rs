@@ -352,12 +352,13 @@ fn neutral_permission_context_renders_through_the_tool_call_view() {
             always: vec![],
             options: crate::backend::types::default_permission_options(true),
             decision: Default::default(),
-            tool: Some(PermissionToolContext {
+            tool: Some(Box::new(PermissionToolContext {
                 kind,
                 detail,
                 title: Some("Agent title".to_string()),
                 locations,
-            }),
+                blocks: Vec::new(),
+            })),
         };
         let body = describe_permission(&request);
         let view = permission_view_for_tool(kind, &request.tool.as_ref().expect("context").detail);
@@ -367,5 +368,91 @@ fn neutral_permission_context_renders_through_the_tool_call_view() {
         );
         assert!(body.contains("Agent title"), "the title renders: {body}");
         assert!(body.contains(expected), "the detail value renders: {body}");
+    }
+}
+
+/// Agent-supplied context fields are single-line sanitized and clipped per
+/// field in the permission body, even without the card summary/companion.
+#[test]
+fn permission_context_fields_are_hygienic_and_per_field_clipped() {
+    use crate::backend::types::{PermissionRequest, PermissionToolContext};
+    use crate::backend::{ToolDetail, ToolKind, ToolLocation};
+
+    let long_title = format!("line1\nline2 `tick` {}", "x".repeat(3_200));
+    let request = PermissionRequest {
+        request_id: "per_hygiene".to_string(),
+        session_id: Some("ses_1".to_string()),
+        permission: None,
+        patterns: vec![],
+        metadata: None,
+        always: vec![],
+        options: crate::backend::types::default_permission_options(true),
+        decision: Default::default(),
+        tool: Some(Box::new(PermissionToolContext {
+            kind: ToolKind::Other,
+            detail: ToolDetail::Opaque,
+            title: Some(long_title),
+            locations: vec![ToolLocation {
+                path: "/work/a`b\nc.rs".to_string(),
+                line: Some(2),
+            }],
+            blocks: Vec::new(),
+        })),
+    };
+    let body = describe_permission(&request);
+    assert!(body.contains("**标题**: `line1 line2 'tick' xxx"), "{body}");
+    assert!(body.contains('…'), "the per-field value is clipped: {body}");
+    assert!(body.contains("- `/work/a'b c.rs:2`"), "{body}");
+    assert!(!body.contains("`tick`"), "{body}");
+}
+
+/// The permission view is derived from the same `ToolView::of` classification
+/// as the Tool Panel, so edge pairs cannot diverge by arm precedence.
+#[test]
+fn permission_view_matches_tool_view_on_disagreeing_pairs() {
+    use super::permission_view_for_tool;
+    use crate::backend::{ToolDetail, ToolKind};
+
+    let cases = vec![
+        ((ToolKind::Edit, ToolDetail::Opaque), None, "🔐", "执行操作"),
+        ((ToolKind::Delete, ToolDetail::Opaque), None, "🔐", "执行操作"),
+        ((ToolKind::Move, ToolDetail::Opaque), None, "🔐", "执行操作"),
+        (
+            (ToolKind::Edit, ToolDetail::FileEdits(vec![])),
+            None,
+            "🔐",
+            "执行操作",
+        ),
+        (
+            (ToolKind::Read, ToolDetail::Plan),
+            Some(ToolFamily::Plan),
+            "📋",
+            "更新计划",
+        ),
+        (
+            (
+                ToolKind::Edit,
+                ToolDetail::Read {
+                    path: None,
+                    preview: None,
+                    directory: false,
+                    image: true,
+                },
+            ),
+            Some(ToolFamily::ImageRead),
+            "🖼️",
+            "查看图片",
+        ),
+    ];
+    for ((kind, detail), expected_family, expected_icon, expected_label) in cases {
+        let view = permission_view_for_tool(kind, &detail);
+        let tool_family = ToolView::of(&panel(kind, detail.clone())).family();
+        let derived_family = (tool_family != ToolFamily::Vendor).then_some(tool_family);
+        assert_eq!(
+            view.family, derived_family,
+            "({kind:?}, {detail:?}) must follow ToolView::of"
+        );
+        assert_eq!(view.family, expected_family, "({kind:?}, {detail:?})");
+        assert_eq!((view.icon, view.label), (expected_icon, expected_label));
     }
 }

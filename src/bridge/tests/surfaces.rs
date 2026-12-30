@@ -2942,3 +2942,78 @@ async fn a_stalled_parent_walk_never_holds_the_sweep_card_lock() {
         platform.calls.lock().await
     );
 }
+
+/// ACP's permission request ids are connection-scoped: a fresh connection's
+/// request must never re-adopt a persisted card from an older connection even
+/// when its options and Session match. The bridge surfaces a fresh card and
+/// leaves the old card untouched instead of aliasing the two.
+#[tokio::test]
+async fn restart_does_not_readopt_a_persisted_acp_card_for_a_new_connection_id() {
+    let _wd = test_work_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("sessions.json");
+    let old_id = "acp-permission-oldnonce-1-1";
+    let new_id = "acp-permission-newnonce-1-1";
+    seed_stale_surface(&session_file, old_id, false, "om_old");
+
+    let (app, platform, backend) = restart_app(&session_file, |backend| {
+        backend.pending_request_recovery = crate::backend::PendingRequestRecovery::Reattach;
+        backend.ask_permission(perm_request(new_id, "ses_1", "ls -la"));
+    })
+    .await;
+    seed_session(&app, "ses_1", "/work").await;
+
+    sweep(&app.permission, &app).await;
+
+    let posted = posted_cards(&platform).await;
+    assert_eq!(
+        posted.len(),
+        1,
+        "the new connection's request surfaces a fresh standalone card"
+    );
+    assert!(
+        card_text(&posted[0]).contains("ls -la"),
+        "the new card describes the new request: {}",
+        card_text(&posted[0])
+    );
+    assert!(
+        last_update_of(&platform, "om_old").await.is_none(),
+        "the older connection's persisted card is never re-adopted or repainted for the new id"
+    );
+    assert_eq!(
+        backend.permissions.lock().await[0].request_id,
+        new_id,
+        "the new connection id is not re-keyed to the persisted card id"
+    );
+    let raw = persisted(&session_file).expect("the new surface is persisted");
+    assert!(raw.contains(new_id), "{raw}");
+
+    // The old card still carries the OLD request id and matches the new
+    // request's option list; clicking it must fail rather than answer the new
+    // connection's request.
+    let digest = crate::backend::types::permission_options_digest(
+        &crate::backend::types::default_permission_options(true),
+    );
+    let old_click = serde_json::json!({
+        "action": "perm",
+        "reply": "once",
+        "session_id": "ses_1",
+        "directory": "/work",
+        "request_id": old_id,
+        "perm_label": "✅ 已允许一次",
+        "perm_color": "green",
+        "option_kind": "allow_once",
+        "option_index": 0,
+        "option_id": "once",
+        "options_digest": digest,
+    });
+    let result = app
+        .host_action(old_click)
+        .await
+        .expect("the old card click returns a result");
+    assert_eq!(result.toast.as_deref(), Some("无法读取选项，请重试"));
+    assert!(
+        backend.reply_permission_calls.lock().await.is_empty(),
+        "the old connection card never answers the new request"
+    );
+}
