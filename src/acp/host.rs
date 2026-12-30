@@ -472,8 +472,17 @@ fn parse_env(value: Option<&Value>) -> Result<Vec<(String, String)>, RpcError> {
                 Ok((name, value))
             })
             .collect(),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(name, value)| {
+                value
+                    .as_str()
+                    .map(|value| (name.clone(), value.to_string()))
+                    .ok_or_else(|| RpcError::invalid_params("`env` values must be strings"))
+            })
+            .collect(),
         Some(_) => Err(RpcError::invalid_params(
-            "`env` must be an array of name/value objects",
+            "`env` must be an object of string values or an array of name/value objects",
         )),
     }
 }

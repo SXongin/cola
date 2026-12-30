@@ -675,17 +675,50 @@ async fn terminal_create_spawns_without_shell_and_returns_output() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn terminal_create_applies_env_and_defaults_cwd_to_session_root() {
+async fn terminal_create_applies_object_shaped_env() {
     let fake = FakeAcpAgent::new();
     let project = fake.dir().join("project");
     std::fs::create_dir_all(&project).expect("project dir");
-    let canonical = std::fs::canonicalize(&project).expect("canonical project");
     let args = script_args(&[
         (
             "terminal/create",
             session_params(json!({
                 "command": "sh",
-                "args": ["-c", "printf '%s|%s' \"$FOO\" \"$PWD\""],
+                "args": ["-c", "printf '%s' \"$FOO\""],
+                "cwd": project.to_string_lossy(),
+                "env": { "FOO": "bar" },
+            })),
+        ),
+        (
+            "terminal/wait_for_exit",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+        (
+            "terminal/output",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+    ]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_env_object").await;
+    let responses = fake.wait_for_client_responses(3).await;
+    let output = responses[2]["result"]["output"].as_str().unwrap_or_default();
+    assert_eq!(output, "bar");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_create_applies_array_shaped_env() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let args = script_args(&[
+        (
+            "terminal/create",
+            session_params(json!({
+                "command": "sh",
+                "args": ["-c", "printf '%s' \"$FOO\""],
+                "cwd": project.to_string_lossy(),
                 "env": [{ "name": "FOO", "value": "bar" }],
             })),
         ),
@@ -700,10 +733,42 @@ async fn terminal_create_applies_env_and_defaults_cwd_to_session_root() {
     ]);
     let client = AcpClient::new(config_with_args(&fake, &args));
     let session = create_session(&client, &project.to_string_lossy()).await;
-    trigger(&client, &session, "msg_trigger_env").await;
+    trigger(&client, &session, "msg_trigger_env_array").await;
     let responses = fake.wait_for_client_responses(3).await;
     let output = responses[2]["result"]["output"].as_str().unwrap_or_default();
-    assert_eq!(output, format!("bar|{}", canonical.display()));
+    assert_eq!(output, "bar");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn terminal_create_defaults_cwd_to_session_root() {
+    let fake = FakeAcpAgent::new();
+    let project = fake.dir().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let canonical = std::fs::canonicalize(&project).expect("canonical project");
+    let args = script_args(&[
+        (
+            "terminal/create",
+            session_params(json!({
+                "command": "sh",
+                "args": ["-c", "printf '%s' \"$PWD\""],
+            })),
+        ),
+        (
+            "terminal/wait_for_exit",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+        (
+            "terminal/output",
+            session_params(json!({ "terminalId": "{{last.terminalId}}" })),
+        ),
+    ]);
+    let client = AcpClient::new(config_with_args(&fake, &args));
+    let session = create_session(&client, &project.to_string_lossy()).await;
+    trigger(&client, &session, "msg_trigger_cwd").await;
+    let responses = fake.wait_for_client_responses(3).await;
+    let output = responses[2]["result"]["output"].as_str().unwrap_or_default();
+    assert_eq!(output, canonical.display().to_string());
 }
 
 #[cfg(unix)]
