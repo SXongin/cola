@@ -1288,6 +1288,53 @@ fn explicit_link(uri: &str) -> String {
     link
 }
 
+/// Escape agent-controlled text so card Markdown displays every character
+/// literally and can never form a link, code span, emphasis or tag.
+pub(crate) fn markdown_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str(AMPERSAND_ESCAPE),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            '\\' => out.push_str("&#92;"),
+            '`' => out.push_str("&#96;"),
+            '|' => out.push_str("&#124;"),
+            '*' => out.push_str(ASTERISK_ESCAPE),
+            '_' => out.push_str(UNDERSCORE_ESCAPE),
+            '~' => out.push_str("&#126;"),
+            '<' => out.push_str("&#60;"),
+            '>' => out.push_str("&#62;"),
+            '(' => out.push_str("&#40;"),
+            ')' => out.push_str("&#41;"),
+            c if c.is_control() => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// One safe explicit markdown link: the visible `label` is [`markdown_literal`]
+/// escaped and the destination goes through [`push_destination`], which
+/// percent-encodes characters an explicit link destination cannot carry. Used
+/// where a URL comes from an agent and must stay a single link with its exact
+/// destination.
+pub(crate) fn markdown_link(label: &str, destination: &str) -> String {
+    let mut link = String::with_capacity(label.len() + destination.len() + 8);
+    link.push('[');
+    link.push_str(&markdown_literal(label));
+    link.push_str("](");
+    for c in destination.chars() {
+        if matches!(c, '[' | ']' | '(' | ')' | '\\' | '`' | '<' | '>' | '|') || !is_uri_char(c) {
+            push_percent_encoded(&mut link, c);
+        } else {
+            link.push(c);
+        }
+    }
+    link.push(')');
+    link
+}
+
 /// Append `uri` as a markdown link destination that resolves to the authored
 /// target: a character the URI grammar carries is emitted verbatim, an
 /// unbalanced parenthesis is backslash-escaped (CommonMark's own destination

@@ -897,6 +897,7 @@ impl WireQuestion {
                     required: false,
                     url: None,
                     default_value: None,
+                    accept_blank_submit: false,
                     secret: false,
                 })
                 .collect(),

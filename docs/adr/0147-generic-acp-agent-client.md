@@ -154,7 +154,7 @@ carries a fact the model lacked.**
   ledger facts.
 - **Elicitation.** Form mode maps to an ordinary **Question** on the owning
   Session; URL mode renders a consent card naming the full host and URL, and on
-  accept returns `accept` and opens the link; `elicitation/complete` clears it.
+  accept returns `accept` and the completion card exposes the link; `elicitation/complete` clears it.
   A session-scoped request routes to the Chat that owns the Session; a
   request-scoped one with no Session routes to the Chat that initiated the
   operation, else the Host's main conversation.

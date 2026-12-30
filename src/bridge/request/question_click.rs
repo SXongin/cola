@@ -994,6 +994,12 @@ pub(super) async fn url_elicitation_click(
     {
         return Some(result);
     }
+    let Some(req) = flow.question_request(click.req_id).await else {
+        return Some(flow.missing_question_result(click.directory, click.inline).await);
+    };
+    if !req.is_url() {
+        return None;
+    }
     if !flow.try_mark_answered(&handles.requests, click.req_id).await {
         return Some(
             flow.answered_result(click.req_id)
@@ -1001,14 +1007,11 @@ pub(super) async fn url_elicitation_click(
                 .unwrap_or_else(|| url_elicitation_fallback(click.inline)),
         );
     }
-    let Some(req) = flow.question_request(click.req_id).await else {
+    if !flow.question_state_live(click.req_id).await {
         return Some(
             flow.missing_after_claim(&handles.requests, click.req_id, click.directory, click.inline)
                 .await,
         );
-    };
-    if !req.is_url() {
-        return Some(url_elicitation_fallback(click.inline));
     }
     let url = req.url.clone().unwrap_or_default();
     let reservation = Turn::reserve_interaction_cut(
@@ -1112,16 +1115,14 @@ async fn finish_url_elicitation_click(
         Residue::PerBlock(&|_| receipt.clone()),
     )
     .await;
-    let (title, template, body) = match click.reply {
-        "accept" => (
-            "✅ 已接受",
-            "green",
-            format!("已接受并打开外部链接请求：\n\n[{url}]({url})"),
-        ),
-        "decline" => ("🚫 已拒绝", "red", "已拒绝该外部链接请求。".to_string()),
-        _ => ("🚫 已取消", "grey", "已取消该外部链接请求。".to_string()),
+    let mut r = match click.reply {
+        "accept" => CardActionResult {
+            card: Some(crate::feishu::card::question::build_url_elicitation_accepted_card(url)),
+            toast: None,
+        },
+        "decline" => result_card("🚫 已拒绝", "red", "已拒绝该外部链接请求。"),
+        _ => result_card("🚫 已取消", "grey", "已取消该外部链接请求。"),
     };
-    let mut r = result_card(title, template, &body);
     r.toast = Some(match click.reply {
         "accept" => "已接受".to_string(),
         "decline" => "已拒绝".to_string(),

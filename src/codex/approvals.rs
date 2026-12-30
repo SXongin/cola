@@ -1793,6 +1793,7 @@ fn question_from_tool_input(input: &ToolInput) -> std::result::Result<QuestionRe
                 required: false,
                 url: None,
                 default_value: None,
+                accept_blank_submit: false,
                 secret: false,
             }
         })

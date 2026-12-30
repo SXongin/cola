@@ -14,8 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -43,13 +43,15 @@ use super::error::{ACP_PROTOCOL_VERSION, AcpError, Result};
 use super::host::{AcpHost, connection_nonce};
 use super::listed::{SESSION_LIST_PAGE_CAP, WireListedSession, WireListedSessions};
 use super::request::{
-    RpcFailure, finish_cancellation_window_after_control, request_classified,
-    request_classified_after_permissions,
+    RpcFailure, finish_cancellation_window_after_control, request_classified_after_permissions_with_origin,
+    request_classified_with_origin,
 };
 use super::session::{
     AcpSessionStore, CancelState, ListedAcpSession, PromptTimeoutOutcome, abandoned_session_error,
 };
-use super::transport::{AcpProcess, AcpRequest, DEFAULT_REQUEST_TIMEOUT, NotificationHandler, WaitStep};
+use super::transport::{
+    AcpProcess, AcpRequest, DEFAULT_REQUEST_TIMEOUT, NotificationHandler, RequestOrigins, WaitStep,
+};
 
 /// How long `initialize` may take before the spawned agent is called wedged.
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -169,7 +171,7 @@ pub(crate) struct AcpClient {
     pub(super) sessions: Arc<AcpSessionStore>,
     session_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     authored: Arc<crate::codex::Authorship>,
-    request_origins: Arc<StdMutex<HashMap<String, String>>>,
+    request_origins: RequestOrigins,
     timeouts: AcpTimeouts,
     next_generation: AtomicU64,
     connection_nonce: String,
@@ -210,7 +212,7 @@ impl AcpClient {
             sessions,
             session_locks: std::sync::Mutex::new(HashMap::new()),
             authored,
-            request_origins: Arc::new(StdMutex::new(HashMap::new())),
+            request_origins: Default::default(),
             timeouts: AcpTimeouts::default(),
             next_generation: AtomicU64::new(0),
             connection_nonce: connection_nonce(),
@@ -532,14 +534,26 @@ impl AcpClient {
         let restore_params = json!({ "sessionId": wire_id, "cwd": cwd, "mcpServers": [] });
         if surfaces.resume {
             process
-                .request_with_timeout("session/resume", restore_params, self.timeouts.request)
+                .request_with_timeout_with_origin(
+                    "session/resume",
+                    restore_params,
+                    self.timeouts.request,
+                    Arc::clone(&self.request_origins),
+                    session_id,
+                )
                 .await
                 .map_err(|error| lost_restore_error(session_id, format!("session/resume failed: {error}")))?;
             self.sessions.bind_resumed(session_id, generation);
         } else {
             self.sessions.begin_load(session_id, generation);
             if let Err(error) = process
-                .request_with_timeout("session/load", restore_params, self.timeouts.request)
+                .request_with_timeout_with_origin(
+                    "session/load",
+                    restore_params,
+                    self.timeouts.request,
+                    Arc::clone(&self.request_origins),
+                    session_id,
+                )
                 .await
             {
                 self.sessions.fail_load(session_id, generation);
@@ -736,6 +750,7 @@ async fn close_idle_session_owned(
     session_lock: Arc<tokio::sync::Mutex<()>>,
     session_id: String,
     timeouts: AcpTimeouts,
+    request_origins: RequestOrigins,
 ) -> BridgeResult<bool> {
     let _operation = session_lock.lock().await;
     let (process, host, generation, wire_session_id) = {
@@ -763,11 +778,13 @@ async fn close_idle_session_owned(
     let outcome: BridgeResult<()> = async {
         host.cancel_session_permissions(&session_id).await?;
         host.cancel_session_elicitations(&session_id).await?;
-        match request_classified_after_permissions(
+        match request_classified_after_permissions_with_origin(
             &process,
             "session/close",
             json!({ "sessionId": &wire_session_id }),
             &wire_session_id,
+            Arc::clone(&request_origins),
+            &session_id,
             timeouts.request,
         )
         .await
@@ -1436,10 +1453,12 @@ impl Backend for AcpClient {
             ));
         }
         let (wire_session_id, _cwd) = self.sessions.require_identity(session_id)?;
-        let result = match request_classified(
+        let result = match request_classified_with_origin(
             &process,
             "session/set_title",
             json!({ "sessionId": wire_session_id, "title": title }),
+            Arc::clone(&self.request_origins),
+            session_id,
             self.timeouts.request,
         )
         .await
@@ -1465,10 +1484,12 @@ impl Backend for AcpClient {
             ));
         }
         let removed = self.sessions.prepare_remove(session_id)?;
-        match request_classified(
+        match request_classified_with_origin(
             &process,
             "session/delete",
             json!({ "sessionId": wire_session_id }),
+            Arc::clone(&self.request_origins),
+            session_id,
             self.timeouts.request,
         )
         .await
@@ -1505,6 +1526,7 @@ impl Backend for AcpClient {
             self.session_lock(session_id),
             session_id.to_string(),
             self.timeouts,
+            Arc::clone(&self.request_origins),
         ));
         task.await.map_err(|error| BridgeError::Client {
             client: "acp",

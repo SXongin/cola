@@ -140,9 +140,9 @@ fn parse_url_mode(object: &Map<String, Value>) -> Result<ElicitationKind, RpcErr
         .get("url")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("URL elicitation requires a string `url`"))?;
-    let url = url::Url::parse(raw_url)
+    let parsed = url::Url::parse(raw_url)
         .map_err(|error| invalid(format!("URL elicitation `url` is invalid: {error}")))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
         return Err(invalid(
             "URL elicitation `url` must be an absolute http(s) URL with a host",
         ));
@@ -155,8 +155,34 @@ fn parse_url_mode(object: &Map<String, Value>) -> Result<ElicitationKind, RpcErr
         .to_string();
     Ok(ElicitationKind::Url {
         elicitation_id,
-        url: raw_url.to_string(),
+        url: normalized_url(&parsed, raw_url),
     })
+}
+
+/// Store the URL parser's normalized form so control characters, whitespace or
+/// injection bytes never reach the card, while preserving an explicit default
+/// port the serializer would otherwise drop.
+fn normalized_url(parsed: &url::Url, raw_url: &str) -> String {
+    let normalized = parsed.as_str();
+    let default_port = parsed.port_or_known_default();
+    let explicit = crate::backend::parsing::explicit_url_port(raw_url);
+    if parsed.port().is_none()
+        && let Some(port) = explicit
+        && Some(port) == default_port
+        && let Some(scheme_end) = normalized.find("://")
+    {
+        let authority_start = scheme_end + 3;
+        let authority_end = normalized[authority_start..]
+            .find(['/', '?', '#'])
+            .map(|index| authority_start + index)
+            .unwrap_or(normalized.len());
+        return format!(
+            "{}:{port}{}",
+            &normalized[..authority_end],
+            &normalized[authority_end..]
+        );
+    }
+    normalized.to_string()
 }
 
 fn parse_form_schema(schema: Option<&Value>) -> Result<FormSchema, RpcError> {
@@ -294,6 +320,7 @@ fn parse_field(name: &str, raw: &Map<String, Value>, required: bool) -> Result<F
         required,
         url: None,
         default_value,
+        accept_blank_submit: true,
         secret,
     };
     Ok(FormField { info, constraint })
@@ -495,9 +522,6 @@ fn validate_field_value(field: &FormField, value: &FormValue) -> Result<Value, S
             let FormValue::Text(text) = value else {
                 return Err("expected a string".to_string());
             };
-            if field.info.required && text.is_empty() && min_length.is_none() {
-                return Err("required string must not be empty".to_string());
-            }
             if let Some(values) = values
                 && !values.contains(text)
             {

@@ -471,20 +471,6 @@ fn main() {
             continue;
         };
         let line_session = string_field(line, "sessionId").unwrap_or_default();
-        for (expected, template) in &notifications_on_method {
-            if expected == &method
-                && !send_client_notification(
-                    &mut stdout,
-                    trace.as_deref(),
-                    template,
-                    &line_session,
-                    Some(id),
-                    None,
-                )
-            {
-                return;
-            }
-        }
         if method == client_request_trigger
             && !client_requests.is_empty()
             && client_request_next.is_none()
@@ -528,6 +514,20 @@ fn main() {
                 ) {
                     return;
                 }
+            }
+        }
+        for (expected, template) in &notifications_on_method {
+            if expected == &method
+                && !send_client_notification(
+                    &mut stdout,
+                    trace.as_deref(),
+                    template,
+                    &line_session,
+                    Some(id),
+                    None,
+                )
+            {
+                return;
             }
         }
         if let Some(lines) = non_object_lines {

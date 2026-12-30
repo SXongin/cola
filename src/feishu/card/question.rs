@@ -774,23 +774,8 @@ fn question_elements_with(
             }
         }
 
-        // Submit appears only when something is picked while questions remain
-        // open ("跳过剩余"). A multi-select question is finalized by its own
-        // 确定该题 button, so there is no separate bottom submit for it.
-        let answered_count = done.iter().filter(|d| **d).count();
-        if answered_count > 0 && answered_count < questions.len() {
-            form.push(json!({
-                "tag": "button",
-                "text": { "tag": "plain_text", "content": "✅ 提交（跳过剩余）" },
-                "type": "primary",
-                "value": {
-                    "action": "question",
-                    "reply": "submit",
-                    "request_id": request_id,
-                    "session_id": session_id,
-                    "directory": directory,
-                },
-            }));
+        if let Some(submit) = question_submit_button(questions, done, request_id, session_id, directory) {
+            form.push(submit);
         }
         form.push(question_reject_button(
             decline_label,
@@ -1171,6 +1156,45 @@ fn switch_button_with_label(
     button
 }
 
+/// The bottom submit control: "跳过剩余" once some answer is finalized while
+/// fields remain open, or a blank "提交" on a form with no required field so
+/// defaults/omitted optionals can be accepted.
+fn question_submit_button(
+    questions: &[crate::backend::types::QuestionInfo],
+    done: &[bool],
+    request_id: &str,
+    session_id: &str,
+    directory: &str,
+) -> Option<serde_json::Value> {
+    let answered = done.iter().filter(|d| **d).count();
+    let skip_answered = answered > 0 && answered < questions.len();
+    let accept_without_required = answered == 0
+        && !questions.is_empty()
+        && questions
+            .iter()
+            .all(|question| !question.required && question.accept_blank_submit);
+    if !skip_answered && !accept_without_required {
+        return None;
+    }
+    let label = if accept_without_required {
+        "✅ 提交"
+    } else {
+        "✅ 提交（跳过剩余）"
+    };
+    Some(json!({
+        "tag": "button",
+        "text": { "tag": "plain_text", "content": label },
+        "type": "primary",
+        "value": {
+            "action": "question",
+            "reply": "submit",
+            "request_id": request_id,
+            "session_id": session_id,
+            "directory": directory,
+        },
+    }))
+}
+
 /// The reject control every question block carries. One builder, so the
 /// uncollectable block and an ordinary question cannot drift.
 fn question_reject_button(
@@ -1377,6 +1401,11 @@ fn custom_answer_label(raw: &str) -> String {
 
 /// The header of a URL-mode ACP elicitation consent card (ADR-0147).
 pub(crate) const URL_ELICITATION_HEADER: &str = "🔗 外部链接确认";
+/// Card-size budgets for agent-controlled URL elicitation text: a 25 KB
+/// message/URL must never push the card past Feishu's JSON limit.
+const URL_ELICITATION_TEXT_MAX_CHARS: usize = 1_000;
+const URL_ELICITATION_URL_MAX_CHARS: usize = 2_000;
+const URL_ELICITATION_HOST_MAX_CHARS: usize = 300;
 
 /// The full target host of a URL elicitation: host plus any explicit port, so
 /// the user sees exactly where the link points before consenting.
@@ -1387,7 +1416,10 @@ pub(crate) fn url_elicitation_host(url: &str) -> String {
     let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
         return String::new();
     };
-    match parsed.port() {
+    let port = parsed
+        .port()
+        .or_else(|| crate::backend::parsing::explicit_url_port(url));
+    match port {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
     }
@@ -1395,7 +1427,8 @@ pub(crate) fn url_elicitation_host(url: &str) -> String {
 
 /// Build the URL-mode ACP elicitation consent card: the agent's message, the
 /// full target host and full URL, and explicit accept / decline / cancel
-/// controls. Rendering is pure — cola never prefetches or opens the URL.
+/// controls. Rendering is pure — cola never prefetches or opens the URL, and
+/// never renders raw agent URL bytes as clickable Markdown before consent.
 pub fn build_url_elicitation_card(
     req: &crate::backend::types::QuestionRequest,
     directory: &str,
@@ -1406,22 +1439,27 @@ pub fn build_url_elicitation_card(
     let mut md = CardMarkdown::new();
     let mut elements = Vec::new();
     if !req.title.is_empty() {
+        let title = clip::clip(&req.title).cut(SurfaceBudget::chars(URL_ELICITATION_TEXT_MAX_CHARS));
         elements.push(json!({
             "tag": "markdown",
-            "content": md.clean(&format!("**{}**", req.title)),
+            "content": md.clean(&format!("**{title}**")),
         }));
     }
-    let host = url_elicitation_host(url);
+    let host =
+        clip::clip(&url_elicitation_host(url)).cut(SurfaceBudget::chars(URL_ELICITATION_HOST_MAX_CHARS));
     let host_line = if host.is_empty() {
-        "**目标主机**：`（无法解析）`".to_string()
+        "**目标主机**：（无法解析）".to_string()
     } else {
-        format!("**目标主机**：`{host}`")
+        format!("**目标主机**：{}", super::sanitize::markdown_literal(&host))
     };
-    // The URL is shown in full but deliberately not clickable before the
-    // explicit accept: rendering a link must not open or prefetch it.
+    let display_url = clip::clip(url).cut(SurfaceBudget::chars(URL_ELICITATION_URL_MAX_CHARS));
+    // Literal Markdown escaping keeps the full URL visible while no bracket,
+    // parenthesis, backtick or tag sequence in it can become a clickable link
+    // before the explicit accept.
+    let escaped_url = super::sanitize::markdown_literal(&display_url);
     elements.push(json!({
         "tag": "markdown",
-        "content": md.clean(&format!("{host_line}\n\n**完整链接**：\n`{url}`")),
+        "content": format!("{host_line}\n\n**完整链接**：\n{escaped_url}"),
     }));
     let control = |label: &str, reply: &str, button_type: &str| {
         json!({
@@ -1443,16 +1481,37 @@ pub fn build_url_elicitation_card(
     card_shell(URL_ELICITATION_HEADER, "blue", elements)
 }
 
+/// The completion card after a URL elicitation is accepted. The target URL is
+/// emitted through the safe explicit-link helper (label escaped, destination
+/// normalized) and budgeted; a URL too long to show in full is not made a
+/// clickable link with a different target.
+pub fn build_url_elicitation_accepted_card(url: &str) -> serde_json::Value {
+    let display_url = clip::clip(url).cut(SurfaceBudget::chars(URL_ELICITATION_URL_MAX_CHARS));
+    let link = if display_url == url {
+        super::sanitize::markdown_link(&display_url, url)
+    } else {
+        super::fenced_code(&display_url, None)
+    };
+    let body = CardMarkdown::new().clean(&format!("已接受并打开外部链接请求：\n\n{link}"));
+    card_shell(
+        "✅ 已接受",
+        "green",
+        vec![json!({ "tag": "markdown", "content": body })],
+    )
+}
+
 /// The one-line summary a stale URL elicitation card carries.
 pub fn url_elicitation_summary(req: &crate::backend::types::QuestionRequest) -> String {
     let host = req
         .url
         .as_deref()
         .map(url_elicitation_host)
-        .filter(|host| !host.is_empty());
+        .filter(|host| !host.is_empty())
+        .map(|host| clip::clip(&host).cut(SurfaceBudget::chars(URL_ELICITATION_HOST_MAX_CHARS)));
+    let title = clip::clip(&req.title).cut(SurfaceBudget::chars(URL_ELICITATION_TEXT_MAX_CHARS));
     let mut text = String::new();
-    if !req.title.is_empty() {
-        text.push_str(&req.title);
+    if !title.is_empty() {
+        text.push_str(&title);
     }
     if let Some(host) = host {
         if !text.is_empty() {
@@ -4404,6 +4463,80 @@ mod tests {
         );
     }
 
+    /// Agent-controlled URL text cannot inject a clickable Markdown link or a
+    /// Markdown fence before consent, and oversized text is clipped to stay
+    /// inside Feishu's card JSON limit.
+    #[test]
+    fn url_elicitation_card_escapes_injection_and_clips_budgets() {
+        let malicious = "https://good.test/\n\n[click](https://evil.test)";
+        let req = crate::backend::types::QuestionRequest {
+            id: "elic_bad".into(),
+            session_id: "ses_1".into(),
+            title: "x".repeat(30_000),
+            url: Some(malicious.into()),
+            ..Default::default()
+        };
+        let card = build_url_elicitation_card(&req, "/work");
+        let json = serde_json::to_string(&card).expect("card JSON");
+        assert!(json.len() < 30_000, "card JSON grew to {} bytes", json.len());
+        let text = card_text(&card);
+        assert!(!text.contains("](https://evil.test)"), "link injected: {text}");
+        assert!(!text.contains("\n\n[click]"), "newline injected a link: {text}");
+
+        let backtick = "https://good.test/` + [click](https://evil.test)".to_string();
+        let req = crate::backend::types::QuestionRequest {
+            id: "elic_bt".into(),
+            session_id: "ses_1".into(),
+            title: "标题".into(),
+            url: Some(backtick),
+            ..Default::default()
+        };
+        let card = build_url_elicitation_card(&req, "/work");
+        let json = serde_json::to_string(&card).expect("card JSON");
+        assert!(
+            !json.contains("](https://evil.test)"),
+            "backtick link injected: {json}"
+        );
+
+        let accepted = build_url_elicitation_accepted_card("https://good.test/[click](https://evil.test)");
+        let accepted_json = serde_json::to_string(&accepted).expect("accepted JSON");
+        assert!(
+            !accepted_json.contains("](https://evil.test)"),
+            "accepted card injected a nested link: {accepted_json}"
+        );
+
+        let long_url = format!("https://good.test/{}", "a".repeat(30_000));
+        let accepted = build_url_elicitation_accepted_card(&long_url);
+        let accepted_json = serde_json::to_string(&accepted).expect("accepted JSON");
+        assert!(
+            accepted_json.len() < 30_000,
+            "accepted card JSON grew to {} bytes",
+            accepted_json.len()
+        );
+        assert!(
+            !accepted_json.contains(&"a".repeat(URL_ELICITATION_URL_MAX_CHARS + 1)),
+            "oversized URL must be clipped, not linked whole"
+        );
+    }
+
+    /// An explicit default port in a URL's authority stays visible in the
+    /// consent host line.
+    #[test]
+    fn url_host_keeps_an_explicit_default_port() {
+        assert_eq!(
+            url_elicitation_host("https://auth.example.test:443/connect"),
+            "auth.example.test:443"
+        );
+        assert_eq!(
+            url_elicitation_host("https://auth.example.test/connect"),
+            "auth.example.test"
+        );
+        assert_eq!(
+            url_elicitation_host("http://auth.example.test:80/connect"),
+            "auth.example.test:80"
+        );
+    }
+
     /// Schema defaults are shown on an open field so the user can review them
     /// before editing or accepting the form.
     #[test]
@@ -4443,6 +4576,7 @@ mod tests {
             required: true,
             url: None,
             default_value: None,
+            accept_blank_submit: false,
             secret: false,
         };
         let boolean = QuestionInfo {
