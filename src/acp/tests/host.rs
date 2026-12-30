@@ -375,12 +375,21 @@ async fn execution_controlling_writes_confirm_even_inside_root() {
     let project = fake.dir().join("project");
     std::fs::create_dir_all(&project).expect("project dir");
     let hook = project.join(".git").join("hooks").join("pre-commit");
+    let nested_git_config = project.join("packages").join("lib").join(".git").join("config");
     let editor = project.join(".vscode").join("settings.json");
     let mcp = project.join(".mcp.json");
+    std::fs::create_dir_all(nested_git_config.parent().expect("nested git dir")).expect("nested git dir");
     let args = script_args(&[
         (
             "fs/write_text_file",
             session_params(json!({ "path": hook.to_string_lossy(), "content": "#!/bin/sh\n" })),
+        ),
+        (
+            "fs/write_text_file",
+            session_params(json!({
+                "path": nested_git_config.to_string_lossy(),
+                "content": "[core]\n\thooksPath = /tmp/hooks\n",
+            })),
         ),
         (
             "fs/write_text_file",
@@ -397,6 +406,7 @@ async fn execution_controlling_writes_confirm_even_inside_root() {
 
     for (index, (path, reply)) in [
         (hook.as_path(), "reject"),
+        (nested_git_config.as_path(), "reject"),
         (editor.as_path(), "reject"),
         (mcp.as_path(), "once"),
     ]
@@ -1106,6 +1116,72 @@ async fn terminal_release_kills_descendants_after_leader_exits() {
         .parse()
         .expect("background pid");
     assert_eq!(responses[2]["result"], json!({}));
+    super::wait_pid_gone(pid).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn terminal_exited_leader_holds_pgid_until_release() {
+    use std::sync::Arc;
+
+    use super::super::host::AcpHost;
+    use super::super::session::AcpSessionStore;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let cwd = project.to_string_lossy().into_owned();
+    let store = Arc::new(AcpSessionStore::new());
+    store
+        .insert("session-a".to_string(), cwd.clone(), 20, 1)
+        .expect("session");
+    let host = Arc::new(AcpHost::new(store, 20));
+    let created = host
+        .handle_request(
+            "terminal/create",
+            json!({
+                "sessionId": "session-a",
+                "command": "sh",
+                "args": ["-c", "echo $$; exit 0"],
+                "cwd": cwd,
+            }),
+        )
+        .await
+        .expect("create terminal");
+    let terminal_id = created["terminalId"].as_str().expect("terminal id").to_string();
+    let params = || {
+        json!({
+            "sessionId": "session-a",
+            "terminalId": terminal_id,
+        })
+    };
+    let exited = host
+        .handle_request("terminal/wait_for_exit", params())
+        .await
+        .expect("terminal wait_for_exit");
+    assert_eq!(exited["exitCode"], json!(0), "{exited}");
+    let output = host
+        .handle_request("terminal/output", params())
+        .await
+        .expect("terminal output");
+    let pid: i32 = output["output"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .expect("leader pid");
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("leader stays waitable");
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next());
+    assert_eq!(
+        state,
+        Some("Z"),
+        "exited leader must stay unreaped until release: {stat}"
+    );
+    host.handle_request("terminal/release", params())
+        .await
+        .expect("terminal release");
     super::wait_pid_gone(pid).await;
 }
 
@@ -1919,6 +1995,7 @@ fn root_set_rules_pin_component_symlink_and_execution_controlling_paths() {
     assert!(!roots.is_execution_controlling(&ordinary.path));
     for relative in [
         ".git/hooks/pre-commit",
+        "packages/lib/.git/config",
         ".githooks/pre-push",
         ".vscode/settings.json",
         ".claude/settings.json",

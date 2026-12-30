@@ -98,6 +98,9 @@ struct TerminalEntry {
     child: Mutex<Option<Child>>,
     /// Process/group id captured at spawn (on Unix the child is its own group).
     group_pid: Option<u32>,
+    /// Whether the process group/tree has not yet been signalled; cleared on
+    /// the first kill so a later release cannot signal a reused group id.
+    group_active: std::sync::atomic::AtomicBool,
     output: Mutex<OutputState>,
     limit: usize,
     exit: Mutex<Option<TerminalExit>>,
@@ -217,17 +220,19 @@ impl TerminalEntry {
     fn kill_now(&self) {
         let root_exited =
             self.exit_status().is_some() || self.child.lock().expect("acp terminal child").is_none();
-        #[cfg(unix)]
-        {
+        if self.group_active.swap(false, Ordering::SeqCst) {
+            #[cfg(unix)]
+            {
+                let _ = root_exited;
+                signal_group(self.group_pid, rustix::process::Signal::KILL);
+            }
+            #[cfg(windows)]
+            if let Some(pid) = self.group_pid {
+                super::transport::kill_process_tree(pid, root_exited);
+            }
+            #[cfg(not(any(windows, unix)))]
             let _ = root_exited;
-            signal_group(self.group_pid, rustix::process::Signal::KILL);
         }
-        #[cfg(windows)]
-        if let Some(pid) = self.group_pid {
-            super::transport::kill_process_tree(pid, root_exited);
-        }
-        #[cfg(not(any(windows, unix)))]
-        let _ = root_exited;
         if let Some(child) = self.child.lock().expect("acp terminal child").as_mut() {
             let _ = child.start_kill();
         }
@@ -330,6 +335,7 @@ impl HostTerminals {
             owner: create.owner.clone(),
             child: Mutex::new(Some(child)),
             group_pid,
+            group_active: std::sync::atomic::AtomicBool::new(true),
             output: Mutex::new(OutputState {
                 bytes: Vec::new(),
                 pending: Vec::new(),
@@ -445,14 +451,14 @@ async fn terminate_entry(entry: &Arc<TerminalEntry>) {
     if entry.exit_status().is_none() {
         let _ = tokio::time::timeout(KILL_REAP_TIMEOUT, entry.wait_exit()).await;
     }
-    if entry.exit_status().is_none() {
-        // The watcher could not observe the exit in time: take the child and
-        // wait on it directly so release/shutdown never leaks a zombie.
-        if let Some(mut child) = entry.take_child() {
+    if let Some(mut child) = entry.take_child() {
+        // Unix observers use waitid(WNOWAIT) so the group leader stays
+        // unreaped and its pid/pgid cannot be reused before this signal.
+        if entry.exit_status().is_none() {
             let _ = child.start_kill();
-            if let Ok(Ok(status)) = tokio::time::timeout(KILL_REAP_TIMEOUT, child.wait()).await {
-                entry.set_exit(TerminalExit::from_status(status));
-            }
+        }
+        if let Ok(Ok(status)) = tokio::time::timeout(KILL_REAP_TIMEOUT, child.wait()).await {
+            entry.set_exit(TerminalExit::from_status(status));
         }
     }
 }
@@ -468,6 +474,61 @@ async fn read_terminal_pipe<R: AsyncRead + Unpin>(mut reader: R, entry: Arc<Term
     entry.reader_finished();
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn terminal_exit_from_waitid(status: &rustix::process::WaitIdStatus) -> TerminalExit {
+    if let Some(code) = status.exit_status() {
+        return TerminalExit {
+            exit_code: u32::try_from(code).ok(),
+            signal: None,
+        };
+    }
+    if let Some(signal) = status.terminating_signal() {
+        return TerminalExit {
+            exit_code: None,
+            signal: Some(signal_name(signal)),
+        };
+    }
+    TerminalExit {
+        exit_code: None,
+        signal: None,
+    }
+}
+
+/// Observe the group leader's exit without reaping it, keeping its pid/pgid
+/// reserved until release/shutdown has finished signalling the group.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn reap_terminal(entry: Arc<TerminalEntry>) {
+    let Some(pid) = entry.group_pid.and_then(|pid| i32::try_from(pid).ok()) else {
+        return;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+        return;
+    };
+    loop {
+        match rustix::process::waitid(
+            rustix::process::WaitId::Pid(pid),
+            rustix::process::WaitIdOptions::EXITED
+                | rustix::process::WaitIdOptions::NOHANG
+                | rustix::process::WaitIdOptions::NOWAIT,
+        ) {
+            Ok(Some(status)) => {
+                entry.set_exit(terminal_exit_from_waitid(&status));
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                entry.set_exit(TerminalExit {
+                    exit_code: None,
+                    signal: None,
+                });
+                break;
+            }
+        }
+        tokio::time::sleep(REAP_POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 async fn reap_terminal(entry: Arc<TerminalEntry>) {
     loop {
         let status = {

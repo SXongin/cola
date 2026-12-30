@@ -172,11 +172,10 @@ fn execution_controlling_relative(relative: &Path) -> bool {
     {
         return true;
     }
-    if parts.first().is_some_and(|part| part == ".git")
-        && matches!(
-            parts.get(1).map(String::as_str),
-            Some("config" | "hooks" | "modules")
-        )
+    if parts
+        .windows(2)
+        .any(|pair| pair[0] == ".git" && matches!(pair[1].as_str(), "config" | "hooks" | "modules"))
+        || parts.windows(2).any(|pair| pair[0] == ".hg" && pair[1] == "hgrc")
     {
         return true;
     }
